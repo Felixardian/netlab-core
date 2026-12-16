@@ -692,8 +692,12 @@ fn build_client_hello_hrr(
         shares,
     };
     let mut extensions = Vec::new();
+    // First/last GREASE extensions must differ: a duplicate
+    // extension type is a fatal alert (uTLS picks distinct
+    // values too).
+    let grease_first = grease_value();
     if shape.grease {
-        ext(&mut extensions, grease_value(), &[0]);
+        ext(&mut extensions, grease_first, &[0]);
     }
     for ext_type in &shape.extensions {
         if let Some(data) = build_extension(*ext_type, &ctx) {
@@ -713,7 +717,11 @@ fn build_client_hello_hrr(
         ext(&mut extensions, 21, &vec![0u8; pad]);
     }
     if shape.grease {
-        ext(&mut extensions, grease_value(), &[]);
+        let mut grease_last = grease_value();
+        while grease_last == grease_first {
+            grease_last = grease_value();
+        }
+        ext(&mut extensions, grease_last, &[]);
     }
 
     let mut body = Vec::new();

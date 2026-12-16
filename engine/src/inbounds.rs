@@ -291,9 +291,12 @@ impl Engine {
                 let engine = engine.clone();
                 let inbound = inbound.clone();
                 tokio::spawn(async move {
-                    let _ = engine
+                    if let Err(e) = engine
                         .dispatch_conn(inbound, Box::pin(stream), source, addr, Vec::new())
-                        .await;
+                        .await
+                    {
+                        eprintln!("inbound dispatch error: {e}");
+                    }
                 });
             }
         });
