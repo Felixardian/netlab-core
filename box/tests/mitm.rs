@@ -656,7 +656,7 @@ async fn grpc_unary_script_real_chain() {
         // Handler receives head+body text; recover frame bytes
         // after the header terminator.
         if let Some(pos) = request.find("\r\n\r\n") {
-            *captured_task.lock().unwrap() = request[pos + 4..].as_bytes().to_vec();
+            *captured_task.lock().unwrap() = request.as_bytes()[pos + 4..].to_vec();
         }
         let mut frame = vec![0u8, 0, 0, 0, 5];
         frame.extend_from_slice(b"world");

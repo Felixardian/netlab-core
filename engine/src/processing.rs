@@ -37,8 +37,8 @@
 //!   ($utils.ungzip), `script_timers.go`
 //!   (setTimeout/setInterval), `script_cron.go` (IANA timezones
 //!   via jiff with bundled tzdb + fixed-offset extension),
-//!   `script_tasks.go` (event/generic tasks), `script_stream.go`
-//!   + `stream.go`/`websocket.go` (TCP chunk and WebSocket
+//!   `script_tasks.go` (event/generic tasks), `script_stream.go`,
+//!   `stream.go`/`websocket.go` (TCP chunk and WebSocket
 //!   message stream scripts), `processing_manager.go`
 //!   (prepare/activate, script storage outlives activation).
 //! - `route/sbr_httpdebug.go` (route layer hands routed TCP
@@ -3664,7 +3664,7 @@ fn decode_grpc_web_text(body: &[u8]) -> Option<Vec<u8>> {
     let mut chunk = String::new();
     for c in text.chars().filter(|c| !c.is_whitespace()) {
         chunk.push(c);
-        if c == '=' && chunk.len() % 4 == 0 {
+        if c == '=' && chunk.len().is_multiple_of(4) {
             out.extend(option::base64_decode_strict(&chunk)?);
             chunk.clear();
         }
