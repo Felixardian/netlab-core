@@ -166,8 +166,12 @@ pub enum OutboundKind {
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
     },
-    /// option/simple.go HTTPOutboundOptions (HTTP/1 CONNECT subset;
-    /// version 2/3 error explicitly, see parse).
+    /// option/simple.go HTTPOutboundOptions: version 0 resolves
+    /// per transport/http ResolveVersion (path/Host header -> 1,
+    /// else 2); 1 = HTTP/1 CONNECT + CONNECT-UDP upgrade, 2 =
+    /// HTTP/2 CONNECT/extended CONNECT, 3 = HTTP/3, with version
+    /// fallback unless disable_version_fallback. Flattened
+    /// HTTP2Options (v0/2) / QUICOptions (v3) in `quic`.
     Http {
         server: String,
         server_port: u16,
@@ -176,6 +180,8 @@ pub enum OutboundKind {
         path: String,
         headers: Vec<(String, String)>,
         version: i64,
+        disable_version_fallback: bool,
+        quic: QuicOptions,
         tls: Option<TlsOptions>,
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
@@ -892,12 +898,15 @@ pub(crate) fn parse_outbound_tagged(
             keys.extend(QUIC_KEYS);
             keys.extend(DIALER_UNIMPL);
             check_keys(obj, &keys, "http outbound")?;
-            // transport/http/client.go NewClient/NewClientWithTLS:
-            // version 3 requires TLS; path+Host header conflict;
-            // version >= 2 rejects path/Host. HTTP/2 and HTTP/3
-            // CONNECT are not ported yet and error explicitly
-            // (official default version 0 resolves to 2 with TLS
-            // fallback to 1; here 0/1 run HTTP/1 CONNECT).
+            // transport/http/client.go ResolveVersion: version 0
+            // with path or Host header resolves to 1, else 2.
+            // Resolved >= 2 rejects path/Host; version 3 requires
+            // TLS; version 2 + disable_version_fallback without
+            // TLS errors "HTTP/2 requires TLS" (client_h2.go).
+            // Flattened option variants (option/http.go): v1
+            // takes no HTTP2/QUIC fields, v0/2 take HTTP2Options
+            // only (no initial_packet_size /
+            // disable_path_mtu_discovery), v3 takes QUICOptions.
             let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
             if ![0, 1, 2, 3].contains(&version) {
                 return Err(invalid(format!(
@@ -914,30 +923,43 @@ pub(crate) fn parse_outbound_tagged(
                     "Host header and path are not allowed at the same time",
                 ));
             }
-            if version >= 2 && (!path.is_empty() || host_header) {
+            let resolved = if version != 0 {
+                version
+            } else if !path.is_empty() || host_header {
+                1
+            } else {
+                2
+            };
+            if resolved >= 2 && (!path.is_empty() || host_header) {
                 return Err(invalid("path and Host header are only supported by HTTP/1"));
             }
             let tls = parse_tls(obj, "http outbound")?;
-            if version == 3 && !tls.as_ref().is_some_and(|t| t.enabled) {
+            let tls_enabled = tls.as_ref().is_some_and(|t| t.enabled);
+            if version == 3 && !tls_enabled {
                 return Err(invalid("http outbound: tls required"));
             }
-            let mut extra: Vec<&str> = Vec::new();
-            if version >= 2 {
-                extra.push("version(http2/http3 CONNECT)");
+            let disable_version_fallback = get_bool(obj, "disable_version_fallback");
+            if resolved == 2 && disable_version_fallback && !tls_enabled {
+                return Err(invalid("http outbound: HTTP/2 requires TLS"));
             }
-            if get_bool(obj, "disable_version_fallback") && version >= 2 {
-                extra.push("disable_version_fallback");
-            }
-            // HTTP2/QUIC option fields only take effect at version
-            // 2/3 upstream; non-default values are unimplemented.
-            for k in QUIC_KEYS {
-                if obj.get(*k).is_some_and(|v| {
+            let present = |k: &str| {
+                obj.get(k).is_some_and(|v| {
                     !v.is_null() && v != &Value::Bool(false) && v != &Value::from(0)
-                }) {
-                    extra.push(k);
-                }
+                })
+            };
+            let disallowed: &[&str] = match version {
+                1 => QUIC_KEYS,
+                3 => &[],
+                _ => &["initial_packet_size", "disable_path_mtu_discovery"],
+            };
+            let bad: Vec<&str> = disallowed.iter().copied().filter(|k| present(k)).collect();
+            if !bad.is_empty() {
+                return Err(invalid(format!(
+                    "http outbound: fields not allowed for version {version}: {}",
+                    bad.join(", ")
+                )));
             }
-            collect_unimpl(obj, "http outbound", &extra)?;
+            collect_unimpl(obj, "http outbound", &[])?;
             let (server, server_port) = server_of(obj, "http outbound")?;
             OutboundKind::Http {
                 server,
@@ -947,6 +969,8 @@ pub(crate) fn parse_outbound_tagged(
                 path,
                 headers,
                 version,
+                disable_version_fallback,
+                quic: parse_quic(obj, "http outbound")?,
                 tls,
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,

@@ -18,12 +18,14 @@
 //!   frames; path default "/").
 //! - HTTP outbound: `option/simple.go` HTTPOutboundOptions,
 //!   `protocol/http/outbound.go`, `transport/http/client.go`
-//!   connect() (CONNECT request, Proxy-Connection: Keep-Alive,
-//!   Proxy-Authorization Basic only when username set, User-Agent
-//!   suppressed unless configured, Host header override, path,
-//!   status errors 407/405/other). HTTP/2 and HTTP/3 CONNECT are
-//!   unimplemented and error at config time; version 0/1 run
-//!   HTTP/1 (official 0 resolves to 2 with fallback to 1).
+//!   (ResolveVersion, CONNECT request, Proxy-Connection:
+//!   Keep-Alive, Proxy-Authorization Basic only when username
+//!   set, Host header override, path, status errors
+//!   407/405/other, version fallback), `client_h2.go` /
+//!   `client_h3.go` (CONNECT + extended CONNECT-UDP),
+//!   `tunnel_client.go` (HTTP/1 CONNECT-UDP upgrade),
+//!   `capsule.go` / `connect_udp.go` (RFC 9298 capsules). See
+//!   the HttpClient section for deviations.
 //!
 //! Shadowsocks 2022: sagernet/sing-shadowsocks `shadowaead_2022`
 //! (protocol.go: base64 PSK list, blake3 session/identity subkeys,
@@ -267,6 +269,757 @@ pub async fn http_connect_dial(
             prefix: leftover,
             inner: stream,
         }))
+    }
+}
+
+// ---- HTTP outbound client (transport/http) ----
+//
+// Reference (official sing-box): `protocol/http/outbound.go`,
+// `transport/http/client.go` (ResolveVersion, version fallback,
+// statusError), `client_h2.go` (plain CONNECT :authority,
+// extended CONNECT :protocol=connect-udp), `client_h3.go`
+// (same over HTTP/3, capsule fallback), `tunnel_client.go`
+// (HTTP/1 CONNECT-UDP upgrade), `capsule.go` +
+// `connect_udp.go` (RFC 9298 capsule framing, bound
+// destination, /.well-known/masque/udp/{host}/{port}/).
+//
+// Deviations (explicit): the local TLS layer does not expose
+// negotiated ALPN, so HTTP/2 support is probed by the h2
+// handshake + first round trip (5s timeout); failure before
+// any successful round trip is treated as ALPN mismatch and
+// falls back, HTTP/1 fallback redials instead of reusing the
+// connection. HTTP/3 CONNECT-UDP uses capsules only (the h3
+// crate has no datagram send/receive API; official prefers
+// QUIC datagrams, capsule is the RFC 9298 fallback).
+// HTTP2Options idle_timeout/keep_alive_period have no h2
+// crate equivalent and are not applied. HTTP/3 through a
+// detour is unimplemented (reported unavailable by the
+// caller, so version fallback applies; explicit error when
+// fallback is disabled).
+
+/// transport/http/client.go statusError.
+pub fn http_status_error(status: http::StatusCode) -> CoreError {
+    match status.as_u16() {
+        407 => msg("authentication required"),
+        405 => msg("method not allowed"),
+        _ => msg(format!("unexpected status: {status}")),
+    }
+}
+
+/// ALPN set the connect closure should offer for an attempt
+/// (transport/http/client.go NewClientWithTLS defaults).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HttpAlpn {
+    H2OrH1,
+    H1Only,
+}
+
+#[derive(Clone)]
+pub struct HttpClientParams {
+    pub username: String,
+    pub password: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub version: i64,
+    pub disable_version_fallback: bool,
+    /// Proxy server authority (for extended CONNECT URI).
+    pub authority: String,
+    pub tls_enabled: bool,
+    pub quic: option::QuicOptions,
+}
+
+impl HttpClientParams {
+    /// transport/http ResolveVersion.
+    pub fn resolved_version(&self) -> i64 {
+        if self.version != 0 {
+            self.version
+        } else if !self.path.is_empty()
+            || self
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("host") && !v.is_empty())
+        {
+            1
+        } else {
+            2
+        }
+    }
+    fn authorization(&self) -> Option<String> {
+        if self.username.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Basic {}",
+                base64_encode(format!("{}:{}", self.username, self.password).as_bytes())
+            ))
+        }
+    }
+    fn apply_headers(
+        &self,
+        mut builder: http::request::Builder,
+        capsule: bool,
+    ) -> http::request::Builder {
+        if let Some(auth) = self.authorization() {
+            builder = builder.header("proxy-authorization", auth);
+        }
+        for (name, value) in &self.headers {
+            if name.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        if capsule {
+            builder = builder.header("capsule-protocol", "?1");
+        }
+        builder
+    }
+}
+
+#[derive(Default)]
+struct HttpFlags {
+    h2_unsupported: bool,
+    /// A round trip got an HTTP/2 response: the peer really
+    /// speaks h2, later transport errors are not fallback.
+    h2_verified: bool,
+    h2_ext_unsupported: bool,
+    h3_ext_unsupported: bool,
+    h3_broken_until: Option<std::time::Instant>,
+    h3_backoff: Option<std::time::Duration>,
+}
+
+pub struct HttpClient {
+    params: HttpClientParams,
+    h2: tokio::sync::Mutex<Option<h2::client::SendRequest<bytes::Bytes>>>,
+    flags: std::sync::Mutex<HttpFlags>,
+}
+
+enum HttpOpenKind {
+    Tcp(Target),
+    Udp(common::UdpAddr),
+}
+
+enum H2OpenError {
+    Unsupported,
+    ExtendedConnectUnsupported,
+    Status(CoreError),
+    Other(CoreError),
+}
+
+fn authority_of(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// RFC 9298 connect-udp path (transport/http/connect_udp.go):
+/// /.well-known/masque/udp/{host}/{port}/ with the host
+/// percent-escaped as a path segment (IPv6 ':' -> %3A).
+pub fn connect_udp_path(dst: &common::UdpAddr) -> String {
+    let mut host = String::new();
+    for b in dst.host.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                host.push(b as char)
+            }
+            _ => host.push_str(&format!("%{b:02X}")),
+        }
+    }
+    format!("/.well-known/masque/udp/{host}/{}/", dst.port)
+}
+
+impl HttpClient {
+    pub fn new(params: HttpClientParams) -> Self {
+        Self {
+            params,
+            h2: tokio::sync::Mutex::new(None),
+            flags: std::sync::Mutex::new(HttpFlags::default()),
+        }
+    }
+
+    pub async fn dial_tcp<F, Fut, H, HFut>(
+        &self,
+        target: &Target,
+        connect: F,
+        http3: H,
+    ) -> Result<BoxStream, CoreError>
+    where
+        F: Fn(HttpAlpn) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<BoxStream, CoreError>> + Send,
+        H: Fn(http::Request<()>, bool) -> HFut + Send + Sync,
+        HFut: std::future::Future<Output = Result<BoxStream, crate::outbound::quic::Http3OpenError>>
+            + Send,
+    {
+        self.open(HttpOpenKind::Tcp(target.clone()), &connect, &http3)
+            .await
+    }
+
+    pub async fn listen_packet<F, Fut, H, HFut>(
+        &self,
+        dst: &common::UdpAddr,
+        connect: F,
+        http3: H,
+    ) -> Result<std::sync::Arc<dyn adapter::PacketConnection>, CoreError>
+    where
+        F: Fn(HttpAlpn) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<BoxStream, CoreError>> + Send,
+        H: Fn(http::Request<()>, bool) -> HFut + Send + Sync,
+        HFut: std::future::Future<Output = Result<BoxStream, crate::outbound::quic::Http3OpenError>>
+            + Send,
+    {
+        let stream = self
+            .open(HttpOpenKind::Udp(dst.clone()), &connect, &http3)
+            .await?;
+        let (read, write) = tokio::io::split(stream);
+        Ok(std::sync::Arc::new(CapsulePacketConn {
+            write: tokio::sync::Mutex::new(write),
+            read: tokio::sync::Mutex::new(read),
+            destination: dst.clone(),
+            buf: tokio::sync::Mutex::new(Vec::new()),
+        }))
+    }
+
+    fn request_for(&self, kind: &HttpOpenKind) -> Result<(http::Request<()>, bool), CoreError> {
+        match kind {
+            HttpOpenKind::Tcp(target) => {
+                let builder = http::Request::builder()
+                    .method(http::Method::CONNECT)
+                    .uri(authority_of(&target.host, target.port));
+                let request = self
+                    .params
+                    .apply_headers(builder, false)
+                    .body(())
+                    .map_err(|e| msg(format!("http request: {e}")))?;
+                Ok((request, false))
+            }
+            HttpOpenKind::Udp(dst) => {
+                let uri = format!("https://{}{}", self.params.authority, connect_udp_path(dst));
+                let builder = http::Request::builder()
+                    .method(http::Method::CONNECT)
+                    .uri(uri);
+                let request = self
+                    .params
+                    .apply_headers(builder, true)
+                    .body(())
+                    .map_err(|e| msg(format!("http request: {e}")))?;
+                Ok((request, true))
+            }
+        }
+    }
+
+    async fn open<F, Fut, H, HFut>(
+        &self,
+        kind: HttpOpenKind,
+        connect: &F,
+        http3: &H,
+    ) -> Result<BoxStream, CoreError>
+    where
+        F: Fn(HttpAlpn) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<BoxStream, CoreError>> + Send,
+        H: Fn(http::Request<()>, bool) -> HFut + Send + Sync,
+        HFut: std::future::Future<Output = Result<BoxStream, crate::outbound::quic::Http3OpenError>>
+            + Send,
+    {
+        let resolved = self.params.resolved_version();
+        let fallback = !self.params.disable_version_fallback;
+        // HTTP/3 first when version 3 (client_h3.go); broken
+        // marking with 5s -> 5m backoff, extended-connect
+        // unsupported remembered, both fall back unless
+        // disable_version_fallback.
+        if resolved == 3 {
+            let (broken, ext_unsupported) = {
+                let flags = self.flags.lock().unwrap();
+                (
+                    flags
+                        .h3_broken_until
+                        .is_some_and(|until| until > std::time::Instant::now()),
+                    flags.h3_ext_unsupported,
+                )
+            };
+            let is_udp = matches!(kind, HttpOpenKind::Udp(_));
+            if broken || (is_udp && ext_unsupported) {
+                if !fallback {
+                    return Err(msg(if broken {
+                        "http outbound: HTTP/3 unavailable"
+                    } else {
+                        "http outbound: HTTP/3 extended CONNECT unsupported"
+                    }));
+                }
+            } else {
+                let (request, extended) = self.request_for(&kind)?;
+                match http3(request, extended).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(crate::outbound::quic::Http3OpenError::Unavailable(e)) => {
+                        let mut flags = self.flags.lock().unwrap();
+                        let backoff = flags
+                            .h3_backoff
+                            .map(|b| (b * 2).min(std::time::Duration::from_secs(300)))
+                            .unwrap_or(std::time::Duration::from_secs(5));
+                        flags.h3_backoff = Some(backoff);
+                        flags.h3_broken_until = Some(std::time::Instant::now() + backoff);
+                        if !fallback {
+                            return Err(e);
+                        }
+                    }
+                    Err(crate::outbound::quic::Http3OpenError::ExtendedConnectUnsupported) => {
+                        self.flags.lock().unwrap().h3_ext_unsupported = true;
+                        if !fallback {
+                            return Err(msg("http outbound: HTTP/3 extended CONNECT unsupported"));
+                        }
+                    }
+                    Err(crate::outbound::quic::Http3OpenError::Other(e)) => return Err(e),
+                }
+            }
+        }
+        // HTTP/2 when resolved >= 2 and TLS is on (plain h2c is
+        // not used upstream; without TLS version 2 falls back
+        // to HTTP/1, or errors at config time when fallback is
+        // disabled).
+        if resolved >= 2 && self.params.tls_enabled {
+            let (unsupported, ext_unsupported) = {
+                let flags = self.flags.lock().unwrap();
+                (flags.h2_unsupported, flags.h2_ext_unsupported)
+            };
+            let is_udp = matches!(kind, HttpOpenKind::Udp(_));
+            if unsupported || (is_udp && ext_unsupported) {
+                if !fallback {
+                    return Err(msg(if unsupported {
+                        "http outbound: HTTP/2 unsupported by server"
+                    } else {
+                        "http outbound: HTTP/2 extended CONNECT unsupported"
+                    }));
+                }
+            } else {
+                match self.open_h2(&kind, connect).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(H2OpenError::Unsupported) => {
+                        self.flags.lock().unwrap().h2_unsupported = true;
+                        if !fallback {
+                            return Err(msg("http outbound: HTTP/2 unsupported by server"));
+                        }
+                    }
+                    Err(H2OpenError::ExtendedConnectUnsupported) => {
+                        self.flags.lock().unwrap().h2_ext_unsupported = true;
+                        if !fallback {
+                            return Err(msg("http outbound: HTTP/2 extended CONNECT unsupported"));
+                        }
+                    }
+                    Err(H2OpenError::Other(e)) | Err(H2OpenError::Status(e)) => return Err(e),
+                }
+            }
+        } else if resolved >= 2 && !fallback {
+            return Err(msg("http outbound: HTTP/2 requires TLS"));
+        }
+        // HTTP/1 (client.go connect / tunnel_client.go upgrade).
+        let stream = connect(HttpAlpn::H1Only).await?;
+        self.open_h1(stream, &kind).await
+    }
+
+    async fn open_h2<F, Fut>(
+        &self,
+        kind: &HttpOpenKind,
+        connect: &F,
+    ) -> Result<BoxStream, H2OpenError>
+    where
+        F: Fn(HttpAlpn) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<BoxStream, CoreError>> + Send,
+    {
+        // One retry with a fresh session when a cached session
+        // fails (official redials on a dead h2 conn).
+        for attempt in 0..2 {
+            let (mut send_request, cached) = match self.h2_session(connect).await {
+                Ok(pair) => pair,
+                Err(e) => return Err(e),
+            };
+            match self.h2_round_trip(&mut send_request, kind).await {
+                Ok(stream) => {
+                    self.flags.lock().unwrap().h2_verified = true;
+                    return Ok(stream);
+                }
+                Err(H2OpenError::Status(e)) => {
+                    self.flags.lock().unwrap().h2_verified = true;
+                    return Err(H2OpenError::Status(e));
+                }
+                Err(H2OpenError::Other(e)) if cached && attempt == 0 => {
+                    let _ = e;
+                    *self.h2.lock().await = None;
+                    continue;
+                }
+                Err(H2OpenError::Other(e)) => {
+                    // The h2 handshake alone does not prove the
+                    // peer speaks HTTP/2 (it completes before
+                    // server SETTINGS); an HTTP/1-only server
+                    // answers the preface with an HTTP/1
+                    // response that fails frame parsing here.
+                    // Until a round trip succeeds that is the
+                    // ALPN mismatch official detects up front.
+                    if self.flags.lock().unwrap().h2_verified {
+                        return Err(H2OpenError::Other(e));
+                    }
+                    *self.h2.lock().await = None;
+                    return Err(H2OpenError::Unsupported);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn h2_session<F, Fut>(
+        &self,
+        connect: &F,
+    ) -> Result<(h2::client::SendRequest<bytes::Bytes>, bool), H2OpenError>
+    where
+        F: Fn(HttpAlpn) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<BoxStream, CoreError>> + Send,
+    {
+        let mut guard = self.h2.lock().await;
+        if let Some(send_request) = guard.as_ref() {
+            return Ok((send_request.clone(), true));
+        }
+        let stream = connect(HttpAlpn::H2OrH1)
+            .await
+            .map_err(H2OpenError::Other)?;
+        let mut builder = h2::client::Builder::new();
+        // HTTP2Options (option/http.go); idle_timeout /
+        // keep_alive_period have no h2 crate equivalent.
+        if let Some(window) = self.params.quic.stream_receive_window {
+            builder.initial_window_size(window.min(u32::MAX as u64) as u32);
+        }
+        if let Some(window) = self.params.quic.connection_receive_window {
+            builder.initial_connection_window_size(window.min(u32::MAX as u64) as u32);
+        }
+        if self.params.quic.max_concurrent_streams > 0 {
+            builder.max_concurrent_streams(self.params.quic.max_concurrent_streams as u32);
+        }
+        let handshake = builder.handshake(stream);
+        let (send_request, connection) =
+            match tokio::time::timeout(std::time::Duration::from_secs(5), handshake).await {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(_)) | Err(_) => {
+                    return if self.flags.lock().unwrap().h2_verified {
+                        Err(H2OpenError::Other(msg("http2 handshake failed")))
+                    } else {
+                        Err(H2OpenError::Unsupported)
+                    }
+                }
+            };
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        *guard = Some(send_request.clone());
+        Ok((send_request, false))
+    }
+
+    async fn h2_round_trip(
+        &self,
+        send_request: &mut h2::client::SendRequest<bytes::Bytes>,
+        kind: &HttpOpenKind,
+    ) -> Result<BoxStream, H2OpenError> {
+        let (mut request, extended) = self.request_for(kind).map_err(H2OpenError::Other)?;
+        if extended {
+            // Wait briefly for peer SETTINGS
+            // (SETTINGS_ENABLE_CONNECT_PROTOCOL, RFC 8441).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !send_request.is_extended_connect_protocol_enabled() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(H2OpenError::ExtendedConnectUnsupported);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            request
+                .extensions_mut()
+                .insert(h2::ext::Protocol::from_static("connect-udp"));
+        }
+        let mut ready = send_request
+            .clone()
+            .ready()
+            .await
+            .map_err(|e| H2OpenError::Other(msg(format!("HTTP/2 CONNECT: {e}"))))?;
+        let (response, send_stream) = ready
+            .send_request(request, false)
+            .map_err(|e| H2OpenError::Other(msg(format!("HTTP/2 CONNECT: {e}"))))?;
+        let response = response
+            .await
+            .map_err(|e| H2OpenError::Other(msg(format!("HTTP/2 CONNECT: {e}"))))?;
+        if response.status() != http::StatusCode::OK {
+            return Err(H2OpenError::Status(http_status_error(response.status())));
+        }
+        let recv_stream = response.into_body();
+        Ok(h2_body_bridge(send_stream, recv_stream))
+    }
+
+    async fn open_h1(
+        &self,
+        mut stream: BoxStream,
+        kind: &HttpOpenKind,
+    ) -> Result<BoxStream, CoreError> {
+        let params = HttpParams {
+            username: &self.params.username,
+            password: &self.params.password,
+            path: &self.params.path,
+            headers: &self.params.headers,
+        };
+        match kind {
+            HttpOpenKind::Tcp(target) => http_connect_dial(stream, &params, target).await,
+            HttpOpenKind::Udp(dst) => {
+                // tunnel_client.go: GET upgrade request.
+                let path = connect_udp_path(dst);
+                let host_header = self
+                    .params
+                    .headers
+                    .iter()
+                    .find(|(k, v)| k.eq_ignore_ascii_case("host") && !v.is_empty())
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or(&self.params.authority);
+                let mut request = format!("GET {path} HTTP/1.1\r\n");
+                request.push_str(&format!("Host: {host_header}\r\n"));
+                request.push_str("Connection: Upgrade\r\n");
+                request.push_str("Upgrade: connect-udp\r\n");
+                request.push_str("Capsule-Protocol: ?1\r\n");
+                if let Some(auth) = self.params.authorization() {
+                    request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+                }
+                for (name, value) in &self.params.headers {
+                    if name.eq_ignore_ascii_case("host") {
+                        continue;
+                    }
+                    request.push_str(&format!("{name}: {value}\r\n"));
+                }
+                request.push_str("\r\n");
+                stream
+                    .write_all(request.as_bytes())
+                    .await
+                    .map_err(|e| msg(format!("write request: {e}")))?;
+                let (status, headers, leftover) = read_http1_head(&mut stream).await?;
+                if status != 101 {
+                    return Err(http_status_error(
+                        http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_GATEWAY),
+                    ));
+                }
+                let upgrade_ok = headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("upgrade")
+                        && v.to_ascii_lowercase().contains("connect-udp")
+                });
+                if !upgrade_ok {
+                    return Err(msg("connect-udp: missing Upgrade: connect-udp response"));
+                }
+                if leftover.is_empty() {
+                    Ok(stream)
+                } else {
+                    Ok(Box::pin(PrefixedStream {
+                        prefix: leftover.into(),
+                        inner: stream,
+                    }))
+                }
+            }
+        }
+    }
+}
+
+/// Read an HTTP/1 response head; returns status, headers and
+/// bytes read past the head.
+async fn read_http1_head(
+    stream: &mut BoxStream,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), CoreError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(msg("read response: headers too large"));
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| msg(format!("read response: {e}")))?;
+        if n == 0 {
+            return Err(msg("read response: unexpected EOF"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or_default().to_string();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| msg(format!("read response: invalid status line: {status_line}")))?;
+    let headers = lines
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_string(), value.trim().to_string()))
+        })
+        .collect();
+    Ok((status, headers, buf[header_end..].to_vec()))
+}
+
+/// Bridge an h2 request/response body pair to a duplex byte
+/// stream, honoring flow-control capacity on send.
+fn h2_body_bridge(
+    send_stream: h2::SendStream<bytes::Bytes>,
+    mut recv_stream: h2::RecvStream,
+) -> BoxStream {
+    let (app, peer) = tokio::io::duplex(64 * 1024);
+    let (mut peer_read, mut peer_write) = tokio::io::split(peer);
+    let send_stream = std::sync::Arc::new(tokio::sync::Mutex::new(send_stream));
+    let writer = send_stream.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match peer_read.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut data = bytes::Bytes::copy_from_slice(&buf[..n]);
+                    while !data.is_empty() {
+                        let mut send = writer.lock().await;
+                        send.reserve_capacity(data.len());
+                        let capacity = std::future::poll_fn(|cx| send.poll_capacity(cx)).await;
+                        match capacity {
+                            Some(Ok(cap)) if cap > 0 => {
+                                let take = cap.min(data.len());
+                                let chunk = data.split_to(take);
+                                if send.send_data(chunk, false).is_err() {
+                                    return;
+                                }
+                            }
+                            _ => return,
+                        }
+                    }
+                }
+            }
+        }
+        let mut send = writer.lock().await;
+        let _ = send.send_data(bytes::Bytes::new(), true);
+    });
+    tokio::spawn(async move {
+        loop {
+            match recv_stream.data().await {
+                Some(Ok(data)) => {
+                    let len = data.len();
+                    if peer_write.write_all(&data).await.is_err() {
+                        return;
+                    }
+                    let _ = recv_stream.flow_control().release_capacity(len);
+                }
+                _ => break,
+            }
+        }
+        let _ = peer_write.shutdown().await;
+    });
+    Box::pin(app)
+}
+
+// ---- CONNECT-UDP capsules (RFC 9298, transport/http/capsule.go) ----
+
+fn capsule_varint_encode(mut value: u64, out: &mut Vec<u8>) {
+    // QUIC varint (RFC 9000 section 16).
+    if value < 64 {
+        out.push(value as u8);
+    } else if value < 16384 {
+        out.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes());
+    } else if value < (1 << 30) {
+        out.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+    } else {
+        value |= 0xc000_0000_0000_0000;
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
+fn capsule_varint_decode(buf: &[u8]) -> Option<(u64, usize)> {
+    let first = *buf.first()?;
+    let len = 1usize << (first >> 6);
+    if buf.len() < len {
+        return None;
+    }
+    let mut value = (first & 0x3f) as u64;
+    for &b in &buf[1..len] {
+        value = (value << 8) | b as u64;
+    }
+    Some((value, len))
+}
+
+/// Datagram capsule: [type=0][length][context ID=0][payload].
+pub fn capsule_encode(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 4);
+    capsule_varint_encode(0, &mut out);
+    capsule_varint_encode((payload.len() + 1) as u64, &mut out);
+    capsule_varint_encode(0, &mut out);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// CONNECT-UDP packet conn bound to one destination
+/// (transport/http/connect_udp.go): sending elsewhere errors,
+/// unknown capsules and non-zero context IDs are skipped,
+/// capsule length is capped at 1<<20.
+pub struct CapsulePacketConn {
+    write: tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>,
+    read: tokio::sync::Mutex<tokio::io::ReadHalf<BoxStream>>,
+    destination: common::UdpAddr,
+    buf: tokio::sync::Mutex<Vec<u8>>,
+}
+
+impl adapter::PacketConnection for CapsulePacketConn {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a common::UdpAddr,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            if dst.host != self.destination.host || dst.port != self.destination.port {
+                return Err(msg(format!(
+                    "connect-udp: destination mismatch: {}:{} != {}:{}",
+                    dst.host, dst.port, self.destination.host, self.destination.port
+                )));
+            }
+            let frame = capsule_encode(payload);
+            let mut write = self.write.lock().await;
+            write.write_all(&frame).await?;
+            Ok(())
+        })
+    }
+    fn recv_from<'a>(
+        &'a self,
+    ) -> adapter::BoxFuture<'a, Result<(common::UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move {
+            let mut read = self.read.lock().await;
+            let mut buf = self.buf.lock().await;
+            loop {
+                if let Some((capsule_type, used)) = capsule_varint_decode(&buf) {
+                    if let Some((length, used2)) = capsule_varint_decode(&buf[used..]) {
+                        if length > (1 << 20) {
+                            return Err(msg("connect-udp: capsule too large"));
+                        }
+                        let total = used + used2 + length as usize;
+                        if buf.len() >= total {
+                            let body = buf[used + used2..total].to_vec();
+                            buf.drain(..total);
+                            if capsule_type != 0 {
+                                continue; // unknown capsule: skip
+                            }
+                            let Some((context_id, used3)) = capsule_varint_decode(&body) else {
+                                return Err(msg("connect-udp: malformed capsule"));
+                            };
+                            if context_id != 0 {
+                                continue;
+                            }
+                            return Ok((self.destination.clone(), body[used3..].to_vec()));
+                        }
+                    }
+                }
+                let mut chunk = [0u8; 16384];
+                let n = read.read(&mut chunk).await?;
+                if n == 0 {
+                    return Err(msg("connect-udp: stream closed"));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        })
     }
 }
 
