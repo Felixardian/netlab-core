@@ -684,9 +684,9 @@ pub(crate) fn parse_outbound_tagged(
             check_keys(obj, &keys, "hysteria2 outbound")?;
             // protocol/hysteria2/outbound.go NewOutbound: obfs password
             // required, unknown obfs type rejected. Gecko/realm/port
-            // hopping/brutal-debug are unimplemented here; detour needs
-            // a UDP data plane through another outbound (not ported).
-            let mut extra = vec!["detour", "hop_interval", "hop_interval_max", "realm"];
+            // hopping/brutal-debug are unimplemented here; detour
+            // rides the detour outbound's UDP relay.
+            let mut extra = vec!["hop_interval", "hop_interval_max", "realm"];
             if !get_str_list(obj, "server_ports").is_empty() {
                 extra.push("server_ports");
             }
@@ -769,7 +769,7 @@ pub(crate) fn parse_outbound_tagged(
             keys.extend(QUIC_KEYS);
             keys.extend(DIALER_UNIMPL);
             check_keys(obj, &keys, "tuic outbound")?;
-            collect_unimpl(obj, "tuic outbound", &["detour"])?;
+
             // protocol/tuic/outbound.go NewOutbound.
             let uuid = get_str(obj, "uuid").unwrap_or_default();
             if parse_uuid(&uuid).is_none() {
@@ -1197,7 +1197,7 @@ pub(crate) fn parse_outbound_tagged(
             keys.extend(QUIC_KEYS);
             keys.extend(DIALER_UNIMPL);
             check_keys(obj, &keys, "hysteria outbound")?;
-            collect_unimpl(obj, "hysteria outbound", &["detour"])?;
+
             if let Some(hop) = get_str(obj, "hop_interval") {
                 if parse_duration(&hop).is_none() {
                     return Err(invalid(format!(
