@@ -466,8 +466,7 @@ async fn http_v2_fallback_to_http1_and_disable_fallback() {
     let engine2 = self::engine(&format!(
         r#"{{"outbounds":[{{"type":"http","tag":"proxy","server":"127.0.0.1","server_port":{server},"version":2,
             "disable_version_fallback":true,
-            "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}],
-            "route":{{"final":"proxy"}}}}"#
+            "tls":{{"enabled":true,"server_name":"localhost","certificate":{}}}}}],
     ));
     let target = Target {
         host: "127.0.0.1".into(),
@@ -669,7 +668,7 @@ fn http_tuic_udp_config_validation() {
 // ---- Real QUIC tests (ignored, CI gated) ----
 
 #[allow(deprecated)]
-fn quic_server_config() -> quinn::ServerConfig {
+fn quic_server_config() -> (quinn::ServerConfig, String) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -690,7 +689,7 @@ fn quic_server_config() -> quinn::ServerConfig {
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u64(100).unwrap());
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u64(100).unwrap());
     config.transport_config(Arc::new(transport));
-    config
+    (config, cert.cert.pem())
 }
 
 /// Take one UoT packet (after stripping the request header on
@@ -735,7 +734,7 @@ fn take_uot_packet(buf: &mut Vec<u8>, request_seen: &mut bool) -> Option<Vec<u8>
 async fn tuic_udp_over_stream_real_quic() {
     udp_gate();
     let endpoint =
-        quinn::Endpoint::server(quic_server_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        quinn::Endpoint::server(quic_server_config().0, "127.0.0.1:0".parse().unwrap()).unwrap();
     let server = endpoint.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
@@ -863,9 +862,9 @@ fn padding_encode(count: &mut usize, data: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn h3_server(naive: bool) -> u16 {
-    let endpoint =
-        quinn::Endpoint::server(quic_server_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+async fn h3_server(naive: bool) -> (u16, String) {
+    let (server_config, cert_pem) = quic_server_config();
+    let endpoint = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
     let port = endpoint.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
@@ -987,20 +986,21 @@ async fn h3_server(naive: bool) -> u16 {
             });
         }
     });
-    port
+    (port, cert_pem)
 }
 
 #[tokio::test]
 #[ignore]
 async fn naive_quic_udp_over_tcp_real_quic() {
     udp_gate();
-    let server = h3_server(true).await;
+    let (server, cert_pem) = h3_server(true).await;
     let engine = engine(&format!(
         r#"{{"outbounds":[{{"type":"naive","tag":"proxy","server":"127.0.0.1","server_port":{server},
             "username":"user","password":"pass","quic":true,
             "udp_over_tcp":{{"enabled":true,"version":2}},
-            "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}],
-            "route":{{"final":"proxy"}}}}"#
+            "tls":{{"enabled":true,"server_name":"localhost","certificate":{}}}}}],
+            "route":{{"final":"proxy"}}}}"#,
+        serde_json::to_string(&cert_pem).unwrap()
     ));
     let dst = UdpAddr::new("127.0.0.1", 5353);
     let (src, payload) = udp_round_trip(&engine, dst.clone(), b"naive-h3-uot").await;
@@ -1013,7 +1013,7 @@ async fn naive_quic_udp_over_tcp_real_quic() {
 async fn http_v3_connect_and_connect_udp_real_quic() {
     udp_gate();
     let echo = echo_server().await;
-    let server = h3_server(false).await;
+    let (server, _cert_pem) = h3_server(false).await;
     let (engine, mixed) = run_config(format!(
         r#"{{"type":"http","tag":"proxy","server":"127.0.0.1","server_port":{server},"version":3,
             "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
