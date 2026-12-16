@@ -31,10 +31,9 @@
 //! header validation) over `shadowaead` chunk framing.
 //!
 //! Deviations (explicit): shadowsocks stream-cipher methods, plugin,
-//! multiplex, udp_over_tcp, vless vision padding data plane (header
-//! addon only), utls/reality/ech, ws early data, and non-ws transports
-//! are unimplemented and error out (config layer or dial time), never
-//! silently faked. SS2022 app-data chunk size is 0x3FFF (official
+//! udp_over_tcp are unimplemented and error out (config layer or
+//! dial time), never silently faked. Vision padding: see vision.rs
+//! (no direct splice). SS2022 app-data chunk size is 0x3FFF (official
 //! writer allows up to MaxPacketSize); wire format identical.
 
 use aes_gcm::aead::{Aead, KeyInit};
@@ -64,7 +63,12 @@ pub async fn vless_dial(
     header.extend_from_slice(&target.port.to_be_bytes());
     header.extend_from_slice(&vmess_addr_pub(&target.host));
     stream.write_all(&header).await?;
-    Ok(stream)
+    let vision_uuid = if flow == Some("xtls-rprx-vision") {
+        Some(parse_uuid_pub(uuid))
+    } else {
+        None
+    };
+    Ok(super::vision::wrap_vless_response(stream, vision_uuid))
 }
 
 pub fn vmess_addr_pub(host: &str) -> Vec<u8> {

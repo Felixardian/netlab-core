@@ -1,63 +1,702 @@
-//! Shadowsocks / VLESS / Trojan outbounds, outbound TLS, ws transport.
+//! Outbound TLS client (official: `common/tls/` std_client.go,
+//! utls_client.go, reality_client.go, ech.go; option/tls.go).
 //!
-//! Reference (official sing-box, SagerNet/sing-box):
-//! - `protocol/shadowsocks/outbound.go`, `protocol/vless/outbound.go`,
-//!   `protocol/trojan/outbound.go`: construction, packet_encoding and flow
-//!   validation, transport/tls layering order (dialer -> tls -> transport
-//!   -> protocol header).
-//! - Trojan wire format: `transport/trojan/protocol.go`
-//!   (hex(sha224(password)) CRLF command socksaddr CRLF).
-//! - VLESS wire format: sagernet/sing-vmess `vless/protocol.go`
-//!   (version 0, uuid, addons protobuf flow, command, addrport) and
-//!   `vless/client.go` (non-UUID string -> UUIDv5 nil namespace).
-//! - Shadowsocks AEAD: sagernet/sing-shadowsocks `shadowaead`
-//!   (EVP_BytesToKey master key, HKDF-SHA1 "ss-subkey", salt, chunked
-//!   AEAD length+payload, little-endian nonce counter).
-//! - TLS client options: `common/tls` (server_name defaults to server).
-//! - ws transport: `transport/v2raywebsocket` (HTTP upgrade, binary
-//!   frames; path default "/").
-//! - HTTP outbound: `option/simple.go` HTTPOutboundOptions,
-//!   `protocol/http/outbound.go`, `transport/http/client.go`
-//!   connect() (CONNECT request, Proxy-Connection: Keep-Alive,
-//!   Proxy-Authorization Basic only when username set, User-Agent
-//!   suppressed unless configured, Host header override, path,
-//!   status errors 407/405/other). HTTP/2 and HTTP/3 CONNECT are
-//!   unimplemented and error at config time; version 0/1 run
-//!   HTTP/1 (official 0 resolves to 2 with fallback to 1).
+//! Dispatch like official NewClient: reality -> hand-written
+//! TLS 1.3 (tls13.rs, uTLS required), utls -> hand-written TLS 1.3
+//! with fingerprint-shaped ClientHello, otherwise rustls.
+//! ECH config is parsed/validated (PEM "ECH CONFIGS" or base64
+//! ECHConfigList) but the ECH handshake is not ported and errors
+//! explicitly. spoof (raw-socket fake ClientHello, common/tlsspoof),
+//! kernel_tx/kernel_rx (kTLS) and non-go engines (apple/windows
+//! platform TLS) error explicitly listing all that are set.
 //!
-//! Shadowsocks 2022: sagernet/sing-shadowsocks `shadowaead_2022`
-//! (protocol.go: base64 PSK list, blake3 session/identity subkeys,
-//! extended identity headers, fixed+variable request header, response
-//! header validation) over `shadowaead` chunk framing.
-//!
-//! Deviations (explicit): shadowsocks stream-cipher methods, plugin,
-//! multiplex, udp_over_tcp, vless vision padding data plane (header
-//! addon only), utls/reality/ech, ws early data, and non-ws transports
-//! are unimplemented and error out (config layer or dial time), never
-//! silently faked. SS2022 app-data chunk size is 0x3FFF (official
-//! writer allows up to MaxPacketSize); wire format identical.
+//! rustls path honors: server_name/disable_sni (SNI omitted,
+//! verification against server_name like official
+//! InsecureServerNameToVerify), insecure, alpn, min/max_version
+//! (1.2/1.3; 1.0/1.1 rejected as rustls has no TLS<1.2),
+//! cipher_suites (Go names; TLS 1.3 suites are not configurable in
+//! Go either and unknown names error like official),
+//! curve_preferences (X25519/P256/P384 via ring; P521 and
+//! X25519MLKEM768 error explicitly), certificate/certificate_path
+//! custom roots, certificate_sha256/certificate_public_key_sha256
+//! pinning, client_certificate/client_key (PKCS#8; EC/RSA/Ed25519),
+//! fragment/record_fragment (common/tlsfragment SNI splitting),
+//! handshake_timeout (default TCPTimeout 15s in official; applied
+//! when configured, otherwise no extra timeout beyond dialer).
 
 use common::{msg, BoxStream, CoreError};
 use option::TlsOptions;
+use std::future::Future as _;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    base64_decode_inner(input, false)
+}
+
+pub fn base64_decode_url(input: &str) -> Option<Vec<u8>> {
+    base64_decode_inner(input, true)
+}
+
+fn base64_decode_inner(input: &str, url: bool) -> Option<Vec<u8>> {
+    let mut vals = Vec::new();
+    for c in input.chars() {
+        if c.is_whitespace() || c == '=' {
+            continue;
+        }
+        let v = match c {
+            'A'..='Z' => c as u8 - b'A',
+            'a'..='z' => c as u8 - b'a' + 26,
+            '0'..='9' => c as u8 - b'0' + 52,
+            '+' if !url => 62,
+            '/' if !url => 63,
+            '-' if url => 62,
+            '_' if url => 63,
+            // Accept both alphabets for pins/keys (Go []byte JSON is
+            // std base64; reality public_key is RawURLEncoding).
+            '+' | '-' => 62,
+            '/' | '_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let n = chunk.iter().fold(0u32, |acc, v| (acc << 6) | *v as u32) << (6 * (4 - chunk.len()));
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+/// PEM blocks of the given type (or any type when `kind` is empty).
+pub fn pem_blocks(pem: &str, kind: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for line in pem.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            let name = rest.trim_end_matches('-').trim().to_string();
+            current = Some((name, String::new()));
+        } else if line.starts_with("-----END ") {
+            if let Some((name, body)) = current.take() {
+                if kind.is_empty() || name == kind {
+                    if let Some(der) = base64_decode(&body) {
+                        out.push(der);
+                    }
+                }
+            }
+        } else if let Some((_, body)) = &mut current {
+            body.push_str(line);
+        }
+    }
+    out
+}
+
+fn read_pem_source(inline: &[String], path: &str, what: &str) -> Result<Option<String>, CoreError> {
+    if !inline.is_empty() {
+        return Ok(Some(inline.join("\n")));
+    }
+    if !path.is_empty() {
+        let content =
+            std::fs::read_to_string(path).map_err(|e| msg(format!("tls: read {what}: {e}")))?;
+        return Ok(Some(content));
+    }
+    Ok(None)
+}
+
+/// Custom roots DER (certificate/certificate_path), empty = system.
+pub fn custom_roots(tls: &TlsOptions) -> Result<Vec<Vec<u8>>, CoreError> {
+    match read_pem_source(&tls.certificate, &tls.certificate_path, "certificate")? {
+        Some(pem) => {
+            let blocks = pem_blocks(&pem, "CERTIFICATE");
+            if blocks.is_empty() {
+                return Err(msg(format!("tls: failed to parse certificate:\n\n{pem}")));
+            }
+            Ok(blocks)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Client certificate chain + PKCS#8 key DER, if configured.
+#[allow(clippy::type_complexity)]
+pub fn client_cert(tls: &TlsOptions) -> Result<Option<(Vec<Vec<u8>>, Vec<u8>)>, CoreError> {
+    let cert_pem = read_pem_source(
+        &tls.client_certificate,
+        &tls.client_certificate_path,
+        "client certificate",
+    )?;
+    let key_pem = read_pem_source(&tls.client_key, &tls.client_key_path, "client key")?;
+    match (cert_pem, key_pem) {
+        (Some(cert_pem), Some(key_pem)) => {
+            let chain = pem_blocks(&cert_pem, "CERTIFICATE");
+            let keys = pem_blocks(&key_pem, "");
+            if chain.is_empty() || keys.is_empty() {
+                return Err(msg("tls: parse client x509 key pair failed"));
+            }
+            Ok(Some((chain, keys.into_iter().next().unwrap())))
+        }
+        (None, None) => Ok(None),
+        _ => Err(msg(
+            "tls: client certificate and client key must be provided together",
+        )),
+    }
+}
+
+fn unimplemented_tls_fields(tls: &TlsOptions) -> Vec<String> {
+    let mut bad = Vec::new();
+    if !tls.engine.is_empty() && tls.engine != "go" {
+        bad.push(format!("engine={} (platform TLS)", tls.engine));
+    }
+    if !tls.spoof.is_empty() || !tls.spoof_method.is_empty() {
+        bad.push("spoof/spoof_method (raw-socket fake ClientHello)".into());
+    }
+    if tls.kernel_tx {
+        bad.push("kernel_tx (kTLS)".into());
+    }
+    if tls.kernel_rx {
+        bad.push("kernel_rx (kTLS)".into());
+    }
+    bad
+}
+
+fn check_ech(tls: &TlsOptions) -> Result<(), CoreError> {
+    let Some(ech) = tls.ech.as_ref().filter(|e| e.enabled) else {
+        return Ok(());
+    };
+    // Parse/validate config like common/tls/ech.go, then error:
+    // the HPKE ECH handshake is not ported.
+    let mut parsed = String::new();
+    if let Some(pem) = read_pem_source(&ech.config, &ech.config_path, "ech config")? {
+        let der = if pem.contains("-----BEGIN") {
+            pem_blocks(&pem, "ECH CONFIGS")
+                .into_iter()
+                .next()
+                .ok_or_else(|| msg("ech: no ECH CONFIGS PEM block"))?
+        } else {
+            base64_decode(pem.trim()).ok_or_else(|| msg("ech: decode config"))?
+        };
+        let configs = crate::tls13::parse_ech_config_list(&der)?;
+        parsed = format!(
+            " (parsed {} config(s), public_name={})",
+            configs.len(),
+            configs[0].1
+        );
+    } else if !ech.query_server_name.is_empty() {
+        parsed = format!(
+            " (query_server_name={} DNS lookup not ported)",
+            ech.query_server_name
+        );
+    }
+    Err(msg(format!("tls ech: ECH handshake unimplemented{parsed}")))
+}
+
+/// common/tls client entry: server_name defaults to the server.
+pub async fn tls_wrap(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+) -> Result<BoxStream, CoreError> {
+    let bad = unimplemented_tls_fields(tls);
+    if !bad.is_empty() {
+        return Err(msg(format!(
+            "tls: unimplemented fields: {}",
+            bad.join(", ")
+        )));
+    }
+    check_ech(tls)?;
+    let timeout = if tls.handshake_timeout.is_empty() {
+        None
+    } else {
+        Some(
+            option::parse_duration(&tls.handshake_timeout)
+                .ok_or_else(|| msg("tls: invalid handshake_timeout"))?,
+        )
+    };
+    let stream = maybe_fragment(stream, tls);
+    let handshake = async {
+        if tls.reality.as_ref().is_some_and(|r| r.enabled)
+            || tls.utls.as_ref().is_some_and(|u| u.enabled)
+        {
+            let roots = custom_roots(tls)?;
+            let client = client_cert(tls)?;
+            crate::tls13::dial_tls13(stream, tls, server, &roots, client.as_ref()).await
+        } else {
+            rustls_wrap(stream, tls, server).await
+        }
+    };
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, handshake)
+            .await
+            .map_err(|_| msg("tls: handshake timeout"))?,
+        None => handshake.await,
+    }
+}
+
+fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
+    if tls.fragment || tls.record_fragment {
+        let delay = if tls.fragment_fallback_delay.is_empty() {
+            std::time::Duration::from_millis(500) // C.TLSFragmentFallbackDelay
+        } else {
+            option::parse_duration(&tls.fragment_fallback_delay)
+                .unwrap_or(std::time::Duration::from_millis(500))
+        };
+        Box::pin(FragmentStream {
+            inner: stream,
+            split_packet: tls.fragment,
+            split_record: tls.record_fragment,
+            delay,
+            done: false,
+            pending: Vec::new(),
+            pending_pos: 0,
+            sleep: None,
+        })
+    } else {
+        stream
+    }
+}
+
+/// common/tlsfragment: split the first ClientHello inside the SNI
+/// labels, either as separate TCP writes with fallback delay
+/// (fragment) or as multiple TLS records (record_fragment).
+struct FragmentStream {
+    inner: BoxStream,
+    split_packet: bool,
+    split_record: bool,
+    delay: std::time::Duration,
+    done: bool,
+    pending: Vec<Vec<u8>>,
+    pending_pos: usize,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+fn sni_split_points(hello: &[u8]) -> Option<Vec<usize>> {
+    // Locate SNI extension value in the ClientHello record.
+    if hello.len() < 5 || hello[0] != 22 {
+        return None;
+    }
+    let record_len = u16::from_be_bytes([hello[3], hello[4]]) as usize;
+    let record = hello.get(5..5 + record_len)?;
+    if record.first() != Some(&1) {
+        return None;
+    }
+    let mut pos = 4 + 2 + 32;
+    let sid_len = *record.get(pos)? as usize;
+    pos += 1 + sid_len;
+    let cipher_len = u16::from_be_bytes([*record.get(pos)?, *record.get(pos + 1)?]) as usize;
+    pos += 2 + cipher_len;
+    let comp_len = *record.get(pos)? as usize;
+    pos += 1 + comp_len;
+    let ext_len = u16::from_be_bytes([*record.get(pos)?, *record.get(pos + 1)?]) as usize;
+    pos += 2;
+    let ext_end = pos + ext_len;
+    while pos + 4 <= ext_end && pos + 4 <= record.len() {
+        let ext_type = u16::from_be_bytes([record[pos], record[pos + 1]]);
+        let data_len = u16::from_be_bytes([record[pos + 2], record[pos + 3]]) as usize;
+        if ext_type == 0 {
+            // server_name list: u16 len, type u8, u16 len, name
+            let name_start = pos + 4 + 2 + 1 + 2;
+            let name_len =
+                u16::from_be_bytes([*record.get(pos + 4 + 3)?, *record.get(pos + 4 + 4)?]) as usize;
+            let name = record.get(name_start..name_start + name_len)?;
+            let name_str = std::str::from_utf8(name).ok()?;
+            let mut splits = Vec::new();
+            let mut index = 5 + name_start;
+            for label in name_str.split('.') {
+                let at = if label.is_empty() {
+                    0
+                } else {
+                    (crate::tls13::rand_bytes(1)[0] as usize) % label.len()
+                };
+                splits.push(index + at);
+                index += label.len() + 1;
+            }
+            return Some(splits);
+        }
+        pos += 4 + data_len;
+    }
+    None
+}
+
+impl FragmentStream {
+    fn fragment_hello(&self, buf: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let splits = sni_split_points(buf)?;
+        if splits.is_empty() {
+            return None;
+        }
+        let record_len = 5 + u16::from_be_bytes([buf[3], buf[4]]) as usize;
+        let mut chunks = Vec::new();
+        if self.split_record {
+            let mut prev = 5usize;
+            for (i, split) in splits.iter().enumerate() {
+                let end = if i + 1 == splits.len() {
+                    record_len
+                } else {
+                    splits[i + 1]
+                };
+                let _ = split;
+                let fragment = &buf[prev..end];
+                let mut chunk = vec![buf[0], buf[1], buf[2]];
+                chunk.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
+                chunk.extend_from_slice(fragment);
+                chunks.push(chunk);
+                prev = end;
+            }
+            if buf.len() > record_len {
+                chunks.push(buf[record_len..].to_vec());
+            }
+        } else {
+            let mut prev = 0usize;
+            for split in &splits {
+                if *split > prev && *split < buf.len() {
+                    chunks.push(buf[prev..*split].to_vec());
+                    prev = *split;
+                }
+            }
+            chunks.push(buf[prev..].to_vec());
+        }
+        Some(chunks)
+    }
+}
+
+impl AsyncRead for FragmentStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for FragmentStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.done && self.pending.is_empty() {
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+        if !self.done {
+            self.done = true;
+            match self.fragment_hello(buf) {
+                Some(chunks) => {
+                    self.pending = chunks;
+                    self.pending_pos = 0;
+                }
+                None => return Pin::new(&mut self.inner).poll_write(cx, buf),
+            }
+            // Report the full buffer consumed; chunks drain below
+            // across subsequent poll_write/poll_flush calls. To keep
+            // ordering, drain synchronously via poll loop here.
+            let total = buf.len();
+            match self.drain_pending(cx) {
+                Poll::Ready(Ok(())) => return Poll::Ready(Ok(total)),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    // Chunks remain queued; still report consumed so
+                    // the TLS stack proceeds to read, flush drains.
+                    return Poll::Ready(Ok(total));
+                }
+            }
+        }
+        match self.drain_pending(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_write(cx, buf),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Ready(Ok(buf.len())),
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.drain_pending(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_flush(cx),
+            other => other,
+        }
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl FragmentStream {
+    fn drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        while !self.pending.is_empty() {
+            if self.split_packet {
+                if let Some(sleep) = &mut self.sleep {
+                    match sleep.as_mut().poll(cx) {
+                        Poll::Ready(()) => self.sleep = None,
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+            }
+            let chunk = self.pending[0].clone();
+            match Pin::new(&mut self.inner).poll_write(cx, &chunk[self.pending_pos..]) {
+                Poll::Ready(Ok(n)) => {
+                    self.pending_pos += n;
+                    if self.pending_pos >= chunk.len() {
+                        self.pending.remove(0);
+                        self.pending_pos = 0;
+                        if self.split_packet && !self.pending.is_empty() {
+                            self.sleep = Some(Box::pin(tokio::time::sleep(self.delay)));
+                        }
+                    }
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+// ---- rustls path ----
+
+#[derive(Debug)]
+enum VerifierMode {
+    Insecure,
+    Pinning {
+        cert_pins: Vec<Vec<u8>>,
+        spki_pins: Vec<Vec<u8>>,
+    },
+    Roots {
+        roots_der: Vec<Vec<u8>>,
+        verify_name: String,
+    },
+}
+
+#[derive(Debug)]
+struct TlsVerifier {
+    mode: VerifierMode,
+}
+
+impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
+    fn verify_server_cert(
+        &self,
+        ee: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let mut certs = vec![ee.as_ref().to_vec()];
+        certs.extend(intermediates.iter().map(|c| c.as_ref().to_vec()));
+        let result = match &self.mode {
+            VerifierMode::Insecure => Ok(()),
+            VerifierMode::Pinning {
+                cert_pins,
+                spki_pins,
+            } => crate::tls13::verify_pinned(cert_pins, spki_pins, &certs),
+            VerifierMode::Roots {
+                roots_der,
+                verify_name,
+            } => {
+                let fake = TlsOptions {
+                    server_name: Some(verify_name.clone()),
+                    ..Default::default()
+                };
+                crate::tls13::verify_chain(&fake, verify_name, &certs, roots_der)
+            }
+        };
+        result
+            .map(|_| rustls::client::danger::ServerCertVerified::assertion())
+            .map_err(|e| rustls::Error::General(e.to_string()))
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        if matches!(self.mode, VerifierMode::Insecure) {
+            return Ok(rustls::client::danger::HandshakeSignatureValid::assertion());
+        }
+        verify_signature_with_webpki(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        if matches!(self.mode, VerifierMode::Insecure) {
+            return Ok(rustls::client::danger::HandshakeSignatureValid::assertion());
+        }
+        verify_signature_with_webpki(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn verify_signature_with_webpki(
+    message: &[u8],
+    cert: &rustls::pki_types::CertificateDer<'_>,
+    dss: &rustls::DigitallySignedStruct,
+) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+    use rustls::SignatureScheme as S;
+    let alg: &dyn rustls::pki_types::SignatureVerificationAlgorithm = match dss.scheme {
+        S::ECDSA_NISTP256_SHA256 => webpki::ring::ECDSA_P256_SHA256,
+        S::ECDSA_NISTP384_SHA384 => webpki::ring::ECDSA_P384_SHA384,
+        S::RSA_PSS_SHA256 => webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        S::RSA_PSS_SHA384 => webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        S::RSA_PSS_SHA512 => webpki::ring::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+        S::RSA_PKCS1_SHA256 => webpki::ring::RSA_PKCS1_2048_8192_SHA256,
+        S::RSA_PKCS1_SHA384 => webpki::ring::RSA_PKCS1_2048_8192_SHA384,
+        S::RSA_PKCS1_SHA512 => webpki::ring::RSA_PKCS1_2048_8192_SHA512,
+        S::ED25519 => webpki::ring::ED25519,
+        other => {
+            return Err(rustls::Error::General(format!(
+                "unsupported signature scheme {other:?}"
+            )))
+        }
+    };
+    let ee =
+        webpki::EndEntityCert::try_from(cert).map_err(|e| rustls::Error::General(e.to_string()))?;
+    ee.verify_signature(alg, message, dss.signature())
+        .map(|_| rustls::client::danger::HandshakeSignatureValid::assertion())
+        .map_err(|e| rustls::Error::General(e.to_string()))
+}
 
 pub fn tls_client_config(
     tls: &TlsOptions,
-    versions: &[&'static rustls::SupportedProtocolVersion],
+    server: &str,
+    force_versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
 ) -> Result<rustls::ClientConfig, CoreError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(versions)
+    if tls.reality.as_ref().is_some_and(|r| r.enabled) {
+        return Err(msg(
+            "tls reality: not supported over QUIC/rustls path (TCP uTLS path only)",
+        ));
+    }
+    check_ech(tls)?;
+    let mut provider = rustls::crypto::ring::default_provider();
+    if !tls.cipher_suites.is_empty() {
+        // Go cipher_suites names (tls.CipherSuites()); TLS 1.3
+        // suites are always enabled in Go and rustls.
+        let mut suites: Vec<rustls::SupportedCipherSuite> = provider
+            .cipher_suites
+            .iter()
+            .filter(|s| matches!(s, rustls::SupportedCipherSuite::Tls13(_)))
+            .copied()
+            .collect();
+        for name in &tls.cipher_suites {
+            let suite = match name.as_str() {
+                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => {
+                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                }
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => {
+                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                }
+                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => {
+                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                }
+                "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => {
+                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                }
+                "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => {
+                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                }
+                "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => {
+                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                }
+                other => return Err(msg(format!("tls: unknown cipher_suite: {other}"))),
+            };
+            if !suites.contains(&suite) {
+                suites.push(suite);
+            }
+        }
+        provider.cipher_suites = suites;
+    }
+    if !tls.curve_preferences.is_empty() {
+        let mut groups = Vec::new();
+        let mut unsupported = Vec::new();
+        for curve in &tls.curve_preferences {
+            match curve.to_ascii_uppercase().as_str() {
+                "X25519" => groups.push(rustls::crypto::ring::kx_group::X25519),
+                "P256" => groups.push(rustls::crypto::ring::kx_group::SECP256R1),
+                "P384" => groups.push(rustls::crypto::ring::kx_group::SECP384R1),
+                other => unsupported.push(other.to_string()),
+            }
+        }
+        if !unsupported.is_empty() {
+            return Err(msg(format!(
+                "tls: curve_preferences unimplemented: {}",
+                unsupported.join(", ")
+            )));
+        }
+        provider.kx_groups = groups;
+    }
+    let versions: Vec<&'static rustls::SupportedProtocolVersion> = match force_versions {
+        Some(v) => v.to_vec(),
+        None => {
+            for (field, value) in [
+                ("min_version", &tls.min_version),
+                ("max_version", &tls.max_version),
+            ] {
+                if value == "1.0" || value == "1.1" {
+                    return Err(msg(format!(
+                        "tls: {field} {value} unimplemented (rustls minimum is TLS 1.2)"
+                    )));
+                }
+            }
+            match (tls.min_version.as_str(), tls.max_version.as_str()) {
+                ("1.3", _) | (_, "1.3") if tls.min_version == "1.3" => {
+                    vec![&rustls::version::TLS13]
+                }
+                (_, "1.2") => vec![&rustls::version::TLS12],
+                _ => rustls::DEFAULT_VERSIONS.to_vec(),
+            }
+        }
+    };
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&versions)
         .map_err(|e| msg(format!("tls config: {e}")))?;
-    let mut config = if tls.insecure {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
-            .with_no_client_auth()
+    let cert_pins = crate::tls13::decode_pins(&tls.certificate_sha256)?;
+    let spki_pins = crate::tls13::decode_pins(&tls.certificate_public_key_sha256)?;
+    let verify_name = tls
+        .server_name
+        .clone()
+        .unwrap_or_else(|| server.to_string());
+    let mode = if tls.insecure {
+        VerifierMode::Insecure
+    } else if !cert_pins.is_empty() || !spki_pins.is_empty() {
+        VerifierMode::Pinning {
+            cert_pins,
+            spki_pins,
+        }
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        builder.with_root_certificates(roots).with_no_client_auth()
+        VerifierMode::Roots {
+            roots_der: custom_roots(tls)?,
+            verify_name,
+        }
+    };
+    let builder = builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TlsVerifier { mode }));
+    let mut config = match client_cert(tls)? {
+        Some((chain, key_der)) => {
+            let certs = chain
+                .into_iter()
+                .map(rustls::pki_types::CertificateDer::from)
+                .collect();
+            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key_der.into());
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| msg(format!("tls: parse client x509 key pair: {e}")))?
+        }
+        None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = tls.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
     Ok(config)
@@ -67,12 +706,10 @@ fn tls_server_name(
     tls: &TlsOptions,
     server: &str,
 ) -> Result<rustls::pki_types::ServerName<'static>, CoreError> {
-    // disable_sni: IP ServerName makes rustls omit SNI; verification then
-    // needs insecure (official Go can verify against server_name instead).
+    // disable_sni: IP ServerName makes rustls omit SNI; verification
+    // still runs against server_name in TlsVerifier (official
+    // InsecureServerNameToVerify).
     let name_str = if tls.disable_sni {
-        if !tls.insecure {
-            return Err(msg("tls disable_sni without insecure is unimplemented"));
-        }
         "127.0.0.1".to_string()
     } else {
         tls.server_name
@@ -84,13 +721,12 @@ fn tls_server_name(
         .to_owned())
 }
 
-/// common/tls client: server_name defaults to the server address.
-pub async fn tls_wrap(
+async fn rustls_wrap(
     stream: BoxStream,
     tls: &TlsOptions,
     server: &str,
 ) -> Result<BoxStream, CoreError> {
-    let config = tls_client_config(tls, rustls::DEFAULT_VERSIONS)?;
+    let config = tls_client_config(tls, server, None)?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let name = tls_server_name(tls, server)?;
     let tls_stream = connector
@@ -101,9 +737,8 @@ pub async fn tls_wrap(
 }
 
 /// TLS handshake only, returning the raw underlying stream
-/// (sing-shadowtls client.go v1/v2: handshake func result discarded,
-/// data plane is the raw conn / record layer). Buffered plaintext
-/// beyond the handshake is dropped, as in official.
+/// (sing-shadowtls client.go v1/v2). Buffered plaintext beyond the
+/// handshake is dropped, as in official.
 pub async fn tls_handshake_raw<S>(
     stream: S,
     tls: &TlsOptions,
@@ -118,7 +753,7 @@ where
     } else {
         rustls::DEFAULT_VERSIONS
     };
-    let config = tls_client_config(tls, versions)?;
+    let config = tls_client_config(tls, server, Some(versions))?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let name = tls_server_name(tls, server)?;
     let tls_stream = connector
@@ -158,7 +793,6 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
-    #[allow(deprecated)]
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms

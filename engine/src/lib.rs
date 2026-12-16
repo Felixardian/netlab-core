@@ -48,6 +48,9 @@ pub struct Engine {
     rr: AtomicUsize,
     pub(crate) dns_state: dns::DnsState,
     anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
+    mux_clients: Mutex<HashMap<String, Arc<transport::mux::MuxClient>>>,
+    vless_encryption:
+        Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessEncryption>>>>,
     ssh_clients: Mutex<HashMap<String, Arc<ssh::SshClient>>>,
     pub(crate) quic_clients: Mutex<HashMap<String, Arc<quic::QuicCache>>>,
     /// Provider-injected nodes by full tag (`<provider>/<node>`).
@@ -108,6 +111,8 @@ impl Engine {
             rr: AtomicUsize::new(0),
             dns_state: dns::DnsState::new(),
             anytls_clients: Mutex::new(HashMap::new()),
+            mux_clients: Mutex::new(HashMap::new()),
+            vless_encryption: Mutex::new(HashMap::new()),
             ssh_clients: Mutex::new(HashMap::new()),
             quic_clients: Mutex::new(HashMap::new()),
             dynamic: Mutex::new(HashMap::new()),
@@ -484,6 +489,51 @@ impl Engine {
             self.check_network(tag, "tcp")?;
             return self.dial_endpoint(tag, target).await;
         }
+        // Multiplex (common/mux): dial through a mux session whose
+        // underlying connection is this same outbound dialing the
+        // mux destination. The session dial is marked in meta so it
+        // does not recurse into multiplex.
+        if target.meta.protocol.as_deref() != Some("mux-session") {
+            let multiplex = match self.kind_clone(tag) {
+                Some(OutboundKind::Shadowsocks { multiplex, .. })
+                | Some(OutboundKind::Vless { multiplex, .. })
+                | Some(OutboundKind::Vmess { multiplex, .. })
+                | Some(OutboundKind::Trojan { multiplex, .. }) => multiplex,
+                _ => None,
+            };
+            if let Some(multiplex) = multiplex.filter(|m| m.enabled) {
+                let client = {
+                    let mut clients = self.mux_clients.lock().unwrap();
+                    clients
+                        .entry(tag.to_string())
+                        .or_insert_with(|| {
+                            Arc::new(transport::mux::MuxClient::new(multiplex.clone()))
+                        })
+                        .clone()
+                };
+                let engine = self.clone();
+                let tag_owned = tag.to_string();
+                let inbound = target.inbound.clone();
+                return client
+                    .dial(target, move || {
+                        let engine = engine.clone();
+                        let tag_owned = tag_owned.clone();
+                        let inbound = inbound.clone();
+                        async move {
+                            let mut mux_target = Target {
+                                host: transport::mux::MUX_DESTINATION_HOST.to_string(),
+                                port: transport::mux::MUX_DESTINATION_PORT,
+                                network: "tcp".into(),
+                                inbound,
+                                meta: Default::default(),
+                            };
+                            mux_target.meta.protocol = Some("mux-session".to_string());
+                            Box::pin(engine.dial_leaf(&tag_owned, &mux_target, depth + 1)).await
+                        }
+                    })
+                    .await;
+            }
+        }
         match self.kind_clone(tag) {
             Some(OutboundKind::Direct {
                 detour,
@@ -556,6 +606,7 @@ impl Engine {
                 password,
                 detour,
                 domain_resolver,
+                ..
             }) => {
                 let stream = self
                     .connect_server(
@@ -574,6 +625,7 @@ impl Engine {
                 server_port,
                 uuid,
                 flow,
+                encryption,
                 tls,
                 transport,
                 detour,
@@ -581,22 +633,21 @@ impl Engine {
                 ..
             }) => {
                 let stream = self
-                    .connect_server(
+                    .dial_transport_stream(
                         &server,
                         server_port,
                         detour.as_deref(),
                         domain_resolver.as_ref(),
+                        tls.as_ref(),
+                        transport.as_ref(),
                         target,
                         depth,
                     )
                     .await?;
-                let stream = transport::stream::wrap_tls_transport(
-                    stream,
-                    tls.as_ref(),
-                    transport.as_ref(),
-                    &server,
-                )
-                .await?;
+                let stream = match self.vless_encryption_client(tag, encryption.as_deref())? {
+                    Some(client) => client.handshake(stream).await?,
+                    None => stream,
+                };
                 protocol::vless_dial(stream, &uuid, flow.as_deref(), target).await
             }
             Some(OutboundKind::Vmess {
@@ -614,23 +665,18 @@ impl Engine {
                 ..
             }) => {
                 let stream = self
-                    .connect_server(
+                    .dial_transport_stream(
                         &server,
                         server_port,
                         detour.as_deref(),
                         domain_resolver.as_ref(),
+                        tls.as_ref(),
+                        transport.as_ref(),
                         target,
                         depth,
                     )
                     .await?;
                 let tls_enabled = tls.as_ref().is_some_and(|t| t.enabled);
-                let stream = transport::stream::wrap_tls_transport(
-                    stream,
-                    tls.as_ref(),
-                    transport.as_ref(),
-                    &server,
-                )
-                .await?;
                 vmess::vmess_dial(
                     stream,
                     &vmess::VmessParams {
@@ -653,24 +699,20 @@ impl Engine {
                 transport,
                 detour,
                 domain_resolver,
+                ..
             }) => {
                 let stream = self
-                    .connect_server(
+                    .dial_transport_stream(
                         &server,
                         server_port,
                         detour.as_deref(),
                         domain_resolver.as_ref(),
+                        tls.as_ref(),
+                        transport.as_ref(),
                         target,
                         depth,
                     )
                     .await?;
-                let stream = transport::stream::wrap_tls_transport(
-                    stream,
-                    tls.as_ref(),
-                    transport.as_ref(),
-                    &server,
-                )
-                .await?;
                 protocol::trojan_dial(stream, &password, target).await
             }
             Some(OutboundKind::AnyTls {
@@ -917,6 +959,25 @@ impl Engine {
         }
     }
 
+    fn vless_encryption_client(
+        &self,
+        tag: &str,
+        encryption: Option<&str>,
+    ) -> Result<Option<Arc<proto::outbound::encryption::VlessEncryption>>, CoreError> {
+        let mut cache = self.vless_encryption.lock().unwrap();
+        if let Some(client) = cache.get(tag) {
+            return Ok(client.clone());
+        }
+        let client = match encryption {
+            Some(value) => {
+                proto::outbound::encryption::VlessEncryption::parse(value)?.map(Arc::new)
+            }
+            None => None,
+        };
+        cache.insert(tag.to_string(), client.clone());
+        Ok(client)
+    }
+
     pub(crate) fn quic_cache(&self, tag: &str) -> Arc<quic::QuicCache> {
         self.quic_clients
             .lock()
@@ -924,6 +985,105 @@ impl Engine {
             .entry(tag.to_string())
             .or_insert_with(|| Arc::new(quic::QuicCache::new()))
             .clone()
+    }
+
+    /// Dial the proxy server and layer tls + v2ray transport
+    /// (official outbound constructors). QUIC transport dials UDP
+    /// directly; xhttp packet-up/stream-up redial per request.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn dial_transport_stream(
+        self: &Arc<Self>,
+        server: &str,
+        server_port: u16,
+        detour: Option<&str>,
+        domain_resolver: Option<&option::DomainResolver>,
+        tls: Option<&option::TlsOptions>,
+        transport: Option<&option::Transport>,
+        target: &Target,
+        depth: usize,
+    ) -> Result<BoxStream, CoreError> {
+        match transport {
+            Some(option::Transport::Quic) => {
+                if detour.is_some() {
+                    return Err(msg(
+                        "quic transport: detour unimplemented (direct UDP dial only)",
+                    ));
+                }
+                let resolver =
+                    domain_resolver.or(self.options.route.default_domain_resolver.as_ref());
+                let ips = self
+                    .resolve_domain(
+                        server,
+                        resolver.map(|r| r.server.as_str()),
+                        resolver.and_then(|r| r.strategy.as_deref()),
+                        &target.inbound,
+                        true,
+                    )
+                    .await?;
+                let ip = ips
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| msg("quic transport: server did not resolve"))?;
+                transport::stream::quic_transport_dial(
+                    std::net::SocketAddr::new(ip, server_port),
+                    tls,
+                    server,
+                )
+                .await
+            }
+            Some(option::Transport::XHttp(options))
+                if !matches!(options.mode.as_str(), "stream-one") =>
+            {
+                let reality = tls
+                    .and_then(|t| t.reality.as_ref())
+                    .is_some_and(|r| r.enabled);
+                let engine = self.clone();
+                let server_owned = server.to_string();
+                let detour_owned = detour.map(str::to_string);
+                let resolver_owned = domain_resolver.cloned();
+                let tls_owned = tls.cloned();
+                let target_owned = target.clone();
+                transport::xhttp::xhttp_dial(options, server, reality, move || {
+                    let engine = engine.clone();
+                    let server_owned = server_owned.clone();
+                    let detour_owned = detour_owned.clone();
+                    let resolver_owned = resolver_owned.clone();
+                    let tls_owned = tls_owned.clone();
+                    let target_owned = target_owned.clone();
+                    async move {
+                        let stream = engine
+                            .connect_server(
+                                &server_owned,
+                                server_port,
+                                detour_owned.as_deref(),
+                                resolver_owned.as_ref(),
+                                &target_owned,
+                                depth,
+                            )
+                            .await?;
+                        // xhttp here is HTTP/1.1: default ALPN like
+                        // wrap_tls_transport.
+                        let mut tls_owned = tls_owned;
+                        if let Some(t) = tls_owned.as_mut() {
+                            if t.enabled && t.alpn.is_empty() {
+                                t.alpn = vec!["http/1.1".to_string()];
+                            }
+                        }
+                        match tls_owned.as_ref().filter(|t| t.enabled) {
+                            Some(t) => transport::tls::tls_wrap(stream, t, &server_owned).await,
+                            None => Ok(stream),
+                        }
+                    }
+                })
+                .await
+            }
+            _ => {
+                let stream = self
+                    .connect_server(server, server_port, detour, domain_resolver, target, depth)
+                    .await?;
+                transport::stream::wrap_tls_transport(stream, tls, transport, server).await
+            }
+        }
     }
 
     /// Connect to a proxy server: via detour leaf, else resolve the server
@@ -1239,6 +1399,7 @@ impl Engine {
                 password,
                 detour,
                 domain_resolver,
+                ..
             }) => {
                 let codec = proto_udp::SsUdpCodec::new(&method, &password)?;
                 let transport = self
@@ -1260,6 +1421,7 @@ impl Engine {
                 server_port,
                 uuid,
                 flow,
+                encryption,
                 packet_encoding,
                 tls,
                 transport,
@@ -1280,22 +1442,21 @@ impl Engine {
                     meta: Default::default(),
                 };
                 let stream = self
-                    .connect_server(
+                    .dial_transport_stream(
                         &server,
                         server_port,
                         detour.as_deref(),
                         domain_resolver.as_ref(),
+                        tls.as_ref(),
+                        transport.as_ref(),
                         &target,
                         depth,
                     )
                     .await?;
-                let mut stream = transport::stream::wrap_tls_transport(
-                    stream,
-                    tls.as_ref(),
-                    transport.as_ref(),
-                    &server,
-                )
-                .await?;
+                let mut stream = match self.vless_encryption_client(tag, encryption.as_deref())? {
+                    Some(client) => client.handshake(stream).await?,
+                    None => stream,
+                };
                 // protocol/vless/outbound.go: absent = xudp.
                 match packet_encoding.as_deref() {
                     None | Some("xudp") => {
@@ -1452,6 +1613,7 @@ impl Engine {
                 transport,
                 detour,
                 domain_resolver,
+                ..
             }) => {
                 // protocol/vmess/outbound.go ListenPacket.
                 let target = Target {
@@ -1462,23 +1624,18 @@ impl Engine {
                     meta: Default::default(),
                 };
                 let stream = self
-                    .connect_server(
+                    .dial_transport_stream(
                         &server,
                         server_port,
                         detour.as_deref(),
                         domain_resolver.as_ref(),
+                        tls.as_ref(),
+                        transport.as_ref(),
                         &target,
                         depth,
                     )
                     .await?;
                 let tls_enabled = tls.as_ref().is_some_and(|t| t.enabled);
-                let stream = transport::stream::wrap_tls_transport(
-                    stream,
-                    tls.as_ref(),
-                    transport.as_ref(),
-                    &server,
-                )
-                .await?;
                 let params = vmess::VmessParams {
                     uuid,
                     security,
@@ -1555,6 +1712,7 @@ impl Engine {
                 transport,
                 detour,
                 domain_resolver,
+                ..
             }) => {
                 // protocol/trojan/outbound.go ListenPacket +
                 // transport/trojan/protocol.go ClientHandshakePacket:
@@ -1568,22 +1726,17 @@ impl Engine {
                     meta: Default::default(),
                 };
                 let stream = self
-                    .connect_server(
+                    .dial_transport_stream(
                         &server,
                         server_port,
                         detour.as_deref(),
                         domain_resolver.as_ref(),
+                        tls.as_ref(),
+                        transport.as_ref(),
                         &target,
                         depth,
                     )
                     .await?;
-                let stream = transport::stream::wrap_tls_transport(
-                    stream,
-                    tls.as_ref(),
-                    transport.as_ref(),
-                    &server,
-                )
-                .await?;
                 let mut header = protocol::trojan_key_hex(&password).into_bytes();
                 header.extend_from_slice(b"\r\n");
                 header.push(0x03); // CommandUDP

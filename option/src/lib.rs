@@ -138,14 +138,77 @@ pub struct Options {
     pub dns: DnsOptions,
 }
 
-/// SBR/reF1nd extension: `option/provider.go`.
+/// OutboundTLSOptions (option/tls.go), all fields modeled.
 #[derive(Debug, Clone, Default)]
 pub struct TlsOptions {
     pub enabled: bool,
+    pub engine: String,
+    pub disable_sni: bool,
     pub server_name: Option<String>,
     pub insecure: bool,
     pub alpn: Vec<String>,
-    pub disable_sni: bool,
+    pub min_version: String,
+    pub max_version: String,
+    pub cipher_suites: Vec<String>,
+    pub curve_preferences: Vec<String>,
+    pub certificate: Vec<String>,
+    pub certificate_path: String,
+    /// Base64 (badoption.Listable[[]byte]) pins, decoded at dial time.
+    pub certificate_sha256: Vec<String>,
+    pub certificate_public_key_sha256: Vec<String>,
+    pub client_certificate: Vec<String>,
+    pub client_certificate_path: String,
+    pub client_key: Vec<String>,
+    pub client_key_path: String,
+    pub fragment: bool,
+    pub fragment_fallback_delay: String,
+    pub record_fragment: bool,
+    pub spoof: String,
+    pub spoof_method: String,
+    pub kernel_tx: bool,
+    pub kernel_rx: bool,
+    pub handshake_timeout: String,
+    pub ech: Option<EchOptions>,
+    pub utls: Option<UtlsOptions>,
+    pub reality: Option<RealityOptions>,
+}
+
+/// OutboundECHOptions (option/tls.go).
+#[derive(Debug, Clone, Default)]
+pub struct EchOptions {
+    pub enabled: bool,
+    pub config: Vec<String>,
+    pub config_path: String,
+    pub query_server_name: String,
+}
+
+/// OutboundUTLSOptions (option/tls.go); fingerprint enum there.
+#[derive(Debug, Clone, Default)]
+pub struct UtlsOptions {
+    pub enabled: bool,
+    pub fingerprint: String,
+}
+
+/// OutboundRealityOptions (option/tls.go).
+#[derive(Debug, Clone, Default)]
+pub struct RealityOptions {
+    pub enabled: bool,
+    pub public_key: String,
+    pub short_id: String,
+}
+
+/// OutboundMultiplexOptions (option/multiplex.go).
+#[derive(Debug, Clone, Default)]
+pub struct MultiplexOptions {
+    pub enabled: bool,
+    pub protocol: String,
+    pub max_connections: i64,
+    pub min_streams: i64,
+    pub max_streams: i64,
+    pub padding: bool,
+    pub brutal_enabled: bool,
+    pub brutal_up_mbps: i64,
+    pub brutal_down_mbps: i64,
 }
 
 /// QUICOptions (option/http.go, embedding HTTP2Options): flattened into
@@ -162,12 +225,61 @@ pub struct QuicOptions {
     pub disable_path_mtu_discovery: bool,
 }
 
+/// V2RayTransportOptions (option/v2ray_transport.go; xhttp is an
+/// SBR extension, option/v2rayxhttp.go in the SBR branch).
 #[derive(Debug, Clone)]
 pub enum Transport {
     WebSocket {
         path: Option<String>,
         headers: Vec<(String, String)>,
+        max_early_data: u32,
+        early_data_header_name: String,
     },
+    Http {
+        host: Vec<String>,
+        path: String,
+        method: String,
+        headers: Vec<(String, String)>,
+        idle_timeout: String,
+        ping_timeout: String,
+    },
+    Quic,
+    Grpc {
+        service_name: String,
+        idle_timeout: String,
+        ping_timeout: String,
+        permit_without_stream: bool,
+    },
+    HttpUpgrade {
+        host: String,
+        path: String,
+        headers: Vec<(String, String)>,
+    },
+    XHttp(Box<XHttpOptions>),
+}
+
+/// SBR V2RayXHTTPOptions subset carried through; fields outside the
+/// implemented subset are rejected at parse time listing all of them.
+#[derive(Debug, Clone, Default)]
+pub struct XHttpOptions {
+    pub host: Vec<String>,
+    pub path: String,
+    pub mode: String,
+    pub headers: Vec<(String, String)>,
+    pub x_padding_bytes: (i64, i64),
+    pub uplink_http_method: String,
+    pub session_placement: String,
+    pub session_key: String,
+    pub seq_placement: String,
+    pub seq_key: String,
+    pub uplink_data_placement: String,
+    pub uplink_data_key: String,
+    pub uplink_chunk_size: (i64, i64),
+    pub no_grpc_header: bool,
+    pub no_sse_header: bool,
+    pub sc_max_each_post_bytes: (i64, i64),
+    pub sc_min_posts_interval_ms: (i64, i64),
+    pub user_agent: String,
 }
 
 pub fn parse(input: &str) -> Result<Options, ConfigError> {
@@ -566,7 +678,7 @@ pub(crate) fn collect_unimpl(
     what: &str,
     extra: &[&str],
 ) -> Result<(), ConfigError> {
-    let mut bad: Vec<&str> = DIALER_UNIMPL
+    let bad: Vec<&str> = DIALER_UNIMPL
         .iter()
         .chain(extra)
         .copied()
@@ -578,14 +690,6 @@ pub(crate) fn collect_unimpl(
                 })
         })
         .collect();
-    if obj
-        .get("multiplex")
-        .and_then(|m| m.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        bad.push("multiplex");
-    }
     if bad.is_empty() {
         Ok(())
     } else {
@@ -607,7 +711,14 @@ pub(crate) fn server_of(
     ))
 }
 
-/// OutboundTLSOptions (option/tls.go); utls/reality/ech/pinning unimplemented.
+/// OutboundTLSOptions (option/tls.go): every field modeled.
+/// Validation mirrors common/tls client constructors: unknown
+/// engine/fingerprint/spoof_method/curve/version rejected, reality
+/// requires utls and forbids disable_sni/spoof, ech conflicts with
+/// reality, pinning conflicts with certificate roots, client
+/// certificate/key must come together. Runtime-unimplemented items
+/// (ech data plane, spoof, kernel_tx/rx, non-go engine) error at
+/// dial time in the transport layer, listing all of them.
 pub(crate) fn parse_tls(
     obj: &Map<String, Value>,
     what: &str,
@@ -651,63 +762,256 @@ pub(crate) fn parse_tls(
         ],
         "tls",
     )?;
-    let mut bad = Vec::new();
-    for k in [
-        "engine",
-        "min_version",
-        "max_version",
-        "cipher_suites",
-        "curve_preferences",
-        "certificate",
-        "certificate_path",
-        "certificate_sha256",
-        "certificate_public_key_sha256",
-        "client_certificate",
-        "client_certificate_path",
-        "client_key",
-        "client_key_path",
-        "fragment",
-        "fragment_fallback_delay",
-        "record_fragment",
-        "spoof",
-        "spoof_method",
-        "kernel_tx",
-        "kernel_rx",
-        "handshake_timeout",
-    ] {
-        if tls
-            .get(k)
-            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
-        {
-            bad.push(k);
-        }
-    }
-    for k in ["ech", "utls", "reality"] {
-        if tls
-            .get(k)
-            .and_then(|v| v.get("enabled"))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            bad.push(k);
-        }
-    }
-    if !bad.is_empty() {
-        return Err(invalid(format!(
-            "{what} tls: unimplemented fields: {}",
-            bad.join(", ")
-        )));
-    }
-    Ok(Some(TlsOptions {
+    let mut out = TlsOptions {
         enabled: get_bool(tls, "enabled"),
+        engine: get_str(tls, "engine").unwrap_or_default(),
+        disable_sni: get_bool(tls, "disable_sni"),
         server_name: get_str(tls, "server_name"),
         insecure: get_bool(tls, "insecure"),
         alpn: get_str_list(tls, "alpn"),
-        disable_sni: get_bool(tls, "disable_sni"),
-    }))
+        min_version: get_str(tls, "min_version").unwrap_or_default(),
+        max_version: get_str(tls, "max_version").unwrap_or_default(),
+        cipher_suites: get_str_list(tls, "cipher_suites"),
+        curve_preferences: get_str_list(tls, "curve_preferences"),
+        certificate: get_str_list(tls, "certificate"),
+        certificate_path: get_str(tls, "certificate_path").unwrap_or_default(),
+        certificate_sha256: get_str_list(tls, "certificate_sha256"),
+        certificate_public_key_sha256: get_str_list(tls, "certificate_public_key_sha256"),
+        client_certificate: get_str_list(tls, "client_certificate"),
+        client_certificate_path: get_str(tls, "client_certificate_path").unwrap_or_default(),
+        client_key: get_str_list(tls, "client_key"),
+        client_key_path: get_str(tls, "client_key_path").unwrap_or_default(),
+        fragment: get_bool(tls, "fragment"),
+        fragment_fallback_delay: get_str(tls, "fragment_fallback_delay").unwrap_or_default(),
+        record_fragment: get_bool(tls, "record_fragment"),
+        spoof: get_str(tls, "spoof").unwrap_or_default(),
+        spoof_method: get_str(tls, "spoof_method").unwrap_or_default(),
+        kernel_tx: get_bool(tls, "kernel_tx"),
+        kernel_rx: get_bool(tls, "kernel_rx"),
+        handshake_timeout: get_str(tls, "handshake_timeout").unwrap_or_default(),
+        ech: None,
+        utls: None,
+        reality: None,
+    };
+    if !["", "go", "apple", "windows"].contains(&out.engine.as_str()) {
+        return Err(invalid(format!(
+            "{what} tls: unknown engine: {}",
+            out.engine
+        )));
+    }
+    for (field, value) in [
+        ("min_version", &out.min_version),
+        ("max_version", &out.max_version),
+    ] {
+        if !["", "1.0", "1.1", "1.2", "1.3"].contains(&value.as_str()) {
+            return Err(invalid(format!(
+                "{what} tls: parse {field}: unknown TLS version: {value}"
+            )));
+        }
+    }
+    for curve in &out.curve_preferences {
+        if !["P256", "P384", "P521", "X25519", "X25519MLKEM768"]
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(curve))
+        {
+            return Err(invalid(format!("{what} tls: unknown curve name: {curve}")));
+        }
+    }
+    if !out.spoof_method.is_empty()
+        && ![
+            "wrong-sequence",
+            "wrong-checksum",
+            "wrong-ack",
+            "wrong-md5",
+            "wrong-timestamp",
+        ]
+        .contains(&out.spoof_method.as_str())
+    {
+        return Err(invalid(format!(
+            "{what} tls: unknown spoof_method: {}",
+            out.spoof_method
+        )));
+    }
+    for field in ["fragment_fallback_delay", "handshake_timeout"] {
+        let value = get_str(tls, field).unwrap_or_default();
+        if !value.is_empty() && parse_duration(&value).is_none() {
+            return Err(invalid(format!("{what} tls: invalid {field}: {value}")));
+        }
+    }
+    // common/tls: pinning conflicts with custom roots.
+    if (!out.certificate_sha256.is_empty() || !out.certificate_public_key_sha256.is_empty())
+        && (!out.certificate.is_empty() || !out.certificate_path.is_empty())
+    {
+        return Err(invalid(format!(
+            "{what} tls: certificate_sha256 or certificate_public_key_sha256 is conflict with certificate or certificate_path"
+        )));
+    }
+    let has_client_cert =
+        !out.client_certificate.is_empty() || !out.client_certificate_path.is_empty();
+    let has_client_key = !out.client_key.is_empty() || !out.client_key_path.is_empty();
+    if has_client_cert != has_client_key {
+        return Err(invalid(format!(
+            "{what} tls: client certificate and client key must be provided together"
+        )));
+    }
+    if let Some(ech) = tls.get("ech") {
+        let ech = obj_of(ech, "tls.ech")?;
+        check_keys(
+            ech,
+            &[
+                "enabled",
+                "config",
+                "config_path",
+                "query_server_name",
+                "pq_signature_schemes_enabled",
+                "dynamic_record_sizing_disabled",
+            ],
+            "tls.ech",
+        )?;
+        out.ech = Some(EchOptions {
+            enabled: get_bool(ech, "enabled"),
+            config: get_str_list(ech, "config"),
+            config_path: get_str(ech, "config_path").unwrap_or_default(),
+            query_server_name: get_str(ech, "query_server_name").unwrap_or_default(),
+        });
+    }
+    if let Some(utls) = tls.get("utls") {
+        let utls = obj_of(utls, "tls.utls")?;
+        check_keys(utls, &["enabled", "fingerprint"], "tls.utls")?;
+        let fingerprint = get_str(utls, "fingerprint").unwrap_or_default();
+        const FINGERPRINTS: &[&str] = &[
+            "",
+            "chrome_psk",
+            "chrome_psk_shuffle",
+            "chrome_padding_psk_shuffle",
+            "chrome_pq",
+            "chrome_pq_psk",
+            "chrome",
+            "firefox",
+            "edge",
+            "safari",
+            "360",
+            "qq",
+            "ios",
+            "android",
+            "random",
+            "randomized",
+        ];
+        if !FINGERPRINTS.contains(&fingerprint.as_str()) {
+            return Err(invalid(format!(
+                "{what} tls: unknown uTLS fingerprint: {fingerprint}"
+            )));
+        }
+        out.utls = Some(UtlsOptions {
+            enabled: get_bool(utls, "enabled"),
+            fingerprint,
+        });
+    }
+    if let Some(reality) = tls.get("reality") {
+        let reality = obj_of(reality, "tls.reality")?;
+        check_keys(
+            reality,
+            &["enabled", "public_key", "short_id"],
+            "tls.reality",
+        )?;
+        out.reality = Some(RealityOptions {
+            enabled: get_bool(reality, "enabled"),
+            public_key: get_str(reality, "public_key").unwrap_or_default(),
+            short_id: get_str(reality, "short_id").unwrap_or_default(),
+        });
+    }
+    let reality_enabled = out.reality.as_ref().is_some_and(|r| r.enabled);
+    let utls_enabled = out.utls.as_ref().is_some_and(|u| u.enabled);
+    let ech_enabled = out.ech.as_ref().is_some_and(|e| e.enabled);
+    if reality_enabled {
+        // common/tls/reality_client.go newRealityClient.
+        if !utls_enabled {
+            return Err(invalid(format!(
+                "{what} tls: uTLS is required by reality client"
+            )));
+        }
+        if !out.spoof.is_empty() || !out.spoof_method.is_empty() {
+            return Err(invalid(format!(
+                "{what} tls: spoof is unsupported in reality"
+            )));
+        }
+        if out.disable_sni {
+            return Err(invalid(format!(
+                "{what} tls: disable_sni is unsupported in reality"
+            )));
+        }
+        if ech_enabled {
+            return Err(invalid(format!("{what} tls: Reality is conflict with ECH")));
+        }
+    }
+    Ok(Some(out))
 }
 
-/// V2RayTransportOptions (option/v2ray_transport.go): ws only for now.
+pub(crate) fn parse_transport_headers(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<Vec<(String, String)>, ConfigError> {
+    let mut headers = Vec::new();
+    if let Some(h) = obj.get("headers") {
+        for (k, val) in obj_of(h, what)? {
+            match val {
+                Value::String(s) => headers.push((k.clone(), s.clone())),
+                Value::Array(a) => {
+                    for item in a {
+                        if let Some(s) = item.as_str() {
+                            headers.push((k.clone(), s.to_string()));
+                        }
+                    }
+                }
+                _ => return Err(invalid(format!("{what} must be strings"))),
+            }
+        }
+    }
+    Ok(headers)
+}
+
+/// XHTTPRange (SBR option/v2rayxhttp.go): integer or "A-B" string.
+pub(crate) fn parse_xhttp_range(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<(i64, i64), ConfigError> {
+    match obj.get(key) {
+        None => Ok((0, 0)),
+        Some(Value::Number(n)) => {
+            let v = n.as_i64().unwrap_or(0);
+            Ok((v, v))
+        }
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            if s.is_empty() {
+                return Ok((0, 0));
+            }
+            let mut parts = s.splitn(2, '-');
+            let from: i64 = parts
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .parse()
+                .map_err(|_| invalid(format!("invalid range: {s}")))?;
+            let to: i64 = match parts.next() {
+                Some(t) => t
+                    .trim()
+                    .parse()
+                    .map_err(|_| invalid(format!("invalid range: {s}")))?,
+                None => from,
+            };
+            if from > to {
+                return Err(invalid(format!("invalid range: {s}")));
+            }
+            Ok((from, to))
+        }
+        Some(_) => Err(invalid(format!("invalid range for {key}"))),
+    }
+}
+
+/// V2RayTransportOptions (option/v2ray_transport.go; xhttp from the
+/// SBR branch option/v2rayxhttp.go). Unknown type errors like
+/// official UnmarshalJSON.
 pub(crate) fn parse_transport(
     obj: &Map<String, Value>,
     what: &str,
@@ -717,7 +1021,7 @@ pub(crate) fn parse_transport(
     };
     let tr = obj_of(tr, "transport")?;
     match get_str(tr, "type").unwrap_or_default().as_str() {
-        "" => Ok(None),
+        "" => Err(invalid(format!("{what} transport: missing transport type"))),
         "ws" => {
             check_keys(
                 tr,
@@ -730,41 +1034,257 @@ pub(crate) fn parse_transport(
                 ],
                 "ws transport",
             )?;
-            if tr
-                .get("max_early_data")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                > 0
-            {
-                return Err(invalid(format!(
-                    "{what} transport: max_early_data unimplemented"
-                )));
-            }
-            let mut headers = Vec::new();
-            if let Some(h) = tr.get("headers") {
-                for (k, val) in obj_of(h, "ws headers")? {
-                    match val {
-                        Value::String(s) => headers.push((k.clone(), s.clone())),
-                        Value::Array(a) => {
-                            for item in a {
-                                if let Some(s) = item.as_str() {
-                                    headers.push((k.clone(), s.to_string()));
-                                }
-                            }
-                        }
-                        _ => return Err(invalid("ws headers must be strings")),
-                    }
-                }
-            }
             Ok(Some(Transport::WebSocket {
                 path: get_str(tr, "path"),
-                headers,
+                headers: parse_transport_headers(tr, "ws headers")?,
+                max_early_data: tr
+                    .get("max_early_data")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32,
+                early_data_header_name: get_str(tr, "early_data_header_name").unwrap_or_default(),
             }))
         }
+        "http" => {
+            check_keys(
+                tr,
+                &[
+                    "type",
+                    "host",
+                    "path",
+                    "method",
+                    "headers",
+                    "idle_timeout",
+                    "ping_timeout",
+                ],
+                "http transport",
+            )?;
+            Ok(Some(Transport::Http {
+                host: get_str_list(tr, "host"),
+                path: get_str(tr, "path").unwrap_or_default(),
+                method: get_str(tr, "method").unwrap_or_default(),
+                headers: parse_transport_headers(tr, "http headers")?,
+                idle_timeout: get_str(tr, "idle_timeout").unwrap_or_default(),
+                ping_timeout: get_str(tr, "ping_timeout").unwrap_or_default(),
+            }))
+        }
+        "quic" => {
+            check_keys(tr, &["type"], "quic transport")?;
+            Ok(Some(Transport::Quic))
+        }
+        "grpc" => {
+            check_keys(
+                tr,
+                &[
+                    "type",
+                    "service_name",
+                    "idle_timeout",
+                    "ping_timeout",
+                    "permit_without_stream",
+                ],
+                "grpc transport",
+            )?;
+            Ok(Some(Transport::Grpc {
+                service_name: get_str(tr, "service_name").unwrap_or_default(),
+                idle_timeout: get_str(tr, "idle_timeout").unwrap_or_default(),
+                ping_timeout: get_str(tr, "ping_timeout").unwrap_or_default(),
+                permit_without_stream: get_bool(tr, "permit_without_stream"),
+            }))
+        }
+        "httpupgrade" => {
+            check_keys(
+                tr,
+                &["type", "host", "path", "headers"],
+                "httpupgrade transport",
+            )?;
+            Ok(Some(Transport::HttpUpgrade {
+                host: get_str(tr, "host").unwrap_or_default(),
+                path: get_str(tr, "path").unwrap_or_default(),
+                headers: parse_transport_headers(tr, "httpupgrade headers")?,
+            }))
+        }
+        "xhttp" => Ok(Some(Transport::XHttp(Box::new(parse_xhttp(tr, what)?)))),
         other => Err(invalid(format!(
-            "{what} transport type {other} unimplemented (only ws)"
+            "{what} transport: unknown transport type: {other}"
         ))),
     }
+}
+
+/// SBR option/v2rayxhttp.go V2RayXHTTPOptions. Implemented subset:
+/// host/path/mode/headers, x_padding_bytes (header placement),
+/// uplink_http_method, session/seq placement path|header|cookie with
+/// keys, uplink_data_placement body|header|cookie, uplink_chunk_size,
+/// no_grpc_header/no_sse_header, sc_max_each_post_bytes,
+/// sc_min_posts_interval_ms, user_agent. Everything else set to a
+/// non-zero value is collected and reported once.
+pub(crate) fn parse_xhttp(
+    tr: &Map<String, Value>,
+    what: &str,
+) -> Result<XHttpOptions, ConfigError> {
+    check_keys(
+        tr,
+        &[
+            "type",
+            "host",
+            "path",
+            "mode",
+            "headers",
+            "x_padding_bytes",
+            "x_padding_obfs_mode",
+            "x_padding_key",
+            "x_padding_header",
+            "x_padding_placement",
+            "x_padding_method",
+            "uplink_http_method",
+            "session_placement",
+            "session_key",
+            "session_id_table",
+            "session_id_length",
+            "seq_placement",
+            "seq_key",
+            "uplink_data_placement",
+            "uplink_data_key",
+            "uplink_chunk_size",
+            "no_grpc_header",
+            "no_sse_header",
+            "sc_max_each_post_bytes",
+            "sc_min_posts_interval_ms",
+            "sc_max_buffered_posts",
+            "sc_stream_up_server_secs",
+            "server_max_header_bytes",
+            "xmux",
+            "download_settings",
+            "user_agent",
+            "quic_congestion",
+            "quic_up",
+        ],
+        "xhttp transport",
+    )?;
+    let mut bad: Vec<&str> = Vec::new();
+    for k in [
+        "x_padding_obfs_mode",
+        "x_padding_key",
+        "x_padding_header",
+        "x_padding_placement",
+        "x_padding_method",
+        "session_id_table",
+        "session_id_length",
+        "sc_max_buffered_posts",
+        "sc_stream_up_server_secs",
+        "server_max_header_bytes",
+        "xmux",
+        "download_settings",
+        "quic_congestion",
+        "quic_up",
+    ] {
+        if tr.get(k).is_some_and(|v| {
+            !v.is_null()
+                && v != &Value::Bool(false)
+                && v != &Value::String(String::new())
+                && v.as_i64() != Some(0)
+        }) {
+            bad.push(k);
+        }
+    }
+    if !bad.is_empty() {
+        return Err(invalid(format!(
+            "{what} xhttp transport: unimplemented fields: {}",
+            bad.join(", ")
+        )));
+    }
+    let mode = get_str(tr, "mode").unwrap_or_default();
+    if !["", "auto", "packet-up", "stream-up", "stream-one"].contains(&mode.as_str()) {
+        return Err(invalid(format!(
+            "{what} xhttp transport: unknown mode: {mode}"
+        )));
+    }
+    Ok(XHttpOptions {
+        host: get_str_list(tr, "host"),
+        path: get_str(tr, "path").unwrap_or_default(),
+        mode,
+        headers: parse_transport_headers(tr, "xhttp headers")?,
+        x_padding_bytes: parse_xhttp_range(tr, "x_padding_bytes")?,
+        uplink_http_method: get_str(tr, "uplink_http_method").unwrap_or_default(),
+        session_placement: get_str(tr, "session_placement").unwrap_or_default(),
+        session_key: get_str(tr, "session_key").unwrap_or_default(),
+        seq_placement: get_str(tr, "seq_placement").unwrap_or_default(),
+        seq_key: get_str(tr, "seq_key").unwrap_or_default(),
+        uplink_data_placement: get_str(tr, "uplink_data_placement").unwrap_or_default(),
+        uplink_data_key: get_str(tr, "uplink_data_key").unwrap_or_default(),
+        uplink_chunk_size: parse_xhttp_range(tr, "uplink_chunk_size")?,
+        no_grpc_header: get_bool(tr, "no_grpc_header"),
+        no_sse_header: get_bool(tr, "no_sse_header"),
+        sc_max_each_post_bytes: parse_xhttp_range(tr, "sc_max_each_post_bytes")?,
+        sc_min_posts_interval_ms: parse_xhttp_range(tr, "sc_min_posts_interval_ms")?,
+        user_agent: get_str(tr, "user_agent").unwrap_or_default(),
+    })
+}
+
+/// OutboundMultiplexOptions (option/multiplex.go).
+pub(crate) fn parse_multiplex(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<Option<MultiplexOptions>, ConfigError> {
+    let Some(m) = obj.get("multiplex") else {
+        return Ok(None);
+    };
+    let m = obj_of(m, "multiplex")?;
+    check_keys(
+        m,
+        &[
+            "enabled",
+            "protocol",
+            "max_connections",
+            "min_streams",
+            "max_streams",
+            "padding",
+            "brutal",
+        ],
+        "multiplex",
+    )?;
+    let protocol = get_str(m, "protocol").unwrap_or_default();
+    if !["", "h2mux", "smux", "yamux"].contains(&protocol.as_str()) {
+        return Err(invalid(format!(
+            "{what} multiplex: unknown protocol: {protocol}"
+        )));
+    }
+    let mut out = MultiplexOptions {
+        enabled: get_bool(m, "enabled"),
+        protocol,
+        max_connections: m
+            .get("max_connections")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        min_streams: m.get("min_streams").and_then(Value::as_i64).unwrap_or(0),
+        max_streams: m.get("max_streams").and_then(Value::as_i64).unwrap_or(0),
+        padding: get_bool(m, "padding"),
+        ..Default::default()
+    };
+    if let Some(brutal) = m.get("brutal") {
+        let brutal = obj_of(brutal, "multiplex.brutal")?;
+        check_keys(
+            brutal,
+            &["enabled", "up_mbps", "down_mbps"],
+            "multiplex.brutal",
+        )?;
+        out.brutal_enabled = get_bool(brutal, "enabled");
+        out.brutal_up_mbps = brutal.get("up_mbps").and_then(Value::as_i64).unwrap_or(0);
+        out.brutal_down_mbps = brutal.get("down_mbps").and_then(Value::as_i64).unwrap_or(0);
+        // common/mux/client.go: brutal speeds below the minimum are
+        // rejected (BrutalMinSpeedBPS = 65536 B/s).
+        if out.brutal_enabled {
+            if out.brutal_up_mbps * 125_000 < 65_536 {
+                return Err(invalid(format!(
+                    "{what} multiplex: brutal: invalid upload speed"
+                )));
+            }
+            if out.brutal_down_mbps * 125_000 < 65_536 {
+                return Err(invalid(format!(
+                    "{what} multiplex: brutal: invalid download speed"
+                )));
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 pub(crate) fn parse_tls_transport(

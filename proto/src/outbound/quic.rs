@@ -188,7 +188,8 @@ fn tls_config(cache: &QuicCache, p: &DialParams) -> Result<Arc<rustls::ClientCon
         return Ok(config);
     }
     // QUIC requires TLS 1.3.
-    let mut config = transport::tls::tls_client_config(p.tls, &[&rustls::version::TLS13])?;
+    let mut config =
+        transport::tls::tls_client_config(p.tls, p.server, Some(&[&rustls::version::TLS13]))?;
     if config.alpn_protocols.is_empty() && p.hy2_defaults {
         // sing-quic hysteria2/client.go: default ALPN h3.
         config.alpn_protocols = vec![b"h3".to_vec()];

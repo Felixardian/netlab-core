@@ -50,6 +50,7 @@ pub enum OutboundKind {
         password: String,
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
+        multiplex: Option<MultiplexOptions>,
     },
     Vless {
         server: String,
@@ -64,6 +65,7 @@ pub enum OutboundKind {
         packet_encoding: Option<String>,
         tls: Option<TlsOptions>,
         transport: Option<Transport>,
+        multiplex: Option<MultiplexOptions>,
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
     },
@@ -81,6 +83,7 @@ pub enum OutboundKind {
         packet_encoding: String,
         tls: Option<TlsOptions>,
         transport: Option<Transport>,
+        multiplex: Option<MultiplexOptions>,
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
     },
@@ -90,6 +93,7 @@ pub enum OutboundKind {
         password: String,
         tls: Option<TlsOptions>,
         transport: Option<Transport>,
+        multiplex: Option<MultiplexOptions>,
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
     },
@@ -315,6 +319,7 @@ pub(crate) fn parse_outbound_tagged(
                 password: get_str(obj, "password").unwrap_or_default(),
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
+                multiplex: parse_multiplex(obj, "shadowsocks outbound")?,
             }
         }
         "vless" => {
@@ -352,11 +357,9 @@ pub(crate) fn parse_outbound_tagged(
                     return Err(invalid(format!("unsupported flow: {f}")));
                 }
             }
-            if get_str(obj, "encryption").is_some_and(|e| !e.is_empty() && e != "none") {
-                return Err(invalid(
-                    "vless outbound: encryption (SBR extension) unimplemented",
-                ));
-            }
+            // SBR extension encryption (mlkem768x25519plus) is
+            // parsed/validated by proto at dial time (config.go
+            // NewClient); keep the raw string here.
             let (server, server_port) = server_of(obj, "vless outbound")?;
             let (tls, transport) = parse_tls_transport(obj, "vless outbound")?;
             OutboundKind::Vless {
@@ -364,10 +367,11 @@ pub(crate) fn parse_outbound_tagged(
                 server_port,
                 uuid: get_str(obj, "uuid").ok_or_else(|| invalid("vless outbound missing uuid"))?,
                 flow: flow.filter(|f| !f.is_empty()),
-                encryption: None,
+                encryption: get_str(obj, "encryption"),
                 packet_encoding,
                 tls,
                 transport,
+                multiplex: parse_multiplex(obj, "vless outbound")?,
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
@@ -436,6 +440,7 @@ pub(crate) fn parse_outbound_tagged(
                 packet_encoding,
                 tls,
                 transport,
+                multiplex: parse_multiplex(obj, "vmess outbound")?,
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
@@ -466,6 +471,7 @@ pub(crate) fn parse_outbound_tagged(
                     .ok_or_else(|| invalid("trojan outbound missing password"))?,
                 tls,
                 transport,
+                multiplex: parse_multiplex(obj, "trojan outbound")?,
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }

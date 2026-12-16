@@ -36,4 +36,7 @@ regex = "1"
 flate2 = "1"
 boringtun = "0.7"
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+h2 = "0.4"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ml-kem = "0.3"
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp"] }

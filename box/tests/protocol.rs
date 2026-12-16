@@ -228,6 +228,8 @@ async fn vless_handle(mut s: TcpStream, ws: bool) {
             if STRIP.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 // version+uuid+addonslen+cmd+port+addrtype+ipv4
                 payload.drain(..1 + 16 + 1 + 1 + 2 + 1 + 4);
+                // vless response header [version][addons len]
+                payload.splice(0..0, [0u8, 0]);
             }
             if payload.is_empty() {
                 continue;
@@ -247,6 +249,8 @@ async fn vless_handle(mut s: TcpStream, ws: bool) {
         let addons_len = head[17] as usize;
         let mut rest = vec![0u8; addons_len + 1 + 2 + 1 + 4];
         s.read_exact(&mut rest).await.unwrap();
+        // vless response header [version][addons len]
+        s.write_all(&[0u8, 0]).await.unwrap();
         // echo raw
         let mut buf = [0u8; 4096];
         loop {
@@ -359,23 +363,32 @@ async fn trojan_tls_echo() {
 
 #[test]
 fn unimplemented_fields_listed() {
+    // utls/reality/grpc/multiplex are implemented since the
+    // transport/TLS long-tail batch; plugin/bind_interface remain
+    // explicit errors, listed together.
     let err = option::parse(
         r#"{"outbounds":[
-          {"type":"vless","tag":"a","server":"x","server_port":443,"uuid":"u",
-           "tls":{"enabled":true,"utls":{"enabled":true,"fingerprint":"chrome"},
-                  "reality":{"enabled":true,"public_key":"k"}},
-           "transport":{"type":"grpc","service_name":"s"}},
           {"type":"shadowsocks","tag":"b","server":"x","server_port":8388,
            "method":"aes-256-gcm","password":"p","plugin":"obfs-local",
-           "multiplex":{"enabled":true},"bind_interface":"eth0"}
+           "bind_interface":"eth0"}
         ]}"#,
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("utls") && err.contains("reality"), "{err}");
-    assert!(err.contains("grpc"), "{err}");
     assert!(
-        err.contains("plugin") && err.contains("multiplex") && err.contains("bind_interface"),
+        err.contains("plugin") && err.contains("bind_interface"),
         "{err}"
     );
+    // Implemented surface parses: reality+utls+grpc+multiplex.
+    option::parse(
+        r#"{"outbounds":[
+          {"type":"vless","tag":"a","server":"x","server_port":443,"uuid":"u",
+           "tls":{"enabled":true,"server_name":"example.com",
+                  "utls":{"enabled":true,"fingerprint":"chrome"},
+                  "reality":{"enabled":true,"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","short_id":"0123abcd"}},
+           "transport":{"type":"grpc","service_name":"s"},
+           "multiplex":{"enabled":true,"protocol":"smux"}}
+        ]}"#,
+    )
+    .unwrap();
 }

@@ -19,3 +19,12 @@ blake2 = { workspace = true }
 quinn = { workspace = true }
 getrandom = { workspace = true }
 smoltcp = { workspace = true }
+sha2 = { workspace = true }
+aes-gcm = { workspace = true }
+chacha20poly1305 = { workspace = true }
+ring = { workspace = true }
+rustls-webpki = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
+x25519-dalek = { workspace = true }

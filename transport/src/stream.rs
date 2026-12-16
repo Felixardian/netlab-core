@@ -1,12 +1,26 @@
+//! V2Ray client transports (official: `transport/v2raywebsocket`,
+//! `transport/v2rayhttp`, `transport/v2rayquic`,
+//! `transport/v2raygrpc`, `transport/v2rayhttpupgrade`; xhttp is
+//! the SBR extension in `transport/v2rayxhttp`, see xhttp.rs).
+//!
+//! Layering like official outbound constructors: dialer -> tls ->
+//! transport -> protocol header. Default ALPN when tls.alpn is
+//! empty: grpc/http "h2", httpupgrade "http/1.1", quic "h3"
+//! (transport NewClient SetNextProtos calls).
+//!
+//! Deviations (explicit): each dial opens a fresh HTTP/2 or QUIC
+//! connection (official grpc/http/quic transports pool one
+//! connection per outbound and multiplex streams over it);
+//! grpc keepalive ping is approximated with h2 PING frames;
+//! ws ping frames are not answered with pong.
+
 use crate::tls::tls_wrap;
 use common::{msg, BoxStream, CoreError};
 use option::{TlsOptions, Transport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub fn random_bytes(n: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; n];
-    getrandom::fill(&mut buf).expect("getrandom");
-    buf
+    crate::tls13::rand_bytes(n)
 }
 
 pub fn base64_encode(data: &[u8]) -> String {
@@ -30,84 +44,138 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// transport/v2raywebsocket client: HTTP upgrade + masked binary frames.
-pub async fn ws_wrap(
-    mut stream: BoxStream,
-    transport: &Transport,
-    host: &str,
-) -> Result<BoxStream, CoreError> {
-    let Transport::WebSocket { path, headers } = transport;
-    let path = path.as_deref().unwrap_or("/");
-    let key = base64_encode(&random_bytes(16));
-    let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
-    );
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    // Read response head; keep any bytes past it as first frame data.
+pub fn base64_url_encode(data: &[u8]) -> String {
+    base64_encode(data)
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+/// Read an HTTP response head; returns (head, leftover).
+async fn read_http_head(stream: &mut BoxStream) -> Result<(String, Vec<u8>), CoreError> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
-    let head_end = loop {
+    loop {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
-            return Err(msg("ws: empty upgrade response"));
+            return Err(msg("transport: empty HTTP response"));
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+            let head = String::from_utf8_lossy(&buf[..pos + 4]).into_owned();
+            return Ok((head, buf[pos + 4..].to_vec()));
         }
         if buf.len() > 64 * 1024 {
-            return Err(msg("ws: upgrade response too large"));
+            return Err(msg("transport: HTTP response head too large"));
         }
-    };
-    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-    if !head.starts_with("HTTP/1.1 101") {
-        return Err(msg(format!(
-            "ws: upgrade rejected: {}",
-            head.lines().next().unwrap_or("")
-        )));
     }
-    let leftover = buf[head_end..].to_vec();
+}
+
+fn prepend_stream(leftover: Vec<u8>, stream: BoxStream) -> BoxStream {
+    if leftover.is_empty() {
+        return stream;
+    }
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    // app -> ws frames (masked, binary)
     tokio::spawn(async move {
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            match app_rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mask = random_bytes(4);
-                    let mut frame = vec![0x82u8];
-                    if n < 126 {
-                        frame.push(0x80 | n as u8);
-                    } else if n <= 0xFFFF {
-                        frame.push(0x80 | 126);
-                        frame.extend_from_slice(&(n as u16).to_be_bytes());
-                    } else {
-                        frame.push(0x80 | 127);
-                        frame.extend_from_slice(&(n as u64).to_be_bytes());
-                    }
-                    frame.extend_from_slice(&mask);
-                    frame.extend(buf[..n].iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-                    if wr.write_all(&frame).await.is_err() {
-                        break;
+        let _ = tokio::io::copy(&mut app_rd, &mut wr).await;
+        let _ = wr.shutdown().await;
+    });
+    tokio::spawn(async move {
+        if app_wr.write_all(&leftover).await.is_ok() {
+            let _ = tokio::io::copy(&mut rd, &mut app_wr).await;
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    Box::pin(app)
+}
+
+/// transport/v2raywebsocket client: HTTP upgrade + masked binary
+/// frames. max_early_data: the first write (up to the limit) is
+/// sent base64url in the early-data header (default
+/// Sec-WebSocket-Protocol), like official; the handshake therefore
+/// waits briefly for the first write.
+pub async fn ws_wrap(
+    stream: BoxStream,
+    path: Option<&str>,
+    headers: &[(String, String)],
+    max_early_data: u32,
+    early_data_header_name: &str,
+    host: &str,
+) -> Result<BoxStream, CoreError> {
+    let path = path.unwrap_or("/");
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    let headers = headers.to_vec();
+    let host = host.to_string();
+    let early_header = if early_data_header_name.is_empty() {
+        "Sec-WebSocket-Protocol".to_string()
+    } else {
+        early_data_header_name.to_string()
+    };
+    tokio::spawn(async move {
+        let mut stream = stream;
+        // Collect early data from the first write.
+        let mut first: Vec<u8> = Vec::new();
+        if max_early_data > 0 {
+            let mut buf = vec![0u8; max_early_data as usize];
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), app_rd.read(&mut buf))
+                    .await
+            {
+                first = buf[..n].to_vec()
+            }
+        }
+        let key = base64_encode(&random_bytes(16));
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+        );
+        if !first.is_empty() {
+            req.push_str(&format!(
+                "{early_header}: {}\r\n",
+                base64_url_encode(&first)
+            ));
+        }
+        for (k, v) in &headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        if stream.write_all(req.as_bytes()).await.is_err() {
+            return;
+        }
+        let Ok((head, leftover)) = read_http_head(&mut stream).await else {
+            return;
+        };
+        if !head.starts_with("HTTP/1.1 101") {
+            return;
+        }
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        // app -> ws frames (masked, binary)
+        tokio::spawn(async move {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match app_rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if write_ws_frame(&mut wr, &buf[..n]).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
-        }
-        let _ = wr.shutdown().await;
-    });
-    // ws frames -> app
-    tokio::spawn(async move {
+            let _ = wr.shutdown().await;
+        });
+        // ws frames -> app
         let mut pending = leftover;
         let mut chunk = [0u8; 16 * 1024];
         'outer: loop {
-            // Parse one frame from pending, refilling as needed.
             let frame = loop {
                 if let Some(f) = try_parse_frame(&mut pending) {
                     break f;
@@ -125,7 +193,7 @@ pub async fn ws_wrap(
                     }
                 }
                 0x8 => break,
-                _ => {} // ping/pong: official replies pong; omitted, servers tolerate
+                _ => {} // ping/pong: official replies pong; omitted
             }
         }
         let _ = app_wr.shutdown().await;
@@ -133,7 +201,27 @@ pub async fn ws_wrap(
     Ok(Box::pin(app))
 }
 
-/// Returns (opcode, payload) if a full frame is buffered.
+async fn write_ws_frame(
+    wr: &mut tokio::io::WriteHalf<BoxStream>,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mask = random_bytes(4);
+    let mut frame = vec![0x82u8];
+    let n = payload.len();
+    if n < 126 {
+        frame.push(0x80 | n as u8);
+    } else if n <= 0xFFFF {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(n as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(n as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    wr.write_all(&frame).await
+}
+
 fn try_parse_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
     if buf.len() < 2 {
         return None;
@@ -177,13 +265,399 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
     Some((opcode, payload))
 }
 
+/// transport/v2rayhttpupgrade client.
+pub async fn httpupgrade_wrap(
+    mut stream: BoxStream,
+    host: &str,
+    path: &str,
+    headers: &[(String, String)],
+    fallback_host: &str,
+) -> Result<BoxStream, CoreError> {
+    let host = if host.is_empty() { fallback_host } else { host };
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    let (head, leftover) = read_http_head(&mut stream).await?;
+    let lower = head.to_ascii_lowercase();
+    if !head.starts_with("HTTP/1.1 101")
+        || !lower.contains("connection: upgrade")
+        || !lower.contains("upgrade: websocket")
+    {
+        return Err(msg(format!(
+            "v2ray-http-upgrade: unexpected status: {}",
+            head.lines().next().unwrap_or("")
+        )));
+    }
+    Ok(prepend_stream(leftover, stream))
+}
+
+// ---- HTTP/2 based transports (grpc / http) ----
+
+/// Bridge an h2 request/response body pair to a duplex stream.
+/// `frame` transforms app writes (grpc Hunk framing) and
+/// `unframe` statefully transforms response chunks.
+fn h2_bridge(
+    send_stream: h2::SendStream<bytes::Bytes>,
+    mut recv_stream: h2::RecvStream,
+    grpc: bool,
+) -> BoxStream {
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    let mut send_stream = send_stream;
+    tokio::spawn(async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let data = if grpc {
+                        grpc_frame(&buf[..n])
+                    } else {
+                        bytes::Bytes::copy_from_slice(&buf[..n])
+                    };
+                    if send_stream.send_data(data, false).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = send_stream.send_data(bytes::Bytes::new(), true);
+    });
+    tokio::spawn(async move {
+        let mut pending: Vec<u8> = Vec::new();
+        while let Some(Ok(data)) = recv_stream.data().await {
+            {
+                let _ = recv_stream.flow_control().release_capacity(data.len());
+                if grpc {
+                    pending.extend_from_slice(&data);
+                    loop {
+                        match grpc_unframe(&mut pending) {
+                            Ok(Some(payload)) => {
+                                if app_wr.write_all(&payload).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(_) => return,
+                        }
+                    }
+                } else if app_wr.write_all(&data).await.is_err() {
+                    return;
+                }
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    Box::pin(app)
+}
+
+/// gRPC message: [0][u32 len][protobuf Hunk{bytes data = 1}]
+/// (transport/v2raygrpc/stream.proto).
+pub fn grpc_frame(payload: &[u8]) -> bytes::Bytes {
+    let mut hunk = vec![0x0au8];
+    let mut len = payload.len();
+    loop {
+        let mut byte = (len & 0x7f) as u8;
+        len >>= 7;
+        if len > 0 {
+            byte |= 0x80;
+        }
+        hunk.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+    hunk.extend_from_slice(payload);
+    let mut out = vec![0u8];
+    out.extend_from_slice(&(hunk.len() as u32).to_be_bytes());
+    out.extend_from_slice(&hunk);
+    bytes::Bytes::from(out)
+}
+
+pub fn grpc_unframe(pending: &mut Vec<u8>) -> Result<Option<Vec<u8>>, CoreError> {
+    if pending.len() < 5 {
+        return Ok(None);
+    }
+    let len = u32::from_be_bytes([pending[1], pending[2], pending[3], pending[4]]) as usize;
+    if pending.len() < 5 + len {
+        return Ok(None);
+    }
+    let message: Vec<u8> = pending.drain(..5 + len).skip(5).collect();
+    // Parse protobuf Hunk: field 1, wire type 2.
+    let mut pos = 0;
+    let mut payload = Vec::new();
+    while pos < message.len() {
+        let tag = message[pos];
+        pos += 1;
+        if tag != 0x0a {
+            return Err(msg("grpc transport: unexpected hunk field"));
+        }
+        let mut shift = 0;
+        let mut field_len = 0usize;
+        loop {
+            let byte = *message
+                .get(pos)
+                .ok_or_else(|| msg("grpc transport: truncated hunk"))?;
+            pos += 1;
+            field_len |= ((byte & 0x7f) as usize) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let end = pos + field_len;
+        if end > message.len() {
+            return Err(msg("grpc transport: truncated hunk"));
+        }
+        payload.extend_from_slice(&message[pos..end]);
+        pos = end;
+    }
+    Ok(Some(payload))
+}
+
+async fn h2_client(
+    stream: BoxStream,
+    idle_timeout: &str,
+    ping_timeout: &str,
+) -> Result<h2::client::SendRequest<bytes::Bytes>, CoreError> {
+    let (send_request, connection) = h2::client::handshake(stream)
+        .await
+        .map_err(|e| msg(format!("http2 handshake: {e}")))?;
+    let mut connection = connection;
+    if !idle_timeout.is_empty() {
+        // keepalive.ClientParameters approximation: PING every
+        // idle_timeout, close if no ack within ping_timeout.
+        let idle = option::parse_duration(idle_timeout)
+            .ok_or_else(|| msg("transport: invalid idle_timeout"))?;
+        let ping_timeout = if ping_timeout.is_empty() {
+            std::time::Duration::from_secs(20)
+        } else {
+            option::parse_duration(ping_timeout)
+                .ok_or_else(|| msg("transport: invalid ping_timeout"))?
+        };
+        tokio::spawn(async move {
+            let mut ping_pong = match connection.ping_pong() {
+                Some(pp) => pp,
+                None => {
+                    let _ = connection.await;
+                    return;
+                }
+            };
+            loop {
+                tokio::select! {
+                    result = &mut connection => {
+                        let _ = result;
+                        break;
+                    }
+                    _ = tokio::time::sleep(idle) => {
+                        let ping = h2::Ping::opaque();
+                        match tokio::time::timeout(ping_timeout, ping_pong.ping(ping)).await {
+                            Ok(Ok(_)) => continue,
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+    }
+    Ok(send_request)
+}
+
+/// transport/v2raygrpc client: POST /<service_name>/Tun
+/// (custom_name.go: empty service name defaults to GunService).
+pub async fn grpc_wrap(
+    stream: BoxStream,
+    service_name: &str,
+    idle_timeout: &str,
+    ping_timeout: &str,
+    permit_without_stream: bool,
+    authority: &str,
+) -> Result<BoxStream, CoreError> {
+    let _ = permit_without_stream; // keepalive without stream: ping loop runs regardless
+    let mut send_request = h2_client(stream, idle_timeout, ping_timeout).await?;
+    let service = if service_name.is_empty() {
+        "GunService"
+    } else {
+        service_name
+    };
+    let uri = format!("https://{authority}/{service}/Tun");
+    let request = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(uri)
+        .header(http::header::CONTENT_TYPE, "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .map_err(|e| msg(format!("grpc transport: {e}")))?;
+    let (response, send_stream) = send_request
+        .send_request(request, false)
+        .map_err(|e| msg(format!("grpc transport: {e}")))?;
+    let response = response
+        .await
+        .map_err(|e| msg(format!("grpc transport: {e}")))?;
+    if response.status() != http::StatusCode::OK {
+        return Err(msg(format!(
+            "grpc transport: unexpected status {}",
+            response.status()
+        )));
+    }
+    Ok(h2_bridge(send_stream, response.into_body(), true))
+}
+
+/// transport/v2rayhttp client: HTTP/2 request, method default PUT.
+#[allow(clippy::too_many_arguments)]
+pub async fn http_wrap(
+    stream: BoxStream,
+    hosts: &[String],
+    path: &str,
+    method: &str,
+    headers: &[(String, String)],
+    idle_timeout: &str,
+    ping_timeout: &str,
+    authority: &str,
+) -> Result<BoxStream, CoreError> {
+    let mut send_request = h2_client(stream, idle_timeout, ping_timeout).await?;
+    let host = if hosts.is_empty() {
+        authority.to_string()
+    } else {
+        hosts[(random_bytes(1)[0] as usize) % hosts.len()].clone()
+    };
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let method = if method.is_empty() { "PUT" } else { method };
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(format!("https://{host}{path}"));
+    for (k, v) in headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    let request = builder
+        .body(())
+        .map_err(|e| msg(format!("http transport: {e}")))?;
+    let (response, send_stream) = send_request
+        .send_request(request, false)
+        .map_err(|e| msg(format!("http transport: {e}")))?;
+    let response = response
+        .await
+        .map_err(|e| msg(format!("http transport: {e}")))?;
+    if !response.status().is_success() {
+        return Err(msg(format!(
+            "http transport: unexpected status {}",
+            response.status()
+        )));
+    }
+    Ok(h2_bridge(send_stream, response.into_body(), false))
+}
+
+/// transport/v2rayquic client: QUIC connection (ALPN h3 default),
+/// one bidirectional stream per dial. Called by the engine with a
+/// resolved server address since QUIC needs UDP, not the TCP
+/// stream. Pooling deviation: fresh connection per dial.
+pub async fn quic_transport_dial(
+    addr: std::net::SocketAddr,
+    tls: Option<&TlsOptions>,
+    server: &str,
+) -> Result<BoxStream, CoreError> {
+    let mut tls = tls.cloned().unwrap_or_default();
+    tls.enabled = true;
+    if tls.alpn.is_empty() {
+        tls.alpn = vec!["h3".to_string()];
+    }
+    let config = crate::tls::tls_client_config(&tls, server, Some(&[&rustls::version::TLS13]))?;
+    let client_config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(config)
+            .map_err(|e| msg(format!("quic transport tls: {e}")))?,
+    ));
+    let bind: std::net::SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let mut endpoint =
+        quinn::Endpoint::client(bind).map_err(|e| msg(format!("quic transport: {e}")))?;
+    endpoint.set_default_client_config(client_config);
+    let server_name = tls
+        .server_name
+        .clone()
+        .unwrap_or_else(|| server.to_string());
+    let connection = endpoint
+        .connect(addr, &server_name)
+        .map_err(|e| msg(format!("quic transport: {e}")))?
+        .await
+        .map_err(|e| msg(format!("quic transport connect: {e}")))?;
+    let (send, recv) = connection
+        .open_bi()
+        .await
+        .map_err(|e| msg(format!("quic transport open stream: {e}")))?;
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    let mut send = send;
+    let mut recv = recv;
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut app_rd, &mut send).await;
+        let _ = send.finish();
+        // Keep endpoint/connection alive until upload ends.
+        drop(connection);
+        drop(endpoint);
+    });
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut recv, &mut app_wr).await;
+        let _ = app_wr.shutdown().await;
+    });
+    Ok(Box::pin(app))
+}
+
+use std::sync::Arc;
+
 /// Layer tls + transport like official outbound constructors.
+/// QUIC transport cannot layer over a TCP stream; the engine
+/// intercepts it before dialing TCP.
 pub async fn wrap_tls_transport(
     mut stream: BoxStream,
     tls: Option<&TlsOptions>,
     transport: Option<&Transport>,
     server: &str,
 ) -> Result<BoxStream, CoreError> {
+    // Default ALPN per transport (official NewClient calls).
+    let mut tls_owned: Option<TlsOptions> = None;
+    if let (Some(t), Some(tr)) = (tls, transport) {
+        if t.enabled && t.alpn.is_empty() {
+            let default_alpn: &[&str] = match tr {
+                Transport::Grpc { .. } | Transport::Http { .. } => &["h2"],
+                Transport::HttpUpgrade { .. } => &["http/1.1"],
+                Transport::Quic => &["h3"],
+                // xhttp implementation is HTTP/1.1 (see xhttp.rs).
+                Transport::XHttp(_) => &["http/1.1"],
+                Transport::WebSocket { .. } => &[],
+            };
+            if !default_alpn.is_empty() {
+                let mut cloned = t.clone();
+                cloned.alpn = default_alpn.iter().map(|s| s.to_string()).collect();
+                tls_owned = Some(cloned);
+            }
+        }
+    }
+    let tls = tls_owned.as_ref().or(tls);
     if let Some(tls) = tls.filter(|t| t.enabled) {
         stream = tls_wrap(stream, tls, server).await?;
     }
@@ -191,7 +665,71 @@ pub async fn wrap_tls_transport(
         let host = tls
             .and_then(|t| t.server_name.clone())
             .unwrap_or_else(|| server.to_string());
-        stream = ws_wrap(stream, transport, &host).await?;
+        stream = match transport {
+            Transport::WebSocket {
+                path,
+                headers,
+                max_early_data,
+                early_data_header_name,
+            } => {
+                ws_wrap(
+                    stream,
+                    path.as_deref(),
+                    headers,
+                    *max_early_data,
+                    early_data_header_name,
+                    &host,
+                )
+                .await?
+            }
+            Transport::HttpUpgrade {
+                host: upgrade_host,
+                path,
+                headers,
+            } => httpupgrade_wrap(stream, upgrade_host, path, headers, &host).await?,
+            Transport::Grpc {
+                service_name,
+                idle_timeout,
+                ping_timeout,
+                permit_without_stream,
+            } => {
+                grpc_wrap(
+                    stream,
+                    service_name,
+                    idle_timeout,
+                    ping_timeout,
+                    *permit_without_stream,
+                    &host,
+                )
+                .await?
+            }
+            Transport::Http {
+                host: hosts,
+                path,
+                method,
+                headers,
+                idle_timeout,
+                ping_timeout,
+            } => {
+                http_wrap(
+                    stream,
+                    hosts,
+                    path,
+                    method,
+                    headers,
+                    idle_timeout,
+                    ping_timeout,
+                    &host,
+                )
+                .await?
+            }
+            Transport::XHttp(options) => crate::xhttp::xhttp_wrap(stream, options, &host).await?,
+            Transport::Quic => {
+                return Err(msg(
+                    "quic transport: requires UDP dial (engine path), not TCP layering",
+                ))
+            }
+        };
     }
     Ok(stream)
 }

@@ -1,0 +1,1641 @@
+//! Hand-written TLS 1.3 client used for uTLS fingerprints and
+//! REALITY (official: `common/tls/utls_client.go`,
+//! `common/tls/reality_client.go`, which drive metacubex/utls).
+//!
+//! Why hand-written: rustls cannot shape the ClientHello (cipher /
+//! extension order, GREASE, session ID), which both uTLS mimicry
+//! and REALITY session-ID authentication require. This is the same
+//! approach already used for ShadowTLS v3
+//! (`proto/src/outbound/shadowtls_v3.rs`), generalized here.
+//!
+//! Fingerprint shapes approximate the utls parrot ClientHellos:
+//! cipher-suite list/order, supported groups, signature algorithms,
+//! extension set/order, GREASE (chrome/edge), ALPN defaults and
+//! padding. Deviations (explicit, not equivalent to utls):
+//! - TLS 1.3 only; a TLS 1.2-only server is rejected (utls parrots
+//!   also offer TLS 1.2). HelloRetryRequest for groups other than
+//!   x25519/secp256r1 is rejected; no X25519MLKEM768 key share
+//!   (chrome_pq* therefore only approximates the group list).
+//! - No PSK/session resumption (chrome_psk* shapes omit the PSK
+//!   extension), no ECH extension, no delegated credentials /
+//!   record-size-limit handling beyond advertising, extension
+//!   payloads for SCT/OCSP/status_request are the common forms.
+//! - `random` picks chrome/firefox/safari at process start like
+//!   official; `randomized` shuffles extension order and cipher
+//!   order per connection (utls uses weighted generation).
+//!
+//! REALITY follows reality_client.go exactly for authentication:
+//! session ID plaintext [1,8,2,0,unix32,shortID8,0...] sealed with
+//! AES-256-GCM under HKDF-SHA256(ECDH(client x25519, server
+//! public_key), salt=clientRandom[:20], info="REALITY"), nonce
+//! clientRandom[20:32], AAD = ClientHello with zeroed session ID.
+//! Certificate verification: ed25519 leaf whose signature equals
+//! HMAC-SHA512(authKey, publicKey) is REALITY-verified; otherwise
+//! normal chain+name verification runs and the connection is
+//! rejected as unverified (official additionally fires a fallback
+//! HTTPS request before returning the error; omitted here).
+//! REALITY requires the x25519 key share, so it is always sent.
+
+use common::{msg, BoxStream, CoreError};
+use option::TlsOptions;
+use sha2::Digest as _;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub(crate) const HANDSHAKE: u8 = 22;
+pub(crate) const APPLICATION_DATA: u8 = 23;
+pub(crate) const ALERT: u8 = 21;
+pub(crate) const CHANGE_CIPHER_SPEC: u8 = 20;
+const MAX_PLAINTEXT: usize = 16384;
+
+pub fn rand_bytes(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    getrandom::fill(&mut buf).expect("getrandom");
+    buf
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Suite {
+    Aes128Sha256,
+    Aes256Sha384,
+    ChaChaSha256,
+}
+
+impl Suite {
+    pub(crate) fn from_id(id: u16) -> Option<Self> {
+        match id {
+            0x1301 => Some(Self::Aes128Sha256),
+            0x1302 => Some(Self::Aes256Sha384),
+            0x1303 => Some(Self::ChaChaSha256),
+            _ => None,
+        }
+    }
+    pub(crate) fn hash_len(&self) -> usize {
+        match self {
+            Self::Aes256Sha384 => 48,
+            _ => 32,
+        }
+    }
+    fn key_len(&self) -> usize {
+        match self {
+            Self::Aes128Sha256 => 16,
+            _ => 32,
+        }
+    }
+    pub(crate) fn hash(&self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Aes256Sha384 => sha2::Sha384::digest(data).to_vec(),
+            _ => sha2::Sha256::digest(data).to_vec(),
+        }
+    }
+    pub(crate) fn hmac(&self, key: &[u8], data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Aes256Sha384 => hmac::<sha2::Sha384>(key, data, 128),
+            _ => hmac::<sha2::Sha256>(key, data, 64),
+        }
+    }
+    pub(crate) fn hkdf_extract(&self, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+        self.hmac(salt, ikm)
+    }
+    fn hkdf_expand(&self, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut t: Vec<u8> = Vec::new();
+        let mut counter = 1u8;
+        while out.len() < len {
+            let mut data = t.clone();
+            data.extend_from_slice(info);
+            data.push(counter);
+            t = self.hmac(prk, &data);
+            out.extend_from_slice(&t);
+            counter += 1;
+        }
+        out.truncate(len);
+        out
+    }
+    pub(crate) fn expand_label(
+        &self,
+        secret: &[u8],
+        label: &str,
+        context: &[u8],
+        len: usize,
+    ) -> Vec<u8> {
+        let full_label = format!("tls13 {label}");
+        let mut info = Vec::new();
+        info.extend_from_slice(&(len as u16).to_be_bytes());
+        info.push(full_label.len() as u8);
+        info.extend_from_slice(full_label.as_bytes());
+        info.push(context.len() as u8);
+        info.extend_from_slice(context);
+        self.hkdf_expand(secret, &info, len)
+    }
+    pub(crate) fn derive_secret(&self, secret: &[u8], label: &str, transcript: &[u8]) -> Vec<u8> {
+        self.expand_label(secret, label, &self.hash(transcript), self.hash_len())
+    }
+    pub(crate) fn aead(
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        seq: u64,
+        aad: &[u8],
+        data: &[u8],
+        encrypt: bool,
+    ) -> Result<Vec<u8>, CoreError> {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(iv);
+        for (i, b) in seq.to_be_bytes().iter().enumerate() {
+            nonce[4 + i] ^= b;
+        }
+        let payload = Payload { msg: data, aad };
+        let result = match self {
+            Self::Aes128Sha256 => {
+                let cipher = aes_gcm::Aes128Gcm::new_from_slice(key).unwrap();
+                if encrypt {
+                    cipher.encrypt((&nonce).into(), payload)
+                } else {
+                    cipher.decrypt((&nonce).into(), payload)
+                }
+            }
+            Self::Aes256Sha384 => {
+                let cipher = aes_gcm::Aes256Gcm::new_from_slice(key).unwrap();
+                if encrypt {
+                    cipher.encrypt((&nonce).into(), payload)
+                } else {
+                    cipher.decrypt((&nonce).into(), payload)
+                }
+            }
+            Self::ChaChaSha256 => {
+                let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(key).unwrap();
+                if encrypt {
+                    cipher.encrypt((&nonce).into(), payload)
+                } else {
+                    cipher.decrypt((&nonce).into(), payload)
+                }
+            }
+        };
+        result.map_err(|_| msg("tls13: record decryption failed"))
+    }
+}
+
+pub(crate) fn hmac<D: sha2::Digest>(key: &[u8], data: &[u8], block: usize) -> Vec<u8> {
+    let mut kb = vec![0u8; block];
+    if key.len() > block {
+        let hashed = D::digest(key);
+        kb[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        kb[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = D::new();
+    inner.update(kb.iter().map(|b| b ^ 0x36).collect::<Vec<_>>());
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = D::new();
+    outer.update(kb.iter().map(|b| b ^ 0x5c).collect::<Vec<_>>());
+    outer.update(inner_hash);
+    outer.finalize().to_vec()
+}
+
+/// HKDF-SHA256 expand (REALITY auth key, RFC 5869).
+fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+    let prk = hmac::<sha2::Sha256>(salt, ikm, 64);
+    let mut out = Vec::new();
+    let mut t: Vec<u8> = Vec::new();
+    let mut counter = 1u8;
+    while out.len() < len {
+        let mut data = t.clone();
+        data.extend_from_slice(info);
+        data.push(counter);
+        t = hmac::<sha2::Sha256>(&prk, &data, 64);
+        out.extend_from_slice(&t);
+        counter += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+pub(crate) struct Reader<'a> {
+    pub data: &'a [u8],
+    pub pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], CoreError> {
+        let slice = self
+            .data
+            .get(self.pos..self.pos + n)
+            .ok_or_else(|| msg("tls13: truncated handshake"))?;
+        self.pos += n;
+        Ok(slice)
+    }
+    pub fn u8(&mut self) -> Result<u8, CoreError> {
+        Ok(self.take(1)?[0])
+    }
+    pub fn u16(&mut self) -> Result<u16, CoreError> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+    pub fn vec8(&mut self) -> Result<&'a [u8], CoreError> {
+        let len = self.u8()? as usize;
+        self.take(len)
+    }
+    pub fn vec16(&mut self) -> Result<&'a [u8], CoreError> {
+        let len = self.u16()? as usize;
+        self.take(len)
+    }
+    pub fn vec24(&mut self) -> Result<&'a [u8], CoreError> {
+        let b = self.take(3)?;
+        let len = u32::from_be_bytes([0, b[0], b[1], b[2]]) as usize;
+        self.take(len)
+    }
+}
+
+// ---- ClientHello shapes (utls parrot approximation) ----
+
+#[derive(Clone)]
+struct Shape {
+    ciphers: Vec<u16>,
+    groups: Vec<u16>,
+    sigalgs: Vec<u16>,
+    /// Extension types in order; payloads built by build_extension.
+    extensions: Vec<u16>,
+    grease: bool,
+    default_alpn: Vec<String>,
+    /// Key-share groups actually sent (subset of groups we can do).
+    key_shares: Vec<u16>,
+}
+
+fn chrome_shape(pq: bool) -> Shape {
+    let mut groups = vec![];
+    if pq {
+        groups.push(4588); // X25519MLKEM768 (advertised, no share: deviation)
+    }
+    groups.extend([29, 23, 24]);
+    Shape {
+        ciphers: vec![
+            0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
+            0x009c, 0x009d, 0x002f, 0x0035,
+        ],
+        groups,
+        sigalgs: vec![
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+        ],
+        extensions: vec![
+            0,     // server_name
+            23,    // extended_master_secret
+            65281, // renegotiation_info
+            10,    // supported_groups
+            11,    // ec_point_formats
+            35,    // session_ticket
+            16,    // alpn
+            5,     // status_request
+            13,    // signature_algorithms
+            18,    // signed_certificate_timestamp
+            51,    // key_share
+            43,    // supported_versions
+            45,    // psk_key_exchange_modes
+            27,    // compress_certificate
+            17513, // application_settings (ALPS)
+        ],
+        grease: true,
+        default_alpn: vec!["h2".into(), "http/1.1".into()],
+        key_shares: vec![29, 23],
+    }
+}
+
+fn firefox_shape() -> Shape {
+    Shape {
+        ciphers: vec![
+            0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc013, 0xc014,
+            0x009c, 0x009d, 0x002f, 0x0035,
+        ],
+        groups: vec![29, 23, 24, 25, 256, 257],
+        sigalgs: vec![
+            0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
+        ],
+        extensions: vec![
+            0, 23, 65281, 10, 11, 35, 16, 5, 34, // delegated_credentials
+            13, 43, 51, 45, 28, // record_size_limit
+        ],
+        grease: false,
+        default_alpn: vec!["h2".into(), "http/1.1".into()],
+        key_shares: vec![29, 23],
+    }
+}
+
+fn safari_shape(ios: bool) -> Shape {
+    Shape {
+        ciphers: vec![
+            0x1301, 0x1302, 0x1303, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc02b, 0xc02f, 0xc00a, 0xc009,
+            0xc014, 0xc013, 0x009d, 0x009c, 0x003d, 0x003c, 0x0035, 0x002f,
+        ],
+        groups: vec![29, 23, 24, 25],
+        sigalgs: vec![
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+        ],
+        extensions: if ios {
+            vec![0, 23, 65281, 10, 11, 16, 5, 13, 18, 43, 51, 45]
+        } else {
+            vec![65281, 0, 23, 10, 11, 16, 5, 13, 18, 43, 51, 45, 35]
+        },
+        grease: false,
+        default_alpn: vec!["h2".into(), "http/1.1".into()],
+        key_shares: vec![29, 23],
+    }
+}
+
+fn shape_for(fingerprint: &str) -> Shape {
+    match fingerprint {
+        "chrome_pq" | "chrome_pq_psk" => chrome_shape(true),
+        "chrome" | "chrome_psk" | "chrome_psk_shuffle" | "chrome_padding_psk_shuffle" | "" => {
+            chrome_shape(false)
+        }
+        "edge" => chrome_shape(false),
+        "firefox" => firefox_shape(),
+        "safari" => safari_shape(false),
+        "ios" => safari_shape(true),
+        "android" => Shape {
+            // HelloAndroid_11_OkHttp approximation.
+            ciphers: vec![
+                0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
+                0xc014, 0x009c, 0x009d, 0x002f, 0x0035, 0x000a,
+            ],
+            groups: vec![29, 23, 24],
+            sigalgs: vec![
+                0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+            ],
+            extensions: vec![0, 23, 65281, 10, 11, 35, 16, 5, 13, 43, 51, 45],
+            grease: false,
+            default_alpn: vec!["h2".into(), "http/1.1".into()],
+            key_shares: vec![29, 23],
+        },
+        "360" | "qq" => Shape {
+            // Older Chromium-based parrots: TLS1.3 ciphers first,
+            // fewer extensions, no GREASE.
+            ciphers: vec![
+                0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
+                0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+            ],
+            groups: vec![29, 23, 24],
+            sigalgs: vec![0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806],
+            extensions: vec![0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 43, 51, 45],
+            grease: false,
+            default_alpn: vec!["h2".into(), "http/1.1".into()],
+            key_shares: vec![29, 23],
+        },
+        "random" => {
+            // Official picks once at init among chrome/firefox/safari.
+            use std::sync::OnceLock;
+            static PICK: OnceLock<u8> = OnceLock::new();
+            match PICK.get_or_init(|| rand_bytes(1)[0] % 3) {
+                0 => chrome_shape(false),
+                1 => firefox_shape(),
+                _ => safari_shape(false),
+            }
+        }
+        "randomized" => {
+            let mut shape = chrome_shape(false);
+            shuffle(&mut shape.extensions);
+            shuffle(&mut shape.ciphers);
+            shape
+        }
+        _ => chrome_shape(false),
+    }
+}
+
+fn shuffle<T>(v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+        let j = (rand_bytes(1)[0] as usize) % (i + 1);
+        v.swap(i, j);
+    }
+}
+
+fn grease_value() -> u16 {
+    let b = rand_bytes(1)[0] & 0xf0 | 0x0a;
+    u16::from_be_bytes([b, b])
+}
+
+enum SharePrivate {
+    // x25519-dalek StaticSecret: REALITY needs the same private key
+    // for auth ECDH (server public_key) and TLS key schedule ECDH
+    // (server key share); ring ephemeral keys are single-use.
+    X25519(x25519_dalek::StaticSecret),
+    P256(ring::agreement::EphemeralPrivateKey),
+    P384(ring::agreement::EphemeralPrivateKey),
+}
+
+struct KeyShare {
+    group: u16,
+    private: SharePrivate,
+    public: Vec<u8>,
+}
+
+fn gen_key_share(group: u16) -> Result<KeyShare, CoreError> {
+    match group {
+        29 => {
+            let mut secret = [0u8; 32];
+            secret.copy_from_slice(&rand_bytes(32));
+            let private = x25519_dalek::StaticSecret::from(secret);
+            let public = x25519_dalek::PublicKey::from(&private).as_bytes().to_vec();
+            Ok(KeyShare {
+                group,
+                private: SharePrivate::X25519(private),
+                public,
+            })
+        }
+        23 => {
+            let rng = ring::rand::SystemRandom::new();
+            let private =
+                ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+                    .map_err(|_| msg("tls13: key generation failed"))?;
+            let public = private
+                .compute_public_key()
+                .map_err(|_| msg("tls13: key generation failed"))?
+                .as_ref()
+                .to_vec();
+            Ok(KeyShare {
+                group,
+                private: SharePrivate::P256(private),
+                public,
+            })
+        }
+        24 => {
+            let rng = ring::rand::SystemRandom::new();
+            let private =
+                ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P384, &rng)
+                    .map_err(|_| msg("tls13: key generation failed"))?;
+            let public = private
+                .compute_public_key()
+                .map_err(|_| msg("tls13: key generation failed"))?
+                .as_ref()
+                .to_vec();
+            Ok(KeyShare {
+                group,
+                private: SharePrivate::P384(private),
+                public,
+            })
+        }
+        other => Err(msg(format!("tls13: unsupported key share group {other}"))),
+    }
+}
+
+impl KeyShare {
+    fn agree(self, peer_public: &[u8]) -> Result<Vec<u8>, CoreError> {
+        match self.private {
+            SharePrivate::X25519(secret) => {
+                let peer: [u8; 32] = peer_public
+                    .try_into()
+                    .map_err(|_| msg("tls13: bad x25519 key share"))?;
+                let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+                if shared.as_bytes() == &[0u8; 32] {
+                    return Err(msg("tls13: key agreement failed"));
+                }
+                Ok(shared.as_bytes().to_vec())
+            }
+            SharePrivate::P256(private) => ring::agreement::agree_ephemeral(
+                private,
+                &ring::agreement::UnparsedPublicKey::new(&ring::agreement::ECDH_P256, peer_public),
+                |secret| secret.to_vec(),
+            )
+            .map_err(|_| msg("tls13: key agreement failed")),
+            SharePrivate::P384(private) => ring::agreement::agree_ephemeral(
+                private,
+                &ring::agreement::UnparsedPublicKey::new(&ring::agreement::ECDH_P384, peer_public),
+                |secret| secret.to_vec(),
+            )
+            .map_err(|_| msg("tls13: key agreement failed")),
+        }
+    }
+    fn x25519_secret(&self) -> Option<&x25519_dalek::StaticSecret> {
+        match &self.private {
+            SharePrivate::X25519(secret) => Some(secret),
+            _ => None,
+        }
+    }
+}
+
+fn ext(out: &mut Vec<u8>, ext_type: u16, data: &[u8]) {
+    out.extend_from_slice(&ext_type.to_be_bytes());
+    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    out.extend_from_slice(data);
+}
+
+struct HelloContext<'a> {
+    server_name: Option<String>,
+    alpn: Vec<String>,
+    shape: &'a Shape,
+    shares: &'a [KeyShare],
+}
+
+fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
+    let shape = ctx.shape;
+    match ext_type {
+        0 => {
+            let name = ctx.server_name.as_ref()?;
+            let mut entry = vec![0u8];
+            entry.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            entry.extend_from_slice(name.as_bytes());
+            let mut data = Vec::new();
+            data.extend_from_slice(&(entry.len() as u16).to_be_bytes());
+            data.extend_from_slice(&entry);
+            Some(data)
+        }
+        5 => Some(vec![1, 0, 0, 0, 0]), // status_request OCSP, empty lists
+        10 => {
+            let mut list = Vec::new();
+            if shape.grease {
+                list.extend_from_slice(&grease_value().to_be_bytes());
+            }
+            for g in &shape.groups {
+                list.extend_from_slice(&g.to_be_bytes());
+            }
+            let mut data = Vec::new();
+            data.extend_from_slice(&(list.len() as u16).to_be_bytes());
+            data.extend_from_slice(&list);
+            Some(data)
+        }
+        11 => Some(vec![3, 0, 1, 2]),
+        13 => {
+            let mut data = Vec::new();
+            data.extend_from_slice(&((shape.sigalgs.len() * 2) as u16).to_be_bytes());
+            for s in &shape.sigalgs {
+                data.extend_from_slice(&s.to_be_bytes());
+            }
+            Some(data)
+        }
+        16 => {
+            if ctx.alpn.is_empty() {
+                return None;
+            }
+            let mut list = Vec::new();
+            for proto in &ctx.alpn {
+                list.push(proto.len() as u8);
+                list.extend_from_slice(proto.as_bytes());
+            }
+            let mut data = Vec::new();
+            data.extend_from_slice(&(list.len() as u16).to_be_bytes());
+            data.extend_from_slice(&list);
+            Some(data)
+        }
+        18 => Some(Vec::new()),                       // SCT
+        23 => Some(Vec::new()),                       // extended_master_secret
+        27 => Some(vec![2, 0, 2]),                    // compress_certificate: brotli
+        28 => Some(0x4001u16.to_be_bytes().to_vec()), // record_size_limit
+        34 => {
+            // delegated_credentials sigalgs
+            let schemes: [u16; 4] = [0x0403, 0x0503, 0x0603, 0x0807];
+            let mut data = Vec::new();
+            data.extend_from_slice(&((schemes.len() * 2) as u16).to_be_bytes());
+            for s in schemes {
+                data.extend_from_slice(&s.to_be_bytes());
+            }
+            Some(data)
+        }
+        35 => Some(Vec::new()), // session_ticket
+        43 => {
+            let mut data = vec![0u8]; // length filled below
+            if shape.grease {
+                data.extend_from_slice(&grease_value().to_be_bytes());
+            }
+            data.extend_from_slice(&[0x03, 0x04, 0x03, 0x03]);
+            data[0] = (data.len() - 1) as u8;
+            Some(data)
+        }
+        45 => Some(vec![1, 1]), // psk_key_exchange_modes: psk_dhe_ke
+        51 => {
+            let mut list = Vec::new();
+            if shape.grease {
+                list.extend_from_slice(&grease_value().to_be_bytes());
+                list.extend_from_slice(&1u16.to_be_bytes());
+                list.push(0);
+            }
+            for share in ctx.shares {
+                list.extend_from_slice(&share.group.to_be_bytes());
+                list.extend_from_slice(&(share.public.len() as u16).to_be_bytes());
+                list.extend_from_slice(&share.public);
+            }
+            let mut data = Vec::new();
+            data.extend_from_slice(&(list.len() as u16).to_be_bytes());
+            data.extend_from_slice(&list);
+            Some(data)
+        }
+        17513 => {
+            // application_settings (ALPS): supported protocols = alpn
+            let protos = if ctx.alpn.is_empty() {
+                vec!["h2".to_string()]
+            } else {
+                ctx.alpn.clone()
+            };
+            let mut list = Vec::new();
+            for proto in &protos {
+                list.push(proto.len() as u8);
+                list.extend_from_slice(proto.as_bytes());
+            }
+            let mut data = Vec::new();
+            data.extend_from_slice(&(list.len() as u16).to_be_bytes());
+            data.extend_from_slice(&list);
+            Some(data)
+        }
+        65281 => Some(vec![0]), // renegotiation_info
+        _ => None,
+    }
+}
+
+/// Build ClientHello handshake message. Returns (message, random).
+fn build_client_hello(
+    tls: &TlsOptions,
+    server: &str,
+    shape: &Shape,
+    shares: &[KeyShare],
+    session_id: &[u8; 32],
+) -> (Vec<u8>, [u8; 32]) {
+    build_client_hello_hrr(tls, server, shape, shares, session_id, None, None)
+}
+
+fn build_client_hello_hrr(
+    tls: &TlsOptions,
+    server: &str,
+    shape: &Shape,
+    shares: &[KeyShare],
+    session_id: &[u8; 32],
+    fixed_random: Option<[u8; 32]>,
+    cookie: Option<&[u8]>,
+) -> (Vec<u8>, [u8; 32]) {
+    let mut random = [0u8; 32];
+    match fixed_random {
+        Some(r) => random = r,
+        None => random.copy_from_slice(&rand_bytes(32)),
+    }
+    let server_name = if tls.disable_sni {
+        None
+    } else {
+        let name = tls
+            .server_name
+            .clone()
+            .unwrap_or_else(|| server.to_string());
+        if name.parse::<std::net::IpAddr>().is_ok() {
+            None
+        } else {
+            Some(name)
+        }
+    };
+    let alpn = if tls.alpn.is_empty() {
+        shape.default_alpn.clone()
+    } else {
+        tls.alpn.clone()
+    };
+    let ctx = HelloContext {
+        server_name,
+        alpn,
+        shape,
+        shares,
+    };
+    let mut extensions = Vec::new();
+    if shape.grease {
+        ext(&mut extensions, grease_value(), &[0]);
+    }
+    for ext_type in &shape.extensions {
+        if let Some(data) = build_extension(*ext_type, &ctx) {
+            ext(&mut extensions, *ext_type, &data);
+        }
+    }
+    if let Some(cookie) = cookie {
+        // HRR cookie extension (44): cookie vec16.
+        let mut data = (cookie.len() as u16).to_be_bytes().to_vec();
+        data.extend_from_slice(cookie);
+        ext(&mut extensions, 44, &data);
+    }
+    // utls padding extension to 512 when hello would be 256..512.
+    let approx = 4 + 2 + 32 + 1 + 32 + 2 + shape.ciphers.len() * 2 + 2 + 2 + extensions.len();
+    if (256..512).contains(&approx) {
+        let pad = 512 - approx - 4;
+        ext(&mut extensions, 21, &vec![0u8; pad]);
+    }
+    if shape.grease {
+        ext(&mut extensions, grease_value(), &[]);
+    }
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&random);
+    body.push(32);
+    body.extend_from_slice(session_id);
+    let mut ciphers = Vec::new();
+    if shape.grease {
+        ciphers.extend_from_slice(&grease_value().to_be_bytes());
+    }
+    for c in &shape.ciphers {
+        ciphers.extend_from_slice(&c.to_be_bytes());
+    }
+    body.extend_from_slice(&(ciphers.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ciphers);
+    body.extend_from_slice(&[1, 0]);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let mut hello = vec![1u8];
+    hello.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    hello.extend_from_slice(&body);
+    (hello, random)
+}
+
+// ---- certificate helpers (DER) ----
+
+/// One DER TLV: (tag, header_len, content_len).
+fn der_tlv(data: &[u8]) -> Option<(u8, usize, usize)> {
+    if data.len() < 2 {
+        return None;
+    }
+    let tag = data[0];
+    let first_len = data[1];
+    if first_len & 0x80 == 0 {
+        Some((tag, 2, first_len as usize))
+    } else {
+        let n = (first_len & 0x7f) as usize;
+        if n == 0 || n > 4 || data.len() < 2 + n {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | data[2 + i] as usize;
+        }
+        Some((tag, 2 + n, len))
+    }
+}
+
+fn der_children(content: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < content.len() {
+        match der_tlv(&content[pos..]) {
+            Some((_, header, len)) if pos + header + len <= content.len() => {
+                out.push(&content[pos..pos + header + len]);
+                pos += header + len;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn der_content(tlv: &[u8]) -> &[u8] {
+    match der_tlv(tlv) {
+        Some((_, header, len)) => &tlv[header..header + len],
+        None => &[],
+    }
+}
+
+/// (spki_der, signature_bytes, ed25519_public_key) of a leaf cert.
+#[allow(clippy::type_complexity)]
+pub(crate) fn cert_parts(cert: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> {
+    let outer = der_children(der_content(cert));
+    if outer.len() != 3 {
+        return None;
+    }
+    let tbs = der_children(der_content(outer[0]));
+    // tbs: [0] version?, serial, alg, issuer, validity, subject, spki, ...
+    let spki_index = if !tbs.is_empty() && tbs[0][0] == 0xa0 {
+        6
+    } else {
+        5
+    };
+    let spki = tbs.get(spki_index)?;
+    let signature = der_content(outer[2]);
+    if signature.is_empty() {
+        return None;
+    }
+    let spki_children = der_children(der_content(spki));
+    let mut ed_pub = None;
+    if spki_children.len() == 2 {
+        let alg_children = der_children(der_content(spki_children[0]));
+        if !alg_children.is_empty() {
+            // OID 1.3.101.112 = 2b 65 70
+            if der_content(alg_children[0]) == [0x2b, 0x65, 0x70] {
+                let bit_string = der_content(spki_children[1]);
+                if bit_string.len() == 33 && bit_string[0] == 0 {
+                    ed_pub = Some(bit_string[1..].to_vec());
+                }
+            }
+        }
+    }
+    Some((spki.to_vec(), signature[1..].to_vec(), ed_pub))
+}
+
+pub(crate) fn sha256_hex(data: &[u8]) -> Vec<u8> {
+    sha2::Sha256::digest(data).to_vec()
+}
+
+/// common/tls VerifyPinnedCertificate: leaf cert SHA256 or SPKI
+/// SHA256 must match one of the configured pins.
+pub(crate) fn verify_pinned(
+    cert_pins: &[Vec<u8>],
+    spki_pins: &[Vec<u8>],
+    certs: &[Vec<u8>],
+) -> Result<(), CoreError> {
+    if certs.is_empty() {
+        return Err(msg("tls: missing peer certificate"));
+    }
+    if !cert_pins.is_empty() && cert_pins.contains(&sha256_hex(&certs[0])) {
+        return Ok(());
+    }
+    if !spki_pins.is_empty() {
+        if let Some((spki, _, _)) = cert_parts(&certs[0]) {
+            if spki_pins.contains(&sha256_hex(&spki)) {
+                return Ok(());
+            }
+        }
+    }
+    Err(msg("tls: certificate pinning verification failed"))
+}
+
+pub(crate) fn decode_pins(pins: &[String]) -> Result<Vec<Vec<u8>>, CoreError> {
+    pins.iter()
+        .map(|p| {
+            crate::tls::base64_decode(p.trim())
+                .ok_or_else(|| msg(format!("tls: decode certificate pin: {p}")))
+        })
+        .collect()
+}
+
+/// Certificate chain + name + CertificateVerify verification.
+/// `roots_der` empty = webpki roots.
+pub(crate) fn verify_chain(
+    tls: &TlsOptions,
+    server: &str,
+    certs: &[Vec<u8>],
+    roots_der: &[Vec<u8>],
+) -> Result<(), CoreError> {
+    if certs.is_empty() {
+        return Err(msg("tls13: missing certificate"));
+    }
+    let ee_der = rustls::pki_types::CertificateDer::from(certs[0].clone());
+    let ee = webpki::EndEntityCert::try_from(&ee_der)
+        .map_err(|e| msg(format!("tls13 certificate: {e}")))?;
+    let intermediates: Vec<rustls::pki_types::CertificateDer> = certs[1..]
+        .iter()
+        .map(|c| rustls::pki_types::CertificateDer::from(c.clone()))
+        .collect();
+    let root_ders: Vec<rustls::pki_types::CertificateDer> = roots_der
+        .iter()
+        .map(|der| rustls::pki_types::CertificateDer::from(der.clone()))
+        .collect();
+    let anchors: Vec<rustls::pki_types::TrustAnchor> = root_ders
+        .iter()
+        .filter_map(|der| webpki::anchor_from_trusted_cert(der).ok())
+        .collect();
+    let anchor_refs: &[rustls::pki_types::TrustAnchor] = if roots_der.is_empty() {
+        webpki_roots::TLS_SERVER_ROOTS
+    } else {
+        if anchors.is_empty() {
+            return Err(msg("tls13: failed to parse certificate roots"));
+        }
+        &anchors
+    };
+    ee.verify_for_usage(
+        webpki::ALL_VERIFICATION_ALGS,
+        anchor_refs,
+        &intermediates,
+        rustls::pki_types::UnixTime::now(),
+        webpki::KeyUsage::server_auth(),
+        None,
+        None,
+    )
+    .map_err(|e| msg(format!("tls13 certificate verify: {e}")))?;
+    let name_str = tls
+        .server_name
+        .clone()
+        .unwrap_or_else(|| server.to_string());
+    let server_name = rustls::pki_types::ServerName::try_from(name_str.as_str())
+        .map_err(|_| msg(format!("invalid tls server_name {name_str}")))?;
+    ee.verify_is_valid_for_subject_name(&server_name)
+        .map_err(|e| msg(format!("tls13 certificate name: {e}")))
+}
+
+fn verify_cert_signature(
+    certs: &[Vec<u8>],
+    scheme: u16,
+    signature: &[u8],
+    transcript_before_cv: &[u8],
+    suite: Suite,
+) -> Result<(), CoreError> {
+    let ee_der = rustls::pki_types::CertificateDer::from(certs[0].clone());
+    let ee = webpki::EndEntityCert::try_from(&ee_der)
+        .map_err(|e| msg(format!("tls13 certificate: {e}")))?;
+    let alg: &dyn rustls::pki_types::SignatureVerificationAlgorithm = match scheme {
+        0x0403 => webpki::ring::ECDSA_P256_SHA256,
+        0x0503 => webpki::ring::ECDSA_P384_SHA384,
+        0x0804 => webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        0x0805 => webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        0x0806 => webpki::ring::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+        0x0807 => webpki::ring::ED25519,
+        other => {
+            return Err(msg(format!(
+                "tls13: unsupported certificate verify scheme {other:#06x}"
+            )))
+        }
+    };
+    let mut signed = vec![0x20u8; 64];
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    signed.push(0);
+    signed.extend_from_slice(&suite.hash(transcript_before_cv));
+    ee.verify_signature(alg, &signed, signature)
+        .map_err(|e| msg(format!("tls13 certificate verify signature: {e}")))
+}
+
+const HRR_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
+
+async fn read_record(stream: &mut BoxStream) -> Result<(u8, Vec<u8>), CoreError> {
+    let mut header = [0u8; 5];
+    stream
+        .read_exact(&mut header)
+        .await
+        .map_err(|e| msg(format!("tls13 read: {e}")))?;
+    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    if len > MAX_PLAINTEXT + 2048 {
+        return Err(msg("tls13: record too large"));
+    }
+    let mut payload = vec![0u8; len];
+    stream
+        .read_exact(&mut payload)
+        .await
+        .map_err(|e| msg(format!("tls13 read: {e}")))?;
+    Ok((header[0], payload))
+}
+
+fn record_header(content_type: u8, len: usize) -> [u8; 5] {
+    let mut header = [content_type, 0x03, 0x03, 0, 0];
+    header[3..5].copy_from_slice(&(len as u16).to_be_bytes());
+    header
+}
+
+/// uTLS / REALITY dial over an already-connected stream.
+/// `roots_der`: custom roots from certificate/certificate_path.
+/// `client_cert`: (chain DER, PKCS#8 key DER) if configured.
+pub async fn dial_tls13(
+    mut stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+    roots_der: &[Vec<u8>],
+    client_cert: Option<&(Vec<Vec<u8>>, Vec<u8>)>,
+) -> Result<BoxStream, CoreError> {
+    let fingerprint = tls
+        .utls
+        .as_ref()
+        .map(|u| u.fingerprint.as_str())
+        .unwrap_or("");
+    let shape = shape_for(fingerprint);
+    let reality = tls.reality.as_ref().filter(|r| r.enabled);
+    let mut share_groups = shape.key_shares.clone();
+    if reality.is_some() && !share_groups.contains(&29) {
+        share_groups.insert(0, 29);
+    }
+    let mut shares: Vec<KeyShare> = Vec::new();
+    for group in &share_groups {
+        shares.push(gen_key_share(*group)?);
+    }
+
+    let mut session_id_arr = [0u8; 32];
+    session_id_arr.copy_from_slice(&rand_bytes(32));
+    let (mut client_hello, random) =
+        build_client_hello(tls, server, &shape, &shares, &session_id_arr);
+
+    // REALITY session-ID authentication (reality_client.go).
+    let mut reality_auth_key: Option<Vec<u8>> = None;
+    if let Some(reality) = reality {
+        let public_key = crate::tls::base64_decode_url(reality.public_key.trim())
+            .ok_or_else(|| msg("reality: decode public_key"))?;
+        if public_key.len() != 32 {
+            return Err(msg("reality: invalid public_key"));
+        }
+        let short_id =
+            decode_hex(&reality.short_id).ok_or_else(|| msg("reality: decode short_id"))?;
+        if short_id.len() > 8 {
+            return Err(msg("reality: invalid short_id"));
+        }
+        // Session ID sits at offset 39 in the handshake message;
+        // AAD is the hello with the session ID zeroed (official
+        // copies the zeroed ID into hello.Raw before sealing).
+        let sid_offset = 39;
+        for b in &mut client_hello[sid_offset..sid_offset + 32] {
+            *b = 0;
+        }
+        let mut plain = [0u8; 16];
+        plain[0] = 1;
+        plain[1] = 8;
+        plain[2] = 2;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        plain[4..8].copy_from_slice(&now.to_be_bytes());
+        plain[8..8 + short_id.len()].copy_from_slice(&short_id);
+        let secret = shares
+            .iter()
+            .find(|s| s.group == 29)
+            .and_then(|s| s.x25519_secret())
+            .expect("x25519 share for reality");
+        let peer: [u8; 32] = public_key.as_slice().try_into().unwrap();
+        let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+        let auth_key = hkdf_sha256(shared.as_bytes(), &random[..20], b"REALITY", 32);
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&auth_key).unwrap();
+        let sealed = cipher
+            .encrypt(
+                (&random[20..32]).into(),
+                Payload {
+                    msg: &plain,
+                    aad: &client_hello,
+                },
+            )
+            .map_err(|_| msg("reality: seal session id failed"))?;
+        client_hello[sid_offset..sid_offset + 32].copy_from_slice(&sealed);
+        reality_auth_key = Some(auth_key);
+    }
+
+    let mut record = vec![HANDSHAKE, 0x03, 0x01];
+    record.extend_from_slice(&(client_hello.len() as u16).to_be_bytes());
+    record.extend_from_slice(&client_hello);
+    stream
+        .write_all(&record)
+        .await
+        .map_err(|e| msg(format!("tls13 write: {e}")))?;
+    let mut transcript = client_hello.clone();
+
+    // ServerHello, with one HelloRetryRequest round (RFC 8446
+    // 4.1.4): transcript becomes message_hash(CH1) || HRR || CH2.
+    let (_server_hello, suite, server_share_group, server_share) = loop {
+        let (content_type, payload) = read_record(&mut stream).await?;
+        let parsed = match content_type {
+            HANDSHAKE => parse_server_hello(&payload)?,
+            ALERT => return Err(msg("tls13: server alert during handshake")),
+            CHANGE_CIPHER_SPEC => continue,
+            _ => return Err(msg("tls13: unexpected record before ServerHello")),
+        };
+        let (message, suite, group, share, is_hrr, cookie) = parsed;
+        if !is_hrr {
+            transcript.extend_from_slice(&message);
+            break (message, suite, group, share);
+        }
+        if reality_auth_key.is_some() {
+            // REALITY auth is bound to the first ClientHello bytes.
+            return Err(msg("reality: HelloRetryRequest unsupported"));
+        }
+        if ![29u16, 23, 24].contains(&group) {
+            return Err(msg(format!(
+                "tls13: HelloRetryRequest selected unsupported group {group}"
+            )));
+        }
+        shares = vec![gen_key_share(group)?];
+        let (hello2, _) = build_client_hello_hrr(
+            tls,
+            server,
+            &shape,
+            &shares,
+            &session_id_arr,
+            Some(random),
+            cookie.as_deref(),
+        );
+        let mut record = vec![HANDSHAKE, 0x03, 0x01];
+        record.extend_from_slice(&(hello2.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hello2);
+        stream
+            .write_all(&record)
+            .await
+            .map_err(|e| msg(format!("tls13 write: {e}")))?;
+        let hash = suite.hash(&transcript);
+        transcript.clear();
+        transcript.push(254); // message_hash
+        transcript.extend_from_slice(&(hash.len() as u32).to_be_bytes()[1..]);
+        transcript.extend_from_slice(&hash);
+        transcript.extend_from_slice(&message);
+        transcript.extend_from_slice(&hello2);
+    };
+
+    let share_index = shares
+        .iter()
+        .position(|s| s.group == server_share_group)
+        .ok_or_else(|| {
+            msg(format!(
+                "tls13: server selected key share group {server_share_group} not offered"
+            ))
+        })?;
+    let share = shares.into_iter().nth(share_index).unwrap();
+    let shared = share.agree(&server_share)?;
+
+    let zeros = vec![0u8; suite.hash_len()];
+    let early = suite.hkdf_extract(&zeros, &zeros);
+    let derived = suite.derive_secret(&early, "derived", &[]);
+    let handshake_secret = suite.hkdf_extract(&derived, &shared);
+    let client_hs = suite.derive_secret(&handshake_secret, "c hs traffic", &transcript);
+    let server_hs = suite.derive_secret(&handshake_secret, "s hs traffic", &transcript);
+    let server_key = suite.expand_label(&server_hs, "key", &[], suite.key_len());
+    let server_iv = suite.expand_label(&server_hs, "iv", &[], 12);
+
+    // Server flight.
+    let cert_pins = decode_pins(&tls.certificate_sha256)?;
+    let spki_pins = decode_pins(&tls.certificate_public_key_sha256)?;
+    let pinning = !cert_pins.is_empty() || !spki_pins.is_empty();
+    let mut certs: Vec<Vec<u8>> = Vec::new();
+    let mut cert_request: Option<Vec<u16>> = None;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut seq: u64 = 0;
+    let mut server_finished = false;
+    let mut reality_verified = false;
+    while !server_finished {
+        let (content_type, payload) = read_record(&mut stream).await?;
+        match content_type {
+            CHANGE_CIPHER_SPEC => continue,
+            ALERT => return Err(msg("tls13: server alert during handshake")),
+            APPLICATION_DATA => {}
+            _ => return Err(msg("tls13: unexpected record in server flight")),
+        }
+        let header = record_header(APPLICATION_DATA, payload.len());
+        let plain = suite.aead(&server_key, &server_iv, seq, &header, &payload, false)?;
+        seq += 1;
+        let (content, inner_type) = strip_inner(&plain)?;
+        if inner_type == ALERT {
+            return Err(msg("tls13: server alert during handshake"));
+        }
+        if inner_type != HANDSHAKE {
+            return Err(msg("tls13: unexpected inner content type"));
+        }
+        pending.extend_from_slice(content);
+        while pending.len() >= 4 {
+            let msg_len = u32::from_be_bytes([0, pending[1], pending[2], pending[3]]) as usize;
+            if pending.len() < 4 + msg_len {
+                break;
+            }
+            let message: Vec<u8> = pending.drain(..4 + msg_len).collect();
+            let msg_type = message[0];
+            let body = &message[4..];
+            match msg_type {
+                8 => {} // EncryptedExtensions
+                13 => {
+                    // CertificateRequest: context vec8, extensions vec16
+                    let mut r = Reader::new(body);
+                    let _context = r.vec8()?;
+                    let extensions = r.vec16()?.to_vec();
+                    let mut er = Reader::new(&extensions);
+                    let mut schemes = Vec::new();
+                    while er.pos < extensions.len() {
+                        let ext_type = er.u16()?;
+                        let data = er.vec16()?.to_vec();
+                        if ext_type == 13 {
+                            let mut sr = Reader::new(&data);
+                            let list = sr.vec16()?.to_vec();
+                            let mut lr = Reader::new(&list);
+                            while lr.pos < list.len() {
+                                schemes.push(lr.u16()?);
+                            }
+                        }
+                    }
+                    cert_request = Some(schemes);
+                }
+                11 => {
+                    let mut r = Reader::new(body);
+                    r.vec8()?;
+                    let list = r.vec24()?.to_vec();
+                    let mut lr = Reader::new(&list);
+                    while lr.pos < list.len() {
+                        certs.push(lr.vec24()?.to_vec());
+                        lr.vec16()?;
+                    }
+                    if pinning {
+                        verify_pinned(&cert_pins, &spki_pins, &certs)?;
+                    }
+                    if let Some(auth_key) = &reality_auth_key {
+                        // realityVerifier.VerifyPeerCertificate.
+                        if let Some((_, signature, Some(ed_pub))) = cert_parts(&certs[0]) {
+                            let expected = hmac::<sha2::Sha512>(auth_key, &ed_pub, 128);
+                            if expected == signature {
+                                reality_verified = true;
+                            }
+                        }
+                        if !reality_verified && !tls.insecure {
+                            verify_chain(tls, server, &certs, roots_der)?;
+                        }
+                    } else if !tls.insecure && !pinning {
+                        verify_chain(tls, server, &certs, roots_der)?;
+                    }
+                }
+                15 => {
+                    if certs.is_empty() {
+                        return Err(msg("tls13: CertificateVerify without Certificate"));
+                    }
+                    if !tls.insecure && !reality_verified {
+                        let mut r = Reader::new(body);
+                        let scheme = r.u16()?;
+                        let signature = r.vec16()?.to_vec();
+                        verify_cert_signature(&certs, scheme, &signature, &transcript, suite)?;
+                    }
+                }
+                20 => {
+                    let finished_key =
+                        suite.expand_label(&server_hs, "finished", &[], suite.hash_len());
+                    let expected = suite.hmac(&finished_key, &suite.hash(&transcript));
+                    if body != expected.as_slice() {
+                        return Err(msg("tls13: server Finished verification failed"));
+                    }
+                    server_finished = true;
+                }
+                4 => {} // NewSessionTicket
+                other => return Err(msg(format!("tls13: unexpected handshake message {other}"))),
+            }
+            transcript.extend_from_slice(&message);
+            if server_finished {
+                break;
+            }
+        }
+    }
+    if reality_auth_key.is_some() && !reality_verified {
+        // Official fires a fallback HTTPS request, then errors.
+        return Err(msg("reality: verification failed"));
+    }
+
+    // Client flight: [Certificate, CertificateVerify,] Finished.
+    let derived = suite.derive_secret(&handshake_secret, "derived", &[]);
+    let master = suite.hkdf_extract(&derived, &zeros);
+    let client_app = suite.derive_secret(&master, "c ap traffic", &transcript);
+    let server_app = suite.derive_secret(&master, "s ap traffic", &transcript);
+
+    let mut client_flight: Vec<u8> = Vec::new();
+    if let Some(schemes) = &cert_request {
+        match client_cert {
+            Some((chain, key_der)) => {
+                let mut cert_body = vec![0u8]; // empty context
+                let mut list = Vec::new();
+                for cert in chain {
+                    list.extend_from_slice(&(cert.len() as u32).to_be_bytes()[1..]);
+                    list.extend_from_slice(cert);
+                    list.extend_from_slice(&0u16.to_be_bytes());
+                }
+                cert_body.extend_from_slice(&(list.len() as u32).to_be_bytes()[1..]);
+                cert_body.extend_from_slice(&list);
+                let mut cert_msg = vec![11u8];
+                cert_msg.extend_from_slice(&(cert_body.len() as u32).to_be_bytes()[1..]);
+                cert_msg.extend_from_slice(&cert_body);
+                client_flight.extend_from_slice(&cert_msg);
+                transcript.extend_from_slice(&cert_msg);
+
+                let (scheme, signature) = sign_client_verify(key_der, schemes, &transcript, suite)?;
+                let mut cv_body = Vec::new();
+                cv_body.extend_from_slice(&scheme.to_be_bytes());
+                cv_body.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+                cv_body.extend_from_slice(&signature);
+                let mut cv_msg = vec![15u8];
+                cv_msg.extend_from_slice(&(cv_body.len() as u32).to_be_bytes()[1..]);
+                cv_msg.extend_from_slice(&cv_body);
+                client_flight.extend_from_slice(&cv_msg);
+                transcript.extend_from_slice(&cv_msg);
+            }
+            None => {
+                // Empty certificate list (no client cert configured).
+                let cert_msg = [11u8, 0, 0, 4, 0, 0, 0, 0];
+                client_flight.extend_from_slice(&cert_msg);
+                transcript.extend_from_slice(&cert_msg);
+            }
+        }
+    }
+    let finished_key = suite.expand_label(&client_hs, "finished", &[], suite.hash_len());
+    let verify_data = suite.hmac(&finished_key, &suite.hash(&transcript));
+    client_flight.push(20);
+    client_flight.extend_from_slice(&(verify_data.len() as u32).to_be_bytes()[1..]);
+    client_flight.extend_from_slice(&verify_data);
+
+    let client_key = suite.expand_label(&client_hs, "key", &[], suite.key_len());
+    let client_iv = suite.expand_label(&client_hs, "iv", &[], 12);
+    let mut inner = client_flight;
+    inner.push(HANDSHAKE);
+    let header = record_header(APPLICATION_DATA, inner.len() + 16);
+    let cipher = suite.aead(&client_key, &client_iv, 0, &header, &inner, true)?;
+    stream
+        .write_all(&[CHANGE_CIPHER_SPEC, 0x03, 0x03, 0, 1, 1])
+        .await
+        .map_err(|e| msg(format!("tls13 write: {e}")))?;
+    stream
+        .write_all(&header)
+        .await
+        .map_err(|e| msg(format!("tls13 write: {e}")))?;
+    stream
+        .write_all(&cipher)
+        .await
+        .map_err(|e| msg(format!("tls13 write: {e}")))?;
+
+    let app_client_key = suite.expand_label(&client_app, "key", &[], suite.key_len());
+    let app_client_iv = suite.expand_label(&client_app, "iv", &[], 12);
+    let app_server_key = suite.expand_label(&server_app, "key", &[], suite.key_len());
+    let app_server_iv = suite.expand_label(&server_app, "iv", &[], 12);
+    Ok(app_bridge(
+        stream,
+        suite,
+        (app_client_key, app_client_iv),
+        (app_server_key, app_server_iv),
+        pending,
+    ))
+}
+
+fn strip_inner(plain: &[u8]) -> Result<(&[u8], u8), CoreError> {
+    let mut end = plain.len();
+    while end > 0 && plain[end - 1] == 0 {
+        end -= 1;
+    }
+    if end == 0 {
+        return Err(msg("tls13: empty inner plaintext"));
+    }
+    Ok((&plain[..end - 1], plain[end - 1]))
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_server_hello(
+    payload: &[u8],
+) -> Result<(Vec<u8>, Suite, u16, Vec<u8>, bool, Option<Vec<u8>>), CoreError> {
+    let mut reader = Reader::new(payload);
+    if reader.u8()? != 2 {
+        return Err(msg("tls13: expected ServerHello"));
+    }
+    let body = reader.vec24()?.to_vec();
+    let message_len = 4 + body.len();
+    let mut sh = Reader::new(&body);
+    sh.take(2)?;
+    let random = sh.take(32)?.to_vec();
+    let is_hrr = random == HRR_RANDOM;
+    sh.vec8()?;
+    let suite_id = sh.u16()?;
+    let suite = Suite::from_id(suite_id).ok_or_else(|| {
+        msg(format!(
+            "tls13: server selected unsupported cipher suite {suite_id:#06x} (TLS 1.2-only server?)"
+        ))
+    })?;
+    sh.u8()?;
+    let extensions = sh.vec16()?.to_vec();
+    let mut server_share: Option<(u16, Vec<u8>)> = None;
+    let mut cookie: Option<Vec<u8>> = None;
+    let mut is_tls13 = false;
+    let mut er = Reader::new(&extensions);
+    while er.pos < extensions.len() {
+        let ext_type = er.u16()?;
+        let data = er.vec16()?.to_vec();
+        match ext_type {
+            43 => is_tls13 = data == [0x03, 0x04],
+            51 => {
+                let mut ks = Reader::new(&data);
+                let group = ks.u16()?;
+                if is_hrr {
+                    // HRR key_share carries only the selected group.
+                    server_share = Some((group, Vec::new()));
+                } else {
+                    server_share = Some((group, ks.vec16()?.to_vec()));
+                }
+            }
+            44 => {
+                let mut cr = Reader::new(&data);
+                cookie = Some(cr.vec16()?.to_vec());
+            }
+            _ => {}
+        }
+    }
+    if !is_tls13 {
+        return Err(msg(
+            "tls13: server did not negotiate TLS 1.3 (utls/reality path is TLS 1.3 only)",
+        ));
+    }
+    let (group, share) = server_share.ok_or_else(|| msg("tls13: missing key_share"))?;
+    Ok((
+        payload[..message_len].to_vec(),
+        suite,
+        group,
+        share,
+        is_hrr,
+        cookie,
+    ))
+}
+
+fn sign_client_verify(
+    key_der: &[u8],
+    schemes: &[u16],
+    transcript: &[u8],
+    suite: Suite,
+) -> Result<(u16, Vec<u8>), CoreError> {
+    let mut signed = vec![0x20u8; 64];
+    signed.extend_from_slice(b"TLS 1.3, client CertificateVerify");
+    signed.push(0);
+    signed.extend_from_slice(&suite.hash(transcript));
+    let rng = ring::rand::SystemRandom::new();
+    // Try key types in scheme-preference order.
+    if schemes.contains(&0x0807) {
+        if let Ok(key) = ring::signature::Ed25519KeyPair::from_pkcs8(key_der) {
+            return Ok((0x0807, key.sign(&signed).as_ref().to_vec()));
+        }
+    }
+    for (scheme, alg) in [
+        (0x0403u16, &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING),
+        (0x0503, &ring::signature::ECDSA_P384_SHA384_FIXED_SIGNING),
+    ] {
+        if schemes.contains(&scheme) {
+            if let Ok(key) = ring::signature::EcdsaKeyPair::from_pkcs8(alg, key_der, &rng) {
+                let sig = key
+                    .sign(&rng, &signed)
+                    .map_err(|_| msg("tls13: client certificate signing failed"))?;
+                // ring gives raw r||s; TLS wants DER sequence.
+                return Ok((scheme, ecdsa_raw_to_der(sig.as_ref())));
+            }
+        }
+    }
+    for scheme in [0x0804u16, 0x0805, 0x0806] {
+        if schemes.contains(&scheme) {
+            if let Ok(key) = ring::signature::RsaKeyPair::from_pkcs8(key_der) {
+                let padding: &'static dyn ring::signature::RsaEncoding = match scheme {
+                    0x0804 => &ring::signature::RSA_PSS_SHA256,
+                    0x0805 => &ring::signature::RSA_PSS_SHA384,
+                    _ => &ring::signature::RSA_PSS_SHA512,
+                };
+                let mut sig = vec![0u8; key.public().modulus_len()];
+                if key.sign(padding, &rng, &signed, &mut sig).is_ok() {
+                    return Ok((scheme, sig));
+                }
+            }
+        }
+    }
+    Err(msg(
+        "tls13: client key type does not match server signature schemes",
+    ))
+}
+
+fn ecdsa_raw_to_der(raw: &[u8]) -> Vec<u8> {
+    let half = raw.len() / 2;
+    let encode_int = |bytes: &[u8]| -> Vec<u8> {
+        let mut b = bytes;
+        while b.len() > 1 && b[0] == 0 {
+            b = &b[1..];
+        }
+        let mut out = vec![0x02];
+        if b[0] & 0x80 != 0 {
+            out.push((b.len() + 1) as u8);
+            out.push(0);
+        } else {
+            out.push(b.len() as u8);
+        }
+        out.extend_from_slice(b);
+        out
+    };
+    let mut body = encode_int(&raw[..half]);
+    body.extend_from_slice(&encode_int(&raw[half..]));
+    let mut out = vec![0x30, body.len() as u8];
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Application-data record layer over a duplex bridge.
+fn app_bridge(
+    stream: BoxStream,
+    suite: Suite,
+    client: (Vec<u8>, Vec<u8>),
+    server: (Vec<u8>, Vec<u8>),
+    leftover_handshake: Vec<u8>,
+) -> BoxStream {
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut rd, wr) = tokio::io::split(stream);
+    let wr = std::sync::Arc::new(tokio::sync::Mutex::new(wr));
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    let wr_write = wr.clone();
+    let (client_key, client_iv) = client;
+    tokio::spawn(async move {
+        let mut seq: u64 = 0;
+        let mut buf = [0u8; MAX_PLAINTEXT];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut inner = buf[..n].to_vec();
+                    inner.push(APPLICATION_DATA);
+                    let header = record_header(APPLICATION_DATA, inner.len() + 16);
+                    let Ok(cipher) =
+                        suite.aead(&client_key, &client_iv, seq, &header, &inner, true)
+                    else {
+                        break;
+                    };
+                    seq += 1;
+                    let mut guard = wr_write.lock().await;
+                    if guard.write_all(&header).await.is_err()
+                        || guard.write_all(&cipher).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        // close_notify alert (level warning, description 0).
+        let inner = [1u8, 0, ALERT];
+        let header = record_header(APPLICATION_DATA, inner.len() + 16);
+        if let Ok(cipher) = suite.aead(&client_key, &client_iv, seq, &header, &inner, true) {
+            let mut guard = wr_write.lock().await;
+            let _ = guard.write_all(&header).await;
+            let _ = guard.write_all(&cipher).await;
+            let _ = guard.shutdown().await;
+        }
+    });
+    let (server_key, server_iv) = server;
+    tokio::spawn(async move {
+        let mut seq: u64 = 0;
+        let mut pending = leftover_handshake;
+        // Leftover bytes are handshake messages (e.g. NST) already
+        // decrypted; drop complete messages, keep partial tail is
+        // not expected across Finished.
+        pending.clear();
+        loop {
+            let mut header = [0u8; 5];
+            if rd.read_exact(&mut header).await.is_err() {
+                break;
+            }
+            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            if len > MAX_PLAINTEXT + 2048 {
+                break;
+            }
+            let mut payload = vec![0u8; len];
+            if rd.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            match header[0] {
+                CHANGE_CIPHER_SPEC => continue,
+                ALERT => break,
+                APPLICATION_DATA => {
+                    let Ok(plain) =
+                        suite.aead(&server_key, &server_iv, seq, &header, &payload, false)
+                    else {
+                        break;
+                    };
+                    seq += 1;
+                    let Ok((content, inner_type)) = strip_inner(&plain) else {
+                        break;
+                    };
+                    match inner_type {
+                        APPLICATION_DATA => {
+                            if app_wr.write_all(content).await.is_err() {
+                                break;
+                            }
+                        }
+                        ALERT => break,
+                        HANDSHAKE => continue, // NewSessionTicket etc.
+                        _ => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    Box::pin(app)
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// ECHConfigList parsing (common/tls/ech_shared.go marshalECHConfig
+/// inverse): validates structure and returns (config_id,
+/// public_name, kem_id). The ECH handshake itself is not ported;
+/// callers error explicitly after parsing.
+pub fn parse_ech_config_list(data: &[u8]) -> Result<Vec<(u8, String, u16)>, CoreError> {
+    let mut reader = Reader::new(data);
+    let list = reader.vec16()?.to_vec();
+    let mut lr = Reader::new(&list);
+    let mut out = Vec::new();
+    while lr.pos < list.len() {
+        let version = lr.u16()?;
+        if version != 0xfe0d {
+            return Err(msg(format!(
+                "ech: unsupported config version {version:#06x}"
+            )));
+        }
+        let contents = lr.vec16()?.to_vec();
+        let mut cr = Reader::new(&contents);
+        let config_id = cr.u8()?;
+        let kem_id = cr.u16()?;
+        let _public_key = cr.vec16()?;
+        let cipher_suites = cr.vec16()?;
+        if cipher_suites.len() % 4 != 0 || cipher_suites.is_empty() {
+            return Err(msg("ech: invalid cipher suites"));
+        }
+        let _max_name_len = cr.u8()?;
+        let public_name = cr.vec8()?;
+        let public_name =
+            String::from_utf8(public_name.to_vec()).map_err(|_| msg("ech: invalid public_name"))?;
+        let _extensions = cr.vec16()?;
+        out.push((config_id, public_name, kem_id));
+    }
+    if out.is_empty() {
+        return Err(msg("ech: empty config list"));
+    }
+    Ok(out)
+}

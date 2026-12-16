@@ -33,8 +33,10 @@ adapter traits.
   inbound/outbound/endpoint/route/dns/provider (reference: `option/`).
 - `adapter` — traits between layers (context, inbound, outbound,
   endpoint, route, dns, provider).
-- `transport` — TLS, QUIC socket helpers, stream transports
-  (WebSocket etc.), userspace IP stack device; reality placeholder.
+- `transport` — TLS (rustls path plus a hand-written TLS 1.3
+  client for uTLS shapes and REALITY), QUIC socket helpers, stream
+  transports (ws/httpupgrade/grpc/http/quic/xhttp), multiplex
+  (smux/yamux/h2mux), userspace IP stack device.
 - `proto` — inbound (mixed, tun) and outbound protocol
   implementations plus groups (reference: `protocol/`).
 - `endpoint` — WireGuard endpoint (reference: `protocol/wireguard/`).
@@ -72,7 +74,13 @@ wifi/interfaces/connection-owner, log/mode/select pushes),
 cache_file (selector/mode/fakeip/DNS persistence, JSON format)
 and clash_api (configs/proxies/rules/connections/traffic/logs/
 version, secret auth, external UI static hosting, clash mode
-synced into route/DNS conditions), NTP sync (direct UDP).
+synced into route/DNS conditions), NTP sync (direct UDP),
+transport/TLS long tail (REALITY client, uTLS ClientHello shapes,
+ECH config parsing with explicit handshake error, TLS fields
+incl. pinning/custom roots/client cert/fragment, ws early data,
+grpc/httpupgrade/http/quic/xhttp transports, multiplex
+smux/yamux/h2mux with padding, vless vision padding, vless
+encryption mlkem768x25519plus).
 Other services/experimental sections are modeled and rejected
 at startup listing all of them. Everything else reports unimplemented
 explicitly; deviations are stated in module docs.

@@ -1,0 +1,597 @@
+//! XHTTP (splithttp) client transport, SBR extension
+//! (Felixardian/sing-box branch SBR: `option/v2rayxhttp.go`,
+//! `transport/v2rayxhttp/`; semantics from XTLS/Xray-core
+//! splithttp). Official sing-box has no xhttp transport.
+//!
+//! Modes: stream-one (single POST, chunked up + chunked down),
+//! stream-up (GET download + POST upload long request),
+//! packet-up (GET download + sequenced POST packets), auto
+//! (packet-up, or stream-one with REALITY — the engine passes
+//! reality through mode resolution; here auto = packet-up when a
+//! redial closure is available, else stream-one).
+//! Session/seq placement: path (default), query, header, cookie.
+//! Uplink data placement: body (default), header, cookie
+//! (base64url). Padding: Referer header with x_padding query of
+//! repeated 'X' (100-1000 default, x_padding_bytes range).
+//! Download: Content-Type text/event-stream unless no_sse_header,
+//! upload application/grpc unless no_grpc_header.
+//!
+//! Deviations (explicit): HTTP/1.1 only (official SBR uses h2/h3
+//! when ALPN negotiates them; xmux pooling, download_settings,
+//! padding obfs mode and QUIC congestion fields are rejected at
+//! config parse); user_agent browser header sets are reduced to a
+//! User-Agent header only.
+
+use common::{msg, BoxStream, CoreError};
+use option::XHttpOptions;
+use std::future::Future;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn rand_range(range: (i64, i64), default: (i64, i64)) -> i64 {
+    let (from, to) = if range == (0, 0) { default } else { range };
+    if to <= from {
+        return from;
+    }
+    from + (crate::tls13::rand_bytes(2)[0] as i64 * 256 + crate::tls13::rand_bytes(1)[0] as i64)
+        % (to - from + 1)
+}
+
+fn session_id() -> String {
+    let b = crate::tls13::rand_bytes(16);
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6] & 0x0f, b[7], (b[8] & 0x3f) | 0x80, b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+struct Placement {
+    path_suffix: String,
+    query: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+    cookies: Vec<(String, String)>,
+}
+
+fn place(
+    placement: &str,
+    key: &str,
+    default_key: &str,
+    value: &str,
+    out: &mut Placement,
+) -> Result<(), CoreError> {
+    let key = if key.is_empty() { default_key } else { key };
+    match placement {
+        "" | "path" => {
+            out.path_suffix.push('/');
+            out.path_suffix.push_str(value);
+        }
+        "query" => out.query.push((key.to_string(), value.to_string())),
+        "header" => out.headers.push((key.to_string(), value.to_string())),
+        "cookie" => out.cookies.push((key.to_string(), value.to_string())),
+        other => {
+            return Err(msg(format!(
+                "xhttp transport: unsupported placement: {other}"
+            )))
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_request(
+    options: &XHttpOptions,
+    method: &str,
+    host: &str,
+    session: Option<&str>,
+    seq: Option<u64>,
+    content_type: Option<&str>,
+    chunked: bool,
+    content_length: Option<usize>,
+    extra_headers: &[(String, String)],
+) -> Result<String, CoreError> {
+    let mut placement = Placement {
+        path_suffix: String::new(),
+        query: Vec::new(),
+        headers: Vec::new(),
+        cookies: Vec::new(),
+    };
+    if let Some(session) = session {
+        place(
+            &options.session_placement,
+            &options.session_key,
+            "x_session",
+            session,
+            &mut placement,
+        )?;
+    }
+    if let Some(seq) = seq {
+        place(
+            &options.seq_placement,
+            &options.seq_key,
+            "x_seq",
+            &seq.to_string(),
+            &mut placement,
+        )?;
+    }
+    let base_path = if options.path.is_empty() {
+        "/".to_string()
+    } else if options.path.starts_with('/') {
+        options.path.clone()
+    } else {
+        format!("/{}", options.path)
+    };
+    let (path_only, existing_query) = match base_path.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (base_path, None),
+    };
+    let mut path = format!(
+        "{}{}",
+        path_only.trim_end_matches('/'),
+        placement.path_suffix
+    );
+    if path.is_empty() {
+        path = "/".to_string();
+    }
+    let mut query: Vec<String> = Vec::new();
+    if let Some(q) = existing_query {
+        query.push(q);
+    }
+    for (k, v) in &placement.query {
+        query.push(format!("{k}={v}"));
+    }
+    if !query.is_empty() {
+        path = format!("{path}?{}", query.join("&"));
+    }
+    // Padding in Referer (xpadding.go default placement).
+    let padding_len = rand_range(options.x_padding_bytes, (100, 1000)).max(0) as usize;
+    let referer = format!(
+        "https://{host}{}?x_padding={}",
+        path_only,
+        "X".repeat(padding_len)
+    );
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nReferer: {referer}\r\n");
+    if let Some(content_type) = content_type {
+        req.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    if chunked {
+        req.push_str("Transfer-Encoding: chunked\r\n");
+    }
+    if let Some(len) = content_length {
+        req.push_str(&format!("Content-Length: {len}\r\n"));
+    }
+    if !options.user_agent.is_empty() {
+        let ua = match options.user_agent.as_str() {
+            "chrome" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "firefox" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+            "safari" => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+            "edge" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+            "curl" => "curl/8.11.0",
+            "golang" => "Go-http-client/2.0",
+            other => other,
+        };
+        req.push_str(&format!("User-Agent: {ua}\r\n"));
+    }
+    for (k, v) in options
+        .headers
+        .iter()
+        .chain(placement.headers.iter())
+        .chain(extra_headers.iter())
+    {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !placement.cookies.is_empty() {
+        let cookie = placement
+            .cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        req.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    req.push_str("\r\n");
+    Ok(req)
+}
+
+fn pick_host(options: &XHttpOptions, fallback: &str) -> String {
+    if options.host.is_empty() {
+        fallback.to_string()
+    } else {
+        options.host[(crate::tls13::rand_bytes(1)[0] as usize) % options.host.len()].clone()
+    }
+}
+
+async fn read_response_head<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), CoreError> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(msg("xhttp transport: empty response"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+            let mut lines = head.lines();
+            let status_line = lines.next().unwrap_or_default();
+            let status: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let headers = lines
+                .filter_map(|line| {
+                    line.split_once(':')
+                        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                })
+                .collect();
+            return Ok((status, headers, buf[pos + 4..].to_vec()));
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(msg("xhttp transport: response head too large"));
+        }
+    }
+}
+
+/// Decode a chunked (or raw) response body into app writes.
+async fn pump_download<S: tokio::io::AsyncRead + Unpin>(
+    mut stream: S,
+    headers: &[(String, String)],
+    leftover: Vec<u8>,
+    mut app_wr: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) {
+    let chunked = headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+    if !chunked {
+        if !leftover.is_empty() && app_wr.write_all(&leftover).await.is_err() {
+            return;
+        }
+        let _ = tokio::io::copy(&mut stream, &mut app_wr).await;
+        let _ = app_wr.shutdown().await;
+        return;
+    }
+    let mut pending = leftover;
+    let mut chunk = [0u8; 16 * 1024];
+    'outer: loop {
+        // Parse chunk size line.
+        let size = loop {
+            if let Some(pos) = pending.windows(2).position(|w| w == b"\r\n") {
+                let line = String::from_utf8_lossy(&pending[..pos]).into_owned();
+                pending.drain(..pos + 2);
+                let size_str = line.split(';').next().unwrap_or_default().trim();
+                match usize::from_str_radix(size_str, 16) {
+                    Ok(size) => break size,
+                    Err(_) => break 'outer,
+                }
+            }
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break 'outer,
+                Ok(n) => pending.extend_from_slice(&chunk[..n]),
+            }
+        };
+        if size == 0 {
+            break;
+        }
+        let mut remaining = size;
+        while remaining > 0 {
+            if pending.is_empty() {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break 'outer,
+                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let take = remaining.min(pending.len());
+            let data: Vec<u8> = pending.drain(..take).collect();
+            if app_wr.write_all(&data).await.is_err() {
+                return;
+            }
+            remaining -= take;
+        }
+        // Trailing CRLF after chunk data.
+        let mut crlf = 0;
+        while crlf < 2 {
+            if pending.is_empty() {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break 'outer,
+                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                }
+            }
+            pending.drain(..1);
+            crlf += 1;
+        }
+    }
+    let _ = app_wr.shutdown().await;
+}
+
+async fn write_chunk<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    data: &[u8],
+) -> std::io::Result<()> {
+    stream
+        .write_all(format!("{:x}\r\n", data.len()).as_bytes())
+        .await?;
+    stream.write_all(data).await?;
+    stream.write_all(b"\r\n").await
+}
+
+fn upload_content_type(options: &XHttpOptions) -> Option<&'static str> {
+    if options.no_grpc_header {
+        None
+    } else {
+        Some("application/grpc")
+    }
+}
+
+fn download_accept(options: &XHttpOptions) -> Vec<(String, String)> {
+    if options.no_sse_header {
+        Vec::new()
+    } else {
+        vec![("Accept".to_string(), "text/event-stream".to_string())]
+    }
+}
+
+/// stream-one over an existing stream (also auto fallback).
+pub async fn xhttp_wrap(
+    mut stream: BoxStream,
+    options: &XHttpOptions,
+    fallback_host: &str,
+) -> Result<BoxStream, CoreError> {
+    let mode = if options.mode.is_empty() {
+        "auto"
+    } else {
+        options.mode.as_str()
+    };
+    if mode != "stream-one" && mode != "auto" {
+        return Err(msg(format!(
+            "xhttp transport: mode {mode} needs multiple connections (engine redial path)"
+        )));
+    }
+    let host = pick_host(options, fallback_host);
+    let method = if options.uplink_http_method.is_empty() {
+        "POST"
+    } else {
+        options.uplink_http_method.as_str()
+    };
+    let req = build_request(
+        options,
+        method,
+        &host,
+        None,
+        None,
+        upload_content_type(options),
+        true,
+        None,
+        &download_accept(options),
+    )?;
+    stream.write_all(req.as_bytes()).await?;
+    // Response head arrives after server accepts; read it in the
+    // download pump so upload can proceed concurrently. But the
+    // caller expects dial completion; Xray stream-one also returns
+    // before response. We still surface immediate rejection by
+    // peeking with a short timeout is racy, so just bridge.
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, app_wr) = tokio::io::split(bridge);
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if write_chunk(&mut wr, &buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = wr.write_all(b"0\r\n\r\n").await;
+        let _ = wr.shutdown().await;
+    });
+    tokio::spawn(async move {
+        match read_response_head(&mut rd).await {
+            Ok((status, headers, leftover)) if (200..300).contains(&status) => {
+                pump_download(rd, &headers, leftover, app_wr).await;
+            }
+            _ => {
+                let mut app_wr = app_wr;
+                let _ = app_wr.shutdown().await;
+            }
+        }
+    });
+    Ok(Box::pin(app))
+}
+
+/// stream-up / packet-up / auto with a redial closure producing a
+/// fresh tls-wrapped stream per HTTP request.
+pub async fn xhttp_dial<F, Fut>(
+    options: &XHttpOptions,
+    fallback_host: &str,
+    reality: bool,
+    mut dial: F,
+) -> Result<BoxStream, CoreError>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<BoxStream, CoreError>>,
+{
+    let mode = if options.mode.is_empty() {
+        "auto"
+    } else {
+        options.mode.as_str()
+    };
+    let mode = if mode == "auto" {
+        if reality {
+            "stream-one"
+        } else {
+            "packet-up"
+        }
+    } else {
+        mode
+    };
+    if mode == "stream-one" {
+        let stream = dial().await?;
+        return xhttp_wrap(stream, options, fallback_host).await;
+    }
+    let host = pick_host(options, fallback_host);
+    let session = session_id();
+    let options = options.clone();
+
+    // Download: GET <path>/<session>
+    let mut download = dial().await?;
+    let req = build_request(
+        &options,
+        "GET",
+        &host,
+        Some(&session),
+        None,
+        None,
+        false,
+        None,
+        &download_accept(&options),
+    )?;
+    download.write_all(req.as_bytes()).await?;
+    let (status, headers, leftover) = read_response_head(&mut download).await?;
+    if !(200..300).contains(&status) {
+        return Err(msg(format!(
+            "xhttp transport: download unexpected status {status}"
+        )));
+    }
+
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, app_wr) = tokio::io::split(bridge);
+    let chunked_headers = headers.clone();
+    tokio::spawn(async move {
+        pump_download(download, &chunked_headers, leftover, app_wr).await;
+    });
+
+    let method = if options.uplink_http_method.is_empty() {
+        "POST".to_string()
+    } else {
+        options.uplink_http_method.clone()
+    };
+    if mode == "stream-up" {
+        let mut upload = dial().await?;
+        let req = build_request(
+            &options,
+            &method,
+            &host,
+            Some(&session),
+            None,
+            upload_content_type(&options),
+            true,
+            None,
+            &[],
+        )?;
+        upload.write_all(req.as_bytes()).await?;
+        tokio::spawn(async move {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match app_rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if write_chunk(&mut upload, &buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = upload.write_all(b"0\r\n\r\n").await;
+            let _ = upload.shutdown().await;
+        });
+    } else {
+        // packet-up: sequenced POSTs, each a fresh connection here
+        // (official reuses via xmux/http keepalive; deviation).
+        let max_post =
+            rand_range(options.sc_max_each_post_bytes, (1_000_000, 1_000_000)).max(1024) as usize;
+        let chunk_size = rand_range(options.uplink_chunk_size, (0, 0));
+        let min_interval_ms = rand_range(options.sc_min_posts_interval_ms, (30, 30)).max(0) as u64;
+        let data_placement = options.uplink_data_placement.clone();
+        let data_key = if options.uplink_data_key.is_empty() {
+            "x_data".to_string()
+        } else {
+            options.uplink_data_key.clone()
+        };
+        // Packet-up redials per POST; the dial future is not
+        // necessarily Send (engine dial recursion), so run the
+        // upload loop on its own current-thread runtime.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("xhttp packet-up runtime");
+            runtime.block_on(async move {
+                let mut seq: u64 = 0;
+                let mut buf = vec![0u8; max_post.min(64 * 1024)];
+                loop {
+                    let n = match app_rd.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let mut offset = 0;
+                    while offset < n {
+                        let take = if chunk_size > 0 {
+                            (chunk_size as usize).min(n - offset)
+                        } else {
+                            n - offset
+                        };
+                        let payload = &buf[offset..offset + take];
+                        offset += take;
+                        let Ok(mut conn) = dial().await else {
+                            return;
+                        };
+                        let (extra, body): (Vec<(String, String)>, Vec<u8>) = match data_placement
+                            .as_str()
+                        {
+                            "" | "body" | "auto" => (Vec::new(), payload.to_vec()),
+                            "header" => (
+                                vec![(data_key.clone(), crate::stream::base64_url_encode(payload))],
+                                Vec::new(),
+                            ),
+                            "cookie" => (
+                                vec![(
+                                    "Cookie".to_string(),
+                                    format!(
+                                        "{data_key}={}",
+                                        crate::stream::base64_url_encode(payload)
+                                    ),
+                                )],
+                                Vec::new(),
+                            ),
+                            _ => return,
+                        };
+                        let Ok(req) = build_request(
+                            &options,
+                            &method,
+                            &host,
+                            Some(&session),
+                            Some(seq),
+                            upload_content_type(&options),
+                            false,
+                            Some(body.len()),
+                            &extra,
+                        ) else {
+                            return;
+                        };
+                        seq += 1;
+                        if conn.write_all(req.as_bytes()).await.is_err()
+                            || conn.write_all(&body).await.is_err()
+                        {
+                            return;
+                        }
+                        // Drain the POST response head, then close.
+                        let _ = read_response_head(&mut conn).await;
+                        let _ = conn.shutdown().await;
+                        if min_interval_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                min_interval_ms.min(30),
+                            ))
+                            .await;
+                        }
+                    }
+                }
+            });
+        });
+    }
+    Ok(Box::pin(app))
+}

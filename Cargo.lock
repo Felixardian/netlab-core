@@ -117,6 +117,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "atomic-waker"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -758,6 +764,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -811,6 +823,12 @@ dependencies = [
  "miniz_oxide",
  "zlib-rs",
 ]
+
+[[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "futures"
@@ -981,6 +999,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "h3"
 version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1016,6 +1053,12 @@ checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
 dependencies = [
  "byteorder",
 ]
+
+[[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "heapless"
@@ -1119,6 +1162,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "indexmap"
+version = "2.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
+dependencies = [
+ "equivalent",
+ "hashbrown",
 ]
 
 [[package]]
@@ -2286,13 +2339,16 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "getrandom 0.3.4",
+ "h2",
  "h3",
  "h3-quinn",
  "hkdf 0.12.4",
  "http",
  "md-5",
+ "ml-kem",
  "quinn",
  "rcgen",
+ "ring",
  "russh",
  "rustls",
  "serde_json",
@@ -2309,6 +2365,7 @@ dependencies = [
  "smoltcp",
  "tokio",
  "tokio-rustls",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -2391,6 +2448,7 @@ dependencies = [
  "hkdf 0.12.4",
  "http",
  "md-5",
+ "ml-kem",
  "quinn",
  "ring",
  "russh",
@@ -2406,22 +2464,32 @@ dependencies = [
  "smoltcp",
  "tokio",
  "webpki-roots 0.26.11",
+ "x25519-dalek",
 ]
 
 [[package]]
 name = "sing-box-transport"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm 0.10.3",
  "blake2 0.10.6",
+ "bytes",
+ "chacha20poly1305",
  "getrandom 0.3.4",
+ "h2",
+ "http",
  "quinn",
+ "ring",
  "rustls",
+ "rustls-webpki",
+ "sha2 0.10.9",
  "sing-box-common",
  "sing-box-option",
  "smoltcp",
  "tokio",
  "tokio-rustls",
  "webpki-roots 0.26.11",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -2681,6 +2749,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

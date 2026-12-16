@@ -23,6 +23,8 @@ sha2 = { workspace = true }
 md-5 = { workspace = true }
 getrandom = { workspace = true }
 blake3 = { workspace = true }
+ml-kem = { workspace = true }
+x25519-dalek = { workspace = true }
 aes = { workspace = true }
 sha3 = { workspace = true }
 quinn = { workspace = true }

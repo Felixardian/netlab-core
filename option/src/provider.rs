@@ -703,14 +703,18 @@ impl Link {
             .map(|(_, v)| v.as_str())
     }
     fn tls(&self, default_enabled: bool) -> Option<TlsOptions> {
+        // provider/parser/link.go: security=tls|reality|none, fp=
+        // fingerprint, pbk/sid reality keys.
+        let reality = self.param("security") == Some("reality");
         let enabled = match self.param("security") {
-            Some("tls") => true,
+            Some("tls") | Some("reality") => true,
             Some("none") => false,
             _ => default_enabled,
         };
         if !enabled {
             return None;
         }
+        let fingerprint = self.param("fp").unwrap_or_default().to_string();
         Some(TlsOptions {
             enabled: true,
             server_name: self
@@ -728,9 +732,28 @@ impl Link {
                 .map(|a| a.split(',').map(str::to_string).collect())
                 .unwrap_or_default(),
             disable_sni: false,
+            utls: if reality || !fingerprint.is_empty() {
+                Some(UtlsOptions {
+                    enabled: true,
+                    fingerprint: if fingerprint.is_empty() {
+                        "chrome".into()
+                    } else {
+                        fingerprint
+                    },
+                })
+            } else {
+                None
+            },
+            reality: reality.then(|| RealityOptions {
+                enabled: true,
+                public_key: self.param("pbk").unwrap_or_default().to_string(),
+                short_id: self.param("sid").unwrap_or_default().to_string(),
+            }),
+            ..Default::default()
         })
     }
     fn transport(&self) -> Result<Option<Transport>, ConfigError> {
+        // provider/parser/link.go transport switch (type=...).
         match self.param("type").unwrap_or("tcp") {
             "tcp" | "" => Ok(None),
             "ws" => Ok(Some(Transport::WebSocket {
@@ -739,9 +762,43 @@ impl Link {
                     .param("host")
                     .map(|h| vec![("Host".to_string(), h.to_string())])
                     .unwrap_or_default(),
+                max_early_data: self.param("ed").and_then(|v| v.parse().ok()).unwrap_or(0),
+                early_data_header_name: String::new(),
+            })),
+            "grpc" => Ok(Some(Transport::Grpc {
+                service_name: self.param("serviceName").unwrap_or_default().to_string(),
+                idle_timeout: String::new(),
+                ping_timeout: String::new(),
+                permit_without_stream: false,
+            })),
+            "httpupgrade" => Ok(Some(Transport::HttpUpgrade {
+                host: self.param("host").unwrap_or_default().to_string(),
+                path: self.param("path").unwrap_or_default().to_string(),
+                headers: Vec::new(),
+            })),
+            "xhttp" => Ok(Some(Transport::XHttp(Box::new(XHttpOptions {
+                host: self
+                    .param("host")
+                    .map(|h| vec![h.to_string()])
+                    .unwrap_or_default(),
+                path: self.param("path").unwrap_or_default().to_string(),
+                mode: self.param("mode").unwrap_or_default().to_string(),
+                ..Default::default()
+            })))),
+            "quic" => Ok(Some(Transport::Quic)),
+            "http" | "h2" => Ok(Some(Transport::Http {
+                host: self
+                    .param("host")
+                    .map(|h| h.split(',').map(str::to_string).collect())
+                    .unwrap_or_default(),
+                path: self.param("path").unwrap_or_default().to_string(),
+                method: String::new(),
+                headers: Vec::new(),
+                idle_timeout: String::new(),
+                ping_timeout: String::new(),
             })),
             other => Err(invalid(format!(
-                "link transport type {other} unimplemented (only ws)"
+                "link transport type {other} unimplemented"
             ))),
         }
     }
@@ -845,6 +902,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     password: password.to_string(),
                     detour: None,
                     domain_resolver: None,
+                    multiplex: None,
                 },
                 network: Vec::new(),
             })
@@ -861,15 +919,13 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     transport: link.transport()?,
                     detour: None,
                     domain_resolver: None,
+                    multiplex: None,
                 },
                 network: Vec::new(),
             })
         }
         "vless" => {
             let link = split_link(rest)?;
-            if link.param("security") == Some("reality") {
-                return Err(invalid("vless link: reality unimplemented"));
-            }
             let flow = link.param("flow").map(str::to_string);
             if let Some(f) = &flow {
                 if !f.is_empty() && f != "xtls-rprx-vision" {
@@ -889,6 +945,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     transport: link.transport()?,
                     detour: None,
                     domain_resolver: None,
+                    multiplex: None,
                 },
                 network: Vec::new(),
             })
@@ -916,6 +973,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     insecure: false,
                     alpn: Vec::new(),
                     disable_sni: false,
+                    ..Default::default()
                 })
             } else {
                 None
@@ -928,6 +986,8 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                         .filter(|s| !s.is_empty())
                         .map(|h| vec![("Host".to_string(), h)])
                         .unwrap_or_default(),
+                    max_early_data: 0,
+                    early_data_header_name: String::new(),
                 }),
                 other => {
                     return Err(invalid(format!(
@@ -950,6 +1010,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     transport,
                     detour: None,
                     domain_resolver: None,
+                    multiplex: None,
                 },
                 network: Vec::new(),
             })
@@ -975,6 +1036,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                         insecure: matches!(link.param("insecure"), Some("1" | "true")),
                         alpn: Vec::new(),
                         disable_sni: false,
+                        ..Default::default()
                     }),
                     quic: QuicOptions::default(),
                     detour: None,
@@ -1025,6 +1087,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                             .map(|a| a.split(',').map(str::to_string).collect())
                             .unwrap_or_default(),
                         disable_sni: false,
+                        ..Default::default()
                     }),
                     quic: QuicOptions::default(),
                     detour: None,
@@ -1051,6 +1114,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                         insecure: matches!(link.param("insecure"), Some("1" | "true")),
                         alpn: Vec::new(),
                         disable_sni: false,
+                        ..Default::default()
                     }),
                     detour: None,
                     domain_resolver: None,

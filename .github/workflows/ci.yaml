@@ -46,6 +46,10 @@ jobs:
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: cargo test -p sing-box-box --test services -- --ignored ntp_sync_real_udp
+      - name: Real UDP quic transport test
+        env:
+          SINGBOX_RUST_UDP_TESTS: "1"
+        run: cargo test -p sing-box-box --test protocol6 -- --ignored
       - name: JNI layer type-check (host, no NDK)
         env:
           RUSTFLAGS: "--cfg sbffi_jni_check"
