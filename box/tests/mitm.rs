@@ -322,3 +322,563 @@ fn module_document_validation() {
         "content":"not json"}]}}"#;
     assert!(option::parse(ok).is_ok());
 }
+
+// ================= processing long tail =================
+
+/// Plain HTTP origin: handler maps request text to
+/// (status, headers, body); counts hits.
+async fn http_origin<F>(handler: F) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>)
+where
+    F: Fn(&str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
+{
+    let handler = Arc::new(handler);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits_task = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let handler = handler.clone();
+            let hits = hits_task.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                let text = String::from_utf8_lossy(&buf).into_owned();
+                                let length = text
+                                    .lines()
+                                    .find_map(|line| {
+                                        line.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                let head_end = buf
+                                    .windows(4)
+                                    .position(|w| w == b"\r\n\r\n")
+                                    .map(|p| p + 4)
+                                    .unwrap_or(buf.len());
+                                if buf.len() - head_end >= length {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let request = String::from_utf8_lossy(&buf).into_owned();
+                let (status, headers, body) = handler(&request);
+                let mut response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (name, value) in headers {
+                    response.push_str(&format!("{name}: {value}\r\n"));
+                }
+                response.push_str("\r\n");
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (addr, hits)
+}
+
+async fn socks_connect(proxy: SocketAddr, host: &str, port: u16) -> TcpStream {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    req.extend_from_slice(host.as_bytes());
+    req.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[1], 0x00, "socks connect failed: {head:?}");
+    stream
+}
+
+async fn http_via_proxy(proxy: SocketAddr, host: &str, port: u16, request: &str) -> String {
+    let mut stream = socks_connect(proxy, host, port).await;
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut chunk))
+            .await
+        {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => response.extend_from_slice(&chunk[..n]),
+            Ok(Err(_)) => break,
+        }
+    }
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "sbr-proc-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn brotli_body_and_jq_rewrite_real_chain() {
+    // Origin serves brotli-encoded JSON; decode + jq rewrite
+    // must produce the filtered object without Content-Encoding.
+    let brotli_body: Vec<u8> = vec![
+        11, 12, 128, 123, 34, 97, 100, 115, 34, 58, 116, 114, 117, 101, 44, 34, 107, 101, 101, 112,
+        34, 58, 34, 121, 101, 115, 34, 125, 3,
+    ];
+    let (origin, _) = http_origin(move |_| {
+        (
+            200,
+            vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Content-Encoding".into(), "br".into()),
+            ],
+            brotli_body.clone(),
+        )
+    })
+    .await;
+    let experimental = serde_json::json!({
+        "http_rewrite": {"enabled": true, "ports": [origin.port()],
+            "body_rewrite": [{
+                "pattern": "example\\.test", "phase": "response",
+                "jq": "del(.ads) | .keep = \"jq\""
+            }]}
+    });
+    let json = config_json(origin.port(), &experimental.to_string());
+    let (_, proxy, _) = start_engine(&json).await;
+    let response = http_via_proxy(
+        proxy,
+        "example.test",
+        origin.port(),
+        &format!(
+            "GET /api HTTP/1.1\r\nHost: example.test:{}\r\nConnection: close\r\n\r\n",
+            origin.port()
+        ),
+    )
+    .await;
+    assert!(response.contains(r#"{"keep":"jq"}"#), "{response}");
+    assert!(
+        !response.to_ascii_lowercase().contains("content-encoding"),
+        "{response}"
+    );
+}
+
+#[tokio::test]
+async fn map_local_file_and_url_resource_cache() {
+    let dir = temp_dir("maplocal");
+    std::fs::write(dir.join("local.json"), r#"{"from":"file"}"#).unwrap();
+    let remote_body = Arc::new(std::sync::Mutex::new("remote-v1".to_string()));
+    let remote_task = remote_body.clone();
+    let (origin, hits) = http_origin(move |_| {
+        (
+            200,
+            vec![],
+            remote_task.lock().unwrap().clone().into_bytes(),
+        )
+    })
+    .await;
+    let experimental = serde_json::json!({
+        "http_rewrite": {"enabled": true, "ports": [origin.port()],
+            "resources": {
+                "remote": {"data_type": "file",
+                    "data": format!("http://127.0.0.1:{}/data.txt", origin.port()),
+                    "update_interval": 3600}
+            },
+            "map_local": [
+                {"pattern": "/file", "data_type": "file", "data": "local.json"},
+                {"pattern": "/remote", "resource": "remote"},
+                {"pattern": "/missing", "data_type": "file", "data": "nope.json"}
+            ]}
+    });
+    let json = config_json(origin.port(), &experimental.to_string());
+    let (engine, proxy, _) = start_engine(&json).await;
+    engine
+        .processing
+        .set_store_directory(dir.to_str().unwrap())
+        .unwrap();
+    let get = |path: &'static str| {
+        let port = origin.port();
+        async move {
+            http_via_proxy(
+                proxy,
+                "example.test",
+                port,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: example.test:{port}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await
+        }
+    };
+    let response = get("/file").await;
+    assert!(response.contains(r#"{"from":"file"}"#), "{response}");
+    assert!(
+        response
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{response}"
+    );
+    // URL resource: fetched once, then cache even after the
+    // origin changes (update_interval not reached).
+    assert!(get("/remote").await.contains("remote-v1"));
+    *remote_body.lock().unwrap() = "remote-v2".into();
+    assert!(get("/remote").await.contains("remote-v1"));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Missing local file: map-local skipped, upstream answers.
+    let response = get("/missing").await;
+    assert!(response.contains("remote-v2"), "{response}");
+    // Fresh engine, same directory: disk cache, no download.
+    let (engine2, proxy2, _) = start_engine(&json).await;
+    engine2
+        .processing
+        .set_store_directory(dir.to_str().unwrap())
+        .unwrap();
+    let response = http_via_proxy(
+        proxy2,
+        "example.test",
+        origin.port(),
+        &format!(
+            "GET /remote HTTP/1.1\r\nHost: example.test:{}\r\nConnection: close\r\n\r\n",
+            origin.port()
+        ),
+    )
+    .await;
+    assert!(response.contains("remote-v1"), "{response}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_script_path_network_snapshot_and_async_http() {
+    // Script fetched from URL; $network reflects host
+    // environment; 10ms timer fires before slow $httpClient
+    // callback (async event loop ordering).
+    let (origin, _) = http_origin(|request| {
+        if request.contains("/slow") {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            return (200, vec![], b"slow".to_vec());
+        }
+        (200, vec![], Vec::new())
+    })
+    .await;
+    let script = format!(
+        "var order=[];\
+         setTimeout(function(){{order.push('timer');}},10);\
+         $httpClient.get('http://127.0.0.1:{}/slow',function(error,response,data){{\
+           order.push('http');\
+           $notification.post(order.join(','),$network.type,\
+             $network.wifi.ssid+'|'+$network.v4.primaryAddress+'|'+$network.expensive);\
+           $done();\
+         }});",
+        origin.port()
+    );
+    let script_body = Arc::new(script);
+    let script_task = script_body.clone();
+    let (script_origin, _) =
+        http_origin(move |_| (200, vec![], script_task.as_bytes().to_vec())).await;
+    let experimental = serde_json::json!({
+        "scripts": {"enabled": true, "ports": [origin.port()],
+            "generic": [{
+                "name": "remote-task",
+                "script_path": format!("http://127.0.0.1:{}/task.js", script_origin.port()),
+                "timeout_ms": 10000
+            }]}
+    });
+    let json = config_json(origin.port(), &experimental.to_string());
+    let (engine, _, _) = start_engine(&json).await;
+    engine.set_host_environment(singbox::HostEnvironment {
+        network_type: Some("wifi".into()),
+        network_is_expensive: Some(true),
+        wifi_ssid: Some("HomeNet".into()),
+        wifi_bssid: Some("aa:bb:cc:dd:ee:ff".into()),
+        interface_addresses: vec!["192.168.1.2".parse().unwrap()],
+        ..Default::default()
+    });
+    engine.run_script_task("generic", 0).unwrap();
+    let notifications = engine.processing.take_notifications();
+    assert_eq!(notifications.len(), 1, "{notifications:?}");
+    assert_eq!(notifications[0].0, "timer,http");
+    assert_eq!(notifications[0].1, "wifi");
+    assert_eq!(notifications[0].2, "HomeNet|192.168.1.2|true");
+}
+
+#[test]
+fn cron_timezone_matching() {
+    use engine::processing::cron_matches_tz;
+    // 2026-01-01T00:00:00Z is 08:00 in Asia/Shanghai (Thu).
+    let ts = 1_767_225_600;
+    assert!(cron_matches_tz("0 8 * * *", "Asia/Shanghai", ts));
+    assert!(cron_matches_tz("0 0 * * *", "UTC", ts));
+    assert!(cron_matches_tz("0 8 * * *", "+08:00", ts));
+    assert!(cron_matches_tz("0 8 * * *", "UTC+08", ts));
+    assert!(!cron_matches_tz("0 8 * * *", "UTC", ts));
+    // Weekday/month names and DOM/DOW OR semantics.
+    assert!(cron_matches_tz("0 0 2 * THU", "UTC", ts));
+    assert!(cron_matches_tz("0 0 * JAN *", "UTC", ts));
+    // DST: 2026-07-01T12:00:00Z is 08:00 EDT in New York.
+    assert!(cron_matches_tz(
+        "0 8 * * *",
+        "America/New_York",
+        1_782_907_200
+    ));
+    // Invalid zones never match and fail at compile time.
+    assert!(!cron_matches_tz("0 8 * * *", "Not/AZone", ts));
+    let bad = r#"{"experimental":{"scripts":{"enabled":true,"cron":[
+        {"cron":"0 8 * * *","timezone":"Not/AZone","source":"$done();"}]}}}"#;
+    let options = option::parse(bad).unwrap();
+    let engine = Engine::new(options);
+    assert_eq!(engine.processing_status()["scriptsActive"], false);
+}
+
+#[tokio::test]
+async fn grpc_unary_script_real_chain() {
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let captured_task = captured.clone();
+    let (origin, _) = http_origin(move |request| {
+        // Handler receives head+body text; recover frame bytes
+        // after the header terminator.
+        if let Some(pos) = request.find("\r\n\r\n") {
+            *captured_task.lock().unwrap() = request[pos + 4..].as_bytes().to_vec();
+        }
+        let mut frame = vec![0u8, 0, 0, 0, 5];
+        frame.extend_from_slice(b"world");
+        (
+            200,
+            vec![("Content-Type".into(), "application/grpc".into())],
+            frame,
+        )
+    })
+    .await;
+    let experimental = serde_json::json!({
+        "scripts": {"enabled": true, "ports": [origin.port()],
+            "http": [{
+                "pattern": "example\\.test", "phase": "request",
+                "requires_body": true, "binary_body": true,
+                "grpc_mode": "unary",
+                "source": "var b=$request.body; b[5]=72; $done({body:b});"
+            }]}
+    });
+    let json = config_json(origin.port(), &experimental.to_string());
+    let (_, proxy, _) = start_engine(&json).await;
+    let mut stream = socks_connect(proxy, "example.test", origin.port()).await;
+    let mut frame = vec![0u8, 0, 0, 0, 5];
+    frame.extend_from_slice(b"hello");
+    let head = format!(
+        "POST /svc/Method HTTP/1.1\r\nHost: example.test:{}\r\nContent-Type: application/grpc\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        origin.port(),
+        frame.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&frame).await.unwrap();
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut chunk))
+            .await
+        {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => response.extend_from_slice(&chunk[..n]),
+            Ok(Err(_)) => break,
+        }
+    }
+    let seen = captured.lock().unwrap().clone();
+    assert_eq!(&seen[5..], b"Hello", "origin saw {seen:?}");
+    assert!(response.windows(5).any(|w| w == b"world"), "{response:?}");
+}
+
+#[tokio::test]
+async fn tcp_stream_script_real_chain() {
+    // Echo origin.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let experimental = serde_json::json!({
+        "scripts": {"enabled": true, "ports": [origin.port()],
+            "stream": [
+                {"name": "up", "type": "tcp", "direction": "client",
+                 "pattern": "tcp://",
+                 "source": "$done({body: $message.body.replace('ping','pong-request')});"},
+                {"name": "down", "type": "tcp", "direction": "server",
+                 "pattern": "tcp://",
+                 "source": "$done({body: 'final'});"}
+            ]}
+    });
+    let json = config_json(origin.port(), &experimental.to_string());
+    let (_, proxy, _) = start_engine(&json).await;
+    let mut stream = socks_connect(proxy, "example.test", origin.port()).await;
+    stream.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"final");
+}
+
+fn ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mask = [1u8, 2, 3, 4];
+    let mut out = vec![0x80 | opcode, 0x80 | payload.len() as u8];
+    out.extend_from_slice(&mask);
+    out.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    out
+}
+
+async fn read_ws_text(stream: &mut TcpStream, buffered: &mut Vec<u8>) -> String {
+    loop {
+        if buffered.len() >= 2 {
+            let len = (buffered[1] & 0x7F) as usize;
+            if buffered.len() >= 2 + len {
+                let payload: Vec<u8> = buffered[2..2 + len].to_vec();
+                buffered.drain(..2 + len);
+                return String::from_utf8_lossy(&payload).into_owned();
+            }
+        }
+        let mut chunk = [0u8; 4096];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "websocket closed early");
+        buffered.extend_from_slice(&chunk[..n]);
+    }
+}
+
+#[tokio::test]
+async fn websocket_stream_script_real_chain() {
+    // Minimal WS echo origin: 101 handshake, echo text frames.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let mut rest: Vec<u8> = buf.drain(head_end..).collect();
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n",
+                    )
+                    .await;
+                loop {
+                    while rest.len() < 2 {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => rest.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let len = (rest[1] & 0x7F) as usize;
+                    while rest.len() < 2 + 4 + len {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => rest.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let mask: Vec<u8> = rest[2..6].to_vec();
+                    let mut payload: Vec<u8> = rest[6..6 + len].to_vec();
+                    rest.drain(..6 + len);
+                    for (i, b) in payload.iter_mut().enumerate() {
+                        *b ^= mask[i % 4];
+                    }
+                    let mut echo = b"echo:".to_vec();
+                    echo.extend_from_slice(&payload);
+                    let mut frame = vec![0x81, echo.len() as u8];
+                    frame.extend_from_slice(&echo);
+                    if stream.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                }
+            });
+        }
+    });
+    let experimental = serde_json::json!({
+        "scripts": {"enabled": true, "ports": [origin.port()],
+            "stream": [{
+                "name": "ws", "type": "websocket", "direction": "client",
+                "pattern": "example\\.test",
+                "source": "$done({body: 'scripted-' + $message.body, inject: [{direction: 'server', body: 'injected'}]});"
+            }]}
+    });
+    let json = config_json(origin.port(), &experimental.to_string());
+    let (_, proxy, _) = start_engine(&json).await;
+    let mut stream = socks_connect(proxy, "example.test", origin.port()).await;
+    let handshake = format!(
+        "GET /ws HTTP/1.1\r\nHost: example.test:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        origin.port()
+    );
+    stream.write_all(handshake.as_bytes()).await.unwrap();
+    let mut buffered = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await.unwrap();
+        assert!(n > 0);
+        buffered.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+            assert!(
+                String::from_utf8_lossy(&buffered[..pos]).contains("101"),
+                "{}",
+                String::from_utf8_lossy(&buffered[..pos])
+            );
+            buffered.drain(..pos + 4);
+            break;
+        }
+    }
+    stream
+        .write_all(&ws_client_frame(1, b"hello"))
+        .await
+        .unwrap();
+    let first = read_ws_text(&mut stream, &mut buffered).await;
+    let second = read_ws_text(&mut stream, &mut buffered).await;
+    let mut got = vec![first, second];
+    got.sort();
+    assert_eq!(got, vec!["echo:scripted-hello", "injected"]);
+}

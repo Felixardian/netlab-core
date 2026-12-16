@@ -121,17 +121,27 @@ Felixardian/sing-box branch SBR `experimental/httpdebug/` +
 and an external-signer hook for Android Keystore, TLS SNI sniffing
 with hostname allowlist (Surge host-list semantics) terminating
 h1/h2 and passing non-matching traffic through untouched, HTTP
-rewrite (header/url reject+redirect/map-remote/body regex/
-map-local), Surge-style scripts on the pure-Rust boa engine
-($request/$response/$done/$httpClient/$persistentStore/
-$notification/$environment/$network/$script/$argument/console/
-timers, cron/event/generic tasks), and modules (`sbr-module`
-.sbrmd + legacy `b-box-module` .bbmd, expansion ordering, master
-switches never flipped by enabling a module, panels/describe).
+rewrite (header/url reject+redirect/map-remote/body regex + jq
+via pure-Rust jaq/map-local incl. file/URL resources with disk
+cache and update intervals, gzip/deflate/brotli body decoding),
+Surge-style scripts on the pure-Rust boa engine
+($request/$response/$done/$httpClient async with timer event
+loop/$persistentStore/$notification/$environment/$network from
+the host environment/$script/$argument/console/timers,
+cron with IANA (jiff bundled tzdb) and fixed-offset timezones,
+event/generic tasks, remote script_path, TCP/WebSocket stream
+scripts with drop/inject, gRPC unary script mode), and modules
+(`sbr-module` .sbrmd + legacy `b-box-module` .bbmd, expansion
+ordering, master switches never flipped by enabling a module,
+panels/describe).
 Not yet ported in processing (explicit startup errors): MitM
-h3/QUIC + block_quic enforcement, raw-TCP MitM, stream/websocket
-scripts, gRPC unary, jq body rewrite, file/URL resources and
-remote script_path, tun-inbound processing.
+h3/QUIC + block_quic enforcement, raw-TCP MitM (incl. stream
+scripts over decrypted TLS), zstd content-encoding, tun-inbound
+processing. Deviations in the ported long tail (resource size
+caps and single processing directory, jaq vs gojq edge cases,
+$httpClient policy option, WebSocket handshake bypassing HTTP
+rewrite/scripts and permessage-deflate stripping, h2 trailers)
+are stated in `engine/src/processing.rs` module docs.
 Services runtime (reference: `service/` + SBR `service/ccm`,
 `service/ocm`): api (gRPC-Web unary subset + dashboard static +
 CORS + Bearer secret; streaming methods return gRPC
