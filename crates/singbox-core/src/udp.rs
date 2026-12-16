@@ -58,6 +58,18 @@
 //!   `stack.go` StackOptions, `protocol/tun/inbound.go`
 //!   (udp_timeout default UDPTimeout).
 //! - Hysteria2/TUIC UDP datagrams: see `quic.rs`.
+//! - VMess UDP: `protocol/vmess/outbound.go` ListenPacket
+//!   (packet_encoding "" = CommandUDP chunk packets bound to the
+//!   destination, "packetaddr" = magic destination, "xudp" =
+//!   CommandMux XUDP frames); see `vmess.rs`.
+//! - Trojan UDP: `protocol/trojan/outbound.go` ListenPacket +
+//!   `transport/trojan/protocol.go` ClientPacketConn (CommandUDP
+//!   handshake, then per packet socksaddr + u16 length + CRLF +
+//!   payload; ReadPacket mirrors it).
+//! - AnyTLS UDP: `protocol/anytls/outbound.go` UoT client (sing
+//!   `common/uot`: dial magic `sp.v2.udp-over-tcp.arpa`, request
+//!   isConnect=false + destination socksaddr, then per packet
+//!   AddrParser address (family 0/1/2) + u16 length + payload).
 //!
 //! Deviations (explicit):
 //! - One routed packet connection per NAT session, as upstream:
@@ -72,9 +84,11 @@
 //! - Reply source addresses are not rewritten to the original
 //!   domain destination (bufio NAT unmapping); the actual peer
 //!   address from the packet conn is reported.
-//! - vmess/trojan/anytls UDP relay is not ported yet and errors
-//!   explicitly; shadowtls is TCP-only upstream and errors as
-//!   such. TUIC udp_over_stream (UoT) is not ported and errors.
+//! - shadowtls is TCP-only upstream and errors as such; ssh is
+//!   TCP-only upstream too. TUIC udp_over_stream (UoT) is not
+//!   ported and errors. VMess plain UDP is bound to the first
+//!   destination (official clientPacketConn ignores per-packet
+//!   destination); packets over the 15000 chunk size error.
 //! - SS2022 chacha packet nonce is fresh getrandom per packet
 //!   (upstream derives it from a blake3 XOF stream; wire format
 //!   identical).
@@ -727,6 +741,44 @@ pub struct XudpPacket {
     pub first: AtomicBool,
 }
 
+pub struct TrojanPacket {
+    pub write: tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>,
+    pub read: tokio::sync::Mutex<tokio::io::ReadHalf<BoxStream>>,
+    /// CommandUDP handshake header, prepended to the first packet
+    /// (transport/trojan ClientHandshakePacket).
+    pub pending_header: tokio::sync::Mutex<Option<Vec<u8>>>,
+}
+
+pub struct UotPacket {
+    pub write: tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>,
+    pub read: tokio::sync::Mutex<tokio::io::ReadHalf<BoxStream>>,
+    /// UoT v2 request, prepended to the first packet (common/uot
+    /// lazy conn writes the request with the first packet).
+    pub pending_header: tokio::sync::Mutex<Option<Vec<u8>>>,
+}
+
+/// Bound packet conn over message channels (vmess CommandUDP:
+/// one chunk = one packet, destination fixed at dial).
+pub struct BoundChannel {
+    pub tx: mpsc::Sender<Vec<u8>>,
+    pub rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+    pub destination: UdpAddr,
+}
+
+/// XUDP frames over message channels (vmess CommandMux); chunk
+/// boundaries need not align with frame boundaries.
+pub struct XudpChannel {
+    pub tx: mpsc::Sender<Vec<u8>>,
+    pub read: tokio::sync::Mutex<XudpChannelRead>,
+    pub destination: UdpAddr,
+    pub first: AtomicBool,
+}
+
+pub struct XudpChannelRead {
+    pub rx: mpsc::Receiver<Vec<u8>>,
+    pub buf: Vec<u8>,
+}
+
 pub struct ChannelPacket {
     tx: mpsc::Sender<(UdpAddr, Vec<u8>)>,
     rx: tokio::sync::Mutex<mpsc::Receiver<(UdpAddr, Vec<u8>)>>,
@@ -751,6 +803,10 @@ pub enum PacketConn {
     },
     Vless(Box<VlessPacket>),
     Xudp(Box<XudpPacket>),
+    Trojan(Box<TrojanPacket>),
+    Uot(Box<UotPacket>),
+    BoundChannel(Box<BoundChannel>),
+    XudpChannel(Box<XudpChannel>),
     Quic(Arc<crate::quic::QuicUdpSession>),
     Channel(ChannelPacket),
 }
@@ -844,6 +900,58 @@ impl PacketConn {
                 write.write_all(&frame).await?;
                 Ok(())
             }
+            PacketConn::Trojan(trojan) => {
+                if payload.len() > u16::MAX as usize {
+                    return Err(msg("trojan udp: packet too large"));
+                }
+                // transport/trojan/protocol.go WritePacket.
+                let mut frame = Vec::new();
+                if let Some(header) = trojan.pending_header.lock().await.take() {
+                    frame.extend_from_slice(&header);
+                }
+                frame.extend_from_slice(&crate::protocol::socksaddr(&dst.host, dst.port));
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                frame.extend_from_slice(b"\r\n");
+                frame.extend_from_slice(payload);
+                let mut write = trojan.write.lock().await;
+                write.write_all(&frame).await?;
+                Ok(())
+            }
+            PacketConn::Uot(uot) => {
+                if payload.len() > u16::MAX as usize {
+                    return Err(msg("uot: packet too large"));
+                }
+                // sing common/uot/conn.go encodePacket (not connect:
+                // AddrParser address + u16 length + payload).
+                let mut frame = Vec::new();
+                if let Some(header) = uot.pending_header.lock().await.take() {
+                    frame.extend_from_slice(&header);
+                }
+                frame.extend_from_slice(&uot_addr_encode(dst)?);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                frame.extend_from_slice(payload);
+                let mut write = uot.write.lock().await;
+                write.write_all(&frame).await?;
+                Ok(())
+            }
+            PacketConn::BoundChannel(bound) => {
+                if payload.len() > 15000 {
+                    return Err(msg("vmess udp: packet too large (chunk size 15000)"));
+                }
+                bound
+                    .tx
+                    .send(payload.to_vec())
+                    .await
+                    .map_err(|_| msg("vmess udp: session closed"))
+            }
+            PacketConn::XudpChannel(xudp) => {
+                let first = xudp.first.swap(false, Ordering::SeqCst);
+                let frame = xudp_encode(first, dst, payload)?;
+                xudp.tx
+                    .send(frame)
+                    .await
+                    .map_err(|_| msg("xudp: session closed"))
+            }
             PacketConn::Quic(session) => session.send_to(payload, dst).await,
             PacketConn::Channel(channel) => channel
                 .tx
@@ -897,6 +1005,58 @@ impl PacketConn {
             PacketConn::Xudp(xudp) => {
                 let mut read = xudp.read.lock().await;
                 xudp_read(&mut read, &xudp.destination).await
+            }
+            PacketConn::Trojan(trojan) => {
+                // transport/trojan/protocol.go ReadPacket.
+                let mut read = trojan.read.lock().await;
+                let dst = read_socksaddr_stream(&mut read).await?;
+                let mut len = [0u8; 2];
+                read.read_exact(&mut len).await?;
+                let mut crlf = [0u8; 2];
+                read.read_exact(&mut crlf).await?;
+                let mut payload = vec![0u8; u16::from_be_bytes(len) as usize];
+                read.read_exact(&mut payload).await?;
+                Ok((dst, payload))
+            }
+            PacketConn::Uot(uot) => {
+                // sing common/uot/conn.go ReadPacket.
+                let mut read = uot.read.lock().await;
+                let dst = read_uot_addr_stream(&mut read).await?;
+                let mut len = [0u8; 2];
+                read.read_exact(&mut len).await?;
+                let mut payload = vec![0u8; u16::from_be_bytes(len) as usize];
+                read.read_exact(&mut payload).await?;
+                Ok((dst, payload))
+            }
+            PacketConn::BoundChannel(bound) => {
+                let mut rx = bound.rx.lock().await;
+                let payload = rx
+                    .recv()
+                    .await
+                    .ok_or_else(|| msg("vmess udp: session closed"))?;
+                Ok((bound.destination.clone(), payload))
+            }
+            PacketConn::XudpChannel(xudp) => {
+                let mut read = xudp.read.lock().await;
+                loop {
+                    match xudp_parse(&read.buf, &xudp.destination)? {
+                        XudpParse::NeedMore => {
+                            let chunk = read
+                                .rx
+                                .recv()
+                                .await
+                                .ok_or_else(|| msg("xudp: session closed"))?;
+                            read.buf.extend_from_slice(&chunk);
+                        }
+                        XudpParse::Skip(consumed) => {
+                            read.buf.drain(..consumed);
+                        }
+                        XudpParse::Packet(consumed, dst, payload) => {
+                            read.buf.drain(..consumed);
+                            return Ok((dst, payload));
+                        }
+                    }
+                }
             }
             PacketConn::Quic(session) => session.recv_from().await,
             PacketConn::Channel(channel) => {
@@ -956,6 +1116,156 @@ async fn xudp_read(
             return Ok((destination, payload));
         }
     }
+}
+
+/// Read a socksaddr from a stream (sing metadata
+/// SocksaddrSerializer.ReadAddrPort).
+async fn read_socksaddr_stream(
+    read: &mut tokio::io::ReadHalf<BoxStream>,
+) -> Result<UdpAddr, CoreError> {
+    let mut atyp = [0u8; 1];
+    read.read_exact(&mut atyp).await?;
+    let mut buf = vec![atyp[0]];
+    match atyp[0] {
+        0x01 => {
+            let mut rest = [0u8; 6];
+            read.read_exact(&mut rest).await?;
+            buf.extend_from_slice(&rest);
+        }
+        0x04 => {
+            let mut rest = [0u8; 18];
+            read.read_exact(&mut rest).await?;
+            buf.extend_from_slice(&rest);
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            read.read_exact(&mut len).await?;
+            buf.push(len[0]);
+            let mut rest = vec![0u8; len[0] as usize + 2];
+            read.read_exact(&mut rest).await?;
+            buf.extend_from_slice(&rest);
+        }
+        other => return Err(msg(format!("socksaddr: unknown address type {other}"))),
+    }
+    Ok(parse_socksaddr(&buf)?.0)
+}
+
+/// UoT AddrParser encode (sing common/uot/protocol.go: family
+/// 0=ipv4, 1=ipv6, 2=fqdn).
+pub fn uot_addr_encode(dst: &UdpAddr) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    match dst.ip() {
+        Some(IpAddr::V4(v4)) => {
+            out.push(0x00);
+            out.extend_from_slice(&v4.octets());
+        }
+        Some(IpAddr::V6(v6)) => {
+            out.push(0x01);
+            out.extend_from_slice(&v6.octets());
+        }
+        None => {
+            if dst.host.len() > 255 {
+                return Err(msg(format!("uot: domain too long: {}", dst.host)));
+            }
+            out.push(0x02);
+            out.push(dst.host.len() as u8);
+            out.extend_from_slice(dst.host.as_bytes());
+        }
+    }
+    out.extend_from_slice(&dst.port.to_be_bytes());
+    Ok(out)
+}
+
+async fn read_uot_addr_stream(
+    read: &mut tokio::io::ReadHalf<BoxStream>,
+) -> Result<UdpAddr, CoreError> {
+    let mut family = [0u8; 1];
+    read.read_exact(&mut family).await?;
+    let host = match family[0] {
+        0x00 => {
+            let mut octets = [0u8; 4];
+            read.read_exact(&mut octets).await?;
+            std::net::Ipv4Addr::from(octets).to_string()
+        }
+        0x01 => {
+            let mut octets = [0u8; 16];
+            read.read_exact(&mut octets).await?;
+            std::net::Ipv6Addr::from(octets).to_string()
+        }
+        0x02 => {
+            let mut len = [0u8; 1];
+            read.read_exact(&mut len).await?;
+            let mut name = vec![0u8; len[0] as usize];
+            read.read_exact(&mut name).await?;
+            String::from_utf8_lossy(&name).into_owned()
+        }
+        other => return Err(msg(format!("uot: unknown address family {other}"))),
+    };
+    let mut port = [0u8; 2];
+    read.read_exact(&mut port).await?;
+    Ok(UdpAddr {
+        host,
+        port: u16::from_be_bytes(port),
+    })
+}
+
+enum XudpParse {
+    NeedMore,
+    Skip(usize),
+    Packet(usize, UdpAddr, Vec<u8>),
+}
+
+/// Buffered XUDP frame parse (sing-vmess xudp.go ReadPacket, same
+/// semantics as `xudp_read` over a stream).
+fn xudp_parse(buf: &[u8], bound: &UdpAddr) -> Result<XudpParse, CoreError> {
+    if buf.len() < 6 {
+        return Ok(XudpParse::NeedMore);
+    }
+    let length = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    if length < 4 {
+        return Err(msg(format!("xudp: invalid frame length: {length}")));
+    }
+    let status = buf[4];
+    let option = buf[5];
+    let meta_len = length - 4;
+    if buf.len() < 6 + meta_len {
+        return Ok(XudpParse::NeedMore);
+    }
+    let meta = &buf[6..6 + meta_len];
+    let mut destination = bound.clone();
+    match status {
+        1 => return Err(msg("xudp: unexpected frame new")),
+        2 => {
+            if meta_len > 0 {
+                destination = parse_vmess_addrport(&meta[1..])?.0;
+            }
+        }
+        3 => return Err(msg("xudp: remote closed (status end)")),
+        4 => {}
+        other => return Err(msg(format!("xudp: unexpected frame: {other}"))),
+    }
+    if option & 2 == 2 {
+        return Err(msg("xudp: remote closed"));
+    }
+    if option & 1 == 1 {
+        if buf.len() < 6 + meta_len + 2 {
+            return Ok(XudpParse::NeedMore);
+        }
+        let data_len = u16::from_be_bytes([buf[6 + meta_len], buf[6 + meta_len + 1]]) as usize;
+        let total = 6 + meta_len + 2 + data_len;
+        if buf.len() < total {
+            return Ok(XudpParse::NeedMore);
+        }
+        if status == 4 {
+            return Ok(XudpParse::Skip(total));
+        }
+        return Ok(XudpParse::Packet(
+            total,
+            destination,
+            buf[6 + meta_len + 2..total].to_vec(),
+        ));
+    }
+    Ok(XudpParse::Skip(6 + meta_len))
 }
 
 // ---- NAT / session table ----

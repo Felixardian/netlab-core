@@ -16,6 +16,14 @@
 //! - TLS client options: `common/tls` (server_name defaults to server).
 //! - ws transport: `transport/v2raywebsocket` (HTTP upgrade, binary
 //!   frames; path default "/").
+//! - HTTP outbound: `option/simple.go` HTTPOutboundOptions,
+//!   `protocol/http/outbound.go`, `transport/http/client.go`
+//!   connect() (CONNECT request, Proxy-Connection: Keep-Alive,
+//!   Proxy-Authorization Basic only when username set, User-Agent
+//!   suppressed unless configured, Host header override, path,
+//!   status errors 407/405/other). HTTP/2 and HTTP/3 CONNECT are
+//!   unimplemented and error at config time; version 0/1 run
+//!   HTTP/1 (official 0 resolves to 2 with fallback to 1).
 //!
 //! Shadowsocks 2022: sagernet/sing-shadowsocks `shadowaead_2022`
 //! (protocol.go: base64 PSK list, blake3 session/identity subkeys,
@@ -441,14 +449,173 @@ pub fn parse_uuid_pub(s: &str) -> [u8; 16] {
     out
 }
 
+/// Stream with bytes already read past the CONNECT response
+/// headers prepended (transport/http/client.go CachedConn).
+struct PrefixedStream {
+    prefix: std::collections::VecDeque<u8>,
+    inner: BoxStream,
+}
+
+impl tokio::io::AsyncRead for PrefixedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let n = self.prefix.len().min(buf.remaining());
+            let chunk: Vec<u8> = self.prefix.drain(..n).collect();
+            buf.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PrefixedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub struct HttpParams<'a> {
+    pub username: &'a str,
+    pub password: &'a str,
+    pub path: &'a str,
+    pub headers: &'a [(String, String)],
+}
+
+/// HTTP/1 CONNECT (transport/http/client.go connect).
+pub async fn http_connect_dial(
+    mut stream: BoxStream,
+    params: &HttpParams<'_>,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    let destination = if target.host.contains(':') && !target.host.starts_with('[') {
+        format!("[{}]:{}", target.host, target.port)
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
+    let host_header = params
+        .headers
+        .iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case("host") && !v.is_empty())
+        .map(|(_, v)| v.clone());
+    let mut request_target = destination.clone();
+    if !params.path.is_empty() {
+        if params.path.starts_with('/') {
+            request_target.push_str(params.path);
+        } else {
+            request_target.push('/');
+            request_target.push_str(params.path);
+        }
+    }
+    let mut request = format!("CONNECT {request_target} HTTP/1.1\r\n");
+    // Go http.Request.Write emits Host first; a configured Host
+    // header replaces the destination authority.
+    request.push_str(&format!(
+        "Host: {}\r\n",
+        host_header.as_deref().unwrap_or(&destination)
+    ));
+    request.push_str("Proxy-Connection: Keep-Alive\r\n");
+    if !params.username.is_empty() {
+        let credentials = format!("{}:{}", params.username, params.password);
+        request.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64_encode(credentials.as_bytes())
+        ));
+    }
+    for (name, value) in params.headers {
+        if name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| msg(format!("write request: {e}")))?;
+
+    // Read response headers; keep any bytes past them.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    let header_end = loop {
+        if buf.len() > 64 * 1024 {
+            return Err(msg("read response: headers too large"));
+        }
+        let n = stream
+            .read(&mut byte)
+            .await
+            .map_err(|e| msg(format!("read response: {e}")))?;
+        if n == 0 {
+            return Err(msg("read response: unexpected EOF"));
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            break buf.len();
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let status_line = head.lines().next().unwrap_or_default().to_string();
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| msg(format!("read response: invalid status line: {status_line}")))?;
+    // transport/http/client.go statusError.
+    match status_code {
+        200 => {}
+        407 => return Err(msg("authentication required")),
+        405 => return Err(msg("method not allowed")),
+        _ => {
+            let status = status_line
+                .split_once(' ')
+                .map(|(_, rest)| rest)
+                .unwrap_or(&status_line)
+                .to_string();
+            return Err(msg(format!("unexpected status: {status}")));
+        }
+    }
+    let leftover: std::collections::VecDeque<u8> = buf[header_end..].iter().copied().collect();
+    if leftover.is_empty() {
+        Ok(stream)
+    } else {
+        Ok(Box::pin(PrefixedStream {
+            prefix: leftover,
+            inner: stream,
+        }))
+    }
+}
+
+/// transport/trojan/protocol.go Key: hex(sha224(password)).
+pub fn trojan_key_hex(password: &str) -> String {
+    use sha2::Digest;
+    hex_encode(&sha2::Sha224::digest(password.as_bytes()))
+}
+
 pub async fn trojan_dial(
     mut stream: BoxStream,
     password: &str,
     target: &Target,
 ) -> Result<BoxStream, CoreError> {
-    use sha2::Digest;
-    let hash = sha2::Sha224::digest(password.as_bytes());
-    let mut header = hex_encode(&hash).into_bytes();
+    let mut header = trojan_key_hex(password).into_bytes();
     header.extend_from_slice(b"\r\n");
     header.push(0x01); // CommandTCP, transport/trojan/protocol.go
     header.extend_from_slice(&socksaddr(&target.host, target.port));

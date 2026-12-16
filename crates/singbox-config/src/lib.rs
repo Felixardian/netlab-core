@@ -471,6 +471,10 @@ pub enum OutboundKind {
         alter_id: i64,
         global_padding: bool,
         authenticated_length: bool,
+        /// option/vmess.go packet_encoding: ""/absent = plain
+        /// CommandUDP chunk packets, packetaddr, xudp
+        /// (protocol/vmess/outbound.go NewOutbound switch).
+        packet_encoding: String,
         tls: Option<TlsOptions>,
         transport: Option<Transport>,
         detour: Option<String>,
@@ -533,6 +537,38 @@ pub enum OutboundKind {
         heartbeat: Option<String>,
         tls: Option<TlsOptions>,
         quic: QuicOptions,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    /// option/ssh.go SSHOutboundOptions.
+    Ssh {
+        server: String,
+        server_port: u16,
+        user: String,
+        password: String,
+        private_key: Vec<String>,
+        private_key_path: String,
+        private_key_passphrase: String,
+        host_key: Vec<String>,
+        host_key_algorithms: Vec<String>,
+        client_version: String,
+        cipher: Vec<String>,
+        mac: Vec<String>,
+        kex_algorithm: Vec<String>,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    /// option/simple.go HTTPOutboundOptions (HTTP/1 CONNECT subset;
+    /// version 2/3 error explicitly, see parse).
+    Http {
+        server: String,
+        server_port: u16,
+        username: String,
+        password: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        version: i64,
+        tls: Option<TlsOptions>,
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
     },
@@ -714,6 +750,36 @@ fn tag_of(obj: &Map<String, Value>, index: usize) -> String {
     // Official sing-box defaults an empty tag to the index
     // (`option/options.go` checkInbounds/checkOutbounds).
     get_str(obj, "tag").unwrap_or_else(|| index.to_string())
+}
+
+/// badoption.HTTPHeader: object of name -> string or list of strings.
+fn parse_headers(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<Vec<(String, String)>, ConfigError> {
+    let mut out = Vec::new();
+    if let Some(headers) = obj.get("headers") {
+        let headers = obj_of(headers, "headers")?;
+        for (name, value) in headers {
+            match value {
+                Value::String(v) => out.push((name.clone(), v.clone())),
+                Value::Array(values) => {
+                    for v in values {
+                        let v = v.as_str().ok_or_else(|| {
+                            invalid(format!("{what}: headers.{name} must be strings"))
+                        })?;
+                        out.push((name.clone(), v.to_string()));
+                    }
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "{what}: headers.{name} must be a string or list of strings"
+                    )))
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigError> {
@@ -1434,14 +1500,12 @@ fn parse_outbound_tagged(
                     "vmess: unsupported security type {security}"
                 )));
             }
-            // protocol/vmess/outbound.go packet_encoding switch; vmess
-            // UDP relay itself is not ported yet (see core udp.rs).
-            match get_str(obj, "packet_encoding").as_deref() {
-                None | Some("") => {}
-                Some("packetaddr" | "xudp") => return Err(invalid(
-                    "vmess outbound: packet_encoding unimplemented (vmess UDP relay not ported)",
-                )),
-                Some(pe) => return Err(invalid(format!("unknown packet encoding: {pe}"))),
+            // protocol/vmess/outbound.go packet_encoding switch.
+            let packet_encoding = get_str(obj, "packet_encoding").unwrap_or_default();
+            if !["", "packetaddr", "xudp"].contains(&packet_encoding.as_str()) {
+                return Err(invalid(format!(
+                    "unknown packet encoding: {packet_encoding}"
+                )));
             }
             let alter_id = obj.get("alter_id").and_then(Value::as_i64).unwrap_or(0);
             if alter_id < 0 {
@@ -1457,6 +1521,7 @@ fn parse_outbound_tagged(
                 alter_id,
                 global_padding: get_bool(obj, "global_padding"),
                 authenticated_length: get_bool(obj, "authenticated_length"),
+                packet_encoding,
                 tls,
                 transport,
                 detour: get_str(obj, "detour"),
@@ -1754,6 +1819,133 @@ fn parse_outbound_tagged(
                 heartbeat: get_str(obj, "heartbeat"),
                 tls,
                 quic: parse_quic(obj, "tuic outbound")?,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "ssh" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "user",
+                "password",
+                "private_key",
+                "private_key_path",
+                "private_key_passphrase",
+                "host_key",
+                "host_key_algorithms",
+                "client_version",
+                "cipher",
+                "mac",
+                "kex_algorithm",
+                "network",
+            ];
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "ssh outbound")?;
+            collect_unimpl(obj, "ssh outbound", &[])?;
+            // protocol/ssh/outbound.go NewOutbound: server_port 0 -> 22,
+            // user "" -> "root" (applied in core ssh.rs).
+            let server = get_str(obj, "server")
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| invalid("ssh outbound missing server"))?;
+            OutboundKind::Ssh {
+                server,
+                server_port: get_u16(obj, "server_port").unwrap_or(0),
+                user: get_str(obj, "user").unwrap_or_default(),
+                password: get_str(obj, "password").unwrap_or_default(),
+                private_key: get_str_list(obj, "private_key"),
+                private_key_path: get_str(obj, "private_key_path").unwrap_or_default(),
+                private_key_passphrase: get_str(obj, "private_key_passphrase").unwrap_or_default(),
+                host_key: get_str_list(obj, "host_key"),
+                host_key_algorithms: get_str_list(obj, "host_key_algorithms"),
+                client_version: get_str(obj, "client_version").unwrap_or_default(),
+                cipher: get_str_list(obj, "cipher"),
+                mac: get_str_list(obj, "mac"),
+                kex_algorithm: get_str_list(obj, "kex_algorithm"),
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "http" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "username",
+                "password",
+                "path",
+                "headers",
+                "version",
+                "disable_version_fallback",
+                "tls",
+                "network",
+            ];
+            keys.extend(QUIC_KEYS);
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "http outbound")?;
+            // transport/http/client.go NewClient/NewClientWithTLS:
+            // version 3 requires TLS; path+Host header conflict;
+            // version >= 2 rejects path/Host. HTTP/2 and HTTP/3
+            // CONNECT are not ported yet and error explicitly
+            // (official default version 0 resolves to 2 with TLS
+            // fallback to 1; here 0/1 run HTTP/1 CONNECT).
+            let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+            if ![0, 1, 2, 3].contains(&version) {
+                return Err(invalid(format!(
+                    "http outbound: invalid version: {version}"
+                )));
+            }
+            let path = get_str(obj, "path").unwrap_or_default();
+            let headers = parse_headers(obj, "http outbound")?;
+            let host_header = headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("host") && !v.is_empty());
+            if host_header && !path.is_empty() {
+                return Err(invalid(
+                    "Host header and path are not allowed at the same time",
+                ));
+            }
+            if version >= 2 && (!path.is_empty() || host_header) {
+                return Err(invalid("path and Host header are only supported by HTTP/1"));
+            }
+            let tls = parse_tls(obj, "http outbound")?;
+            if version == 3 && !tls.as_ref().is_some_and(|t| t.enabled) {
+                return Err(invalid("http outbound: tls required"));
+            }
+            let mut extra: Vec<&str> = Vec::new();
+            if version >= 2 {
+                extra.push("version(http2/http3 CONNECT)");
+            }
+            if get_bool(obj, "disable_version_fallback") && version >= 2 {
+                extra.push("disable_version_fallback");
+            }
+            // HTTP2/QUIC option fields only take effect at version
+            // 2/3 upstream; non-default values are unimplemented.
+            for k in QUIC_KEYS {
+                if obj.get(*k).is_some_and(|v| {
+                    !v.is_null() && v != &Value::Bool(false) && v != &Value::from(0)
+                }) {
+                    extra.push(k);
+                }
+            }
+            collect_unimpl(obj, "http outbound", &extra)?;
+            let (server, server_port) = server_of(obj, "http outbound")?;
+            OutboundKind::Http {
+                server,
+                server_port,
+                username: get_str(obj, "username").unwrap_or_default(),
+                password: get_str(obj, "password").unwrap_or_default(),
+                path,
+                headers,
+                version,
+                tls,
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
@@ -3614,6 +3806,7 @@ fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     alter_id: get("aid").parse().unwrap_or(0),
                     global_padding: false,
                     authenticated_length: false,
+                    packet_encoding: String::new(),
                     tls,
                     transport,
                     detour: None,
@@ -3817,7 +4010,9 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
             | OutboundKind::AnyTls { detour, .. }
             | OutboundKind::ShadowTls { detour, .. }
             | OutboundKind::Hysteria2 { detour, .. }
-            | OutboundKind::Tuic { detour, .. } => {
+            | OutboundKind::Tuic { detour, .. }
+            | OutboundKind::Ssh { detour, .. }
+            | OutboundKind::Http { detour, .. } => {
                 if let Some(d) = detour {
                     check_ref(d, "detour", problems);
                 }
@@ -4122,10 +4317,10 @@ mod tests {
 
     #[test]
     fn strict_and_unimplemented_reported() {
-        let err = parse(r#"{"outbounds":[{"type":"ssh","tag":"a"}],"bogus":1}"#)
+        let err = parse(r#"{"outbounds":[{"type":"tor","tag":"a"}],"bogus":1}"#)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("unimplemented outbound type: ssh"), "{err}");
+        assert!(err.contains("unimplemented outbound type: tor"), "{err}");
         assert!(err.contains("unknown top-level field: bogus"), "{err}");
     }
 

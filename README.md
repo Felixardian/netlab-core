@@ -37,7 +37,10 @@ outbounds, DNS hijack; platform side effects such as auto_route error
 explicitly), route rules,
 selector/urltest (health checks)/loadbalance groups, DNS layer,
 direct/block/pass/socks/shadowsocks (incl. 2022-blake3)/vless/vmess/
-trojan/anytls/shadowtls (v1-v3)/hysteria2/tuic outbounds, and SBR
+trojan/anytls/shadowtls (v1-v3)/hysteria2/tuic/ssh/http (HTTP/1
+CONNECT) outbounds, UDP relay for socks/shadowsocks/vless/vmess
+(plain/packetaddr/xudp)/trojan/anytls (UoT)/hysteria2/tuic/direct,
+and SBR
 providers (local/remote/inline injection into groups, subscription
 parsing for sing-box JSON and share links, refresh with failure
 retention, health checks). Everything else reports unimplemented

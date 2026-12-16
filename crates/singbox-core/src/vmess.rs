@@ -12,9 +12,14 @@
 //!   `chunk_length_stream.go`, `chunk_stream.go`,
 //!   `chunk_stream_checksum.go`: data-plane chunk formats.
 //!
-//! Deviations (explicit): UDP/packetaddr/xudp and multiplex unimplemented
-//! (config layer errors); header padding bytes are zero (official leaves
-//! buffer contents); chunk write size 15000 as official WriteChunkSize.
+//! UDP: CommandUDP plain chunk packets, packetaddr magic destination
+//! and CommandMux XUDP (protocol/vmess/outbound.go ListenPacket,
+//! sing-vmess client.go DialEarlyPacketConn/DialEarlyXUDPPacketConn;
+//! dialRaw option bits: none+UDP gets chunk-stream length framing).
+//! Deviations (explicit): multiplex unimplemented (config layer
+//! errors); header padding bytes are zero (official leaves buffer
+//! contents); chunk write size 15000 as official WriteChunkSize, so a
+//! single UDP packet over 15000 bytes errors instead of splitting.
 
 use crate::protocol::vmess_addr_pub;
 use crate::{msg, BoxStream, CoreError, Target};
@@ -243,11 +248,59 @@ impl Shake {
     }
 }
 
+pub const COMMAND_TCP: u8 = 1;
+pub const COMMAND_UDP: u8 = 2;
+pub const COMMAND_MUX: u8 = 3;
+
+/// TCP dial (sing-vmess DialEarlyConn, CommandTCP).
 pub async fn vmess_dial(
-    mut stream: BoxStream,
+    stream: BoxStream,
     params: &VmessParams,
     target: &Target,
 ) -> Result<BoxStream, CoreError> {
+    let (tx, mut rx) = vmess_open(stream, params, target, COMMAND_TCP).await?;
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 15000];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(plain) = rx.recv().await {
+            if app_wr.write_all(&plain).await.is_err() {
+                break;
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    Ok(Box::pin(app))
+}
+
+/// Open a vmess session: each message sent is one data-plane chunk
+/// (one UDP packet for CommandUDP), each message received is one
+/// decrypted chunk. Header is written immediately (official early
+/// conn writes on first use; wire format identical).
+pub async fn vmess_open(
+    mut stream: BoxStream,
+    params: &VmessParams,
+    target: &Target,
+    command: u8,
+) -> Result<
+    (
+        tokio::sync::mpsc::Sender<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ),
+    CoreError,
+> {
     // protocol/vmess/outbound.go security resolution.
     let mut security = if params.security.is_empty() {
         "auto"
@@ -275,9 +328,14 @@ pub async fn vmess_dial(
         "chacha20-poly1305" => SEC_CHACHA,
         other => return Err(msg(format!("vmess: unsupported security type {other}"))),
     };
-    // dialRaw option bits (TCP).
+    // dialRaw option bits (sing-vmess client.go).
     let mut option: u8 = 0;
     match sec {
+        SEC_NONE => {
+            if command == COMMAND_UDP {
+                option = OPT_CHUNK_STREAM;
+            }
+        }
         SEC_LEGACY => option = OPT_CHUNK_STREAM,
         SEC_AES | SEC_CHACHA => {
             option = OPT_CHUNK_STREAM | OPT_CHUNK_MASKING;
@@ -306,7 +364,7 @@ pub async fn vmess_dial(
     header.push(option);
     header.push(((padding_len as u8) << 4) | sec);
     header.push(0);
-    header.push(1); // CommandTCP
+    header.push(command);
     header.extend_from_slice(&target.port.to_be_bytes());
     header.extend_from_slice(&vmess_addr_pub(&target.host));
     header.resize(header.len() + padding_len, 0);
@@ -388,12 +446,12 @@ pub async fn vmess_dial(
     };
     stream.write_all(&request).await?;
 
-    let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut rd, mut wr) = tokio::io::split(stream);
-    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let alter = params.alter_id > 0;
 
-    // Writer task.
+    // Writer task: one message = one chunk.
     tokio::spawn(async move {
         let mut shake = if option & (OPT_GLOBAL_PADDING | OPT_CHUNK_MASKING) != 0 {
             Some(Shake::new(&request_nonce))
@@ -403,18 +461,21 @@ pub async fn vmess_dial(
         let mut cfb = AesCfb::new(&request_key, &request_nonce, true);
         let mut counter: u16 = 0;
         let mut length_counter: u16 = 0;
-        let mut buf = vec![0u8; 15000];
-        loop {
-            let n = match app_rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            let data = &buf[..n];
+        while let Some(data) = out_rx.recv().await {
             let frame: Vec<u8> = match sec {
-                SEC_NONE => data.to_vec(),
+                SEC_NONE => {
+                    if option & OPT_CHUNK_STREAM != 0 {
+                        // chunk_stream.go ChunkStreamWriter.
+                        let mut framed = (data.len() as u16).to_be_bytes().to_vec();
+                        framed.extend_from_slice(&data);
+                        framed
+                    } else {
+                        data
+                    }
+                }
                 SEC_LEGACY => {
-                    let mut inner = fnv1a(data).to_be_bytes().to_vec();
-                    inner.extend_from_slice(data);
+                    let mut inner = fnv1a(&data).to_be_bytes().to_vec();
+                    inner.extend_from_slice(&data);
                     let mut framed = (inner.len() as u16).to_be_bytes().to_vec();
                     framed.extend_from_slice(&inner);
                     cfb.apply(&mut framed);
@@ -426,7 +487,7 @@ pub async fn vmess_dial(
                     } else {
                         AeadKind::ChaCha
                     };
-                    let ct = aead_encrypt(&kind, &request_key, &request_nonce, counter, data);
+                    let ct = aead_encrypt(&kind, &request_key, &request_nonce, counter, &data);
                     counter = counter.wrapping_add(1);
                     frame_chunk(
                         &kind,
@@ -446,7 +507,8 @@ pub async fn vmess_dial(
         let _ = wr.shutdown().await;
     });
 
-    // Reader task: response header first (client.go readResponse).
+    // Reader task: response header first (client.go readResponse),
+    // then one message per decrypted chunk.
     tokio::spawn(async move {
         let (resp_key, resp_nonce): ([u8; 16], [u8; 16]) = if alter {
             (md5(&request_key), md5(&request_nonce))
@@ -505,19 +567,18 @@ pub async fn vmess_dial(
             }
         }
 
-        if sec == SEC_NONE {
+        if sec == SEC_NONE && option & OPT_CHUNK_STREAM == 0 {
             let mut buf = [0u8; 16384];
             loop {
                 match rd.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if app_wr.write_all(&buf[..n]).await.is_err() {
+                        if in_tx.send(buf[..n].to_vec()).await.is_err() {
                             break;
                         }
                     }
                 }
             }
-            let _ = app_wr.shutdown().await;
             return;
         }
 
@@ -530,6 +591,22 @@ pub async fn vmess_dial(
         let mut length_counter: u16 = 0;
         loop {
             let plain: Vec<u8> = match sec {
+                SEC_NONE => {
+                    // chunk_stream.go ChunkStreamReader.
+                    let mut len_buf = [0u8; 2];
+                    if rd.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    if len == 0 {
+                        break;
+                    }
+                    let mut data = vec![0u8; len];
+                    if rd.read_exact(&mut data).await.is_err() {
+                        break;
+                    }
+                    data
+                }
                 SEC_LEGACY => {
                     let state = cfb.as_mut().unwrap();
                     let mut len_buf = [0u8; 2];
@@ -581,13 +658,12 @@ pub async fn vmess_dial(
                     }
                 }
             };
-            if app_wr.write_all(&plain).await.is_err() {
+            if in_tx.send(plain).await.is_err() {
                 break;
             }
         }
-        let _ = app_wr.shutdown().await;
     });
-    Ok(Box::pin(app))
+    Ok((out_tx, in_rx))
 }
 
 fn frame_chunk(

@@ -158,12 +158,12 @@ async fn reject_rule_and_unimplemented_listed() {
     // types still error explicitly, listed together.
     let err = singbox_config::parse(
         r#"{"inbounds":[{"type":"socks","tag":"socks-in"}],
-            "outbounds":[{"type":"ssh","tag":"v"}]}"#,
+            "outbounds":[{"type":"tor","tag":"v"}]}"#,
     )
     .unwrap_err()
     .to_string();
     assert!(err.contains("unimplemented inbound type: socks"), "{err}");
-    assert!(err.contains("unimplemented outbound type: ssh"), "{err}");
+    assert!(err.contains("unimplemented outbound type: tor"), "{err}");
     assert!(singbox_config::parse(
         r#"{"inbounds":[{"type":"tun","tag":"tun-in","address":["172.19.0.1/24"]}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#

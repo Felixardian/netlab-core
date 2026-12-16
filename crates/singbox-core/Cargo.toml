@@ -32,8 +32,10 @@ ring = { workspace = true }
 rustls-webpki = { workspace = true }
 regex = { workspace = true }
 smoltcp = { workspace = true }
+russh = { workspace = true }
 
 [dev-dependencies]
+russh = { workspace = true }
 rcgen = "0.13"
 quinn = { workspace = true }
 h3 = { workspace = true }

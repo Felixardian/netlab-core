@@ -22,6 +22,7 @@ pub mod protocol;
 pub mod provider;
 pub mod quic;
 pub mod shadowtls;
+pub mod ssh;
 pub mod tun;
 pub mod udp;
 pub mod urltest;
@@ -67,6 +68,7 @@ pub struct Engine {
     rr: AtomicUsize,
     pub(crate) dns_state: dns::DnsState,
     anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
+    ssh_clients: Mutex<HashMap<String, Arc<ssh::SshClient>>>,
     pub(crate) quic_clients: Mutex<HashMap<String, Arc<quic::QuicCache>>>,
     /// Provider-injected nodes by full tag (`<provider>/<node>`).
     pub(crate) dynamic: Mutex<HashMap<String, singbox_config::Outbound>>,
@@ -93,6 +95,7 @@ impl Engine {
             rr: AtomicUsize::new(0),
             dns_state: dns::DnsState::new(),
             anytls_clients: Mutex::new(HashMap::new()),
+            ssh_clients: Mutex::new(HashMap::new()),
             quic_clients: Mutex::new(HashMap::new()),
             dynamic: Mutex::new(HashMap::new()),
             providers_state: Mutex::new(HashMap::new()),
@@ -242,8 +245,11 @@ impl Engine {
             return restriction.iter().any(|n| n == network);
         }
         match self.kind_clone(tag) {
-            // protocol/shadowtls/outbound.go: TCP only upstream.
-            Some(OutboundKind::ShadowTls { .. }) => network == "tcp",
+            // protocol/shadowtls/outbound.go and
+            // protocol/ssh/outbound.go: TCP only upstream.
+            Some(OutboundKind::ShadowTls { .. }) | Some(OutboundKind::Ssh { .. }) => {
+                network == "tcp"
+            }
             Some(_) => true,
             None => false,
         }
@@ -427,6 +433,7 @@ impl Engine {
                 transport,
                 detour,
                 domain_resolver,
+                ..
             }) => {
                 let stream = self
                     .connect_server(
@@ -617,6 +624,100 @@ impl Engine {
                         tls,
                         quic: &quic_options,
                         domain_resolver: domain_resolver.as_ref(),
+                    },
+                    target,
+                )
+                .await
+            }
+            Some(OutboundKind::Ssh {
+                server,
+                server_port,
+                user,
+                password,
+                private_key,
+                private_key_path,
+                private_key_passphrase,
+                host_key,
+                host_key_algorithms,
+                client_version,
+                cipher,
+                mac,
+                kex_algorithm,
+                detour,
+                domain_resolver,
+            }) => {
+                // protocol/ssh/outbound.go: port 0 -> 22.
+                let server_port = if server_port == 0 { 22 } else { server_port };
+                let client = {
+                    let mut clients = self.ssh_clients.lock().unwrap();
+                    clients
+                        .entry(tag.to_string())
+                        .or_insert_with(|| {
+                            Arc::new(ssh::SshClient::new(ssh::SshParams {
+                                user,
+                                password,
+                                private_key,
+                                private_key_path,
+                                private_key_passphrase,
+                                host_key,
+                                host_key_algorithms,
+                                client_version,
+                                cipher,
+                                mac,
+                                kex_algorithm,
+                            }))
+                        })
+                        .clone()
+                };
+                let engine = self.clone();
+                client
+                    .dial(target, move || async move {
+                        engine
+                            .connect_server(
+                                &server,
+                                server_port,
+                                detour.as_deref(),
+                                domain_resolver.as_ref(),
+                                target,
+                                depth,
+                            )
+                            .await
+                    })
+                    .await
+            }
+            Some(OutboundKind::Http {
+                server,
+                server_port,
+                username,
+                password,
+                path,
+                headers,
+                tls,
+                detour,
+                domain_resolver,
+                ..
+            }) => {
+                let stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        target,
+                        depth,
+                    )
+                    .await?;
+                let stream = match tls.as_ref().filter(|t| t.enabled) {
+                    Some(tls) => protocol::tls_wrap(stream, tls, &server).await?,
+                    None => stream,
+                };
+                protocol::http_connect_dial(
+                    stream,
+                    &protocol::HttpParams {
+                        username: &username,
+                        password: &password,
+                        path: &path,
+                        headers: &headers,
                     },
                     target,
                 )
@@ -1127,14 +1228,217 @@ impl Engine {
                 .await?;
                 Ok(udp::PacketConn::Quic(session))
             }
-            Some(OutboundKind::Vmess { .. }) => Err(msg(
-                "vmess outbound: UDP relay unimplemented (packet_encoding/xudp not ported)",
-            )),
-            Some(OutboundKind::Trojan { .. }) => Err(msg(
-                "trojan outbound: UDP relay unimplemented (CommandUDP not ported)",
-            )),
-            Some(OutboundKind::AnyTls { .. }) => Err(msg(
-                "anytls outbound: UDP relay unimplemented (UoT not ported)",
+            Some(OutboundKind::Vmess {
+                server,
+                server_port,
+                uuid,
+                security,
+                alter_id,
+                global_padding,
+                authenticated_length,
+                packet_encoding,
+                tls,
+                transport,
+                detour,
+                domain_resolver,
+            }) => {
+                // protocol/vmess/outbound.go ListenPacket.
+                let target = Target {
+                    host: dst.host.clone(),
+                    port: dst.port,
+                    network: "udp".into(),
+                    inbound: inbound.to_string(),
+                };
+                let stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        &target,
+                        depth,
+                    )
+                    .await?;
+                let tls_enabled = tls.as_ref().is_some_and(|t| t.enabled);
+                let stream =
+                    protocol::wrap_tls_transport(stream, tls.as_ref(), transport.as_ref(), &server)
+                        .await?;
+                let params = vmess::VmessParams {
+                    uuid,
+                    security,
+                    alter_id,
+                    global_padding,
+                    authenticated_length,
+                    tls_enabled,
+                };
+                match packet_encoding.as_str() {
+                    "" => {
+                        let (tx, rx) =
+                            vmess::vmess_open(stream, &params, &target, vmess::COMMAND_UDP).await?;
+                        Ok(udp::PacketConn::BoundChannel(Box::new(udp::BoundChannel {
+                            tx,
+                            rx: tokio::sync::Mutex::new(rx),
+                            destination: dst.clone(),
+                        })))
+                    }
+                    "packetaddr" => {
+                        if !dst.is_ip() {
+                            return Err(msg("packetaddr: domain destination is not supported"));
+                        }
+                        let magic = Target {
+                            host: "sp.packet-addr.v2fly.arpa".into(),
+                            port: 0,
+                            network: "udp".into(),
+                            inbound: inbound.to_string(),
+                        };
+                        let (tx, rx) =
+                            vmess::vmess_open(stream, &params, &magic, vmess::COMMAND_UDP).await?;
+                        let inner = udp::PacketConn::BoundChannel(Box::new(udp::BoundChannel {
+                            tx,
+                            rx: tokio::sync::Mutex::new(rx),
+                            destination: dst.clone(),
+                        }));
+                        Ok(udp::PacketConn::PacketAddr {
+                            inner: Box::new(inner),
+                        })
+                    }
+                    "xudp" => {
+                        let (tx, rx) =
+                            vmess::vmess_open(stream, &params, &target, vmess::COMMAND_MUX).await?;
+                        Ok(udp::PacketConn::XudpChannel(Box::new(udp::XudpChannel {
+                            tx,
+                            read: tokio::sync::Mutex::new(udp::XudpChannelRead {
+                                rx,
+                                buf: Vec::new(),
+                            }),
+                            destination: dst.clone(),
+                            first: std::sync::atomic::AtomicBool::new(true),
+                        })))
+                    }
+                    other => Err(msg(format!("unknown packet encoding: {other}"))),
+                }
+            }
+            Some(OutboundKind::Trojan {
+                server,
+                server_port,
+                password,
+                tls,
+                transport,
+                detour,
+                domain_resolver,
+            }) => {
+                // protocol/trojan/outbound.go ListenPacket +
+                // transport/trojan/protocol.go ClientHandshakePacket:
+                // key CRLF CommandUDP socksaddr CRLF, prepended to
+                // the first packet frame.
+                let target = Target {
+                    host: dst.host.clone(),
+                    port: dst.port,
+                    network: "udp".into(),
+                    inbound: inbound.to_string(),
+                };
+                let stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        &target,
+                        depth,
+                    )
+                    .await?;
+                let stream =
+                    protocol::wrap_tls_transport(stream, tls.as_ref(), transport.as_ref(), &server)
+                        .await?;
+                let mut header = protocol::trojan_key_hex(&password).into_bytes();
+                header.extend_from_slice(b"\r\n");
+                header.push(0x03); // CommandUDP
+                header.extend_from_slice(&protocol::socksaddr(&dst.host, dst.port));
+                header.extend_from_slice(b"\r\n");
+                let (read, write) = tokio::io::split(stream);
+                Ok(udp::PacketConn::Trojan(Box::new(udp::TrojanPacket {
+                    write: tokio::sync::Mutex::new(write),
+                    read: tokio::sync::Mutex::new(read),
+                    pending_header: tokio::sync::Mutex::new(Some(header)),
+                })))
+            }
+            Some(OutboundKind::AnyTls {
+                server,
+                server_port,
+                password,
+                idle_session_check_interval,
+                idle_session_timeout,
+                min_idle_session,
+                client_metadata,
+                tls,
+                detour,
+                domain_resolver,
+            }) => {
+                // protocol/anytls/outbound.go ListenPacket: UoT v2
+                // over an anytls stream to the magic destination;
+                // request isConnect=false + destination, prepended
+                // to the first packet.
+                let client = {
+                    let mut clients = self.anytls_clients.lock().unwrap();
+                    clients
+                        .entry(tag.to_string())
+                        .or_insert_with(|| {
+                            Arc::new(anytls::AnyTlsClient::new(anytls::AnyTlsParams {
+                                password: password.clone(),
+                                client_metadata: client_metadata.clone(),
+                                idle_check_interval: idle_session_check_interval
+                                    .as_deref()
+                                    .and_then(singbox_config::parse_duration)
+                                    .unwrap_or_default(),
+                                idle_timeout: idle_session_timeout
+                                    .as_deref()
+                                    .and_then(singbox_config::parse_duration)
+                                    .unwrap_or_default(),
+                                min_idle_session,
+                            }))
+                        })
+                        .clone()
+                };
+                let engine = self.clone();
+                let tls = tls.clone();
+                let magic = Target {
+                    host: "sp.v2.udp-over-tcp.arpa".into(),
+                    port: 0,
+                    network: "tcp".into(),
+                    inbound: inbound.to_string(),
+                };
+                let magic_for_connect = magic.clone();
+                let stream = client
+                    .dial(&magic, move || async move {
+                        let magic = magic_for_connect;
+                        let stream = engine
+                            .connect_server(
+                                &server,
+                                server_port,
+                                detour.as_deref(),
+                                domain_resolver.as_ref(),
+                                &magic,
+                                depth,
+                            )
+                            .await?;
+                        let tls = tls.as_ref().expect("config requires tls");
+                        protocol::tls_wrap(stream, tls, &server).await
+                    })
+                    .await?;
+                let mut header = vec![0u8]; // isConnect = false
+                header.extend_from_slice(&protocol::socksaddr(&dst.host, dst.port));
+                let (read, write) = tokio::io::split(stream);
+                Ok(udp::PacketConn::Uot(Box::new(udp::UotPacket {
+                    write: tokio::sync::Mutex::new(write),
+                    read: tokio::sync::Mutex::new(read),
+                    pending_header: tokio::sync::Mutex::new(Some(header)),
+                })))
+            }
+            Some(OutboundKind::Ssh { .. }) => {
+                Err(msg("ssh outbound: UDP unsupported (TCP only upstream)"))
+            }
+            Some(OutboundKind::Http { .. }) => Err(msg(
+                "http outbound: UDP relay unimplemented (CONNECT-UDP capsule not ported)",
             )),
             Some(OutboundKind::ShadowTls { .. }) => Err(msg(
                 "shadowtls outbound: UDP unsupported (TCP only upstream)",
