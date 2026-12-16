@@ -310,13 +310,11 @@ async fn http_connect_basic_echo() {
 
 #[test]
 fn ssh_http_config_validation() {
-    // http version 2/3 unimplemented, listed explicitly.
-    let err = option::parse(
+    // http version 2/3 implemented (wire tests in protocol8).
+    option::parse(
         r#"{"outbounds":[{"type":"http","tag":"p","server":"127.0.0.1","server_port":8080,"version":2}]}"#,
     )
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("unimplemented fields: version"), "{err}");
+    .unwrap();
     // version 3 without TLS: official ErrTLSRequired first.
     let err = option::parse(
         r#"{"outbounds":[{"type":"http","tag":"p","server":"127.0.0.1","server_port":8080,"version":3}]}"#,

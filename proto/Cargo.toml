@@ -28,7 +28,7 @@ x25519-dalek = { workspace = true }
 aes = { workspace = true }
 sha3 = { workspace = true }
 quinn = { workspace = true }
-h3 = { workspace = true }
+h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 h3-quinn = { workspace = true }
 http = { workspace = true }
 blake2 = { workspace = true }

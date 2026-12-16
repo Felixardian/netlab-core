@@ -58,6 +58,10 @@ jobs:
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: cargo test -p sing-box-box --test protocol7 -- --ignored
+      - name: Real UDP tail (tuic UoT / naive h3 UoT / http CONNECT-UDP) test
+        env:
+          SINGBOX_RUST_UDP_TESTS: "1"
+        run: cargo test -p sing-box-box --test protocol8 -- --ignored
       - name: Real UDP endpoint (masque/openvpn/ikev2/openconnect) test
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
