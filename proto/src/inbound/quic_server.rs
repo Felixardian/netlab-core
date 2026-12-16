@@ -215,6 +215,19 @@ async fn hy2_connection_raw(
             }
         });
     }
+    // HTTP/3 control stream with empty SETTINGS (RFC 9114
+    // §6.2.1): clients may wait for it before auth completes.
+    {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            if let Ok(mut send) = conn.open_uni().await {
+                // stream type 0x00, SETTINGS frame 0x04 len 0.
+                let _ = send.write_all(&[0x00, 0x04, 0x00]).await;
+                // Hold the control stream open for the connection.
+                std::future::pending::<()>().await;
+            }
+        });
+    }
     // Uni streams: h3 control/QPACK streams; drain them.
     {
         let conn = conn.clone();
@@ -518,19 +531,20 @@ fn qpack_decode(block: &[u8]) -> Result<Vec<(String, String)>, CoreError> {
             if *pos >= block.len() {
                 return Err(msg("qpack: truncated string"));
             }
-            let huffman = block[*pos] & (1 << (prefix_bits - 1)) != 0 && prefix_bits == 8;
-            let _ = huffman;
-            // Huffman flag position depends on context; handled by
-            // caller masking: we re-read with the flag bit included
-            // in prefix for name (3 bits: H is bit 3) and value
-            // (7 bits: H is bit 7).
+            // H flag sits just above the length prefix: name
+            // (3-bit prefix) -> bit 3, value (7-bit) -> bit 7.
+            let huffman = block[*pos] & (1u8 << prefix_bits) != 0;
             let len = read_int(block, pos, prefix_bits)? as usize;
             if *pos + len > block.len() {
                 return Err(msg("qpack: string overrun"));
             }
             let bytes = &block[*pos..*pos + len];
             *pos += len;
-            Ok(String::from_utf8_lossy(bytes).into_owned())
+            if huffman {
+                huffman_decode(bytes)
+            } else {
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            }
         };
     // Prefix: required insert count + sign/delta base.
     let _ric = read_int(block, &mut pos, 8)?;
@@ -1067,4 +1081,324 @@ async fn naive_h3_request(
     let _ = stream.finish().await;
     let _ = up_wr.shutdown().await;
     Ok(())
+}
+
+/// HPACK Huffman code table (RFC 7541 Appendix B): (code, bits)
+/// per symbol 0..=255. QPACK strings from h3 clients are
+/// Huffman-coded; decoding is required for hy2 auth headers.
+const HPACK_HUFFMAN: [(u32, u8); 256] = [
+    (0xff18, 13),
+    (0xffff58, 23),
+    (0xfffffe02, 28),
+    (0xfffffe03, 28),
+    (0xfffffe04, 28),
+    (0xfffffe05, 28),
+    (0xfffffe06, 28),
+    (0xfffffe07, 28),
+    (0xfffffe08, 28),
+    (0xffffea, 24),
+    (0xffffff3c, 30),
+    (0xfffffe09, 28),
+    (0xfffffe0a, 28),
+    (0xffffff3d, 30),
+    (0xfffffe0b, 28),
+    (0xfffffe0c, 28),
+    (0xfffffe0d, 28),
+    (0xfffffe0e, 28),
+    (0xfffffe0f, 28),
+    (0xffffff00, 28),
+    (0xffffff01, 28),
+    (0xffffff02, 28),
+    (0xffffff3e, 30),
+    (0xffffff03, 28),
+    (0xffffff04, 28),
+    (0xffffff05, 28),
+    (0xffffff06, 28),
+    (0xffffff07, 28),
+    (0xffffff08, 28),
+    (0xffffff09, 28),
+    (0xffffff0a, 28),
+    (0xffffff0b, 28),
+    (0x14, 6),
+    (0xfe00, 10),
+    (0xfe01, 10),
+    (0xff0a, 12),
+    (0xff19, 13),
+    (0x15, 6),
+    (0xf8, 8),
+    (0xff02, 11),
+    (0xfe02, 10),
+    (0xfe03, 10),
+    (0xf9, 8),
+    (0xff03, 11),
+    (0xfa, 8),
+    (0x16, 6),
+    (0x17, 6),
+    (0x18, 6),
+    (0x0, 5),
+    (0x1, 5),
+    (0x2, 5),
+    (0x19, 6),
+    (0x1a, 6),
+    (0x1b, 6),
+    (0x1c, 6),
+    (0x1d, 6),
+    (0x1e, 6),
+    (0x1f, 6),
+    (0x5c, 7),
+    (0xfb, 8),
+    (0xff7c, 15),
+    (0x20, 6),
+    (0xff0b, 12),
+    (0xff00, 10),
+    (0xff1a, 13),
+    (0x21, 6),
+    (0x5d, 7),
+    (0x5e, 7),
+    (0x5f, 7),
+    (0x60, 7),
+    (0x61, 7),
+    (0x62, 7),
+    (0x63, 7),
+    (0x64, 7),
+    (0x65, 7),
+    (0x66, 7),
+    (0x67, 7),
+    (0x68, 7),
+    (0x69, 7),
+    (0x6a, 7),
+    (0x6b, 7),
+    (0x6c, 7),
+    (0x6d, 7),
+    (0x6e, 7),
+    (0x6f, 7),
+    (0x70, 7),
+    (0x71, 7),
+    (0x72, 7),
+    (0xfc, 8),
+    (0x73, 7),
+    (0xfd, 8),
+    (0xff1b, 13),
+    (0xfffe00, 19),
+    (0xff1c, 13),
+    (0xff3c, 14),
+    (0x22, 6),
+    (0xff7d, 15),
+    (0x3, 5),
+    (0x23, 6),
+    (0x4, 5),
+    (0x24, 6),
+    (0x5, 5),
+    (0x25, 6),
+    (0x26, 6),
+    (0x27, 6),
+    (0x6, 5),
+    (0x74, 7),
+    (0x75, 7),
+    (0x28, 6),
+    (0x29, 6),
+    (0x2a, 6),
+    (0x7, 5),
+    (0x2b, 6),
+    (0x76, 7),
+    (0x2c, 6),
+    (0x8, 5),
+    (0x9, 5),
+    (0x2d, 6),
+    (0x77, 7),
+    (0x78, 7),
+    (0x79, 7),
+    (0x7a, 7),
+    (0x7b, 7),
+    (0xff7e, 15),
+    (0xff04, 11),
+    (0xff3d, 14),
+    (0xff1d, 13),
+    (0xffffff0c, 28),
+    (0xfffe06, 20),
+    (0xffff12, 22),
+    (0xfffe07, 20),
+    (0xfffe08, 20),
+    (0xffff13, 22),
+    (0xffff14, 22),
+    (0xffff15, 22),
+    (0xffff59, 23),
+    (0xffff16, 22),
+    (0xffff5a, 23),
+    (0xffff5b, 23),
+    (0xffff5c, 23),
+    (0xffff5d, 23),
+    (0xffff5e, 23),
+    (0xffffeb, 24),
+    (0xffff5f, 23),
+    (0xffffec, 24),
+    (0xffffed, 24),
+    (0xffff17, 22),
+    (0xffff60, 23),
+    (0xffffee, 24),
+    (0xffff61, 23),
+    (0xffff62, 23),
+    (0xffff63, 23),
+    (0xffff64, 23),
+    (0xfffe1c, 21),
+    (0xffff18, 22),
+    (0xffff65, 23),
+    (0xffff19, 22),
+    (0xffff66, 23),
+    (0xffff67, 23),
+    (0xffffef, 24),
+    (0xffff1a, 22),
+    (0xfffe1d, 21),
+    (0xfffe09, 20),
+    (0xffff1b, 22),
+    (0xffff1c, 22),
+    (0xffff68, 23),
+    (0xffff69, 23),
+    (0xfffe1e, 21),
+    (0xffff6a, 23),
+    (0xffff1d, 22),
+    (0xffff1e, 22),
+    (0xfffff0, 24),
+    (0xfffe1f, 21),
+    (0xffff1f, 22),
+    (0xffff6b, 23),
+    (0xffff6c, 23),
+    (0xffff00, 21),
+    (0xffff01, 21),
+    (0xffff20, 22),
+    (0xffff02, 21),
+    (0xffff6d, 23),
+    (0xffff21, 22),
+    (0xffff6e, 23),
+    (0xffff6f, 23),
+    (0xfffe0a, 20),
+    (0xffff22, 22),
+    (0xffff23, 22),
+    (0xffff24, 22),
+    (0xffff70, 23),
+    (0xffff25, 22),
+    (0xffff26, 22),
+    (0xffff71, 23),
+    (0xfffff800, 26),
+    (0xfffff801, 26),
+    (0xfffe0b, 20),
+    (0xfffe01, 19),
+    (0xffff27, 22),
+    (0xffff72, 23),
+    (0xffff28, 22),
+    (0xfffff600, 25),
+    (0xfffff802, 26),
+    (0xfffff803, 26),
+    (0xfffff900, 26),
+    (0xfffffb06, 27),
+    (0xfffffb07, 27),
+    (0xfffff901, 26),
+    (0xfffff1, 24),
+    (0xfffff601, 25),
+    (0xfffe02, 19),
+    (0xffff03, 21),
+    (0xfffff902, 26),
+    (0xfffffc00, 27),
+    (0xfffffc01, 27),
+    (0xfffff903, 26),
+    (0xfffffc02, 27),
+    (0xfffff2, 24),
+    (0xffff04, 21),
+    (0xffff05, 21),
+    (0xfffffa00, 26),
+    (0xfffffa01, 26),
+    (0xffffff0d, 28),
+    (0xfffffc03, 27),
+    (0xfffffc04, 27),
+    (0xfffffc05, 27),
+    (0xfffe0c, 20),
+    (0xfffff3, 24),
+    (0xfffe0d, 20),
+    (0xffff06, 21),
+    (0xffff29, 22),
+    (0xffff07, 21),
+    (0xffff08, 21),
+    (0xffff73, 23),
+    (0xffff2a, 22),
+    (0xffff2b, 22),
+    (0xfffff700, 25),
+    (0xfffff701, 25),
+    (0xfffff4, 24),
+    (0xfffff5, 24),
+    (0xfffffa02, 26),
+    (0xffff74, 23),
+    (0xfffffa03, 26),
+    (0xfffffc06, 27),
+    (0xfffffb00, 26),
+    (0xfffffb01, 26),
+    (0xfffffc07, 27),
+    (0xfffffd00, 27),
+    (0xfffffd01, 27),
+    (0xfffffd02, 27),
+    (0xfffffd03, 27),
+    (0xffffff0e, 28),
+    (0xfffffd04, 27),
+    (0xfffffd05, 27),
+    (0xfffffd06, 27),
+    (0xfffffd07, 27),
+    (0xfffffe00, 27),
+    (0xfffffb02, 26),
+];
+
+fn huffman_decode(data: &[u8]) -> Result<String, CoreError> {
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut acc_bits: u8 = 0;
+    for &byte in data {
+        for shift in (0..8).rev() {
+            acc = (acc << 1) | ((byte >> shift) & 1) as u32;
+            acc_bits += 1;
+            if acc_bits >= 5 {
+                if let Some(symbol) = HPACK_HUFFMAN
+                    .iter()
+                    .position(|&(code, bits)| bits == acc_bits && code == acc)
+                {
+                    out.push(symbol as u8);
+                    acc = 0;
+                    acc_bits = 0;
+                    continue;
+                }
+            }
+            if acc_bits > 30 {
+                return Err(msg("qpack: invalid huffman code"));
+            }
+        }
+    }
+    // Remaining bits must be EOS-prefix padding (all ones).
+    if acc_bits > 0 && acc != (1u32 << acc_bits) - 1 {
+        return Err(msg("qpack: invalid huffman padding"));
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(test)]
+mod qpack_tests {
+    use super::qpack_decode;
+
+    #[test]
+    fn decodes_huffman_auth_headers() {
+        // Prefix 0,0; literal name "hysteria-auth" (raw),
+        // value Huffman("www.example.com") per RFC 7541 C.4.1.
+        let mut block = vec![0x00, 0x00, 0x27, 0x06];
+        block.extend_from_slice(b"hysteria-auth");
+        block.push(0x8c);
+        block.extend_from_slice(&[
+            0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+        ]);
+        // Indexed :method POST (static 20) = 0xd4.
+        block.push(0xd4);
+        let headers = qpack_decode(&block).unwrap();
+        assert_eq!(
+            headers,
+            vec![
+                ("hysteria-auth".to_string(), "www.example.com".to_string()),
+                (":method".to_string(), "POST".to_string()),
+            ]
+        );
+    }
 }
