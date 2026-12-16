@@ -1,0 +1,450 @@
+//! services/experimental runtime: clash_api HTTP chain, cache_file
+//! persistence across restart, log filtering, unimplemented
+//! startup rejection, external UI, NTP sync (UDP gated).
+//! Reference: experimental/clashapi/{server,configs,proxies}.go,
+//! experimental/cachefile/cache.go, log/log.go, option/ntp.go.
+
+use singbox::Engine;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+async fn echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("singbox-rust-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Minimal HTTP/1.1 client: returns (status, body). For streaming
+/// endpoints, reads until `needle` appears or timeout.
+async fn http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    secret: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(secret) = secret {
+        req.push_str(&format!("Authorization: Bearer {secret}\r\n"));
+    }
+    if let Some(body) = body {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    req.push_str("\r\n");
+    if let Some(body) = body {
+        req.push_str(body);
+    }
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut chunk)).await
+        {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    let head = &text[..pos];
+                    if let Some(len) = head.lines().find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    }) {
+                        if text.len() - (pos + 4) >= len {
+                            break;
+                        }
+                    }
+                    // Streaming endpoints: first JSON line is enough.
+                    if text[pos + 4..].contains('\n') {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+fn clash_config(echo: SocketAddr, ui_dir: &std::path::Path) -> String {
+    format!(
+        r#"{{
+          "log": {{"level": "info"}},
+          "inbounds": [{{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}}],
+          "outbounds": [
+            {{"type": "direct", "tag": "direct"}},
+            {{"type": "block", "tag": "block"}},
+            {{"type": "selector", "tag": "sel", "outbounds": ["direct", "block"], "default": "direct"}}
+          ],
+          "route": {{
+            "rules": [{{"clash_mode": "Global", "action": "route", "outbound": "block"}}],
+            "final": "sel"
+          }},
+          "experimental": {{
+            "clash_api": {{
+              "external_controller": "127.0.0.1:0",
+              "external_ui": "{}",
+              "secret": "s3cret",
+              "default_mode": "Rule"
+            }}
+          }}
+        }}"#,
+        ui_dir.display()
+    )
+    .replace("ECHO", &echo.to_string())
+}
+
+#[tokio::test]
+async fn clash_api_http_chain() {
+    let echo = echo_server().await;
+    let ui = temp_dir("ui");
+    std::fs::write(ui.join("index.html"), "<h1>ui</h1>").unwrap();
+    let options = option::parse(&clash_config(echo, &ui)).unwrap();
+    let engine = Engine::new(options);
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api bound");
+
+    // secret auth (server.go authentication)
+    let (status, _) = http(api, "GET", "/version", None, None).await;
+    assert_eq!(status, 401);
+    let (status, body) = http(api, "GET", "/version", Some("wrong"), None).await;
+    assert_eq!(status, 401);
+    assert!(body.contains("Unauthorized"), "{body}");
+    let (status, body) = http(api, "GET", "/version", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("sing-box-rust"), "{body}");
+
+    // external UI without auth, traversal rejected
+    let (status, body) = http(api, "GET", "/ui/", None, None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("<h1>ui</h1>"), "{body}");
+    let (status, _) = http(api, "GET", "/ui/../secret", None, None).await;
+    assert_eq!(status, 404);
+
+    // configs: mode list from rules, default Rule
+    let (status, body) = http(api, "GET", "/configs", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+    let configs: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(configs["mode"], "Rule");
+    assert_eq!(configs["mode-list"], serde_json::json!(["Rule", "Global"]));
+    assert_eq!(configs["log-level"], "info");
+
+    // proxies: GLOBAL + selector now/all
+    let (status, body) = http(api, "GET", "/proxies", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+    let proxies: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(proxies["proxies"]["sel"]["now"], "direct");
+    assert_eq!(
+        proxies["proxies"]["sel"]["all"],
+        serde_json::json!(["direct", "block"])
+    );
+    assert_eq!(proxies["proxies"]["GLOBAL"]["type"], "Fallback");
+    assert_eq!(proxies["proxies"]["block"]["type"], "Reject");
+
+    // rules + connections + traffic + logs shapes
+    let (status, body) = http(api, "GET", "/rules", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("clash_mode=Global"), "{body}");
+    let (status, body) = http(api, "GET", "/connections", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("\"connections\""), "{body}");
+    let (status, body) = http(api, "GET", "/traffic", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("\"up\""), "{body}");
+    let (status, body) = http(api, "GET", "/logs?level=info", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("sing-box started"), "{body}");
+    let (status, _) = http(api, "GET", "/logs?level=bogus", Some("s3cret"), None).await;
+    assert_eq!(status, 400);
+
+    // dial works in Rule mode via selector->direct
+    let target = singbox::Target {
+        host: echo.ip().to_string(),
+        port: echo.port(),
+        network: "tcp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    let mut stream = engine.dial(&target).await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut got = [0u8; 4];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"ping");
+    let (status, body) = http(api, "GET", "/connections", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("\"chains\":[\"direct\"]"), "{body}");
+    assert!(body.contains("\"upload\":4"), "{body}");
+    drop(stream);
+
+    // PUT selector switch to block -> dial rejected
+    let (status, _) = http(
+        api,
+        "PUT",
+        "/proxies/sel",
+        Some("s3cret"),
+        Some(r#"{"name":"block"}"#),
+    )
+    .await;
+    assert_eq!(status, 204);
+    assert!(engine.dial(&target).await.is_err());
+    // non-selector and unknown member errors (proxies.go)
+    let (status, body) = http(
+        api,
+        "PUT",
+        "/proxies/direct",
+        Some("s3cret"),
+        Some(r#"{"name":"block"}"#),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(body.contains("Must be a Selector"), "{body}");
+    let (status, _) = http(
+        api,
+        "PUT",
+        "/proxies/sel",
+        Some("s3cret"),
+        Some(r#"{"name":"nope"}"#),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let (status, _) = http(api, "GET", "/proxies/nope", Some("s3cret"), None).await;
+    assert_eq!(status, 404);
+    // switch back, then PATCH mode Global -> route rule blocks
+    let (status, _) = http(
+        api,
+        "PUT",
+        "/proxies/sel",
+        Some("s3cret"),
+        Some(r#"{"name":"direct"}"#),
+    )
+    .await;
+    assert_eq!(status, 204);
+    let (status, _) = http(
+        api,
+        "PATCH",
+        "/configs",
+        Some("s3cret"),
+        Some(r#"{"mode":"global"}"#),
+    )
+    .await;
+    assert_eq!(status, 204);
+    assert_eq!(engine.clash_mode(), "Global");
+    assert!(engine.dial(&target).await.is_err());
+    // unknown mode is a no-op (clashmode SetMode)
+    let (status, _) = http(
+        api,
+        "PATCH",
+        "/configs",
+        Some("s3cret"),
+        Some(r#"{"mode":"Nope"}"#),
+    )
+    .await;
+    assert_eq!(status, 204);
+    assert_eq!(engine.clash_mode(), "Global");
+    let _ = std::fs::remove_dir_all(&ui);
+}
+
+#[tokio::test]
+async fn cache_file_persistence_across_restart() {
+    let dir = temp_dir("cache");
+    let cache_path = dir.join("cache.db");
+    let config = format!(
+        r#"{{
+          "log": {{"disabled": true}},
+          "dns": {{
+            "servers": [{{"type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15"}}],
+            "final": "fake"
+          }},
+          "outbounds": [
+            {{"type": "direct", "tag": "direct"}},
+            {{"type": "block", "tag": "block"}},
+            {{"type": "selector", "tag": "sel", "outbounds": ["direct", "block"]}}
+          ],
+          "route": {{"rules": [{{"clash_mode": "Global", "action": "route", "outbound": "block"}}], "final": "sel"}},
+          "experimental": {{
+            "cache_file": {{"enabled": true, "path": "{}", "cache_id": "test", "store_fakeip": true, "store_dns": true}},
+            "clash_api": {{"default_mode": "Rule"}}
+          }}
+        }}"#,
+        cache_path.display()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    engine.select("sel", "block").unwrap();
+    engine.set_clash_mode("Global");
+    let query = singbox::dns::Message::query(1, "example.com", 1);
+    let resp = engine.dns_exchange(&query, "").await.unwrap();
+    let fake_ip = resp.answers[0].ip().unwrap();
+    drop(engine);
+
+    // restart: selection, mode and fakeip mapping restored
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    assert_eq!(
+        engine.selections().get("sel").map(String::as_str),
+        Some("block")
+    );
+    assert_eq!(engine.clash_mode(), "Global");
+    let resp = engine.dns_exchange(&query, "").await.unwrap();
+    assert_eq!(resp.answers[0].ip().unwrap(), fake_ip);
+    let cache_text = std::fs::read_to_string(&cache_path).unwrap();
+    assert!(cache_text.contains("example.com"), "{cache_text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn log_level_filtering_and_file_output() {
+    let dir = temp_dir("log");
+    let log_path = dir.join("box.log");
+    let config = format!(
+        r#"{{
+          "log": {{"level": "warn", "output": "{}", "timestamp": true}},
+          "outbounds": [
+            {{"type": "direct", "tag": "direct"}},
+            {{"type": "selector", "tag": "sel", "outbounds": ["direct"]}}
+          ]
+        }}"#,
+        log_path.display()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    engine.select("sel", "direct").unwrap();
+    // info messages filtered out at warn level
+    assert!(engine.logger().entries().is_empty());
+    let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(!text.contains("started"), "{text}");
+
+    // invalid level is a parse error with upstream text
+    let err = option::parse(r#"{"log": {"level": "verbose"}}"#).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown log level: verbose"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn unimplemented_services_listed_at_startup() {
+    let config = r#"{
+      "log": {"disabled": true},
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "services": [
+        {"type": "api", "tag": "api", "listen": "127.0.0.1", "listen_port": 9090},
+        {"type": "derp", "tag": "derp", "listen_port": 8443},
+        {"type": "ccm", "tag": "ccm"}
+      ],
+      "certificate_providers": [{"type": "acme", "tag": "acme", "domain": ["example.com"]}],
+      "http_clients": [{"tag": "hc"}],
+      "network_namespaces": [{"tag": "ns", "path": "/run/netns/ns"}],
+      "experimental": {
+        "v2ray_api": {"listen": "127.0.0.1:8080"},
+        "debug": {"listen": "127.0.0.1:6060"},
+        "observability": {"enabled": true},
+        "mitm": {"enabled": true},
+        "modules": [{"id": "m1", "enabled": true}]
+      }
+    }"#;
+    // modeling/validation passes; startup lists everything
+    let engine = Engine::new(option::parse(config).unwrap());
+    let err = engine.start_services().await.unwrap_err().to_string();
+    for needle in [
+        "service api[api]",
+        "service derp[derp]",
+        "service ccm[ccm]",
+        "certificate_provider acme[acme]",
+        "http_client[hc]",
+        "network_namespace default[ns]",
+        "experimental.v2ray_api",
+        "experimental.debug",
+        "experimental.observability",
+        "experimental.mitm",
+        "experimental.modules[m1]",
+    ] {
+        assert!(err.contains(needle), "missing {needle} in: {err}");
+    }
+    // unknown fields/types still fail at parse time
+    assert!(option::parse(r#"{"services": [{"type": "nope"}]}"#).is_err());
+    assert!(option::parse(r#"{"experimental": {"clash_api": {"bogus": 1}}}"#).is_err());
+    assert!(option::parse(r#"{"ntp": {"bogus": 1}}"#).is_err());
+}
+
+#[tokio::test]
+#[ignore]
+async fn ntp_sync_real_udp() {
+    assert_eq!(
+        std::env::var("SINGBOX_RUST_UDP_TESTS").as_deref(),
+        Ok("1"),
+        "SINGBOX_RUST_UDP_TESTS=1 required for real UDP test"
+    );
+    // Mock NTP server: mode 4, stratum 1, transmit = now.
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = server.recv_from(&mut buf).await {
+            assert!(n >= 48);
+            let mut resp = [0u8; 48];
+            resp[0] = 0b00_100_100;
+            resp[1] = 1;
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            let secs = (unix.as_secs() + 2_208_988_800) as u32;
+            resp[40..44].copy_from_slice(&secs.to_be_bytes());
+            let _ = server.send_to(&resp, peer).await;
+        }
+    });
+    let config = format!(
+        r#"{{
+          "log": {{"disabled": true}},
+          "ntp": {{"enabled": true, "server": "127.0.0.1", "server_port": {}, "interval": "1h"}},
+          "outbounds": [{{"type": "direct", "tag": "direct"}}]
+        }}"#,
+        addr.port()
+    );
+    let engine: Arc<Engine> = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    let status = engine.ntp_sync_once().await.unwrap();
+    assert!(status.last_sync_unix.is_some());
+    assert!(status.offset_ms.unwrap().abs() < 5000, "{status:?}");
+}

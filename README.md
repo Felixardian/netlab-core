@@ -39,7 +39,8 @@ adapter traits.
   implementations plus groups (reference: `protocol/`).
 - `endpoint` — WireGuard endpoint (reference: `protocol/wireguard/`).
 - `engine` — route evaluation, DNS layer, providers, UDP NAT
-  sessions, urltest health checks; srs placeholder.
+  sessions, urltest health checks, rule-sets/SRS, services
+  (log, cache_file, clash_api, ntp).
 - `box` — instance assembly, lifecycle, MitM placeholder, CLI
   (`check <config>`), integration tests.
 
@@ -59,5 +60,12 @@ CONNECT) outbounds, UDP relay for socks/shadowsocks/vless/vmess
 and SBR
 providers (local/remote/inline injection into groups, subscription
 parsing for sing-box JSON and share links, refresh with failure
-retention, health checks). Everything else reports unimplemented
+retention, health checks), rule-sets (inline/local/remote + SRS
+binary), log (level/output/timestamp/disabled), experimental
+cache_file (selector/mode/fakeip/DNS persistence, JSON format)
+and clash_api (configs/proxies/rules/connections/traffic/logs/
+version, secret auth, external UI static hosting, clash mode
+synced into route/DNS conditions), NTP sync (direct UDP).
+Other services/experimental sections are modeled and rejected
+at startup listing all of them. Everything else reports unimplemented
 explicitly; deviations are stated in module docs.

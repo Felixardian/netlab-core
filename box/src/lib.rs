@@ -6,7 +6,8 @@ pub mod instance;
 pub mod lifecycle;
 pub mod mitm;
 
-pub use common::{BoxStream, CoreError, HostEnvironment, Target, TargetMeta};
+pub use common::{BoxStream, CoreError, HostEnvironment, LogLevel, Logger, Target, TargetMeta};
+pub use engine::services::NtpStatus;
 pub use engine::Engine;
 pub use instance::Instance;
 

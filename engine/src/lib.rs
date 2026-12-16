@@ -21,6 +21,7 @@ pub mod dns;
 pub mod provider;
 pub mod route;
 pub mod ruleset;
+pub mod services;
 pub mod srs;
 pub mod udp;
 pub mod urltest;
@@ -33,7 +34,7 @@ use option::{InboundKind, Options, OutboundKind};
 use proto::outbound::{anytls, protocol, quic, shadowtls, ssh, udp as proto_udp, vmess};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -60,11 +61,40 @@ pub struct Engine {
     pub(crate) udp_sessions: Arc<udp::UdpSessions>,
     pub(crate) wg_clients:
         tokio::sync::Mutex<HashMap<String, Arc<endpoint::wireguard::WgEndpoint>>>,
+    pub(crate) logger: Arc<common::Logger>,
+    pub(crate) logger_error: Mutex<Option<String>>,
+    pub(crate) clash_mode: Mutex<String>,
+    pub(crate) mode_list: Vec<String>,
+    pub(crate) cache_file: Mutex<Option<Arc<services::CacheFile>>>,
+    pub(crate) services_started: Mutex<bool>,
+    pub(crate) clash_api_addr: Mutex<Option<SocketAddr>>,
+    pub(crate) connections: Mutex<HashMap<String, Arc<services::ConnectionInfo>>>,
+    pub(crate) connection_seq: AtomicU64,
+    pub(crate) traffic_up: Arc<AtomicU64>,
+    pub(crate) traffic_down: Arc<AtomicU64>,
+    pub(crate) ntp_status: Mutex<services::NtpStatus>,
 }
 
 impl Engine {
     pub fn new(options: Options) -> Arc<Self> {
         let urltest = Self::build_urltest_states(&options);
+        // log/log.go New: build logger from log options; a bad
+        // output path fails startup (start_services), not silently.
+        let (logger, logger_error) = match common::Logger::new(
+            options.log.disabled,
+            options.log.level.as_deref(),
+            options.log.output.as_deref(),
+            options.log.timestamp,
+        ) {
+            Ok(logger) => (Arc::new(logger), None),
+            Err(e) => (
+                Arc::new(common::Logger::capture(common::LogLevel::Trace)),
+                Some(e),
+            ),
+        };
+        // experimental/clashmode: default mode + mode list from
+        // route/DNS rule clash_mode conditions.
+        let (clash_mode, mode_list) = Self::initial_clash_mode(&options);
         let engine = Arc::new(Self {
             weak: Mutex::new(std::sync::Weak::new()),
             options,
@@ -85,6 +115,18 @@ impl Engine {
             provider_load_error: Mutex::new(None),
             udp_sessions: Arc::new(udp::UdpSessions::new()),
             wg_clients: tokio::sync::Mutex::new(HashMap::new()),
+            logger,
+            logger_error: Mutex::new(logger_error),
+            clash_mode: Mutex::new(clash_mode),
+            mode_list,
+            cache_file: Mutex::new(None),
+            services_started: Mutex::new(false),
+            clash_api_addr: Mutex::new(None),
+            connections: Mutex::new(HashMap::new()),
+            connection_seq: AtomicU64::new(0),
+            traffic_up: Arc::new(AtomicU64::new(0)),
+            traffic_down: Arc::new(AtomicU64::new(0)),
+            ntp_status: Mutex::new(services::NtpStatus::default()),
         });
         *engine.weak.lock().unwrap() = Arc::downgrade(&engine);
         // Inline providers hold their nodes from construction
@@ -92,6 +134,65 @@ impl Engine {
         engine.load_inline_providers();
         engine.load_inline_rule_sets();
         engine
+    }
+
+    /// experimental/clashmode/mode_list.go CalculateModeList +
+    /// manager.go NewManager: default mode is clash_api
+    /// default_mode or "Rule", prepended to the mode list when
+    /// absent; other modes come from rule clash_mode conditions.
+    fn initial_clash_mode(options: &Options) -> (String, Vec<String>) {
+        fn collect(rule: &option::Rule, out: &mut Vec<String>) {
+            match rule {
+                option::Rule::Default { conditions, .. } => {
+                    for mode in &conditions.clash_mode {
+                        if !out.iter().any(|m| m.eq_ignore_ascii_case(mode)) {
+                            out.push(mode.clone());
+                        }
+                    }
+                }
+                option::Rule::Logical { rules, .. } => {
+                    for rule in rules {
+                        collect(rule, out);
+                    }
+                }
+            }
+        }
+        let mut mode_list: Vec<String> = Vec::new();
+        for rule in &options.route.rules {
+            collect(rule, &mut mode_list);
+        }
+        fn collect_dns(rule: &option::DnsRule, out: &mut Vec<String>) {
+            match rule {
+                option::DnsRule::Default { conditions, .. } => {
+                    for mode in &conditions.clash_mode {
+                        if !out.iter().any(|m| m.eq_ignore_ascii_case(mode)) {
+                            out.push(mode.clone());
+                        }
+                    }
+                }
+                option::DnsRule::Logical { rules, .. } => {
+                    for rule in rules {
+                        collect_dns(rule, out);
+                    }
+                }
+            }
+        }
+        for rule in &options.dns.rules {
+            collect_dns(rule, &mut mode_list);
+        }
+        let default_mode = options
+            .experimental
+            .clash_api
+            .as_ref()
+            .and_then(|api| api.default_mode.clone())
+            .unwrap_or_else(|| "Rule".to_string());
+        if !mode_list
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&default_mode))
+        {
+            mode_list.insert(0, default_mode.clone());
+        }
+        (default_mode, mode_list)
     }
 
     pub fn select(&self, group: &str, member: &str) -> Result<(), CoreError> {
@@ -104,6 +205,15 @@ impl Engine {
                     .lock()
                     .unwrap()
                     .insert(group.to_string(), member.to_string());
+                // protocol/group/selector.go SelectOutbound stores
+                // to cache_file when present.
+                if let Some(cache) = self.cache_file() {
+                    cache.store_selected(group, member);
+                }
+                self.log(
+                    common::LogLevel::Info,
+                    format!("selector {group} selected {member}"),
+                );
                 Ok(())
             }
             Some(_) => Err(msg(format!("{group} is not a selector"))),
@@ -122,6 +232,11 @@ impl Engine {
         let mut target = target.clone();
         let env = self.host_environment.lock().unwrap().clone();
         target.meta.apply_host_environment(&env);
+        // route/rule/rule_item_clash_mode.go reads the clash mode
+        // manager; it exists when clash_api is configured.
+        if target.meta.clash_mode.is_none() && self.options.experimental.clash_api.is_some() {
+            target.meta.clash_mode = Some(self.clash_mode());
+        }
         target
     }
 
@@ -271,7 +386,10 @@ impl Engine {
             target
         };
         match self.route(target)? {
-            RouteDecision::Outbound(leaf) => self.dial_leaf(&leaf, target, 0).await,
+            RouteDecision::Outbound(leaf) => {
+                let stream = self.dial_leaf(&leaf, target, 0).await?;
+                Ok(self.track_connection(stream, target, &leaf))
+            }
             RouteDecision::Reject => Err(msg("rejected by route rule")),
             RouteDecision::HijackDns => Err(msg("hijack-dns handled at inbound")),
         }
@@ -1512,6 +1630,7 @@ impl Engine {
     pub async fn start_inbounds(
         self: &Arc<Self>,
     ) -> Result<HashMap<String, SocketAddr>, CoreError> {
+        self.start_services().await?;
         self.start_rule_sets().await?;
         self.start_providers().await?;
         self.start_endpoints().await?;

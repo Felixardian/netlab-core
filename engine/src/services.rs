@@ -1,0 +1,1644 @@
+//! Services / experimental runtime: log wiring, cache_file,
+//! clash_api, ntp, and startup rejection of unported sections.
+//!
+//! Reference (official sing-box, SagerNet/sing-box):
+//! - Log construction: `log/log.go` New, levels `log/level.go`.
+//! - Cache file: `experimental/cachefile/cache.go` (path default
+//!   `cache.db`, cache_id namespacing, LoadMode/StoreMode,
+//!   LoadSelected/StoreSelected, fakeip store), `dns_cache.go`
+//!   (store_dns), selector restore/store in
+//!   `protocol/group/selector.go`, mode restore in
+//!   `experimental/clashmode/manager.go` Start/SetMode (unknown
+//!   mode is a no-op, DNS cache cleared, mode persisted).
+//! - Clash API routes/auth/errors: `experimental/clashapi/
+//!   {server,configs,proxies,rules,connections}.go`,
+//!   `errors.go`; mode list from rules:
+//!   `experimental/clashmode/mode_list.go` CalculateModeList
+//!   (default mode "Rule", prepended when absent).
+//! - NTP: `option/ntp.go`, wiring in `box.go` (enabled gate,
+//!   write_to_system security check, dialer), sing `common/ntp`
+//!   service semantics (periodic sync, time service for TLS).
+//! - Unported services/experimental sections are modeled in
+//!   option::service and rejected here at startup, all listed.
+//!
+//! Deviations:
+//! - Cache file format is JSON, not upstream bbolt; an upstream
+//!   cache.db cannot be read (and vice versa). Writes are atomic
+//!   tmp+rename on every mutation (flush_interval only adds a
+//!   periodic re-save; buffer_size is rejected as unimplemented).
+//! - store_rdrc is honored as store_dns (upstream deprecated it
+//!   in favor of store_dns); rdrc_timeout is not applied.
+//! - Clash API: no websocket upgrade for /traffic and /logs
+//!   (plain HTTP streaming, same JSON lines; /traffic emits an
+//!   immediate first sample, /logs replays the ring buffer);
+//!   /providers/*, /script, /profile, /cache, /dns and Meta API
+//!   extensions are not ported and return 404; rule payloads are
+//!   a compact condition summary, not upstream rule String();
+//!   connection objects carry the fields we track (no process
+//!   info); UDP sessions are not connection-tracked.
+//! - External UI download is not ported: a download URL with a
+//!   missing UI directory is a startup error; an existing
+//!   directory is served statically at /ui/ without auth
+//!   (upstream mounts it outside the auth group too).
+//! - NTP: direct UDP only (detour rejected), write_to_system
+//!   rejected, synced offset is exposed via `ntp_status()` but
+//!   not yet fed into TLS verification (upstream TimeService).
+
+use crate::Engine;
+use common::{msg, BoxStream, CoreError, LogLevel, Logger, Target};
+use option::OutboundKind;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One tracked TCP connection (official
+/// `common/trafficcontrol` TrackerMetadata subset).
+pub struct ConnectionInfo {
+    pub id: String,
+    pub inbound: String,
+    pub network: String,
+    pub host: String,
+    pub destination_port: u16,
+    pub source: Option<String>,
+    pub outbound: String,
+    pub start_unix: u64,
+    pub upload: Arc<AtomicU64>,
+    pub download: Arc<AtomicU64>,
+    pub(crate) closed: Arc<AtomicBool>,
+}
+
+/// NTP sync state (official sing `common/ntp` TimeService).
+#[derive(Debug, Clone, Default)]
+pub struct NtpStatus {
+    pub server: Option<String>,
+    pub last_sync_unix: Option<u64>,
+    /// Server time minus local time at last sync, milliseconds.
+    pub offset_ms: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+/// JSON cache file (see module deviation note).
+pub struct CacheFile {
+    path: String,
+    cache_id: String,
+    pub store_fakeip: bool,
+    pub store_dns: bool,
+    state: Mutex<Value>,
+}
+
+impl CacheFile {
+    fn open(
+        path: String,
+        cache_id: String,
+        store_fakeip: bool,
+        store_dns: bool,
+    ) -> Result<CacheFile, CoreError> {
+        let state = match std::fs::read_to_string(&path) {
+            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
+                .map_err(|e| msg(format!("cache_file {path}: invalid cache file: {e}")))?,
+            _ => json!({"version": 1, "namespaces": {}}),
+        };
+        Ok(CacheFile {
+            path,
+            cache_id,
+            store_fakeip,
+            store_dns,
+            state: Mutex::new(state),
+        })
+    }
+
+    fn namespace<'a>(&self, root: &'a mut Value) -> &'a mut Map<String, Value> {
+        let namespaces = root
+            .as_object_mut()
+            .expect("cache root object")
+            .entry("namespaces")
+            .or_insert_with(|| json!({}));
+        namespaces
+            .as_object_mut()
+            .expect("namespaces object")
+            .entry(self.cache_id.clone())
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .expect("namespace object")
+    }
+
+    fn save(&self, root: &Value) -> Result<(), CoreError> {
+        let tmp = format!("{}.tmp", self.path);
+        let text = serde_json::to_string(root).map_err(|e| msg(e.to_string()))?;
+        std::fs::write(&tmp, text)
+            .and_then(|_| std::fs::rename(&tmp, &self.path))
+            .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))
+    }
+
+    fn mutate(&self, f: impl FnOnce(&mut Map<String, Value>)) {
+        let mut root = self.state.lock().unwrap();
+        f(self.namespace(&mut root));
+        if let Err(e) = self.save(&root) {
+            eprintln!("cache_file save failed: {e}");
+        }
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Map<String, Value>) -> T) -> T {
+        let mut root = self.state.lock().unwrap();
+        f(self.namespace(&mut root))
+    }
+
+    pub fn load_mode(&self) -> Option<String> {
+        self.read(|ns| ns.get("mode").and_then(Value::as_str).map(str::to_string))
+    }
+
+    pub fn store_mode(&self, mode: &str) {
+        let mode = mode.to_string();
+        self.mutate(|ns| {
+            ns.insert("mode".into(), json!(mode));
+        });
+    }
+
+    pub fn load_selected(&self) -> HashMap<String, String> {
+        self.read(|ns| {
+            ns.get("selected")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn store_selected(&self, group: &str, member: &str) {
+        let (group, member) = (group.to_string(), member.to_string());
+        self.mutate(|ns| {
+            ns.entry("selected")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .expect("selected object")
+                .insert(group, json!(member));
+        });
+    }
+
+    pub fn load_fakeip(&self) -> (HashMap<String, String>, u32, u128) {
+        self.read(|ns| {
+            let map = ns
+                .get("fakeip")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let next4 = ns.get("fakeip_next4").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let next6 = ns
+                .get("fakeip_next6")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            (map, next4, next6)
+        })
+    }
+
+    pub fn store_fakeip(&self, map: &HashMap<String, String>, next4: u32, next6: u128) {
+        let map: Map<String, Value> = map.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        self.mutate(|ns| {
+            ns.insert("fakeip".into(), Value::Object(map));
+            ns.insert("fakeip_next4".into(), json!(next4));
+            ns.insert("fakeip_next6".into(), json!(next6.to_string()));
+        });
+    }
+
+    /// (key, expire_unix, raw message hex)
+    pub fn load_dns(&self) -> Vec<(String, u64, String)> {
+        self.read(|ns| {
+            ns.get("dns")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| {
+                            Some((
+                                k.clone(),
+                                v.get("expire")?.as_u64()?,
+                                v.get("message")?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn store_dns_entry(&self, key: &str, expire_unix: u64, message_hex: &str) {
+        let (key, message_hex) = (key.to_string(), message_hex.to_string());
+        self.mutate(|ns| {
+            ns.entry("dns")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .expect("dns object")
+                .insert(key, json!({"expire": expire_unix, "message": message_hex}));
+        });
+    }
+
+    pub fn flush(&self) {
+        let root = self.state.lock().unwrap();
+        let _ = self.save(&root);
+    }
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// Counting wrapper for /traffic and /connections totals
+/// (official trafficcontrol tracker wrapping the dialed stream).
+struct CountingStream {
+    inner: BoxStream,
+    upload: Arc<AtomicU64>,
+    download: Arc<AtomicU64>,
+    total_up: Arc<AtomicU64>,
+    total_down: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl AsyncRead for CountingStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &result {
+            let n = (buf.filled().len() - before) as u64;
+            self.download.fetch_add(n, Ordering::Relaxed);
+            self.total_down.fetch_add(n, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl AsyncWrite for CountingStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed via clash_api",
+            )));
+        }
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &result {
+            self.upload.fetch_add(*n as u64, Ordering::Relaxed);
+            self.total_up.fetch_add(*n as u64, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl Drop for CountingStream {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
+impl Engine {
+    pub fn logger(&self) -> &Arc<Logger> {
+        &self.logger
+    }
+
+    pub(crate) fn log(&self, level: LogLevel, message: impl Into<String>) {
+        self.logger.log(level, message);
+    }
+
+    /// Current clash mode (experimental/clashmode Manager.Mode).
+    pub fn clash_mode(&self) -> String {
+        self.clash_mode.lock().unwrap().clone()
+    }
+
+    pub fn clash_mode_list(&self) -> Vec<String> {
+        self.mode_list.clone()
+    }
+
+    /// experimental/clashmode Manager.SetMode: unknown mode is a
+    /// no-op, matching is case-insensitive, DNS cache is cleared
+    /// and the mode persisted to cache_file when present.
+    pub fn set_clash_mode(&self, new_mode: &str) {
+        let canonical = self
+            .mode_list
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(new_mode))
+            .cloned();
+        let Some(canonical) = canonical else {
+            return;
+        };
+        {
+            let mut mode = self.clash_mode.lock().unwrap();
+            if *mode == canonical {
+                return;
+            }
+            *mode = canonical.clone();
+        }
+        self.dns_state.clear_cache();
+        if let Some(cache) = self.cache_file() {
+            cache.store_mode(&canonical);
+        }
+        self.log(LogLevel::Info, format!("updated mode: {canonical}"));
+    }
+
+    pub(crate) fn cache_file(&self) -> Option<Arc<CacheFile>> {
+        self.cache_file.lock().unwrap().clone()
+    }
+
+    pub fn traffic_totals(&self) -> (u64, u64) {
+        (
+            self.traffic_up.load(Ordering::Relaxed),
+            self.traffic_down.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn ntp_status(&self) -> NtpStatus {
+        self.ntp_status.lock().unwrap().clone()
+    }
+
+    /// Bound clash_api address once started (external_controller
+    /// may use port 0 in tests; upstream requires a real port).
+    pub fn clash_api_addr(&self) -> Option<SocketAddr> {
+        *self.clash_api_addr.lock().unwrap()
+    }
+
+    /// Everything configured whose runtime is not ported yet.
+    /// Startup fails listing all of it (never silently accepted).
+    pub(crate) fn unimplemented_services(&self) -> Vec<String> {
+        let options = &self.options;
+        let mut bad: Vec<String> = Vec::new();
+        for service in &options.services {
+            bad.push(format!(
+                "service {}[{}] unimplemented",
+                service.service_type, service.tag
+            ));
+        }
+        for provider in &options.certificate_providers {
+            bad.push(format!(
+                "certificate_provider {}[{}] unimplemented",
+                provider.provider_type, provider.tag
+            ));
+        }
+        for client in &options.http_clients {
+            bad.push(format!("http_client[{}] unimplemented", client.tag));
+        }
+        for ns in &options.network_namespaces {
+            bad.push(format!(
+                "network_namespace {}[{}] unimplemented",
+                ns.ns_type, ns.tag
+            ));
+        }
+        let cert = &options.certificate;
+        if cert.store.as_deref().is_some_and(|s| s != "system")
+            || !cert.certificate.is_empty()
+            || !cert.certificate_path.is_empty()
+            || !cert.certificate_directory_path.is_empty()
+        {
+            bad.push("certificate store/custom roots unimplemented".into());
+        }
+        if options.ntp.enabled {
+            if options.ntp.write_to_system {
+                bad.push("ntp.write_to_system unimplemented".into());
+            }
+            if options.ntp.detour.is_some() {
+                bad.push("ntp.detour unimplemented (direct UDP only)".into());
+            }
+            if !options.ntp.unimplemented_dialer.is_empty() {
+                bad.push(format!(
+                    "ntp dialer fields unimplemented: {}",
+                    options.ntp.unimplemented_dialer.join(", ")
+                ));
+            }
+            if options.ntp.server.is_none() {
+                bad.push("ntp.server is required when ntp.enabled".into());
+            }
+        }
+        let exp = &options.experimental;
+        if let Some(cache) = &exp.cache_file {
+            if cache.enabled && cache.buffer_size.is_some_and(|n| n > 0) {
+                bad.push("experimental.cache_file.buffer_size unimplemented".into());
+            }
+        }
+        if let Some(api) = &exp.clash_api {
+            if api.deprecated_cache_fields {
+                // experimental/clashapi/server.go NewServer error text.
+                bad.push(
+                    "cache_file and related fields in Clash API is deprecated in sing-box 1.8.0, use experimental.cache_file instead."
+                        .into(),
+                );
+            }
+            if api.external_ui_download_url.is_some() {
+                let ui_missing = api
+                    .external_ui
+                    .as_deref()
+                    .is_none_or(|dir| !std::path::Path::new(dir).is_dir());
+                if ui_missing {
+                    bad.push("experimental.clash_api external UI download unimplemented".into());
+                }
+            }
+            if api.external_controller.is_none() && api.external_ui.is_some() {
+                bad.push("experimental.clash_api.external_ui requires external_controller".into());
+            }
+        }
+        if let Some(v2ray) = &exp.v2ray_api {
+            if v2ray.listen.is_some() {
+                bad.push("experimental.v2ray_api unimplemented".into());
+            }
+        }
+        if exp.debug_set {
+            bad.push("experimental.debug unimplemented".into());
+        }
+        if exp.observability.as_ref().is_some_and(|o| o.enabled) {
+            bad.push("experimental.observability unimplemented".into());
+        }
+        if exp.mitm.as_ref().is_some_and(|o| o.enabled) {
+            bad.push("experimental.mitm unimplemented".into());
+        }
+        if exp.scripts.as_ref().is_some_and(|o| o.enabled) {
+            bad.push("experimental.scripts unimplemented".into());
+        }
+        if exp.http_rewrite.as_ref().is_some_and(|o| o.enabled) {
+            bad.push("experimental.http_rewrite unimplemented".into());
+        }
+        for module in &exp.modules {
+            if module.enabled {
+                bad.push(format!(
+                    "experimental.modules[{}] unimplemented",
+                    module
+                        .id
+                        .as_deref()
+                        .or(module.name.as_deref())
+                        .unwrap_or("?")
+                ));
+            }
+        }
+        if exp.urltest_unified_delay {
+            bad.push("experimental.urltest_unified_delay unimplemented".into());
+        }
+        bad
+    }
+
+    /// Start log/cache_file/clash_api/ntp (official box.go service
+    /// stages, simplified). Idempotent.
+    pub async fn start_services(self: &Arc<Self>) -> Result<(), CoreError> {
+        {
+            let mut started = self.services_started.lock().unwrap();
+            if *started {
+                return Ok(());
+            }
+            *started = true;
+        }
+        if let Some(error) = self.logger_error.lock().unwrap().clone() {
+            return Err(msg(error));
+        }
+        let bad = self.unimplemented_services();
+        if !bad.is_empty() {
+            return Err(msg(format!(
+                "unimplemented services/experimental: {}",
+                bad.join("; ")
+            )));
+        }
+        self.start_cache_file()?;
+        if self.options.experimental.clash_api.is_some() {
+            self.start_clash_api().await?;
+        }
+        if self.options.ntp.enabled {
+            self.start_ntp();
+        }
+        self.log(LogLevel::Info, "sing-box started");
+        Ok(())
+    }
+
+    fn start_cache_file(&self) -> Result<(), CoreError> {
+        let Some(options) = &self.options.experimental.cache_file else {
+            return Ok(());
+        };
+        if !options.enabled {
+            return Ok(());
+        }
+        // experimental/cachefile/cache.go New: default path cache.db.
+        let path = options.path.clone().unwrap_or_else(|| "cache.db".into());
+        let cache = Arc::new(CacheFile::open(
+            path,
+            options.cache_id.clone().unwrap_or_default(),
+            options.store_fakeip,
+            options.store_dns || options.store_rdrc,
+        )?);
+        // clashmode Manager.Start: restore mode if still listed.
+        if let Some(mode) = cache.load_mode() {
+            if self.mode_list.iter().any(|m| m.eq_ignore_ascii_case(&mode)) {
+                *self.clash_mode.lock().unwrap() = mode;
+            }
+        }
+        // protocol/group/selector.go: restore selections that are
+        // still valid members; stale entries are dropped.
+        let mut restored = HashMap::new();
+        for (group, member) in cache.load_selected() {
+            if matches!(self.kind_clone(&group), Some(OutboundKind::Selector { .. }))
+                && self.group_members(&group).contains(&member)
+            {
+                restored.insert(group, member);
+            }
+        }
+        if !restored.is_empty() {
+            self.selections.lock().unwrap().extend(restored);
+        }
+        if cache.store_fakeip {
+            let (map, next4, next6) = cache.load_fakeip();
+            self.dns_state.restore_fakeip(map, next4, next6);
+        }
+        if cache.store_dns {
+            let now = unix_now();
+            for (key, expire, hex) in cache.load_dns() {
+                if expire <= now {
+                    continue;
+                }
+                let Some(raw) = hex_decode(&hex) else {
+                    continue;
+                };
+                let Ok(message) = crate::dns::Message::decode(&raw) else {
+                    continue;
+                };
+                let mut parts = key.splitn(3, '\n');
+                let (Some(server), Some(name), Some(qtype)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let Ok(qtype) = qtype.parse::<u16>() else {
+                    continue;
+                };
+                self.dns_state.restore_dns_cache(
+                    (server.to_string(), name.to_string(), qtype),
+                    Duration::from_secs(expire - now),
+                    message,
+                );
+            }
+        }
+        if let Some(interval) = options
+            .flush_interval
+            .as_deref()
+            .and_then(option::parse_duration)
+            .filter(|d| !d.is_zero())
+        {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(interval);
+                loop {
+                    tick.tick().await;
+                    cache.flush();
+                }
+            });
+        }
+        *self.cache_file.lock().unwrap() = Some(cache);
+        Ok(())
+    }
+
+    /// Wrap a dialed stream with traffic counting + connection
+    /// tracking (official trafficcontrol.Manager tracker).
+    pub(crate) fn track_connection(
+        self: &Arc<Self>,
+        stream: BoxStream,
+        target: &Target,
+        leaf: &str,
+    ) -> BoxStream {
+        let id = format!(
+            "{:016x}",
+            self.connection_seq.fetch_add(1, Ordering::Relaxed) + 1
+        );
+        let info = Arc::new(ConnectionInfo {
+            id: id.clone(),
+            inbound: target.inbound.clone(),
+            network: target.network.clone(),
+            host: target.host.clone(),
+            destination_port: target.port,
+            source: target
+                .meta
+                .source_ip
+                .map(|ip| match target.meta.source_port {
+                    Some(port) => format!("{ip}:{port}"),
+                    None => ip.to_string(),
+                }),
+            outbound: leaf.to_string(),
+            start_unix: unix_now(),
+            upload: Arc::new(AtomicU64::new(0)),
+            download: Arc::new(AtomicU64::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        self.connections
+            .lock()
+            .unwrap()
+            .insert(id.clone(), info.clone());
+        let weak = Arc::downgrade(self);
+        Box::pin(CountingStream {
+            inner: stream,
+            upload: info.upload.clone(),
+            download: info.download.clone(),
+            total_up: self.traffic_up.clone(),
+            total_down: self.traffic_down.clone(),
+            closed: info.closed.clone(),
+            on_drop: Some(Box::new(move || {
+                if let Some(engine) = weak.upgrade() {
+                    engine.connections.lock().unwrap().remove(&id);
+                }
+            })),
+        })
+    }
+
+    fn start_ntp(self: &Arc<Self>) {
+        let interval = self
+            .options
+            .ntp
+            .interval
+            .as_deref()
+            .and_then(option::parse_duration)
+            .filter(|d| !d.is_zero())
+            .unwrap_or(Duration::from_secs(30 * 60));
+        let engine = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = engine.ntp_sync_once().await;
+                tokio::time::sleep(interval).await;
+            }
+        });
+    }
+
+    /// One NTP sync (RFC 5905 client request). Offset is stored in
+    /// `ntp_status()`; system clock is never touched.
+    pub async fn ntp_sync_once(self: &Arc<Self>) -> Result<NtpStatus, CoreError> {
+        let server = self
+            .options
+            .ntp
+            .server
+            .clone()
+            .ok_or_else(|| msg("ntp: server not configured"))?;
+        let port = self.options.ntp.server_port.unwrap_or(123);
+        let result = self.ntp_exchange(&server, port).await;
+        let mut status = self.ntp_status.lock().unwrap();
+        status.server = Some(format!("{server}:{port}"));
+        match &result {
+            Ok(offset_ms) => {
+                status.last_sync_unix = Some(unix_now());
+                status.offset_ms = Some(*offset_ms);
+                status.last_error = None;
+                self.log(
+                    LogLevel::Info,
+                    format!("ntp: synced with {server}:{port}, offset {offset_ms}ms"),
+                );
+            }
+            Err(e) => {
+                status.last_error = Some(e.to_string());
+                self.log(LogLevel::Warn, format!("ntp: sync failed: {e}"));
+            }
+        }
+        let status = status.clone();
+        drop(status);
+        result.map(|_| self.ntp_status())
+    }
+
+    async fn ntp_exchange(self: &Arc<Self>, server: &str, port: u16) -> Result<i64, CoreError> {
+        let ips = self
+            .resolve_domain(
+                server,
+                self.options.ntp.domain_resolver.as_deref(),
+                None,
+                "",
+                true,
+            )
+            .await?;
+        let ip = *ips.first().ok_or_else(|| msg("ntp: no server address"))?;
+        let socket = UdpSocket::bind(if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).await?;
+        socket.connect((ip, port)).await?;
+        let sent = SystemTime::now();
+        socket.send(&ntp_request(sent)).await?;
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut buf))
+            .await
+            .map_err(|_| msg("ntp: sync timeout"))??;
+        let received = SystemTime::now();
+        ntp_offset_ms(&buf[..n], sent, received)
+    }
+}
+
+/// RFC 5905 client packet: LI=0, VN=4, Mode=3, transmit timestamp.
+pub(crate) fn ntp_request(now: SystemTime) -> [u8; 48] {
+    let mut packet = [0u8; 48];
+    packet[0] = 0b00_100_011;
+    let (secs, frac) = ntp_timestamp(now);
+    packet[40..44].copy_from_slice(&secs.to_be_bytes());
+    packet[44..48].copy_from_slice(&frac.to_be_bytes());
+    packet
+}
+
+fn ntp_timestamp(now: SystemTime) -> (u32, u32) {
+    // NTP epoch 1900-01-01; unix offset 2208988800 seconds.
+    let unix = now.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+    let secs = (unix.as_secs() + 2_208_988_800) as u32;
+    let frac = ((unix.subsec_nanos() as u64 * (1u64 << 32)) / 1_000_000_000) as u32;
+    (secs, frac)
+}
+
+fn ntp_to_unix_ms(secs: u32, frac: u32) -> i64 {
+    (secs as i64 - 2_208_988_800) * 1000 + ((frac as u64 * 1000) >> 32) as i64
+}
+
+/// Offset from a server response: server transmit time minus the
+/// local midpoint of send/receive (simplified, no root-delay
+/// filtering; deviation from sing common/ntp).
+pub(crate) fn ntp_offset_ms(
+    response: &[u8],
+    sent: SystemTime,
+    received: SystemTime,
+) -> Result<i64, CoreError> {
+    if response.len() < 48 {
+        return Err(msg("ntp: short response"));
+    }
+    let mode = response[0] & 0b111;
+    if mode != 4 && mode != 5 {
+        return Err(msg(format!("ntp: unexpected mode {mode}")));
+    }
+    if response[1] == 0 {
+        return Err(msg("ntp: kiss-o'-death / unsynchronized response"));
+    }
+    let secs = u32::from_be_bytes(response[40..44].try_into().unwrap());
+    let frac = u32::from_be_bytes(response[44..48].try_into().unwrap());
+    if secs == 0 {
+        return Err(msg("ntp: zero transmit timestamp"));
+    }
+    let server_ms = ntp_to_unix_ms(secs, frac);
+    let sent_ms = sent
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let received_ms = received
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Ok(server_ms - (sent_ms + received_ms) / 2)
+}
+
+// ---- clash_api (experimental/clashapi) ----
+
+struct Request {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn read_request(stream: &mut TcpStream) -> Option<Request> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.lines();
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    body.truncate(content_length);
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (
+            url_decode(path),
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(k, v)| (url_decode(k), url_decode(v)))
+                .collect(),
+        ),
+        None => (url_decode(&target), HashMap::new()),
+    };
+    Some(Request {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        307 => "Temporary Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        504 => "Gateway Timeout",
+        _ => "Unknown",
+    }
+}
+
+impl Engine {
+    async fn start_clash_api(self: &Arc<Self>) -> Result<(), CoreError> {
+        let api = self
+            .options
+            .experimental
+            .clash_api
+            .clone()
+            .expect("clash_api present");
+        let Some(controller) = api.external_controller.clone() else {
+            // Mode manager still runs (default_mode + rules), only
+            // the HTTP listener is absent (box.go needClashAPI).
+            return Ok(());
+        };
+        let listener = TcpListener::bind(&controller)
+            .await
+            .map_err(|e| msg(format!("external controller listen error: {e}")))?;
+        let addr = listener.local_addr()?;
+        *self.clash_api_addr.lock().unwrap() = Some(addr);
+        self.log(LogLevel::Info, format!("restful api listening at {addr}"));
+        let engine = self.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let engine = engine.clone();
+                let api = api.clone();
+                tokio::spawn(async move {
+                    engine.handle_clash_api(stream, &api).await;
+                });
+            }
+        });
+        Ok(())
+    }
+
+    fn cors_headers(&self, api: &option::ClashApiOptions) -> String {
+        // experimental/clashapi/server.go CORS defaults.
+        let origin = if api.access_control_allow_origin.is_empty() {
+            "*".to_string()
+        } else {
+            api.access_control_allow_origin.join(", ")
+        };
+        let mut headers = format!(
+            "Access-Control-Allow-Origin: {origin}\r\n\
+             Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE\r\n\
+             Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+             Access-Control-Max-Age: 300\r\n"
+        );
+        if api.access_control_allow_private_network {
+            headers.push_str("Access-Control-Allow-Private-Network: true\r\n");
+        }
+        headers
+    }
+
+    async fn respond(
+        &self,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        status: u16,
+        content_type: &str,
+        body: &[u8],
+        extra_headers: &str,
+    ) {
+        let head = format!(
+            "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{}{extra_headers}\r\n",
+            status_text(status),
+            body.len(),
+            self.cors_headers(api),
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+        let _ = stream.flush().await;
+    }
+
+    async fn respond_json(
+        &self,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        status: u16,
+        value: Value,
+    ) {
+        let body = serde_json::to_vec(&value).unwrap_or_default();
+        self.respond(stream, api, status, "application/json", &body, "")
+            .await;
+    }
+
+    async fn respond_error(
+        &self,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        status: u16,
+        message: &str,
+    ) {
+        // experimental/clashapi/errors.go HTTPError.
+        self.respond_json(stream, api, status, json!({"message": message}))
+            .await;
+    }
+
+    async fn handle_clash_api(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        api: &option::ClashApiOptions,
+    ) {
+        let Some(request) = read_request(&mut stream).await else {
+            return;
+        };
+        if request.method == "OPTIONS" {
+            self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                .await;
+            return;
+        }
+        // External UI is mounted outside the auth group upstream.
+        if request.path == "/ui" {
+            self.respond(
+                &mut stream,
+                api,
+                301,
+                "text/plain",
+                b"",
+                "Location: /ui/\r\n",
+            )
+            .await;
+            return;
+        }
+        if let Some(rest) = request.path.strip_prefix("/ui/") {
+            self.serve_external_ui(&mut stream, api, rest).await;
+            return;
+        }
+        // authentication() in server.go.
+        if let Some(secret) = &api.secret {
+            let authorized = match request.headers.get("authorization") {
+                Some(header) => header
+                    .split_once(' ')
+                    .is_some_and(|(bearer, token)| bearer == "Bearer" && token == secret),
+                None => {
+                    request
+                        .headers
+                        .get("upgrade")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+                        && request.query.get("token") == Some(secret)
+                }
+            };
+            if !authorized {
+                self.respond_error(&mut stream, api, 401, "Unauthorized")
+                    .await;
+                return;
+            }
+        }
+        let path = request.path.trim_end_matches('/');
+        let path = if path.is_empty() { "/" } else { path };
+        match (request.method.as_str(), path) {
+            ("GET", "/") => {
+                if api.external_ui.is_some()
+                    && request
+                        .headers
+                        .get("content-type")
+                        .is_none_or(|v| v != "application/json")
+                {
+                    self.respond(
+                        &mut stream,
+                        api,
+                        307,
+                        "text/plain",
+                        b"",
+                        "Location: /ui/\r\n",
+                    )
+                    .await;
+                } else {
+                    self.respond_json(&mut stream, api, 200, json!({"hello": "clash"}))
+                        .await;
+                }
+            }
+            ("GET", "/version") => {
+                self.respond_json(
+                    &mut stream,
+                    api,
+                    200,
+                    json!({
+                        "version": format!("sing-box-rust {}", env!("CARGO_PKG_VERSION")),
+                        "premium": true,
+                        "meta": true,
+                    }),
+                )
+                .await;
+            }
+            ("GET", "/configs") => {
+                // configs.go getConfigs (ports are not tracked).
+                let level = match self.logger.level() {
+                    LogLevel::Trace => LogLevel::Debug,
+                    level if level < LogLevel::Error => LogLevel::Error,
+                    level => level,
+                };
+                self.respond_json(
+                    &mut stream,
+                    api,
+                    200,
+                    json!({
+                        "port": 0,
+                        "socks-port": 0,
+                        "redir-port": 0,
+                        "tproxy-port": 0,
+                        "mixed-port": self.mixed_port(),
+                        "allow-lan": false,
+                        "bind-address": "*",
+                        "mode": self.clash_mode(),
+                        "mode-list": self.mode_list,
+                        "log-level": level.name(),
+                        "ipv6": false,
+                        "tun": null,
+                    }),
+                )
+                .await;
+            }
+            ("PATCH", "/configs") => match serde_json::from_slice::<Value>(&request.body) {
+                Ok(body) => {
+                    if let Some(mode) = body.get("mode").and_then(Value::as_str) {
+                        if !mode.is_empty() {
+                            self.set_clash_mode(mode);
+                        }
+                    }
+                    self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                        .await;
+                }
+                Err(_) => {
+                    self.respond_error(&mut stream, api, 400, "Body invalid")
+                        .await;
+                }
+            },
+            ("PUT", "/configs") => {
+                // configs.go updateConfigs is a no-op upstream.
+                self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                    .await;
+            }
+            ("GET", "/proxies") => {
+                let value = self.proxies_json();
+                self.respond_json(&mut stream, api, 200, value).await;
+            }
+            ("GET", "/rules") => {
+                let value = self.rules_json();
+                self.respond_json(&mut stream, api, 200, value).await;
+            }
+            ("GET", "/connections") => {
+                let value = self.connections_json();
+                self.respond_json(&mut stream, api, 200, value).await;
+            }
+            ("DELETE", "/connections") => {
+                for info in self.connections.lock().unwrap().values() {
+                    info.closed.store(true, Ordering::Relaxed);
+                }
+                self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                    .await;
+            }
+            ("GET", "/traffic") => {
+                self.stream_traffic(&mut stream, api).await;
+            }
+            ("GET", "/logs") => {
+                self.stream_logs(&mut stream, api, &request).await;
+            }
+            _ => {
+                if let Some(rest) = path.strip_prefix("/proxies/") {
+                    self.handle_proxy(&mut stream, api, &request, rest).await;
+                } else if let Some(id) = path.strip_prefix("/connections/") {
+                    if request.method == "DELETE" {
+                        if let Some(info) = self.connections.lock().unwrap().get(id) {
+                            info.closed.store(true, Ordering::Relaxed);
+                        }
+                        self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                            .await;
+                    } else {
+                        self.respond_error(&mut stream, api, 404, "Resource not found")
+                            .await;
+                    }
+                } else {
+                    self.respond_error(&mut stream, api, 404, "Resource not found")
+                        .await;
+                }
+            }
+        }
+    }
+
+    fn mixed_port(&self) -> u16 {
+        self.options
+            .inbounds
+            .iter()
+            .find_map(|inbound| match &inbound.kind {
+                option::InboundKind::Mixed { listen_port, .. } => Some(*listen_port),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
+    fn outbound_type_name(&self, tag: &str) -> Option<&'static str> {
+        if self.is_endpoint(tag) {
+            return Some("WireGuard");
+        }
+        // constant/proxy.go ProxyDisplayName; block -> Reject
+        // (proxies.go proxyInfo).
+        Some(match self.kind_clone(tag)? {
+            OutboundKind::Direct { .. } => "Direct",
+            OutboundKind::Block => "Reject",
+            OutboundKind::Pass => "Pass",
+            OutboundKind::Socks { .. } => "SOCKS",
+            OutboundKind::Selector { .. } => "Selector",
+            OutboundKind::UrlTest { .. } => "URLTest",
+            OutboundKind::LoadBalance { .. } => "LoadBalance",
+            OutboundKind::Shadowsocks { .. } => "Shadowsocks",
+            OutboundKind::Vless { .. } => "VLESS",
+            OutboundKind::Vmess { .. } => "VMess",
+            OutboundKind::Trojan { .. } => "Trojan",
+            OutboundKind::AnyTls { .. } => "AnyTLS",
+            OutboundKind::ShadowTls { .. } => "ShadowTLS",
+            OutboundKind::Hysteria2 { .. } => "Hysteria2",
+            OutboundKind::Tuic { .. } => "TUIC",
+            OutboundKind::Ssh { .. } => "SSH",
+            OutboundKind::Http { .. } => "HTTP",
+        })
+    }
+
+    fn proxy_info_json(&self, tag: &str) -> Option<Value> {
+        let type_name = self.outbound_type_name(tag)?;
+        let mut info = json!({
+            "type": type_name,
+            "name": tag,
+            "udp": self.member_supports_network(tag, "udp"),
+            "history": [],
+        });
+        let members = self.group_members(tag);
+        if !members.is_empty() {
+            let now = match self.kind_clone(tag) {
+                Some(OutboundKind::UrlTest { .. }) => self
+                    .urltest_selected(tag)
+                    .unwrap_or_else(|| members[0].clone()),
+                Some(OutboundKind::Selector { default, .. }) => self
+                    .selections
+                    .lock()
+                    .unwrap()
+                    .get(tag)
+                    .cloned()
+                    .filter(|m| members.contains(m))
+                    .or_else(|| default.filter(|d| members.contains(d)))
+                    .unwrap_or_else(|| members[0].clone()),
+                _ => members[0].clone(),
+            };
+            info["now"] = json!(now);
+            info["all"] = json!(members);
+        }
+        Some(info)
+    }
+
+    fn proxies_json(&self) -> Value {
+        // proxies.go getProxies: GLOBAL pseudo-group first, default
+        // outbound first in its member list, direct/block excluded
+        // from GLOBAL (but present as entries).
+        let mut tags: Vec<String> = self
+            .options
+            .outbounds
+            .iter()
+            .map(|o| o.tag.clone())
+            .collect();
+        let mut dynamic: Vec<String> = self.dynamic.lock().unwrap().keys().cloned().collect();
+        dynamic.sort();
+        tags.extend(dynamic);
+        tags.extend(self.options.endpoints.iter().map(|e| e.tag.clone()));
+        let default_tag = self
+            .options
+            .route
+            .final_outbound
+            .clone()
+            .or_else(|| self.options.outbounds.first().map(|o| o.tag.clone()))
+            .unwrap_or_default();
+        let mut global_all: Vec<String> = tags
+            .iter()
+            .filter(|tag| {
+                !matches!(
+                    self.kind_clone(tag),
+                    Some(OutboundKind::Direct { .. } | OutboundKind::Block)
+                )
+            })
+            .cloned()
+            .collect();
+        global_all.sort_by_key(|tag| tag != &default_tag);
+        let mut proxies = Map::new();
+        proxies.insert(
+            "GLOBAL".into(),
+            json!({
+                "type": "Fallback",
+                "name": "GLOBAL",
+                "udp": true,
+                "history": [],
+                "all": global_all,
+                "now": default_tag,
+            }),
+        );
+        for tag in &tags {
+            if let Some(info) = self.proxy_info_json(tag) {
+                proxies.insert(tag.clone(), info);
+            }
+        }
+        json!({"proxies": proxies})
+    }
+
+    async fn handle_proxy(
+        self: &Arc<Self>,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        request: &Request,
+        rest: &str,
+    ) {
+        let (name, sub) = match rest.split_once('/') {
+            Some((name, sub)) => (name, Some(sub)),
+            None => (rest, None),
+        };
+        if self.outbound_type_name(name).is_none() {
+            self.respond_error(stream, api, 404, "Resource not found")
+                .await;
+            return;
+        }
+        match (request.method.as_str(), sub) {
+            ("GET", None) => {
+                let info = self.proxy_info_json(name).unwrap_or(Value::Null);
+                self.respond_json(stream, api, 200, info).await;
+            }
+            ("PUT", None) => {
+                // proxies.go updateProxy.
+                let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
+                    self.respond_error(stream, api, 400, "Body invalid").await;
+                    return;
+                };
+                if !matches!(self.kind_clone(name), Some(OutboundKind::Selector { .. })) {
+                    self.respond_error(stream, api, 400, "Must be a Selector")
+                        .await;
+                    return;
+                }
+                let member = body.get("name").and_then(Value::as_str).unwrap_or("");
+                match self.select(name, member) {
+                    Ok(()) => {
+                        self.respond(stream, api, 204, "text/plain", b"", "").await;
+                    }
+                    Err(_) => {
+                        self.respond_error(stream, api, 400, "Selector update error: not found")
+                            .await;
+                    }
+                }
+            }
+            ("GET", Some("delay")) => {
+                // proxies.go getProxyDelay.
+                let timeout_ms: u64 =
+                    match request.query.get("timeout").and_then(|v| v.parse().ok()) {
+                        Some(timeout) => timeout,
+                        None => {
+                            self.respond_error(stream, api, 400, "Body invalid").await;
+                            return;
+                        }
+                    };
+                let mut url = request.query.get("url").cloned().unwrap_or_default();
+                if url.starts_with("http://") {
+                    url.clear();
+                }
+                if url.is_empty() {
+                    url = "https://www.gstatic.com/generate_204".into();
+                }
+                let started = Instant::now();
+                match self
+                    .probe_timeout(name, &url, Duration::from_millis(timeout_ms))
+                    .await
+                {
+                    Ok(delay) => {
+                        self.respond_json(stream, api, 200, json!({"delay": delay}))
+                            .await;
+                    }
+                    Err(_) if started.elapsed() >= Duration::from_millis(timeout_ms) => {
+                        self.respond_error(stream, api, 504, "Timeout").await;
+                    }
+                    Err(e) => {
+                        self.respond_error(stream, api, 503, &e.to_string()).await;
+                    }
+                }
+            }
+            _ => {
+                self.respond_error(stream, api, 404, "Resource not found")
+                    .await;
+            }
+        }
+    }
+
+    fn rules_json(&self) -> Value {
+        // rules.go getRules shape; payload is a compact summary
+        // (deviation: not upstream rule String()).
+        let rules: Vec<Value> = self
+            .options
+            .route
+            .rules
+            .iter()
+            .map(|rule| {
+                let (type_name, payload) = match rule {
+                    option::Rule::Default { conditions, .. } => {
+                        ("default", summarize_conditions(conditions))
+                    }
+                    option::Rule::Logical { mode, rules, .. } => {
+                        ("logical", format!("{mode}({} rules)", rules.len()))
+                    }
+                };
+                let proxy = match rule.action() {
+                    option::RuleAction::Route { outbound } => outbound.clone(),
+                    option::RuleAction::Reject => "reject".into(),
+                    option::RuleAction::HijackDns => "hijack-dns".into(),
+                };
+                json!({"type": type_name, "payload": payload, "proxy": proxy})
+            })
+            .collect();
+        json!({"rules": rules})
+    }
+
+    fn connections_json(&self) -> Value {
+        // connections.go connectionsSnapshot shape (subset fields).
+        let (up, down) = self.traffic_totals();
+        let connections: Vec<Value> = self
+            .connections
+            .lock()
+            .unwrap()
+            .values()
+            .map(|info| {
+                json!({
+                    "id": info.id,
+                    "metadata": {
+                        "network": info.network,
+                        "type": info.inbound,
+                        "sourceIP": info.source.clone().unwrap_or_default(),
+                        "destinationIP": if info.host.parse::<std::net::IpAddr>().is_ok() { info.host.clone() } else { String::new() },
+                        "destinationPort": info.destination_port.to_string(),
+                        "host": info.host,
+                    },
+                    "upload": info.upload.load(Ordering::Relaxed),
+                    "download": info.download.load(Ordering::Relaxed),
+                    "start": info.start_unix,
+                    "chains": [info.outbound],
+                    "rule": "",
+                    "rulePayload": "",
+                })
+            })
+            .collect();
+        json!({
+            "downloadTotal": down,
+            "uploadTotal": up,
+            "connections": connections,
+            "memory": 0,
+        })
+    }
+
+    async fn stream_traffic(&self, stream: &mut TcpStream, api: &option::ClashApiOptions) {
+        // server.go traffic(): one {"up":n,"down":n} line per
+        // second with per-second deltas. Deviation: first sample
+        // is immediate and there is no websocket upgrade.
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{}\r\n",
+            self.cors_headers(api)
+        );
+        if stream.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let (mut last_up, mut last_down) = self.traffic_totals();
+        loop {
+            let (up, down) = self.traffic_totals();
+            let line = format!(
+                "{{\"up\":{},\"down\":{}}}\n",
+                up.saturating_sub(last_up),
+                down.saturating_sub(last_down)
+            );
+            last_up = up;
+            last_down = down;
+            if stream.write_all(line.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn stream_logs(
+        &self,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        request: &Request,
+    ) {
+        // server.go getLogs(): ?level= defaults to info, invalid
+        // level is 400; lines are {"type":level,"payload":msg}.
+        let level_text = request
+            .query
+            .get("level")
+            .map(String::as_str)
+            .unwrap_or("info");
+        let Some(level) = LogLevel::parse(level_text) else {
+            self.respond_error(stream, api, 400, "Body invalid").await;
+            return;
+        };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{}\r\n",
+            self.cors_headers(api)
+        );
+        if stream.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        // Deviation: replay the ring buffer, then follow.
+        let mut sent = 0usize;
+        loop {
+            let entries = self.logger.entries_since(level, 0);
+            if entries.len() < sent {
+                sent = 0;
+            }
+            for entry in &entries[sent..] {
+                let line = format!(
+                    "{}\n",
+                    json!({"type": entry.level.name(), "payload": entry.message})
+                );
+                if stream.write_all(line.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+            sent = entries.len();
+            if stream.flush().await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn serve_external_ui(
+        &self,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        rest: &str,
+    ) {
+        let Some(dir) = &api.external_ui else {
+            self.respond_error(stream, api, 404, "Resource not found")
+                .await;
+            return;
+        };
+        let rel = if rest.is_empty() { "index.html" } else { rest };
+        // Path traversal guard (upstream http.FileServer cleans).
+        if rel.split('/').any(|part| part == "..") {
+            self.respond_error(stream, api, 404, "Resource not found")
+                .await;
+            return;
+        }
+        let path = std::path::Path::new(dir).join(rel);
+        let path = if path.is_dir() {
+            path.join("index.html")
+        } else {
+            path
+        };
+        match std::fs::read(&path) {
+            Ok(body) => {
+                let content_type = match path.extension().and_then(|e| e.to_str()) {
+                    Some("html") => "text/html; charset=utf-8",
+                    Some("js") => "text/javascript",
+                    Some("css") => "text/css",
+                    Some("json") => "application/json",
+                    Some("png") => "image/png",
+                    Some("svg") => "image/svg+xml",
+                    Some("ico") => "image/x-icon",
+                    _ => "application/octet-stream",
+                };
+                self.respond(stream, api, 200, content_type, &body, "")
+                    .await;
+            }
+            Err(_) => {
+                self.respond_error(stream, api, 404, "Resource not found")
+                    .await;
+            }
+        }
+    }
+}
+
+fn summarize_conditions(conditions: &option::Conditions) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push = |name: &str, values: &[String]| {
+        if !values.is_empty() {
+            parts.push(format!("{name}={}", values.join(",")));
+        }
+    };
+    push("inbound", &conditions.inbound);
+    push("network", &conditions.network);
+    push("domain", &conditions.domain);
+    push("domain_suffix", &conditions.domain_suffix);
+    push("domain_keyword", &conditions.domain_keyword);
+    push("domain_regex", &conditions.domain_regex);
+    push("ip_cidr", &conditions.ip_cidr);
+    push("source_ip_cidr", &conditions.source_ip_cidr);
+    push("clash_mode", &conditions.clash_mode);
+    push("rule_set", &conditions.rule_set);
+    if !conditions.port.is_empty() {
+        parts.push(format!(
+            "port={}",
+            conditions
+                .port
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    if conditions.invert {
+        parts.push("invert".into());
+    }
+    parts.join(" ")
+}

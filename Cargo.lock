@@ -2270,6 +2270,7 @@ dependencies = [
  "flate2",
  "regex",
  "rustls",
+ "serde_json",
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-endpoint",

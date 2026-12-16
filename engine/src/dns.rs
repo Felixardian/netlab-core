@@ -305,6 +305,48 @@ impl DnsState {
     pub fn fakeip_reverse(&self, ip: IpAddr) -> Option<String> {
         self.fakeip.lock().unwrap().by_ip.get(&ip).cloned()
     }
+
+    /// clashmode SetMode clears the DNS cache
+    /// (experimental/clashmode/manager.go).
+    pub fn clear_cache(&self) {
+        self.cache.lock().unwrap().clear();
+    }
+
+    /// Restore persisted fakeip mappings (cache_file store_fakeip,
+    /// experimental/cachefile/fakeip.go).
+    pub fn restore_fakeip(&self, map: HashMap<String, String>, next4: u32, next6: u128) {
+        let mut state = self.fakeip.lock().unwrap();
+        for (domain, ip) in map {
+            if let Ok(ip) = ip.parse::<IpAddr>() {
+                state.by_domain.insert(domain.clone(), ip);
+                state.by_ip.insert(ip, domain);
+            }
+        }
+        state.next4 = state.next4.max(next4);
+        state.next6 = state.next6.max(next6);
+    }
+
+    pub fn fakeip_snapshot(&self) -> (HashMap<String, String>, u32, u128) {
+        let state = self.fakeip.lock().unwrap();
+        (
+            state
+                .by_domain
+                .iter()
+                .map(|(d, ip)| (d.clone(), ip.to_string()))
+                .collect(),
+            state.next4,
+            state.next6,
+        )
+    }
+
+    /// Restore one persisted DNS cache entry (cache_file
+    /// store_dns, experimental/cachefile/dns_cache.go).
+    pub fn restore_dns_cache(&self, key: CacheKey, ttl: Duration, message: Message) {
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(key, (Instant::now() + ttl, message));
+    }
 }
 
 pub struct QueryCtx<'a> {
@@ -501,12 +543,24 @@ impl Engine {
                     }
                 }
                 cache.insert(
-                    key,
+                    key.clone(),
                     (
                         Instant::now() + Duration::from_secs(ttl as u64),
                         resp.clone(),
                     ),
                 );
+                drop(cache);
+                // cache_file store_dns persistence
+                // (experimental/cachefile/dns_cache.go).
+                if let Some(cache_file) = self.cache_file() {
+                    if cache_file.store_dns {
+                        cache_file.store_dns_entry(
+                            &format!("{}\n{}\n{}", key.0, key.1, key.2),
+                            crate::services::unix_now() + ttl as u64,
+                            &crate::services::hex_encode(&resp.encode()),
+                        );
+                    }
+                }
             }
         }
         Ok(resp)
@@ -821,6 +875,15 @@ impl Engine {
                 }
             }
             _ => {}
+        }
+        drop(state);
+        // cache_file store_fakeip persistence
+        // (experimental/cachefile/fakeip.go).
+        if let Some(cache_file) = self.cache_file() {
+            if cache_file.store_fakeip {
+                let (map, next4, next6) = self.dns_state.fakeip_snapshot();
+                cache_file.store_fakeip(&map, next4, next6);
+            }
         }
         resp
     }

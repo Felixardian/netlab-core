@@ -71,6 +71,7 @@ pub mod outbound;
 pub mod provider;
 pub mod route;
 pub mod rule_set;
+pub mod service;
 mod validate;
 
 pub use dns::*;
@@ -80,6 +81,7 @@ pub use outbound::*;
 pub use provider::*;
 pub use route::*;
 pub use rule_set::*;
+pub use service::*;
 pub(crate) use validate::validate;
 
 use serde::Deserialize;
@@ -120,6 +122,14 @@ pub(crate) const TOP_KEYS: &[&str] = &[
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    pub log: LogOptions,
+    pub ntp: NtpOptions,
+    pub certificate: CertificateOptions,
+    pub certificate_providers: Vec<CertificateProvider>,
+    pub http_clients: Vec<HttpClient>,
+    pub network_namespaces: Vec<NetworkNamespace>,
+    pub services: Vec<Service>,
+    pub experimental: ExperimentalOptions,
     pub inbounds: Vec<Inbound>,
     pub outbounds: Vec<Outbound>,
     pub endpoints: Vec<Endpoint>,
@@ -171,21 +181,85 @@ pub fn parse(input: &str) -> Result<Options, ConfigError> {
             problems.push(format!("unknown top-level field: {key}"));
         }
     }
-    // Sections known to sing-box but not yet ported: explicit error.
-    for section in [
-        "ntp",
-        "certificate",
-        "certificate_providers",
-        "http_clients",
-        "network_namespaces",
-        "services",
-        "experimental",
-    ] {
-        if obj.contains_key(section) {
-            problems.push(format!("unimplemented top-level section: {section}"));
+    // log/ntp/certificate(+providers)/http_clients/
+    // network_namespaces/services/experimental are modeled in
+    // service.rs; runtimes not yet ported fail at engine startup
+    // listing all of them, never silently.
+    let mut options = Options::default();
+    if let Some(log) = obj.get("log") {
+        match parse_log(log) {
+            Ok(v) => options.log = v,
+            Err(e) => problems.push(e.to_string()),
         }
     }
-    let mut options = Options::default();
+    if let Some(ntp) = obj.get("ntp") {
+        match parse_ntp(ntp) {
+            Ok(v) => options.ntp = v,
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    if let Some(certificate) = obj.get("certificate") {
+        match parse_certificate(certificate) {
+            Ok(v) => options.certificate = v,
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    if let Some(providers) = obj.get("certificate_providers") {
+        for (i, item) in as_array(providers, "certificate_providers", &mut problems)
+            .into_iter()
+            .enumerate()
+        {
+            match parse_certificate_provider(item, i) {
+                Ok(v) => {
+                    if options.certificate_providers.iter().any(|p| p.tag == v.tag) {
+                        problems.push(format!("duplicate certificate provider tag: {}", v.tag));
+                    } else {
+                        options.certificate_providers.push(v);
+                    }
+                }
+                Err(e) => problems.push(e.to_string()),
+            }
+        }
+    }
+    if let Some(clients) = obj.get("http_clients") {
+        for item in as_array(clients, "http_clients", &mut problems) {
+            match parse_http_client(item) {
+                Ok(v) => {
+                    if options.http_clients.iter().any(|c| c.tag == v.tag) {
+                        problems.push(format!("duplicate http client tag: {}", v.tag));
+                    } else {
+                        options.http_clients.push(v);
+                    }
+                }
+                Err(e) => problems.push(e.to_string()),
+            }
+        }
+    }
+    if let Some(namespaces) = obj.get("network_namespaces") {
+        for item in as_array(namespaces, "network_namespaces", &mut problems) {
+            match parse_network_namespace(item) {
+                Ok(v) => options.network_namespaces.push(v),
+                Err(e) => problems.push(e.to_string()),
+            }
+        }
+    }
+    if let Some(services) = obj.get("services") {
+        for (i, item) in as_array(services, "services", &mut problems)
+            .into_iter()
+            .enumerate()
+        {
+            match parse_service(item, i) {
+                Ok(v) => options.services.push(v),
+                Err(e) => problems.push(e.to_string()),
+            }
+        }
+    }
+    if let Some(experimental) = obj.get("experimental") {
+        match parse_experimental(experimental) {
+            Ok(v) => options.experimental = v,
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
     if let Some(inbounds) = obj.get("inbounds") {
         for (i, item) in as_array(inbounds, "inbounds", &mut problems)
             .into_iter()

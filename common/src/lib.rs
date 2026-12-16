@@ -11,4 +11,5 @@ pub use addr::{
     split_host_port, HostEnvironment, Target, TargetMeta, UdpAddr,
 };
 pub use error::{msg, CoreError};
+pub use log::{Level as LogLevel, LogEntry, Logger};
 pub use stream::{BoxStream, Io};

@@ -42,3 +42,7 @@ jobs:
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: cargo test -p sing-box-box --test wireguard -- --ignored
+      - name: Real UDP NTP sync test
+        env:
+          SINGBOX_RUST_UDP_TESTS: "1"
+        run: cargo test -p sing-box-box --test services -- --ignored ntp_sync_real_udp
