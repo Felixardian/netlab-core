@@ -1691,11 +1691,6 @@ impl Engine {
                 domain_resolver,
                 ..
             }) => {
-                if flow.is_some() {
-                    return Err(msg(
-                        "vless outbound: flow xtls-rprx-vision UDP unimplemented (vision padding data plane not ported)",
-                    ));
-                }
                 let target = Target {
                     host: dst.host.clone(),
                     port: dst.port,
@@ -1724,12 +1719,32 @@ impl Engine {
                     None | Some("xudp") => {
                         // DialEarlyXUDPPacketConn: request with
                         // CommandMux (no destination), then XUDP
-                        // frames carry destinations.
+                        // frames carry destinations. With vision
+                        // flow the request carries flow addons and
+                        // prepareConn wraps the stream in the
+                        // vision padding data plane (sing-vmess
+                        // vless/client.go); the response header is
+                        // consumed in cleartext before unpadding.
                         let mut header = vec![0u8];
                         header.extend_from_slice(&protocol::parse_uuid_pub(&uuid));
-                        header.push(0); // addons length
+                        if let Some(flow) = &flow {
+                            let mut addons = vec![(1 << 3) | 2, flow.len() as u8];
+                            addons.extend_from_slice(flow.as_bytes());
+                            header.push(addons.len() as u8);
+                            header.extend_from_slice(&addons);
+                        } else {
+                            header.push(0); // addons length
+                        }
                         header.push(0x03); // CommandMux
                         stream.write_all(&header).await?;
+                        let stream = if flow.as_deref() == Some("xtls-rprx-vision") {
+                            proto::outbound::vision::wrap_vless_response(
+                                stream,
+                                Some(protocol::parse_uuid_pub(&uuid)),
+                            )
+                        } else {
+                            stream
+                        };
                         let (read, write) = tokio::io::split(stream);
                         Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Xudp(
                             Box::new(proto_udp::XudpPacket {
@@ -1740,6 +1755,10 @@ impl Engine {
                             }),
                         )))
                     }
+                    // packetaddr/plain PacketConn: upstream
+                    // WritePacketRequest writes zero addons and
+                    // does not wrap vision padding, so flow is
+                    // silently ignored on these paths (mirrored).
                     Some("packetaddr") => {
                         if !dst.is_ip() {
                             return Err(msg("packetaddr: domain destination is not supported"));
@@ -1838,10 +1857,7 @@ impl Engine {
             }) => {
                 let cache = self.quic_cache(tag);
                 let tls = tls.as_ref().expect("config requires tls");
-                let session = quic::tuic_listen_packet(
-                    &ctx,
-                    &cache,
-                    &quic::TuicParams {
+                let params = quic::TuicParams {
                         server: &server,
                         server_port,
                         uuid: &uuid,
@@ -1854,10 +1870,17 @@ impl Engine {
                         tls,
                         quic: &quic_options,
                         domain_resolver: domain_resolver.as_ref(),
-                    },
-                    inbound,
-                )
-                .await?;
+                };
+                if udp_over_stream {
+                    // protocol/tuic/outbound.go: UoT v2 over a
+                    // TUIC stream to the magic destination.
+                    let conn =
+                        quic::tuic_udp_over_stream(&ctx, &cache, &params, dst, inbound).await?;
+                    return Ok(proto_udp::packet_conn(
+                        proto_udp::PacketConnKind::Generic(conn),
+                    ));
+                }
+                let session = quic::tuic_listen_packet(&ctx, &cache, &params, inbound).await?;
                 Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Quic(
                     session,
                 )))
@@ -2109,6 +2132,8 @@ impl Engine {
                 udp_over_tcp_enabled,
                 udp_over_tcp_version,
                 quic: naive_quic,
+                quic_congestion_control,
+                quic_session_receive_window,
                 tls,
                 detour,
                 domain_resolver,
@@ -2120,8 +2145,44 @@ impl Engine {
                     ));
                 }
                 if naive_quic {
-                    return Err(msg(
-                        "naive outbound: udp_over_tcp over quic unimplemented (h2 path only)",
+                    // protocol/naive/outbound.go: the UoT client
+                    // dialer is the naive dialer itself, h3 here:
+                    // CONNECT the magic destination over HTTP/3.
+                    if detour.is_some() {
+                        return Err(msg(
+                            "naive outbound: quic detour unimplemented (direct UDP dial only)",
+                        ));
+                    }
+                    let params = naive::NaiveParams {
+                        username,
+                        password,
+                        insecure_concurrency,
+                        extra_headers,
+                        stream_receive_window,
+                        udp_over_tcp_version,
+                    };
+                    let magic = proto_udp::uot_magic_target(udp_over_tcp_version, inbound);
+                    let cache = self.quic_cache(tag);
+                    let tls = tls.as_ref().expect("config requires tls");
+                    let stream = quic::naive_quic_dial(
+                        &ctx,
+                        &cache,
+                        &quic::NaiveQuicParams {
+                            server: &server,
+                            server_port,
+                            congestion_control: &quic_congestion_control,
+                            session_receive_window: quic_session_receive_window,
+                            tls,
+                            domain_resolver: domain_resolver.as_ref(),
+                        },
+                        &params,
+                        &magic,
+                    )
+                    .await?;
+                    return Ok(proto_udp::packet_conn(
+                        proto_udp::PacketConnKind::Generic(proto_udp::uot_packet_conn(
+                            stream, dst,
+                        )),
                     ));
                 }
                 let client = {

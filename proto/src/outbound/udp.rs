@@ -85,8 +85,16 @@
 //!   domain destination (bufio NAT unmapping); the actual peer
 //!   address from the packet conn is reported.
 //! - shadowtls is TCP-only upstream and errors as such; ssh is
-//!   TCP-only upstream too. TUIC udp_over_stream (UoT) is not
-//!   ported and errors. VMess plain UDP is bound to the first
+//!   TCP-only upstream too. TUIC udp_over_stream and naive
+//!   udp_over_tcp (h2 and h3) ride UoT over a stream to the
+//!   magic destination (protocol/tuic/outbound.go,
+//!   protocol/naive/outbound.go: uot.Client over the protocol
+//!   dialer, IsConnect=false). VLESS vision flow: XUDP carries
+//!   flow addons and vision padding (sing-vmess
+//!   DialEarlyXUDPPacketConn prepareConn); packetaddr/plain
+//!   PacketConn writes zero addons and no padding, i.e. the
+//!   flow is silently ignored upstream on those paths, mirrored
+//!   here. VMess plain UDP is bound to the first
 //!   destination (official clientPacketConn ignores per-packet
 //!   destination); packets over the 15000 chunk size error.
 //! - SS2022 chacha packet nonce is fresh getrandom per packet
@@ -96,7 +104,7 @@
 use adapter::{DatagramTransport, PacketConn, PacketConnection};
 use common::{
     msg, parse_socksaddr, socks_udp_decode, socks_udp_encode, socksaddr, BoxStream, CoreError,
-    UdpAddr,
+    Target, UdpAddr,
 };
 use option::DomainResolver;
 use std::net::IpAddr;
@@ -654,6 +662,39 @@ impl adapter::PacketConnection for UotPacketConn {
             Ok((dst, payload))
         })
     }
+}
+
+/// UoT magic destination (sing common/uot RequestDestination):
+/// version 1 `sp.udp-over-tcp.arpa`, version 2 (default)
+/// `sp.v2.udp-over-tcp.arpa`, port 0.
+pub fn uot_magic_target(version: i64, inbound: &str) -> Target {
+    Target {
+        host: if version == 1 {
+            "sp.udp-over-tcp.arpa".into()
+        } else {
+            "sp.v2.udp-over-tcp.arpa".into()
+        },
+        port: 0,
+        network: "tcp".into(),
+        inbound: inbound.to_string(),
+        meta: Default::default(),
+    }
+}
+
+/// Wrap a stream already dialed to the UoT magic destination as
+/// a packet conn (sing common/uot NewLazyConn, IsConnect=false):
+/// request `[0][destination socksaddr]` prepended to the first
+/// packet, then `[AddrParser address][u16 length][payload]`.
+pub fn uot_packet_conn(stream: BoxStream, dst: &UdpAddr) -> Arc<dyn adapter::PacketConnection> {
+    let (read, write) = tokio::io::split(stream);
+    let mut header = vec![0u8]; // isConnect = false
+    header.extend_from_slice(&socksaddr(&dst.host, dst.port));
+    Arc::new(UotPacketConn {
+        write: tokio::sync::Mutex::new(write),
+        read: tokio::sync::Mutex::new(read),
+        pending_header: tokio::sync::Mutex::new(Some(header)),
+        destination: dst.clone(),
+    })
 }
 
 /// Bound packet conn over message channels (vmess CommandUDP:

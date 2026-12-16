@@ -43,9 +43,11 @@
 //!   fragments > 0) + data; native mode uses QUIC datagrams,
 //!   udp_relay_mode=quic uses one uni stream per packet, close
 //!   sends CommandDissociate; heartbeat datagrams [5,4] are
-//!   ignored on receipt. TUIC udp_over_stream (UoT over a TCP
-//!   stream, protocol/tuic/outbound.go) is not ported and errors
-//!   explicitly at UDP listen time.
+//!   ignored on receipt. TUIC udp_over_stream
+//!   (protocol/tuic/outbound.go ListenPacket): UoT v2 over a
+//!   TUIC TCP stream dialed to the magic destination
+//!   sp.v2.udp-over-tcp.arpa:0 (sing common/uot lazy conn,
+//!   IsConnect=false).
 
 use adapter::DialContext;
 use common::{msg, BoxStream, CoreError, Target, UdpAddr};
@@ -1341,7 +1343,9 @@ pub async fn tuic_listen_packet(
     inbound: &str,
 ) -> Result<Arc<QuicUdpSession>, CoreError> {
     if params.udp_over_stream {
-        return Err(msg("tuic outbound: udp_over_stream (UoT) unimplemented"));
+        return Err(msg(
+            "tuic outbound: udp_over_stream uses tuic_udp_over_stream",
+        ));
     }
     let conn = tuic_conn(engine, cache, params, inbound).await?;
     Ok(QuicUdpSession::register(
@@ -1350,6 +1354,21 @@ pub async fn tuic_listen_packet(
         QuicUdpKind::Tuic,
         params.udp_relay_mode == "quic",
     ))
+}
+
+/// TUIC udp_over_stream (protocol/tuic/outbound.go
+/// ListenPacket): dial the UoT v2 magic destination over a
+/// TUIC stream and wrap it as a UoT packet conn.
+pub async fn tuic_udp_over_stream(
+    engine: &Arc<dyn DialContext>,
+    cache: &Arc<QuicCache>,
+    params: &TuicParams<'_>,
+    dst: &UdpAddr,
+    inbound: &str,
+) -> Result<Arc<dyn adapter::PacketConnection>, CoreError> {
+    let magic = crate::outbound::udp::uot_magic_target(2, inbound);
+    let stream = tuic_dial(engine, cache, params, &magic).await?;
+    Ok(crate::outbound::udp::uot_packet_conn(stream, dst))
 }
 
 // ---- Hysteria v1 + Naive QUIC ----

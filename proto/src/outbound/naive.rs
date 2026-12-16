@@ -352,34 +352,9 @@ impl NaiveClient {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<BoxStream, CoreError>>,
     {
-        let version = if self.params.udp_over_tcp_version == 0 {
-            2
-        } else {
-            self.params.udp_over_tcp_version
-        };
-        let magic = Target {
-            host: if version == 1 {
-                "sp.udp-over-tcp.arpa".into()
-            } else {
-                "sp.v2.udp-over-tcp.arpa".into()
-            },
-            port: 0,
-            network: "tcp".into(),
-            inbound: String::new(),
-            meta: Default::default(),
-        };
+        let magic = crate::outbound::udp::uot_magic_target(self.params.udp_over_tcp_version, "");
         let stream = self.dial(&magic, connect).await?;
-        let (read, write) = tokio::io::split(stream);
-        // common/uot request: isConnect=false + destination
-        // socksaddr, prepended to the first packet.
-        let mut header = vec![0u8];
-        header.extend_from_slice(&common::socksaddr(&dst.host, dst.port));
-        Ok(Arc::new(crate::outbound::udp::UotPacketConn {
-            write: tokio::sync::Mutex::new(write),
-            read: tokio::sync::Mutex::new(read),
-            pending_header: tokio::sync::Mutex::new(Some(header)),
-            destination: dst.clone(),
-        }))
+        Ok(crate::outbound::udp::uot_packet_conn(stream, dst))
     }
 }
 
