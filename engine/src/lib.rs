@@ -835,6 +835,7 @@ impl Engine {
                 tls,
                 quic: quic_options,
                 domain_resolver,
+                detour,
                 ..
             }) => {
                 let cache = self.quic_cache(tag);
@@ -852,6 +853,7 @@ impl Engine {
                         tls,
                         quic: &quic_options,
                         domain_resolver: domain_resolver.as_ref(),
+                        detour: detour.as_deref(),
                     },
                     target,
                 )
@@ -868,6 +870,7 @@ impl Engine {
                 tls,
                 quic: quic_options,
                 domain_resolver,
+                detour,
                 ..
             }) => {
                 let cache = self.quic_cache(tag);
@@ -888,6 +891,7 @@ impl Engine {
                         tls,
                         quic: &quic_options,
                         domain_resolver: domain_resolver.as_ref(),
+                        detour: detour.as_deref(),
                     },
                     target,
                 )
@@ -1014,17 +1018,13 @@ impl Engine {
                     udp_over_tcp_version,
                 };
                 if naive_quic {
-                    if detour.is_some() {
-                        return Err(msg(
-                            "naive outbound: quic detour unimplemented (direct UDP dial only)",
-                        ));
-                    }
                     let cache = self.quic_cache(tag);
                     let tls = tls.as_ref().expect("config requires tls");
                     return quic::naive_quic_dial(
                         &ctx,
                         &cache,
                         &quic::NaiveQuicParams {
+                            detour: detour.as_deref(),
                             server: &server,
                             server_port,
                             congestion_control: &quic_congestion_control,
@@ -1129,6 +1129,7 @@ impl Engine {
                 tls,
                 quic: quic_options,
                 domain_resolver,
+                detour,
                 ..
             }) => {
                 let ports = expand_server_ports(&server_ports)?;
@@ -1138,6 +1139,7 @@ impl Engine {
                     &ctx,
                     &cache,
                     &quic::Hysteria1Params {
+                        detour: detour.as_deref(),
                         server: &server,
                         server_port,
                         server_ports: &ports,
@@ -1255,11 +1257,6 @@ impl Engine {
     ) -> Result<BoxStream, CoreError> {
         match transport {
             Some(option::Transport::Quic) => {
-                if detour.is_some() {
-                    return Err(msg(
-                        "quic transport: detour unimplemented (direct UDP dial only)",
-                    ));
-                }
                 let resolver =
                     domain_resolver.or(self.options.route.default_domain_resolver.as_ref());
                 let ips = self
@@ -1275,12 +1272,27 @@ impl Engine {
                     .into_iter()
                     .next()
                     .ok_or_else(|| msg("quic transport: server did not resolve"))?;
-                transport::stream::quic_transport_dial(
-                    std::net::SocketAddr::new(ip, server_port),
-                    tls,
-                    server,
-                )
-                .await
+                let addr = std::net::SocketAddr::new(ip, server_port);
+                let packet = match detour {
+                    Some(detour) => {
+                        let dst = common::UdpAddr::new(ip.to_string(), server_port);
+                        // Erased future breaks the async recursion
+                        // (listen_packet_leaf -> dial_transport_stream).
+                        let ctx: Arc<dyn DialContext> = self.clone();
+                        Some(
+                            adapter::DialContext::listen_packet_leaf(
+                                &*ctx,
+                                detour,
+                                &dst,
+                                &target.inbound,
+                                depth,
+                            )
+                            .await?,
+                        )
+                    }
+                    None => None,
+                };
+                transport::stream::quic_transport_dial(addr, tls, server, packet).await
             }
             Some(option::Transport::XHttp(options))
                 if !matches!(options.mode.as_str(), "stream-one") =>
@@ -1796,6 +1808,7 @@ impl Engine {
                 tls,
                 quic: quic_options,
                 domain_resolver,
+                detour,
                 ..
             }) => {
                 let cache = self.quic_cache(tag);
@@ -1813,6 +1826,7 @@ impl Engine {
                         tls,
                         quic: &quic_options,
                         domain_resolver: domain_resolver.as_ref(),
+                        detour: detour.as_deref(),
                     },
                     inbound,
                 )
@@ -1834,6 +1848,7 @@ impl Engine {
                 tls,
                 quic: quic_options,
                 domain_resolver,
+                detour,
                 ..
             }) => {
                 let cache = self.quic_cache(tag);
@@ -1854,6 +1869,7 @@ impl Engine {
                         tls,
                         quic: &quic_options,
                         domain_resolver: domain_resolver.as_ref(),
+                        detour: detour.as_deref(),
                     },
                     inbound,
                 )
@@ -2303,6 +2319,7 @@ impl Engine {
                 tls,
                 quic: quic_options,
                 domain_resolver,
+                detour,
                 ..
             }) => {
                 let ports = expand_server_ports(&server_ports)?;
@@ -2312,6 +2329,7 @@ impl Engine {
                     &ctx,
                     &cache,
                     &quic::Hysteria1Params {
+                        detour: detour.as_deref(),
                         server: &server,
                         server_port,
                         server_ports: &ports,

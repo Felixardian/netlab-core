@@ -5,10 +5,167 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::ReadBuf;
 
+/// tokio UdpSocket as quinn AsyncUdpSocket.
 #[derive(Debug)]
+pub struct UdpSocketWrapper(pub tokio::net::UdpSocket);
+
+impl quinn::AsyncUdpSocket for UdpSocketWrapper {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        #[derive(Debug)]
+        struct Poller(Arc<UdpSocketWrapper>);
+        impl quinn::UdpPoller for Poller {
+            fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
+                self.0 .0.poll_send_ready(cx)
+            }
+        }
+        Box::pin(Poller(self))
+    }
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.0
+            .try_send_to(transmit.contents, transmit.destination)?;
+        Ok(())
+    }
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut read_buf = ReadBuf::new(&mut bufs[0]);
+        match self.0.poll_recv_from(cx, &mut read_buf) {
+            Poll::Ready(Ok(addr)) => {
+                let len = read_buf.filled().len();
+                meta[0] = quinn::udp::RecvMeta {
+                    addr,
+                    len,
+                    stride: len,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                Poll::Ready(Ok(1))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+/// QUIC over a detour packet connection (official dialer detour
+/// for QUIC outbounds: datagrams ride the detour outbound's UDP
+/// relay). Sends are serialized through a task to keep order;
+/// receives are queued from a recv task.
+pub struct PacketConnSocket {
+    send_tx: tokio::sync::mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    recv_rx: std::sync::Mutex<tokio::sync::mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
+    local: SocketAddr,
+}
+
+impl std::fmt::Debug for PacketConnSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PacketConnSocket").finish()
+    }
+}
+
+impl PacketConnSocket {
+    pub fn new(packet: adapter::PacketConn, local: SocketAddr) -> Self {
+        let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, SocketAddr)>(1024);
+        let (recv_tx, recv_rx) = tokio::sync::mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
+        let send_packet = packet.clone();
+        tokio::spawn(async move {
+            while let Some((data, dst)) = send_rx.recv().await {
+                let addr = common::UdpAddr::new(dst.ip().to_string(), dst.port());
+                if send_packet.send_to(&data, &addr).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            loop {
+                match packet.recv_from().await {
+                    Ok((src, data)) => {
+                        let Ok(ip) = src.host.parse::<std::net::IpAddr>() else {
+                            continue;
+                        };
+                        if recv_tx
+                            .send((SocketAddr::new(ip, src.port), data))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            send_tx,
+            recv_rx: std::sync::Mutex::new(recv_rx),
+            local,
+        }
+    }
+}
+
+impl quinn::AsyncUdpSocket for PacketConnSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        #[derive(Debug)]
+        struct Poller;
+        impl quinn::UdpPoller for Poller {
+            fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        Box::pin(Poller)
+    }
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.send_tx
+            .try_send((transmit.contents.to_vec(), transmit.destination))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e.to_string()))
+    }
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut rx = self.recv_rx.lock().unwrap();
+        match rx.poll_recv(cx) {
+            Poll::Ready(Some((addr, data))) => {
+                let len = data.len().min(bufs[0].len());
+                bufs[0][..len].copy_from_slice(&data[..len]);
+                meta[0] = quinn::udp::RecvMeta {
+                    addr,
+                    len,
+                    stride: len,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                Poll::Ready(Ok(1))
+            }
+            Poll::Ready(None) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "detour packet connection closed",
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+}
+
 pub struct SalamanderSocket {
-    pub socket: Arc<tokio::net::UdpSocket>,
+    pub socket: Arc<dyn quinn::AsyncUdpSocket>,
     pub password: Vec<u8>,
+}
+
+impl std::fmt::Debug for SalamanderSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SalamanderSocket").finish()
+    }
 }
 
 fn salamander_key(password: &[u8], salt: &[u8]) -> [u8; 32] {
@@ -44,21 +201,26 @@ pub fn salamander_decode(password: &[u8], datagram: &mut [u8]) -> Option<usize> 
     Some(len)
 }
 
-#[derive(Debug)]
 struct SalamanderPoller {
-    pub socket: Arc<tokio::net::UdpSocket>,
+    pub inner: Pin<Box<dyn quinn::UdpPoller>>,
+}
+
+impl std::fmt::Debug for SalamanderPoller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SalamanderPoller").finish()
+    }
 }
 
 impl quinn::UdpPoller for SalamanderPoller {
-    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
-        self.socket.poll_send_ready(cx)
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
+        self.inner.as_mut().poll_writable(cx)
     }
 }
 
 impl quinn::AsyncUdpSocket for SalamanderSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
         Box::pin(SalamanderPoller {
-            socket: self.socket.clone(),
+            inner: self.socket.clone().create_io_poller(),
         })
     }
 
@@ -66,10 +228,13 @@ impl quinn::AsyncUdpSocket for SalamanderSocket {
         let mut salt = [0u8; 8];
         getrandom::fill(&mut salt).map_err(|e| std::io::Error::other(e.to_string()))?;
         let datagram = salamander_encode(&self.password, &salt, transmit.contents);
-        match self.socket.try_send_to(&datagram, transmit.destination) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.socket.try_send(&quinn::udp::Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            contents: &datagram,
+            segment_size: None,
+            src_ip: transmit.src_ip,
+        })
     }
 
     fn poll_recv(
@@ -79,19 +244,13 @@ impl quinn::AsyncUdpSocket for SalamanderSocket {
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<std::io::Result<usize>> {
         loop {
-            let mut read_buf = ReadBuf::new(&mut bufs[0]);
-            match self.socket.poll_recv_from(cx, &mut read_buf) {
-                Poll::Ready(Ok(addr)) => {
-                    let n = read_buf.filled().len();
+            match self.socket.poll_recv(cx, bufs, meta) {
+                Poll::Ready(Ok(_)) => {
+                    let n = meta[0].len;
                     match salamander_decode(&self.password, &mut bufs[0][..n]) {
                         Some(len) => {
-                            meta[0] = quinn::udp::RecvMeta {
-                                addr,
-                                len,
-                                stride: len,
-                                ecn: None,
-                                dst_ip: None,
-                            };
+                            meta[0].len = len;
+                            meta[0].stride = len;
                             return Poll::Ready(Ok(1));
                         }
                         // Official returns a 0-length packet; quinn
@@ -170,24 +329,34 @@ pub fn xplus_decode(key: &[u8], datagram: &mut [u8]) -> Option<usize> {
     Some(len)
 }
 
-#[derive(Debug)]
 pub struct XPlusSocket {
-    pub socket: Arc<tokio::net::UdpSocket>,
+    pub socket: Arc<dyn quinn::AsyncUdpSocket>,
     pub key: Vec<u8>,
+}
+
+impl std::fmt::Debug for XPlusSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XPlusSocket").finish()
+    }
 }
 
 impl quinn::AsyncUdpSocket for XPlusSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
         Box::pin(SalamanderPoller {
-            socket: self.socket.clone(),
+            inner: self.socket.clone().create_io_poller(),
         })
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).map_err(|e| std::io::Error::other(e.to_string()))?;
         let datagram = xplus_encode(&self.key, &salt, transmit.contents);
-        self.socket.try_send_to(&datagram, transmit.destination)?;
-        Ok(())
+        self.socket.try_send(&quinn::udp::Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            contents: &datagram,
+            segment_size: None,
+            src_ip: transmit.src_ip,
+        })
     }
     fn poll_recv(
         &self,
@@ -196,19 +365,13 @@ impl quinn::AsyncUdpSocket for XPlusSocket {
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<std::io::Result<usize>> {
         loop {
-            let mut read_buf = ReadBuf::new(&mut bufs[0]);
-            match self.socket.poll_recv_from(cx, &mut read_buf) {
-                Poll::Ready(Ok(addr)) => {
-                    let n = read_buf.filled().len();
+            match self.socket.poll_recv(cx, bufs, meta) {
+                Poll::Ready(Ok(_)) => {
+                    let n = meta[0].len;
                     match xplus_decode(&self.key, &mut bufs[0][..n]) {
                         Some(len) => {
-                            meta[0] = quinn::udp::RecvMeta {
-                                addr,
-                                len,
-                                stride: len,
-                                ecn: None,
-                                dst_ip: None,
-                            };
+                            meta[0].len = len;
+                            meta[0].stride = len;
                             return Poll::Ready(Ok(1));
                         }
                         None => continue,

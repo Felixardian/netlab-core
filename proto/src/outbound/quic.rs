@@ -117,6 +117,10 @@ struct DialParams<'a> {
     /// Default ALPN when tls.alpn is empty (h3 / hysteria).
     default_alpn: Option<&'a str>,
     bbr: bool,
+    /// Brutal fixed rate in bits/sec; 0 = not brutal.
+    brutal_bps: u64,
+    /// Dialer detour tag: QUIC datagrams ride its UDP relay.
+    detour: Option<&'a str>,
     hy2_defaults: bool,
     early_data: bool,
 }
@@ -184,7 +188,12 @@ fn transport_config(p: &DialParams) -> Result<quinn::TransportConfig, CoreError>
     t.datagram_receive_buffer_size(Some(65_536));
     t.datagram_send_buffer_size(65_536);
     t.max_concurrent_uni_streams(quinn::VarInt::from_u64(100).unwrap());
-    if p.bbr {
+    if p.brutal_bps > 0 {
+        // sing-quic hysteria/congestion Brutal (transport::brutal).
+        t.congestion_controller_factory(Arc::new(transport::brutal::BrutalConfig {
+            bps: p.brutal_bps,
+        }));
+    } else if p.bbr {
         t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     }
     Ok(t)
@@ -249,7 +258,20 @@ async fn connect(
         } else {
             "0.0.0.0:0".parse().unwrap()
         };
-        let endpoint = match make_endpoint(local, p).await {
+        let packet = match p.detour {
+            Some(detour) => {
+                let dst = common::UdpAddr::new(ip.to_string(), p.server_port);
+                match engine.listen_packet_leaf(detour, &dst, inbound, 0).await {
+                    Ok(packet) => Some(packet),
+                    Err(e) => {
+                        last_err = e;
+                        continue;
+                    }
+                }
+            }
+            None => None,
+        };
+        let endpoint = match make_endpoint(local, p, packet).await {
             Ok(e) => e,
             Err(e) => {
                 last_err = e;
@@ -285,25 +307,30 @@ async fn connect(
 async fn make_endpoint(
     local: SocketAddr,
     p: &DialParams<'_>,
+    packet: Option<adapter::PacketConn>,
 ) -> Result<quinn::Endpoint, CoreError> {
     let runtime = quinn::default_runtime().ok_or_else(|| msg("quic: no async runtime"))?;
+    let base: Arc<dyn quinn::AsyncUdpSocket> = match packet {
+        Some(packet) => Arc::new(transport::quic::PacketConnSocket::new(packet, local)),
+        None => {
+            let socket = std::net::UdpSocket::bind(local)?;
+            common::protect_std_udp(&socket)?;
+            socket.set_nonblocking(true)?;
+            Arc::new(StdUdpSocket(tokio::net::UdpSocket::from_std(socket)?))
+        }
+    };
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(password) = p.salamander_password {
         Arc::new(SalamanderSocket {
-            socket: Arc::new(common::bind_udp(local).await?),
+            socket: base,
             password: password.as_bytes().to_vec(),
         })
     } else if let Some(password) = p.xplus_password {
         Arc::new(transport::quic::XPlusSocket {
-            socket: Arc::new(common::bind_udp(local).await?),
+            socket: base,
             key: password.as_bytes().to_vec(),
         })
     } else {
-        let socket = std::net::UdpSocket::bind(local)?;
-        common::protect_std_udp(&socket)?;
-        // Wrap the std socket through tokio for a uniform
-        // AsyncUdpSocket (hop wrapper needs the trait object).
-        socket.set_nonblocking(true)?;
-        Arc::new(StdUdpSocket(tokio::net::UdpSocket::from_std(socket)?))
+        base
     };
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if p.server_ports.is_empty() {
         socket
@@ -549,6 +576,7 @@ pub struct Hysteria2Params<'a> {
     pub tls: &'a TlsOptions,
     pub quic: &'a QuicOptions,
     pub domain_resolver: Option<&'a DomainResolver>,
+    pub detour: Option<&'a str>,
 }
 
 async fn hysteria2_conn(
@@ -578,6 +606,12 @@ async fn hysteria2_conn(
         default_alpn: Some("h3"),
         // Official: BBR fallback when no brutal rate.
         bbr: params.up_mbps == 0,
+        brutal_bps: if params.up_mbps > 0 {
+            params.up_mbps as u64 * 1_000_000
+        } else {
+            0
+        },
+        detour: params.detour,
         hy2_defaults: true,
         early_data: true,
     };
@@ -686,6 +720,7 @@ async fn hysteria2_auth(
 }
 
 pub struct TuicParams<'a> {
+    pub detour: Option<&'a str>,
     pub server: &'a str,
     pub server_port: u16,
     pub uuid: &'a str,
@@ -726,6 +761,8 @@ async fn tuic_conn(
         hop_interval: None,
         default_alpn: None,
         bbr: params.congestion_control == "bbr",
+        brutal_bps: 0,
+        detour: params.detour,
         hy2_defaults: false,
         early_data: params.zero_rtt_handshake,
     };
@@ -1373,6 +1410,7 @@ pub async fn tuic_listen_packet(
 // port. TCP request header is written eagerly at dial.
 
 pub struct Hysteria1Params<'a> {
+    pub detour: Option<&'a str>,
     pub server: &'a str,
     pub server_port: u16,
     pub server_ports: &'a [u16],
@@ -1470,6 +1508,10 @@ async fn hysteria1_conn(
         // sing-quic hysteria/protocol.go DefaultALPN.
         default_alpn: Some("hysteria"),
         bbr: false,
+        // Hysteria v1 always runs Brutal at the send rate
+        // (send_bps is bytes/sec in the v1 protocol).
+        brutal_bps: params.send_bps.saturating_mul(8),
+        detour: params.detour,
         // Same window/idle/keep-alive defaults as hy2
         // (hysteria/protocol.go constants).
         hy2_defaults: true,
@@ -1622,6 +1664,7 @@ pub async fn hysteria1_listen_packet(
 /// Naive QUIC mode connection (h3 CONNECT streams on one QUIC
 /// connection, cached per outbound).
 pub struct NaiveQuicParams<'a> {
+    pub detour: Option<&'a str>,
     pub server: &'a str,
     pub server_port: u16,
     pub congestion_control: &'a str,
@@ -1658,6 +1701,8 @@ pub async fn naive_quic_dial(
             hop_interval: None,
             default_alpn: Some("h3"),
             bbr: params.congestion_control == "bbr",
+            brutal_bps: 0,
+            detour: params.detour,
             hy2_defaults: false,
             early_data: false,
         };

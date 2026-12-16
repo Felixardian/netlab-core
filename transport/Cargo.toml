@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 common = { path = "../common", package = "sing-box-common" }
 option = { path = "../option", package = "sing-box-option" }
+adapter = { path = "../adapter", package = "sing-box-adapter" }
 tokio = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }

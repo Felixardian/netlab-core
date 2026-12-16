@@ -79,7 +79,9 @@ pub async fn quic_endpoint(
     let runtime = quinn::default_runtime().ok_or_else(|| msg("quic: no async runtime"))?;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match obfs_password {
         Some(password) => Arc::new(transport::quic::SalamanderSocket {
-            socket: Arc::new(common::bind_udp(bind).await?),
+            socket: Arc::new(transport::quic::UdpSocketWrapper(
+                common::bind_udp(bind).await?,
+            )),
             password: password.as_bytes().to_vec(),
         }),
         None => {

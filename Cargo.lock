@@ -3440,6 +3440,7 @@ dependencies = [
  "rustls",
  "rustls-webpki",
  "sha2 0.10.9",
+ "sing-box-adapter",
  "sing-box-common",
  "sing-box-option",
  "smoltcp",
