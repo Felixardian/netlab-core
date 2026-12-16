@@ -1,0 +1,610 @@
+//! sing-box runtime core: outbound graph, route evaluation, mixed inbound.
+//!
+//! Reference (official sing-box, SagerNet/sing-box):
+//! - Mixed inbound dispatch (SOCKS/HTTP on one port): `protocol/mixed/inbound.go`.
+//! - Socks outbound handshake: `protocol/socks/outbound.go`.
+//! - Selector default/selection semantics: `protocol/group/selector.go`.
+//! - URLTest defaults (url `https://www.gstatic.com/generate_204`,
+//!   tolerance 50): `common/urltest/urltest.go`, `protocol/group/urltest.go`.
+//!   Health checking itself is NOT yet ported; pick is first member.
+//! - Route rule matching order (first match wins, then final, then first
+//!   outbound): `route/route.go`, `route/rule/`.
+//! - Block outbound rejects dialing: `protocol/block/outbound.go`.
+//!
+//! Deviations (explicit, until ported): no DNS resolution layer (domain
+//! targets via direct use system resolver — official sing-box uses its DNS
+//! router; this must be replaced when the DNS layer lands), no UDP,
+//! no urltest health checks, loadbalance is round-robin only.
+
+use singbox_config::{parse_cidr, InboundKind, Options, OutboundKind, Rule, RuleAction};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("{0}")]
+    Msg(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+fn msg(s: impl Into<String>) -> CoreError {
+    CoreError::Msg(s.into())
+}
+
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub network: String, // "tcp" (udp not yet ported)
+    pub inbound: String,
+}
+
+pub struct Engine {
+    options: Options,
+    selections: Mutex<HashMap<String, String>>,
+    rr: AtomicUsize,
+}
+
+impl Engine {
+    pub fn new(options: Options) -> Arc<Self> {
+        Arc::new(Self {
+            options,
+            selections: Mutex::new(HashMap::new()),
+            rr: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn select(&self, group: &str, member: &str) -> Result<(), CoreError> {
+        let outbound = self
+            .options
+            .outbounds
+            .iter()
+            .find(|o| o.tag == group)
+            .ok_or_else(|| msg(format!("unknown outbound: {group}")))?;
+        match &outbound.kind {
+            OutboundKind::Selector { outbounds, .. } => {
+                if !outbounds.iter().any(|m| m == member) {
+                    return Err(msg(format!("{member} is not a member of {group}")));
+                }
+                self.selections
+                    .lock()
+                    .unwrap()
+                    .insert(group.to_string(), member.to_string());
+                Ok(())
+            }
+            _ => Err(msg(format!("{group} is not a selector"))),
+        }
+    }
+
+    fn resolve_group(&self, tag: &str, depth: usize) -> Result<String, CoreError> {
+        if depth > 16 {
+            return Err(msg("outbound group nesting too deep (cycle?)"));
+        }
+        let outbound = self
+            .options
+            .outbounds
+            .iter()
+            .find(|o| o.tag == tag)
+            .ok_or_else(|| msg(format!("unknown outbound: {tag}")))?;
+        match &outbound.kind {
+            OutboundKind::Selector {
+                outbounds, default, ..
+            } => {
+                let picked = self
+                    .selections
+                    .lock()
+                    .unwrap()
+                    .get(tag)
+                    .cloned()
+                    .or_else(|| default.clone())
+                    .unwrap_or_else(|| outbounds[0].clone());
+                self.resolve_group(&picked, depth + 1)
+            }
+            // Health checks not yet ported (protocol/group/urltest.go):
+            // pick first member until the urltest layer lands.
+            OutboundKind::UrlTest { outbounds, .. } => self.resolve_group(&outbounds[0], depth + 1),
+            OutboundKind::LoadBalance { outbounds, .. } => {
+                let i = self.rr.fetch_add(1, Ordering::Relaxed) % outbounds.len();
+                self.resolve_group(&outbounds[i], depth + 1)
+            }
+            _ => Ok(tag.to_string()),
+        }
+    }
+
+    fn route(&self, target: &Target) -> Result<Option<String>, CoreError> {
+        for rule in &self.options.route.rules {
+            if !rule_matches(rule, target) {
+                continue;
+            }
+            match &rule.action {
+                RuleAction::Reject => return Ok(None),
+                RuleAction::Route { outbound } => {
+                    let leaf = self.resolve_group(outbound, 0)?;
+                    // SBR `pass` extension: continue to next rule.
+                    if matches!(self.kind_of(&leaf), Some(OutboundKind::Pass)) {
+                        continue;
+                    }
+                    return Ok(Some(leaf));
+                }
+            }
+        }
+        let final_tag = self
+            .options
+            .route
+            .final_outbound
+            .clone()
+            .or_else(|| self.options.outbounds.first().map(|o| o.tag.clone()))
+            .ok_or_else(|| msg("no outbound available"))?;
+        Ok(Some(self.resolve_group(&final_tag, 0)?))
+    }
+
+    fn kind_of(&self, tag: &str) -> Option<&OutboundKind> {
+        self.options
+            .outbounds
+            .iter()
+            .find(|o| o.tag == tag)
+            .map(|o| &o.kind)
+    }
+
+    /// Dial `target` through the routed outbound. `via` forces a leaf tag
+    /// (used for detour chains).
+    pub async fn dial(self: &Arc<Self>, target: &Target) -> Result<TcpStream, CoreError> {
+        let leaf = self
+            .route(target)?
+            .ok_or_else(|| msg("rejected by route rule"))?;
+        self.dial_leaf(&leaf, target, 0).await
+    }
+
+    async fn dial_leaf(
+        self: &Arc<Self>,
+        tag: &str,
+        target: &Target,
+        depth: usize,
+    ) -> Result<TcpStream, CoreError> {
+        if depth > 16 {
+            return Err(msg("detour chain too deep (cycle?)"));
+        }
+        match self.kind_of(tag).cloned() {
+            Some(OutboundKind::Direct { detour }) => {
+                if let Some(detour) = detour {
+                    let leaf = self.resolve_group(&detour, 0)?;
+                    return Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await;
+                }
+                Ok(TcpStream::connect((target.host.as_str(), target.port)).await?)
+            }
+            Some(OutboundKind::Block) => Err(msg("blocked by block outbound")),
+            Some(OutboundKind::Pass) => Err(msg("pass outbound cannot dial")),
+            Some(OutboundKind::Socks {
+                server,
+                server_port,
+                username,
+                password,
+                detour,
+                ..
+            }) => {
+                let server_target = Target {
+                    host: server.clone(),
+                    port: server_port,
+                    network: "tcp".into(),
+                    inbound: target.inbound.clone(),
+                };
+                let mut stream = if let Some(detour) = detour {
+                    let leaf = self.resolve_group(&detour, 0)?;
+                    Box::pin(self.dial_leaf(&leaf, &server_target, depth + 1)).await?
+                } else {
+                    TcpStream::connect((server.as_str(), server_port)).await?
+                };
+                socks5_client_handshake(
+                    &mut stream,
+                    username.as_deref(),
+                    password.as_deref(),
+                    &target.host,
+                    target.port,
+                )
+                .await?;
+                Ok(stream)
+            }
+            Some(_) => {
+                let leaf = self.resolve_group(tag, 0)?;
+                Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await
+            }
+            None => Err(msg(format!("unknown outbound: {tag}"))),
+        }
+    }
+
+    /// Start all mixed inbounds; returns bound addresses by tag.
+    pub async fn start_inbounds(
+        self: &Arc<Self>,
+    ) -> Result<HashMap<String, SocketAddr>, CoreError> {
+        let mut addrs = HashMap::new();
+        for inbound in &self.options.inbounds {
+            let InboundKind::Mixed {
+                listen,
+                listen_port,
+                users,
+            } = &inbound.kind;
+            let listener = TcpListener::bind((listen.as_str(), *listen_port)).await?;
+            addrs.insert(inbound.tag.clone(), listener.local_addr()?);
+            let engine = self.clone();
+            let tag = inbound.tag.clone();
+            let users = users.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let engine = engine.clone();
+                    let tag = tag.clone();
+                    let users = users.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_mixed(engine, stream, &tag, &users).await;
+                    });
+                }
+            });
+        }
+        Ok(addrs)
+    }
+}
+
+fn rule_matches(rule: &Rule, target: &Target) -> bool {
+    let mut matched = true;
+    if !rule.inbound.is_empty() && !rule.inbound.contains(&target.inbound) {
+        matched = false;
+    }
+    if matched && !rule.network.is_empty() && !rule.network.contains(&target.network) {
+        matched = false;
+    }
+    if matched && !rule.domain.is_empty() && !rule.domain.contains(&target.host) {
+        matched = false;
+    }
+    if matched
+        && !rule.domain_suffix.is_empty()
+        && !rule
+            .domain_suffix
+            .iter()
+            .any(|s| target.host == *s || target.host.ends_with(&format!(".{s}")))
+    {
+        matched = false;
+    }
+    if matched && !rule.ip_cidr.is_empty() {
+        let ip: Option<IpAddr> = target.host.parse().ok();
+        let hit = ip.is_some_and(|ip| {
+            rule.ip_cidr.iter().any(|cidr| match parse_cidr(cidr) {
+                Some((net, prefix, is_v6)) => {
+                    let (addr, bits) = match ip {
+                        IpAddr::V4(v4) if !is_v6 => (u32::from(v4) as u128, 32),
+                        IpAddr::V6(v6) if is_v6 => (u128::from(v6), 128),
+                        _ => return false,
+                    };
+                    if prefix == 0 {
+                        return true;
+                    }
+                    let shift = bits - prefix;
+                    (addr >> shift) == (net >> shift)
+                }
+                None => false,
+            })
+        });
+        if !hit {
+            matched = false;
+        }
+    }
+    if matched && !rule.port.is_empty() && !rule.port.contains(&target.port) {
+        matched = false;
+    }
+    matched ^ rule.invert
+}
+
+/// SOCKS5 client handshake (RFC 1928/1929), as used by
+/// `protocol/socks/outbound.go`.
+async fn socks5_client_handshake(
+    stream: &mut TcpStream,
+    username: Option<&str>,
+    password: Option<&str>,
+    host: &str,
+    port: u16,
+) -> Result<(), CoreError> {
+    if username.is_some() {
+        stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+    } else {
+        stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    }
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await?;
+    if resp[0] != 0x05 || resp[1] == 0xFF {
+        return Err(msg("socks5: no acceptable auth method"));
+    }
+    if resp[1] == 0x02 {
+        let user = username.unwrap_or("");
+        let pass = password.unwrap_or("");
+        let mut buf = vec![0x01, user.len() as u8];
+        buf.extend_from_slice(user.as_bytes());
+        buf.push(pass.len() as u8);
+        buf.extend_from_slice(pass.as_bytes());
+        stream.write_all(&buf).await?;
+        stream.read_exact(&mut resp).await?;
+        if resp[1] != 0x00 {
+            return Err(msg("socks5: auth failed"));
+        }
+    }
+    let mut req = vec![0x05, 0x01, 0x00];
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        req.push(0x04);
+        req.extend_from_slice(&ip.octets());
+    } else {
+        req.push(0x03);
+        req.push(host.len() as u8);
+        req.extend_from_slice(host.as_bytes());
+    }
+    req.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&req).await?;
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await?;
+    if head[1] != 0x00 {
+        return Err(msg(format!("socks5: connect reply {}", head[1])));
+    }
+    let skip = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await?;
+            len[0] as usize
+        }
+        _ => return Err(msg("socks5: bad address type in reply")),
+    };
+    let mut rest = vec![0u8; skip + 2];
+    stream.read_exact(&mut rest).await?;
+    Ok(())
+}
+
+/// Mixed inbound: first byte 0x05 = SOCKS5, otherwise HTTP
+/// (`protocol/mixed/inbound.go`).
+async fn handle_mixed(
+    engine: Arc<Engine>,
+    stream: TcpStream,
+    inbound_tag: &str,
+    users: &[singbox_config::User],
+) -> Result<(), CoreError> {
+    let mut first = [0u8; 1];
+    stream.peek(&mut first).await?;
+    if first[0] == 0x05 {
+        handle_socks5(engine, stream, inbound_tag, users).await
+    } else {
+        handle_http(engine, stream, inbound_tag, users).await
+    }
+}
+
+async fn handle_socks5(
+    engine: Arc<Engine>,
+    mut stream: TcpStream,
+    inbound_tag: &str,
+    users: &[singbox_config::User],
+) -> Result<(), CoreError> {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).await?;
+    if head[0] != 0x05 {
+        return Err(msg("socks5 inbound: bad version"));
+    }
+    let mut methods = vec![0u8; head[1] as usize];
+    stream.read_exact(&mut methods).await?;
+    if users.is_empty() {
+        stream.write_all(&[0x05, 0x00]).await?;
+    } else {
+        if !methods.contains(&0x02) {
+            stream.write_all(&[0x05, 0xFF]).await?;
+            return Err(msg("socks5 inbound: auth required"));
+        }
+        stream.write_all(&[0x05, 0x02]).await?;
+        let mut auth_head = [0u8; 2];
+        stream.read_exact(&mut auth_head).await?;
+        let mut user = vec![0u8; auth_head[1] as usize];
+        stream.read_exact(&mut user).await?;
+        let mut plen = [0u8; 1];
+        stream.read_exact(&mut plen).await?;
+        let mut pass = vec![0u8; plen[0] as usize];
+        stream.read_exact(&mut pass).await?;
+        let ok = users.iter().any(|u| {
+            u.username.as_bytes() == user.as_slice() && u.password.as_bytes() == pass.as_slice()
+        });
+        stream.write_all(&[0x01, if ok { 0 } else { 1 }]).await?;
+        if !ok {
+            return Err(msg("socks5 inbound: auth failed"));
+        }
+    }
+    let mut req = [0u8; 4];
+    stream.read_exact(&mut req).await?;
+    if req[1] != 0x01 {
+        stream
+            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+        return Err(msg("socks5 inbound: only CONNECT supported"));
+    }
+    let host = match req[3] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            stream.read_exact(&mut ip).await?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            stream.read_exact(&mut ip).await?;
+            std::net::Ipv6Addr::from(ip).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await?;
+            let mut name = vec![0u8; len[0] as usize];
+            stream.read_exact(&mut name).await?;
+            String::from_utf8_lossy(&name).into_owned()
+        }
+        _ => return Err(msg("socks5 inbound: bad address type")),
+    };
+    let mut port = [0u8; 2];
+    stream.read_exact(&mut port).await?;
+    let target = Target {
+        host,
+        port: u16::from_be_bytes(port),
+        network: "tcp".into(),
+        inbound: inbound_tag.to_string(),
+    };
+    match engine.dial(&target).await {
+        Ok(mut upstream) => {
+            stream
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await?;
+            tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = stream
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            Err(e)
+        }
+    }
+}
+
+async fn handle_http(
+    engine: Arc<Engine>,
+    mut stream: TcpStream,
+    inbound_tag: &str,
+    users: &[singbox_config::User],
+) -> Result<(), CoreError> {
+    // Read request head (until CRLFCRLF), bounded.
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let head_end = loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(msg("http inbound: empty request"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(msg("http inbound: head too large"));
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.lines();
+    let request_line = lines
+        .next()
+        .ok_or_else(|| msg("http inbound: no request line"))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let uri = parts.next().unwrap_or("");
+    if !users.is_empty() {
+        let ok = lines.any(|line| {
+            let Some((name, value)) = line.split_once(':') else {
+                return false;
+            };
+            if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
+                return false;
+            }
+            let Some(b64) = value.trim().strip_prefix("Basic ") else {
+                return false;
+            };
+            let decoded = base64_decode(b64.trim());
+            users
+                .iter()
+                .any(|u| decoded == format!("{}:{}", u.username, u.password).as_bytes())
+        });
+        if !ok {
+            stream
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            return Err(msg("http inbound: auth required"));
+        }
+    }
+    let (host, port, leftover) = if method.eq_ignore_ascii_case("CONNECT") {
+        let (h, p) = split_host_port(uri, 443);
+        (h, p, Vec::new())
+    } else {
+        // absolute-form: http://host[:port]/path -> origin-form rewrite
+        let rest = uri
+            .strip_prefix("http://")
+            .ok_or_else(|| msg("http inbound: expected absolute-form or CONNECT"))?;
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let (h, p) = split_host_port(authority, 80);
+        let mut rewritten = format!("{method} {path} HTTP/1.1\r\n");
+        for line in head.lines().skip(1) {
+            if line.to_ascii_lowercase().starts_with("proxy-") {
+                continue;
+            }
+            rewritten.push_str(line);
+            rewritten.push_str("\r\n");
+        }
+        rewritten.push_str("\r\n");
+        (h, p, rewritten.into_bytes())
+    };
+    let target = Target {
+        host,
+        port,
+        network: "tcp".into(),
+        inbound: inbound_tag.to_string(),
+    };
+    let mut upstream = engine.dial(&target).await?;
+    if method.eq_ignore_ascii_case("CONNECT") {
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+    } else {
+        upstream.write_all(&leftover).await?;
+    }
+    if buf.len() > head_end {
+        upstream.write_all(&buf[head_end..]).await?;
+    }
+    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+    Ok(())
+}
+
+fn split_host_port(s: &str, default_port: u16) -> (String, u16) {
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(default_port);
+            return (host.to_string(), port);
+        }
+    }
+    match s.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
+            (host.to_string(), port.parse().unwrap_or(default_port))
+        }
+        _ => (s.to_string(), default_port),
+    }
+}
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for c in s.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let Some(v) = TABLE.iter().position(|&t| t == c) else {
+            return Vec::new();
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}

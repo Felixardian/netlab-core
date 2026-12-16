@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/singbox-config", "crates/singbox-core"]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
