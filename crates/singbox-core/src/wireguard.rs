@@ -538,7 +538,9 @@ impl Stack {
         if packet.len() > self.mtu {
             return;
         }
-        let mut buf = vec![0u8; packet.len() + 64];
+        // boringtun encapsulate dst must hold a handshake initiation
+        // (148 bytes) as well as data overhead.
+        let mut buf = vec![0u8; (packet.len() + 64).max(2048)];
         let out = match self.peers[index].tunn.encapsulate(packet, &mut buf) {
             TunnResult::WriteToNetwork(data) => Some(data.to_vec()),
             _ => None, // queued pending handshake, or error: drop

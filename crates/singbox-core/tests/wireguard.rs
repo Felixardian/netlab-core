@@ -322,7 +322,7 @@ async fn spawn_peer(
             }
             iface.poll(now, &mut device, &mut sockets);
             while let Some(packet) = device.tx.pop_front() {
-                let mut out = vec![0u8; packet.len() + 64];
+                let mut out = vec![0u8; (packet.len() + 64).max(2048)];
                 if let TunnResult::WriteToNetwork(data) = tunn.encapsulate(&packet, &mut out) {
                     let mut data = data.to_vec();
                     if reserved != [0; 3] && data.len() > 3 {
