@@ -975,22 +975,27 @@ async fn shadowtls_v1_and_v3_detour_to_shadowsocks_chain() {
 #[ignore]
 async fn hysteria2_detour_over_shadowsocks_udp_relay() {
     require_udp();
-    eprintln!("detour test: start");
     let echo = echo_server().await;
+    // SS UDP and TCP share listen_port; ephemeral binds would
+    // diverge, so pin a free port.
+    let ss_port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let (_server, addrs) = start(&format!(
         r#"{{"inbounds":[
               {{"type":"hysteria2","tag":"hy2-in","listen":"127.0.0.1","listen_port":0,
                 "up_mbps":100,"down_mbps":100,
                 "users":[{{"name":"alice","password":"secret"}}],"tls":{}}},
-              {{"type":"shadowsocks","tag":"ss-in","listen":"127.0.0.1","listen_port":0,
+              {{"type":"shadowsocks","tag":"ss-in","listen":"127.0.0.1","listen_port":{ss_port},
                 "method":"aes-128-gcm","password":"ss-secret"}}],
             "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
         tls_inbound_json()
     ))
     .await;
-    eprintln!("detour test: server up");
     let hy2_port = addrs["hy2-in"].port();
-    let ss_port = addrs["ss-in"].port();
     let (_client, addrs) = start(&format!(
         r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
             "outbounds":[
@@ -1003,7 +1008,6 @@ async fn hysteria2_detour_over_shadowsocks_udp_relay() {
             "route":{{"final":"proxy"}}}}"#
     ))
     .await;
-    eprintln!("detour test: client up");
     let reply = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         socks5_echo(addrs["in"], echo, b"hello hy2 detour"),
