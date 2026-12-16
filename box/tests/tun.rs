@@ -352,9 +352,11 @@ async fn tun_platform_fields_error_listed_at_start() {
     }
     // udp_mapping is implemented (NAT session table), not an error.
     assert!(!text.contains("udp_mapping"), "{text}");
-    // start_inbounds refuses tun without a platform channel.
+    // Host-owned fields are named as such without a platform.
+    assert!(text.contains("host-owned"), "{text}");
+    // start_inbounds refuses tun without a host open_tun callback.
     let err = engine.start_inbounds().await.err().unwrap();
-    assert!(err.to_string().contains("platform packet channel"));
+    assert!(err.to_string().contains("open_tun"), "{err}");
 }
 
 #[test]

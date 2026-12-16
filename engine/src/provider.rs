@@ -47,7 +47,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SubscriptionInfo {
@@ -657,7 +656,7 @@ impl Engine {
                 let mut last_err = msg("provider host did not resolve");
                 let mut connected = None;
                 for ip in ips {
-                    match TcpStream::connect((ip, port)).await {
+                    match common::connect_tcp(std::net::SocketAddr::new(ip, port)).await {
                         Ok(s) => {
                             connected = Some(s);
                             break;

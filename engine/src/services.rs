@@ -57,7 +57,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
@@ -385,6 +385,7 @@ impl Engine {
             cache.store_mode(&canonical);
         }
         self.log(LogLevel::Info, format!("updated mode: {canonical}"));
+        self.fire_clash_mode_hook(&canonical);
     }
 
     pub(crate) fn cache_file(&self) -> Option<Arc<CacheFile>> {
@@ -753,7 +754,12 @@ impl Engine {
             )
             .await?;
         let ip = *ips.first().ok_or_else(|| msg("ntp: no server address"))?;
-        let socket = UdpSocket::bind(if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).await?;
+        let socket = common::bind_udp(
+            if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }
+                .parse()
+                .unwrap(),
+        )
+        .await?;
         socket.connect((ip, port)).await?;
         let sent = SystemTime::now();
         socket.send(&ntp_request(sent)).await?;

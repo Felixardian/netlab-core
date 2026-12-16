@@ -46,3 +46,33 @@ jobs:
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: cargo test -p sing-box-box --test services -- --ignored ntp_sync_real_udp
+      - name: JNI layer type-check (host, no NDK)
+        env:
+          RUSTFLAGS: "--cfg sbffi_jni_check"
+        run: cargo check -p sing-box-ffi
+  android-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "ndk;26.3.11579264"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/.cargo/registry
+            /home/runner/.cargo/git
+            /home/runner/work/sing-box-rust/sing-box-rust/target
+          key: cargo-android-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-android-
+      # ring's C code needs the NDK clang + bionic sysroot; check
+      # only (no linking), so no cargo-ndk needed.
+      - name: cargo check aarch64-linux-android (ffi + JNI)
+        env:
+          CC_aarch64_linux_android: ${{ env.ANDROID_NDK_HOME }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang
+          AR_aarch64_linux_android: ${{ env.ANDROID_NDK_HOME }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ env.ANDROID_NDK_HOME }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang
+        run: cargo check -p sing-box-ffi --target aarch64-linux-android

@@ -1,0 +1,1613 @@
+//! Host interface for the SBR client (official:
+//! `experimental/libbox` — `platform.go` `PlatformInterface`,
+//! `command_server.go` `CommandServer`, `command_client.go`
+//! `CommandClient`, `config.go` `CheckConfig`, `tun.go`
+//! `TunOptions`, `setup.go`; SBR branch `Felixardian/sing-box`
+//! adds `ui_*.go` provider/rule-set/module commands, of which the
+//! provider/rule-set runtime commands are covered here and the
+//! config-editing `ui_*` document transforms are not — see
+//! `ffi/README.md` for the full inventory).
+//!
+//! The Go kernel reaches the Android host through gomobile libbox;
+//! this crate is the Rust equivalent: a C-ABI surface (`sbffi_*`,
+//! header in `ffi/include/singbox_ffi.h`) plus a thin Android JNI
+//! layer (`src/jni.rs`, `#[cfg(target_os = "android")]` only).
+//! The SBR client keeps its Kotlin UI and swaps gomobile calls for
+//! JNI calls into the `.so` built from this crate.
+//!
+//! # Conventions (binding for hosts)
+//!
+//! - Strings in: NUL-terminated UTF-8 `const char*`, borrowed for
+//!   the duration of the call only. Invalid UTF-8 / NULL where a
+//!   value is required is an error, never a crash.
+//! - Strings out: `char**` out-parameters receive a heap string
+//!   owned by the caller, released with [`sbffi_free_string`]
+//!   (never `free()`). JSON payloads are UTF-8 JSON text.
+//! - Errors: functions return `0` on success, `1` on failure,
+//!   `2` on invalid argument. On failure, if the `err_out`
+//!   parameter is non-NULL it receives the message (same ownership
+//!   rule). No Rust panic crosses the boundary; panics are caught
+//!   and reported as errors.
+//! - Host callbacks ([`SbPlatformCallbacks`]): function pointers +
+//!   `user_data`, copied at service creation; the host keeps
+//!   `user_data` alive until `sbffi_service_destroy`. Callbacks may
+//!   run on kernel worker threads. They must not call back into
+//!   the same service synchronously (the service lock is held
+//!   during most calls; queue work to a host thread instead).
+//! - Buffer callbacks (`get_interfaces`, `find_connection_owner`):
+//!   snprintf-style — the host writes NUL-terminated UTF-8 JSON
+//!   into the supplied buffer and returns the byte count needed
+//!   including the NUL; the kernel retries once with a larger
+//!   buffer. Negative return = error/unavailable, `0` = no result
+//!   (owner lookup only).
+//! - One running service per process is the supported shape
+//!   (libbox registers one platform interface per process; the
+//!   socket protector registry is process-wide). Creating several
+//!   service objects is allowed, but only one should be started.
+//! - Lifecycle mirrors libbox `StartOrReloadService` /
+//!   `CloseService`: stop destroys the engine and its runtime
+//!   (listeners close, tasks abort); start builds a fresh engine
+//!   from the stored config. Selector state survives only via
+//!   `experimental.cache_file`, exactly like upstream.
+
+#![allow(clippy::missing_safety_doc)]
+
+#[cfg(any(target_os = "android", sbffi_jni_check))]
+mod jni;
+
+use adapter::{PacketChannel, TunPlatform};
+use common::{ConnectionOwner, CoreError, HostEnvironment, LogLevel};
+use engine::Engine;
+use option::TunOptions;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const SBFFI_OK: i32 = 0;
+pub const SBFFI_ERROR: i32 = 1;
+pub const SBFFI_INVALID: i32 = 2;
+
+/// ABI version of the `sbffi_*` surface; bump on breaking change.
+pub const SBFFI_ABI_VERSION: u32 = 1;
+
+type ProtectFn = unsafe extern "C" fn(user_data: *mut c_void, fd: i32) -> i32;
+type OpenTunFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    tag: *const c_char,
+    tun_options_json: *const c_char,
+    out_fd: *mut i32,
+) -> i32;
+type BufferFn = unsafe extern "C" fn(user_data: *mut c_void, buf: *mut c_char, cap: i32) -> i32;
+type WifiFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    ssid_buf: *mut c_char,
+    ssid_cap: i32,
+    bssid_buf: *mut c_char,
+    bssid_cap: i32,
+) -> i32;
+type OwnerFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    ip_protocol: i32,
+    source_address: *const c_char,
+    source_port: i32,
+    destination_address: *const c_char,
+    destination_port: i32,
+    buf: *mut c_char,
+    cap: i32,
+) -> i32;
+type NotifyFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    identifier: *const c_char,
+    type_name: *const c_char,
+    type_id: i32,
+    title: *const c_char,
+    body: *const c_char,
+    open_url: *const c_char,
+) -> i32;
+type CancelNotifyFn =
+    unsafe extern "C" fn(user_data: *mut c_void, identifier: *const c_char, type_id: i32) -> i32;
+type VoidFn = unsafe extern "C" fn(user_data: *mut c_void);
+type LogFn = unsafe extern "C" fn(user_data: *mut c_void, level: i32, message: *const c_char);
+type StringFn = unsafe extern "C" fn(user_data: *mut c_void, value: *const c_char);
+type SelectFn =
+    unsafe extern "C" fn(user_data: *mut c_void, group: *const c_char, member: *const c_char);
+
+/// Host platform callbacks (libbox `PlatformInterface` +
+/// `CommandClientHandler` push events). Any field may be NULL;
+/// features that need a missing callback fail explicitly (e.g. a
+/// tun inbound without `open_tun` errors at start, it is not
+/// silently skipped). The struct is copied at creation.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SbPlatformCallbacks {
+    pub user_data: *mut c_void,
+    /// `AutoDetectInterfaceControl`: protect an egress socket fd
+    /// (Android `VpnService.protect`). Called before connect/send.
+    pub protect_socket: Option<ProtectFn>,
+    /// `OpenTun`: create the tun interface from the full
+    /// `TunOptions` JSON (host applies auto_route/strict_route/
+    /// package filters/http_proxy/native DNS), return its fd in
+    /// `out_fd`. Ownership of the fd transfers to the kernel.
+    pub open_tun: Option<OpenTunFn>,
+    /// `GetInterfaces`: JSON array of
+    /// `{index,mtu,name,addresses[],flags,type,dns_server[],
+    /// dns_search_domain[],gateway[],metered}` (type: 0 wifi,
+    /// 1 cellular, 2 ethernet, 3 other — libbox InterfaceType*).
+    pub get_interfaces: Option<BufferFn>,
+    /// `ReadWIFIState`: fill ssid/bssid buffers; non-zero return =
+    /// unavailable (permission/state), treated as no wifi state.
+    pub read_wifi_state: Option<WifiFn>,
+    /// `FindConnectionOwner`: JSON
+    /// `{user_id,user_name,process_path,package_names[]}`.
+    pub find_connection_owner: Option<OwnerFn>,
+    /// `SendNotification` / `CancelNotification`.
+    pub send_notification: Option<NotifyFn>,
+    pub cancel_notification: Option<CancelNotifyFn>,
+    /// `ClearDNSCache` (host-side cache; kernel cache is cleared
+    /// by the kernel itself on clash-mode change).
+    pub clear_dns_cache: Option<VoidFn>,
+    /// `CommandClientHandler.WriteLogs` (one entry per call).
+    pub on_log: Option<LogFn>,
+    /// `CommandClientHandler.UpdateClashMode`.
+    pub on_clash_mode: Option<StringFn>,
+    /// Selector changed (narrowed `WriteGroups` push).
+    pub on_select: Option<SelectFn>,
+}
+
+impl Default for SbPlatformCallbacks {
+    fn default() -> Self {
+        SbPlatformCallbacks {
+            user_data: std::ptr::null_mut(),
+            protect_socket: None,
+            open_tun: None,
+            get_interfaces: None,
+            read_wifi_state: None,
+            find_connection_owner: None,
+            send_notification: None,
+            cancel_notification: None,
+            clear_dns_cache: None,
+            on_log: None,
+            on_clash_mode: None,
+            on_select: None,
+        }
+    }
+}
+
+// SAFETY: the host contract requires user_data + callbacks to be
+// callable from any kernel thread until service destruction.
+unsafe impl Send for SbPlatformCallbacks {}
+unsafe impl Sync for SbPlatformCallbacks {}
+
+fn cstr_to_string(ptr: *const c_char) -> Result<String, String> {
+    if ptr.is_null() {
+        return Err("null string argument".to_string());
+    }
+    // SAFETY: caller contract — NUL-terminated UTF-8.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map(|s| s.to_string())
+        .map_err(|_| "string argument is not valid UTF-8".to_string())
+}
+
+fn write_out(out: *mut *mut c_char, value: &str) {
+    if out.is_null() {
+        return;
+    }
+    let cleaned = value.replace('\0', " ");
+    if let Ok(cstring) = CString::new(cleaned) {
+        // SAFETY: out is a valid char** per caller contract.
+        unsafe { *out = cstring.into_raw() };
+    }
+}
+
+fn fail(err_out: *mut *mut c_char, code: i32, message: impl Into<String>) -> i32 {
+    write_out(err_out, &message.into());
+    code
+}
+
+/// Run `body`, converting panics into SBFFI_ERROR (no unwind
+/// across the C boundary).
+fn guard(err_out: *mut *mut c_char, body: impl FnOnce() -> i32) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(code) => code,
+        Err(_) => fail(err_out, SBFFI_ERROR, "internal panic in sing-box ffi"),
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Call a snprintf-style buffer callback, retrying once with the
+/// host-reported size. Ok(None) = host reported no result (0).
+fn call_buffer_callback(
+    user_data: *mut c_void,
+    call: impl Fn(*mut c_void, *mut c_char, i32) -> i32,
+) -> Result<Option<String>, String> {
+    let mut cap: i32 = 4096;
+    for _ in 0..2 {
+        let mut buf = vec![0u8; cap as usize];
+        let needed = call(user_data, buf.as_mut_ptr() as *mut c_char, cap);
+        if needed < 0 {
+            return Err("host callback reported an error".to_string());
+        }
+        if needed == 0 {
+            return Ok(None);
+        }
+        if needed <= cap {
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            return String::from_utf8(buf[..end].to_vec())
+                .map(Some)
+                .map_err(|_| "host callback returned invalid UTF-8".to_string());
+        }
+        cap = needed;
+    }
+    Err("host callback buffer size keeps growing".to_string())
+}
+
+struct ServiceInner {
+    config: String,
+    callbacks: SbPlatformCallbacks,
+    engine: Option<Arc<Engine>>,
+    runtime: Option<tokio::runtime::Runtime>,
+    tun_handles: HashMap<String, proto::inbound::tun::TunHandle>,
+    listen_addrs: HashMap<String, std::net::SocketAddr>,
+    started_at: Option<i64>,
+    host_environment: HostEnvironment,
+}
+
+/// Opaque service handle (libbox `CommandServer`).
+pub struct SbService {
+    inner: Mutex<ServiceInner>,
+}
+
+/// TunPlatform backed by the host `open_tun` callback: delivers the
+/// complete TunOptions as JSON (libbox `TunOptions` fields plus the
+/// raw sing-box fields the host may need) and wraps the returned
+/// fd as a packet channel.
+struct CallbackTunPlatform {
+    callbacks: SbPlatformCallbacks,
+}
+
+fn tun_options_json(tag: &str, options: &TunOptions) -> Value {
+    // libbox tun.go TunOptions mapping + full raw fields. Address /
+    // route lists stay CIDR strings; the host splits prefix/mask
+    // (RoutePrefix) itself.
+    let dns_mode = if options.dns_mode.is_empty() {
+        if options.auto_route {
+            "hijack"
+        } else {
+            "disabled"
+        }
+    } else {
+        options.dns_mode.as_str()
+    };
+    let effective_mtu = if options.mtu != 0 {
+        options.mtu
+    } else if cfg!(target_os = "android") {
+        9000
+    } else {
+        65535
+    };
+    let http_proxy = options
+        .platform
+        .as_ref()
+        .and_then(|p| p.http_proxy.as_ref());
+    json!({
+        "tag": tag,
+        "interface_name": options.interface_name,
+        "mtu": options.mtu,
+        "effective_mtu": effective_mtu,
+        "address": options.address,
+        "dns_mode": dns_mode,
+        "dns_address": options.dns_address,
+        "auto_route": options.auto_route,
+        "strict_route": options.strict_route,
+        "route_address": options.route_address,
+        "route_exclude_address": options.route_exclude_address,
+        "route_address_set": options.route_address_set,
+        "route_exclude_address_set": options.route_exclude_address_set,
+        "include_package": options.include_package,
+        "exclude_package": options.exclude_package,
+        "include_interface": options.include_interface,
+        "exclude_interface": options.exclude_interface,
+        "include_uid": options.include_uid,
+        "exclude_uid": options.exclude_uid,
+        "include_android_user": options.include_android_user,
+        "stack": options.stack,
+        "udp_timeout": options.udp_timeout,
+        "udp_mapping": options.udp_mapping,
+        "udp_filtering": options.udp_filtering,
+        "udp_nat_max": options.udp_nat_max,
+        "http_proxy_enabled": http_proxy.map(|p| p.enabled).unwrap_or(false),
+        "http_proxy_server": http_proxy.and_then(|p| p.server.clone()),
+        "http_proxy_server_port": http_proxy.and_then(|p| p.server_port),
+        "http_proxy_bypass_domain": http_proxy.map(|p| p.bypass_domain.clone()).unwrap_or_default(),
+        "http_proxy_match_domain": http_proxy.map(|p| p.match_domain.clone()).unwrap_or_default(),
+    })
+}
+
+impl TunPlatform for CallbackTunPlatform {
+    fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
+        let open_tun = self.callbacks.open_tun.ok_or_else(|| {
+            common::msg(format!(
+                "tun inbound {tag}: host did not register an open_tun callback \
+                 (libbox PlatformInterface.OpenTun); auto_route/strict_route/package \
+                 filters are host-owned and cannot be applied by the kernel alone"
+            ))
+        })?;
+        let tag_c = CString::new(tag).unwrap_or_default();
+        let options_c =
+            CString::new(tun_options_json(tag, options).to_string()).unwrap_or_default();
+        let mut fd: i32 = -1;
+        // SAFETY: host callback contract; strings live for the call.
+        let code = unsafe {
+            open_tun(
+                self.callbacks.user_data,
+                tag_c.as_ptr(),
+                options_c.as_ptr(),
+                &mut fd,
+            )
+        };
+        if code != 0 || fd < 0 {
+            return Err(common::msg(format!(
+                "tun inbound {tag}: host open_tun failed (code {code}, fd {fd})"
+            )));
+        }
+        Ok(proto::inbound::tun::packet_channel_from_fd(fd))
+    }
+}
+
+impl ServiceInner {
+    fn ensure_engine(&mut self) -> Result<Arc<Engine>, String> {
+        if let Some(engine) = &self.engine {
+            return Ok(engine.clone());
+        }
+        let options = option::parse(&self.config).map_err(|e| e.to_string())?;
+        let engine = Engine::new(options);
+        self.install_hooks(&engine);
+        engine.set_host_environment(self.host_environment.clone());
+        self.engine = Some(engine.clone());
+        Ok(engine)
+    }
+
+    fn install_hooks(&self, engine: &Arc<Engine>) {
+        let callbacks = self.callbacks;
+        if let Some(on_log) = callbacks.on_log {
+            let user_data = callbacks.user_data as usize;
+            engine
+                .logger()
+                .set_host_sink(Some(Arc::new(move |level, message| {
+                    if let Ok(cmessage) = CString::new(message.replace('\0', " ")) {
+                        // SAFETY: host contract (user_data outlives service).
+                        unsafe {
+                            on_log(user_data as *mut c_void, level as i32, cmessage.as_ptr())
+                        };
+                    }
+                })));
+        }
+        if let Some(on_clash_mode) = callbacks.on_clash_mode {
+            let user_data = callbacks.user_data as usize;
+            engine.set_clash_mode_hook(Some(Arc::new(move |mode| {
+                if let Ok(cmode) = CString::new(mode) {
+                    // SAFETY: host contract.
+                    unsafe { on_clash_mode(user_data as *mut c_void, cmode.as_ptr()) };
+                }
+            })));
+        }
+        if let Some(on_select) = callbacks.on_select {
+            let user_data = callbacks.user_data as usize;
+            engine.set_select_hook(Some(Arc::new(move |group, member| {
+                if let (Ok(cgroup), Ok(cmember)) = (CString::new(group), CString::new(member)) {
+                    // SAFETY: host contract.
+                    unsafe {
+                        on_select(user_data as *mut c_void, cgroup.as_ptr(), cmember.as_ptr())
+                    };
+                }
+            })));
+        }
+        if let Some(find_owner) = callbacks.find_connection_owner {
+            let user_data = callbacks.user_data as usize;
+            engine.set_owner_finder(Some(Arc::new(
+                move |ip_protocol, source, source_port, destination, destination_port| {
+                    let source_c = CString::new(source).ok()?;
+                    let destination_c = CString::new(destination).ok()?;
+                    let text = call_buffer_callback(user_data as *mut c_void, |user, buf, cap| {
+                        // SAFETY: host callback contract.
+                        unsafe {
+                            find_owner(
+                                user,
+                                ip_protocol,
+                                source_c.as_ptr(),
+                                source_port,
+                                destination_c.as_ptr(),
+                                destination_port,
+                                buf,
+                                cap,
+                            )
+                        }
+                    })
+                    .ok()??;
+                    let value: Value = serde_json::from_str(&text).ok()?;
+                    Some(ConnectionOwner {
+                        user_id: value["user_id"].as_i64().unwrap_or(-1) as i32,
+                        user_name: value["user_name"].as_str().unwrap_or_default().to_string(),
+                        process_path: value["process_path"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        package_names: value["package_names"]
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                },
+            )));
+        }
+    }
+
+    fn install_protector(&self) {
+        match self.callbacks.protect_socket {
+            Some(protect) => {
+                let user_data = self.callbacks.user_data as usize;
+                common::set_socket_protector(Some(Arc::new(move |fd| {
+                    // SAFETY: host callback contract.
+                    let code = unsafe { protect(user_data as *mut c_void, fd) };
+                    if code == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("host protect_socket failed for fd {fd} (code {code})"),
+                        ))
+                    }
+                })));
+            }
+            None => common::set_socket_protector(None),
+        }
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        if self.started_at.is_some() {
+            return Err("service is already started".to_string());
+        }
+        let engine = self.ensure_engine()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .thread_name("singbox-ffi")
+            .build()
+            .map_err(|e| format!("create runtime: {e}"))?;
+        self.install_protector();
+        self.refresh_platform_state_locked(&engine);
+        let platform = CallbackTunPlatform {
+            callbacks: self.callbacks,
+        };
+        let result = runtime.block_on(engine.start_with_platform(Some(&platform)));
+        match result {
+            Ok((addrs, tun_handles)) => {
+                self.listen_addrs = addrs;
+                self.tun_handles = tun_handles;
+                self.runtime = Some(runtime);
+                self.started_at = Some(unix_now());
+                Ok(())
+            }
+            Err(error) => {
+                common::set_socket_protector(None);
+                runtime.shutdown_timeout(Duration::from_secs(3));
+                // A failed start leaves a half-started engine;
+                // drop it so the next start is clean (libbox
+                // StartOrReloadService builds a new instance).
+                self.engine = None;
+                Err(error.to_string())
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            let handles: Vec<_> = self.tun_handles.drain().map(|(_, handle)| handle).collect();
+            if !handles.is_empty() {
+                runtime.block_on(async move {
+                    for handle in handles {
+                        handle.shutdown().await;
+                    }
+                });
+            }
+            runtime.shutdown_timeout(Duration::from_secs(3));
+        } else {
+            self.tun_handles.clear();
+        }
+        common::set_socket_protector(None);
+        self.listen_addrs.clear();
+        self.started_at = None;
+        // CloseService destroys the instance; selections persist
+        // only through cache_file (upstream behavior).
+        self.engine = None;
+    }
+
+    /// Pull wifi state + interface list from the host into the
+    /// engine host environment (libbox ReadWIFIState /
+    /// GetInterfaces; upstream monitors push instead — the host
+    /// calls sbffi_refresh_platform_state on network change, or
+    /// sbffi_update_default_interface for the monitor event).
+    fn refresh_platform_state_locked(&mut self, engine: &Arc<Engine>) {
+        let mut env = self.host_environment.clone();
+        if let Some(read_wifi) = self.callbacks.read_wifi_state {
+            let mut ssid = vec![0u8; 256];
+            let mut bssid = vec![0u8; 256];
+            // SAFETY: host callback contract.
+            let code = unsafe {
+                read_wifi(
+                    self.callbacks.user_data,
+                    ssid.as_mut_ptr() as *mut c_char,
+                    ssid.len() as i32,
+                    bssid.as_mut_ptr() as *mut c_char,
+                    bssid.len() as i32,
+                )
+            };
+            if code == 0 {
+                let read = |buf: &[u8]| {
+                    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+                    String::from_utf8_lossy(&buf[..end]).to_string()
+                };
+                let ssid = read(&ssid);
+                let bssid = read(&bssid);
+                env.wifi_ssid = if ssid.is_empty() { None } else { Some(ssid) };
+                env.wifi_bssid = if bssid.is_empty() { None } else { Some(bssid) };
+            }
+        }
+        if let Some(get_interfaces) = self.callbacks.get_interfaces {
+            if let Ok(Some(text)) =
+                call_buffer_callback(self.callbacks.user_data, |user, buf, cap| {
+                    // SAFETY: host callback contract.
+                    unsafe { get_interfaces(user, buf, cap) }
+                })
+            {
+                if let Ok(Value::Array(interfaces)) = serde_json::from_str::<Value>(&text) {
+                    let mut addresses = Vec::new();
+                    for interface in &interfaces {
+                        if let Some(items) = interface["addresses"].as_array() {
+                            for item in items {
+                                if let Some(text) = item.as_str() {
+                                    let ip_text = text.split('/').next().unwrap_or(text);
+                                    if let Ok(ip) = ip_text.parse() {
+                                        addresses.push(ip);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !addresses.is_empty() {
+                        env.interface_addresses = addresses;
+                    }
+                }
+            }
+        }
+        self.host_environment = env.clone();
+        engine.set_host_environment(env);
+    }
+}
+
+fn service_ref<'a>(service: *mut SbService) -> Result<&'a SbService, String> {
+    if service.is_null() {
+        return Err("null service handle".to_string());
+    }
+    // SAFETY: handle from sbffi_service_create, not yet destroyed.
+    Ok(unsafe { &*service })
+}
+
+fn with_service(
+    service: *mut SbService,
+    err_out: *mut *mut c_char,
+    body: impl FnOnce(&mut ServiceInner) -> Result<Option<String>, String>,
+    out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let service = match service_ref(service) {
+            Ok(service) => service,
+            Err(message) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        let mut inner = service.inner.lock().unwrap();
+        match body(&mut inner) {
+            Ok(Some(text)) => {
+                write_out(out, &text);
+                SBFFI_OK
+            }
+            Ok(None) => SBFFI_OK,
+            Err(message) => fail(err_out, SBFFI_ERROR, message),
+        }
+    })
+}
+
+/// Kernel version string (static, do not free).
+#[no_mangle]
+pub extern "C" fn sbffi_version() -> *const c_char {
+    static VERSION: &[u8] = b"sing-box-rust 0.1.0\0";
+    VERSION.as_ptr() as *const c_char
+}
+
+#[no_mangle]
+pub extern "C" fn sbffi_abi_version() -> u32 {
+    SBFFI_ABI_VERSION
+}
+
+/// Free a string returned through an out-parameter.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        // SAFETY: ptr came from write_out (CString::into_raw).
+        drop(unsafe { CString::from_raw(ptr) });
+    }
+}
+
+/// libbox `CheckConfig`: parse + strict validation only, no
+/// instance is created.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_check_config(
+    config: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || match cstr_to_string(config) {
+        Ok(config) => match option::parse(&config) {
+            Ok(_) => SBFFI_OK,
+            Err(error) => fail(err_out, SBFFI_ERROR, error.to_string()),
+        },
+        Err(message) => fail(err_out, SBFFI_INVALID, message),
+    })
+}
+
+/// libbox `FormatConfig`: pretty-printed JSON. Deviation:
+/// upstream re-marshals through the option structs (normalizing
+/// field order/defaults); this only reformats the document.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_format_config(
+    config: *const c_char,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let config = match cstr_to_string(config) {
+            Ok(config) => config,
+            Err(message) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        if let Err(error) = option::parse(&config) {
+            return fail(err_out, SBFFI_ERROR, error.to_string());
+        }
+        match serde_json::from_str::<Value>(&config)
+            .and_then(|value| serde_json::to_string_pretty(&value))
+        {
+            Ok(text) => {
+                write_out(out, &text);
+                SBFFI_OK
+            }
+            Err(error) => fail(err_out, SBFFI_ERROR, error.to_string()),
+        }
+    })
+}
+
+/// libbox `HasTunInbound`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_has_tun_inbound(
+    config: *const c_char,
+    out_has_tun: *mut i32,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let config = match cstr_to_string(config) {
+            Ok(config) => config,
+            Err(message) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        match option::parse(&config) {
+            Ok(options) => {
+                if !out_has_tun.is_null() {
+                    let has = options
+                        .inbounds
+                        .iter()
+                        .any(|i| matches!(i.kind, option::InboundKind::Tun(_)));
+                    // SAFETY: caller-provided out pointer.
+                    unsafe { *out_has_tun = i32::from(has) };
+                }
+                SBFFI_OK
+            }
+            Err(error) => fail(err_out, SBFFI_ERROR, error.to_string()),
+        }
+    })
+}
+
+/// Create a service from config JSON (libbox `NewCommandServer`
+/// plus config). `callbacks` may be NULL (no platform). The
+/// config is validated now; the engine starts on
+/// `sbffi_service_start`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_create(
+    config: *const c_char,
+    callbacks: *const SbPlatformCallbacks,
+    err_out: *mut *mut c_char,
+) -> *mut SbService {
+    let mut result: *mut SbService = std::ptr::null_mut();
+    guard(err_out, || {
+        let config = match cstr_to_string(config) {
+            Ok(config) => config,
+            Err(message) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        if let Err(error) = option::parse(&config) {
+            return fail(err_out, SBFFI_ERROR, error.to_string());
+        }
+        let callbacks = if callbacks.is_null() {
+            SbPlatformCallbacks::default()
+        } else {
+            // SAFETY: caller contract; struct is copied.
+            unsafe { *callbacks }
+        };
+        result = Box::into_raw(Box::new(SbService {
+            inner: Mutex::new(ServiceInner {
+                config,
+                callbacks,
+                engine: None,
+                runtime: None,
+                tun_handles: HashMap::new(),
+                listen_addrs: HashMap::new(),
+                started_at: None,
+                host_environment: HostEnvironment::default(),
+            }),
+        }));
+        SBFFI_OK
+    });
+    result
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_start(
+    service: *mut SbService,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| inner.start().map(|_| None),
+        std::ptr::null_mut(),
+    )
+}
+
+/// libbox `CloseService`. Idempotent.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_stop(
+    service: *mut SbService,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            inner.stop();
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// libbox `StartOrReloadService`: replace the config and restart
+/// with the same platform callbacks. On failure the service is
+/// left stopped with the new config stored.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_reload(
+    service: *mut SbService,
+    config: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let config = match cstr_to_string(config) {
+        Ok(config) => config,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    if let Err(error) = option::parse(&config) {
+        return fail(err_out, SBFFI_ERROR, error.to_string());
+    }
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            inner.stop();
+            inner.config = config;
+            inner.start().map(|_| None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// Destroy the service (stops it first). NULL is a no-op.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_destroy(service: *mut SbService) {
+    if service.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: handle from sbffi_service_create, destroyed once.
+        let service = unsafe { Box::from_raw(service) };
+        service.inner.lock().unwrap().stop();
+    }));
+}
+
+/// Unix seconds when the service started, 0 when stopped
+/// (libbox `CommandClient.GetStartedAt`).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_started_at(
+    service: *mut SbService,
+    out_started_at: *mut i64,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            if !out_started_at.is_null() {
+                // SAFETY: caller-provided out pointer.
+                unsafe { *out_started_at = inner.started_at.unwrap_or(0) };
+            }
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// libbox `CommandClient.SelectOutbound`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_select_outbound(
+    service: *mut SbService,
+    group: *const c_char,
+    member: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let (group, member) = match (cstr_to_string(group), cstr_to_string(member)) {
+        (Ok(group), Ok(member)) => (group, member),
+        (Err(message), _) | (_, Err(message)) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            engine
+                .select(&group, &member)
+                .map(|_| None)
+                .map_err(|e| e.to_string())
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// libbox `CommandClient.URLTest`: blocking probe of one urltest
+/// group; JSON object member -> delay ms (reachable only).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_urltest(
+    service: *mut SbService,
+    group: *const c_char,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let group = match cstr_to_string(group) {
+        Ok(group) => group,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let runtime = inner
+                .runtime
+                .as_ref()
+                .ok_or_else(|| "service is not started".to_string())?;
+            let delays = runtime
+                .block_on(engine.urltest_check(&group))
+                .map_err(|e| e.to_string())?;
+            Ok(Some(json!(delays).to_string()))
+        },
+        out_json,
+    )
+}
+
+/// libbox `CommandClient.SetClashMode`. Unknown modes error
+/// explicitly here (the clashmode manager itself no-ops).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_set_clash_mode(
+    service: *mut SbService,
+    mode: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let mode = match cstr_to_string(mode) {
+        Ok(mode) => mode,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            if !engine
+                .clash_mode_list()
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&mode))
+            {
+                return Err(format!(
+                    "unknown clash mode: {mode} (available: {})",
+                    engine.clash_mode_list().join(", ")
+                ));
+            }
+            engine.set_clash_mode(&mode);
+            // Clash-mode change clears the kernel DNS cache
+            // upstream; mirror to the host cache too.
+            if let Some(clear) = inner.callbacks.clear_dns_cache {
+                // SAFETY: host callback contract.
+                unsafe { clear(inner.callbacks.user_data) };
+            }
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// JSON `{mode, mode_list}` (libbox `InitializeClashMode`).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_clash_mode(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            Ok(Some(
+                json!({
+                    "mode": engine.clash_mode(),
+                    "mode_list": engine.clash_mode_list(),
+                })
+                .to_string(),
+            ))
+        },
+        out_json,
+    )
+}
+
+/// JSON array of groups (libbox `CommandGroup`):
+/// `[{tag,type,selected,members:[{tag,delay_ms}]}]`,
+/// `delay_ms` is null when unknown/unreachable.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_groups(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let groups: Vec<Value> = engine
+                .groups_info()
+                .iter()
+                .map(|group| {
+                    json!({
+                        "tag": group.tag,
+                        "type": group.group_type,
+                        "selected": group.selected,
+                        "members": group.members.iter().map(|member| json!({
+                            "tag": member,
+                            "delay_ms": group.delays.get(member),
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            Ok(Some(Value::Array(groups).to_string()))
+        },
+        out_json,
+    )
+}
+
+/// JSON array `[{tag,type}]` incl. provider nodes and endpoints
+/// (libbox `CommandOutbounds`).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_outbounds(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let outbounds: Vec<Value> = engine
+                .outbounds_info()
+                .iter()
+                .map(|o| json!({"tag": o.tag, "type": o.outbound_type}))
+                .collect();
+            Ok(Some(Value::Array(outbounds).to_string()))
+        },
+        out_json,
+    )
+}
+
+/// JSON array of providers with nodes/subscription (SBR
+/// `ui_providers.go` runtime state).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_providers(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let providers: Vec<Value> = engine
+                .providers_info()
+                .iter()
+                .map(|provider| {
+                    json!({
+                        "tag": provider.tag,
+                        "type": provider.provider_type,
+                        "nodes": provider.nodes,
+                        "updated_at": provider.updated_at_unix,
+                        "subscription": provider.subscription.map(|info| json!({
+                            "upload": info.upload,
+                            "download": info.download,
+                            "total": info.total,
+                            "expire": info.expire,
+                        })),
+                    })
+                })
+                .collect();
+            Ok(Some(Value::Array(providers).to_string()))
+        },
+        out_json,
+    )
+}
+
+/// Refresh one provider now (blocking; failure keeps old nodes).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_refresh_provider(
+    service: *mut SbService,
+    tag: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let tag = match cstr_to_string(tag) {
+        Ok(tag) => tag,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let runtime = inner
+                .runtime
+                .as_ref()
+                .ok_or_else(|| "service is not started".to_string())?;
+            runtime
+                .block_on(engine.refresh_provider(&tag))
+                .map(|_| None)
+                .map_err(|e| e.to_string())
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// Provider health check (blocking); JSON member -> delay ms.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_provider_health_check(
+    service: *mut SbService,
+    tag: *const c_char,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let tag = match cstr_to_string(tag) {
+        Ok(tag) => tag,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let runtime = inner
+                .runtime
+                .as_ref()
+                .ok_or_else(|| "service is not started".to_string())?;
+            let delays = runtime
+                .block_on(engine.provider_health_check(&tag))
+                .map_err(|e| e.to_string())?;
+            Ok(Some(json!(delays).to_string()))
+        },
+        out_json,
+    )
+}
+
+/// JSON array of rule-sets with load state (SBR
+/// `ui_rule_set.go` runtime state).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_rule_sets(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let rule_sets: Vec<Value> = engine
+                .rule_sets_info()
+                .iter()
+                .map(|set| {
+                    json!({
+                        "tag": set.tag,
+                        "type": set.rule_set_type,
+                        "loaded": set.loaded,
+                        "rule_count": set.rule_count,
+                        "updated_at": set.updated_at_unix,
+                    })
+                })
+                .collect();
+            Ok(Some(Value::Array(rule_sets).to_string()))
+        },
+        out_json,
+    )
+}
+
+/// Refresh one remote rule-set now (blocking).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_refresh_rule_set(
+    service: *mut SbService,
+    tag: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let tag = match cstr_to_string(tag) {
+        Ok(tag) => tag,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let runtime = inner
+                .runtime
+                .as_ref()
+                .ok_or_else(|| "service is not started".to_string())?;
+            runtime
+                .block_on(engine.refresh_rule_set(&tag))
+                .map(|_| None)
+                .map_err(|e| e.to_string())
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// JSON array of tracked connections (libbox
+/// `CommandConnections`).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_connections(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let connections: Vec<Value> = engine
+                .connections_info()
+                .iter()
+                .map(|conn| {
+                    json!({
+                        "id": conn.id,
+                        "inbound": conn.inbound,
+                        "network": conn.network,
+                        "host": conn.host,
+                        "destination_port": conn.destination_port,
+                        "source": conn.source,
+                        "outbound": conn.outbound,
+                        "start": conn.start_unix,
+                        "upload": conn.upload,
+                        "download": conn.download,
+                    })
+                })
+                .collect();
+            Ok(Some(Value::Array(connections).to_string()))
+        },
+        out_json,
+    )
+}
+
+/// libbox `CommandClient.CloseConnection`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_close_connection(
+    service: *mut SbService,
+    id: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let id = match cstr_to_string(id) {
+        Ok(id) => id,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            if engine.close_connection(&id) {
+                Ok(None)
+            } else {
+                Err(format!("connection not found: {id}"))
+            }
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// libbox `CommandClient.CloseConnections`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_close_connections(
+    service: *mut SbService,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            engine.close_all_connections();
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// Status snapshot JSON (libbox `CommandStatus` +
+/// `GetStartedAt`): started_at, clash mode, traffic totals,
+/// connection/udp-session counts, inbound listen addresses,
+/// NTP state.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_status(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let (traffic_up, traffic_down) = engine.traffic_totals();
+            let ntp = engine.ntp_status();
+            let listen: HashMap<String, String> = inner
+                .listen_addrs
+                .iter()
+                .map(|(tag, addr)| (tag.clone(), addr.to_string()))
+                .collect();
+            Ok(Some(
+                json!({
+                    "started_at": inner.started_at,
+                    "clash_mode": engine.clash_mode(),
+                    "clash_mode_list": engine.clash_mode_list(),
+                    "traffic_up": traffic_up,
+                    "traffic_down": traffic_down,
+                    "connections": engine.connections_info().len(),
+                    "udp_sessions": engine.udp_session_count(),
+                    "inbounds": engine.inbounds_info().iter()
+                        .map(|i| json!({"tag": i.tag, "type": i.outbound_type}))
+                        .collect::<Vec<_>>(),
+                    "listen": listen,
+                    "tun_inbounds": inner.tun_handles.keys().collect::<Vec<_>>(),
+                    "ntp": {
+                        "server": ntp.server,
+                        "last_sync": ntp.last_sync_unix,
+                        "offset_ms": ntp.offset_ms,
+                        "last_error": ntp.last_error,
+                    },
+                })
+                .to_string(),
+            ))
+        },
+        out_json,
+    )
+}
+
+/// libbox `CommandServer.WriteMessage`: inject a host log line
+/// (level: 0 panic .. 6 trace, `log/level.go`).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_write_log(
+    service: *mut SbService,
+    level: i32,
+    message: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let message = match cstr_to_string(message) {
+        Ok(message) => message,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    let level = match level {
+        0 => LogLevel::Panic,
+        1 => LogLevel::Fatal,
+        2 => LogLevel::Error,
+        3 => LogLevel::Warn,
+        4 => LogLevel::Info,
+        5 => LogLevel::Debug,
+        6 => LogLevel::Trace,
+        _ => {
+            return fail(
+                err_out,
+                SBFFI_INVALID,
+                format!("unknown log level: {level}"),
+            )
+        }
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            engine.logger().log(level, message);
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// libbox `CommandClient.ClearLogs`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_clear_logs(
+    service: *mut SbService,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            engine.logger().clear();
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// Push host environment values as JSON (any subset):
+/// `{network_type, network_is_expensive, network_is_constrained,
+/// wifi_ssid, wifi_bssid, process_name, process_path,
+/// package_name, user, user_id, interface_addresses[]}`.
+/// Null clears a field. Feeds route/DNS platform conditions.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_update_host_environment(
+    service: *mut SbService,
+    environment_json: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let text = match cstr_to_string(environment_json) {
+        Ok(text) => text,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let value: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("invalid host environment JSON: {e}"))?;
+            let obj = value
+                .as_object()
+                .ok_or_else(|| "host environment must be a JSON object".to_string())?;
+            let mut env = inner.host_environment.clone();
+            let mut problems = Vec::new();
+            for (key, field) in obj {
+                let mut text_field = |target: &mut Option<String>| match field {
+                    Value::Null => *target = None,
+                    Value::String(s) => *target = Some(s.clone()),
+                    _ => problems.push(format!("{key} must be a string or null")),
+                };
+                match key.as_str() {
+                    "network_type" => text_field(&mut env.network_type),
+                    "wifi_ssid" => text_field(&mut env.wifi_ssid),
+                    "wifi_bssid" => text_field(&mut env.wifi_bssid),
+                    "process_name" => text_field(&mut env.process_name),
+                    "process_path" => text_field(&mut env.process_path),
+                    "package_name" => text_field(&mut env.package_name),
+                    "user" => text_field(&mut env.user),
+                    "network_is_expensive" => {
+                        env.network_is_expensive = field.as_bool();
+                    }
+                    "network_is_constrained" => {
+                        env.network_is_constrained = field.as_bool();
+                    }
+                    "user_id" => {
+                        env.user_id = field.as_i64().map(|v| v as i32);
+                    }
+                    "interface_addresses" => match field.as_array() {
+                        Some(items) => {
+                            let mut addresses = Vec::new();
+                            for item in items {
+                                match item.as_str().and_then(|s| s.parse().ok()) {
+                                    Some(ip) => addresses.push(ip),
+                                    None => {
+                                        problems.push(format!("invalid interface address: {item}"))
+                                    }
+                                }
+                            }
+                            env.interface_addresses = addresses;
+                        }
+                        None => problems.push("interface_addresses must be an array".to_string()),
+                    },
+                    other => problems.push(format!("unknown host environment field: {other}")),
+                }
+            }
+            if !problems.is_empty() {
+                return Err(problems.join("; "));
+            }
+            inner.host_environment = env.clone();
+            if let Some(engine) = &inner.engine {
+                engine.set_host_environment(env);
+            }
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// Re-pull wifi state + interfaces from host callbacks
+/// (call on network change; libbox monitors push the same data).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_refresh_platform_state(
+    service: *mut SbService,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            inner.refresh_platform_state_locked(&engine);
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// Default-interface monitor event (libbox
+/// `InterfaceUpdateListener.UpdateDefaultInterface`):
+/// interface_type 0 wifi / 1 cellular / 2 ethernet / 3 other.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_update_default_interface(
+    service: *mut SbService,
+    interface_name: *const c_char,
+    interface_index: i32,
+    interface_type: i32,
+    is_expensive: i32,
+    is_constrained: i32,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let _name = match cstr_to_string(interface_name) {
+        Ok(name) => name,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    let _ = interface_index;
+    let network_type = match interface_type {
+        0 => "wifi",
+        1 => "cellular",
+        2 => "ethernet",
+        3 => "other",
+        _ => {
+            return fail(
+                err_out,
+                SBFFI_INVALID,
+                format!("unknown interface type: {interface_type}"),
+            )
+        }
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            inner.host_environment.network_type = Some(network_type.to_string());
+            inner.host_environment.network_is_expensive = Some(is_expensive != 0);
+            inner.host_environment.network_is_constrained = Some(is_constrained != 0);
+            let env = inner.host_environment.clone();
+            if let Some(engine) = &inner.engine {
+                engine.set_host_environment(env);
+            }
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// Ask the host to show a notification (libbox
+/// `PlatformInterface.SendNotification` passthrough; errors
+/// explicitly when the host registered no callback).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_send_notification(
+    service: *mut SbService,
+    identifier: *const c_char,
+    type_name: *const c_char,
+    type_id: i32,
+    title: *const c_char,
+    body: *const c_char,
+    open_url: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let fields = [identifier, type_name, title, body, open_url]
+        .iter()
+        .map(|ptr| {
+            if ptr.is_null() {
+                Ok(String::new())
+            } else {
+                cstr_to_string(*ptr)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>();
+    let fields = match fields {
+        Ok(fields) => fields,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let send = inner
+                .callbacks
+                .send_notification
+                .ok_or_else(|| "host did not register a send_notification callback".to_string())?;
+            let cfields: Vec<CString> = fields
+                .iter()
+                .map(|f| CString::new(f.replace('\0', " ")).unwrap_or_default())
+                .collect();
+            // SAFETY: host callback contract.
+            let code = unsafe {
+                send(
+                    inner.callbacks.user_data,
+                    cfields[0].as_ptr(),
+                    cfields[1].as_ptr(),
+                    type_id,
+                    cfields[2].as_ptr(),
+                    cfields[3].as_ptr(),
+                    cfields[4].as_ptr(),
+                )
+            };
+            if code == 0 {
+                Ok(None)
+            } else {
+                Err(format!("host send_notification failed (code {code})"))
+            }
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// Explicit stub for libbox surface not ported yet: always fails
+/// naming the feature, so hosts get an error instead of a silent
+/// no-op (see ffi/README.md inventory).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_unimplemented(
+    feature: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let feature = cstr_to_string(feature).unwrap_or_else(|_| "<unknown>".to_string());
+    fail(
+        err_out,
+        SBFFI_ERROR,
+        format!("libbox feature not implemented in sing-box-rust ffi: {feature}"),
+    )
+}

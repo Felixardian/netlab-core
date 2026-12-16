@@ -1,0 +1,124 @@
+# ffi — SBR host interface (libbox equivalent)
+
+C-ABI (`sbffi_*`, see `include/singbox_ffi.h`) + Android JNI thin
+layer (`src/jni.rs`, `#[cfg(target_os = "android")]`, `jni` crate).
+Builds `cdylib` (`.so`) + `staticlib` + `rlib` (tests).
+
+Reference: official `SagerNet/sing-box` `experimental/libbox/`
+(`platform.go`, `command_server.go`, `command_client.go`,
+`command_types.go`, `config.go`, `tun.go`, `service.go`,
+`setup.go`, `neighbor.go`) and the SBR branch
+`Felixardian/sing-box` (same files plus `ui_*.go` extensions).
+Note the official reference checkout is the `testing` branch,
+newer than the SBR base; SBR-only surface is marked below.
+
+## Inventory: implemented
+
+| libbox surface | ffi equivalent |
+| --- | --- |
+| `CheckConfig` / `ParseConfig` | `sbffi_check_config` |
+| `FormatConfig` | `sbffi_format_config` (reformat only, see deviations) |
+| `HasTunInbound` | `sbffi_has_tun_inbound` |
+| `NewCommandServer` + `StartOrReloadService` | `sbffi_service_create` + `sbffi_service_start` / `sbffi_service_reload` |
+| `CloseService` | `sbffi_service_stop` (idempotent) |
+| `CommandClient.SelectOutbound` | `sbffi_select_outbound` (+ `on_select` push) |
+| `CommandClient.URLTest` | `sbffi_urltest` (blocking, delay JSON) |
+| `CommandClient.SetClashMode`, `InitializeClashMode`/`UpdateClashMode` | `sbffi_set_clash_mode`, `sbffi_clash_mode`, `on_clash_mode` push |
+| `CommandGroup` / `CommandOutbounds` | `sbffi_groups` / `sbffi_outbounds` (JSON) |
+| `CommandConnections`, `CloseConnection(s)` | `sbffi_connections`, `sbffi_close_connection(s)` |
+| `CommandStatus`, `GetStartedAt` | `sbffi_status`, `sbffi_service_started_at` |
+| `CommandLog`, `WriteMessage`, `ClearLogs` | `on_log` push, `sbffi_write_log`, `sbffi_clear_logs` |
+| `PlatformInterface.AutoDetectInterfaceControl` | `protect_socket` callback, wired into every egress dial (TCP pre-connect, UDP pre-send; direct/server/DNS/provider/NTP/QUIC/WireGuard) |
+| `PlatformInterface.OpenTun` + `TunOptions` | `open_tun` callback: full options JSON (address, mtu/effective_mtu, dns_mode/address, auto_route, strict_route, route/exclude address, include/exclude package, http_proxy, stack, udp_*), host returns fd |
+| `PlatformInterface.GetInterfaces` / `NetworkInterface` | `get_interfaces` callback (JSON), addresses feed interface conditions |
+| `PlatformInterface.ReadWIFIState` / `WIFIState` | `read_wifi_state` callback → wifi_ssid/bssid conditions |
+| `PlatformInterface.FindConnectionOwner` / `ConnectionOwner` | `find_connection_owner` callback, per-flow cached, fills process/package/user for route conditions |
+| `InterfaceUpdateListener.UpdateDefaultInterface` | `sbffi_update_default_interface` (host pushes) |
+| `PlatformInterface.SendNotification`/`CancelNotification` | callbacks + `sbffi_send_notification` passthrough |
+| `PlatformInterface.ClearDNSCache` | callback, fired on clash-mode change |
+| `Version()` | `sbffi_version` / `sbffi_abi_version` |
+| SBR `ui_providers.go` runtime state | `sbffi_providers`, `sbffi_refresh_provider`, `sbffi_provider_health_check` |
+| SBR `ui_rule_set.go` runtime state | `sbffi_rule_sets`, `sbffi_refresh_rule_set` |
+
+Tun platform fields: host-owned fields (`auto_route`,
+`strict_route`, `route_address`, `route_exclude_address`,
+`include/exclude_package`, platform `http_proxy`,
+`dns_mode=native`) are delivered to `open_tun` and applied by the
+host (Android `VpnService.Builder`), matching libbox. Without an
+`open_tun` callback, starting such a tun errors naming them.
+Kernel-unimplemented fields (`auto_redirect` + marks/nfqueue,
+iproute2 indices, netns, multi_queue, exclude_mptcp,
+loopback_address, `route_address_set`/`route_exclude_address_set`,
+include/exclude interface/uid/android_user/mac, stack
+system/gvisor/mixed) error at start listing all of them, host or
+not.
+
+## Inventory: not ported (explicit, never silent)
+
+Calling `sbffi_unimplemented("<feature>")` returns an error naming
+the feature; the following libbox surface has no ffi equivalent
+yet and must not be assumed:
+
+- Command transport itself: gRPC `CommandServer` socket /
+  `CommandClient.Connect[WithFD]` / standalone client — replaced
+  by direct in-process C-ABI/JNI calls (SBR is same-process).
+- `Setup`/`SetupOptions` (base/working/temp paths, OOM killer,
+  power report, command-server secret/port), `SetLocale`,
+  crash/OOM/power reports (`log.go`, `report.go`, `oom_report.go`,
+  `power_report.go`), `TriggerGoCrash/NativeCrash/OOMReport`.
+- System proxy (`Get/SetSystemProxyStatus/Enabled`), deprecated
+  notes, group expand persistence, API version negotiation.
+- Network quality test, STUN test (`networkquality.go`, `stun.go`).
+- Tailscale status/ping/SSH/taildrop, USB/IP, OpenConnect/OpenVPN/
+  IKEv2 status+auth (their endpoint types are themselves
+  unimplemented in the kernel and error at config/start).
+- `PlatformInterface` remainder: `LocalDNSTransport` (local DNS
+  server uses the system resolver path, not a host transport),
+  default-interface monitor start/stop + `RegisterMyInterface`
+  (host pushes via `sbffi_update_default_interface` /
+  `sbffi_refresh_platform_state` instead), neighbor monitor
+  (`NeighborEntry` subscription), shell sessions / SFTP / system
+  SSH host key / `LookupUser` / `TailscaleHostname`, bridge
+  sessions, auto-redirect sessions, `UnderNetworkExtension` /
+  `UnderAppStore` / `IncludeAllNetworks` (iOS concepts),
+  `AvailablePort`, `RandomHex`, profile import / remote profile,
+  HTTP client factory (`NewHTTPClient`), `Pause`/`Wake`/
+  `RecordScreenState`/`ResetNetwork`/`NeedWIFIState`/
+  `NeedFindProcess` (host drives refresh explicitly).
+- SBR `ui_*.go` config-editing transforms (nodes/modules/MitM CA/
+  capture/LAN/WARP document editing): these are pure config
+  document functions in the Go kernel; the Rust kernel does not
+  port them in this increment. Provider/rule-set *runtime*
+  commands above are covered; module/MitM runtime is itself not
+  yet ported in the kernel.
+
+## Deviations
+
+- `FormatConfig` reformats JSON; upstream re-marshals through
+  option structs (normalizes defaults/field order).
+- `SetClashMode` with an unknown mode errors; the clashmode
+  manager itself no-ops.
+- Status/group/connection data is pull-based JSON snapshots plus
+  log/mode/select pushes; upstream streams `StatusMessage` /
+  `WriteGroups` / connection events on an interval.
+- Wifi/interface state is pulled at start and on
+  `sbffi_refresh_platform_state`; upstream runs platform monitors.
+- One started service per process (process-wide socket protector,
+  like libbox's single platform interface).
+- Stop destroys engine+runtime; restart rebuilds from config
+  (selector state only via `cache_file`), matching
+  `CloseService`/`StartOrReloadService` instance semantics.
+- JNI callback interface is defined by this crate
+  (`com.sbr.box.core.PlatformCallbacks`, see `src/jni.rs`); the
+  SBR client implements it in Kotlin. This increment does not
+  modify the SBR client.
+
+## Android build
+
+CI type-checks `aarch64-linux-android` with an NDK (ring's C
+code needs the NDK clang/sysroot; a plain `cargo check --target`
+without NDK fails in ring's build script, not in this crate).
+Host CI also type-checks the JNI layer without an NDK via
+`RUSTFLAGS="--cfg sbffi_jni_check" cargo check -p sing-box-ffi`.
+Producing the shipped `.so` (cargo-ndk / Gradle externalNativeBuild)
+is client-side integration, not done here.

@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,6 +63,9 @@ impl Level {
     }
 }
 
+/// Host log callback (libbox `CommandClientHandler.WriteLogs`).
+pub type LogSink = Arc<dyn Fn(Level, &str) + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     pub level: Level,
@@ -86,6 +89,9 @@ pub struct Logger {
     to_file: bool,
     sink: Mutex<Sink>,
     ring: Mutex<VecDeque<LogEntry>>,
+    /// Host log callback (libbox CommandClientHandler.WriteLogs);
+    /// invoked synchronously on the logging thread.
+    host_sink: Mutex<Option<LogSink>>,
 }
 
 const RING_CAPACITY: usize = 1024;
@@ -125,6 +131,7 @@ impl Logger {
             to_file,
             sink: Mutex::new(sink),
             ring: Mutex::new(VecDeque::new()),
+            host_sink: Mutex::new(None),
         })
     }
 
@@ -138,7 +145,14 @@ impl Logger {
             to_file: false,
             sink: Mutex::new(Sink::Capture),
             ring: Mutex::new(VecDeque::new()),
+            host_sink: Mutex::new(None),
         }
+    }
+
+    /// Register/clear the host log callback. The callback runs on
+    /// whichever thread logs; it must not call back into the logger.
+    pub fn set_host_sink(&self, sink: Option<LogSink>) {
+        *self.host_sink.lock().unwrap() = sink;
     }
 
     pub fn level(&self) -> Level {
@@ -168,6 +182,9 @@ impl Logger {
                 message: message.clone(),
                 at,
             });
+        }
+        if let Some(sink) = self.host_sink.lock().unwrap().clone() {
+            sink(level, &message);
         }
         let line = self.format(level, &message, at);
         let mut sink = self.sink.lock().unwrap();
@@ -208,6 +225,11 @@ impl Logger {
             .filter(|e| e.level <= max_level && e.at >= since)
             .cloned()
             .collect()
+    }
+
+    /// Drop buffered entries (libbox `CommandClient.ClearLogs`).
+    pub fn clear(&self) {
+        self.ring.lock().unwrap().clear();
     }
 
     pub fn entries(&self) -> Vec<LogEntry> {

@@ -281,6 +281,7 @@ async fn make_endpoint(
     match salamander_password {
         None => {
             let socket = std::net::UdpSocket::bind(local)?;
+            common::protect_std_udp(&socket)?;
             Ok(quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
                 None,
@@ -289,7 +290,7 @@ async fn make_endpoint(
             )?)
         }
         Some(password) => {
-            let socket = tokio::net::UdpSocket::bind(local).await?;
+            let socket = common::bind_udp(local).await?;
             let socket: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(SalamanderSocket {
                 socket: Arc::new(socket),
                 password: password.as_bytes().to_vec(),

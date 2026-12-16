@@ -1,0 +1,777 @@
+//! Android JNI thin layer over the C-ABI surface
+//! (`#[cfg(target_os = "android")]` only; desktop builds never
+//! link the `jni` crate).
+//!
+//! Kotlin side (SBR client, not in this repo):
+//!
+//! ```kotlin
+//! package com.sbr.box.core
+//!
+//! interface PlatformCallbacks {
+//!     fun protectSocket(fd: Int): Boolean
+//!     fun openTun(tag: String, optionsJson: String): Int // fd or -1
+//!     fun getInterfacesJson(): String?
+//!     fun readWifiState(): Array<String>? // [ssid, bssid]
+//!     fun findConnectionOwnerJson(ipProtocol: Int, source: String,
+//!         sourcePort: Int, destination: String,
+//!         destinationPort: Int): String?
+//!     fun sendNotification(identifier: String, typeName: String,
+//!         typeId: Int, title: String, body: String,
+//!         openUrl: String): Boolean
+//!     fun clearDnsCache()
+//!     fun onLog(level: Int, message: String)
+//!     fun onClashMode(mode: String)
+//!     fun onSelect(group: String, member: String)
+//! }
+//!
+//! object SingBoxNative {
+//!     init { System.loadLibrary("singbox_ffi") }
+//!     external fun nativeVersion(): String
+//!     external fun nativeCheckConfig(config: String) // throws
+//!     external fun nativeCreate(config: String,
+//!         callbacks: PlatformCallbacks?): Long
+//!     external fun nativeStart(handle: Long)
+//!     external fun nativeStop(handle: Long)
+//!     external fun nativeReload(handle: Long, config: String)
+//!     external fun nativeDestroy(handle: Long)
+//!     external fun nativeSelectOutbound(handle: Long,
+//!         group: String, member: String)
+//!     external fun nativeUrlTest(handle: Long, group: String): String
+//!     external fun nativeSetClashMode(handle: Long, mode: String)
+//!     external fun nativeClashMode(handle: Long): String
+//!     external fun nativeGroups(handle: Long): String
+//!     external fun nativeOutbounds(handle: Long): String
+//!     external fun nativeProviders(handle: Long): String
+//!     external fun nativeRefreshProvider(handle: Long, tag: String)
+//!     external fun nativeRuleSets(handle: Long): String
+//!     external fun nativeRefreshRuleSet(handle: Long, tag: String)
+//!     external fun nativeConnections(handle: Long): String
+//!     external fun nativeStatus(handle: Long): String
+//!     external fun nativeUpdateHostEnvironment(handle: Long, json: String)
+//!     external fun nativeRefreshPlatformState(handle: Long)
+//!     external fun nativeUpdateDefaultInterface(handle: Long,
+//!         name: String, index: Int, type: Int,
+//!         expensive: Boolean, constrained: Boolean)
+//! }
+//! ```
+//!
+//! Errors throw `IllegalStateException` with the kernel message.
+//! Callbacks run on kernel worker threads (attached to the JVM
+//! per call); the Kotlin object is held via a global reference
+//! until `nativeDestroy`.
+
+use super::*;
+use ::jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
+use ::jni::sys::{jboolean, jint, jlong, jstring};
+use ::jni::{JNIEnv, JavaVM};
+use std::collections::HashMap;
+use std::sync::Mutex as StdMutex;
+
+struct JniCallbacks {
+    vm: JavaVM,
+    object: GlobalRef,
+}
+
+fn registry() -> &'static StdMutex<HashMap<i64, usize>> {
+    static REGISTRY: std::sync::OnceLock<StdMutex<HashMap<i64, usize>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+impl JniCallbacks {
+    fn with_env<R>(&self, body: impl FnOnce(&mut JNIEnv, &JObject) -> Option<R>) -> Option<R> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let result = body(&mut env, self.object.as_obj());
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        result
+    }
+
+    fn call_bool(&self, method: &str, sig: &str, args: &[JValue]) -> Option<bool> {
+        self.with_env(|env, obj| {
+            env.call_method(obj, method, sig, args)
+                .ok()
+                .and_then(|value| value.z().ok())
+        })
+    }
+
+    fn call_void(&self, method: &str, sig: &str, args: &[JValue]) {
+        self.with_env(|env, obj| env.call_method(obj, method, sig, args).ok().map(|_| ()));
+    }
+
+    fn call_string(&self, method: &str, sig: &str, args: &[JValue]) -> Option<String> {
+        self.with_env(|env, obj| {
+            let value = env.call_method(obj, method, sig, args).ok()?;
+            let object = value.l().ok()?;
+            if object.is_null() {
+                return None;
+            }
+            let text: String = env.get_string(&JString::from(object)).ok()?.into();
+            Some(text)
+        })
+    }
+}
+
+fn callbacks_from(user_data: *mut c_void) -> Option<&'static JniCallbacks> {
+    if user_data.is_null() {
+        None
+    } else {
+        // SAFETY: user_data is the Box<JniCallbacks> created in
+        // nativeCreate, alive until nativeDestroy.
+        Some(unsafe { &*(user_data as *const JniCallbacks) })
+    }
+}
+
+fn cstr(ptr: *const c_char) -> String {
+    cstr_to_string(ptr).unwrap_or_default()
+}
+
+fn write_buffer(text: &str, buf: *mut c_char, cap: i32) -> i32 {
+    let needed = text.len() as i32 + 1;
+    if !buf.is_null() && cap >= needed {
+        // SAFETY: caller buffer of cap bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), buf as *mut u8, text.len());
+            *buf.add(text.len()) = 0;
+        }
+    }
+    needed
+}
+
+unsafe extern "C" fn jni_protect(user_data: *mut c_void, fd: i32) -> i32 {
+    match callbacks_from(user_data)
+        .and_then(|cb| cb.call_bool("protectSocket", "(I)Z", &[JValue::Int(fd)]))
+    {
+        Some(true) => 0,
+        _ => 1,
+    }
+}
+
+unsafe extern "C" fn jni_open_tun(
+    user_data: *mut c_void,
+    tag: *const c_char,
+    options_json: *const c_char,
+    out_fd: *mut i32,
+) -> i32 {
+    let Some(cb) = callbacks_from(user_data) else {
+        return 1;
+    };
+    let tag = cstr(tag);
+    let options = cstr(options_json);
+    let fd = cb.with_env(|env, obj| {
+        let tag = env.new_string(&tag).ok()?;
+        let options = env.new_string(&options).ok()?;
+        env.call_method(
+            obj,
+            "openTun",
+            "(Ljava/lang/String;Ljava/lang/String;)I",
+            &[JValue::Object(&tag), JValue::Object(&options)],
+        )
+        .ok()
+        .and_then(|value| value.i().ok())
+    });
+    match fd {
+        Some(fd) if fd >= 0 => {
+            if !out_fd.is_null() {
+                // SAFETY: caller out pointer.
+                unsafe { *out_fd = fd };
+            }
+            0
+        }
+        _ => 1,
+    }
+}
+
+unsafe extern "C" fn jni_get_interfaces(user_data: *mut c_void, buf: *mut c_char, cap: i32) -> i32 {
+    match callbacks_from(user_data)
+        .and_then(|cb| cb.call_string("getInterfacesJson", "()Ljava/lang/String;", &[]))
+    {
+        Some(text) => write_buffer(&text, buf, cap),
+        None => -1,
+    }
+}
+
+unsafe extern "C" fn jni_read_wifi(
+    user_data: *mut c_void,
+    ssid_buf: *mut c_char,
+    ssid_cap: i32,
+    bssid_buf: *mut c_char,
+    bssid_cap: i32,
+) -> i32 {
+    let Some(cb) = callbacks_from(user_data) else {
+        return 1;
+    };
+    let pair = cb.with_env(|env, obj| {
+        let value = env
+            .call_method(obj, "readWifiState", "()[Ljava/lang/String;", &[])
+            .ok()?;
+        let object = value.l().ok()?;
+        if object.is_null() {
+            return None;
+        }
+        let array = JObjectArray::from(object);
+        let mut out = Vec::new();
+        for index in 0..2 {
+            let element = env.get_object_array_element(&array, index).ok()?;
+            if element.is_null() {
+                out.push(String::new());
+            } else {
+                let text: String = env.get_string(&JString::from(element)).ok()?.into();
+                out.push(text);
+            }
+        }
+        Some(out)
+    });
+    match pair {
+        Some(pair) if pair.len() == 2 => {
+            write_buffer(&pair[0], ssid_buf, ssid_cap);
+            write_buffer(&pair[1], bssid_buf, bssid_cap);
+            0
+        }
+        _ => 1,
+    }
+}
+
+unsafe extern "C" fn jni_find_owner(
+    user_data: *mut c_void,
+    ip_protocol: i32,
+    source: *const c_char,
+    source_port: i32,
+    destination: *const c_char,
+    destination_port: i32,
+    buf: *mut c_char,
+    cap: i32,
+) -> i32 {
+    let Some(cb) = callbacks_from(user_data) else {
+        return 0;
+    };
+    let source = cstr(source);
+    let destination = cstr(destination);
+    let text = cb.with_env(|env, obj| {
+        let source = env.new_string(&source).ok()?;
+        let destination = env.new_string(&destination).ok()?;
+        let value = env
+            .call_method(
+                obj,
+                "findConnectionOwnerJson",
+                "(ILjava/lang/String;ILjava/lang/String;I)Ljava/lang/String;",
+                &[
+                    JValue::Int(ip_protocol),
+                    JValue::Object(&source),
+                    JValue::Int(source_port),
+                    JValue::Object(&destination),
+                    JValue::Int(destination_port),
+                ],
+            )
+            .ok()?;
+        let object = value.l().ok()?;
+        if object.is_null() {
+            return None;
+        }
+        let text: String = env.get_string(&JString::from(object)).ok()?.into();
+        Some(text)
+    });
+    match text {
+        Some(text) => write_buffer(&text, buf, cap),
+        None => 0,
+    }
+}
+
+unsafe extern "C" fn jni_send_notification(
+    user_data: *mut c_void,
+    identifier: *const c_char,
+    type_name: *const c_char,
+    type_id: i32,
+    title: *const c_char,
+    body: *const c_char,
+    open_url: *const c_char,
+) -> i32 {
+    let Some(cb) = callbacks_from(user_data) else {
+        return 1;
+    };
+    let fields = [
+        cstr(identifier),
+        cstr(type_name),
+        cstr(title),
+        cstr(body),
+        cstr(open_url),
+    ];
+    let ok = cb.with_env(|env, obj| {
+        let strings: Vec<JString> = fields
+            .iter()
+            .map(|field| env.new_string(field))
+            .collect::<Result<_, _>>()
+            .ok()?;
+        env.call_method(
+            obj,
+            "sendNotification",
+            "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
+            &[
+                JValue::Object(&strings[0]),
+                JValue::Object(&strings[1]),
+                JValue::Int(type_id),
+                JValue::Object(&strings[2]),
+                JValue::Object(&strings[3]),
+                JValue::Object(&strings[4]),
+            ],
+        )
+        .ok()
+        .and_then(|value| value.z().ok())
+    });
+    if ok == Some(true) {
+        0
+    } else {
+        1
+    }
+}
+
+unsafe extern "C" fn jni_clear_dns_cache(user_data: *mut c_void) {
+    if let Some(cb) = callbacks_from(user_data) {
+        cb.call_void("clearDnsCache", "()V", &[]);
+    }
+}
+
+unsafe extern "C" fn jni_on_log(user_data: *mut c_void, level: i32, message: *const c_char) {
+    if let Some(cb) = callbacks_from(user_data) {
+        let message = cstr(message);
+        cb.with_env(|env, obj| {
+            let message = env.new_string(&message).ok()?;
+            env.call_method(
+                obj,
+                "onLog",
+                "(ILjava/lang/String;)V",
+                &[JValue::Int(level), JValue::Object(&message)],
+            )
+            .ok()
+            .map(|_| ())
+        });
+    }
+}
+
+unsafe extern "C" fn jni_on_clash_mode(user_data: *mut c_void, mode: *const c_char) {
+    if let Some(cb) = callbacks_from(user_data) {
+        let mode = cstr(mode);
+        cb.with_env(|env, obj| {
+            let mode = env.new_string(&mode).ok()?;
+            env.call_method(
+                obj,
+                "onClashMode",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&mode)],
+            )
+            .ok()
+            .map(|_| ())
+        });
+    }
+}
+
+unsafe extern "C" fn jni_on_select(
+    user_data: *mut c_void,
+    group: *const c_char,
+    member: *const c_char,
+) {
+    if let Some(cb) = callbacks_from(user_data) {
+        let group = cstr(group);
+        let member = cstr(member);
+        cb.with_env(|env, obj| {
+            let group = env.new_string(&group).ok()?;
+            let member = env.new_string(&member).ok()?;
+            env.call_method(
+                obj,
+                "onSelect",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&group), JValue::Object(&member)],
+            )
+            .ok()
+            .map(|_| ())
+        });
+    }
+}
+
+fn throw(env: &mut JNIEnv, message: &str) {
+    let _ = env.throw_new("java/lang/IllegalStateException", message);
+}
+
+fn java_string(env: &mut JNIEnv, value: &JString) -> Option<String> {
+    env.get_string(value).ok().map(|text| text.into())
+}
+
+/// Call an sbffi function returning (code, out_json, err) and map
+/// to a Java string / exception.
+fn call_json(
+    env: &mut JNIEnv,
+    body: impl FnOnce(*mut *mut c_char, *mut *mut c_char) -> i32,
+) -> jstring {
+    let mut out: *mut c_char = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let code = body(&mut out, &mut err);
+    if code != SBFFI_OK {
+        let message = if err.is_null() {
+            format!("sing-box ffi error (code {code})")
+        } else {
+            let message = cstr(err);
+            // SAFETY: err from sbffi out-parameter.
+            unsafe { sbffi_free_string(err) };
+            message
+        };
+        throw(env, &message);
+        return std::ptr::null_mut();
+    }
+    let text = if out.is_null() {
+        String::new()
+    } else {
+        let text = cstr(out);
+        // SAFETY: out from sbffi out-parameter.
+        unsafe { sbffi_free_string(out) };
+        text
+    };
+    env.new_string(text)
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+fn call_void(env: &mut JNIEnv, body: impl FnOnce(*mut *mut c_char) -> i32) {
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let code = body(&mut err);
+    if code != SBFFI_OK {
+        let message = if err.is_null() {
+            format!("sing-box ffi error (code {code})")
+        } else {
+            let message = cstr(err);
+            // SAFETY: err from sbffi out-parameter.
+            unsafe { sbffi_free_string(err) };
+            message
+        };
+        throw(env, &message);
+    }
+}
+
+fn service(handle: jlong) -> *mut SbService {
+    handle as usize as *mut SbService
+}
+
+fn with_cstring<R>(text: &str, body: impl FnOnce(*const c_char) -> R) -> R {
+    let cstring = CString::new(text.replace('\0', " ")).unwrap_or_default();
+    body(cstring.as_ptr())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeVersion(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    env.new_string(cstr(sbffi_version()))
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeCheckConfig(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+) {
+    let Some(config) = java_string(&mut env, &config) else {
+        throw(&mut env, "null config");
+        return;
+    };
+    call_void(&mut env, |err| {
+        with_cstring(&config, |config| unsafe { sbffi_check_config(config, err) })
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeCreate(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    callbacks: JObject,
+) -> jlong {
+    let Some(config) = java_string(&mut env, &config) else {
+        throw(&mut env, "null config");
+        return 0;
+    };
+    let (platform, state_ptr) = if callbacks.is_null() {
+        (SbPlatformCallbacks::default(), 0usize)
+    } else {
+        let vm = match env.get_java_vm() {
+            Ok(vm) => vm,
+            Err(error) => {
+                throw(&mut env, &format!("get JavaVM: {error}"));
+                return 0;
+            }
+        };
+        let object = match env.new_global_ref(&callbacks) {
+            Ok(object) => object,
+            Err(error) => {
+                throw(&mut env, &format!("global ref callbacks: {error}"));
+                return 0;
+            }
+        };
+        let state = Box::into_raw(Box::new(JniCallbacks { vm, object }));
+        let platform = SbPlatformCallbacks {
+            user_data: state as *mut c_void,
+            protect_socket: Some(jni_protect),
+            open_tun: Some(jni_open_tun),
+            get_interfaces: Some(jni_get_interfaces),
+            read_wifi_state: Some(jni_read_wifi),
+            find_connection_owner: Some(jni_find_owner),
+            send_notification: Some(jni_send_notification),
+            cancel_notification: None,
+            clear_dns_cache: Some(jni_clear_dns_cache),
+            on_log: Some(jni_on_log),
+            on_clash_mode: Some(jni_on_clash_mode),
+            on_select: Some(jni_on_select),
+        };
+        (platform, state as usize)
+    };
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let handle = with_cstring(&config, |config| unsafe {
+        sbffi_service_create(config, &platform, &mut err)
+    });
+    if handle.is_null() {
+        if state_ptr != 0 {
+            // SAFETY: state box not yet handed to a live service.
+            drop(unsafe { Box::from_raw(state_ptr as *mut JniCallbacks) });
+        }
+        let message = if err.is_null() {
+            "create service failed".to_string()
+        } else {
+            let message = cstr(err);
+            // SAFETY: err from sbffi out-parameter.
+            unsafe { sbffi_free_string(err) };
+            message
+        };
+        throw(&mut env, &message);
+        return 0;
+    }
+    let handle_value = handle as usize as i64;
+    if state_ptr != 0 {
+        registry().lock().unwrap().insert(handle_value, state_ptr);
+    }
+    handle_value as jlong
+}
+
+macro_rules! jni_void {
+    ($name:ident, $call:expr) => {
+        #[no_mangle]
+        pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, handle: jlong) {
+            let call: unsafe extern "C" fn(*mut SbService, *mut *mut c_char) -> i32 = $call;
+            call_void(&mut env, |err| unsafe { call(service(handle), err) });
+        }
+    };
+}
+
+jni_void!(
+    Java_com_sbr_box_core_SingBoxNative_nativeStart,
+    sbffi_service_start
+);
+jni_void!(
+    Java_com_sbr_box_core_SingBoxNative_nativeStop,
+    sbffi_service_stop
+);
+jni_void!(
+    Java_com_sbr_box_core_SingBoxNative_nativeCloseConnections,
+    sbffi_close_connections
+);
+jni_void!(
+    Java_com_sbr_box_core_SingBoxNative_nativeClearLogs,
+    sbffi_clear_logs
+);
+jni_void!(
+    Java_com_sbr_box_core_SingBoxNative_nativeRefreshPlatformState,
+    sbffi_refresh_platform_state
+);
+
+macro_rules! jni_json {
+    ($name:ident, $call:expr) => {
+        #[no_mangle]
+        pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, handle: jlong) -> jstring {
+            let call: unsafe extern "C" fn(
+                *mut SbService,
+                *mut *mut c_char,
+                *mut *mut c_char,
+            ) -> i32 = $call;
+            call_json(&mut env, |out, err| unsafe {
+                call(service(handle), out, err)
+            })
+        }
+    };
+}
+
+jni_json!(
+    Java_com_sbr_box_core_SingBoxNative_nativeClashMode,
+    sbffi_clash_mode
+);
+jni_json!(
+    Java_com_sbr_box_core_SingBoxNative_nativeGroups,
+    sbffi_groups
+);
+jni_json!(
+    Java_com_sbr_box_core_SingBoxNative_nativeOutbounds,
+    sbffi_outbounds
+);
+jni_json!(
+    Java_com_sbr_box_core_SingBoxNative_nativeProviders,
+    sbffi_providers
+);
+jni_json!(
+    Java_com_sbr_box_core_SingBoxNative_nativeRuleSets,
+    sbffi_rule_sets
+);
+jni_json!(
+    Java_com_sbr_box_core_SingBoxNative_nativeConnections,
+    sbffi_connections
+);
+jni_json!(
+    Java_com_sbr_box_core_SingBoxNative_nativeStatus,
+    sbffi_status
+);
+
+macro_rules! jni_string_arg {
+    ($name:ident, $call:expr) => {
+        #[no_mangle]
+        pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, handle: jlong, arg: JString) {
+            let Some(arg) = java_string(&mut env, &arg) else {
+                throw(&mut env, "null argument");
+                return;
+            };
+            let call: unsafe extern "C" fn(*mut SbService, *const c_char, *mut *mut c_char) -> i32 =
+                $call;
+            call_void(&mut env, |err| {
+                with_cstring(&arg, |arg| unsafe { call(service(handle), arg, err) })
+            });
+        }
+    };
+}
+
+jni_string_arg!(
+    Java_com_sbr_box_core_SingBoxNative_nativeReload,
+    sbffi_service_reload
+);
+jni_string_arg!(
+    Java_com_sbr_box_core_SingBoxNative_nativeSetClashMode,
+    sbffi_set_clash_mode
+);
+jni_string_arg!(
+    Java_com_sbr_box_core_SingBoxNative_nativeRefreshProvider,
+    sbffi_refresh_provider
+);
+jni_string_arg!(
+    Java_com_sbr_box_core_SingBoxNative_nativeRefreshRuleSet,
+    sbffi_refresh_rule_set
+);
+jni_string_arg!(
+    Java_com_sbr_box_core_SingBoxNative_nativeCloseConnection,
+    sbffi_close_connection
+);
+jni_string_arg!(
+    Java_com_sbr_box_core_SingBoxNative_nativeUpdateHostEnvironment,
+    sbffi_update_host_environment
+);
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    // SAFETY: handle from nativeCreate, destroyed once.
+    unsafe { sbffi_service_destroy(service(handle)) };
+    if let Some(state_ptr) = registry().lock().unwrap().remove(&handle) {
+        // SAFETY: callbacks no longer fire after service destroy.
+        drop(unsafe { Box::from_raw(state_ptr as *mut JniCallbacks) });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeSelectOutbound(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    group: JString,
+    member: JString,
+) {
+    let (Some(group), Some(member)) = (
+        java_string(&mut env, &group),
+        java_string(&mut env, &member),
+    ) else {
+        throw(&mut env, "null argument");
+        return;
+    };
+    call_void(&mut env, |err| {
+        with_cstring(&group, |group| {
+            with_cstring(&member, |member| unsafe {
+                sbffi_select_outbound(service(handle), group, member, err)
+            })
+        })
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUrlTest(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    group: JString,
+) -> jstring {
+    let Some(group) = java_string(&mut env, &group) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&group, |group| unsafe {
+            sbffi_urltest(service(handle), group, out, err)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeProviderHealthCheck(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    tag: JString,
+) -> jstring {
+    let Some(tag) = java_string(&mut env, &tag) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&tag, |tag| unsafe {
+            sbffi_provider_health_check(service(handle), tag, out, err)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUpdateDefaultInterface(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    name: JString,
+    index: jint,
+    interface_type: jint,
+    expensive: jboolean,
+    constrained: jboolean,
+) {
+    let Some(name) = java_string(&mut env, &name) else {
+        throw(&mut env, "null argument");
+        return;
+    };
+    call_void(&mut env, |err| {
+        with_cstring(&name, |name| unsafe {
+            sbffi_update_default_interface(
+                service(handle),
+                name,
+                index,
+                interface_type,
+                i32::from(expensive != 0),
+                i32::from(constrained != 0),
+                err,
+            )
+        })
+    });
+}

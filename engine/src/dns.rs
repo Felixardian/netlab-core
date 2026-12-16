@@ -24,7 +24,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
@@ -675,7 +674,7 @@ impl Engine {
             return Box::pin(self.dial_leaf(&leaf, &target, 0)).await;
         }
         let addr = self.remote_addr(remote, default_port, ctx).await?;
-        let stream = tokio::time::timeout(self.dns_timeout(), TcpStream::connect(addr))
+        let stream = tokio::time::timeout(self.dns_timeout(), common::connect_tcp(addr))
             .await
             .map_err(|_| msg("dns: connect timeout"))??;
         Ok(Box::pin(stream))
@@ -986,7 +985,7 @@ pub async fn udp_exchange(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let socket = UdpSocket::bind(bind).await?;
+    let socket = common::bind_udp(bind).await?;
     socket.connect(addr).await?;
     socket.send(&query.encode()).await?;
     let mut buf = vec![0u8; 4096];

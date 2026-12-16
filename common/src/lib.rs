@@ -4,6 +4,7 @@
 pub mod addr;
 pub mod error;
 pub mod log;
+pub mod platform;
 pub mod stream;
 
 pub use addr::{
@@ -11,5 +12,9 @@ pub use addr::{
     split_host_port, HostEnvironment, Target, TargetMeta, UdpAddr,
 };
 pub use error::{msg, CoreError};
-pub use log::{Level as LogLevel, LogEntry, Logger};
+pub use log::{Level as LogLevel, LogEntry, LogSink, Logger};
+pub use platform::{
+    bind_udp, connect_tcp, protect_fd, protect_std_udp, set_socket_protector, socket_protector,
+    ConnectionOwner, SocketProtector,
+};
 pub use stream::{BoxStream, Io};

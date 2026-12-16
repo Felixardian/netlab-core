@@ -22,9 +22,9 @@ the host interface SBR calls, replacing the gomobile/libbox binding.
 
 ## Layout
 
-Eight crates (directory names carry no prefix; Cargo package names are
+Nine crates (directory names carry no prefix; Cargo package names are
 `sing-box-<name>`, lib names are the short names). Dependency direction:
-common ← option/adapter ← transport ← proto/endpoint/engine ← box;
+common ← option/adapter ← transport ← proto/endpoint/engine ← box/ffi;
 the engine/provider ↔ proto construction cycle is broken through the
 adapter traits.
 
@@ -43,6 +43,9 @@ adapter traits.
   (log, cache_file, clash_api, ntp).
 - `box` — instance assembly, lifecycle, MitM placeholder, CLI
   (`check <config>`), integration tests.
+- `ffi` — SBR host interface (libbox equivalent): C-ABI `sbffi_*`
+  plus Android JNI thin layer; see `ffi/README.md` for the
+  libbox inventory, coverage and deviations.
 
 Dependencies: tokio (async runtime), serde/serde_json (config), thiserror.
 
@@ -50,8 +53,9 @@ Dependencies: tokio (async runtime), serde/serde_json (config), thiserror.
 
 Implemented so far: mixed inbound (SOCKS5 + HTTP CONNECT), tun inbound
 (host packet channel + smoltcp userspace stack, TCP flows routed to
-outbounds, DNS hijack; platform side effects such as auto_route error
-explicitly), route rules,
+outbounds, DNS hijack; host-owned platform fields such as auto_route
+are delivered to the host open_tun callback, kernel-unimplemented
+fields error explicitly), route rules,
 selector/urltest (health checks)/loadbalance groups, DNS layer,
 direct/block/pass/socks/shadowsocks (incl. 2022-blake3)/vless/vmess/
 trojan/anytls/shadowtls (v1-v3)/hysteria2/tuic/ssh/http (HTTP/1
@@ -62,6 +66,9 @@ providers (local/remote/inline injection into groups, subscription
 parsing for sing-box JSON and share links, refresh with failure
 retention, health checks), rule-sets (inline/local/remote + SRS
 binary), log (level/output/timestamp/disabled), experimental
+host interface (ffi: service lifecycle, selector/urltest/clash-mode/
+provider/rule-set commands, platform callbacks for protect/open_tun/
+wifi/interfaces/connection-owner, log/mode/select pushes),
 cache_file (selector/mode/fakeip/DNS persistence, JSON format)
 and clash_api (configs/proxies/rules/connections/traffic/logs/
 version, secret auth, external UI static hosting, clash mode

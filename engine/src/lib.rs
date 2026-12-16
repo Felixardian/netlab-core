@@ -18,6 +18,7 @@
 //! is round-robin only.
 
 pub mod dns;
+pub mod host;
 pub mod provider;
 pub mod route;
 pub mod ruleset;
@@ -37,7 +38,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::TcpListener;
 
 pub struct Engine {
     weak: Mutex<std::sync::Weak<Engine>>,
@@ -73,6 +74,10 @@ pub struct Engine {
     pub(crate) traffic_up: Arc<AtomicU64>,
     pub(crate) traffic_down: Arc<AtomicU64>,
     pub(crate) ntp_status: Mutex<services::NtpStatus>,
+    pub(crate) clash_mode_hook: Mutex<Option<host::ClashModeHook>>,
+    pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
+    pub(crate) owner_finder: Mutex<Option<host::OwnerFinder>>,
+    pub(crate) owner_cache: Mutex<HashMap<host::OwnerCacheKey, Option<common::ConnectionOwner>>>,
 }
 
 impl Engine {
@@ -127,6 +132,10 @@ impl Engine {
             traffic_up: Arc::new(AtomicU64::new(0)),
             traffic_down: Arc::new(AtomicU64::new(0)),
             ntp_status: Mutex::new(services::NtpStatus::default()),
+            clash_mode_hook: Mutex::new(None),
+            select_hook: Mutex::new(None),
+            owner_finder: Mutex::new(None),
+            owner_cache: Mutex::new(HashMap::new()),
         });
         *engine.weak.lock().unwrap() = Arc::downgrade(&engine);
         // Inline providers hold their nodes from construction
@@ -214,6 +223,7 @@ impl Engine {
                     common::LogLevel::Info,
                     format!("selector {group} selected {member}"),
                 );
+                self.fire_select_hook(group, member);
                 Ok(())
             }
             Some(_) => Err(msg(format!("{group} is not a selector"))),
@@ -236,6 +246,60 @@ impl Engine {
         // manager; it exists when clash_api is configured.
         if target.meta.clash_mode.is_none() && self.options.experimental.clash_api.is_some() {
             target.meta.clash_mode = Some(self.clash_mode());
+        }
+        // PlatformInterface.FindConnectionOwner: fill process /
+        // package / user when the inbound did not carry them
+        // (route/rule/rule_item_process*.go, rule_item_package_name.go).
+        // Cached per flow tuple; the host callback may cross JNI.
+        if target.meta.process_path.is_none() && target.meta.package_name.is_none() {
+            if let (Some(src_ip), Some(src_port)) = (target.meta.source_ip, target.meta.source_port)
+            {
+                let key = (
+                    src_ip.to_string(),
+                    src_port,
+                    target.host.clone(),
+                    target.port,
+                );
+                let cached = self.owner_cache.lock().unwrap().get(&key).cloned();
+                let owner = match cached {
+                    Some(owner) => owner,
+                    None => {
+                        let finder = self.owner_finder.lock().unwrap().clone();
+                        let owner = finder.and_then(|finder| {
+                            finder(
+                                if target.network == "udp" { 17 } else { 6 },
+                                &src_ip.to_string(),
+                                i32::from(src_port),
+                                &target.host,
+                                i32::from(target.port),
+                            )
+                        });
+                        let mut cache = self.owner_cache.lock().unwrap();
+                        if cache.len() >= 4096 {
+                            cache.clear();
+                        }
+                        cache.insert(key, owner.clone());
+                        owner
+                    }
+                };
+                if let Some(owner) = owner {
+                    if target.meta.process_name.is_none() {
+                        target.meta.process_name = owner.process_name();
+                    }
+                    if !owner.process_path.is_empty() {
+                        target.meta.process_path = Some(owner.process_path.clone());
+                    }
+                    if target.meta.package_name.is_none() {
+                        target.meta.package_name = owner.package_names.first().cloned();
+                    }
+                    if target.meta.user.is_none() && !owner.user_name.is_empty() {
+                        target.meta.user = Some(owner.user_name.clone());
+                    }
+                    if target.meta.user_id.is_none() && owner.user_id >= 0 {
+                        target.meta.user_id = Some(owner.user_id);
+                    }
+                }
+            }
         }
         target
     }
@@ -447,7 +511,7 @@ impl Engine {
                     .await?;
                 let mut last_err = msg("direct: no addresses");
                 for ip in ips {
-                    match TcpStream::connect((ip, target.port)).await {
+                    match common::connect_tcp(std::net::SocketAddr::new(ip, target.port)).await {
                         Ok(stream) => return Ok(Box::pin(stream)),
                         Err(e) => last_err = e.into(),
                     }
@@ -897,7 +961,7 @@ impl Engine {
             .await?;
         let mut last_err = msg("server did not resolve");
         for ip in ips {
-            match TcpStream::connect((ip, server_port)).await {
+            match common::connect_tcp(std::net::SocketAddr::new(ip, server_port)).await {
                 Ok(stream) => return Ok(Box::pin(stream)),
                 Err(e) => last_err = e.into(),
             }
@@ -1029,7 +1093,7 @@ impl Engine {
             } else {
                 "0.0.0.0:0".parse().unwrap()
             };
-            match UdpSocket::bind(local).await {
+            match common::bind_udp(local).await {
                 Ok(socket) => match socket.connect((ip, server_port)).await {
                     Ok(()) => return Ok(adapter::DatagramTransport::Socket(Arc::new(socket))),
                     Err(e) => last_err = e.into(),
@@ -1097,7 +1161,7 @@ impl Engine {
                 } else {
                     "0.0.0.0:0".parse().unwrap()
                 };
-                let socket = UdpSocket::bind(local).await?;
+                let socket = common::bind_udp(local).await?;
                 Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Direct(
                     Box::new(proto_udp::DirectPacket {
                         socket: Arc::new(socket),
@@ -1630,6 +1694,27 @@ impl Engine {
     pub async fn start_inbounds(
         self: &Arc<Self>,
     ) -> Result<HashMap<String, SocketAddr>, CoreError> {
+        let (addrs, _tun_handles) = self.start_with_platform(None).await?;
+        Ok(addrs)
+    }
+
+    /// Full service start (official `box.go` Start stages +
+    /// libbox `CommandServer.StartOrReloadService`): services,
+    /// rule-sets, providers, endpoints, then inbounds. Tun
+    /// inbounds go through the host platform (`OpenTun`) when one
+    /// is supplied; without a platform they error explicitly
+    /// listing the host-owned fields. Returns mixed listen
+    /// addresses and tun handles (host keeps them for shutdown).
+    pub async fn start_with_platform(
+        self: &Arc<Self>,
+        platform: Option<&dyn adapter::TunPlatform>,
+    ) -> Result<
+        (
+            HashMap<String, SocketAddr>,
+            HashMap<String, proto::inbound::tun::TunHandle>,
+        ),
+        CoreError,
+    > {
         self.start_services().await?;
         self.start_rule_sets().await?;
         self.start_providers().await?;
@@ -1642,11 +1727,19 @@ impl Engine {
             .filter(|i| matches!(i.kind, InboundKind::Tun(_)))
             .map(|i| i.tag.as_str())
             .collect();
+        let mut tun_handles = HashMap::new();
         if !tun_tags.is_empty() {
-            return Err(msg(format!(
-                "tun inbound(s) {} require a platform packet channel: use start_tun/start_tun_with_platform",
-                tun_tags.join(", ")
-            )));
+            match platform {
+                Some(platform) => {
+                    tun_handles = self.start_tun_with_platform(platform).await?;
+                }
+                None => {
+                    return Err(msg(format!(
+                        "tun inbound(s) {} require a host platform open_tun callback (libbox PlatformInterface.OpenTun): auto_route/strict_route/package filters are host-owned",
+                        tun_tags.join(", ")
+                    )));
+                }
+            }
         }
         let mut addrs = HashMap::new();
         for inbound in &self.options.inbounds {
@@ -1688,7 +1781,7 @@ impl Engine {
                 }
             });
         }
-        Ok(addrs)
+        Ok((addrs, tun_handles))
     }
 }
 
@@ -1722,7 +1815,14 @@ impl Engine {
         for inbound in &self.options.inbounds {
             if let InboundKind::Tun(options) = &inbound.kind {
                 let channel = platform.open_tun(&inbound.tag, options)?;
-                let handle = self.start_tun(&inbound.tag, channel).await?;
+                let ctx: Arc<dyn DialContext> = self.clone();
+                let handle = proto::inbound::tun::start_tun_host_applied(
+                    ctx,
+                    &inbound.tag,
+                    (**options).clone(),
+                    channel,
+                )
+                .await?;
                 handles.insert(inbound.tag.clone(), handle);
             }
         }

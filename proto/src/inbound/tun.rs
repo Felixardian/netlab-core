@@ -31,13 +31,19 @@
 //! - Only stack ""/"go" (userspace). "system"/"gvisor"/"mixed" error
 //!   at start (official falls back when built without gVisor; we do
 //!   not silently change stack semantics).
-//! - Platform side effects are not implemented: auto_route,
-//!   strict_route, auto_redirect (+marks/nfqueue/fallback index),
-//!   iproute2 indices, netns, multi_queue, exclude_mptcp,
-//!   loopback_address, route_address(_set)/route_exclude_address(_set),
-//!   include/exclude interface/uid/uid_range/android_user/package/mac,
-//!   platform http_proxy, dns_mode "native". Setting any of them is a
-//!   start-time error listing all of them. The host owns interface
+//! - Platform side effects split in two: host-applied fields
+//!   (auto_route, strict_route, route_address,
+//!   route_exclude_address, include/exclude_package, platform
+//!   http_proxy, dns_mode "native") are handed to the host through
+//!   [`TunPlatform::open_tun`] exactly like libbox `OpenTun`
+//!   (host applies them, e.g. VpnService.Builder); starting a tun
+//!   without a host platform while any is set is a start-time error
+//!   naming them as host-owned. Kernel-unimplemented fields
+//!   (auto_redirect +marks/nfqueue/fallback index, iproute2 indices,
+//!   netns, multi_queue, exclude_mptcp, loopback_address,
+//!   route_address_set/route_exclude_address_set, include/exclude
+//!   interface/uid/uid_range/android_user/mac) error at start
+//!   listing all of them, host or not. The host owns interface
 //!   creation (Android VpnService / desktop TUN fd) and hands us a
 //!   packet channel via [`TunPlatform`] or `start_tun`;
 //!   `interface_name` is passed to the platform, informational here.
@@ -170,8 +176,44 @@ impl TunHandle {
     }
 }
 
-/// Fields whose platform side effects are not implemented yet; setting
-/// any of them must error explicitly (see module docs).
+/// Fields whose side effects belong to the host platform
+/// (official: `experimental/libbox` `PlatformInterface.OpenTun`
+/// receives `TunOptions` and the host applies them, e.g. Android
+/// `VpnService.Builder` addRoute/addAllowedApplication/
+/// setHttpProxy; `protocol/tun/inbound.go` Start hands them over
+/// instead of applying them in-kernel when a platform interface is
+/// present). Without a host platform these still error explicitly.
+fn host_applied_fields(options: &TunOptions) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |cond: bool, name: &str| {
+        if cond {
+            out.push(name.to_string());
+        }
+    };
+    push(options.auto_route, "auto_route");
+    push(options.strict_route, "strict_route");
+    push(!options.route_address.is_empty(), "route_address");
+    push(
+        !options.route_exclude_address.is_empty(),
+        "route_exclude_address",
+    );
+    push(!options.include_package.is_empty(), "include_package");
+    push(!options.exclude_package.is_empty(), "exclude_package");
+    push(
+        options
+            .platform
+            .as_ref()
+            .and_then(|p| p.http_proxy.as_ref())
+            .is_some_and(|p| p.enabled),
+        "platform.http_proxy",
+    );
+    push(options.dns_mode == "native", "dns_mode=native");
+    out
+}
+
+/// Fields the kernel itself cannot honor yet even with a host
+/// platform; setting any of them is a start-time error listing all
+/// of them (never silently ignored).
 fn unimplemented_platform_fields(options: &TunOptions) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |cond: bool, name: &str| {
@@ -183,8 +225,6 @@ fn unimplemented_platform_fields(options: &TunOptions) -> Vec<String> {
         matches!(options.stack.as_str(), "system" | "gvisor" | "mixed"),
         &format!("stack={} (only \"\"/\"go\" userspace stack)", options.stack),
     );
-    push(options.auto_route, "auto_route");
-    push(options.strict_route, "strict_route");
     push(options.auto_redirect, "auto_redirect");
     push(
         options.auto_redirect_disable_mark_mode,
@@ -213,12 +253,7 @@ fn unimplemented_platform_fields(options: &TunOptions) -> Vec<String> {
     push(options.multi_queue, "multi_queue");
     push(options.exclude_mptcp, "exclude_mptcp");
     push(!options.loopback_address.is_empty(), "loopback_address");
-    push(!options.route_address.is_empty(), "route_address");
     push(!options.route_address_set.is_empty(), "route_address_set");
-    push(
-        !options.route_exclude_address.is_empty(),
-        "route_exclude_address",
-    );
     push(
         !options.route_exclude_address_set.is_empty(),
         "route_exclude_address_set",
@@ -233,8 +268,6 @@ fn unimplemented_platform_fields(options: &TunOptions) -> Vec<String> {
         !options.include_android_user.is_empty(),
         "include_android_user",
     );
-    push(!options.include_package.is_empty(), "include_package");
-    push(!options.exclude_package.is_empty(), "exclude_package");
     push(
         !options.include_mac_address.is_empty(),
         "include_mac_address",
@@ -243,15 +276,6 @@ fn unimplemented_platform_fields(options: &TunOptions) -> Vec<String> {
         !options.exclude_mac_address.is_empty(),
         "exclude_mac_address",
     );
-    push(
-        options
-            .platform
-            .as_ref()
-            .and_then(|p| p.http_proxy.as_ref())
-            .is_some_and(|p| p.enabled),
-        "platform.http_proxy",
-    );
-    push(options.dns_mode == "native", "dns_mode=native");
     out
 }
 
@@ -791,7 +815,38 @@ pub async fn start_tun(
     options: TunOptions,
     channel: PacketChannel,
 ) -> Result<TunHandle, CoreError> {
-    let unimplemented = unimplemented_platform_fields(&options);
+    start_tun_inner(engine, tag, options, channel, false).await
+}
+
+/// Start one tun inbound whose host platform already applied the
+/// host-owned fields (libbox `OpenTun` contract: the full
+/// `TunOptions` were delivered to the host, which owns
+/// auto_route/strict_route/package filters/http_proxy/native DNS).
+/// Kernel-unimplemented fields still error explicitly.
+pub async fn start_tun_host_applied(
+    engine: Arc<dyn DialContext>,
+    tag: &str,
+    options: TunOptions,
+    channel: PacketChannel,
+) -> Result<TunHandle, CoreError> {
+    start_tun_inner(engine, tag, options, channel, true).await
+}
+
+async fn start_tun_inner(
+    engine: Arc<dyn DialContext>,
+    tag: &str,
+    options: TunOptions,
+    channel: PacketChannel,
+    host_applied: bool,
+) -> Result<TunHandle, CoreError> {
+    let mut unimplemented = unimplemented_platform_fields(&options);
+    if !host_applied {
+        for field in host_applied_fields(&options) {
+            unimplemented.push(format!(
+                "{field} (host-owned: requires a platform open_tun callback)"
+            ));
+        }
+    }
     if !unimplemented.is_empty() {
         return Err(msg(format!(
             "tun inbound {tag}: unimplemented platform fields: {}",

@@ -1,0 +1,36 @@
+[package]
+name = "sing-box-ffi"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "C-ABI / Android JNI host interface for the sing-box Rust kernel (libbox equivalent)"
+
+[lib]
+name = "singbox_ffi"
+path = "src/lib.rs"
+# cdylib for Android .so / desktop shared lib, staticlib for iOS-style
+# linking, rlib so workspace tests can call the extern surface.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+common = { path = "../common", package = "sing-box-common" }
+option = { path = "../option", package = "sing-box-option" }
+adapter = { path = "../adapter", package = "sing-box-adapter" }
+proto = { path = "../proto", package = "sing-box-proto" }
+engine = { path = "../engine", package = "sing-box-engine" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+
+# Android JNI thin layer only; non-Android builds never link it.
+# jni is the standard crates.io JNI binding (no codegen, matches the
+# hand-written C-ABI surface 1:1). The sbffi_jni_check cfg lets host
+# CI type-check the JNI layer without an NDK:
+#   RUSTFLAGS="--cfg sbffi_jni_check" cargo check -p sing-box-ffi
+[target.'cfg(any(target_os = "android", sbffi_jni_check))'.dependencies]
+jni = "0.21"
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(sbffi_jni_check)'] }
