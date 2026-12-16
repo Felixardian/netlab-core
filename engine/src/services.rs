@@ -720,25 +720,25 @@ impl Engine {
             .ok_or_else(|| msg("ntp: server not configured"))?;
         let port = self.options.ntp.server_port.unwrap_or(123);
         let result = self.ntp_exchange(&server, port).await;
-        let mut status = self.ntp_status.lock().unwrap();
-        status.server = Some(format!("{server}:{port}"));
-        match &result {
-            Ok(offset_ms) => {
-                status.last_sync_unix = Some(unix_now());
-                status.offset_ms = Some(*offset_ms);
-                status.last_error = None;
-                self.log(
-                    LogLevel::Info,
-                    format!("ntp: synced with {server}:{port}, offset {offset_ms}ms"),
-                );
-            }
-            Err(e) => {
-                status.last_error = Some(e.to_string());
-                self.log(LogLevel::Warn, format!("ntp: sync failed: {e}"));
+        {
+            let mut status = self.ntp_status.lock().unwrap();
+            status.server = Some(format!("{server}:{port}"));
+            match &result {
+                Ok(offset_ms) => {
+                    status.last_sync_unix = Some(unix_now());
+                    status.offset_ms = Some(*offset_ms);
+                    status.last_error = None;
+                    self.log(
+                        LogLevel::Info,
+                        format!("ntp: synced with {server}:{port}, offset {offset_ms}ms"),
+                    );
+                }
+                Err(e) => {
+                    status.last_error = Some(e.to_string());
+                    self.log(LogLevel::Warn, format!("ntp: sync failed: {e}"));
+                }
             }
         }
-        let status = status.clone();
-        drop(status);
         result.map(|_| self.ntp_status())
     }
 
