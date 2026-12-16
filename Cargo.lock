@@ -3435,6 +3435,7 @@ dependencies = [
  "h2",
  "http",
  "quinn",
+ "quinn-proto",
  "ring",
  "rustls",
  "rustls-webpki",

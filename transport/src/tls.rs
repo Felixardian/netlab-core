@@ -4,9 +4,9 @@
 //! Dispatch like official NewClient: reality -> hand-written
 //! TLS 1.3 (tls13.rs, uTLS required), utls -> hand-written TLS 1.3
 //! with fingerprint-shaped ClientHello, otherwise rustls.
-//! ECH config is parsed/validated (PEM "ECH CONFIGS" or base64
-//! ECHConfigList) but the ECH handshake is not ported and errors
-//! explicitly. spoof (raw-socket fake ClientHello, common/tlsspoof),
+//! ECH handshake runs through rustls with our HPKE suites
+//! (hpke.rs, DHKEM-X25519); query-only ECH (DNS HTTPS lookup)
+//! errors explicitly, and ECH+uTLS loses the fingerprint shape. spoof (raw-socket fake ClientHello, common/tlsspoof),
 //! kernel_tx/kernel_rx (kTLS) and non-go engines (apple/windows
 //! platform TLS) error explicitly listing all that are set.
 //!
@@ -171,13 +171,16 @@ fn unimplemented_tls_fields(tls: &TlsOptions) -> Vec<String> {
     bad
 }
 
-fn check_ech(tls: &TlsOptions) -> Result<(), CoreError> {
+/// ECH config list bytes (common/tls/ech.go
+/// parseECHClientConfig): inline config/config_path PEM
+/// "ECH CONFIGS" (base64 also accepted). Query-only mode
+/// (query_server_name / DNS HTTPS lookup through the DNS
+/// router) is not ported in the transport layer and errors
+/// explicitly.
+fn ech_config_list(tls: &TlsOptions) -> Result<Option<Vec<u8>>, CoreError> {
     let Some(ech) = tls.ech.as_ref().filter(|e| e.enabled) else {
-        return Ok(());
+        return Ok(None);
     };
-    // Parse/validate config like common/tls/ech.go, then error:
-    // the HPKE ECH handshake is not ported.
-    let mut parsed = String::new();
     if let Some(pem) = read_pem_source(&ech.config, &ech.config_path, "ech config")? {
         let der = if pem.contains("-----BEGIN") {
             pem_blocks(&pem, "ECH CONFIGS")
@@ -187,19 +190,15 @@ fn check_ech(tls: &TlsOptions) -> Result<(), CoreError> {
         } else {
             base64_decode(pem.trim()).ok_or_else(|| msg("ech: decode config"))?
         };
-        let configs = crate::tls13::parse_ech_config_list(&der)?;
-        parsed = format!(
-            " (parsed {} config(s), public_name={})",
-            configs.len(),
-            configs[0].1
-        );
-    } else if !ech.query_server_name.is_empty() {
-        parsed = format!(
-            " (query_server_name={} DNS lookup not ported)",
+        // Validate structure early (public_name etc.).
+        crate::tls13::parse_ech_config_list(&der)?;
+        Ok(Some(der))
+    } else {
+        Err(msg(format!(
+            "tls ech: query_server_name={} DNS HTTPS lookup unimplemented (provide ech.config/config_path)",
             ech.query_server_name
-        );
+        )))
     }
-    Err(msg(format!("tls ech: ECH handshake unimplemented{parsed}")))
 }
 
 /// common/tls client entry: server_name defaults to the server.
@@ -215,7 +214,6 @@ pub async fn tls_wrap(
             bad.join(", ")
         )));
     }
-    check_ech(tls)?;
     let timeout = if tls.handshake_timeout.is_empty() {
         None
     } else {
@@ -226,8 +224,9 @@ pub async fn tls_wrap(
     };
     let stream = maybe_fragment(stream, tls);
     let handshake = async {
-        if tls.reality.as_ref().is_some_and(|r| r.enabled)
-            || tls.utls.as_ref().is_some_and(|u| u.enabled)
+        if (tls.reality.as_ref().is_some_and(|r| r.enabled)
+            || tls.utls.as_ref().is_some_and(|u| u.enabled))
+            && !tls.ech.as_ref().is_some_and(|e| e.enabled)
         {
             let roots = custom_roots(tls)?;
             let client = client_cert(tls)?;
@@ -580,7 +579,7 @@ pub fn tls_client_config(
             "tls reality: not supported over QUIC/rustls path (TCP uTLS path only)",
         ));
     }
-    check_ech(tls)?;
+    let ech_list = ech_config_list(tls)?;
     let mut provider = rustls::crypto::ring::default_provider();
     if !tls.cipher_suites.is_empty() {
         // Go cipher_suites names (tls.CipherSuites()); TLS 1.3
@@ -660,9 +659,25 @@ pub fn tls_client_config(
             }
         }
     };
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&versions)
-        .map_err(|e| msg(format!("tls config: {e}")))?;
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider));
+    let builder = match &ech_list {
+        // ECH handshake via rustls + our HPKE suites (hpke.rs).
+        // Deviation: with uTLS also enabled the fingerprint
+        // shape is lost (official utls does both).
+        Some(der) => {
+            let ech_config = rustls::client::EchConfig::new(
+                rustls::pki_types::EchConfigListBytes::from(der.as_slice()),
+                crate::hpke::ALL_SUITES,
+            )
+            .map_err(|e| msg(format!("tls ech: {e}")))?;
+            builder
+                .with_ech(rustls::client::EchMode::Enable(ech_config))
+                .map_err(|e| msg(format!("tls ech: {e}")))?
+        }
+        None => builder
+            .with_protocol_versions(&versions)
+            .map_err(|e| msg(format!("tls config: {e}")))?,
+    };
     let cert_pins = crate::tls13::decode_pins(&tls.certificate_sha256)?;
     let spki_pins = crate::tls13::decode_pins(&tls.certificate_public_key_sha256)?;
     let verify_name = tls

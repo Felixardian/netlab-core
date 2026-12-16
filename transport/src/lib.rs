@@ -5,6 +5,8 @@
 //! SBR xhttp), multiplex sessions (sing-mux), QUIC datagram
 //! helpers, userspace IP stack device.
 
+pub mod brutal;
+pub mod hpke;
 pub mod mux;
 pub mod quic;
 pub mod stack;

@@ -923,35 +923,54 @@ fn ech_config_list_b64() -> String {
 }
 
 #[tokio::test]
-async fn ech_parsed_then_explicit_error() {
-    let echo = echo_server().await;
-    let server = vless_plain_server().await;
-    // Valid config: parsed, then explicit unimplemented error at dial.
-    let mixed = run_config(format!(
-        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server},"uuid":"{UUID}",
-            "tls":{{"enabled":true,"server_name":"example.com",
-                    "ech":{{"enabled":true,"config":["{}"]}}}}}}"#,
+async fn ech_client_hello_wire_format() {
+    // Capture the ClientHello: outer SNI must be the ECH
+    // public_name, the encrypted_client_hello extension
+    // (0xfe0d) present, and the inner server_name must not
+    // appear in plaintext. (No ECH server in rustls; HPKE is
+    // pinned by the RFC 9180 vector in transport::hpke.)
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let server = listener.local_addr().unwrap().port();
+    let capture = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).await.unwrap();
+        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        payload
+    });
+    let config = format!(
+        r#"{{"outbounds":[{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server},"uuid":"{UUID}",
+            "tls":{{"enabled":true,"server_name":"inner.example.org","insecure":true,
+                    "ech":{{"enabled":true,"config":["{}"]}}}}}}]}}"#,
         ech_config_list_b64()
-    ))
-    .await;
-    let mut s = TcpStream::connect(("127.0.0.1", mixed)).await.unwrap();
-    s.write_all(&[5, 1, 0]).await.unwrap();
-    let mut r = [0u8; 2];
-    s.read_exact(&mut r).await.unwrap();
-    let mut req = vec![5, 1, 0, 1, 127, 0, 0, 1];
-    req.extend_from_slice(&echo.to_be_bytes());
-    s.write_all(&req).await.unwrap();
-    let mut head = [0u8; 10];
-    let read =
-        tokio::time::timeout(std::time::Duration::from_secs(5), s.read_exact(&mut head)).await;
-    assert!(read.is_err() || read.unwrap().is_err() || head[1] != 0);
-
-    // Direct tls_wrap error text carries parse result.
+    );
+    let options = option::parse(&config).unwrap();
+    let tls = match &options.outbounds[0].kind {
+        option::OutboundKind::Vless { tls, .. } => tls.clone().unwrap(),
+        _ => panic!(),
+    };
+    let stream = TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+    let _ = transport::tls::tls_wrap(Box::pin(stream), &tls, "127.0.0.1").await;
+    let hello = capture.await.unwrap();
+    let text = String::from_utf8_lossy(&hello);
+    assert!(text.contains("example.com"), "outer SNI is public_name");
+    assert!(
+        !text.contains("inner.example.org"),
+        "inner SNI must be encrypted"
+    );
+    assert!(
+        hello.windows(2).any(|w| w == [0xfe, 0x0d]),
+        "ECH extension present"
+    );
+    // Query-only ECH errors explicitly (DNS lookup not ported).
     let config = format!(
         r#"{{"outbounds":[{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server},"uuid":"{UUID}",
             "tls":{{"enabled":true,"server_name":"example.com",
-                    "ech":{{"enabled":true,"config":["{}"]}}}}}}]}}"#,
-        ech_config_list_b64()
+                    "ech":{{"enabled":true,"query_server_name":"example.com"}}}}}}]}}"#
     );
     let options = option::parse(&config).unwrap();
     let tls = match &options.outbounds[0].kind {
@@ -963,11 +982,7 @@ async fn ech_parsed_then_explicit_error() {
         Ok(_) => panic!("expected error"),
         Err(e) => e.to_string(),
     };
-    assert!(
-        err.contains("ECH handshake unimplemented") && err.contains("example.com"),
-        "{err}"
-    );
-    // Bad config errors in parsing, query_server_name noted.
+    assert!(err.contains("DNS HTTPS lookup unimplemented"), "{err}");
     let parsed = transport::tls13::parse_ech_config_list(&[0, 2, 0xfe, 0x0d]);
     assert!(parsed.is_err());
 }
