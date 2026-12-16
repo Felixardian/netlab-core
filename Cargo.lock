@@ -2197,17 +2197,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
-name = "singbox-config"
+name = "sing-box-adapter"
 version = "0.1.0"
 dependencies = [
- "regex",
- "serde",
- "serde_json",
- "thiserror",
+ "sing-box-common",
+ "sing-box-option",
+ "tokio",
 ]
 
 [[package]]
-name = "singbox-core"
+name = "sing-box-box"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
@@ -2225,18 +2224,116 @@ dependencies = [
  "md-5",
  "quinn",
  "rcgen",
- "regex",
- "ring",
  "russh",
  "rustls",
- "rustls-webpki",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "sha3 0.10.9",
- "singbox-config",
+ "sing-box-adapter",
+ "sing-box-common",
+ "sing-box-endpoint",
+ "sing-box-engine",
+ "sing-box-option",
+ "sing-box-proto",
+ "sing-box-transport",
  "smoltcp",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "sing-box-common"
+version = "0.1.0"
+dependencies = [
  "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "sing-box-endpoint"
+version = "0.1.0"
+dependencies = [
+ "boringtun",
+ "sing-box-adapter",
+ "sing-box-common",
+ "sing-box-option",
+ "sing-box-transport",
+ "smoltcp",
+ "tokio",
+]
+
+[[package]]
+name = "sing-box-engine"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "rustls",
+ "sing-box-adapter",
+ "sing-box-common",
+ "sing-box-endpoint",
+ "sing-box-option",
+ "sing-box-proto",
+ "sing-box-transport",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "sing-box-option"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sing-box-proto"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
+ "blake2 0.10.6",
+ "blake3",
+ "bytes",
+ "chacha20poly1305",
+ "getrandom 0.3.4",
+ "h3",
+ "h3-quinn",
+ "hkdf 0.12.4",
+ "http",
+ "md-5",
+ "quinn",
+ "ring",
+ "russh",
+ "rustls",
+ "rustls-webpki",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "sing-box-adapter",
+ "sing-box-common",
+ "sing-box-option",
+ "sing-box-transport",
+ "smoltcp",
+ "tokio",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "sing-box-transport"
+version = "0.1.0"
+dependencies = [
+ "blake2 0.10.6",
+ "getrandom 0.3.4",
+ "quinn",
+ "rustls",
+ "sing-box-common",
+ "sing-box-option",
+ "smoltcp",
  "tokio",
  "tokio-rustls",
  "webpki-roots 0.26.11",

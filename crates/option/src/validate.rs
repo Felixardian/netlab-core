@@ -1,0 +1,358 @@
+use crate::*;
+use std::collections::HashSet;
+
+pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
+    let mut inbound_tags = HashSet::new();
+    for inbound in &options.inbounds {
+        if !inbound_tags.insert(inbound.tag.clone()) {
+            problems.push(format!("duplicate inbound tag: {}", inbound.tag));
+        }
+    }
+    let mut outbound_tags = HashSet::new();
+    for outbound in &options.outbounds {
+        if !outbound_tags.insert(outbound.tag.clone()) {
+            problems.push(format!("duplicate outbound tag: {}", outbound.tag));
+        }
+    }
+    // Endpoints share the outbound namespace (option/options.go
+    // checkEndpoints/checkOutbounds duplicate tag check).
+    for endpoint in &options.endpoints {
+        if !outbound_tags.insert(endpoint.tag.clone()) {
+            problems.push(format!("duplicate outbound tag: {}", endpoint.tag));
+        }
+    }
+    let mut provider_tags = HashSet::new();
+    for provider in &options.providers {
+        if !provider_tags.insert(provider.tag.clone()) {
+            problems.push(format!("duplicate provider tag: {}", provider.tag));
+        }
+        if let ProviderKind::Remote {
+            download_detour: Some(detour),
+            ..
+        } = &provider.kind
+        {
+            if !outbound_tags.contains(detour) {
+                problems.push(format!(
+                    "download_detour references unknown outbound: {detour}"
+                ));
+            }
+        }
+        if let ProviderKind::Local { overrides, .. } | ProviderKind::Remote { overrides, .. } =
+            &provider.kind
+        {
+            if let Some(detour) = &overrides.dialer_detour {
+                if !outbound_tags.contains(detour) {
+                    problems.push(format!(
+                        "override_dialer.detour references unknown outbound: {detour}"
+                    ));
+                }
+            }
+        }
+    }
+    // Provider nodes are dynamic (`<provider>/<node>`,
+    // adapter/provider/adapter.go resolveOutboundTags), so a reference
+    // into a known provider cannot be checked statically. The implicit
+    // Compatible fallback exists when providers are configured
+    // (protocol/group/provider_members.go collectProviderOutbounds).
+    let check_ref = |tag: &str, what: &str, problems: &mut Vec<String>| {
+        let provider_node = tag
+            .split_once('/')
+            .is_some_and(|(provider, node)| provider_tags.contains(provider) && !node.is_empty());
+        if !outbound_tags.contains(tag)
+            && !provider_node
+            && !(tag == "Compatible" && !provider_tags.is_empty())
+        {
+            problems.push(format!("{what} references unknown outbound: {tag}"));
+        }
+    };
+    for endpoint in &options.endpoints {
+        if let EndpointKind::WireGuard(wg) = &endpoint.kind {
+            if let Some(detour) = &wg.detour {
+                check_ref(detour, "detour", problems);
+            }
+        }
+    }
+    let check_group =
+        |group: &GroupProviders, outbounds: &[String], tag: &str, problems: &mut Vec<String>| {
+            // protocol/group/{selector,urltest,loadbalance}.go start():
+            // provider must exist, direct+provider must not both be empty.
+            for provider in &group.providers {
+                if !provider_tags.contains(provider) {
+                    problems.push(format!("outbound provider not found: {provider}"));
+                }
+            }
+            let mut seen = HashSet::new();
+            for provider in &group.providers {
+                if !seen.insert(provider) {
+                    problems.push(format!("duplicate provider tag in group {tag}: {provider}"));
+                }
+            }
+            if outbounds.is_empty() && group.providers.is_empty() && !group.use_all_providers {
+                problems.push("missing outbound and provider tags".into());
+            }
+        };
+    for outbound in &options.outbounds {
+        match &outbound.kind {
+            OutboundKind::Direct { detour, .. }
+            | OutboundKind::Socks { detour, .. }
+            | OutboundKind::Shadowsocks { detour, .. }
+            | OutboundKind::Vless { detour, .. }
+            | OutboundKind::Vmess { detour, .. }
+            | OutboundKind::Trojan { detour, .. }
+            | OutboundKind::AnyTls { detour, .. }
+            | OutboundKind::ShadowTls { detour, .. }
+            | OutboundKind::Hysteria2 { detour, .. }
+            | OutboundKind::Tuic { detour, .. }
+            | OutboundKind::Ssh { detour, .. }
+            | OutboundKind::Http { detour, .. } => {
+                if let Some(d) = detour {
+                    check_ref(d, "detour", problems);
+                }
+            }
+            OutboundKind::Selector {
+                outbounds,
+                default,
+                group,
+                ..
+            } => {
+                check_group(group, outbounds, &outbound.tag, problems);
+                let mut seen = HashSet::new();
+                for member in outbounds {
+                    if !seen.insert(member) {
+                        problems.push(format!("duplicate tag: {member}"));
+                    }
+                    check_ref(member, "selector member", problems);
+                }
+                // protocol/group/selector.go checkDefault.
+                if let Some(d) = default {
+                    if !outbounds.contains(d) {
+                        let bound: Vec<&String> = if group.use_all_providers {
+                            options.providers.iter().map(|p| &p.tag).collect()
+                        } else {
+                            group.providers.iter().collect()
+                        };
+                        if bound.is_empty() {
+                            problems.push(format!("default outbound not found: {d}"));
+                        } else if outbounds.is_empty() && d == "Compatible" {
+                            // Implicit fallback member.
+                        } else if !bound.iter().any(|provider| {
+                            d.strip_prefix(&format!("{provider}/"))
+                                .is_some_and(|node| !node.is_empty())
+                        }) {
+                            problems.push(format!(
+                                "default outbound not found: {d} (provider outbounds must be referenced as <provider tag>/<outbound tag>)"
+                            ));
+                        } else {
+                            if let Some(exclude) = &group.exclude {
+                                if regex::Regex::new(exclude).is_ok_and(|re| re.is_match(d)) {
+                                    problems.push(format!(
+                                        "default outbound is excluded by exclude: {d}"
+                                    ));
+                                }
+                            }
+                            if let Some(include) = &group.include {
+                                if regex::Regex::new(include).is_ok_and(|re| !re.is_match(d)) {
+                                    problems.push(format!(
+                                        "default outbound is not matched by include: {d}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            OutboundKind::UrlTest {
+                outbounds,
+                interval,
+                idle_timeout,
+                group,
+                ..
+            } => {
+                // protocol/group/urltest.go NewURLTest/NewURLTestGroup:
+                // missing/duplicate tags, interval <= idle_timeout after
+                // defaults (constant/timeout.go: 3m / 30m).
+                check_group(group, outbounds, &outbound.tag, problems);
+                let mut seen = HashSet::new();
+                for member in outbounds {
+                    if !seen.insert(member) {
+                        problems.push(format!("duplicate tag: {member}"));
+                    }
+                    check_ref(member, "group member", problems);
+                }
+                let parse_field = |v: &Option<String>, name: &str, problems: &mut Vec<String>| {
+                    v.as_ref().map(|s| {
+                        parse_duration(s).unwrap_or_else(|| {
+                            problems.push(format!("invalid {name}: {s}"));
+                            std::time::Duration::ZERO
+                        })
+                    })
+                };
+                let interval = parse_field(interval, "interval", problems)
+                    .filter(|d| !d.is_zero())
+                    .unwrap_or(std::time::Duration::from_secs(180));
+                let idle = parse_field(idle_timeout, "idle_timeout", problems)
+                    .filter(|d| !d.is_zero())
+                    .unwrap_or(std::time::Duration::from_secs(1800));
+                if interval > idle {
+                    problems.push("interval must be less or equal than idle_timeout".into());
+                }
+            }
+            OutboundKind::LoadBalance {
+                outbounds, group, ..
+            } => {
+                check_group(group, outbounds, &outbound.tag, problems);
+                for member in outbounds {
+                    check_ref(member, "group member", problems);
+                }
+            }
+            OutboundKind::Block | OutboundKind::Pass => {}
+        }
+    }
+    if let Some(final_tag) = &options.route.final_outbound {
+        check_ref(final_tag, "route final", problems);
+    }
+    for rule in &options.route.rules {
+        for tag in &rule.inbound {
+            if !inbound_tags.contains(tag) {
+                problems.push(format!("rule references unknown inbound: {tag}"));
+            }
+        }
+        if let RuleAction::Route { outbound } = &rule.action {
+            check_ref(outbound, "rule outbound", problems);
+        }
+        for cidr in &rule.ip_cidr {
+            if parse_cidr(cidr).is_none() {
+                problems.push(format!("invalid ip_cidr: {cidr}"));
+            }
+        }
+    }
+    // DNS reference integrity.
+    let mut dns_tags = HashSet::new();
+    for server in &options.dns.servers {
+        if !dns_tags.insert(server.tag.clone()) {
+            problems.push(format!("duplicate dns server tag: {}", server.tag));
+        }
+    }
+    let check_dns_ref = |tag: &str, what: &str, problems: &mut Vec<String>| {
+        if !dns_tags.contains(tag) {
+            problems.push(format!("{what} references unknown dns server: {tag}"));
+        }
+    };
+    if let Some(final_tag) = &options.dns.final_server {
+        check_dns_ref(final_tag, "dns final", problems);
+    }
+    for server in &options.dns.servers {
+        match &server.kind {
+            DnsServerKind::Group { servers } => {
+                if servers.is_empty() {
+                    problems.push(format!("group dns server {} has no servers", server.tag));
+                }
+                for member in servers {
+                    check_dns_ref(member, "group dns member", problems);
+                }
+            }
+            DnsServerKind::Udp(r)
+            | DnsServerKind::Tcp(r)
+            | DnsServerKind::Tls(r)
+            | DnsServerKind::Https { remote: r, .. } => {
+                if let Some(d) = &r.detour {
+                    check_ref(d, "dns server detour", problems);
+                }
+                if let Some(resolver) = &r.domain_resolver {
+                    check_dns_ref(&resolver.server, "dns server domain_resolver", problems);
+                }
+            }
+            DnsServerKind::Local { detour: Some(d) } => {
+                check_ref(d, "dns server detour", problems);
+            }
+            _ => {}
+        }
+    }
+    fn check_dns_rule(
+        rule: &DnsRule,
+        dns_tags: &HashSet<String>,
+        inbound_tags: &HashSet<String>,
+        problems: &mut Vec<String>,
+    ) {
+        let action = match rule {
+            DnsRule::Default {
+                inbound, action, ..
+            } => {
+                for tag in inbound {
+                    if !inbound_tags.contains(tag) {
+                        problems.push(format!("dns rule references unknown inbound: {tag}"));
+                    }
+                }
+                action
+            }
+            DnsRule::Logical { rules, action, .. } => {
+                for sub in rules {
+                    check_dns_rule(sub, dns_tags, inbound_tags, problems);
+                }
+                action
+            }
+        };
+        if let DnsAction::Route {
+            server: Some(tag), ..
+        } = action
+        {
+            if !dns_tags.contains(tag) {
+                problems.push(format!("dns rule references unknown dns server: {tag}"));
+            }
+        }
+    }
+    for rule in &options.dns.rules {
+        check_dns_rule(rule, &dns_tags, &inbound_tags, problems);
+    }
+    let check_resolver =
+        |resolver: &Option<DomainResolver>, what: &str, problems: &mut Vec<String>| {
+            if let Some(r) = resolver {
+                check_dns_ref(&r.server, what, problems);
+            }
+        };
+    check_resolver(
+        &options.route.default_domain_resolver,
+        "default_domain_resolver",
+        problems,
+    );
+    for endpoint in &options.endpoints {
+        if let EndpointKind::WireGuard(wg) = &endpoint.kind {
+            check_resolver(&wg.domain_resolver, "domain_resolver", problems);
+        }
+    }
+    for outbound in &options.outbounds {
+        match &outbound.kind {
+            OutboundKind::Direct {
+                domain_resolver, ..
+            }
+            | OutboundKind::Socks {
+                domain_resolver, ..
+            }
+            | OutboundKind::Shadowsocks {
+                domain_resolver, ..
+            }
+            | OutboundKind::Vless {
+                domain_resolver, ..
+            }
+            | OutboundKind::Vmess {
+                domain_resolver, ..
+            }
+            | OutboundKind::Trojan {
+                domain_resolver, ..
+            }
+            | OutboundKind::AnyTls {
+                domain_resolver, ..
+            }
+            | OutboundKind::ShadowTls {
+                domain_resolver, ..
+            }
+            | OutboundKind::Hysteria2 {
+                domain_resolver, ..
+            }
+            | OutboundKind::Tuic {
+                domain_resolver, ..
+            } => check_resolver(domain_resolver, "domain_resolver", problems),
+            _ => {}
+        }
+    }
+}

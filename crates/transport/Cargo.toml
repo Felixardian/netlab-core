@@ -1,0 +1,21 @@
+[package]
+name = "sing-box-transport"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "transport"
+path = "src/lib.rs"
+
+[dependencies]
+common = { path = "../common", package = "sing-box-common" }
+option = { path = "../option", package = "sing-box-option" }
+tokio = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
+blake2 = { workspace = true }
+quinn = { workspace = true }
+getrandom = { workspace = true }
+smoltcp = { workspace = true }

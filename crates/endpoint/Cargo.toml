@@ -1,0 +1,18 @@
+[package]
+name = "sing-box-endpoint"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "endpoint"
+path = "src/lib.rs"
+
+[dependencies]
+common = { path = "../common", package = "sing-box-common" }
+option = { path = "../option", package = "sing-box-option" }
+adapter = { path = "../adapter", package = "sing-box-adapter" }
+transport = { path = "../transport", package = "sing-box-transport" }
+tokio = { workspace = true }
+boringtun = { workspace = true }
+smoltcp = { workspace = true }

@@ -1,0 +1,22 @@
+[package]
+name = "sing-box-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "engine"
+path = "src/lib.rs"
+
+[dependencies]
+common = { path = "../common", package = "sing-box-common" }
+option = { path = "../option", package = "sing-box-option" }
+adapter = { path = "../adapter", package = "sing-box-adapter" }
+transport = { path = "../transport", package = "sing-box-transport" }
+proto = { path = "../proto", package = "sing-box-proto" }
+endpoint = { path = "../endpoint", package = "sing-box-endpoint" }
+tokio = { workspace = true }
+regex = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }

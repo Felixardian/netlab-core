@@ -1,0 +1,38 @@
+[package]
+name = "sing-box-proto"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "proto"
+path = "src/lib.rs"
+
+[dependencies]
+common = { path = "../common", package = "sing-box-common" }
+option = { path = "../option", package = "sing-box-option" }
+adapter = { path = "../adapter", package = "sing-box-adapter" }
+transport = { path = "../transport", package = "sing-box-transport" }
+tokio = { workspace = true }
+rustls = { workspace = true }
+aes-gcm = { workspace = true }
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+md-5 = { workspace = true }
+getrandom = { workspace = true }
+blake3 = { workspace = true }
+aes = { workspace = true }
+sha3 = { workspace = true }
+quinn = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+http = { workspace = true }
+blake2 = { workspace = true }
+bytes = { workspace = true }
+ring = { workspace = true }
+rustls-webpki = { workspace = true }
+smoltcp = { workspace = true }
+russh = { workspace = true }
+webpki-roots = { workspace = true }

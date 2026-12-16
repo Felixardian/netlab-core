@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/singbox-config", "crates/singbox-core"]
+members = ["crates/common", "crates/option", "crates/adapter", "crates/transport", "crates/proto", "crates/endpoint", "crates/engine", "crates/box"]
 
 [workspace.package]
 edition = "2021"

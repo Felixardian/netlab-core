@@ -1,0 +1,457 @@
+//! UDP data plane: packet connections, NAT/session table, and the
+//! per-protocol UDP wire formats that ride on a datagram transport
+//! or a stream.
+//!
+//! Reference (official sing-box, SagerNet/sing-box):
+//! - Routing a packet connection (rule match with network=udp,
+//!   reject/hijack-dns actions, outbound ListenPacket, bidirectional
+//!   packet copy with an activity timeout): `route/route.go`
+//!   `routePacketConnection`, `route/conn.go`
+//!   `ConnectionManager.NewPacketConnection`, `route/splice.go`
+//!   `packetTimeout` (route-option udp_timeout, else protocol
+//!   timeout by sniffed/port protocol), `constant/timeout.go`
+//!   (UDPTimeout 5m; PortProtocols/ProtocolTimeouts: dns/ntp/stun
+//!   10s, quic/dtls 30s), `common/canceler/packet.go` (timeout
+//!   refreshed by read/write activity).
+//! - Domain destination unmapping / NAT address rewriting:
+//!   sagernet/sing `common/bufio/nat.go` (bidirectional NAT packet
+//!   conn: replies from the resolved address are presented as the
+//!   original destination). Here the reply source reported by the
+//!   packet conn is passed through; direct replies therefore carry
+//!   the resolved IP (see deviations).
+//! - SOCKS5 UDP: `protocol/socks/inbound.go` +
+//!   `protocol/mixed/inbound.go` (udp_timeout default UDPTimeout),
+//!   sagernet/sing `protocol/socks/handshake.go` (UDP ASSOCIATE:
+//!   listen UDP on the TCP local address, reply bind address, wait
+//!   for the first packet under the timeout), `protocol/socks/
+//!   packet.go` (RSV/FRAG/ATYP header; FRAG byte is skipped, not
+//!   validated, upstream), `protocol/socks/client.go`
+//!   (CommandUDPAssociate, unspecified bind address falls back to
+//!   the server address).
+//! - Shadowsocks UDP: `protocol/shadowsocks/outbound.go`
+//!   (ListenPacket dials UDP to the server, method DialPacketConn);
+//!   sagernet/sing-shadowsocks `shadowaead/protocol.go`
+//!   clientPacketConn (per-packet salt, HKDF-SHA1 "ss-subkey",
+//!   zero nonce, socksaddr+payload), `shadowaead_2022/protocol.go`
+//!   clientPacketConn + `slidingwindow.go` (session/packet ids,
+//!   identity headers, AES block-encrypted header + session-key
+//!   AEAD with header[4:16] nonce, chacha20 XChaCha with 24-byte
+//!   nonce, timestamp ±30s, replay window, port-53 padding,
+//!   server-session rollover rules), `none.go` nonePacketConn
+//!   (plain socksaddr+payload).
+//! - VLESS UDP: `protocol/vless/outbound.go` (packet_encoding
+//!   absent = xudp, "" = plain, "packetaddr"; packetaddr rejects
+//!   domain destinations), sagernet/sing-vmess `vless/client.go`
+//!   PacketConn (CommandUDP request, u16 length-prefixed packets,
+//!   response header read before first packet; WritePacketRequest
+//!   writes zero addons even with flow), `xudp.go` (mux frames:
+//!   length, status new/keep, option data, network byte, vmess
+//!   addrport, u16 data length), `packetaddr/` (magic address
+//!   `sp.packet-addr.v2fly.arpa`, per-packet family byte 1/2 +
+//!   IP + port prefix, fqdn unsupported).
+//! - TUN UDP NAT: sagernet/sing-tun `udp_nat.go` (session key by
+//!   mapping mode: endpoint-independent = source only,
+//!   address-dependent = + destination address,
+//!   address-and-port-dependent = + destination port; filtering
+//!   modes gate reply peers; LRU cap udp_nat_max, default 16384;
+//!   session lifetime = udp_timeout refreshed by activity),
+//!   `stack.go` StackOptions, `protocol/tun/inbound.go`
+//!   (udp_timeout default UDPTimeout).
+//! - Hysteria2/TUIC UDP datagrams: see `quic.rs`.
+//! - VMess UDP: `protocol/vmess/outbound.go` ListenPacket
+//!   (packet_encoding "" = CommandUDP chunk packets bound to the
+//!   destination, "packetaddr" = magic destination, "xudp" =
+//!   CommandMux XUDP frames); see `vmess.rs`.
+//! - Trojan UDP: `protocol/trojan/outbound.go` ListenPacket +
+//!   `transport/trojan/protocol.go` ClientPacketConn (CommandUDP
+//!   handshake, then per packet socksaddr + u16 length + CRLF +
+//!   payload; ReadPacket mirrors it).
+//! - AnyTLS UDP: `protocol/anytls/outbound.go` UoT client (sing
+//!   `common/uot`: dial magic `sp.v2.udp-over-tcp.arpa`, request
+//!   isConnect=false + destination socksaddr, then per packet
+//!   AddrParser address (family 0/1/2) + u16 length + payload).
+//!
+//! Deviations (explicit):
+//! - One routed packet connection per NAT session, as upstream:
+//!   route rules are evaluated for the first destination of a
+//!   session; later destinations in the same session reuse the
+//!   outbound (endpoint-independent mapping). This matches the
+//!   official packet-connection model, it is not per-packet
+//!   routing.
+//! - No interface classification in the endpoint-independent NAT
+//!   key (sing-tun classify() egress interface index); sessions
+//!   are keyed by inbound + source (+ destination per mapping).
+//! - Reply source addresses are not rewritten to the original
+//!   domain destination (bufio NAT unmapping); the actual peer
+//!   address from the packet conn is reported.
+//! - shadowtls is TCP-only upstream and errors as such; ssh is
+//!   TCP-only upstream too. TUIC udp_over_stream (UoT) is not
+//!   ported and errors. VMess plain UDP is bound to the first
+//!   destination (official clientPacketConn ignores per-packet
+//!   destination); packets over the 15000 chunk size error.
+//! - SS2022 chacha packet nonce is fresh getrandom per packet
+//!   (upstream derives it from a blake3 XOF stream; wire format
+//!   identical).
+
+use adapter::{NatBehavior, PacketConn, ReplySink};
+use common::{CoreError, UdpAddr};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub use adapter::{NatBehavior as NatBehaviorAlias, ReplySink as ReplySinkAlias};
+pub use common::UdpAddr as UdpAddrAlias;
+
+use tokio::sync::Notify;
+
+/// constant/timeout.go UDPTimeout.
+pub const UDP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// constant/timeout.go PortProtocols + ProtocolTimeouts.
+pub fn protocol_timeout(port: u16) -> Option<Duration> {
+    match port {
+        53 | 123 | 3478 => Some(Duration::from_secs(10)),
+        443 => Some(Duration::from_secs(30)),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct SentPeers {
+    addrs: HashSet<(String, u16)>,
+    ips: HashSet<IpAddr>,
+    domain: bool,
+}
+
+impl SentPeers {
+    fn record(&mut self, dst: &UdpAddr) {
+        self.addrs.insert((dst.host.clone(), dst.port));
+        match dst.ip() {
+            Some(ip) => {
+                self.ips.insert(ip);
+            }
+            None => self.domain = true,
+        }
+    }
+
+    /// sing-tun udp_nat.go allowPeer.
+    fn allow(&self, peer: &UdpAddr, filtering: NatBehavior) -> bool {
+        match filtering {
+            NatBehavior::EndpointIndependent => true,
+            NatBehavior::AddressDependent => {
+                self.domain || peer.ip().is_some_and(|ip| self.ips.contains(&ip))
+            }
+            NatBehavior::AddressAndPortDependent => {
+                self.domain || self.addrs.contains(&(peer.host.clone(), peer.port))
+            }
+        }
+    }
+}
+
+struct UdpSession {
+    conn: Arc<PacketConn>,
+    last_active: Mutex<Instant>,
+    timeout: Duration,
+    sent: Mutex<SentPeers>,
+    filtering: NatBehavior,
+    reply: ReplySink,
+    closed: AtomicBool,
+    close_notify: Notify,
+}
+
+impl UdpSession {
+    fn touch(&self) {
+        *self.last_active.lock().unwrap() = Instant::now();
+    }
+    fn expired(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+            || self.last_active.lock().unwrap().elapsed() >= self.timeout
+    }
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.close_notify.notify_waiters();
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct SessionKey {
+    inbound: String,
+    src: (IpAddr, u16),
+    dst_ip: Option<IpAddr>,
+    dst_port: Option<u16>,
+}
+
+/// Engine UDP session/NAT table. Sessions are routed once (first
+/// destination) and expire after an activity timeout, mirroring
+/// the official packet-connection + sing-tun UDP NAT model.
+pub struct UdpSessions {
+    map: Mutex<HashMap<SessionKey, Arc<UdpSession>>>,
+    create_lock: tokio::sync::Mutex<()>,
+}
+
+impl Default for UdpSessions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UdpSessions {
+    pub fn new() -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+            create_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.map.lock().unwrap().len()
+    }
+
+    pub fn close_all(&self) {
+        let sessions: Vec<Arc<UdpSession>> =
+            self.map.lock().unwrap().drain().map(|(_, v)| v).collect();
+        for session in sessions {
+            session.close();
+        }
+    }
+
+    fn key(inbound: &str, src: (IpAddr, u16), dst: &UdpAddr, mapping: NatBehavior) -> SessionKey {
+        SessionKey {
+            inbound: inbound.to_string(),
+            src,
+            dst_ip: match mapping {
+                NatBehavior::EndpointIndependent => None,
+                _ => dst.ip(),
+            },
+            dst_port: match mapping {
+                NatBehavior::AddressAndPortDependent => Some(dst.port),
+                _ => None,
+            },
+        }
+    }
+
+    /// Forward one client packet. `create` builds the routed packet
+    /// connection for a new session (route evaluation happens
+    /// there, once per session). `nat_max` 0 = sing-tun default
+    /// 16384.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward<F, Fut>(
+        self: &Arc<Self>,
+        inbound: &str,
+        src: (IpAddr, u16),
+        dst: &UdpAddr,
+        payload: &[u8],
+        timeout: Duration,
+        mapping: NatBehavior,
+        filtering: NatBehavior,
+        nat_max: u32,
+        reply: impl FnOnce() -> ReplySink,
+        create: F,
+    ) -> Result<(), CoreError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<PacketConn, CoreError>>,
+    {
+        let key = Self::key(inbound, src, dst, mapping);
+        let existing = {
+            let map = self.map.lock().unwrap();
+            map.get(&key).cloned().filter(|s| !s.expired())
+        };
+        let session = match existing {
+            Some(session) => session,
+            None => {
+                let _guard = self.create_lock.lock().await;
+                let existing = {
+                    let map = self.map.lock().unwrap();
+                    map.get(&key).cloned().filter(|s| !s.expired())
+                };
+                match existing {
+                    Some(session) => session,
+                    None => {
+                        let conn = Arc::new(create().await?);
+                        let session = Arc::new(UdpSession {
+                            conn,
+                            last_active: Mutex::new(Instant::now()),
+                            timeout,
+                            sent: Mutex::new(SentPeers::default()),
+                            filtering,
+                            reply: reply(),
+                            closed: AtomicBool::new(false),
+                            close_notify: Notify::new(),
+                        });
+                        {
+                            let mut map = self.map.lock().unwrap();
+                            if let Some(old) = map.insert(
+                                SessionKey {
+                                    inbound: key.inbound.clone(),
+                                    src: key.src,
+                                    dst_ip: key.dst_ip,
+                                    dst_port: key.dst_port,
+                                },
+                                session.clone(),
+                            ) {
+                                old.close();
+                            }
+                            // LRU cap (sing-tun freelru MaxSize):
+                            // evict least-recently-active sessions.
+                            let max = if nat_max == 0 { 16384 } else { nat_max } as usize;
+                            while map.len() > max {
+                                let oldest = map
+                                    .iter()
+                                    .filter(|(_, s)| !Arc::ptr_eq(s, &session))
+                                    .min_by_key(|(_, s)| *s.last_active.lock().unwrap())
+                                    .map(|(k, s)| {
+                                        (
+                                            SessionKey {
+                                                inbound: k.inbound.clone(),
+                                                src: k.src,
+                                                dst_ip: k.dst_ip,
+                                                dst_port: k.dst_port,
+                                            },
+                                            s.clone(),
+                                        )
+                                    });
+                                match oldest {
+                                    Some((k, s)) => {
+                                        map.remove(&k);
+                                        s.close();
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                        self.spawn_reply_loop(key, session.clone());
+                        session
+                    }
+                }
+            }
+        };
+        session.sent.lock().unwrap().record(dst);
+        session.touch();
+        session.conn.send_to(payload, dst).await
+    }
+
+    fn spawn_reply_loop(self: &Arc<Self>, key: SessionKey, session: Arc<UdpSession>) {
+        let sessions = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if session.expired() {
+                    break;
+                }
+                let remaining = session
+                    .timeout
+                    .saturating_sub(session.last_active.lock().unwrap().elapsed());
+                tokio::select! {
+                    _ = session.close_notify.notified() => break,
+                    result = tokio::time::timeout(remaining, session.conn.recv_from()) => {
+                        match result {
+                            Ok(Ok((source, payload))) => {
+                                if session.sent.lock().unwrap().allow(&source, session.filtering) {
+                                    session.touch();
+                                    session.reply.deliver(&source, &payload).await;
+                                }
+                            }
+                            Ok(Err(_)) => break,
+                            Err(_) => continue, // re-check expiry
+                        }
+                    }
+                }
+            }
+            session.close();
+            let mut map = sessions.map.lock().unwrap();
+            if map
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &session))
+            {
+                map.remove(&key);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adapter::channel_pair;
+    use common::msg;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn nat_session_mapping_filtering_and_expiry() {
+        let sessions = Arc::new(UdpSessions::new());
+        let (conn, reply_inject, mut sent_rx) = channel_pair();
+        let conn = std::sync::Mutex::new(Some(conn));
+        let (reply_tx, mut reply_rx) = mpsc::channel(16);
+        let src: (IpAddr, u16) = ("10.0.0.2".parse().unwrap(), 12345);
+        let dst = UdpAddr::new("8.8.8.8", 53);
+        let forward = |sessions: Arc<UdpSessions>,
+                       dst: UdpAddr,
+                       payload: &'static [u8],
+                       reply_tx: mpsc::Sender<(UdpAddr, Vec<u8>)>| async move {
+            sessions
+                .forward(
+                    "tun-in",
+                    src,
+                    &dst,
+                    payload,
+                    Duration::from_millis(300),
+                    NatBehavior::EndpointIndependent,
+                    NatBehavior::AddressAndPortDependent,
+                    0,
+                    || ReplySink::Channel(reply_tx),
+                    || async { Err(msg("must reuse session")) },
+                )
+                .await
+        };
+        // First packet creates the session.
+        sessions
+            .forward(
+                "tun-in",
+                src,
+                &dst,
+                b"one",
+                Duration::from_millis(300),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::AddressAndPortDependent,
+                0,
+                || ReplySink::Channel(reply_tx.clone()),
+                || async { Ok(conn.lock().unwrap().take().unwrap()) },
+            )
+            .await
+            .unwrap();
+        // Second destination reuses the endpoint-independent session.
+        forward(
+            sessions.clone(),
+            UdpAddr::new("1.1.1.1", 53),
+            b"two",
+            reply_tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent_rx.recv().await.unwrap().1, b"one");
+        assert_eq!(sent_rx.recv().await.unwrap().1, b"two");
+        assert_eq!(sessions.count(), 1);
+        // Filtering: reply from an uncontacted peer is dropped,
+        // reply from a contacted peer is delivered.
+        reply_inject
+            .send((UdpAddr::new("9.9.9.9", 53), b"bad".to_vec()))
+            .await
+            .unwrap();
+        reply_inject
+            .send((UdpAddr::new("8.8.8.8", 53), b"good".to_vec()))
+            .await
+            .unwrap();
+        let (source, payload) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source, UdpAddr::new("8.8.8.8", 53));
+        assert_eq!(payload, b"good");
+        // Idle expiry removes the session.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(sessions.count(), 0);
+    }
+}
