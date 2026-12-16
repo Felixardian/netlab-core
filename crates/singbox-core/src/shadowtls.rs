@@ -1,4 +1,4 @@
-//! ShadowTLS outbound client (v1/v2; v3 pending, explicit error).
+//! ShadowTLS outbound client (v1/v2/v3).
 //!
 //! Reference (official): sing-box `protocol/shadowtls/outbound.go`
 //! (TLS required, version 0 -> 1, v1 forces TLS 1.2 min/max, ECH
@@ -9,14 +9,14 @@
 //! layer: type 23, version 0x0303, max plaintext 16384, unexpected
 //! record type error), `v3_constrat.go` (constants).
 //!
-//! Deviation (explicit): v3 needs a ClientHello session-ID
-//! generator (sing-shadowtls `v3_client.go` generateSessionID,
-//! official uses utls); rustls cannot set the session ID and
-//! rewriting the record would break the TLS transcript, so v3
-//! errors out until a manual TLS 1.3 handshake lands. Note the
+//! v3 lives in `shadowtls_v3.rs` (hand-written TLS 1.3 handshake,
+//! deviations stated there). Note the
 //! official outbound has no `handshake`/`handshake.detour` field
 //! (inbound-only, `option/shadowtls.go`); server reachability is
 //! the dialer `detour`.
+
+#[path = "shadowtls_v3.rs"]
+mod v3;
 
 use crate::protocol::tls_handshake_raw;
 use crate::{msg, BoxStream, CoreError};
@@ -192,9 +192,7 @@ pub async fn shadowtls_dial(
             let sum = hmac.lock().unwrap().sum()[..8].to_vec();
             Ok(record_bridge(raw.inner, Some(sum)))
         }
-        3 => Err(msg(
-            "shadowtls outbound: version 3 unimplemented (needs ClientHello session-id generator; rustls cannot set it)",
-        )),
+        3 => v3::dial_v3(stream, password, tls, server).await,
         other => Err(msg(format!(
             "shadowtls outbound: unknown protocol version: {other}"
         ))),

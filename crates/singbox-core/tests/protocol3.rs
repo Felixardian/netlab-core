@@ -1,4 +1,4 @@
-//! Protocol batch 3: anytls / shadowtls (v1, v2) through sing-box
+//! Protocol batch 3: anytls / shadowtls (v1, v2, v3) through sing-box
 //! JSON -> mixed -> echo. Servers are minimal self-implementations
 //! of the official wire formats (sing-anytls client/session,
 //! sing-shadowtls client/v2_hash/v2_conn).
@@ -390,4 +390,250 @@ fn anytls_shadowtls_config_errors() {
     );
     assert!(err.contains("unknown protocol version: 4"), "{err}");
     assert!(err.contains("handshake"), "{err}");
+}
+
+// ---- shadowtls v3 server (sing-shadowtls v3_client/v3_conn/v3_server) ----
+
+#[derive(Clone)]
+struct HmacSha1Chain {
+    inner: sha1::Sha1,
+    outer_pad: [u8; 64],
+}
+
+impl HmacSha1Chain {
+    fn new(key: &[u8]) -> Self {
+        let mut kb = [0u8; 64];
+        if key.len() > 64 {
+            kb[..20].copy_from_slice(&sha1::Sha1::digest(key));
+        } else {
+            kb[..key.len()].copy_from_slice(key);
+        }
+        let mut inner = sha1::Sha1::new();
+        inner.update(kb.iter().map(|b| b ^ 0x36).collect::<Vec<_>>());
+        let mut outer_pad = [0u8; 64];
+        for i in 0..64 {
+            outer_pad[i] = kb[i] ^ 0x5c;
+        }
+        Self { inner, outer_pad }
+    }
+    fn write(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+    fn sum(&self) -> [u8; 20] {
+        let ih = self.inner.clone().finalize();
+        let mut outer = sha1::Sha1::new();
+        outer.update(self.outer_pad);
+        outer.update(ih);
+        outer.finalize().into()
+    }
+}
+
+async fn read_record(raw: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut header = [0u8; 5];
+    raw.read_exact(&mut header).await.ok()?;
+    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    let mut frame = header.to_vec();
+    frame.resize(5 + len, 0);
+    raw.read_exact(&mut frame[5..]).await.ok()?;
+    Some(frame)
+}
+
+async fn shadowtls_v3_server(password: &'static str) -> u16 {
+    let config = tls_server_config(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut raw, _)) = listener.accept().await {
+            let config = config.clone();
+            tokio::spawn(async move {
+                // ClientHello: verify session-id HMAC (v3_server.go
+                // verifyClientHello).
+                let Some(hello) = read_record(&mut raw).await else {
+                    return;
+                };
+                assert_eq!(hello[0], 22);
+                assert_eq!(hello[5], 1);
+                assert_eq!(hello[43], 32, "session id length");
+                let mut mac_data = hello[5..72].to_vec();
+                mac_data.extend_from_slice(&[0, 0, 0, 0]);
+                mac_data.extend_from_slice(&hello[76..]);
+                let expected = hmac_sha1(password.as_bytes(), &mac_data);
+                if hello[72..76] != expected[..4] {
+                    return; // hmac mismatch: drop like official server
+                }
+
+                let mut conn = rustls::ServerConnection::new(config).unwrap();
+                let mut cursor = std::io::Cursor::new(hello);
+                if conn.read_tls(&mut cursor).is_err() || conn.process_new_packets().is_err() {
+                    return;
+                }
+                // Server flight: forward ServerHello/CCS as-is,
+                // transform application-data records (v3_client.go
+                // streamWrapper inverse).
+                let mut out = Vec::new();
+                while conn.wants_write() {
+                    if conn.write_tls(&mut out).is_err() {
+                        return;
+                    }
+                }
+                let mut server_random = [0u8; 32];
+                let mut read_chain: Option<HmacSha1Chain> = None;
+                let mut xor_key: Vec<u8> = Vec::new();
+                let mut pos = 0;
+                while pos + 5 <= out.len() {
+                    let len = u16::from_be_bytes([out[pos + 3], out[pos + 4]]) as usize;
+                    let record = &out[pos..pos + 5 + len];
+                    match record[0] {
+                        22 => {
+                            server_random.copy_from_slice(&record[11..43]);
+                            let mut chain = HmacSha1Chain::new(password.as_bytes());
+                            chain.write(&server_random);
+                            read_chain = Some(chain);
+                            let mut hasher = sha2::Sha256::new();
+                            use sha2::Digest as _;
+                            hasher.update(password.as_bytes());
+                            hasher.update(server_random);
+                            xor_key = hasher.finalize().to_vec();
+                            if raw.write_all(record).await.is_err() {
+                                return;
+                            }
+                        }
+                        23 => {
+                            let xored: Vec<u8> = record[5..]
+                                .iter()
+                                .enumerate()
+                                .map(|(i, b)| b ^ xor_key[i % xor_key.len()])
+                                .collect();
+                            let chain = read_chain.as_mut().unwrap();
+                            chain.write(&xored);
+                            let sum = chain.sum();
+                            let mut frame = vec![23, 3, 3];
+                            frame.extend_from_slice(&((4 + xored.len()) as u16).to_be_bytes());
+                            frame.extend_from_slice(&sum[..4]);
+                            frame.extend_from_slice(&xored);
+                            if raw.write_all(&frame).await.is_err() {
+                                return;
+                            }
+                        }
+                        _ => {
+                            if raw.write_all(record).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    pos += 5 + len;
+                }
+
+                // Client CCS + Finished, forwarded raw to TLS stack.
+                loop {
+                    let Some(frame) = read_record(&mut raw).await else {
+                        return;
+                    };
+                    let is_app = frame[0] == 23;
+                    let mut cursor = std::io::Cursor::new(frame);
+                    if conn.read_tls(&mut cursor).is_err() || conn.process_new_packets().is_err() {
+                        return;
+                    }
+                    if is_app && !conn.is_handshaking() {
+                        break;
+                    }
+                }
+
+                // Extra record matching the readHMAC chain: client
+                // verifiedConn must skip it via hmacIgnore.
+                {
+                    let dummy: Vec<u8> = [23, 3, 3, 0, 4, 9, 9, 9, 9].to_vec();
+                    let xored: Vec<u8> = dummy
+                        .iter()
+                        .enumerate()
+                        .map(|(i, b)| b ^ xor_key[i % xor_key.len()])
+                        .collect();
+                    let chain = read_chain.as_mut().unwrap();
+                    chain.write(&xored);
+                    let sum = chain.sum();
+                    let mut frame = vec![23, 3, 3];
+                    frame.extend_from_slice(&((4 + xored.len()) as u16).to_be_bytes());
+                    frame.extend_from_slice(&sum[..4]);
+                    frame.extend_from_slice(&xored);
+                    if raw.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                }
+
+                // Data plane: verify "C" chain, echo with "S" chain
+                // (v3_conn.go verifiedConn).
+                let mut verify = HmacSha1Chain::new(password.as_bytes());
+                verify.write(&server_random);
+                verify.write(b"C");
+                let mut add = HmacSha1Chain::new(password.as_bytes());
+                add.write(&server_random);
+                add.write(b"S");
+                loop {
+                    let Some(frame) = read_record(&mut raw).await else {
+                        return;
+                    };
+                    assert_eq!(frame[0], 23);
+                    assert_eq!(&frame[1..3], &[3, 3]);
+                    let payload = &frame[9..];
+                    verify.write(payload);
+                    let sum = verify.sum();
+                    assert_eq!(&frame[5..9], &sum[..4], "v3 client hmac mismatch");
+                    verify.write(&sum[..4]);
+                    add.write(payload);
+                    let sum = add.sum();
+                    add.write(&sum[..4]);
+                    let mut reply = vec![23, 3, 3];
+                    reply.extend_from_slice(&((4 + payload.len()) as u16).to_be_bytes());
+                    reply.extend_from_slice(&sum[..4]);
+                    reply.extend_from_slice(payload);
+                    if raw.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn shadowtls_v3_echo() {
+    let echo = echo_server().await;
+    let server = shadowtls_v3_server("secret").await;
+    let mixed = run_config(format!(
+        r#"{{"type":"shadowtls","tag":"proxy","server":"127.0.0.1","server_port":{server},"version":3,"password":"secret","tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_echo(mixed, echo, b"hello shadowtls v3").await,
+        b"hello shadowtls v3"
+    );
+    // second connection, larger payload spanning records
+    let payload = vec![0xABu8; 40000];
+    assert_eq!(socks5_echo(mixed, echo, &payload).await, payload);
+}
+
+#[tokio::test]
+async fn shadowtls_v3_wrong_password_rejected() {
+    let echo = echo_server().await;
+    let server = shadowtls_v3_server("secret").await;
+    let mixed = run_config(format!(
+        r#"{{"type":"shadowtls","tag":"proxy","server":"127.0.0.1","server_port":{server},"version":3,"password":"wrong","tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
+    ))
+    .await;
+    let mut s = TcpStream::connect(("127.0.0.1", mixed)).await.unwrap();
+    s.write_all(&[5, 1, 0]).await.unwrap();
+    let mut r = [0u8; 2];
+    s.read_exact(&mut r).await.unwrap();
+    let mut req = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    req.extend_from_slice(&echo.to_be_bytes());
+    s.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(5), s.read_exact(&mut head)).await;
+    match result {
+        Ok(Ok(_)) => assert_ne!(head[1], 0, "wrong password must not connect"),
+        Ok(Err(_)) => {} // connection dropped: also a rejection
+        Err(_) => panic!("wrong password attempt timed out"),
+    }
 }
