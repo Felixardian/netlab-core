@@ -311,7 +311,16 @@ async fn make_endpoint(
 ) -> Result<quinn::Endpoint, CoreError> {
     let runtime = quinn::default_runtime().ok_or_else(|| msg("quic: no async runtime"))?;
     let base: Arc<dyn quinn::AsyncUdpSocket> = match packet {
-        Some(packet) => Arc::new(transport::quic::PacketConnSocket::new(packet, local)),
+        Some(packet) => {
+            // Quinn needs a concrete local address for path
+            // validation; the relay hides the real one.
+            let local: SocketAddr = if local.is_ipv6() {
+                "[::1]:0".parse().unwrap()
+            } else {
+                "127.0.0.1:0".parse().unwrap()
+            };
+            Arc::new(transport::quic::PacketConnSocket::new(packet, local))
+        }
         None => {
             let socket = std::net::UdpSocket::bind(local)?;
             common::protect_std_udp(&socket)?;

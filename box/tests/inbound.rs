@@ -1001,8 +1001,11 @@ async fn hysteria2_detour_over_shadowsocks_udp_relay() {
             "route":{{"final":"proxy"}}}}"#
     ))
     .await;
-    assert_eq!(
-        socks5_echo(addrs["in"], echo, b"hello hy2 detour").await,
-        b"hello hy2 detour"
-    );
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        socks5_echo(addrs["in"], echo, b"hello hy2 detour"),
+    )
+    .await
+    .expect("hy2 detour echo timed out");
+    assert_eq!(reply, b"hello hy2 detour");
 }
