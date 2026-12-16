@@ -81,13 +81,27 @@ impl PacketConnSocket {
         tokio::spawn(async move {
             while let Some((data, dst)) = send_rx.recv().await {
                 let addr = common::UdpAddr::new(dst.ip().to_string(), dst.port());
-                if send_packet.send_to(&data, &addr).await.is_err() {
+                if std::env::var_os("SB_DEBUG_QUIC_DETOUR").is_some() {
+                    eprintln!("detour quic send {} -> {}", data.len(), dst);
+                }
+                if let Err(e) = send_packet.send_to(&data, &addr).await {
+                    if std::env::var_os("SB_DEBUG_QUIC_DETOUR").is_some() {
+                        eprintln!("detour quic send error: {e}");
+                    }
                     break;
                 }
             }
         });
         tokio::spawn(async move {
             while let Ok((src, data)) = packet.recv_from().await {
+                if std::env::var_os("SB_DEBUG_QUIC_DETOUR").is_some() {
+                    eprintln!(
+                        "detour quic recv {} <- {}:{}",
+                        data.len(),
+                        src.host,
+                        src.port
+                    );
+                }
                 let Ok(ip) = src.host.parse::<std::net::IpAddr>() else {
                     continue;
                 };

@@ -53,7 +53,7 @@ jobs:
       - name: Real UDP server inbound (hy2/tuic/naive-h3) + DoQ/DoH3 test
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test inbound -- --ignored --nocapture
+        run: SB_DEBUG_QUIC_DETOUR=1 cargo test -p sing-box-box --test inbound -- --ignored --nocapture
       - name: Real UDP hysteria v1 / naive quic test
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
@@ -62,6 +62,10 @@ jobs:
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: cargo test -p sing-box-box --test protocol8 -- --ignored
+      - name: Real UDP MitM h3/block_quic test
+        env:
+          SINGBOX_RUST_UDP_TESTS: "1"
+        run: cargo test -p sing-box-box --test mitm -- --ignored mitm_h3_and_block_quic_real_chain
       - name: Real UDP endpoint (masque/openvpn/ikev2/openconnect) test
         env:
           SINGBOX_RUST_UDP_TESTS: "1"

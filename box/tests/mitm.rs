@@ -882,3 +882,295 @@ async fn websocket_stream_script_real_chain() {
     got.sort();
     assert_eq!(got, vec!["echo:scripted-hello", "injected"]);
 }
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn mitm_raw_tcp_stream_script_real_chain() {
+    // Origin: TLS with custom ALPN, echo.
+    let cert = rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key)
+        .unwrap();
+    config.alpn_protocols = vec![b"custom-proto".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                loop {
+                    match tls.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tls.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            let _ = tls.flush().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let experimental = serde_json::json!({
+        "mitm": {"enabled": true, "hosts": [format!("example.test:{}", origin.port())],
+                 "ports": [origin.port()], "tcp": true,
+                 "skip_server_cert_verify": true},
+        "scripts": {"enabled": true, "ports": [origin.port()],
+            "stream": [{
+                "name": "raw", "type": "tcp", "direction": "client",
+                "pattern": "tls://example\\.test",
+                "source": "$done({body: $message.body.replace('ping','pong-request')});"
+            }]}
+    });
+    let json = config_json(origin.port(), &experimental.to_string());
+    let (_, proxy, ca) = start_engine(&json).await;
+    let stream = socks_connect(proxy, "example.test", origin.port()).await;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(ca.cert_der.clone()))
+        .unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"custom-proto".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let server_name = rustls::pki_types::ServerName::try_from("example.test".to_string()).unwrap();
+    let mut tls = connector.connect(server_name, stream).await.unwrap();
+    assert_eq!(
+        tls.get_ref().1.alpn_protocol(),
+        Some(b"custom-proto".as_slice())
+    );
+    tls.write_all(b"ping").await.unwrap();
+    tls.flush().await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(10), tls.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"pong-request");
+}
+
+/// SOCKS5 UDP-associate socket for a quinn client: datagrams are
+/// wrapped with the example.test destination header.
+#[derive(Debug)]
+struct SocksUdpSocket {
+    socket: tokio::net::UdpSocket,
+    relay: SocketAddr,
+    header: Vec<u8>,
+}
+
+impl quinn::AsyncUdpSocket for SocksUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        #[derive(Debug)]
+        struct Poller(Arc<SocksUdpSocket>);
+        impl quinn::UdpPoller for Poller {
+            fn poll_writable(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.0.socket.poll_send_ready(cx)
+            }
+        }
+        Box::pin(Poller(self))
+    }
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        let mut packet = self.header.clone();
+        packet.extend_from_slice(transmit.contents);
+        self.socket.try_send_to(&packet, self.relay)?;
+        Ok(())
+    }
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut read_buf = tokio::io::ReadBuf::new(&mut bufs[0]);
+        match self.socket.poll_recv_from(cx, &mut read_buf) {
+            std::task::Poll::Ready(Ok(_addr)) => {
+                let filled = read_buf.filled().to_vec();
+                // Strip SOCKS UDP header: RSV(2) FRAG(1) ATYP...
+                let header_len = match filled.get(3) {
+                    Some(1) => 10,
+                    Some(3) => 7 + *filled.get(4).unwrap_or(&0) as usize,
+                    Some(4) => 22,
+                    _ => 0,
+                };
+                let payload = &filled[header_len.min(filled.len())..];
+                bufs[0][..payload.len()].copy_from_slice(payload);
+                meta[0] = quinn::udp::RecvMeta {
+                    addr: self.relay,
+                    len: payload.len(),
+                    stride: payload.len(),
+                    ecn: None,
+                    dst_ip: None,
+                };
+                std::task::Poll::Ready(Ok(1))
+            }
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+}
+
+async fn socks_udp_relay(proxy: SocketAddr) -> (TcpStream, SocketAddr) {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    // UDP ASSOCIATE 0.0.0.0:0
+    stream
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut head = [0u8; 10];
+    stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[1], 0x00, "udp associate failed: {head:?}");
+    let ip = std::net::Ipv4Addr::new(head[4], head[5], head[6], head[7]);
+    let port = u16::from_be_bytes([head[8], head[9]]);
+    let relay = SocketAddr::from((
+        if ip.is_unspecified() {
+            std::net::Ipv4Addr::LOCALHOST
+        } else {
+            ip
+        },
+        port,
+    ));
+    (stream, relay)
+}
+
+#[allow(deprecated)]
+fn quic_client_endpoint(
+    relay: SocketAddr,
+    host: &str,
+    port: u16,
+    ca_der: &[u8],
+) -> (quinn::Endpoint, SocketAddr) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let socket = tokio::net::UdpSocket::from_std(socket).unwrap();
+    let mut header = vec![0u8, 0, 0, 3, host.len() as u8];
+    header.extend_from_slice(host.as_bytes());
+    header.extend_from_slice(&port.to_be_bytes());
+    let runtime = quinn::default_runtime().unwrap();
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        Arc::new(SocksUdpSocket {
+            socket,
+            relay,
+            header,
+        }),
+        runtime,
+    )
+    .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(ca_der.to_vec()))
+        .unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(config)).unwrap();
+    let mut endpoint = endpoint;
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    (endpoint, relay)
+}
+
+#[tokio::test]
+#[ignore]
+async fn mitm_h3_and_block_quic_real_chain() {
+    assert!(
+        std::env::var("SINGBOX_RUST_UDP_TESTS").is_ok(),
+        "SINGBOX_RUST_UDP_TESTS=1 required for real UDP test"
+    );
+    let origin = https_origin().await;
+    // block_quic (h3 off): QUIC to a MitM host is dropped.
+    let experimental = serde_json::json!({
+        "mitm": {"enabled": true, "hosts": [format!("example.test:{}", origin.port())],
+                 "ports": [origin.port()], "block_quic": true,
+                 "skip_server_cert_verify": true}
+    });
+    let json = config_json(origin.port(), &experimental.to_string());
+    let (engine, proxy, ca) = start_engine(&json).await;
+    let (_control, relay) = socks_udp_relay(proxy).await;
+    let (endpoint, relay) =
+        quic_client_endpoint(relay, "example.test", origin.port(), &ca.cert_der);
+    let connecting = endpoint.connect(relay, "example.test").unwrap();
+    let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), connecting).await;
+    assert!(blocked.is_err(), "QUIC should be blocked, got {blocked:?}");
+    assert!(
+        engine.processing_status()["blockedQUIC"].as_i64().unwrap() >= 1,
+        "{}",
+        engine.processing_status()
+    );
+    endpoint.close(0u32.into(), b"done");
+
+    // h3 on: intercepted, rewrite pipeline applies.
+    let experimental = serde_json::json!({
+        "mitm": {"enabled": true, "hosts": [format!("example.test:{}", origin.port())],
+                 "ports": [origin.port()], "h3": true,
+                 "skip_server_cert_verify": true},
+        "http_rewrite": {"enabled": true, "ports": [origin.port()],
+            "body_rewrite": [{
+                "pattern": "example\\.test", "phase": "response",
+                "regex": "\"ads\":true", "replacement": "\"ads\":false"
+            }]}
+    });
+    let json = config_json(origin.port(), &experimental.to_string());
+    let (_engine, proxy, ca) = start_engine(&json).await;
+    let (_control, relay) = socks_udp_relay(proxy).await;
+    let (endpoint, relay) =
+        quic_client_endpoint(relay, "example.test", origin.port(), &ca.cert_der);
+    let conn = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        endpoint.connect(relay, "example.test").unwrap(),
+    )
+    .await
+    .expect("h3 connect timed out")
+    .expect("h3 connect failed");
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    let request = http::Request::builder()
+        .method("GET")
+        .uri(format!("https://example.test:{}/api", origin.port()))
+        .body(())
+        .unwrap();
+    let mut stream = send_request.send_request(request).await.unwrap();
+    stream.finish().await.unwrap();
+    let response = stream.recv_response().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.recv_data().await.unwrap() {
+        use bytes::Buf;
+        body.extend_from_slice(chunk.chunk());
+    }
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert!(body.contains(r#"{"ads":false,"keep":"yes"}"#), "{body}");
+}

@@ -65,8 +65,8 @@ Implemented so far: server inbounds mixed/socks (4/4a/5)/http
 (classic AEAD + 2022 + none, tcp+udp, multi-user)/vless (vision,
 udp plain/packetaddr/xudp)/vmess (AEAD + legacy alterId)/trojan
 (fallback + fallback_for_alpn)/anytls (padding scheme, UoT)/
-shadowtls v2 (handshake relay + HMAC auth, detour injection;
-v1/v3 servers error explicitly)/naive (h2+h3)/hysteria2 (h3 auth,
+shadowtls v1/v2/v3 (handshake relay, v2 HMAC auth, v3 session-id
+auth + verifiedConn, detour injection)/naive (h2+h3)/hysteria2 (h3 auth,
 masquerade string form, salamander obfs, udp datagrams)/tuic
 (exporter-token auth, udp datagram + uni-stream), inbound detour
 injection with loop detection, route sniff action (TLS SNI/HTTP
@@ -83,14 +83,20 @@ TC-bit TCP retry. Plus tun inbound
 outbounds, DNS hijack; host-owned platform fields such as auto_route
 are delivered to the host open_tun callback, kernel-unimplemented
 fields error explicitly), route rules,
-selector/urltest (health checks)/loadbalance groups, DNS layer,
+selector/urltest (health checks, all-fail first-member fallback,
+SBR fallback select, interrupt_exist_connections)/loadbalance
+(health checks + alive round-robin; consistent-hashing and
+sticky-sessions error explicitly) groups, DNS layer,
 direct/block/pass/socks/shadowsocks (incl. 2022-blake3)/vless/vmess/
-trojan/anytls/shadowtls (v1-v3)/hysteria2/tuic/ssh/http (HTTP/1
-CONNECT)/naive (HTTP/2 + HTTP/3 CONNECT with NaiveProxy padding,
-UoT)/snell (SBR v1-v6: legacy/v4/v5 records, v6 unshaped and
+trojan/anytls/shadowtls (v1-v3)/hysteria2 (Brutal CC when
+up_mbps>0)/tuic (udp_over_stream UoT)/ssh/http (v1/v2/v3 CONNECT
++ CONNECT-UDP capsule)/naive (HTTP/2 + HTTP/3 CONNECT with
+NaiveProxy padding, UoT incl. QUIC)/snell (SBR v1-v6: legacy/v4/v5 records, v6 unshaped and
 unsafe-raw, simple-obfs http/tls, reuse, QUIC-proxy UDP; v6
 default shaped profile errors explicitly)/hysteria v1 (XPlus
-obfs, port hopping)/cns (SBR) outbounds, tor/bridge modeled with
+obfs, port hopping, Brutal CC)/cns (SBR) outbounds, QUIC detour
+(hysteria2/tuic/hysteria/naive-quic/http3/quic transport ride the
+detour outbound's UDP relay), tor/bridge modeled with
 explicit dial errors (embedded tor process / L3 platform backend
 not ported), shadowsocksr rejected with the official removal
 message, UDP relay for socks/shadowsocks/vless/vmess
@@ -98,8 +104,9 @@ message, UDP relay for socks/shadowsocks/vless/vmess
 hysteria/hysteria2/tuic/cns/direct,
 and SBR
 providers (local/remote/inline injection into groups, subscription
-parsing for sing-box JSON and share links, refresh with failure
-retention, health checks), rule-sets (inline/local/remote + SRS
+parsing for sing-box JSON, share links, Clash YAML and SIP008
+with counted explicit skips, override_tls incl. utls/reality/ech
+field merge, refresh with failure retention, health checks), rule-sets (inline/local/remote + SRS
 binary), log (level/output/timestamp/disabled), experimental
 host interface (ffi: service lifecycle, selector/urltest/clash-mode/
 provider/rule-set commands, platform callbacks for protect/open_tun/
@@ -109,7 +116,9 @@ and clash_api (configs/proxies/rules/connections/traffic/logs/
 version, secret auth, external UI static hosting, clash mode
 synced into route/DNS conditions), NTP sync (direct UDP),
 transport/TLS long tail (REALITY client, uTLS ClientHello shapes,
-ECH config parsing with explicit handshake error, TLS fields
+ECH handshake (own HPKE DHKEM-X25519 suites for rustls; P-256/
+P-384 KEM and DNS-HTTPS query-only configs error explicitly),
+TLS fields
 incl. pinning/custom roots/client cert/fragment, ws early data,
 grpc/httpupgrade/http/quic/xhttp transports, multiplex
 smux/yamux/h2mux with padding, vless vision padding, vless
@@ -134,10 +143,11 @@ scripts with drop/inject, gRPC unary script mode), and modules
 (`sbr-module` .sbrmd + legacy `b-box-module` .bbmd, expansion
 ordering, master switches never flipped by enabling a module,
 panels/describe).
-Not yet ported in processing (explicit startup errors): MitM
-h3/QUIC + block_quic enforcement, raw-TCP MitM (incl. stream
-scripts over decrypted TLS), zstd content-encoding, tun-inbound
-processing. Deviations in the ported long tail (resource size
+MitM also covers h3/QUIC interception (upstream leg via the
+HTTP pipeline), block_quic dropping, raw-TCP MitM (non-HTTP ALPN
+decrypted into TCP stream scripts), and tun-inbound flows.
+Not yet ported in processing: zstd content-encoding and the
+Surge profile-line rule syntax. Deviations in the ported long tail (resource size
 caps and single processing directory, jaq vs gojq edge cases,
 $httpClient policy option, WebSocket handshake bypassing HTTP
 rewrite/scripts and permessage-deflate stripping, h2 trailers)

@@ -403,6 +403,30 @@ async fn bridge_flow(
                     .await;
             });
             Box::pin(client_side)
+        } else if engine.processing_wants(&target) {
+            // SBR deep processing for tun flows: hand the flow
+            // stream to the processing engine (MitM/rewrite/
+            // scripts); unconsumed flows dial normally.
+            let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+            let engine2 = engine.clone();
+            let target2 = target.clone();
+            tokio::spawn(async move {
+                match engine2
+                    .handle_tcp(Box::pin(server_side), &target2, Vec::new())
+                    .await
+                {
+                    Ok(Some((mut stream, prefix))) => {
+                        if let Ok(mut upstream) = engine2.dial(&target2).await {
+                            if !prefix.is_empty() {
+                                let _ = upstream.write_all(&prefix).await;
+                            }
+                            let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            Box::pin(client_side)
         } else {
             match engine.dial(&target).await {
                 Ok(stream) => stream,
