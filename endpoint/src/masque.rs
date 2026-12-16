@@ -1,0 +1,1121 @@
+//! MASQUE CONNECT-IP endpoint (client + server).
+//!
+//! Reference (official sing-box): `option/masque.go`,
+//! `protocol/masque/{endpoint,client,server}.go`,
+//! `transport/masque/{client,server,session,capsule,template}.go`
+//! (DefaultPath `/.well-known/masque/ip/{target}/{ipproto}/`,
+//! capsule types ADDRESS_ASSIGN=0x01 / ADDRESS_REQUEST=0x02 /
+//! ROUTE_ADVERTISEMENT=0x03, upgrade token `connect-ip`).
+//! Wire protocol: RFC 9484 (CONNECT-IP), RFC 9297 (HTTP Datagrams
+//! + Capsule Protocol), RFC 9114 (HTTP/3), RFC 9204 (QPACK).
+//!
+//! The `h3` crate's `Protocol` type cannot express `:protocol:
+//! connect-ip` (only webtransport/connect-udp), so this module
+//! implements the minimal HTTP/3 + QPACK subset CONNECT-IP needs
+//! over quinn: control stream SETTINGS (H3_DATAGRAM +
+//! ENABLE_CONNECT_PROTOCOL), extended CONNECT, capsule stream,
+//! QUIC datagrams with quarter-stream-id + context-id 0.
+//! QPACK: encoder uses literal field lines (no dynamic table);
+//! decoder handles indexed/literal static-table forms and
+//! rejects dynamic-table references explicitly.
+//!
+//! Deviations: HTTP/1.1 and HTTP/2 versions (option version 1/2)
+//! error at parse; no connection pooling/reconnect (official
+//! transport/masque pool.go reconnects); ICMP error synthesis for
+//! unroutable packets (transport/masque/icmp.go) not implemented
+//! (packets dropped); address assignment is first-fit from the
+//! server `address` prefixes; route advertisement is exchanged
+//! but not enforced as a filter.
+
+use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle};
+use adapter::DialContext;
+use common::{msg, CoreError};
+use option::{MasqueClientOptions, MasqueServerOptions};
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, Mutex};
+
+const DEFAULT_PATH: &str = "/.well-known/masque/ip/{target}/{ipproto}/";
+const DEFAULT_MTU: usize = 1280;
+
+// ---- QUIC varint (RFC 9000 §16) ----
+
+pub(crate) fn put_varint(out: &mut Vec<u8>, value: u64) {
+    if value < 64 {
+        out.push(value as u8);
+    } else if value < 16384 {
+        out.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes());
+    } else if value < 1 << 30 {
+        out.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
+    }
+}
+
+pub(crate) fn get_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    let first = *buf.first()?;
+    let len = 1usize << (first >> 6);
+    if buf.len() < len {
+        return None;
+    }
+    let mut value = (first & 0x3f) as u64;
+    for byte in &buf[1..len] {
+        value = (value << 8) | *byte as u64;
+    }
+    Some((value, len))
+}
+
+// ---- QPACK subset (RFC 9204) ----
+
+include!("qpack_static.rs");
+
+fn qpack_prefix_int(out: &mut Vec<u8>, prefix_bits: u32, first: u8, mut value: u64) {
+    let max = (1u64 << prefix_bits) - 1;
+    if value < max {
+        out.push(first | value as u8);
+        return;
+    }
+    out.push(first | max as u8);
+    value -= max;
+    while value >= 128 {
+        out.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn qpack_read_prefix_int(buf: &[u8], pos: &mut usize, prefix_bits: u32) -> Result<u64, CoreError> {
+    let first = *buf
+        .get(*pos)
+        .ok_or_else(|| msg("qpack: truncated integer"))?;
+    *pos += 1;
+    let max = (1u64 << prefix_bits) - 1;
+    let mut value = (first as u64) & max;
+    if value < max {
+        return Ok(value);
+    }
+    let mut shift = 0;
+    loop {
+        let byte = *buf
+            .get(*pos)
+            .ok_or_else(|| msg("qpack: truncated integer"))?;
+        *pos += 1;
+        value += ((byte & 0x7f) as u64) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        if shift > 56 {
+            return Err(msg("qpack: integer too large"));
+        }
+    }
+}
+
+fn qpack_string(out: &mut Vec<u8>, prefix_bits: u32, first: u8, value: &[u8]) {
+    // H=0 (no Huffman) in the bit above the length prefix.
+    qpack_prefix_int(out, prefix_bits, first, value.len() as u64);
+    out.extend_from_slice(value);
+}
+
+fn qpack_read_string(buf: &[u8], pos: &mut usize, prefix_bits: u32) -> Result<Vec<u8>, CoreError> {
+    let first = *buf
+        .get(*pos)
+        .ok_or_else(|| msg("qpack: truncated string"))?;
+    let huffman = first & (1 << prefix_bits) != 0;
+    if huffman {
+        return Err(msg("qpack: Huffman-coded strings unimplemented"));
+    }
+    let len = qpack_read_prefix_int(buf, pos, prefix_bits)? as usize;
+    if buf.len() < *pos + len {
+        return Err(msg("qpack: truncated string value"));
+    }
+    let value = buf[*pos..*pos + len].to_vec();
+    *pos += len;
+    Ok(value)
+}
+
+pub(crate) fn qpack_encode(headers: &[(String, String)]) -> Vec<u8> {
+    let mut out = vec![0x00, 0x00]; // Required Insert Count=0, Base=0
+    for (name, value) in headers {
+        if let Some(index) = QPACK_STATIC
+            .iter()
+            .position(|(n, v)| *n == name && *v == value)
+        {
+            qpack_prefix_int(&mut out, 6, 0xc0, index as u64);
+        } else if let Some(index) = QPACK_STATIC.iter().position(|(n, _)| *n == name) {
+            qpack_prefix_int(&mut out, 4, 0x50, index as u64);
+            qpack_string(&mut out, 7, 0x00, value.as_bytes());
+        } else {
+            qpack_string(&mut out, 3, 0x20, name.as_bytes());
+            qpack_string(&mut out, 7, 0x00, value.as_bytes());
+        }
+    }
+    out
+}
+
+pub(crate) fn qpack_decode(buf: &[u8]) -> Result<Vec<(String, String)>, CoreError> {
+    let mut pos = 0usize;
+    let _required_insert_count = qpack_read_prefix_int(buf, &mut pos, 8)?;
+    let base_byte = *buf.get(pos).ok_or_else(|| msg("qpack: truncated base"))?;
+    let _base = qpack_read_prefix_int(buf, &mut pos, 7)?;
+    if base_byte & 0x80 != 0 {
+        return Err(msg("qpack: negative base unimplemented"));
+    }
+    let mut headers = Vec::new();
+    while pos < buf.len() {
+        let byte = buf[pos];
+        if byte & 0x80 != 0 {
+            // Indexed field line.
+            let static_table = byte & 0x40 != 0;
+            let index = qpack_read_prefix_int(buf, &mut pos, 6)? as usize;
+            if !static_table {
+                return Err(msg("qpack: dynamic table references unimplemented"));
+            }
+            let (name, value) = QPACK_STATIC
+                .get(index)
+                .ok_or_else(|| msg(format!("qpack: static index out of range: {index}")))?;
+            headers.push((name.to_string(), value.to_string()));
+        } else if byte & 0x40 != 0 {
+            // Literal with name reference.
+            let static_table = byte & 0x10 != 0;
+            let index = qpack_read_prefix_int(buf, &mut pos, 4)? as usize;
+            if !static_table {
+                return Err(msg("qpack: dynamic table references unimplemented"));
+            }
+            let name = QPACK_STATIC
+                .get(index)
+                .ok_or_else(|| msg(format!("qpack: static index out of range: {index}")))?
+                .0
+                .to_string();
+            let value = qpack_read_string(buf, &mut pos, 7)?;
+            headers.push((name, String::from_utf8_lossy(&value).into_owned()));
+        } else if byte & 0x20 != 0 {
+            // Literal with literal name.
+            let name = qpack_read_string(buf, &mut pos, 3)?;
+            let value = qpack_read_string(buf, &mut pos, 7)?;
+            headers.push((
+                String::from_utf8_lossy(&name).into_owned(),
+                String::from_utf8_lossy(&value).into_owned(),
+            ));
+        } else {
+            return Err(msg("qpack: post-base field lines unimplemented"));
+        }
+    }
+    Ok(headers)
+}
+
+// ---- HTTP/3 frames ----
+
+const FRAME_DATA: u64 = 0x00;
+const FRAME_HEADERS: u64 = 0x01;
+const FRAME_SETTINGS: u64 = 0x04;
+const SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
+const SETTING_H3_DATAGRAM: u64 = 0x33;
+const STREAM_CONTROL: u64 = 0x00;
+const STREAM_QPACK_ENCODER: u64 = 0x02;
+const STREAM_QPACK_DECODER: u64 = 0x03;
+
+fn h3_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_varint(&mut out, frame_type);
+    put_varint(&mut out, payload.len() as u64);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn settings_frame() -> Vec<u8> {
+    let mut payload = Vec::new();
+    put_varint(&mut payload, SETTING_H3_DATAGRAM);
+    put_varint(&mut payload, 1);
+    put_varint(&mut payload, SETTING_ENABLE_CONNECT_PROTOCOL);
+    put_varint(&mut payload, 1);
+    h3_frame(FRAME_SETTINGS, &payload)
+}
+
+async fn open_control_streams(conn: &quinn::Connection) -> Result<(), CoreError> {
+    for stream_type in [STREAM_CONTROL, STREAM_QPACK_ENCODER, STREAM_QPACK_DECODER] {
+        let mut send = conn
+            .open_uni()
+            .await
+            .map_err(|e| msg(format!("masque: open control stream: {e}")))?;
+        let mut data = Vec::new();
+        put_varint(&mut data, stream_type);
+        if stream_type == STREAM_CONTROL {
+            data.extend_from_slice(&settings_frame());
+        }
+        send.write_all(&data)
+            .await
+            .map_err(|e| msg(format!("masque: write control stream: {e}")))?;
+        // Keep streams open for the connection lifetime.
+        tokio::spawn(async move {
+            let _ = send.stopped().await;
+        });
+    }
+    Ok(())
+}
+
+/// Read one H3 frame from a stream buffer reader.
+struct FrameReader {
+    recv: quinn::RecvStream,
+    buf: Vec<u8>,
+}
+
+impl FrameReader {
+    async fn read_exact(&mut self, count: usize) -> Result<Vec<u8>, CoreError> {
+        while self.buf.len() < count {
+            let mut chunk = vec![0u8; 16384];
+            match self.recv.read(&mut chunk).await {
+                Ok(Some(n)) => self.buf.extend_from_slice(&chunk[..n]),
+                Ok(None) => return Err(msg("masque: stream closed")),
+                Err(e) => return Err(msg(format!("masque: read stream: {e}"))),
+            }
+        }
+        Ok(self.buf.drain(..count).collect())
+    }
+
+    async fn read_varint(&mut self) -> Result<u64, CoreError> {
+        let first = self.read_exact(1).await?[0];
+        let len = 1usize << (first >> 6);
+        let mut bytes = vec![first];
+        if len > 1 {
+            bytes.extend_from_slice(&self.read_exact(len - 1).await?);
+        }
+        Ok(get_varint(&bytes).unwrap().0)
+    }
+
+    async fn read_frame(&mut self) -> Result<(u64, Vec<u8>), CoreError> {
+        let frame_type = self.read_varint().await?;
+        let len = self.read_varint().await? as usize;
+        if len > 1 << 20 {
+            return Err(msg("masque: frame too large"));
+        }
+        let payload = self.read_exact(len).await?;
+        Ok((frame_type, payload))
+    }
+
+    async fn read_headers(&mut self) -> Result<Vec<(String, String)>, CoreError> {
+        loop {
+            let (frame_type, payload) = self.read_frame().await?;
+            if frame_type == FRAME_HEADERS {
+                return qpack_decode(&payload);
+            }
+            // Skip unknown frames before HEADERS (RFC 9114 §7.2).
+        }
+    }
+}
+
+// ---- Capsules (RFC 9484 §4, transport/masque/capsule.go) ----
+
+const CAPSULE_ADDRESS_ASSIGN: u64 = 0x01;
+const CAPSULE_ADDRESS_REQUEST: u64 = 0x02;
+const CAPSULE_ROUTE_ADVERTISEMENT: u64 = 0x03;
+const CAPSULE_DATAGRAM: u64 = 0x00;
+
+fn capsule(capsule_type: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_varint(&mut out, capsule_type);
+    put_varint(&mut out, payload.len() as u64);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn address_capsule(capsule_type: u64, addresses: &[(u64, IpAddr, u8)]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for (request_id, ip, bits) in addresses {
+        put_varint(&mut payload, *request_id);
+        match ip {
+            IpAddr::V4(v4) => {
+                payload.push(4);
+                payload.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                payload.push(6);
+                payload.extend_from_slice(&v6.octets());
+            }
+        }
+        payload.push(*bits);
+    }
+    capsule(capsule_type, &payload)
+}
+
+fn parse_address_capsule(payload: &[u8]) -> Result<Vec<(u64, IpAddr, u8)>, CoreError> {
+    let mut out = Vec::new();
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let (request_id, used) =
+            get_varint(rest).ok_or_else(|| msg("masque: truncated address capsule"))?;
+        rest = &rest[used..];
+        let version = *rest
+            .first()
+            .ok_or_else(|| msg("masque: truncated address"))?;
+        let addr_len = match version {
+            4 => 4,
+            6 => 16,
+            other => return Err(msg(format!("masque: invalid IP version: {other}"))),
+        };
+        if rest.len() < 1 + addr_len + 1 {
+            return Err(msg("masque: truncated address"));
+        }
+        let ip = if addr_len == 4 {
+            IpAddr::V4(std::net::Ipv4Addr::new(rest[1], rest[2], rest[3], rest[4]))
+        } else {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&rest[1..17]);
+            IpAddr::V6(std::net::Ipv6Addr::from(octets))
+        };
+        let bits = rest[1 + addr_len];
+        rest = &rest[1 + addr_len + 1..];
+        out.push((request_id, ip, bits));
+    }
+    Ok(out)
+}
+
+fn route_capsule(routes: &[(IpAddr, IpAddr, u8)]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for (start, end, protocol) in routes {
+        match start {
+            IpAddr::V4(v4) => {
+                payload.push(4);
+                payload.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                payload.push(6);
+                payload.extend_from_slice(&v6.octets());
+            }
+        }
+        match end {
+            IpAddr::V4(v4) => payload.extend_from_slice(&v4.octets()),
+            IpAddr::V6(v6) => payload.extend_from_slice(&v6.octets()),
+        }
+        payload.push(*protocol);
+    }
+    capsule(CAPSULE_ROUTE_ADVERTISEMENT, &payload)
+}
+
+fn prefix_range(ip: IpAddr, bits: u8) -> (IpAddr, IpAddr) {
+    match ip {
+        IpAddr::V4(v4) => {
+            let addr = u32::from(v4);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits.min(32))
+            };
+            (
+                IpAddr::V4((addr & mask).into()),
+                IpAddr::V4((addr | !mask).into()),
+            )
+        }
+        IpAddr::V6(v6) => {
+            let addr = u128::from(v6);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - bits.min(128))
+            };
+            (
+                IpAddr::V6((addr & mask).into()),
+                IpAddr::V6((addr | !mask).into()),
+            )
+        }
+    }
+}
+
+fn expand_path(path: &str) -> String {
+    // transport/masque/template.go Expand: target/ipproto become *.
+    let template = if path.is_empty() { DEFAULT_PATH } else { path };
+    template.replace("{target}", "*").replace("{ipproto}", "*")
+}
+
+fn transport_config() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(1 << 20));
+    transport.datagram_send_buffer_size(1 << 20);
+    transport.max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap()));
+    transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    transport
+}
+
+/// Shared session pump: inner packets <-> QUIC datagrams +
+/// capsule stream. `assigned` is filled by ADDRESS_ASSIGN on the
+/// client before the stack starts.
+type SessionRegistry = Arc<Mutex<Vec<(Vec<IpAddr>, Arc<Session>)>>>;
+
+struct Session {
+    conn: quinn::Connection,
+    stream_id: u64,
+    send: Arc<Mutex<quinn::SendStream>>,
+}
+
+impl Session {
+    async fn write_capsules(&self, data: &[u8]) -> Result<(), CoreError> {
+        let frame = h3_frame(FRAME_DATA, data);
+        self.send
+            .lock()
+            .await
+            .write_all(&frame)
+            .await
+            .map_err(|e| msg(format!("masque: write capsule: {e}")))
+    }
+
+    fn send_packet(&self, packet: &[u8]) {
+        let mut datagram = Vec::with_capacity(packet.len() + 2);
+        put_varint(&mut datagram, self.stream_id / 4);
+        put_varint(&mut datagram, 0); // context ID 0 = IP packet
+        datagram.extend_from_slice(packet);
+        if self
+            .conn
+            .send_datagram(bytes::Bytes::from(datagram))
+            .is_err()
+        {
+            // Datagram too large / unsupported: capsule fallback
+            // (RFC 9297 §3.5, transport/masque/session.go).
+            let mut payload = Vec::new();
+            put_varint(&mut payload, 0);
+            payload.extend_from_slice(packet);
+            let frame = h3_frame(FRAME_DATA, &capsule(CAPSULE_DATAGRAM, &payload));
+            let send = self.send.clone();
+            tokio::spawn(async move {
+                let _ = send.lock().await.write_all(&frame).await;
+            });
+        }
+    }
+}
+
+fn spawn_session_pumps(
+    session: Arc<Session>,
+    mut reader: FrameReader,
+    inner_in: mpsc::Sender<Vec<u8>>,
+    mut packet_out: mpsc::Receiver<Vec<u8>>,
+    on_capsule: mpsc::Sender<(u64, Vec<u8>)>,
+) {
+    // Outbound inner packets -> datagrams.
+    let session_out = session.clone();
+    tokio::spawn(async move {
+        while let Some(packet) = packet_out.recv().await {
+            session_out.send_packet(&packet);
+        }
+    });
+    // Inbound datagrams -> inner.
+    let conn = session.conn.clone();
+    let inner_datagram = inner_in.clone();
+    tokio::spawn(async move {
+        while let Ok(datagram) = conn.read_datagram().await {
+            let Some((_, used)) = get_varint(&datagram) else {
+                continue;
+            };
+            let rest = &datagram[used..];
+            let Some((context_id, used)) = get_varint(rest) else {
+                continue;
+            };
+            if context_id != 0 {
+                continue;
+            }
+            let _ = inner_datagram.send(rest[used..].to_vec()).await;
+        }
+    });
+    // Capsule stream.
+    tokio::spawn(async move {
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            let frame = match reader.read_frame().await {
+                Ok(frame) => frame,
+                Err(_) => break,
+            };
+            if frame.0 != FRAME_DATA {
+                continue;
+            }
+            pending.extend_from_slice(&frame.1);
+            while let Some((capsule_type, used)) = get_varint(&pending) {
+                let Some((len, used2)) = get_varint(&pending[used..]) else {
+                    break;
+                };
+                let total = used + used2 + len as usize;
+                if pending.len() < total {
+                    break;
+                }
+                let payload = pending[used + used2..total].to_vec();
+                pending.drain(..total);
+                if capsule_type == CAPSULE_DATAGRAM {
+                    if let Some((context_id, used)) = get_varint(&payload) {
+                        if context_id == 0 {
+                            let _ = inner_in.send(payload[used..].to_vec()).await;
+                        }
+                    }
+                } else {
+                    let _ = on_capsule.send((capsule_type, payload)).await;
+                }
+            }
+        }
+    });
+}
+
+pub async fn start_client(
+    engine: Arc<dyn DialContext>,
+    tag: String,
+    options: MasqueClientOptions,
+) -> Result<Arc<StackHandle>, CoreError> {
+    let mut problems = options.common.start_problems("masque-client");
+    if options.common.detour.is_some() {
+        problems.push("detour (QUIC detour unimplemented)".into());
+    }
+    if !problems.is_empty() {
+        return Err(msg(format!(
+            "masque-client endpoint {tag}: unimplemented fields: {}",
+            problems.join(", ")
+        )));
+    }
+    let resolver = options.common.domain_resolver.as_ref();
+    let ips = engine
+        .resolve_domain(
+            &options.server,
+            resolver.map(|r| r.server.as_str()),
+            resolver.and_then(|r| r.strategy.as_deref()),
+            &tag,
+            false,
+        )
+        .await?;
+    let ip = ips.first().copied().ok_or_else(|| {
+        msg(format!(
+            "masque-client endpoint {tag}: server did not resolve"
+        ))
+    })?;
+    let addr = SocketAddr::new(ip, options.server_port);
+    let mut tls = options.tls.clone().unwrap_or_default();
+    tls.enabled = true;
+    if tls.alpn.is_empty() {
+        tls.alpn = vec!["h3".to_string()];
+    }
+    let tls_config =
+        transport::tls::tls_client_config(&tls, &options.server, Some(&[&rustls::version::TLS13]))?;
+    let mut client_config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
+            .map_err(|e| msg(format!("masque-client tls: {e}")))?,
+    ));
+    client_config.transport_config(Arc::new(transport_config()));
+    let bind: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let mut endpoint =
+        quinn::Endpoint::client(bind).map_err(|e| msg(format!("masque-client: {e}")))?;
+    endpoint.set_default_client_config(client_config);
+    let server_name = tls
+        .server_name
+        .clone()
+        .unwrap_or_else(|| options.server.clone());
+    let conn = endpoint
+        .connect(addr, &server_name)
+        .map_err(|e| msg(format!("masque-client: {e}")))?
+        .await
+        .map_err(|e| msg(format!("masque-client connect: {e}")))?;
+    open_control_streams(&conn).await?;
+    let (send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| msg(format!("masque-client open stream: {e}")))?;
+    let stream_id = send.id().index() * 4;
+    let mut headers: Vec<(String, String)> = vec![
+        (":method".into(), "CONNECT".into()),
+        (":protocol".into(), "connect-ip".into()),
+        (":scheme".into(), "https".into()),
+        (
+            ":authority".into(),
+            format!("{}:{}", options.server, options.server_port),
+        ),
+        (":path".into(), expand_path(&options.path)),
+        ("capsule-protocol".into(), "?1".into()),
+    ];
+    if !options.username.is_empty() || !options.password.is_empty() {
+        headers.push((
+            "authorization".into(),
+            format!(
+                "Basic {}",
+                base64_encode(format!("{}:{}", options.username, options.password).as_bytes())
+            ),
+        ));
+    }
+    headers.extend(options.headers.iter().cloned());
+    let session = Arc::new(Session {
+        conn: conn.clone(),
+        stream_id,
+        send: Arc::new(Mutex::new(send)),
+    });
+    session
+        .send
+        .lock()
+        .await
+        .write_all(&h3_frame(FRAME_HEADERS, &qpack_encode(&headers)))
+        .await
+        .map_err(|e| msg(format!("masque-client write request: {e}")))?;
+    let mut reader = FrameReader {
+        recv,
+        buf: Vec::new(),
+    };
+    let response = tokio::time::timeout(Duration::from_secs(15), reader.read_headers())
+        .await
+        .map_err(|_| msg("masque-client: response timeout"))??;
+    let status = response
+        .iter()
+        .find(|(name, _)| name == ":status")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    if status != "200" {
+        return Err(msg(format!(
+            "masque-client endpoint {tag}: unexpected status {status}"
+        )));
+    }
+    // Request configured addresses (or let the server assign).
+    let requested = parse_addresses(&options.address);
+    if !requested.is_empty() {
+        let addresses: Vec<(u64, IpAddr, u8)> = requested
+            .iter()
+            .enumerate()
+            .map(|(i, (ip, bits))| (i as u64, *ip, *bits))
+            .collect();
+        session
+            .write_capsules(&address_capsule(CAPSULE_ADDRESS_REQUEST, &addresses))
+            .await?;
+    }
+    if !options.advertise_routes.is_empty() {
+        let routes: Vec<(IpAddr, IpAddr, u8)> = parse_addresses(&options.advertise_routes)
+            .iter()
+            .map(|(ip, bits)| {
+                let (start, end) = prefix_range(*ip, *bits);
+                (start, end, 0)
+            })
+            .collect();
+        session.write_capsules(&route_capsule(&routes)).await?;
+    }
+    // Wait briefly for ADDRESS_ASSIGN when no address configured.
+    let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (capsule_tx, mut capsule_rx) = mpsc::channel::<(u64, Vec<u8>)>(64);
+    // Temporary inner sink until the stack exists: buffer packets.
+    let (inner_buffer_tx, mut inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
+    spawn_session_pumps(
+        session.clone(),
+        reader,
+        inner_buffer_tx,
+        packet_out_rx,
+        capsule_tx,
+    );
+    let mut addresses = requested.clone();
+    if addresses.is_empty() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while addresses.is_empty() && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, capsule_rx.recv()).await {
+                Ok(Some((CAPSULE_ADDRESS_ASSIGN, payload))) => {
+                    for (_, ip, bits) in parse_address_capsule(&payload)? {
+                        addresses.push((ip, bits));
+                    }
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+    }
+    if addresses.is_empty() {
+        return Err(msg(format!(
+            "masque-client endpoint {tag}: no address assigned (configure address or server assignment)"
+        )));
+    }
+    let mtu = if options.common.mtu == 0 {
+        DEFAULT_MTU
+    } else {
+        options.common.mtu as usize
+    };
+    let (handle, inner_tx) = start_stack(
+        tag.clone(),
+        addresses,
+        mtu,
+        options.common.udp_timeout_duration(),
+        None,
+        packet_out_tx,
+    );
+    tokio::spawn(async move {
+        while let Some(packet) = inner_buffer_rx.recv().await {
+            if inner_tx.send(packet).await.is_err() {
+                break;
+            }
+        }
+    });
+    // Drain later capsules (route advertisements etc.).
+    tokio::spawn(async move { while capsule_rx.recv().await.is_some() {} });
+    // Keep endpoint alive with the connection.
+    tokio::spawn(async move {
+        let _ = conn.closed().await;
+        drop(endpoint);
+    });
+    Ok(handle)
+}
+
+pub async fn start_server(
+    engine: Arc<dyn DialContext>,
+    tag: String,
+    options: MasqueServerOptions,
+) -> Result<Arc<StackHandle>, CoreError> {
+    let problems = options.common.start_problems("masque-server");
+    if !problems.is_empty() {
+        return Err(msg(format!(
+            "masque-server endpoint {tag}: unimplemented fields: {}",
+            problems.join(", ")
+        )));
+    }
+    let tls = options
+        .tls
+        .clone()
+        .ok_or_else(|| msg(format!("masque-server endpoint {tag}: missing tls")))?;
+    let tls_config = transport::tls::tls_server_config(&tls, &["h3"])?;
+    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
+            .map_err(|e| msg(format!("masque-server tls: {e}")))?,
+    ));
+    server_config.transport_config(Arc::new(transport_config()));
+    let (bind_host, bind_port) = options.listen.udp_bind();
+    let bind: SocketAddr = format!("{bind_host}:{bind_port}").parse().map_err(|_| {
+        msg(format!(
+            "masque-server endpoint {tag}: invalid listen address"
+        ))
+    })?;
+    let endpoint = quinn::Endpoint::server(server_config, bind)
+        .map_err(|e| msg(format!("masque-server listen: {e}")))?;
+    let addresses = parse_addresses(&options.address);
+    if addresses.is_empty() {
+        return Err(msg(format!(
+            "masque-server endpoint {tag}: missing address"
+        )));
+    }
+    let mtu = if options.common.mtu == 0 {
+        DEFAULT_MTU
+    } else {
+        options.common.mtu as usize
+    };
+    // Server stack: first address is the gateway; clients get
+    // subsequent addresses from the same prefixes.
+    let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let forwarder = Forwarder {
+        engine: engine.clone(),
+        inbound: tag.clone(),
+        udp_timeout: options.common.udp_timeout_duration(),
+        udp_nat_max: options.common.udp_nat_max,
+    };
+    let (handle, inner_tx) = start_stack(
+        tag.clone(),
+        addresses.clone(),
+        mtu,
+        options.common.udp_timeout_duration(),
+        Some(forwarder),
+        packet_out_tx,
+    );
+    // Client session registry for return traffic.
+    let sessions: SessionRegistry = Arc::new(Mutex::new(Vec::new()));
+    let sessions_out = sessions.clone();
+    tokio::spawn(async move {
+        while let Some(packet) = packet_out_rx.recv().await {
+            let Some(parsed) = transport::stack::parse_ip(&packet) else {
+                continue;
+            };
+            let sessions = sessions_out.lock().await;
+            for (client_ips, session) in sessions.iter() {
+                if client_ips.contains(&parsed.dst) {
+                    session.send_packet(&packet);
+                    break;
+                }
+            }
+        }
+    });
+    let assigned: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let engine = engine.clone();
+            let tag = tag.clone();
+            let options = options.clone();
+            let addresses = addresses.clone();
+            let inner_tx = inner_tx.clone();
+            let sessions = sessions.clone();
+            let assigned = assigned.clone();
+            tokio::spawn(async move {
+                if let Err(e) = serve_connection(
+                    engine, &tag, &options, &addresses, incoming, inner_tx, sessions, assigned,
+                )
+                .await
+                {
+                    let _ = e;
+                }
+            });
+        }
+    });
+    Ok(handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_connection(
+    _engine: Arc<dyn DialContext>,
+    tag: &str,
+    options: &MasqueServerOptions,
+    addresses: &[(IpAddr, u8)],
+    incoming: quinn::Incoming,
+    inner_tx: mpsc::Sender<Vec<u8>>,
+    sessions: SessionRegistry,
+    assigned: Arc<Mutex<HashSet<IpAddr>>>,
+) -> Result<(), CoreError> {
+    let conn = incoming
+        .await
+        .map_err(|e| msg(format!("masque-server accept: {e}")))?;
+    open_control_streams(&conn).await?;
+    // Drain peer uni streams (control/qpack).
+    let conn_uni = conn.clone();
+    tokio::spawn(async move {
+        while let Ok(mut recv) = conn_uni.accept_uni().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok(Some(_)) = recv.read(&mut buf).await {}
+            });
+        }
+    });
+    let (send, recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| msg(format!("masque-server accept stream: {e}")))?;
+    let stream_id = send.id().index() * 4;
+    let mut reader = FrameReader {
+        recv,
+        buf: Vec::new(),
+    };
+    let headers = tokio::time::timeout(Duration::from_secs(15), reader.read_headers())
+        .await
+        .map_err(|_| msg("masque-server: request timeout"))??;
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let session = Arc::new(Session {
+        conn: conn.clone(),
+        stream_id,
+        send: Arc::new(Mutex::new(send)),
+    });
+    let reject = |status: &str| {
+        let session = session.clone();
+        let status = status.to_string();
+        async move {
+            let _ = session
+                .send
+                .lock()
+                .await
+                .write_all(&h3_frame(
+                    FRAME_HEADERS,
+                    &qpack_encode(&[(":status".into(), status)]),
+                ))
+                .await;
+        }
+    };
+    if header(":method") != "CONNECT" || header(":protocol") != "connect-ip" {
+        reject("405").await;
+        return Err(msg(format!(
+            "masque-server {tag}: not a CONNECT-IP request"
+        )));
+    }
+    if !options.users.is_empty() {
+        let auth = header("authorization");
+        let ok = auth
+            .strip_prefix("Basic ")
+            .and_then(base64_decode)
+            .and_then(|decoded| String::from_utf8(decoded).ok())
+            .is_some_and(|credentials| {
+                options
+                    .users
+                    .iter()
+                    .any(|user| credentials == format!("{}:{}", user.username, user.password))
+            });
+        if !ok {
+            reject("401").await;
+            return Err(msg(format!("masque-server {tag}: unauthorized")));
+        }
+    }
+    session
+        .send
+        .lock()
+        .await
+        .write_all(&h3_frame(
+            FRAME_HEADERS,
+            &qpack_encode(&[
+                (":status".into(), "200".into()),
+                ("capsule-protocol".into(), "?1".into()),
+            ]),
+        ))
+        .await
+        .map_err(|e| msg(format!("masque-server write response: {e}")))?;
+    // Assign client addresses: next free host in each prefix.
+    let mut client_addresses: Vec<(u64, IpAddr, u8)> = Vec::new();
+    {
+        let mut assigned = assigned.lock().await;
+        for (index, (gateway, bits)) in addresses.iter().enumerate() {
+            let mut candidate = next_ip(*gateway);
+            while assigned.contains(&candidate) || addresses.iter().any(|(ip, _)| *ip == candidate)
+            {
+                candidate = next_ip(candidate);
+            }
+            assigned.insert(candidate);
+            client_addresses.push((index as u64, candidate, *bits));
+        }
+    }
+    session
+        .write_capsules(&address_capsule(CAPSULE_ADDRESS_ASSIGN, &client_addresses))
+        .await?;
+    if !options.advertise_routes.is_empty() {
+        let routes: Vec<(IpAddr, IpAddr, u8)> = parse_addresses(&options.advertise_routes)
+            .iter()
+            .map(|(ip, bits)| {
+                let (start, end) = prefix_range(*ip, *bits);
+                (start, end, 0)
+            })
+            .collect();
+        session.write_capsules(&route_capsule(&routes)).await?;
+    }
+    let client_ips: Vec<IpAddr> = client_addresses.iter().map(|(_, ip, _)| *ip).collect();
+    sessions
+        .lock()
+        .await
+        .push((client_ips.clone(), session.clone()));
+    let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    drop(packet_out_tx);
+    let (capsule_tx, mut capsule_rx) = mpsc::channel::<(u64, Vec<u8>)>(64);
+    spawn_session_pumps(session.clone(), reader, inner_tx, packet_out_rx, capsule_tx);
+    // Answer ADDRESS_REQUEST with the assigned addresses.
+    let session_capsule = session.clone();
+    tokio::spawn(async move {
+        while let Some((capsule_type, payload)) = capsule_rx.recv().await {
+            if capsule_type == CAPSULE_ADDRESS_REQUEST {
+                if let Ok(requested) = parse_address_capsule(&payload) {
+                    let reply: Vec<(u64, IpAddr, u8)> = requested
+                        .iter()
+                        .filter_map(|(request_id, ip, _)| {
+                            client_addresses
+                                .iter()
+                                .find(|(_, assigned_ip, _)| assigned_ip == ip)
+                                .map(|(_, assigned_ip, bits)| (*request_id, *assigned_ip, *bits))
+                        })
+                        .collect();
+                    if !reply.is_empty() {
+                        let _ = session_capsule
+                            .write_capsules(&address_capsule(CAPSULE_ADDRESS_ASSIGN, &reply))
+                            .await;
+                    }
+                }
+            }
+        }
+    });
+    let _ = conn.closed().await;
+    sessions
+        .lock()
+        .await
+        .retain(|(_, s)| !Arc::ptr_eq(s, &session));
+    let mut assigned = assigned.lock().await;
+    for ip in &client_ips {
+        assigned.remove(ip);
+    }
+    Ok(())
+}
+
+fn next_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4((u32::from(v4).wrapping_add(1)).into()),
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6).wrapping_add(1)).into()),
+    }
+}
+
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    transport::tls::base64_decode(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qpack_roundtrip() {
+        let headers = vec![
+            (":method".to_string(), "CONNECT".to_string()),
+            (":protocol".to_string(), "connect-ip".to_string()),
+            (":scheme".to_string(), "https".to_string()),
+            (":authority".to_string(), "example.com:443".to_string()),
+            (
+                ":path".to_string(),
+                "/.well-known/masque/ip/*/*/".to_string(),
+            ),
+            ("capsule-protocol".to_string(), "?1".to_string()),
+            (
+                "authorization".to_string(),
+                "Basic YWxpY2U6c2VjcmV0".to_string(),
+            ),
+        ];
+        let encoded = qpack_encode(&headers);
+        assert_eq!(qpack_decode(&encoded).unwrap(), headers);
+        // :status 200 is static index 25 (indexed form).
+        let decoded = qpack_decode(&[0x00, 0x00, 0xc0 | 25]).unwrap();
+        assert_eq!(decoded, vec![(":status".to_string(), "200".to_string())]);
+    }
+
+    #[test]
+    fn capsule_roundtrip() {
+        let addresses = vec![
+            (0u64, "10.9.0.2".parse::<IpAddr>().unwrap(), 24u8),
+            (1u64, "fd00::2".parse::<IpAddr>().unwrap(), 64u8),
+        ];
+        let encoded = address_capsule(CAPSULE_ADDRESS_ASSIGN, &addresses);
+        let (capsule_type, used) = get_varint(&encoded).unwrap();
+        assert_eq!(capsule_type, CAPSULE_ADDRESS_ASSIGN);
+        let (len, used2) = get_varint(&encoded[used..]).unwrap();
+        let payload = &encoded[used + used2..used + used2 + len as usize];
+        assert_eq!(parse_address_capsule(payload).unwrap(), addresses);
+    }
+
+    #[test]
+    fn varint_roundtrip() {
+        for value in [
+            0u64,
+            63,
+            64,
+            16383,
+            16384,
+            (1 << 30) - 1,
+            1 << 30,
+            u64::MAX >> 2,
+        ] {
+            let mut buf = Vec::new();
+            put_varint(&mut buf, value);
+            assert_eq!(get_varint(&buf), Some((value, buf.len())));
+        }
+    }
+}

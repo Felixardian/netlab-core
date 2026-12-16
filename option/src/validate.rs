@@ -78,10 +78,8 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         }
     };
     for endpoint in &options.endpoints {
-        if let EndpointKind::WireGuard(wg) = &endpoint.kind {
-            if let Some(detour) = &wg.detour {
-                check_ref(detour, "detour", problems);
-            }
+        if let Some(detour) = endpoint.detour() {
+            check_ref(detour, "detour", problems);
         }
     }
     let check_group =
@@ -394,9 +392,11 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         problems,
     );
     for endpoint in &options.endpoints {
-        if let EndpointKind::WireGuard(wg) = &endpoint.kind {
-            check_resolver(&wg.domain_resolver, "domain_resolver", problems);
-        }
+        check_resolver(
+            &endpoint.domain_resolver().cloned(),
+            "domain_resolver",
+            problems,
+        );
     }
     for outbound in &options.outbounds {
         match &outbound.kind {

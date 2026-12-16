@@ -16,3 +16,15 @@ transport = { path = "../transport", package = "sing-box-transport" }
 tokio = { workspace = true }
 boringtun = { workspace = true }
 smoltcp = { workspace = true }
+quinn = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+aes-gcm = { workspace = true }
+chacha20poly1305 = { workspace = true }
+aes = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+getrandom = { workspace = true }
+x25519-dalek = { workspace = true }

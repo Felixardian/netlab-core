@@ -51,3 +51,6 @@ ring = { workspace = true }
 h2 = { workspace = true }
 transport = { path = "../transport", package = "sing-box-transport" }
 proto = { path = "../proto", package = "sing-box-proto" }
+endpoint = { path = "../endpoint", package = "sing-box-endpoint" }
+adapter = { path = "../adapter", package = "sing-box-adapter" }
+engine = { path = "../engine", package = "sing-box-engine" }

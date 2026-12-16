@@ -119,7 +119,7 @@ fn wireguard_config_validation_collects_problems() {
     let err = option::parse(&json).err().unwrap().to_string();
     assert!(err.contains("duplicate outbound tag: wg"), "{err}");
 
-    // Other endpoint types: modeled + explicit unimplemented.
+    // Other endpoint types: typed options, unknown fields listed.
     for ty in [
         "tailscale",
         "masque-client",
@@ -132,10 +132,7 @@ fn wireguard_config_validation_collects_problems() {
                 "outbounds": [{{"type": "direct", "tag": "direct"}}]}}"#
         );
         let err = option::parse(&json).err().unwrap().to_string();
-        assert!(
-            err.contains(&format!("unimplemented endpoint type: {ty}")),
-            "{err}"
-        );
+        assert!(err.contains(ty), "{err}");
         assert!(err.contains("unknown field: nope"), "{err}");
     }
 }

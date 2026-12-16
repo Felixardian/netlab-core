@@ -3100,13 +3100,25 @@ dependencies = [
 name = "sing-box-endpoint"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
  "boringtun",
+ "bytes",
+ "chacha20poly1305",
+ "getrandom 0.3.4",
+ "http",
+ "quinn",
+ "rustls",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
  "sing-box-adapter",
  "sing-box-common",
  "sing-box-option",
  "sing-box-transport",
  "smoltcp",
  "tokio",
+ "tokio-rustls",
+ "x25519-dalek",
 ]
 
 [[package]]

@@ -166,10 +166,7 @@ impl Engine {
         for endpoint in &self.options.endpoints {
             out.push(OutboundInfo {
                 tag: endpoint.tag.clone(),
-                outbound_type: match &endpoint.kind {
-                    option::EndpointKind::WireGuard(_) => "wireguard".to_string(),
-                    option::EndpointKind::Unimplemented { type_name } => type_name.clone(),
-                },
+                outbound_type: endpoint.type_name().to_string(),
             });
         }
         out

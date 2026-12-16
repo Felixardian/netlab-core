@@ -68,8 +68,7 @@ pub struct Engine {
     pub(crate) host_environment: Mutex<common::HostEnvironment>,
     pub(crate) provider_load_error: Mutex<Option<String>>,
     pub(crate) udp_sessions: Arc<udp::UdpSessions>,
-    pub(crate) wg_clients:
-        tokio::sync::Mutex<HashMap<String, Arc<endpoint::wireguard::WgEndpoint>>>,
+    pub(crate) wg_clients: tokio::sync::Mutex<HashMap<String, Arc<dyn adapter::Endpoint>>>,
     pub(crate) logger: Arc<common::Logger>,
     pub(crate) logger_error: Mutex<Option<String>>,
     pub(crate) clash_mode: Mutex<String>,
@@ -420,6 +419,10 @@ impl Engine {
         if let Some(wg) = self.endpoint_options(tag) {
             // protocol/wireguard/endpoint.go: tcp/udp/icmp adapter.
             return wg.network.is_empty() || wg.network.iter().any(|n| n == network);
+        }
+        if self.is_endpoint(tag) {
+            // VPN endpoints serve tcp/udp through the inner stack.
+            return matches!(network, "tcp" | "udp");
         }
         let restriction = self.outbound_network(tag);
         if !restriction.is_empty() {
@@ -2520,7 +2523,7 @@ impl Engine {
             }
             match &endpoint.kind {
                 option::EndpointKind::WireGuard(options) => Some((**options).clone()),
-                option::EndpointKind::Unimplemented { .. } => None,
+                _ => None,
             }
         })
     }
@@ -2529,25 +2532,61 @@ impl Engine {
         self.options.endpoints.iter().any(|e| e.tag == tag)
     }
 
-    /// Lazily start (once) and return the wireguard endpoint node.
-    pub(crate) async fn wireguard_endpoint(
+    /// Lazily start (once) and return the endpoint node
+    /// (official: endpoint registry construction at Start).
+    pub(crate) async fn endpoint_node(
         self: &Arc<Self>,
         tag: &str,
-    ) -> Result<Arc<endpoint::wireguard::WgEndpoint>, CoreError> {
+    ) -> Result<Arc<dyn adapter::Endpoint>, CoreError> {
         let mut clients = self.wg_clients.lock().await;
         if let Some(endpoint) = clients.get(tag) {
             return Ok(endpoint.clone());
         }
-        let options = self
-            .endpoint_options(tag)
+        let endpoint = self
+            .options
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.tag == tag)
             .ok_or_else(|| msg(format!("unknown endpoint: {tag}")))?;
         let ctx: Arc<dyn DialContext> = self.clone();
-        let endpoint = endpoint::wireguard::start_endpoint(ctx, tag.to_string(), options).await?;
-        clients.insert(tag.to_string(), endpoint.clone());
-        Ok(endpoint)
+        let node: Arc<dyn adapter::Endpoint> = match &endpoint.kind {
+            option::EndpointKind::WireGuard(options) => {
+                endpoint::wireguard::start_endpoint(ctx, tag.to_string(), (**options).clone())
+                    .await?
+            }
+            option::EndpointKind::MasqueClient(options) => {
+                endpoint::masque::start_client(ctx, tag.to_string(), (**options).clone()).await?
+            }
+            option::EndpointKind::MasqueServer(options) => {
+                endpoint::masque::start_server(ctx, tag.to_string(), (**options).clone()).await?
+            }
+            option::EndpointKind::OpenVpnClient(options) => {
+                endpoint::openvpn::start_client(ctx, tag.to_string(), (**options).clone()).await?
+            }
+            option::EndpointKind::OpenVpnServer(options) => {
+                endpoint::openvpn::start_server(ctx, tag.to_string(), (**options).clone()).await?
+            }
+            option::EndpointKind::OpenConnect(options) => {
+                endpoint::openconnect::start_client(ctx, tag.to_string(), (**options).clone())
+                    .await?
+            }
+            option::EndpointKind::IkeV2Client(options) => {
+                endpoint::ikev2::start_client(ctx, tag.to_string(), (**options).clone()).await?
+            }
+            option::EndpointKind::IkeV2Server(options) => {
+                endpoint::ikev2::start_server(ctx, tag.to_string(), (**options).clone()).await?
+            }
+            option::EndpointKind::Tailscale(_) => {
+                return Err(msg(format!(
+                    "tailscale endpoint {tag}: unimplemented (official embeds tsnet, the Go Tailscale stack; no Rust equivalent is bundled)"
+                )));
+            }
+        };
+        clients.insert(tag.to_string(), node.clone());
+        Ok(node)
     }
 
-    /// Start every wireguard endpoint (official Start stages).
+    /// Start every endpoint (official Start stages).
     pub async fn start_endpoints(self: &Arc<Self>) -> Result<(), CoreError> {
         let tags: Vec<String> = self
             .options
@@ -2556,7 +2595,7 @@ impl Engine {
             .map(|e| e.tag.clone())
             .collect();
         for tag in tags {
-            self.wireguard_endpoint(&tag).await?;
+            self.endpoint_node(&tag).await?;
         }
         Ok(())
     }
@@ -2566,7 +2605,7 @@ impl Engine {
         tag: &str,
         target: &Target,
     ) -> Result<BoxStream, CoreError> {
-        let endpoint = self.wireguard_endpoint(tag).await?;
+        let endpoint = self.endpoint_node(tag).await?;
         // protocol/wireguard/endpoint.go DialContext: domain
         // destinations are resolved through the DNS router first.
         let ips = self
@@ -2589,7 +2628,7 @@ impl Engine {
         self: &Arc<Self>,
         tag: &str,
     ) -> Result<PacketConn, CoreError> {
-        self.wireguard_endpoint(tag).await?.listen_packet().await
+        self.endpoint_node(tag).await?.listen_packet().await
     }
 }
 
@@ -2625,6 +2664,52 @@ impl DialContext for Engine {
         Box::pin(async move {
             let engine = self.arc_self()?;
             engine.dial(target).await
+        })
+    }
+    fn dial_detour<'a>(
+        &'a self,
+        detour: Option<&'a str>,
+        target: &'a Target,
+    ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            match detour {
+                Some(detour) => {
+                    let leaf = engine.resolve_group(detour, 0)?;
+                    engine.dial_leaf(&leaf, target, 0).await
+                }
+                None => {
+                    // Direct dial (official net.Dialer without detour).
+                    let resolver = engine.options.route.default_domain_resolver.as_ref();
+                    let ips = engine
+                        .resolve_domain(
+                            &target.host,
+                            resolver.map(|r| r.server.as_str()),
+                            resolver.and_then(|r| r.strategy.as_deref()),
+                            &target.inbound,
+                            true,
+                        )
+                        .await?;
+                    let mut last_error = None;
+                    for ip in ips {
+                        match tokio::net::TcpStream::connect((ip, target.port)).await {
+                            Ok(stream) => {
+                                let _ = stream.set_nodelay(true);
+                                return Ok(Box::pin(stream) as BoxStream);
+                            }
+                            Err(e) => last_error = Some(e),
+                        }
+                    }
+                    Err(msg(format!(
+                        "dial {}:{}: {}",
+                        target.host,
+                        target.port,
+                        last_error
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "no addresses".into())
+                    )))
+                }
+            }
         })
     }
     fn route(&self, target: &Target) -> Result<RouteDecision, CoreError> {

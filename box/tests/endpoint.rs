@@ -1,0 +1,417 @@
+//! Endpoint long-tail tests: masque-client/server, openvpn,
+//! openconnect, ikev2, tailscale.
+//!
+//! References (official sing-box): `option/{masque,openvpn,
+//! openconnect,ikev2,tailscale}.go`, `protocol/{masque,openvpn,
+//! openconnect,ikev2,tailscale}/`, `include/registry.go`.
+//! Real-chain tests run both ends of this implementation (or a
+//! mock peer speaking the documented wire format) through
+//! sing-box JSON: mixed inbound -> selector -> endpoint ->
+//! peer/server -> echo. UDP-bearing tests are gated like the
+//! other UDP tests: `SINGBOX_RUST_UDP_TESTS=1` in CI, panic
+//! (not skip) when unset.
+
+use singbox::{Engine, Target};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+fn udp_gate() {
+    assert_eq!(
+        std::env::var("SINGBOX_RUST_UDP_TESTS").as_deref(),
+        Ok("1"),
+        "SINGBOX_RUST_UDP_TESTS=1 required for real UDP test"
+    );
+}
+
+async fn spawn_tcp_echo() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+async fn spawn_udp_echo() -> u16 {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            let _ = socket.send_to(&buf[..n], peer).await;
+        }
+    });
+    port
+}
+
+/// SOCKS5 connect through the mixed inbound to ip:port, then
+/// echo-check the payload.
+async fn socks_echo(mixed: std::net::SocketAddr, ip: [u8; 4], port: u16, payload: &[u8]) {
+    let mut stream = TcpStream::connect(mixed).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [0x05, 0x00]);
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    req.extend_from_slice(&ip);
+    req.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut head))
+        .await
+        .expect("socks connect timeout")
+        .unwrap();
+    assert_eq!(head[1], 0x00, "socks connect failed: {head:?}");
+    stream.write_all(payload).await.unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut echoed))
+        .await
+        .expect("echo timeout")
+        .unwrap();
+    assert_eq!(echoed, payload);
+}
+
+async fn udp_echo(engine: &std::sync::Arc<Engine>, host: &str, port: u16, payload: &[u8]) {
+    let target = Target {
+        host: host.into(),
+        port,
+        network: "udp".into(),
+        inbound: "mixed-in".into(),
+        meta: Default::default(),
+    };
+    let conn = engine.listen_packet(&target).await.unwrap();
+    conn.send_to(payload, &singbox::udp::UdpAddr::new(host, port))
+        .await
+        .unwrap();
+    let (src, echoed) = tokio::time::timeout(Duration::from_secs(15), conn.recv_from())
+        .await
+        .expect("udp echo timeout")
+        .unwrap();
+    assert_eq!(echoed, payload);
+    assert_eq!(src.host, host);
+    assert_eq!(src.port, port);
+}
+
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[test]
+fn endpoint_config_validation_collects_problems() {
+    // masque version 1/2 (HTTP/1.1, HTTP/2) unimplemented.
+    let err = option::parse(
+        r#"{"endpoints": [{"type": "masque-client", "tag": "m",
+             "server": "example.com", "version": 1}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("version=1"), "{err}");
+
+    // openconnect non-anyconnect flavors unimplemented.
+    let err = option::parse(
+        r#"{"endpoints": [{"type": "openconnect", "tag": "oc",
+             "server": "https://vpn.example.com", "flavor": "gp"}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("flavor=gp"), "{err}");
+
+    // ikev2 tcp transport unimplemented.
+    let err = option::parse(
+        r#"{"endpoints": [{"type": "ikev2-client", "tag": "i",
+             "server": "vpn.example.com", "transport": "tcp"}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("transport=tcp"), "{err}");
+
+    // openvpn tls_crypt_v2 unimplemented; unknown fields listed.
+    let err = option::parse(
+        r#"{"endpoints": [{"type": "openvpn-client", "tag": "o",
+             "servers": [{"server": "vpn.example.com"}],
+             "tls": {"control_wrap": {"type": "tls_crypt_v2"}},
+             "bogus_field": 1}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("tls_crypt_v2"), "{err}");
+    assert!(err.contains("bogus_field"), "{err}");
+
+    // tailscale parses (runtime errors explicitly, see below).
+    option::parse(
+        r#"{"endpoints": [{"type": "tailscale", "tag": "ts",
+             "auth_key": "tskey-1", "hostname": "node"}]}"#,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tailscale_start_errors_explicitly() {
+    let engine = Engine::new(
+        option::parse(r#"{"endpoints": [{"type": "tailscale", "tag": "ts"}]}"#).unwrap(),
+    );
+    let err = engine.start_endpoints().await.unwrap_err().to_string();
+    assert!(err.contains("tsnet"), "{err}");
+}
+
+#[tokio::test]
+#[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
+async fn masque_real_chain_tcp_and_udp_echo() {
+    udp_gate();
+    let echo_tcp = spawn_tcp_echo().await;
+    let echo_udp = spawn_udp_echo().await;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let server_port = free_udp_port();
+    let server_json = serde_json::json!({
+        "endpoints": [{
+            "type": "masque-server", "tag": "masque-in",
+            "listen": "127.0.0.1", "listen_port": server_port,
+            "users": [{"username": "alice", "password": "secret"}],
+            "address": ["10.9.0.1/24"],
+            "advertise_routes": ["0.0.0.0/0"],
+            "tls": {"enabled": true, "certificate": [cert_pem], "key": [key_pem]}
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"final": "direct"}
+    })
+    .to_string();
+    let server = Engine::new(option::parse(&server_json).unwrap());
+    server.start_endpoints().await.unwrap();
+
+    let client_json = format!(
+        r#"{{
+          "inbounds": [{{"type": "mixed", "tag": "mixed-in",
+                         "listen": "127.0.0.1", "listen_port": 0}}],
+          "endpoints": [{{
+            "type": "masque-client", "tag": "masque",
+            "server": "127.0.0.1", "server_port": {server_port},
+            "username": "alice", "password": "secret",
+            "tls": {{"enabled": true, "insecure": true, "server_name": "localhost"}}
+          }}],
+          "outbounds": [{{"type": "selector", "tag": "proxy", "outbounds": ["masque"]}}],
+          "route": {{"final": "proxy"}}
+        }}"#
+    );
+    let client = std::sync::Arc::new(Engine::new(option::parse(&client_json).unwrap()));
+    let addrs = client.start_inbounds().await.unwrap();
+    let mixed = addrs["mixed-in"];
+
+    socks_echo(mixed, [127, 0, 0, 1], echo_tcp, b"hello masque").await;
+    udp_echo(&client, "127.0.0.1", echo_udp, b"masque-udp").await;
+}
+
+/// Mock AnyConnect gateway: XML aggregate auth + CSTP tunnel,
+/// inner packets bridged to an endpoint stack whose forwarder
+/// dials direct (echo servers on 127.0.0.1).
+async fn spawn_cstp_gateway() -> u16 {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_der = cert.cert.der().clone();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // Server-side inner stack (gateway 10.8.0.1/24).
+    let server_engine: std::sync::Arc<dyn adapter::DialContext> = Engine::new(
+        option::parse(
+            r#"{"outbounds": [{"type": "direct", "tag": "direct"}],
+                "route": {"final": "direct"}}"#,
+        )
+        .unwrap(),
+    );
+    let (packet_out_tx, mut packet_out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+    let forwarder = endpoint::stack::Forwarder {
+        engine: server_engine,
+        inbound: "cstp-gateway".into(),
+        udp_timeout: Duration::from_secs(60),
+        udp_nat_max: 0,
+    };
+    let (handle, inner_tx) = endpoint::stack::start_stack(
+        "cstp-gateway".into(),
+        vec![("10.8.0.1".parse().unwrap(), 24)],
+        1400,
+        Duration::from_secs(60),
+        Some(forwarder),
+        packet_out_tx,
+    );
+
+    tokio::spawn(async move {
+        let _handle = handle;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(stream).await.unwrap();
+        let mut buffer: Vec<u8> = Vec::new();
+        // HTTP phase: init -> auth-request, auth-reply -> complete,
+        // CONNECT -> tunnel.
+        loop {
+            // Read one HTTP request (head + content-length body).
+            let head_end = loop {
+                if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break index;
+                }
+                let mut chunk = [0u8; 8192];
+                let n = tls.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "gateway: client closed during auth");
+                buffer.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+            let content_length: usize = head
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse().ok())
+                })
+                .unwrap_or(0);
+            while buffer.len() < head_end + 4 + content_length {
+                let mut chunk = [0u8; 8192];
+                let n = tls.read(&mut chunk).await.unwrap();
+                buffer.extend_from_slice(&chunk[..n]);
+            }
+            let body =
+                String::from_utf8_lossy(&buffer[head_end + 4..head_end + 4 + content_length])
+                    .into_owned();
+            buffer.drain(..head_end + 4 + content_length);
+            if head.starts_with("CONNECT ") {
+                assert!(head.contains("Cookie: webvpn=test-cookie"), "{head}");
+                tls.write_all(
+                    b"HTTP/1.1 200 CONNECTED\r\nX-CSTP-Version: 1\r\nX-CSTP-Address: 10.8.0.2\r\nX-CSTP-Netmask: 255.255.255.0\r\nX-CSTP-MTU: 1400\r\nX-CSTP-DPD: 30\r\nX-CSTP-Keepalive: 20\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                break;
+            }
+            assert!(head.starts_with("POST "), "{head}");
+            if body.contains("type=\"init\"") {
+                let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><config-auth client=\"vpn\" type=\"auth-request\"><opaque>opaque-state</opaque><auth id=\"main\"><message>Please enter your username and password</message><form action=\"/+webvpn+/index.html\" method=\"post\"><input label=\"Username:\" name=\"username\" type=\"text\"/><input label=\"Password:\" name=\"password\" type=\"password\"/><select label=\"Group:\" name=\"group_list\"><option>GroupA</option><option>GroupB</option></select></form></auth></config-auth>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\r\n{xml}",
+                    xml.len()
+                );
+                tls.write_all(response.as_bytes()).await.unwrap();
+            } else if body.contains("type=\"auth-reply\"") {
+                assert!(body.contains("<username>alice</username>"), "{body}");
+                assert!(body.contains("<password>secret</password>"), "{body}");
+                assert!(
+                    body.contains("<group-select>GroupB</group-select>"),
+                    "{body}"
+                );
+                assert!(body.contains("<opaque>opaque-state</opaque>"), "{body}");
+                let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><config-auth client=\"vpn\" type=\"complete\"><auth id=\"success\"><message>success</message></auth></config-auth>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nSet-Cookie: webvpn=test-cookie; path=/; secure\r\nContent-Length: {}\r\n\r\n{xml}",
+                    xml.len()
+                );
+                tls.write_all(response.as_bytes()).await.unwrap();
+            } else {
+                panic!("gateway: unexpected auth body: {body}");
+            }
+        }
+        // CSTP phase.
+        fn frame(frame_type: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0x53, 0x54, 0x46, 0x01];
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            out.push(frame_type);
+            out.push(0x00);
+            out.extend_from_slice(payload);
+            out
+        }
+        loop {
+            while buffer.len() >= 8 {
+                let len = u16::from_be_bytes([buffer[4], buffer[5]]) as usize;
+                if buffer.len() < 8 + len {
+                    break;
+                }
+                let frame_type = buffer[6];
+                let payload = buffer[8..8 + len].to_vec();
+                buffer.drain(..8 + len);
+                match frame_type {
+                    0x00 => {
+                        let _ = inner_tx.send(payload).await;
+                    }
+                    0x03 => {
+                        let _ = tls.write_all(&frame(0x04, &payload)).await;
+                    }
+                    0x05 => return,
+                    _ => {}
+                }
+            }
+            let mut chunk = [0u8; 16384];
+            tokio::select! {
+                read = tls.read(&mut chunk) => {
+                    match read {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                packet = packet_out_rx.recv() => {
+                    match packet {
+                        Some(packet) => {
+                            if tls.write_all(&frame(0x00, &packet)).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => return,
+                    }
+                }
+            }
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn openconnect_cstp_real_chain_tcp_and_udp_echo() {
+    let echo_tcp = spawn_tcp_echo().await;
+    let echo_udp = spawn_udp_echo().await;
+    let gateway_port = spawn_cstp_gateway().await;
+    let json = format!(
+        r#"{{
+          "inbounds": [{{"type": "mixed", "tag": "mixed-in",
+                         "listen": "127.0.0.1", "listen_port": 0}}],
+          "endpoints": [{{
+            "type": "openconnect", "tag": "oc",
+            "server": "https://127.0.0.1:{gateway_port}/grouppath",
+            "username": "alice", "password": "secret",
+            "auth_group": "GroupB",
+            "tls": {{"insecure": true, "server_name": "localhost"}}
+          }}],
+          "outbounds": [{{"type": "selector", "tag": "proxy", "outbounds": ["oc"]}}],
+          "route": {{"final": "proxy"}}
+        }}"#
+    );
+    let client = std::sync::Arc::new(Engine::new(option::parse(&json).unwrap()));
+    let addrs = client.start_inbounds().await.unwrap();
+    let mixed = addrs["mixed-in"];
+    socks_echo(mixed, [127, 0, 0, 1], echo_tcp, b"hello cstp").await;
+    // UDP relay needs real UDP sockets (sandbox forbids sendto);
+    // CI runs it with SINGBOX_RUST_UDP_TESTS=1.
+    if std::env::var("SINGBOX_RUST_UDP_TESTS").as_deref() == Ok("1") {
+        udp_echo(&client, "127.0.0.1", echo_udp, b"cstp-udp").await;
+    }
+}

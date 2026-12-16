@@ -29,6 +29,16 @@ pub trait DialContext: Send + Sync {
         tcp: bool,
     ) -> BoxFuture<'a, Result<Vec<IpAddr>, CoreError>>;
     fn dial<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<BoxStream, CoreError>>;
+    /// Dial through a named detour outbound/endpoint (official
+    /// `DialerOptions.Detour`); `None` dials directly.
+    fn dial_detour<'a>(
+        &'a self,
+        detour: Option<&'a str>,
+        target: &'a Target,
+    ) -> BoxFuture<'a, Result<BoxStream, CoreError>> {
+        let _ = detour;
+        self.dial(target)
+    }
     fn route(&self, target: &Target) -> Result<RouteDecision, CoreError>;
     /// Walk route rules from `from_index`; when `allow_sniff` and
     /// a sniff action matches first, return it as pending instead

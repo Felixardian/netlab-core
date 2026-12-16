@@ -10,10 +10,52 @@ pub struct Endpoint {
 #[derive(Debug, Clone)]
 pub enum EndpointKind {
     WireGuard(Box<WireGuardOptions>),
-    /// Modeled for validation, not implemented (parse errors).
-    Unimplemented {
-        type_name: String,
-    },
+    MasqueClient(Box<MasqueClientOptions>),
+    MasqueServer(Box<MasqueServerOptions>),
+    OpenVpnClient(Box<OpenVpnClientOptions>),
+    OpenVpnServer(Box<OpenVpnServerOptions>),
+    OpenConnect(Box<OpenConnectOptions>),
+    IkeV2Client(Box<IkeV2ClientOptions>),
+    IkeV2Server(Box<IkeV2ServerOptions>),
+    Tailscale(Box<TailscaleOptions>),
+}
+
+impl Endpoint {
+    pub fn type_name(&self) -> &'static str {
+        match &self.kind {
+            EndpointKind::WireGuard(_) => "wireguard",
+            EndpointKind::MasqueClient(_) => "masque-client",
+            EndpointKind::MasqueServer(_) => "masque-server",
+            EndpointKind::OpenVpnClient(_) => "openvpn-client",
+            EndpointKind::OpenVpnServer(_) => "openvpn-server",
+            EndpointKind::OpenConnect(_) => "openconnect",
+            EndpointKind::IkeV2Client(_) => "ikev2-client",
+            EndpointKind::IkeV2Server(_) => "ikev2-server",
+            EndpointKind::Tailscale(_) => "tailscale",
+        }
+    }
+    pub fn detour(&self) -> Option<&str> {
+        match &self.kind {
+            EndpointKind::WireGuard(o) => o.detour.as_deref(),
+            EndpointKind::MasqueClient(o) => o.common.detour.as_deref(),
+            EndpointKind::OpenVpnClient(o) => o.common.detour.as_deref(),
+            EndpointKind::OpenConnect(o) => o.common.detour.as_deref(),
+            EndpointKind::IkeV2Client(o) => o.common.detour.as_deref(),
+            EndpointKind::Tailscale(o) => o.detour.as_deref(),
+            _ => None,
+        }
+    }
+    pub fn domain_resolver(&self) -> Option<&DomainResolver> {
+        match &self.kind {
+            EndpointKind::WireGuard(o) => o.domain_resolver.as_ref(),
+            EndpointKind::MasqueClient(o) => o.common.domain_resolver.as_ref(),
+            EndpointKind::OpenVpnClient(o) => o.common.domain_resolver.as_ref(),
+            EndpointKind::OpenConnect(o) => o.common.domain_resolver.as_ref(),
+            EndpointKind::IkeV2Client(o) => o.common.domain_resolver.as_ref(),
+            EndpointKind::Tailscale(o) => o.domain_resolver.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// `option/wireguard.go` WireGuardEndpointOptions (+ DialerOptions).
@@ -62,188 +104,38 @@ pub(crate) fn parse_endpoint(v: &Value, index: usize) -> Result<Endpoint, Config
             tag,
             kind: EndpointKind::WireGuard(Box::new(parse_wireguard(obj)?)),
         }),
-        "tailscale" | "masque-client" | "masque-server" | "openvpn-client" | "openvpn-server"
-        | "openconnect" | "ikev2-client" | "ikev2-server" => {
-            let mut keys: Vec<&str> = vec!["type", "tag", "detour", "domain_resolver", "network"];
-            keys.extend(DIALER_UNIMPL);
-            keys.extend(match ty.as_str() {
-                "tailscale" => &[
-                    "state_directory",
-                    "auth_key",
-                    "control_url",
-                    "ephemeral",
-                    "hostname",
-                    "accept_routes",
-                    "exit_node",
-                    "exit_node_allow_lan_access",
-                    "advertise_routes",
-                    "advertise_exit_node",
-                    "advertise_tags",
-                    "listen_port",
-                    "relay_server_port",
-                    "relay_server_static_endpoints",
-                    "system_interface",
-                    "system_interface_name",
-                    "system_interface_mtu",
-                    "udp_timeout",
-                    "ssh_server",
-                    "taildrop_directory",
-                    "on_demand",
-                ][..],
-                "masque-client" | "masque-server" => &[
-                    "system",
-                    "name",
-                    "mtu",
-                    "udp_mapping",
-                    "udp_filtering",
-                    "udp_nat_max",
-                    "server",
-                    "server_port",
-                    "username",
-                    "password",
-                    "users",
-                    "tls",
-                    "protocol",
-                    "path",
-                    "headers",
-                    "version",
-                    "disable_version_fallback",
-                    "http2_connect_mode",
-                    "capsule_include_context_id",
-                    "address",
-                    "advertise_routes",
-                    "udp_timeout",
-                    "on_demand",
-                    "listen",
-                    "listen_port",
-                ][..],
-                "openvpn-client" | "openvpn-server" => &[
-                    "system",
-                    "name",
-                    "mtu",
-                    "udp_mapping",
-                    "udp_filtering",
-                    "udp_nat_max",
-                    "server",
-                    "server_port",
-                    "mode",
-                    "network",
-                    "servers",
-                    "remote_random",
-                    "address",
-                    "peer_address",
-                    "peer_address_ipv6",
-                    "topology",
-                    "username",
-                    "password",
-                    "users",
-                    "auth_retry",
-                    "static_challenge",
-                    "static_key",
-                    "static_key_path",
-                    "key_direction",
-                    "tls",
-                    "cipher",
-                    "data_ciphers",
-                    "auth",
-                    "mss_fix",
-                    "fragment",
-                    "replay_window",
-                    "compression",
-                    "route_no_pull",
-                    "pull_filters",
-                    "routes",
-                    "redirect_gateway",
-                    "block_ipv6",
-                    "udp_timeout",
-                    "on_demand",
-                    "listen",
-                    "listen_port",
-                ][..],
-                "openconnect" => &[
-                    "system",
-                    "name",
-                    "udp_timeout",
-                    "udp_mapping",
-                    "udp_filtering",
-                    "udp_nat_max",
-                    "server",
-                    "flavor",
-                    "username",
-                    "password",
-                    "auth_group",
-                    "cookie",
-                    "token",
-                    "reported_os",
-                    "user_agent",
-                    "version",
-                    "local_hostname",
-                    "mobile",
-                    "csd",
-                    "hip",
-                    "tncc",
-                    "fortinet_host_check",
-                    "no_udp",
-                    "dtls_local_port",
-                    "compression_disabled",
-                    "compression_mode",
-                    "ipv6_disabled",
-                    "mtu",
-                    "base_mtu",
-                    "dpd_interval",
-                    "reconnect_timeout",
-                    "allow_insecure_crypto",
-                    "tls",
-                    "form_entries",
-                    "on_demand",
-                ][..],
-                _ => &[
-                    "system",
-                    "name",
-                    "mtu",
-                    "udp_mapping",
-                    "udp_filtering",
-                    "udp_nat_max",
-                    "server",
-                    "server_port",
-                    "ike_proposals",
-                    "esp_proposals",
-                    "post_quantum",
-                    "dpd_interval",
-                    "ike_lifetime",
-                    "child_lifetime",
-                    "transport",
-                    "nat_traversal_port",
-                    "tcp_fallback",
-                    "local_id",
-                    "remote_id",
-                    "certificate",
-                    "certificate_path",
-                    "pre_shared_key",
-                    "username",
-                    "password",
-                    "users",
-                    "client_certificate",
-                    "client_certificate_path",
-                    "client_key",
-                    "client_key_path",
-                    "eap_tls",
-                    "address",
-                    "advertise_routes",
-                    "udp_timeout",
-                    "on_demand",
-                    "listen",
-                    "listen_port",
-                ][..],
-            });
-            let mut problems = vec![format!("unimplemented endpoint type: {ty}")];
-            for key in obj.keys() {
-                if !keys.contains(&key.as_str()) {
-                    problems.push(format!("{ty} endpoint: unknown field: {key}"));
-                }
-            }
-            Err(invalid(problems.join("; ")))
-        }
+        "masque-client" => Ok(Endpoint {
+            tag,
+            kind: EndpointKind::MasqueClient(Box::new(parse_masque_client(obj)?)),
+        }),
+        "masque-server" => Ok(Endpoint {
+            tag,
+            kind: EndpointKind::MasqueServer(Box::new(parse_masque_server(obj)?)),
+        }),
+        "openvpn-client" => Ok(Endpoint {
+            tag,
+            kind: EndpointKind::OpenVpnClient(Box::new(parse_openvpn_client(obj)?)),
+        }),
+        "openvpn-server" => Ok(Endpoint {
+            tag,
+            kind: EndpointKind::OpenVpnServer(Box::new(parse_openvpn_server(obj)?)),
+        }),
+        "openconnect" => Ok(Endpoint {
+            tag,
+            kind: EndpointKind::OpenConnect(Box::new(parse_openconnect(obj)?)),
+        }),
+        "ikev2-client" => Ok(Endpoint {
+            tag,
+            kind: EndpointKind::IkeV2Client(Box::new(parse_ikev2_client(obj)?)),
+        }),
+        "ikev2-server" => Ok(Endpoint {
+            tag,
+            kind: EndpointKind::IkeV2Server(Box::new(parse_ikev2_server(obj)?)),
+        }),
+        "tailscale" => Ok(Endpoint {
+            tag,
+            kind: EndpointKind::Tailscale(Box::new(parse_tailscale(obj)?)),
+        }),
         other => Err(invalid(format!("unknown endpoint type: {other}"))),
     }
 }
@@ -508,4 +400,1569 @@ pub(crate) fn parse_wireguard_peer(v: &Value, index: usize) -> Result<WireGuardP
     } else {
         Err(invalid(problems.join("; ")))
     }
+}
+
+// ---- VPN endpoints (masque/openvpn/openconnect/ikev2/tailscale) ----
+//
+// Reference (official sing-box): `option/masque.go`,
+// `option/openvpn.go`, `option/openconnect.go`, `option/ikev2.go`,
+// `option/tailscale.go`, `option/endpoint.go`; registration in
+// `include/registry.go` EndpointRegistry. Runtime subsets and
+// deviations are documented in the `endpoint` crate modules;
+// fields outside the implemented subset error at parse time,
+// listed all at once (never silently accepted).
+
+/// Shared device fields (`MASQUEEndpointOptions` /
+/// `OpenVPNEndpointOptions` / `IKEv2EndpointOptions` shapes) plus
+/// DialerOptions detour/domain_resolver/network.
+#[derive(Debug, Clone, Default)]
+pub struct VpnCommon {
+    pub system: bool,
+    pub name: String,
+    pub mtu: u32,
+    pub udp_mapping: String,
+    pub udp_filtering: String,
+    pub udp_nat_max: u32,
+    pub udp_timeout: Option<String>,
+    pub on_demand: bool,
+    pub detour: Option<String>,
+    pub domain_resolver: Option<DomainResolver>,
+    pub network: Vec<String>,
+}
+
+impl VpnCommon {
+    pub fn udp_timeout_duration(&self) -> std::time::Duration {
+        self.udp_timeout
+            .as_deref()
+            .and_then(parse_duration)
+            .unwrap_or(std::time::Duration::from_secs(300))
+    }
+    /// Start-time unimplemented common fields (userspace stack).
+    pub fn start_problems(&self, what: &str) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.system {
+            problems.push("system".into());
+        }
+        if !self.name.is_empty() {
+            problems.push("name".into());
+        }
+        if self.on_demand {
+            problems.push("on_demand".into());
+        }
+        for (key, value) in [
+            ("udp_mapping", &self.udp_mapping),
+            ("udp_filtering", &self.udp_filtering),
+        ] {
+            if !matches!(value.as_str(), "" | "endpoint_independent") {
+                problems.push(format!("{key}={value}"));
+            }
+        }
+        let _ = what;
+        problems
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VpnUser {
+    pub username: String,
+    pub password: String,
+}
+
+/// `option/masque.go` MASQUEClientEndpointOptions.
+#[derive(Debug, Clone, Default)]
+pub struct MasqueClientOptions {
+    pub common: VpnCommon,
+    pub server: String,
+    pub server_port: u16,
+    pub username: String,
+    pub password: String,
+    pub tls: Option<TlsOptions>,
+    pub protocol: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    /// 0 = default 3 (ResolvedVersion).
+    pub version: i64,
+    pub address: Vec<String>,
+    pub advertise_routes: Vec<String>,
+}
+
+/// `option/masque.go` MASQUEServerEndpointOptions.
+#[derive(Debug, Clone, Default)]
+pub struct MasqueServerOptions {
+    pub common: VpnCommon,
+    pub listen: ListenOptions,
+    pub users: Vec<VpnUser>,
+    pub versions: Vec<i64>,
+    pub tls: Option<InboundTlsOptions>,
+    pub path: String,
+    pub address: Vec<String>,
+    pub advertise_routes: Vec<String>,
+}
+
+/// `option/openvpn.go` OpenVPNClientEndpointOptions (subset).
+#[derive(Debug, Clone, Default)]
+pub struct OpenVpnClientOptions {
+    pub common: VpnCommon,
+    pub server: String,
+    pub server_port: u16,
+    /// "" = tls (official default mode).
+    pub mode: String,
+    /// "" = udp.
+    pub network: String,
+    pub address: Vec<String>,
+    pub peer_address: String,
+    pub username: String,
+    pub password: String,
+    pub static_key: Vec<String>,
+    pub static_key_path: String,
+    /// "", "server", "client".
+    pub key_direction: String,
+    pub tls: Option<OpenVpnTlsOptions>,
+    pub cipher: String,
+    pub data_ciphers: Vec<String>,
+    pub auth: String,
+    pub ping_interval: Option<String>,
+}
+
+/// `option/openvpn.go` OpenVPNOutboundTLSOptions /
+/// OpenVPNInboundTLSOptions + control wrap (subset).
+#[derive(Debug, Clone, Default)]
+pub struct OpenVpnTlsOptions {
+    pub server_name: String,
+    pub certificate: Vec<String>,
+    pub certificate_path: String,
+    pub client_certificate: Vec<String>,
+    pub client_certificate_path: String,
+    pub client_key: Vec<String>,
+    pub client_key_path: String,
+    pub key: Vec<String>,
+    pub key_path: String,
+    pub peer_fingerprint: Vec<String>,
+    /// "", "tls_auth", "tls_crypt", "tls_crypt_v2".
+    pub control_wrap_type: String,
+    pub control_wrap_key: Vec<String>,
+    pub control_wrap_key_path: String,
+    pub control_wrap_direction: String,
+}
+
+/// `option/openvpn.go` OpenVPNServerEndpointOptions (subset).
+#[derive(Debug, Clone, Default)]
+pub struct OpenVpnServerOptions {
+    pub common: VpnCommon,
+    pub listen: ListenOptions,
+    pub mode: String,
+    pub network: String,
+    pub address: Vec<String>,
+    pub peer_address: String,
+    pub users: Vec<VpnUser>,
+    pub static_key: Vec<String>,
+    pub static_key_path: String,
+    pub key_direction: String,
+    pub tls: Option<OpenVpnTlsOptions>,
+    pub cipher: String,
+    pub data_ciphers: Vec<String>,
+    pub auth: String,
+    pub push_routes: Vec<String>,
+    pub push_dns: Vec<String>,
+}
+
+/// `option/openconnect.go` OpenConnectEndpointOptions (subset).
+#[derive(Debug, Clone, Default)]
+pub struct OpenConnectOptions {
+    pub common: VpnCommon,
+    pub server: String,
+    pub flavor: String,
+    pub username: String,
+    pub password: String,
+    pub auth_group: String,
+    pub cookie: String,
+    pub reported_os: String,
+    pub user_agent: String,
+    pub version: String,
+    pub local_hostname: String,
+    pub no_udp: bool,
+    pub ipv6_disabled: bool,
+    pub base_mtu: u32,
+    pub dpd_interval: Option<String>,
+    pub tls_insecure: bool,
+    pub tls_server_name: String,
+    pub tls_peer_fingerprint: Vec<String>,
+    pub tls_certificate_authority: Vec<String>,
+    pub tls_certificate_authority_path: String,
+    pub tls_client_certificate: Vec<String>,
+    pub tls_client_certificate_path: String,
+    pub tls_client_key: Vec<String>,
+    pub tls_client_key_path: String,
+}
+
+/// `option/ikev2.go` IKEv2ClientEndpointOptions (subset).
+#[derive(Debug, Clone, Default)]
+pub struct IkeV2ClientOptions {
+    pub common: VpnCommon,
+    pub server: String,
+    pub server_port: u16,
+    pub ike_proposals: Vec<String>,
+    pub esp_proposals: Vec<String>,
+    pub dpd_interval: Option<String>,
+    pub transport: String,
+    pub nat_traversal_port: u16,
+    pub local_id: String,
+    pub remote_id: String,
+    pub certificate: Vec<String>,
+    pub certificate_path: String,
+    pub pre_shared_key: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// `option/ikev2.go` IKEv2ServerEndpointOptions (subset).
+#[derive(Debug, Clone, Default)]
+pub struct IkeV2ServerOptions {
+    pub common: VpnCommon,
+    pub listen: ListenOptions,
+    pub ike_proposals: Vec<String>,
+    pub esp_proposals: Vec<String>,
+    pub dpd_interval: Option<String>,
+    pub nat_traversal_port: u16,
+    pub local_id: String,
+    pub certificate: Vec<String>,
+    pub certificate_path: String,
+    pub key: Vec<String>,
+    pub key_path: String,
+    pub pre_shared_key: String,
+    pub users: Vec<VpnUser>,
+    pub address: Vec<String>,
+    pub advertise_routes: Vec<String>,
+    pub dns: Vec<String>,
+}
+
+/// `option/tailscale.go` TailscaleEndpointOptions. Modeled and
+/// validated; runtime is tsnet (Go) upstream and errors
+/// explicitly at start (see endpoint crate docs).
+#[derive(Debug, Clone, Default)]
+pub struct TailscaleOptions {
+    pub detour: Option<String>,
+    pub domain_resolver: Option<DomainResolver>,
+    pub state_directory: String,
+    pub auth_key: String,
+    pub control_url: String,
+    pub ephemeral: bool,
+    pub hostname: String,
+    pub accept_routes: bool,
+    pub exit_node: String,
+    pub exit_node_allow_lan_access: bool,
+    pub advertise_routes: Vec<String>,
+    pub advertise_exit_node: bool,
+    pub advertise_tags: Vec<String>,
+    pub listen_port: u16,
+    pub system_interface: bool,
+    pub system_interface_name: String,
+    pub system_interface_mtu: u32,
+    pub udp_timeout: Option<String>,
+    pub taildrop_directory: String,
+    pub on_demand: bool,
+}
+
+fn vpn_problems(
+    obj: &Map<String, Value>,
+    what: &str,
+    allowed: &[&str],
+    unimpl: &[&str],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            problems.push(format!("{what} endpoint: unknown field: {key}"));
+        }
+    }
+    for key in unimpl.iter().chain(DIALER_UNIMPL.iter()) {
+        if obj.get(*key).is_some_and(|v| {
+            !v.is_null()
+                && v != &Value::Bool(false)
+                && v != &Value::String(String::new())
+                && v != &Value::Array(Vec::new())
+                && v != &Value::Object(Map::new())
+                && v.as_u64() != Some(0)
+        }) {
+            problems.push(format!("{what} endpoint: unimplemented field: {key}"));
+        }
+    }
+    problems
+}
+
+fn vpn_enum(problems: &mut Vec<String>, what: &str, key: &str, value: &str, allowed: &[&str]) {
+    if !allowed.contains(&value) {
+        problems.push(format!("{what} endpoint: {key}: unknown value: {value}"));
+    }
+}
+
+fn vpn_prefixes(problems: &mut Vec<String>, what: &str, key: &str, values: &[String]) {
+    for value in values {
+        if parse_cidr(value).is_none() {
+            problems.push(format!("{what} endpoint: invalid {key} prefix: {value}"));
+        }
+    }
+}
+
+fn vpn_duration(
+    obj: &Map<String, Value>,
+    problems: &mut Vec<String>,
+    what: &str,
+    key: &str,
+) -> Option<String> {
+    match obj.get(key) {
+        None => None,
+        Some(Value::String(s)) if parse_duration(s).is_some() => Some(s.clone()),
+        Some(Value::Number(n)) if n.as_i64().is_some_and(|s| s >= 0) => {
+            Some(format!("{}s", n.as_i64().unwrap()))
+        }
+        Some(_) => {
+            problems.push(format!("{what} endpoint: invalid {key}"));
+            None
+        }
+    }
+}
+
+const VPN_COMMON_KEYS: &[&str] = &[
+    "system",
+    "name",
+    "mtu",
+    "udp_mapping",
+    "udp_filtering",
+    "udp_nat_max",
+    "udp_timeout",
+    "on_demand",
+    "detour",
+    "domain_resolver",
+];
+
+fn parse_vpn_common(obj: &Map<String, Value>, what: &str, problems: &mut Vec<String>) -> VpnCommon {
+    let mut common = VpnCommon {
+        system: get_bool(obj, "system"),
+        name: get_str(obj, "name").unwrap_or_default(),
+        udp_mapping: get_str(obj, "udp_mapping").unwrap_or_default(),
+        udp_filtering: get_str(obj, "udp_filtering").unwrap_or_default(),
+        on_demand: get_bool(obj, "on_demand"),
+        detour: get_str(obj, "detour").filter(|d| !d.is_empty()),
+        ..Default::default()
+    };
+    common.mtu = match obj.get("mtu") {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or_else(|| {
+                problems.push(format!("{what} endpoint: mtu must be an unsigned integer"));
+                0
+            }),
+    };
+    common.udp_nat_max = match obj.get("udp_nat_max") {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or_else(|| {
+                problems.push(format!(
+                    "{what} endpoint: udp_nat_max must be an unsigned integer"
+                ));
+                0
+            }),
+    };
+    for (key, value) in [
+        ("udp_mapping", &common.udp_mapping),
+        ("udp_filtering", &common.udp_filtering),
+    ] {
+        vpn_enum(
+            problems,
+            what,
+            key,
+            value,
+            &[
+                "",
+                "endpoint_independent",
+                "address_dependent",
+                "address_and_port_dependent",
+            ],
+        );
+    }
+    common.udp_timeout = vpn_duration(obj, problems, what, "udp_timeout");
+    common.domain_resolver = match opt_resolver(obj) {
+        Ok(r) => r,
+        Err(e) => {
+            problems.push(e.to_string());
+            None
+        }
+    };
+    common
+}
+
+fn parse_vpn_users(
+    obj: &Map<String, Value>,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Vec<VpnUser> {
+    let mut users = Vec::new();
+    if let Some(values) = obj.get("users") {
+        match values.as_array() {
+            None => problems.push(format!("{what} endpoint: users must be an array")),
+            Some(values) => {
+                for (i, value) in values.iter().enumerate() {
+                    match value.as_object() {
+                        None => {
+                            problems.push(format!("{what} endpoint: users[{i}] must be an object"))
+                        }
+                        Some(user) => {
+                            for key in user.keys() {
+                                if !["username", "password"].contains(&key.as_str()) {
+                                    problems.push(format!(
+                                        "{what} endpoint: users[{i}]: unknown field: {key}"
+                                    ));
+                                }
+                            }
+                            users.push(VpnUser {
+                                username: get_str(user, "username").unwrap_or_default(),
+                                password: get_str(user, "password").unwrap_or_default(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    users
+}
+
+fn finish<T>(problems: Vec<String>, value: T) -> Result<T, ConfigError> {
+    if problems.is_empty() {
+        Ok(value)
+    } else {
+        Err(invalid(problems.join("; ")))
+    }
+}
+
+pub(crate) fn parse_masque_client(
+    obj: &Map<String, Value>,
+) -> Result<MasqueClientOptions, ConfigError> {
+    let what = "masque-client";
+    let mut allowed: Vec<&str> = vec![
+        "type",
+        "tag",
+        "server",
+        "server_port",
+        "username",
+        "password",
+        "tls",
+        "protocol",
+        "path",
+        "headers",
+        "version",
+        "disable_version_fallback",
+        "http2_connect_mode",
+        "capsule_include_context_id",
+        "address",
+        "advertise_routes",
+        "network",
+        // QUICOptions flattened (option/http.go).
+        "initial_packet_size",
+        "disable_path_mtu_discovery",
+        "idle_timeout",
+        "keep_alive_period",
+        "stream_receive_window",
+        "connection_receive_window",
+        "max_concurrent_streams",
+        "max_concurrent_bidirectional_streams",
+        "max_concurrent_unidirectional_streams",
+    ];
+    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(DIALER_UNIMPL);
+    let mut problems = vpn_problems(
+        obj,
+        what,
+        &allowed,
+        &[
+            "disable_version_fallback",
+            "http2_connect_mode",
+            "initial_packet_size",
+            "disable_path_mtu_discovery",
+            "idle_timeout",
+            "keep_alive_period",
+            "stream_receive_window",
+            "connection_receive_window",
+            "max_concurrent_streams",
+            "max_concurrent_bidirectional_streams",
+            "max_concurrent_unidirectional_streams",
+        ],
+    );
+    let mut out = MasqueClientOptions {
+        common: parse_vpn_common(obj, what, &mut problems),
+        server: get_str(obj, "server").unwrap_or_default(),
+        server_port: get_u16(obj, "server_port").unwrap_or(0),
+        username: get_str(obj, "username").unwrap_or_default(),
+        password: get_str(obj, "password").unwrap_or_default(),
+        protocol: get_str(obj, "protocol").unwrap_or_default(),
+        path: get_str(obj, "path").unwrap_or_default(),
+        address: get_str_list(obj, "address"),
+        advertise_routes: get_str_list(obj, "advertise_routes"),
+        ..Default::default()
+    };
+    out.common.network = get_str_list(obj, "network");
+    if out.server.is_empty() {
+        problems.push(format!("{what} endpoint: missing server"));
+    }
+    if out.server_port == 0 {
+        problems.push(format!("{what} endpoint: missing server_port"));
+    }
+    out.version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+    if ![0, 1, 2, 3].contains(&out.version) {
+        problems.push(format!(
+            "{what} endpoint: version: unknown value: {}",
+            out.version
+        ));
+    }
+    if out.version == 1 || out.version == 2 {
+        problems.push(format!(
+            "{what} endpoint: unimplemented field: version={} (only HTTP/3 CONNECT-IP)",
+            out.version
+        ));
+    }
+    if !out.protocol.is_empty() && out.protocol != "connect-ip" {
+        problems.push(format!(
+            "{what} endpoint: unimplemented protocol: {} (only connect-ip)",
+            out.protocol
+        ));
+    }
+    match parse_headers(obj, what) {
+        Ok(headers) => out.headers = headers,
+        Err(e) => problems.push(e.to_string()),
+    }
+    match parse_tls(obj, what) {
+        Ok(tls) => out.tls = tls,
+        Err(e) => problems.push(e.to_string()),
+    }
+    vpn_prefixes(&mut problems, what, "address", &out.address);
+    vpn_prefixes(
+        &mut problems,
+        what,
+        "advertise_routes",
+        &out.advertise_routes,
+    );
+    finish(problems, out)
+}
+
+pub(crate) fn parse_masque_server(
+    obj: &Map<String, Value>,
+) -> Result<MasqueServerOptions, ConfigError> {
+    let what = "masque-server";
+    let mut allowed: Vec<&str> = vec![
+        "type",
+        "tag",
+        "users",
+        "version",
+        "tls",
+        "path",
+        "address",
+        "advertise_routes",
+        "initial_packet_size",
+        "disable_path_mtu_discovery",
+        "idle_timeout",
+        "keep_alive_period",
+        "stream_receive_window",
+        "connection_receive_window",
+        "max_concurrent_streams",
+        "max_concurrent_bidirectional_streams",
+        "max_concurrent_unidirectional_streams",
+    ];
+    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(LISTEN_KEYS);
+    let mut problems = vpn_problems(
+        obj,
+        what,
+        &allowed,
+        &[
+            "initial_packet_size",
+            "disable_path_mtu_discovery",
+            "idle_timeout",
+            "keep_alive_period",
+            "stream_receive_window",
+            "connection_receive_window",
+            "max_concurrent_streams",
+            "max_concurrent_bidirectional_streams",
+            "max_concurrent_unidirectional_streams",
+        ],
+    );
+    let mut out = MasqueServerOptions {
+        common: parse_vpn_common(obj, what, &mut problems),
+        users: parse_vpn_users(obj, what, &mut problems),
+        path: get_str(obj, "path").unwrap_or_default(),
+        address: get_str_list(obj, "address"),
+        advertise_routes: get_str_list(obj, "advertise_routes"),
+        ..Default::default()
+    };
+    match parse_listen(obj, what) {
+        Ok(listen) => out.listen = listen,
+        Err(e) => problems.push(e.to_string()),
+    }
+    match parse_inbound_tls(obj, what) {
+        Ok(tls) => out.tls = tls,
+        Err(e) => problems.push(e.to_string()),
+    }
+    out.versions = match obj.get("version") {
+        None => Vec::new(),
+        Some(Value::Number(n)) => n.as_i64().map(|v| vec![v]).unwrap_or_default(),
+        Some(Value::Array(values)) => values.iter().filter_map(Value::as_i64).collect(),
+        Some(_) => {
+            problems.push(format!(
+                "{what} endpoint: version must be a number or array"
+            ));
+            Vec::new()
+        }
+    };
+    for version in &out.versions {
+        if ![1, 2, 3].contains(version) {
+            problems.push(format!(
+                "{what} endpoint: version: unknown value: {version}"
+            ));
+        } else if *version != 3 {
+            problems.push(format!(
+                "{what} endpoint: unimplemented field: version={version} (only HTTP/3 CONNECT-IP)"
+            ));
+        }
+    }
+    if out.address.is_empty() {
+        problems.push(format!("{what} endpoint: missing address"));
+    }
+    vpn_prefixes(&mut problems, what, "address", &out.address);
+    vpn_prefixes(
+        &mut problems,
+        what,
+        "advertise_routes",
+        &out.advertise_routes,
+    );
+    finish(problems, out)
+}
+
+const OPENVPN_CIPHERS: &[&str] = &[
+    "",
+    "AES-128-GCM",
+    "AES-192-GCM",
+    "AES-256-GCM",
+    "CHACHA20-POLY1305",
+    "AES-128-CBC",
+    "AES-192-CBC",
+    "AES-256-CBC",
+    "none",
+];
+
+fn parse_openvpn_tls(
+    obj: &Map<String, Value>,
+    what: &str,
+    server: bool,
+    problems: &mut Vec<String>,
+) -> Option<OpenVpnTlsOptions> {
+    let tls = obj.get("tls")?;
+    let Some(tls) = tls.as_object() else {
+        problems.push(format!("{what} endpoint: tls must be an object"));
+        return None;
+    };
+    let allowed: &[&str] = if server {
+        &[
+            "certificate",
+            "certificate_path",
+            "key",
+            "key_path",
+            "client_certificate",
+            "client_certificate_path",
+            "verify_client_certificate",
+            "client_name",
+            "client_name_type",
+            "peer_fingerprint",
+            "crl_path",
+            "remote_certificate_ku",
+            "remote_certificate_eku",
+            "remote_certificate_tls",
+            "certificate_profile",
+            "ns_certificate_type",
+            "version_min",
+            "version_max",
+            "cipher",
+            "groups",
+            "control_wrap",
+        ]
+    } else {
+        &[
+            "server_name",
+            "server_name_type",
+            "certificate",
+            "certificate_path",
+            "client_certificate",
+            "client_certificate_path",
+            "client_key",
+            "client_key_path",
+            "peer_fingerprint",
+            "crl_path",
+            "remote_certificate_ku",
+            "remote_certificate_eku",
+            "remote_certificate_tls",
+            "certificate_profile",
+            "ns_certificate_type",
+            "version_min",
+            "version_max",
+            "cipher",
+            "groups",
+            "control_wrap",
+        ]
+    };
+    for key in tls.keys() {
+        if !allowed.contains(&key.as_str()) {
+            problems.push(format!("{what} endpoint: tls: unknown field: {key}"));
+        }
+    }
+    for key in [
+        "server_name_type",
+        "verify_client_certificate",
+        "client_name",
+        "client_name_type",
+        "crl_path",
+        "remote_certificate_ku",
+        "remote_certificate_eku",
+        "remote_certificate_tls",
+        "certificate_profile",
+        "ns_certificate_type",
+        "version_min",
+        "version_max",
+        "cipher",
+        "groups",
+    ] {
+        if tls.get(key).is_some_and(|v| {
+            !v.is_null() && v != &Value::String(String::new()) && v != &Value::Array(Vec::new())
+        }) {
+            problems.push(format!("{what} endpoint: unimplemented field: tls.{key}"));
+        }
+    }
+    let mut out = OpenVpnTlsOptions {
+        server_name: get_str(tls, "server_name").unwrap_or_default(),
+        certificate: get_str_list(tls, "certificate"),
+        certificate_path: get_str(tls, "certificate_path").unwrap_or_default(),
+        client_certificate: get_str_list(tls, "client_certificate"),
+        client_certificate_path: get_str(tls, "client_certificate_path").unwrap_or_default(),
+        client_key: get_str_list(tls, "client_key"),
+        client_key_path: get_str(tls, "client_key_path").unwrap_or_default(),
+        key: get_str_list(tls, "key"),
+        key_path: get_str(tls, "key_path").unwrap_or_default(),
+        peer_fingerprint: get_str_list(tls, "peer_fingerprint"),
+        ..Default::default()
+    };
+    if let Some(wrap) = tls.get("control_wrap") {
+        match wrap.as_object() {
+            None => problems.push(format!(
+                "{what} endpoint: tls.control_wrap must be an object"
+            )),
+            Some(wrap) => {
+                for key in wrap.keys() {
+                    if !["type", "key", "key_path", "direction", "force_cookie"]
+                        .contains(&key.as_str())
+                    {
+                        problems.push(format!(
+                            "{what} endpoint: tls.control_wrap: unknown field: {key}"
+                        ));
+                    }
+                }
+                if get_bool(wrap, "force_cookie") {
+                    problems.push(format!(
+                        "{what} endpoint: unimplemented field: tls.control_wrap.force_cookie"
+                    ));
+                }
+                out.control_wrap_type = get_str(wrap, "type").unwrap_or_default();
+                out.control_wrap_key = get_str_list(wrap, "key");
+                out.control_wrap_key_path = get_str(wrap, "key_path").unwrap_or_default();
+                out.control_wrap_direction = get_str(wrap, "direction").unwrap_or_default();
+                vpn_enum(
+                    problems,
+                    what,
+                    "tls.control_wrap.type",
+                    &out.control_wrap_type,
+                    &["", "tls_auth", "tls_crypt", "tls_crypt_v2"],
+                );
+                if out.control_wrap_type == "tls_crypt_v2" {
+                    problems.push(format!(
+                        "{what} endpoint: unimplemented field: tls.control_wrap.type=tls_crypt_v2"
+                    ));
+                }
+                vpn_enum(
+                    problems,
+                    what,
+                    "tls.control_wrap.direction",
+                    &out.control_wrap_direction,
+                    &["", "server", "client"],
+                );
+            }
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn parse_openvpn_client(
+    obj: &Map<String, Value>,
+) -> Result<OpenVpnClientOptions, ConfigError> {
+    let what = "openvpn-client";
+    let mut allowed: Vec<&str> = vec![
+        "type",
+        "tag",
+        "server",
+        "server_port",
+        "mode",
+        "network",
+        "servers",
+        "remote_random",
+        "address",
+        "peer_address",
+        "peer_address_ipv6",
+        "topology",
+        "username",
+        "password",
+        "auth_retry",
+        "static_challenge",
+        "static_challenge_echo",
+        "static_key",
+        "static_key_path",
+        "key_direction",
+        "tls",
+        "cipher",
+        "data_ciphers",
+        "data_ciphers_fallback",
+        "auth",
+        "mss_fix",
+        "mss_fix_disabled",
+        "mss_fix_mode",
+        "fragment",
+        "replay_window",
+        "replay_window_time",
+        "compression",
+        "compression_lzo",
+        "allow_compression",
+        "route_no_pull",
+        "pull_filters",
+        "routes",
+        "route_gateway",
+        "route_metric",
+        "redirect_gateway",
+        "redirect_gateway_flags",
+        "redirect_private",
+        "block_ipv6",
+        "ping_interval",
+        "ping_restart",
+        "ping_restart_disabled",
+        "renegotiate_interval",
+        "renegotiate_disabled",
+        "renegotiate_bytes",
+        "renegotiate_packets",
+        "tls_timeout",
+        "handshake_window",
+        "explicit_exit_notify",
+    ];
+    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(DIALER_UNIMPL);
+    let mut problems = vpn_problems(
+        obj,
+        what,
+        &allowed,
+        &[
+            "servers",
+            "remote_random",
+            "peer_address_ipv6",
+            "topology",
+            "auth_retry",
+            "static_challenge",
+            "static_challenge_echo",
+            "data_ciphers_fallback",
+            "mss_fix",
+            "mss_fix_disabled",
+            "mss_fix_mode",
+            "fragment",
+            "replay_window",
+            "replay_window_time",
+            "compression",
+            "compression_lzo",
+            "allow_compression",
+            "pull_filters",
+            "routes",
+            "route_gateway",
+            "route_metric",
+            "redirect_gateway",
+            "redirect_gateway_flags",
+            "redirect_private",
+            "block_ipv6",
+            "ping_restart",
+            "ping_restart_disabled",
+            "renegotiate_interval",
+            "renegotiate_disabled",
+            "renegotiate_bytes",
+            "renegotiate_packets",
+            "tls_timeout",
+            "handshake_window",
+            "explicit_exit_notify",
+        ],
+    );
+    let mut out = OpenVpnClientOptions {
+        common: parse_vpn_common(obj, what, &mut problems),
+        server: get_str(obj, "server").unwrap_or_default(),
+        server_port: get_u16(obj, "server_port").unwrap_or(0),
+        mode: get_str(obj, "mode").unwrap_or_default(),
+        network: get_str(obj, "network").unwrap_or_default(),
+        address: get_str_list(obj, "address"),
+        peer_address: get_str(obj, "peer_address").unwrap_or_default(),
+        username: get_str(obj, "username").unwrap_or_default(),
+        password: get_str(obj, "password").unwrap_or_default(),
+        static_key: get_str_list(obj, "static_key"),
+        static_key_path: get_str(obj, "static_key_path").unwrap_or_default(),
+        key_direction: get_str(obj, "key_direction").unwrap_or_default(),
+        cipher: get_str(obj, "cipher").unwrap_or_default(),
+        data_ciphers: get_str_list(obj, "data_ciphers"),
+        auth: get_str(obj, "auth").unwrap_or_default(),
+        ..Default::default()
+    };
+    out.ping_interval = vpn_duration(obj, &mut problems, what, "ping_interval");
+    out.tls = parse_openvpn_tls(obj, what, false, &mut problems);
+    if out.server.is_empty() {
+        problems.push(format!("{what} endpoint: missing server"));
+    }
+    if out.server_port == 0 {
+        problems.push(format!("{what} endpoint: missing server_port"));
+    }
+    vpn_enum(
+        &mut problems,
+        what,
+        "mode",
+        &out.mode,
+        &["", "tls", "static_key"],
+    );
+    vpn_enum(
+        &mut problems,
+        what,
+        "network",
+        &out.network,
+        &["", "udp", "udp4", "udp6", "tcp", "tcp4", "tcp6"],
+    );
+    vpn_enum(
+        &mut problems,
+        what,
+        "key_direction",
+        &out.key_direction,
+        &["", "server", "client"],
+    );
+    vpn_enum(&mut problems, what, "cipher", &out.cipher, OPENVPN_CIPHERS);
+    for cipher in &out.data_ciphers {
+        vpn_enum(&mut problems, what, "data_ciphers", cipher, OPENVPN_CIPHERS);
+    }
+    vpn_enum(
+        &mut problems,
+        what,
+        "auth",
+        &out.auth,
+        &["", "SHA1", "SHA256", "SHA384", "SHA512", "none"],
+    );
+    vpn_prefixes(&mut problems, what, "address", &out.address);
+    finish(problems, out)
+}
+
+pub(crate) fn parse_openvpn_server(
+    obj: &Map<String, Value>,
+) -> Result<OpenVpnServerOptions, ConfigError> {
+    let what = "openvpn-server";
+    let mut allowed: Vec<&str> = vec![
+        "type",
+        "tag",
+        "mode",
+        "network",
+        "remote",
+        "remote_port",
+        "max_clients",
+        "address",
+        "peer_address",
+        "peer_address_ipv6",
+        "topology",
+        "duplicate_cn",
+        "users",
+        "static_key",
+        "static_key_path",
+        "key_direction",
+        "tls",
+        "cipher",
+        "data_ciphers",
+        "data_ciphers_fallback",
+        "auth",
+        "mss_fix",
+        "mss_fix_disabled",
+        "mss_fix_mode",
+        "replay_window",
+        "replay_window_time",
+        "push",
+        "ping_interval",
+        "ping_restart",
+        "renegotiate_interval",
+        "renegotiate_disabled",
+        "renegotiate_bytes",
+        "renegotiate_packets",
+        "handshake_window",
+    ];
+    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(LISTEN_KEYS);
+    let mut problems = vpn_problems(
+        obj,
+        what,
+        &allowed,
+        &[
+            "remote",
+            "remote_port",
+            "max_clients",
+            "peer_address_ipv6",
+            "topology",
+            "duplicate_cn",
+            "data_ciphers_fallback",
+            "mss_fix",
+            "mss_fix_disabled",
+            "mss_fix_mode",
+            "replay_window",
+            "replay_window_time",
+            "ping_interval",
+            "ping_restart",
+            "renegotiate_interval",
+            "renegotiate_disabled",
+            "renegotiate_bytes",
+            "renegotiate_packets",
+            "handshake_window",
+        ],
+    );
+    let mut out = OpenVpnServerOptions {
+        common: parse_vpn_common(obj, what, &mut problems),
+        mode: get_str(obj, "mode").unwrap_or_default(),
+        network: get_str(obj, "network").unwrap_or_default(),
+        address: get_str_list(obj, "address"),
+        peer_address: get_str(obj, "peer_address").unwrap_or_default(),
+        users: parse_vpn_users(obj, what, &mut problems),
+        static_key: get_str_list(obj, "static_key"),
+        static_key_path: get_str(obj, "static_key_path").unwrap_or_default(),
+        key_direction: get_str(obj, "key_direction").unwrap_or_default(),
+        cipher: get_str(obj, "cipher").unwrap_or_default(),
+        data_ciphers: get_str_list(obj, "data_ciphers"),
+        auth: get_str(obj, "auth").unwrap_or_default(),
+        ..Default::default()
+    };
+    match parse_listen(obj, what) {
+        Ok(listen) => out.listen = listen,
+        Err(e) => problems.push(e.to_string()),
+    }
+    out.tls = parse_openvpn_tls(obj, what, true, &mut problems);
+    if let Some(push) = obj.get("push") {
+        match push.as_object() {
+            None => problems.push(format!("{what} endpoint: push must be an object")),
+            Some(push) => {
+                for key in push.keys() {
+                    if ![
+                        "routes",
+                        "dns",
+                        "dns_servers",
+                        "search_domains",
+                        "dhcp_options",
+                        "redirect_gateway",
+                        "redirect_gateway_flags",
+                        "block_outside_dns",
+                        "ping_interval",
+                        "ping_restart",
+                    ]
+                    .contains(&key.as_str())
+                    {
+                        problems.push(format!("{what} endpoint: push: unknown field: {key}"));
+                    } else if !["routes", "dns"].contains(&key.as_str())
+                        && push.get(key).is_some_and(|v| {
+                            !v.is_null()
+                                && v != &Value::Bool(false)
+                                && v != &Value::Array(Vec::new())
+                        })
+                    {
+                        problems.push(format!("{what} endpoint: unimplemented field: push.{key}"));
+                    }
+                }
+                out.push_routes = get_str_list(push, "routes");
+                out.push_dns = get_str_list(push, "dns");
+            }
+        }
+    }
+    vpn_enum(
+        &mut problems,
+        what,
+        "mode",
+        &out.mode,
+        &["", "tls", "static_key"],
+    );
+    vpn_enum(
+        &mut problems,
+        what,
+        "network",
+        &out.network,
+        &["", "tcp", "udp"],
+    );
+    vpn_enum(
+        &mut problems,
+        what,
+        "key_direction",
+        &out.key_direction,
+        &["", "server", "client"],
+    );
+    vpn_enum(&mut problems, what, "cipher", &out.cipher, OPENVPN_CIPHERS);
+    for cipher in &out.data_ciphers {
+        vpn_enum(&mut problems, what, "data_ciphers", cipher, OPENVPN_CIPHERS);
+    }
+    vpn_enum(
+        &mut problems,
+        what,
+        "auth",
+        &out.auth,
+        &["", "SHA1", "SHA256", "SHA384", "SHA512", "none"],
+    );
+    if out.address.is_empty() {
+        problems.push(format!("{what} endpoint: missing address"));
+    }
+    vpn_prefixes(&mut problems, what, "address", &out.address);
+    vpn_prefixes(&mut problems, what, "push.routes", &out.push_routes);
+    finish(problems, out)
+}
+
+pub(crate) fn parse_openconnect(
+    obj: &Map<String, Value>,
+) -> Result<OpenConnectOptions, ConfigError> {
+    let what = "openconnect";
+    let mut allowed: Vec<&str> = vec![
+        "type",
+        "tag",
+        "server",
+        "flavor",
+        "username",
+        "password",
+        "auth_group",
+        "cookie",
+        "token",
+        "reported_os",
+        "user_agent",
+        "version",
+        "local_hostname",
+        "mobile",
+        "csd",
+        "hip",
+        "tncc",
+        "fortinet_host_check",
+        "no_udp",
+        "dtls_local_port",
+        "compression_disabled",
+        "compression_mode",
+        "ipv6_disabled",
+        "http_keepalive_disabled",
+        "xml_post_disabled",
+        "external_auth_disabled",
+        "password_authentication_disabled",
+        "tcp_keep_alive_enabled",
+        "pfs",
+        "base_mtu",
+        "dpd_interval",
+        "reconnect_timeout",
+        "trojan_interval",
+        "queue_length",
+        "allow_insecure_crypto",
+        "tls",
+        "form_entries",
+    ];
+    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(DIALER_UNIMPL);
+    let mut problems = vpn_problems(
+        obj,
+        what,
+        &allowed,
+        &[
+            "token",
+            "mobile",
+            "csd",
+            "hip",
+            "tncc",
+            "fortinet_host_check",
+            "dtls_local_port",
+            "compression_mode",
+            "http_keepalive_disabled",
+            "xml_post_disabled",
+            "external_auth_disabled",
+            "password_authentication_disabled",
+            "tcp_keep_alive_enabled",
+            "pfs",
+            "reconnect_timeout",
+            "trojan_interval",
+            "queue_length",
+            "allow_insecure_crypto",
+            "form_entries",
+        ],
+    );
+    let mut out = OpenConnectOptions {
+        common: parse_vpn_common(obj, what, &mut problems),
+        server: get_str(obj, "server").unwrap_or_default(),
+        flavor: get_str(obj, "flavor").unwrap_or_default(),
+        username: get_str(obj, "username").unwrap_or_default(),
+        password: get_str(obj, "password").unwrap_or_default(),
+        auth_group: get_str(obj, "auth_group").unwrap_or_default(),
+        cookie: get_str(obj, "cookie").unwrap_or_default(),
+        reported_os: get_str(obj, "reported_os").unwrap_or_default(),
+        user_agent: get_str(obj, "user_agent").unwrap_or_default(),
+        version: get_str(obj, "version").unwrap_or_default(),
+        local_hostname: get_str(obj, "local_hostname").unwrap_or_default(),
+        no_udp: get_bool(obj, "no_udp"),
+        ipv6_disabled: get_bool(obj, "ipv6_disabled"),
+        ..Default::default()
+    };
+    out.base_mtu = obj
+        .get("base_mtu")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");
+    if out.server.is_empty() {
+        problems.push(format!("{what} endpoint: missing server"));
+    }
+    vpn_enum(
+        &mut problems,
+        what,
+        "flavor",
+        &out.flavor,
+        &["", "anyconnect", "gp", "fortinet", "f5", "pulse", "nc"],
+    );
+    if !out.flavor.is_empty() && out.flavor != "anyconnect" {
+        problems.push(format!(
+            "{what} endpoint: unimplemented field: flavor={} (only anyconnect)",
+            out.flavor
+        ));
+    }
+    if let Some(tls) = obj.get("tls") {
+        match tls.as_object() {
+            None => problems.push(format!("{what} endpoint: tls must be an object")),
+            Some(tls) => {
+                for key in tls.keys() {
+                    if ![
+                        "insecure",
+                        "server_name",
+                        "peer_fingerprint",
+                        "system_trust_disabled",
+                        "certificate_authority",
+                        "certificate_authority_path",
+                        "client_certificate",
+                        "client_certificate_path",
+                        "client_key",
+                        "client_key_path",
+                        "client_key_password",
+                        "mca_certificate",
+                        "mca_certificate_path",
+                        "mca_key",
+                        "mca_key_path",
+                        "mca_key_password",
+                    ]
+                    .contains(&key.as_str())
+                    {
+                        problems.push(format!("{what} endpoint: tls: unknown field: {key}"));
+                    }
+                }
+                for key in [
+                    "system_trust_disabled",
+                    "client_key_password",
+                    "mca_certificate",
+                    "mca_certificate_path",
+                    "mca_key",
+                    "mca_key_path",
+                    "mca_key_password",
+                ] {
+                    if tls.get(key).is_some_and(|v| {
+                        !v.is_null()
+                            && v != &Value::Bool(false)
+                            && v != &Value::String(String::new())
+                            && v != &Value::Array(Vec::new())
+                    }) {
+                        problems.push(format!("{what} endpoint: unimplemented field: tls.{key}"));
+                    }
+                }
+                out.tls_insecure = get_bool(tls, "insecure");
+                out.tls_server_name = get_str(tls, "server_name").unwrap_or_default();
+                out.tls_peer_fingerprint = get_str_list(tls, "peer_fingerprint");
+                out.tls_certificate_authority = get_str_list(tls, "certificate_authority");
+                out.tls_certificate_authority_path =
+                    get_str(tls, "certificate_authority_path").unwrap_or_default();
+                out.tls_client_certificate = get_str_list(tls, "client_certificate");
+                out.tls_client_certificate_path =
+                    get_str(tls, "client_certificate_path").unwrap_or_default();
+                out.tls_client_key = get_str_list(tls, "client_key");
+                out.tls_client_key_path = get_str(tls, "client_key_path").unwrap_or_default();
+            }
+        }
+    }
+    finish(problems, out)
+}
+
+fn parse_ike_proposals(
+    obj: &Map<String, Value>,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let ike = get_str_list(obj, "ike_proposals");
+    let esp = get_str_list(obj, "esp_proposals");
+    let _ = (what, problems);
+    (ike, esp)
+}
+
+pub(crate) fn parse_ikev2_client(
+    obj: &Map<String, Value>,
+) -> Result<IkeV2ClientOptions, ConfigError> {
+    let what = "ikev2-client";
+    let mut allowed: Vec<&str> = vec![
+        "type",
+        "tag",
+        "server",
+        "server_port",
+        "ike_proposals",
+        "esp_proposals",
+        "post_quantum",
+        "dpd_interval",
+        "ike_lifetime",
+        "child_lifetime",
+        "transport",
+        "nat_traversal_port",
+        "tcp_fallback",
+        "tcp_fallback_port",
+        "local_id",
+        "remote_id",
+        "certificate",
+        "certificate_path",
+        "pre_shared_key",
+        "username",
+        "password",
+        "client_certificate",
+        "client_certificate_path",
+        "client_key",
+        "client_key_path",
+        "eap_tls",
+    ];
+    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(DIALER_UNIMPL);
+    let mut problems = vpn_problems(
+        obj,
+        what,
+        &allowed,
+        &[
+            "post_quantum",
+            "ike_lifetime",
+            "child_lifetime",
+            "tcp_fallback",
+            "tcp_fallback_port",
+            "client_certificate",
+            "client_certificate_path",
+            "client_key",
+            "client_key_path",
+            "eap_tls",
+        ],
+    );
+    let (ike_proposals, esp_proposals) = parse_ike_proposals(obj, what, &mut problems);
+    let mut out = IkeV2ClientOptions {
+        common: parse_vpn_common(obj, what, &mut problems),
+        server: get_str(obj, "server").unwrap_or_default(),
+        server_port: get_u16(obj, "server_port").unwrap_or(0),
+        ike_proposals,
+        esp_proposals,
+        transport: get_str(obj, "transport").unwrap_or_default(),
+        nat_traversal_port: get_u16(obj, "nat_traversal_port").unwrap_or(0),
+        local_id: get_str(obj, "local_id").unwrap_or_default(),
+        remote_id: get_str(obj, "remote_id").unwrap_or_default(),
+        certificate: get_str_list(obj, "certificate"),
+        certificate_path: get_str(obj, "certificate_path").unwrap_or_default(),
+        pre_shared_key: get_str(obj, "pre_shared_key").unwrap_or_default(),
+        username: get_str(obj, "username").unwrap_or_default(),
+        password: get_str(obj, "password").unwrap_or_default(),
+        ..Default::default()
+    };
+    out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");
+    if out.server.is_empty() {
+        problems.push(format!("{what} endpoint: missing server"));
+    }
+    if out.server_port == 0 {
+        problems.push(format!("{what} endpoint: missing server_port"));
+    }
+    vpn_enum(
+        &mut problems,
+        what,
+        "transport",
+        &out.transport,
+        &["", "udp", "udp_encapsulation", "tcp"],
+    );
+    if out.transport == "tcp" {
+        problems.push(format!(
+            "{what} endpoint: unimplemented field: transport=tcp"
+        ));
+    }
+    finish(problems, out)
+}
+
+pub(crate) fn parse_ikev2_server(
+    obj: &Map<String, Value>,
+) -> Result<IkeV2ServerOptions, ConfigError> {
+    let what = "ikev2-server";
+    let mut allowed: Vec<&str> = vec![
+        "type",
+        "tag",
+        "ike_proposals",
+        "esp_proposals",
+        "post_quantum",
+        "dpd_interval",
+        "ike_lifetime",
+        "child_lifetime",
+        "nat_traversal_port",
+        "tcp_encapsulation",
+        "tcp_port",
+        "local_id",
+        "certificate",
+        "certificate_path",
+        "key",
+        "key_path",
+        "certificate_provider",
+        "pre_shared_key",
+        "users",
+        "client_certificate",
+        "client_certificate_path",
+        "eap_tls",
+        "address",
+        "advertise_routes",
+        "dns",
+        "split_dns_domains",
+    ];
+    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(LISTEN_KEYS);
+    let mut problems = vpn_problems(
+        obj,
+        what,
+        &allowed,
+        &[
+            "post_quantum",
+            "ike_lifetime",
+            "child_lifetime",
+            "tcp_encapsulation",
+            "tcp_port",
+            "certificate_provider",
+            "client_certificate",
+            "client_certificate_path",
+            "eap_tls",
+            "split_dns_domains",
+        ],
+    );
+    let (ike_proposals, esp_proposals) = parse_ike_proposals(obj, what, &mut problems);
+    let mut out = IkeV2ServerOptions {
+        common: parse_vpn_common(obj, what, &mut problems),
+        ike_proposals,
+        esp_proposals,
+        nat_traversal_port: get_u16(obj, "nat_traversal_port").unwrap_or(0),
+        local_id: get_str(obj, "local_id").unwrap_or_default(),
+        certificate: get_str_list(obj, "certificate"),
+        certificate_path: get_str(obj, "certificate_path").unwrap_or_default(),
+        key: get_str_list(obj, "key"),
+        key_path: get_str(obj, "key_path").unwrap_or_default(),
+        pre_shared_key: get_str(obj, "pre_shared_key").unwrap_or_default(),
+        users: parse_vpn_users(obj, what, &mut problems),
+        address: get_str_list(obj, "address"),
+        advertise_routes: get_str_list(obj, "advertise_routes"),
+        dns: get_str_list(obj, "dns"),
+        ..Default::default()
+    };
+    out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");
+    match parse_listen(obj, what) {
+        Ok(listen) => out.listen = listen,
+        Err(e) => problems.push(e.to_string()),
+    }
+    if out.address.is_empty() {
+        problems.push(format!("{what} endpoint: missing address"));
+    }
+    vpn_prefixes(&mut problems, what, "address", &out.address);
+    vpn_prefixes(
+        &mut problems,
+        what,
+        "advertise_routes",
+        &out.advertise_routes,
+    );
+    for dns in &out.dns {
+        if dns.parse::<std::net::IpAddr>().is_err() {
+            problems.push(format!("{what} endpoint: invalid dns address: {dns}"));
+        }
+    }
+    finish(problems, out)
+}
+
+pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptions, ConfigError> {
+    let what = "tailscale";
+    let mut allowed: Vec<&str> = vec![
+        "type",
+        "tag",
+        "detour",
+        "domain_resolver",
+        "state_directory",
+        "auth_key",
+        "control_url",
+        "ephemeral",
+        "hostname",
+        "accept_routes",
+        "exit_node",
+        "exit_node_allow_lan_access",
+        "advertise_routes",
+        "advertise_exit_node",
+        "advertise_tags",
+        "listen_port",
+        "relay_server_port",
+        "relay_server_static_endpoints",
+        "system_interface",
+        "system_interface_name",
+        "system_interface_mtu",
+        "udp_timeout",
+        "ssh_server",
+        "taildrop_directory",
+        "on_demand",
+    ];
+    allowed.extend(DIALER_UNIMPL);
+    let mut problems = vpn_problems(obj, what, &allowed, &[]);
+    let mut out = TailscaleOptions {
+        detour: get_str(obj, "detour").filter(|d| !d.is_empty()),
+        state_directory: get_str(obj, "state_directory").unwrap_or_default(),
+        auth_key: get_str(obj, "auth_key").unwrap_or_default(),
+        control_url: get_str(obj, "control_url").unwrap_or_default(),
+        ephemeral: get_bool(obj, "ephemeral"),
+        hostname: get_str(obj, "hostname").unwrap_or_default(),
+        accept_routes: get_bool(obj, "accept_routes"),
+        exit_node: get_str(obj, "exit_node").unwrap_or_default(),
+        exit_node_allow_lan_access: get_bool(obj, "exit_node_allow_lan_access"),
+        advertise_routes: get_str_list(obj, "advertise_routes"),
+        advertise_exit_node: get_bool(obj, "advertise_exit_node"),
+        advertise_tags: get_str_list(obj, "advertise_tags"),
+        listen_port: get_u16(obj, "listen_port").unwrap_or(0),
+        system_interface: get_bool(obj, "system_interface"),
+        system_interface_name: get_str(obj, "system_interface_name").unwrap_or_default(),
+        taildrop_directory: get_str(obj, "taildrop_directory").unwrap_or_default(),
+        on_demand: get_bool(obj, "on_demand"),
+        ..Default::default()
+    };
+    out.system_interface_mtu = obj
+        .get("system_interface_mtu")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    out.udp_timeout = vpn_duration(obj, &mut problems, what, "udp_timeout");
+    out.domain_resolver = match opt_resolver(obj) {
+        Ok(r) => r,
+        Err(e) => {
+            problems.push(e.to_string());
+            None
+        }
+    };
+    vpn_prefixes(
+        &mut problems,
+        what,
+        "advertise_routes",
+        &out.advertise_routes,
+    );
+    finish(problems, out)
 }
