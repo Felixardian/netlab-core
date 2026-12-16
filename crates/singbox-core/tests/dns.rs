@@ -1,0 +1,271 @@
+use singbox_core::dns::{Message, Record, TYPE_A};
+use singbox_core::Engine;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+/// Fake TCP DNS upstream answering A with a fixed IP; counts queries.
+async fn fake_dns_tcp(answer: Ipv4Addr) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                loop {
+                    let mut len = [0u8; 2];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        break;
+                    }
+                    let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+                    if stream.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let query = Message::decode(&buf).unwrap();
+                    let mut resp = query.response_to(0);
+                    if query.questions[0].qtype == TYPE_A {
+                        resp.answers
+                            .push(Record::a(&query.questions[0].name, 300, answer));
+                    }
+                    let payload = resp.encode();
+                    if stream
+                        .write_all(&(payload.len() as u16).to_be_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if stream.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, count)
+}
+
+async fn echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn dns_rules_reject_predefined_and_domain_dial() {
+    let echo = echo_server().await;
+    let (upstream_a, count_a) = fake_dns_tcp(Ipv4Addr::new(127, 0, 0, 1)).await;
+    let (upstream_b, _count_b) = fake_dns_tcp(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let json = format!(
+        r#"{{
+          "dns": {{
+            "servers": [
+              {{"type":"tcp","tag":"a","server":"127.0.0.1","server_port":{}}},
+              {{"type":"tcp","tag":"b","server":"127.0.0.1","server_port":{}}},
+              {{"type":"hosts","tag":"hosts","predefined":{{"host.test":["127.0.0.1"]}}}},
+              {{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}}
+            ],
+            "rules": [
+              {{"domain_suffix":"b.test","server":"b"}},
+              {{"domain":"reject.test","action":"reject"}},
+              {{"domain":"pre.test","action":"predefined","answer":["pre.test. 300 IN A 1.2.3.4"]}},
+              {{"domain_suffix":"fake.test","server":"fake"}}
+            ],
+            "final": "a",
+            "strategy": "ipv4_only"
+          }},
+          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"selector","tag":"sel","outbounds":["direct"],"default":"direct"}}
+          ],
+          "route": {{
+            "rules": [{{"port":53,"action":"hijack-dns"}}],
+            "final": "sel",
+            "default_domain_resolver": "a"
+          }}
+        }}"#,
+        upstream_a.port(),
+        upstream_b.port()
+    );
+    let options = singbox_config::parse(&json).unwrap();
+    let engine = Engine::new(options);
+    let addrs = engine.start_inbounds().await.unwrap();
+    let proxy = *addrs.values().next().unwrap();
+
+    // Rule routing: b.test via server b, others via final a; cache hits.
+    let ips = engine
+        .resolve_domain("x.b.test", None, None, "in", false)
+        .await
+        .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))]);
+    let ips = engine
+        .resolve_domain("echo.test", None, None, "in", false)
+        .await
+        .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+    let before = count_a.load(Ordering::SeqCst);
+    engine
+        .resolve_domain("echo.test", None, None, "in", false)
+        .await
+        .unwrap();
+    assert_eq!(count_a.load(Ordering::SeqCst), before, "cache should hit");
+
+    // Reject => REFUSED, predefined => fixed answer.
+    let resp = engine
+        .dns_exchange(&Message::query(1, "reject.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(resp.rcode(), 5);
+    let resp = engine
+        .dns_exchange(&Message::query(2, "pre.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.answers[0].ip(),
+        Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)))
+    );
+
+    // Hosts + fakeip allocation/reverse.
+    let ips = engine
+        .resolve_domain("host.test", Some("hosts"), None, "in", false)
+        .await
+        .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+    let ips = engine
+        .resolve_domain("app.fake.test", None, None, "in", false)
+        .await
+        .unwrap();
+    assert!(matches!(ips[0], IpAddr::V4(ip) if ip.octets()[0] == 198));
+
+    // Domain target through mixed inbound + selector + direct (DNS layer).
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    let host = b"echo.test";
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    req.extend_from_slice(host);
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[1], 0x00, "domain dial failed: {head:?}");
+    stream.write_all(b"dns-echo").await.unwrap();
+    let mut got = [0u8; 8];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"dns-echo");
+
+    // hijack-dns: SOCKS to 8.8.8.8:53, framed query in, framed answer out.
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    stream.read_exact(&mut resp).await.unwrap();
+    stream
+        .write_all(&[0x05, 0x01, 0x00, 0x01, 8, 8, 8, 8, 0, 53])
+        .await
+        .unwrap();
+    stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[1], 0x00);
+    let query = Message::query(0x4242, "echo.test", TYPE_A).encode();
+    stream
+        .write_all(&(query.len() as u16).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&query).await.unwrap();
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len).await.unwrap();
+    let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+    stream.read_exact(&mut buf).await.unwrap();
+    let resp = Message::decode(&buf).unwrap();
+    assert_eq!(resp.id, 0x4242);
+    assert_eq!(
+        resp.answers[0].ip(),
+        Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+    );
+}
+
+#[tokio::test]
+async fn dns_config_unimplemented_listed() {
+    let err = singbox_config::parse(
+        r#"{"dns":{"servers":[{"type":"quic","tag":"q","server":"1.1.1.1"}],
+                   "rules":[{"domain":"a.test","action":"evaluate","server":"q"}]},
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unimplemented dns server type: quic"), "{err}");
+}
+
+/// Real UDP loopback: sandbox forbids UDP sendto, so this runs in CI as a
+/// mandatory gated step (missing env var panics instead of skipping).
+#[tokio::test]
+#[ignore]
+async fn udp_dns_real_loopback() {
+    assert_eq!(
+        std::env::var("SINGBOX_RUST_UDP_TESTS").as_deref(),
+        Ok("1"),
+        "SINGBOX_RUST_UDP_TESTS=1 required for real UDP test"
+    );
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let received = Arc::new(AtomicUsize::new(0));
+    let counter = received.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            let query = Message::decode(&buf[..n]).unwrap();
+            assert_eq!(query.questions[0].name, "udp.test");
+            let mut resp = query.response_to(0);
+            resp.answers
+                .push(Record::a("udp.test", 300, Ipv4Addr::new(127, 0, 0, 1)));
+            upstream.send_to(&resp.encode(), peer).await.unwrap();
+        }
+    });
+    let json = format!(
+        r#"{{
+          "dns": {{"servers": [{{"type":"udp","tag":"u","server":"127.0.0.1","server_port":{}}}],
+                   "final": "u", "strategy": "ipv4_only"}},
+          "outbounds": [{{"type":"direct","tag":"direct"}}]
+        }}"#,
+        upstream_addr.port()
+    );
+    let engine = Engine::new(singbox_config::parse(&json).unwrap());
+    let ips = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        engine.resolve_domain("udp.test", None, None, "in", false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+    assert!(
+        received.load(Ordering::SeqCst) >= 1,
+        "upstream must receive UDP datagram"
+    );
+}

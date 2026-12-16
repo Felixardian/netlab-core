@@ -22,3 +22,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Real UDP DNS test
+        env:
+          SINGBOX_RUST_UDP_TESTS: "1"
+        run: cargo test -p singbox-core --test dns -- --ignored udp_dns_real_loopback

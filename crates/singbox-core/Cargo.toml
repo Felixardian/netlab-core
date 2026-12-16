@@ -8,6 +8,9 @@ license.workspace = true
 singbox-config = { path = "../singbox-config" }
 tokio = { workspace = true }
 thiserror = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

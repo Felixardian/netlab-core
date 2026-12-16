@@ -11,10 +11,10 @@
 //!   outbound): `route/route.go`, `route/rule/`.
 //! - Block outbound rejects dialing: `protocol/block/outbound.go`.
 //!
-//! Deviations (explicit, until ported): no DNS resolution layer (domain
-//! targets via direct use system resolver — official sing-box uses its DNS
-//! router; this must be replaced when the DNS layer lands), no UDP,
-//! no urltest health checks, loadbalance is round-robin only.
+//! DNS layer: see `dns.rs`. Deviations (explicit, until ported): no UDP
+//! data plane, no urltest health checks, loadbalance is round-robin only.
+
+pub mod dns;
 
 use singbox_config::{parse_cidr, InboundKind, Options, OutboundKind, Rule, RuleAction};
 use std::collections::HashMap;
@@ -46,9 +46,16 @@ pub struct Target {
 }
 
 pub struct Engine {
-    options: Options,
+    pub(crate) options: Options,
     selections: Mutex<HashMap<String, String>>,
     rr: AtomicUsize,
+    pub(crate) dns_state: dns::DnsState,
+}
+
+pub enum RouteDecision {
+    Outbound(String),
+    Reject,
+    HijackDns,
 }
 
 impl Engine {
@@ -57,6 +64,7 @@ impl Engine {
             options,
             selections: Mutex::new(HashMap::new()),
             rr: AtomicUsize::new(0),
+            dns_state: dns::DnsState::new(),
         })
     }
 
@@ -82,7 +90,7 @@ impl Engine {
         }
     }
 
-    fn resolve_group(&self, tag: &str, depth: usize) -> Result<String, CoreError> {
+    pub(crate) fn resolve_group(&self, tag: &str, depth: usize) -> Result<String, CoreError> {
         if depth > 16 {
             return Err(msg("outbound group nesting too deep (cycle?)"));
         }
@@ -117,20 +125,23 @@ impl Engine {
         }
     }
 
-    fn route(&self, target: &Target) -> Result<Option<String>, CoreError> {
+    fn route(&self, target: &Target) -> Result<RouteDecision, CoreError> {
         for rule in &self.options.route.rules {
             if !rule_matches(rule, target) {
                 continue;
             }
             match &rule.action {
-                RuleAction::Reject => return Ok(None),
+                RuleAction::Reject => return Ok(RouteDecision::Reject),
+                // route/route.go: hijack-dns hands the connection to the
+                // DNS router.
+                RuleAction::HijackDns => return Ok(RouteDecision::HijackDns),
                 RuleAction::Route { outbound } => {
                     let leaf = self.resolve_group(outbound, 0)?;
                     // SBR `pass` extension: continue to next rule.
                     if matches!(self.kind_of(&leaf), Some(OutboundKind::Pass)) {
                         continue;
                     }
-                    return Ok(Some(leaf));
+                    return Ok(RouteDecision::Outbound(leaf));
                 }
             }
         }
@@ -141,7 +152,7 @@ impl Engine {
             .clone()
             .or_else(|| self.options.outbounds.first().map(|o| o.tag.clone()))
             .ok_or_else(|| msg("no outbound available"))?;
-        Ok(Some(self.resolve_group(&final_tag, 0)?))
+        Ok(RouteDecision::Outbound(self.resolve_group(&final_tag, 0)?))
     }
 
     fn kind_of(&self, tag: &str) -> Option<&OutboundKind> {
@@ -155,13 +166,28 @@ impl Engine {
     /// Dial `target` through the routed outbound. `via` forces a leaf tag
     /// (used for detour chains).
     pub async fn dial(self: &Arc<Self>, target: &Target) -> Result<TcpStream, CoreError> {
-        let leaf = self
-            .route(target)?
-            .ok_or_else(|| msg("rejected by route rule"))?;
-        self.dial_leaf(&leaf, target, 0).await
+        // FakeIP reverse mapping: route/dial by domain (dns/router.go).
+        let mut owned;
+        let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
+            match self.dns_state.fakeip_reverse(ip) {
+                Some(domain) => {
+                    owned = target.clone();
+                    owned.host = domain;
+                    &owned
+                }
+                None => target,
+            }
+        } else {
+            target
+        };
+        match self.route(target)? {
+            RouteDecision::Outbound(leaf) => self.dial_leaf(&leaf, target, 0).await,
+            RouteDecision::Reject => Err(msg("rejected by route rule")),
+            RouteDecision::HijackDns => Err(msg("hijack-dns handled at inbound")),
+        }
     }
 
-    async fn dial_leaf(
+    pub(crate) async fn dial_leaf(
         self: &Arc<Self>,
         tag: &str,
         target: &Target,
@@ -171,12 +197,38 @@ impl Engine {
             return Err(msg("detour chain too deep (cycle?)"));
         }
         match self.kind_of(tag).cloned() {
-            Some(OutboundKind::Direct { detour }) => {
+            Some(OutboundKind::Direct {
+                detour,
+                domain_resolver,
+            }) => {
                 if let Some(detour) = detour {
                     let leaf = self.resolve_group(&detour, 0)?;
                     return Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await;
                 }
-                Ok(TcpStream::connect((target.host.as_str(), target.port)).await?)
+                // Domain targets resolve through the DNS layer
+                // (protocol/direct/outbound.go + domain_resolver).
+                let resolver = domain_resolver.as_ref().or(self
+                    .options
+                    .route
+                    .default_domain_resolver
+                    .as_ref());
+                let ips = self
+                    .resolve_domain(
+                        &target.host,
+                        resolver.map(|r| r.server.as_str()),
+                        resolver.and_then(|r| r.strategy.as_deref()),
+                        &target.inbound,
+                        true,
+                    )
+                    .await?;
+                let mut last_err = msg("direct: no addresses");
+                for ip in ips {
+                    match TcpStream::connect((ip, target.port)).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(e) => last_err = e.into(),
+                    }
+                }
+                Err(last_err)
             }
             Some(OutboundKind::Block) => Err(msg("blocked by block outbound")),
             Some(OutboundKind::Pass) => Err(msg("pass outbound cannot dial")),
@@ -198,7 +250,13 @@ impl Engine {
                     let leaf = self.resolve_group(&detour, 0)?;
                     Box::pin(self.dial_leaf(&leaf, &server_target, depth + 1)).await?
                 } else {
-                    TcpStream::connect((server.as_str(), server_port)).await?
+                    let ips = self
+                        .resolve_domain(&server, None, None, &target.inbound, true)
+                        .await?;
+                    let ip = ips
+                        .first()
+                        .ok_or_else(|| msg("socks server did not resolve"))?;
+                    TcpStream::connect((*ip, server_port)).await?
                 };
                 socks5_client_handshake(
                     &mut stream,
@@ -266,6 +324,17 @@ fn rule_matches(rule: &Rule, target: &Target) -> bool {
             .domain_suffix
             .iter()
             .any(|s| target.host == *s || target.host.ends_with(&format!(".{s}")))
+    {
+        matched = false;
+    }
+    if matched
+        && !rule.domain_keyword.is_empty()
+        && !rule.domain_keyword.iter().any(|k| {
+            target
+                .host
+                .to_ascii_lowercase()
+                .contains(&k.to_ascii_lowercase())
+        })
     {
         matched = false;
     }
@@ -454,6 +523,12 @@ async fn handle_socks5(
         network: "tcp".into(),
         inbound: inbound_tag.to_string(),
     };
+    if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
+        stream
+            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+        return handle_hijack_dns(engine, stream, inbound_tag).await;
+    }
     match engine.dial(&target).await {
         Ok(mut upstream) => {
             stream
@@ -554,6 +629,14 @@ async fn handle_http(
         network: "tcp".into(),
         inbound: inbound_tag.to_string(),
     };
+    if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
+        if method.eq_ignore_ascii_case("CONNECT") {
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+        }
+        return handle_hijack_dns(engine, stream, inbound_tag).await;
+    }
     let mut upstream = engine.dial(&target).await?;
     if method.eq_ignore_ascii_case("CONNECT") {
         stream
@@ -607,4 +690,28 @@ fn base64_decode(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// hijack-dns over TCP: length-framed DNS queries into the DNS router
+/// (route/route.go HijackDNS).
+async fn handle_hijack_dns(
+    engine: Arc<Engine>,
+    mut stream: TcpStream,
+    inbound_tag: &str,
+) -> Result<(), CoreError> {
+    loop {
+        let mut len = [0u8; 2];
+        if stream.read_exact(&mut len).await.is_err() {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+        stream.read_exact(&mut buf).await?;
+        let query = dns::Message::decode(&buf)?;
+        let resp = engine.dns_exchange(&query, inbound_tag).await?;
+        let payload = resp.encode();
+        stream
+            .write_all(&(payload.len() as u16).to_be_bytes())
+            .await?;
+        stream.write_all(&payload).await?;
+    }
 }
