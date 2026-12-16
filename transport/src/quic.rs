@@ -58,7 +58,7 @@ impl quinn::AsyncUdpSocket for UdpSocketWrapper {
 /// relay). Sends are serialized through a task to keep order;
 /// receives are queued from a recv task.
 pub struct PacketConnSocket {
-    send_tx: tokio::sync::mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    send_tx: tokio::sync::mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
     recv_rx: std::sync::Mutex<tokio::sync::mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
     local: SocketAddr,
 }
@@ -117,8 +117,8 @@ impl quinn::AsyncUdpSocket for PacketConnSocket {
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
         self.send_tx
-            .try_send((transmit.contents.to_vec(), transmit.destination))
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e.to_string()))
+            .send((transmit.contents.to_vec(), transmit.destination))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e.to_string()))
     }
     fn poll_recv(
         &self,
