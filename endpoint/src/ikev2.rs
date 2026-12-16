@@ -185,16 +185,10 @@ fn dh_shared(keypair: &DhKeypair, peer_public: &[u8]) -> Result<Vec<u8>, CoreErr
             let peer = p256::PublicKey::from_sec1_bytes(&encoded)
                 .map_err(|e| msg(format!("ikev2: invalid P-256 public key: {e}")))?;
             let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
-            // RFC 4753: g^ir is x||y of the shared point.
-            let point = shared.raw_secret_bytes().as_slice().to_vec();
-            // p256 ecdh returns x only; compute full point via
-            // scalar multiplication to get x||y.
-            let affine = (p256::ProjectivePoint::from(*peer.as_affine())
-                * p256::Scalar::from(secret))
-            .to_affine();
-            let encoded = p256::EncodedPoint::from(affine);
-            let _ = point;
-            Ok(encoded.as_bytes()[1..].to_vec())
+            // RFC 5903 §2.2: IKEv2 ECP DH shared secret is the
+            // x coordinate only (32 bytes for P-256), unlike the
+            // x||y form used for the KE public value.
+            Ok(shared.raw_secret_bytes().as_slice().to_vec())
         }
     }
 }
@@ -1977,6 +1971,45 @@ mod tests {
                 "group {group}"
             );
         }
+    }
+
+    #[test]
+    fn p256_shared_secret_is_x_coordinate_only() {
+        // Known-answer: peer public = generator G, secret = 1
+        // => shared secret must be Gx (32 bytes, RFC 5903 §2.2),
+        // not x||y. Secret = 2 => x coordinate of 2G.
+        let generator = hex_bytes(
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296\
+             4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+        );
+        for (secret_byte, expected_hex) in [
+            (
+                1u8,
+                "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            ),
+            (
+                2u8,
+                "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+            ),
+        ] {
+            let mut secret_bytes = [0u8; 32];
+            secret_bytes[31] = secret_byte;
+            let keypair = DhKeypair {
+                public: Vec::new(),
+                secret: DhSecret::P256(p256::SecretKey::from_slice(&secret_bytes).unwrap()),
+            };
+            let shared = dh_shared(&keypair, &generator).unwrap();
+            assert_eq!(shared.len(), 32);
+            assert_eq!(shared, hex_bytes(expected_hex));
+        }
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        let hex: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]
