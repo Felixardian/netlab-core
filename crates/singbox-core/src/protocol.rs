@@ -53,16 +53,14 @@ pub fn socksaddr(host: &str, port: u16) -> Vec<u8> {
     out
 }
 
-/// common/tls client: server_name defaults to the server address.
 #[allow(deprecated)]
-pub async fn tls_wrap(
-    stream: BoxStream,
+fn tls_client_config(
     tls: &TlsOptions,
-    server: &str,
-) -> Result<BoxStream, CoreError> {
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<rustls::ClientConfig, CoreError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .map_err(|e| msg(format!("tls config: {e}")))?;
     let mut config = if tls.insecure {
         builder
@@ -75,7 +73,13 @@ pub async fn tls_wrap(
         builder.with_root_certificates(roots).with_no_client_auth()
     };
     config.alpn_protocols = tls.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    Ok(config)
+}
+
+fn tls_server_name(
+    tls: &TlsOptions,
+    server: &str,
+) -> Result<rustls::pki_types::ServerName<'static>, CoreError> {
     // disable_sni: IP ServerName makes rustls omit SNI; verification then
     // needs insecure (official Go can verify against server_name instead).
     let name_str = if tls.disable_sni {
@@ -88,14 +92,54 @@ pub async fn tls_wrap(
             .clone()
             .unwrap_or_else(|| server.to_string())
     };
-    let name = rustls::pki_types::ServerName::try_from(name_str.as_str())
+    Ok(rustls::pki_types::ServerName::try_from(name_str.as_str())
         .map_err(|_| msg(format!("invalid tls server_name {name_str}")))?
-        .to_owned();
+        .to_owned())
+}
+
+/// common/tls client: server_name defaults to the server address.
+pub async fn tls_wrap(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+) -> Result<BoxStream, CoreError> {
+    let config = tls_client_config(tls, rustls::DEFAULT_VERSIONS)?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let name = tls_server_name(tls, server)?;
     let tls_stream = connector
         .connect(name, stream)
         .await
         .map_err(|e| msg(format!("tls handshake: {e}")))?;
     Ok(Box::pin(tls_stream))
+}
+
+/// TLS handshake only, returning the raw underlying stream
+/// (sing-shadowtls client.go v1/v2: handshake func result discarded,
+/// data plane is the raw conn / record layer). Buffered plaintext
+/// beyond the handshake is dropped, as in official.
+pub async fn tls_handshake_raw<S>(
+    stream: S,
+    tls: &TlsOptions,
+    server: &str,
+    tls12_only: bool,
+) -> Result<S, CoreError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let versions: &[&'static rustls::SupportedProtocolVersion] = if tls12_only {
+        &[&rustls::version::TLS12]
+    } else {
+        rustls::DEFAULT_VERSIONS
+    };
+    let config = tls_client_config(tls, versions)?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let name = tls_server_name(tls, server)?;
+    let tls_stream = connector
+        .connect(name, stream)
+        .await
+        .map_err(|e| msg(format!("tls handshake: {e}")))?;
+    let (raw, _session) = tls_stream.into_inner();
+    Ok(raw)
 }
 
 #[derive(Debug)]

@@ -13,8 +13,10 @@
 //! DNS layer: see `dns.rs`. Deviations (explicit, until ported): no UDP
 //! data plane, loadbalance is round-robin only.
 
+pub mod anytls;
 pub mod dns;
 pub mod protocol;
+pub mod shadowtls;
 pub mod urltest;
 pub mod vmess;
 
@@ -57,6 +59,7 @@ pub struct Engine {
     pub(crate) urltest: HashMap<String, Arc<urltest::UrlTestState>>,
     rr: AtomicUsize,
     pub(crate) dns_state: dns::DnsState,
+    anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
 }
 
 pub enum RouteDecision {
@@ -74,6 +77,7 @@ impl Engine {
             urltest,
             rr: AtomicUsize::new(0),
             dns_state: dns::DnsState::new(),
+            anytls_clients: Mutex::new(HashMap::new()),
         })
     }
 
@@ -382,6 +386,80 @@ impl Engine {
                     protocol::wrap_tls_transport(stream, tls.as_ref(), transport.as_ref(), &server)
                         .await?;
                 protocol::trojan_dial(stream, &password, target).await
+            }
+            Some(OutboundKind::AnyTls {
+                server,
+                server_port,
+                password,
+                idle_session_check_interval,
+                idle_session_timeout,
+                min_idle_session,
+                client_metadata,
+                tls,
+                detour,
+                domain_resolver,
+            }) => {
+                let client = {
+                    let mut clients = self.anytls_clients.lock().unwrap();
+                    clients
+                        .entry(tag.to_string())
+                        .or_insert_with(|| {
+                            Arc::new(anytls::AnyTlsClient::new(anytls::AnyTlsParams {
+                                password: password.clone(),
+                                client_metadata: client_metadata.clone(),
+                                idle_check_interval: idle_session_check_interval
+                                    .as_deref()
+                                    .and_then(singbox_config::parse_duration)
+                                    .unwrap_or_default(),
+                                idle_timeout: idle_session_timeout
+                                    .as_deref()
+                                    .and_then(singbox_config::parse_duration)
+                                    .unwrap_or_default(),
+                                min_idle_session,
+                            }))
+                        })
+                        .clone()
+                };
+                let engine = self.clone();
+                let tls = tls.clone();
+                client
+                    .dial(target, move || async move {
+                        let stream = engine
+                            .connect_server(
+                                &server,
+                                server_port,
+                                detour.as_deref(),
+                                domain_resolver.as_ref(),
+                                target,
+                                depth,
+                            )
+                            .await?;
+                        let tls = tls.as_ref().expect("config requires tls");
+                        protocol::tls_wrap(stream, tls, &server).await
+                    })
+                    .await
+            }
+            Some(OutboundKind::ShadowTls {
+                server,
+                server_port,
+                version,
+                password,
+                tls,
+                detour,
+                domain_resolver,
+            }) => {
+                let stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        target,
+                        depth,
+                    )
+                    .await?;
+                let tls = tls.as_ref().expect("config requires tls");
+                shadowtls::shadowtls_dial(stream, version, &password, tls, &server).await
             }
             Some(_) => {
                 let leaf = self.resolve_group(tag, 0)?;

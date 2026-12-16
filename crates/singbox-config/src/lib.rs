@@ -22,6 +22,10 @@
 //! - Shadowsocks/VLESS/Trojan/VMess outbound fields:
 //!   `option/shadowsocks.go`, `option/vless.go` (plus SBR `encryption`
 //!   extension), `option/trojan.go`, `option/vmess.go`.
+//! - AnyTLS/ShadowTLS outbound fields: `option/anytls.go`
+//!   (`AnyTLSOutboundOptions`), `option/shadowtls.go`
+//!   (`ShadowTLSOutboundOptions`; note: official outbound has no
+//!   `handshake` field, that is inbound-only).
 //! - Outbound TLS fields: `option/tls.go` (`OutboundTLSOptions`);
 //!   transport fields: `option/v2ray_transport.go`; multiplex:
 //!   `option/multiplex.go`.
@@ -294,6 +298,27 @@ pub enum OutboundKind {
         password: String,
         tls: Option<TlsOptions>,
         transport: Option<Transport>,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    AnyTls {
+        server: String,
+        server_port: u16,
+        password: String,
+        idle_session_check_interval: Option<String>,
+        idle_session_timeout: Option<String>,
+        min_idle_session: i64,
+        client_metadata: String,
+        tls: Option<TlsOptions>,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    ShadowTls {
+        server: String,
+        server_port: u16,
+        version: u8,
+        password: String,
+        tls: Option<TlsOptions>,
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
     },
@@ -769,6 +794,103 @@ fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
                     .ok_or_else(|| invalid("trojan outbound missing password"))?,
                 tls,
                 transport,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "anytls" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "password",
+                "idle_session_check_interval",
+                "idle_session_timeout",
+                "min_idle_session",
+                "client_metadata",
+                "network",
+                "tls",
+            ];
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "anytls outbound")?;
+            // protocol/anytls/outbound.go NewOutbound.
+            if get_bool(obj, "tcp_fast_open") {
+                return Err(invalid(
+                    "tcp_fast_open is not supported with anytls outbound",
+                ));
+            }
+            collect_unimpl(obj, "anytls outbound", &[])?;
+            for field in ["idle_session_check_interval", "idle_session_timeout"] {
+                if let Some(v) = get_str(obj, field) {
+                    if parse_duration(&v).is_none() {
+                        return Err(invalid(format!("anytls outbound: invalid {field}: {v}")));
+                    }
+                }
+            }
+            let (server, server_port) = server_of(obj, "anytls outbound")?;
+            let tls = parse_tls(obj, "anytls outbound")?;
+            if !tls.as_ref().is_some_and(|t| t.enabled) {
+                return Err(invalid("anytls outbound: tls required"));
+            }
+            OutboundKind::AnyTls {
+                server,
+                server_port,
+                password: get_str(obj, "password").unwrap_or_default(),
+                idle_session_check_interval: get_str(obj, "idle_session_check_interval"),
+                idle_session_timeout: get_str(obj, "idle_session_timeout"),
+                min_idle_session: obj
+                    .get("min_idle_session")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                client_metadata: get_str(obj, "client_metadata").unwrap_or_default(),
+                tls,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "shadowtls" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "version",
+                "password",
+                "network",
+                "tls",
+            ];
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "shadowtls outbound")?;
+            collect_unimpl(obj, "shadowtls outbound", &[])?;
+            // protocol/shadowtls/outbound.go: version 0 defaults to 1;
+            // sing-shadowtls client.go NewClient rejects others.
+            let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+            let version = match version {
+                0 | 1 => 1u8,
+                2 => 2,
+                3 => 3,
+                other => {
+                    return Err(invalid(format!(
+                        "shadowtls outbound: unknown protocol version: {other}"
+                    )))
+                }
+            };
+            let (server, server_port) = server_of(obj, "shadowtls outbound")?;
+            let tls = parse_tls(obj, "shadowtls outbound")?;
+            if !tls.as_ref().is_some_and(|t| t.enabled) {
+                return Err(invalid("shadowtls outbound: tls required"));
+            }
+            OutboundKind::ShadowTls {
+                server,
+                server_port,
+                version,
+                password: get_str(obj, "password").unwrap_or_default(),
+                tls,
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
@@ -1636,7 +1758,9 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
             | OutboundKind::Shadowsocks { detour, .. }
             | OutboundKind::Vless { detour, .. }
             | OutboundKind::Vmess { detour, .. }
-            | OutboundKind::Trojan { detour, .. } => {
+            | OutboundKind::Trojan { detour, .. }
+            | OutboundKind::AnyTls { detour, .. }
+            | OutboundKind::ShadowTls { detour, .. } => {
                 if let Some(d) = detour {
                     check_ref(d, "detour", problems);
                 }
@@ -1832,6 +1956,12 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
                 domain_resolver, ..
             }
             | OutboundKind::Trojan {
+                domain_resolver, ..
+            }
+            | OutboundKind::AnyTls {
+                domain_resolver, ..
+            }
+            | OutboundKind::ShadowTls {
                 domain_resolver, ..
             } => check_resolver(domain_resolver, "domain_resolver", problems),
             _ => {}
