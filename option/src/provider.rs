@@ -44,7 +44,9 @@ pub struct HealthCheck {
 }
 
 /// Supported subset of override_dialer/override_tls/override_anytls
-/// (`option/provider.go`); other fields are explicit unimplemented errors.
+/// (`option/provider.go` OverrideDialerOptions/OverrideTLSOptions/
+/// OverrideAnyTLSOptions); other fields are explicit unimplemented
+/// errors, listed all at once.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderOverrides {
     pub dialer_detour: Option<String>,
@@ -53,7 +55,39 @@ pub struct ProviderOverrides {
     pub tls_disable_sni: Option<bool>,
     pub tls_server_name: Option<String>,
     pub tls_insecure: Option<bool>,
+    /// override_tls.utls (OverrideUTLSOptions): field-wise merge.
+    pub tls_utls: Option<UtlsOverride>,
+    /// override_tls.reality (OverrideRealityOptions).
+    pub tls_reality: Option<RealityOverride>,
+    /// override_tls.ech (OverrideECHOptions).
+    pub tls_ech: Option<EchOverride>,
     pub anytls_client_metadata: Option<String>,
+}
+
+/// option/provider.go OverrideUTLSOptions (pointer fields: only set
+/// fields override the node's tls.utls).
+#[derive(Debug, Clone, Default)]
+pub struct UtlsOverride {
+    pub enabled: Option<bool>,
+    pub fingerprint: Option<String>,
+}
+
+/// option/provider.go OverrideRealityOptions.
+#[derive(Debug, Clone, Default)]
+pub struct RealityOverride {
+    pub enabled: Option<bool>,
+    pub public_key: Option<String>,
+    pub short_id: Option<String>,
+}
+
+/// option/provider.go OverrideECHOptions. The deprecated
+/// pq_signature_schemes_enabled / dynamic_record_sizing_disabled
+/// fields are not modeled and error explicitly when set.
+#[derive(Debug, Clone, Default)]
+pub struct EchOverride {
+    pub enabled: Option<bool>,
+    pub config: Option<Vec<String>>,
+    pub config_path: Option<String>,
 }
 
 /// `option/group.go` GroupCommonOption provider binding.
@@ -201,8 +235,95 @@ pub(crate) fn parse_provider_overrides(
         overrides.tls_disable_sni = t.get("disable_sni").and_then(Value::as_bool);
         overrides.tls_server_name = get_str(t, "server_name");
         overrides.tls_insecure = t.get("insecure").and_then(Value::as_bool);
+        if let Some(u) = t.get("utls") {
+            let u = obj_of(u, "override_tls.utls")?;
+            check_keys(u, &["enabled", "fingerprint"], "override_tls.utls")?;
+            let fingerprint = get_str(u, "fingerprint");
+            if let Some(fp) = &fingerprint {
+                // option/tls.go fingerprint enum (same list as
+                // parse_tls validation).
+                const FINGERPRINTS: &[&str] = &[
+                    "",
+                    "chrome_psk",
+                    "chrome_psk_shuffle",
+                    "chrome_padding_psk_shuffle",
+                    "chrome_pq",
+                    "chrome_pq_psk",
+                    "chrome",
+                    "firefox",
+                    "edge",
+                    "safari",
+                    "360",
+                    "qq",
+                    "ios",
+                    "android",
+                    "random",
+                    "randomized",
+                ];
+                if !FINGERPRINTS.contains(&fp.as_str()) {
+                    return Err(invalid(format!(
+                        "override_tls.utls: unknown uTLS fingerprint: {fp}"
+                    )));
+                }
+            }
+            overrides.tls_utls = Some(UtlsOverride {
+                enabled: u.get("enabled").and_then(Value::as_bool),
+                fingerprint,
+            });
+        }
+        if let Some(r) = t.get("reality") {
+            let r = obj_of(r, "override_tls.reality")?;
+            check_keys(
+                r,
+                &["enabled", "public_key", "short_id"],
+                "override_tls.reality",
+            )?;
+            overrides.tls_reality = Some(RealityOverride {
+                enabled: r.get("enabled").and_then(Value::as_bool),
+                public_key: get_str(r, "public_key"),
+                short_id: get_str(r, "short_id"),
+            });
+        }
+        if let Some(e) = t.get("ech") {
+            let e = obj_of(e, "override_tls.ech")?;
+            check_keys(
+                e,
+                &[
+                    "enabled",
+                    "config",
+                    "config_path",
+                    "query_server_name",
+                    "pq_signature_schemes_enabled",
+                    "dynamic_record_sizing_disabled",
+                ],
+                "override_tls.ech",
+            )?;
+            for k in [
+                "query_server_name",
+                "pq_signature_schemes_enabled",
+                "dynamic_record_sizing_disabled",
+            ] {
+                if e.get(k).is_some_and(nonempty) {
+                    bad.push(format!("override_tls.ech.{k}"));
+                }
+            }
+            overrides.tls_ech = Some(EchOverride {
+                enabled: e.get("enabled").and_then(Value::as_bool),
+                config: e.get("config").map(|_| get_str_list(e, "config")),
+                config_path: get_str(e, "config_path"),
+            });
+        }
         for (k, v) in t {
-            if !["enabled", "disable_sni", "server_name", "insecure"].contains(&k.as_str())
+            if ![
+                "enabled",
+                "disable_sni",
+                "server_name",
+                "insecure",
+                "utls",
+                "reality",
+                "ech",
+            ]
+            .contains(&k.as_str())
                 && nonempty(v)
             {
                 bad.push(format!("override_tls.{k}"));
@@ -397,7 +518,14 @@ pub fn outbound_detour(kind: &OutboundKind) -> Option<&str> {
         | OutboundKind::AnyTls { detour, .. }
         | OutboundKind::ShadowTls { detour, .. }
         | OutboundKind::Hysteria2 { detour, .. }
-        | OutboundKind::Tuic { detour, .. } => detour.as_deref(),
+        | OutboundKind::Tuic { detour, .. }
+        | OutboundKind::Ssh { detour, .. }
+        | OutboundKind::Http { detour, .. }
+        | OutboundKind::Naive { detour, .. }
+        | OutboundKind::Snell { detour, .. }
+        | OutboundKind::Hysteria { detour, .. }
+        | OutboundKind::Cns { detour, .. }
+        | OutboundKind::Tor { detour, .. } => detour.as_deref(),
         _ => None,
     }
 }
@@ -413,7 +541,14 @@ pub(crate) fn set_outbound_detour(kind: &mut OutboundKind, value: Option<String>
         | OutboundKind::AnyTls { detour, .. }
         | OutboundKind::ShadowTls { detour, .. }
         | OutboundKind::Hysteria2 { detour, .. }
-        | OutboundKind::Tuic { detour, .. } => *detour = value,
+        | OutboundKind::Tuic { detour, .. }
+        | OutboundKind::Ssh { detour, .. }
+        | OutboundKind::Http { detour, .. }
+        | OutboundKind::Naive { detour, .. }
+        | OutboundKind::Snell { detour, .. }
+        | OutboundKind::Hysteria { detour, .. }
+        | OutboundKind::Cns { detour, .. }
+        | OutboundKind::Tor { detour, .. } => *detour = value,
         _ => {}
     }
 }
@@ -474,10 +609,34 @@ pub fn apply_provider_overrides(
             }
             | OutboundKind::Tuic {
                 domain_resolver, ..
+            }
+            | OutboundKind::Ssh {
+                domain_resolver, ..
+            }
+            | OutboundKind::Http {
+                domain_resolver, ..
+            }
+            | OutboundKind::Naive {
+                domain_resolver, ..
+            }
+            | OutboundKind::Snell {
+                domain_resolver, ..
+            }
+            | OutboundKind::Hysteria {
+                domain_resolver, ..
+            }
+            | OutboundKind::Cns {
+                domain_resolver, ..
+            }
+            | OutboundKind::Tor {
+                domain_resolver, ..
             } => *domain_resolver = Some(resolver.clone()),
             _ => {}
         }
     }
+    // provider/parser/parser.go overrideOutbounds applies
+    // overrideTLSOption to http/tuic/vmess/vless/trojan/hysteria/
+    // shadowtls/hysteria2/anytls/naive nodes.
     let tls_slot = match &mut outbound.kind {
         OutboundKind::Vless { tls, .. }
         | OutboundKind::Vmess { tls, .. }
@@ -485,7 +644,10 @@ pub fn apply_provider_overrides(
         | OutboundKind::AnyTls { tls, .. }
         | OutboundKind::ShadowTls { tls, .. }
         | OutboundKind::Hysteria2 { tls, .. }
-        | OutboundKind::Tuic { tls, .. } => Some(tls),
+        | OutboundKind::Tuic { tls, .. }
+        | OutboundKind::Http { tls, .. }
+        | OutboundKind::Naive { tls, .. }
+        | OutboundKind::Hysteria { tls, .. } => Some(tls),
         _ => None,
     };
     if let Some(slot) = tls_slot {
@@ -493,6 +655,9 @@ pub fn apply_provider_overrides(
             // overrideTLSOption: enabled=false clears the TLS block.
             *slot = Some(TlsOptions::default());
         } else if let Some(tls) = slot.as_mut() {
+            // overrideTLSOption: a node without a TLS block stays
+            // without one (options == nil returns nil); overrides
+            // never create TLS from nothing.
             if let Some(v) = overrides.tls_disable_sni {
                 tls.disable_sni = v;
             }
@@ -501,6 +666,45 @@ pub fn apply_provider_overrides(
             }
             if let Some(v) = overrides.tls_insecure {
                 tls.insecure = v;
+            }
+            // Deviation from SBR overrideTLSOption, which silently
+            // drops override utls/reality/ech (it only merges
+            // disable_sni/server_name/certificate_server_name/
+            // insecure/certificate_pin_sha256/kernel_tx/kernel_rx):
+            // here the three sub-blocks merge field-wise into the
+            // node's tls, creating the sub-block when absent.
+            if let Some(u) = &overrides.tls_utls {
+                let utls = tls.utls.get_or_insert_with(UtlsOptions::default);
+                if let Some(v) = u.enabled {
+                    utls.enabled = v;
+                }
+                if let Some(v) = &u.fingerprint {
+                    utls.fingerprint = v.clone();
+                }
+            }
+            if let Some(r) = &overrides.tls_reality {
+                let reality = tls.reality.get_or_insert_with(RealityOptions::default);
+                if let Some(v) = r.enabled {
+                    reality.enabled = v;
+                }
+                if let Some(v) = &r.public_key {
+                    reality.public_key = v.clone();
+                }
+                if let Some(v) = &r.short_id {
+                    reality.short_id = v.clone();
+                }
+            }
+            if let Some(e) = &overrides.tls_ech {
+                let ech = tls.ech.get_or_insert_with(EchOptions::default);
+                if let Some(v) = e.enabled {
+                    ech.enabled = v;
+                }
+                if let Some(v) = &e.config {
+                    ech.config = v.clone();
+                }
+                if let Some(v) = &e.config_path {
+                    ech.config_path = v.clone();
+                }
             }
         }
     }
