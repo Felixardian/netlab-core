@@ -5861,8 +5861,13 @@ impl Processing {
             return UdpHandle::Pass(reply);
         }
         let sniff = proto::inbound::server::sniff_packet(payload, &["quic".to_string()]);
-        let Some(host) = sniff.domain else {
-            return UdpHandle::Pass(reply);
+        // SNI from the QUIC Initial when decryptable; otherwise
+        // the destination domain (socks header / fakeip reverse
+        // mapping upstream) is the host candidate.
+        let host = match sniff.domain {
+            Some(domain) => domain,
+            None if dst.host.parse::<std::net::IpAddr>().is_err() => dst.host.clone(),
+            None => return UdpHandle::Pass(reply),
         };
         let host = option::normalize_host(&host);
         if !self.mitm_matches(&host, dst.port, true) {
