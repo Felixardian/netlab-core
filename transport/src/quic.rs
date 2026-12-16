@@ -83,21 +83,16 @@ impl PacketConnSocket {
             }
         });
         tokio::spawn(async move {
-            loop {
-                match packet.recv_from().await {
-                    Ok((src, data)) => {
-                        let Ok(ip) = src.host.parse::<std::net::IpAddr>() else {
-                            continue;
-                        };
-                        if recv_tx
-                            .send((SocketAddr::new(ip, src.port), data))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok((src, data)) = packet.recv_from().await {
+                let Ok(ip) = src.host.parse::<std::net::IpAddr>() else {
+                    continue;
+                };
+                if recv_tx
+                    .send((SocketAddr::new(ip, src.port), data))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
         });
