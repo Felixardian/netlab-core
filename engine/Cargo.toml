@@ -34,3 +34,8 @@ h3-quinn = { workspace = true }
 crypto_box = { workspace = true }
 getrandom = { workspace = true }
 x25519-dalek = { workspace = true }
+brotli = { workspace = true }
+jaq-core = { workspace = true }
+jaq-std = { workspace = true }
+jaq-json = { workspace = true }
+jiff = { workspace = true }
