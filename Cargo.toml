@@ -33,3 +33,4 @@ bytes = "1"
 ring = "0.17"
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 regex = "1"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp"] }

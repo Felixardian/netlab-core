@@ -154,12 +154,19 @@ async fn reject_rule_and_unimplemented_listed() {
     stream.read_exact(&mut head).await.unwrap();
     assert_ne!(head[1], 0x00);
 
+    // tun inbound is implemented (see tests/tun.rs); other unported
+    // types still error explicitly, listed together.
     let err = singbox_config::parse(
-        r#"{"inbounds":[{"type":"tun","tag":"tun-in"}],
+        r#"{"inbounds":[{"type":"socks","tag":"socks-in"}],
             "outbounds":[{"type":"ssh","tag":"v"}]}"#,
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("unimplemented inbound type: tun"), "{err}");
+    assert!(err.contains("unimplemented inbound type: socks"), "{err}");
     assert!(err.contains("unimplemented outbound type: ssh"), "{err}");
+    assert!(singbox_config::parse(
+        r#"{"inbounds":[{"type":"tun","tag":"tun-in","address":["172.19.0.1/24"]}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#
+    )
+    .is_ok());
 }

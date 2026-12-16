@@ -31,7 +31,10 @@ Dependencies: tokio (async runtime), serde/serde_json (config), thiserror.
 
 ## Status
 
-Implemented so far: mixed inbound (SOCKS5 + HTTP CONNECT), route rules,
+Implemented so far: mixed inbound (SOCKS5 + HTTP CONNECT), tun inbound
+(host packet channel + smoltcp userspace stack, TCP flows routed to
+outbounds, DNS hijack; platform side effects such as auto_route error
+explicitly), route rules,
 selector/urltest (health checks)/loadbalance groups, DNS layer,
 direct/block/pass/socks/shadowsocks (incl. 2022-blake3)/vless/vmess/
 trojan/anytls/shadowtls (v1-v3)/hysteria2/tuic outbounds, and SBR

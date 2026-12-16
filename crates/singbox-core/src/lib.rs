@@ -11,8 +11,8 @@
 //! - Block outbound rejects dialing: `protocol/block/outbound.go`.
 //!
 //! DNS layer: see `dns.rs`. Provider injection (SBR extension): see
-//! `provider.rs`. Deviations (explicit, until ported): no UDP data
-//! plane, loadbalance is round-robin only.
+//! `provider.rs`. TUN inbound: see `tun.rs`. Deviations (explicit,
+//! until ported): no UDP data plane, loadbalance is round-robin only.
 
 pub mod anytls;
 pub mod dns;
@@ -20,6 +20,7 @@ pub mod protocol;
 pub mod provider;
 pub mod quic;
 pub mod shadowtls;
+pub mod tun;
 pub mod urltest;
 pub mod vmess;
 
@@ -155,7 +156,7 @@ impl Engine {
         }
     }
 
-    fn route(&self, target: &Target) -> Result<RouteDecision, CoreError> {
+    pub(crate) fn route(&self, target: &Target) -> Result<RouteDecision, CoreError> {
         for rule in &self.options.route.rules {
             if !rule_matches(rule, target) {
                 continue;
@@ -618,13 +619,29 @@ impl Engine {
     ) -> Result<HashMap<String, SocketAddr>, CoreError> {
         self.start_providers().await?;
         self.urltest_touch();
+        let tun_tags: Vec<&str> = self
+            .options
+            .inbounds
+            .iter()
+            .filter(|i| matches!(i.kind, InboundKind::Tun(_)))
+            .map(|i| i.tag.as_str())
+            .collect();
+        if !tun_tags.is_empty() {
+            return Err(msg(format!(
+                "tun inbound(s) {} require a platform packet channel: use start_tun/start_tun_with_platform",
+                tun_tags.join(", ")
+            )));
+        }
         let mut addrs = HashMap::new();
         for inbound in &self.options.inbounds {
             let InboundKind::Mixed {
                 listen,
                 listen_port,
                 users,
-            } = &inbound.kind;
+            } = &inbound.kind
+            else {
+                continue;
+            };
             let listener = TcpListener::bind((listen.as_str(), *listen_port)).await?;
             addrs.insert(inbound.tag.clone(), listener.local_addr()?);
             let engine = self.clone();
@@ -1032,11 +1049,14 @@ fn base64_decode(s: &str) -> Vec<u8> {
 
 /// hijack-dns over TCP: length-framed DNS queries into the DNS router
 /// (route/route.go HijackDNS).
-async fn handle_hijack_dns(
+pub(crate) async fn handle_hijack_dns<S>(
     engine: Arc<Engine>,
-    mut stream: TcpStream,
+    mut stream: S,
     inbound_tag: &str,
-) -> Result<(), CoreError> {
+) -> Result<(), CoreError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     loop {
         let mut len = [0u8; 2];
         if stream.read_exact(&mut len).await.is_err() {
