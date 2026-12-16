@@ -63,7 +63,7 @@ fn generate_session_id(password: &str, client_hello: &mut [u8]) {
 }
 
 /// v3_server.go parseServerHello.
-fn parse_server_hello(frame: &[u8]) -> Option<([u8; 32], bool)> {
+pub(super) fn parse_server_hello(frame: &[u8]) -> Option<([u8; 32], bool)> {
     if frame.len() < TLS_HEADER || frame[0] != HANDSHAKE {
         return None;
     }
@@ -778,7 +778,7 @@ fn alert_record() -> Vec<u8> {
 }
 
 /// v3_conn.go verifiedConn over a duplex bridge.
-fn verified_bridge(
+pub(super) fn verified_bridge(
     stream: BoxStream,
     mut hmac_add: HmacSha1,
     mut hmac_verify: HmacSha1,

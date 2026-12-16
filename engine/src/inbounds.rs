@@ -44,25 +44,6 @@ impl Engine {
                 unimplemented.join("; ")
             )));
         }
-        // ShadowTLS v1/v3 servers are not ported; fail at start
-        // listing all, not per-connection.
-        let shadowtls_bad: Vec<String> = self
-            .options
-            .inbounds
-            .iter()
-            .filter_map(|inbound| match &inbound.kind {
-                InboundKind::ShadowTls { version, .. } if *version != 2 => {
-                    Some(format!("{} (shadowtls v{version})", inbound.tag))
-                }
-                _ => None,
-            })
-            .collect();
-        if !shadowtls_bad.is_empty() {
-            return Err(msg(format!(
-                "shadowtls inbound server only implements v2; unimplemented: {}",
-                shadowtls_bad.join(", ")
-            )));
-        }
         let mut addrs = HashMap::new();
         for inbound in &self.options.inbounds {
             if matches!(inbound.kind, InboundKind::Tun(_)) {

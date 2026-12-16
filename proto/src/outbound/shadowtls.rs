@@ -201,8 +201,8 @@ pub async fn shadowtls_dial(
 
 // ---- ShadowTLS server (sing-shadowtls v2_server.go) ----
 
-/// Accept a shadowtls connection. Only v2 is implemented
-/// server-side: ClientHello and handshake records are relayed
+/// Accept a shadowtls connection (v1/v3 in accept_v1/accept_v3
+/// below; v2 here): ClientHello and handshake records are relayed
 /// to the handshake server while hashing its replies; the first
 /// application-data record whose 8-byte prefix matches
 /// HMAC-SHA1(password, server handshake bytes) authenticates
@@ -217,10 +217,24 @@ pub async fn shadowtls_accept(
     handshake_for_server_name: &[(String, String, u16)],
     strict_mode: bool,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
-    if version != 2 {
-        return Err(msg(format!(
-            "shadowtls inbound version {version}: server not implemented (only v2); remaining work"
-        )));
+    match version {
+        1 => return accept_v1(stream, handshake, handshake_for_server_name).await,
+        3 => {
+            return accept_v3(
+                stream,
+                passwords,
+                handshake,
+                handshake_for_server_name,
+                strict_mode,
+            )
+            .await
+        }
+        2 => {}
+        other => {
+            return Err(msg(format!(
+                "shadowtls inbound: unknown protocol version: {other}"
+            )))
+        }
     }
     let (mut client_rd, mut client_wr) = tokio::io::split(stream);
     // First record must be a ClientHello; parse SNI for
@@ -369,4 +383,253 @@ fn shadowtls_server_stream(
         let _ = client_wr.shutdown().await;
     });
     Box::pin(app)
+}
+
+async fn dial_handshake(
+    first: &[u8],
+    handshake: Option<(String, u16)>,
+    handshake_for_server_name: &[(String, String, u16)],
+) -> Result<tokio::net::TcpStream, CoreError> {
+    let sni = crate::inbound::server::tls_sni(&first[5..]).unwrap_or_default();
+    let target = handshake_for_server_name
+        .iter()
+        .find(|(name, _, _)| *name == sni)
+        .map(|(_, host, port)| (host.clone(), *port))
+        .or(handshake)
+        .ok_or_else(|| msg("shadowtls: no handshake server configured"))?;
+    tokio::net::TcpStream::connect((target.0.as_str(), target.1))
+        .await
+        .map_err(|e| msg(format!("shadowtls handshake dial: {e}")))
+}
+
+/// v1 server (sing-shadowtls v1_server.go): relay the TLS 1.2
+/// handshake with the camouflage server; once both Finished
+/// (application-data) records passed, the inner stream is raw.
+/// v1 has no password authentication.
+async fn accept_v1(
+    stream: BoxStream,
+    handshake: Option<(String, u16)>,
+    handshake_for_server_name: &[(String, String, u16)],
+) -> Result<(BoxStream, Option<String>), CoreError> {
+    let (mut client_rd, mut client_wr) = tokio::io::split(stream);
+    let first = read_record(&mut client_rd).await?;
+    if first.first() != Some(&22) {
+        return Err(msg("shadowtls: first record is not a handshake"));
+    }
+    let hs = dial_handshake(&first, handshake, handshake_for_server_name).await?;
+    let (mut server_rd, mut server_wr) = tokio::io::split(hs);
+    server_wr.write_all(&first).await?;
+    let (server_tx, mut server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    tokio::spawn(async move {
+        while let Ok(record) = read_record(&mut server_rd).await {
+            if server_tx.send(record).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut server_finished = false;
+    let mut server_ccs = false;
+    let mut client_ccs = false;
+    loop {
+        tokio::select! {
+            record = server_rx.recv() => {
+                let Some(record) = record else {
+                    return Err(msg("shadowtls v1: handshake server closed"));
+                };
+                // TLS 1.2 Finished is an encrypted handshake
+                // record (type 22) after ChangeCipherSpec.
+                if record.first() == Some(&20) {
+                    server_ccs = true;
+                } else if server_ccs && record.first() == Some(&22) {
+                    server_finished = true;
+                }
+                client_wr.write_all(&record).await?;
+            }
+            record = read_record(&mut client_rd) => {
+                let record = record?;
+                if record.first() == Some(&20) {
+                    client_ccs = true;
+                }
+                let is_app = client_ccs && record.first() == Some(&22);
+                server_wr.write_all(&record).await?;
+                if is_app && !server_finished {
+                    // Client Finished beat the server flight in
+                    // the select; drain it before switching.
+                    while let Some(record) = server_rx.recv().await {
+                        if record.first() == Some(&20) {
+                            server_ccs = true;
+                        }
+                        let done = server_ccs && record.first() == Some(&22);
+                        client_wr.write_all(&record).await?;
+                        if done {
+                            server_finished = true;
+                            break;
+                        }
+                    }
+                }
+                if is_app && server_finished {
+                    // Handshake done: raw inner stream from here.
+                    drop(server_wr);
+                    let (app, bridge) = tokio::io::duplex(64 * 1024);
+                    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut client_rd, &mut app_wr).await;
+                        let _ = app_wr.shutdown().await;
+                    });
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut app_rd, &mut client_wr).await;
+                        let _ = client_wr.shutdown().await;
+                    });
+                    return Ok((Box::pin(app), None));
+                }
+            }
+        }
+    }
+}
+
+/// v3 server (sing-shadowtls v3_server.go): verify the ClientHello
+/// session-ID HMAC (multi-user), relay the handshake to the
+/// camouflage server re-wrapping its application-data flight with
+/// the HMAC header + XOR key the client wrapper expects, then the
+/// verifiedConn data plane with swapped C/S chains. Unauthorized
+/// hellos fall back to a plain relay to the camouflage server.
+async fn accept_v3(
+    stream: BoxStream,
+    passwords: &[(String, String)],
+    handshake: Option<(String, u16)>,
+    handshake_for_server_name: &[(String, String, u16)],
+    strict_mode: bool,
+) -> Result<(BoxStream, Option<String>), CoreError> {
+    let (mut client_rd, mut client_wr) = tokio::io::split(stream);
+    let first = read_record(&mut client_rd).await?;
+    if first.first() != Some(&22) {
+        return Err(msg("shadowtls: first record is not a handshake"));
+    }
+    // Session ID inside the ClientHello message (record hdr 5 +
+    // handshake hdr 4 + version 2 + random 32 + len 1 = 44).
+    let auth = (|| {
+        let hello = first.get(5..)?;
+        let sid = hello.get(39..39 + 32)?;
+        if hello.get(38) != Some(&32) {
+            return None;
+        }
+        passwords.iter().find_map(|(name, pw)| {
+            let mut zeroed = hello.to_vec();
+            for b in &mut zeroed[39 + 28..39 + 32] {
+                *b = 0;
+            }
+            let mut hmac = HmacSha1::new(pw.as_bytes());
+            hmac.write(&zeroed);
+            (hmac.sum()[..4] == sid[28..32]).then(|| (name.clone(), pw.clone()))
+        })
+    })();
+    let hs = dial_handshake(&first, handshake, handshake_for_server_name).await?;
+    let (mut server_rd, mut server_wr) = tokio::io::split(hs);
+    server_wr.write_all(&first).await?;
+    let Some((auth_name, password)) = auth else {
+        if strict_mode {
+            return Err(msg("shadowtls v3: unauthorized client hello (strict)"));
+        }
+        // Fallback: plain relay both ways, owned by the spawn.
+        tokio::spawn(async move {
+            let c2s = async {
+                let _ = tokio::io::copy(&mut client_rd, &mut server_wr).await;
+                let _ = server_wr.shutdown().await;
+            };
+            let s2c = async {
+                let _ = tokio::io::copy(&mut server_rd, &mut client_wr).await;
+                let _ = client_wr.shutdown().await;
+            };
+            tokio::join!(c2s, s2c);
+        });
+        return Err(msg(
+            "shadowtls v3: unauthorized, relayed to handshake server",
+        ));
+    };
+    let (server_tx, mut server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    tokio::spawn(async move {
+        while let Ok(record) = read_record(&mut server_rd).await {
+            if server_tx.send(record).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut server_random: Option<[u8; 32]> = None;
+    let mut flight_hmac: Option<HmacSha1> = None;
+    let mut flight_key: Vec<u8> = Vec::new();
+    let mut server_appdata = false;
+    loop {
+        tokio::select! {
+            record = server_rx.recv() => {
+                let Some(record) = record else {
+                    return Err(msg("shadowtls v3: handshake server closed"));
+                };
+                if record.first() == Some(&22) && server_random.is_none() {
+                    if let Some((random, _is13)) = v3::parse_server_hello(&record) {
+                        server_random = Some(random);
+                        let mut hmac = HmacSha1::new(password.as_bytes());
+                        hmac.write(&random);
+                        flight_hmac = Some(hmac);
+                        use sha2::Digest as _;
+                        let mut hasher = sha2::Sha256::new();
+                        hasher.update(password.as_bytes());
+                        hasher.update(random);
+                        flight_key = hasher.finalize().to_vec();
+                    }
+                    client_wr.write_all(&record).await?;
+                } else if record.first() == Some(&APPLICATION_DATA) {
+                    server_appdata = true;
+                    // Re-wrap: HMAC header + XOR payload
+                    // (v3_client.go streamWrapper.Read inverse).
+                    let plain = &record[5..];
+                    let mut cipher: Vec<u8> = plain
+                        .iter()
+                        .enumerate()
+                        .map(|(i, b)| b ^ flight_key[i % flight_key.len()])
+                        .collect();
+                    let hmac = flight_hmac.as_mut().ok_or_else(|| {
+                        msg("shadowtls v3: server flight before ServerHello")
+                    })?;
+                    hmac.write(&cipher);
+                    let sum = hmac.sum();
+                    let mut out = vec![APPLICATION_DATA, 3, 3];
+                    out.extend_from_slice(&((4 + cipher.len()) as u16).to_be_bytes());
+                    out.extend_from_slice(&sum[..4]);
+                    out.append(&mut cipher);
+                    client_wr.write_all(&out).await?;
+                } else {
+                    client_wr.write_all(&record).await?;
+                }
+            }
+            record = read_record(&mut client_rd) => {
+                let record = record?;
+                let is_app = record.first() == Some(&APPLICATION_DATA);
+                server_wr.write_all(&record).await?;
+                if is_app && server_appdata {
+                    // Client Finished forwarded; data plane is
+                    // verifiedConn with swapped chains. Rebuild
+                    // the client stream from its halves.
+                    drop(server_wr);
+                    let random = server_random
+                        .ok_or_else(|| msg("shadowtls v3: missing server random"))?;
+                    let mut hmac_add = HmacSha1::new(password.as_bytes());
+                    hmac_add.write(&random);
+                    hmac_add.write(b"S");
+                    let mut hmac_verify = HmacSha1::new(password.as_bytes());
+                    hmac_verify.write(&random);
+                    hmac_verify.write(b"C");
+                    let client_stream: BoxStream =
+                        Box::pin(tokio::io::join(client_rd, client_wr));
+                    let stream = v3::verified_bridge(
+                        client_stream,
+                        hmac_add,
+                        hmac_verify,
+                        None,
+                    );
+                    let auth_user = (!auth_name.is_empty()).then_some(auth_name);
+                    return Ok((stream, auth_user));
+                }
+            }
+        }
+    }
 }

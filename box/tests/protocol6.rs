@@ -135,20 +135,6 @@ where
     }
 }
 
-async fn vless_plain_server() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                vless_serve_echo(&mut s).await;
-                echo_loop(&mut s).await;
-            });
-        }
-    });
-    port
-}
-
 const UUID: &str = "11111111-2222-3333-4444-555555555555";
 
 fn b64url(data: &[u8]) -> String {

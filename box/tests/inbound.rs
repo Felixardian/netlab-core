@@ -934,3 +934,39 @@ async fn dns_quic_h3_mock_chains() {
         Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))
     );
 }
+
+#[tokio::test]
+async fn shadowtls_v1_and_v3_detour_to_shadowsocks_chain() {
+    for version in [1, 3] {
+        let echo = echo_server().await;
+        let handshake_port = tls_handshake_server().await;
+        let (_server, addrs) = start(&format!(
+            r#"{{"inbounds":[
+              {{"type":"shadowtls","tag":"stls-in","listen":"127.0.0.1","listen_port":0,
+                "version":{version},"password":"secret","detour":"ss-in",
+                "handshake":{{"server":"127.0.0.1","server_port":{handshake_port}}}}},
+              {{"type":"shadowsocks","tag":"ss-in","listen":"127.0.0.1","listen_port":0,
+                "network":["tcp"],"method":"aes-128-gcm","password":"ss-secret"}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+        ))
+        .await;
+        let port = addrs["stls-in"].port();
+        let json = format!(
+            r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+            "outbounds":[
+              {{"type":"shadowsocks","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                "method":"aes-128-gcm","password":"ss-secret","detour":"stls-out"}},
+              {{"type":"shadowtls","tag":"stls-out","server":"127.0.0.1","server_port":{port},
+                "version":{version},"password":"secret",
+                "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}},
+              {{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"proxy"}}}}"#
+        );
+        let (_client, addrs) = start(&json).await;
+        assert_eq!(
+            socks5_echo(addrs["in"], echo, b"hello shadowtls v1v3").await,
+            b"hello shadowtls v1v3",
+            "shadowtls version {version}"
+        );
+    }
+}
