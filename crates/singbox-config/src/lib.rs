@@ -274,6 +274,10 @@ pub enum InboundKind {
         listen: String,
         listen_port: u16,
         users: Vec<User>,
+        /// ListenOptions.udp_timeout (option/inbound.go
+        /// UDPTimeoutCompat: bare number = seconds); None = 5m
+        /// default (constant/timeout.go UDPTimeout).
+        udp_timeout: Option<String>,
     },
     Tun(Box<TunOptions>),
 }
@@ -397,6 +401,9 @@ pub enum Transport {
 pub struct Outbound {
     pub tag: String,
     pub kind: OutboundKind,
+    /// DialerOptions.network restriction (option/outbound.go);
+    /// empty = all networks the outbound supports.
+    pub network: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -447,6 +454,10 @@ pub enum OutboundKind {
         flow: Option<String>,
         /// SBR/reF1nd extension (not in official sing-box).
         encryption: Option<String>,
+        /// option/vless.go packet_encoding; None (absent) defaults
+        /// to xudp, Some("") is plain length-prefixed UDP
+        /// (protocol/vless/outbound.go NewOutbound).
+        packet_encoding: Option<String>,
         tls: Option<TlsOptions>,
         transport: Option<Transport>,
         detour: Option<String>,
@@ -720,6 +731,7 @@ fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigError> {
                     "listen_port",
                     "users",
                     "set_system_proxy",
+                    "udp_timeout",
                 ],
                 "mixed inbound",
             )?;
@@ -731,12 +743,23 @@ fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigError> {
                     .map_err(|e| invalid(format!("mixed inbound users: {e}")))?,
                 None => Vec::new(),
             };
+            // ListenOptions.udp_timeout (UDPTimeoutCompat).
+            let udp_timeout = match obj.get("udp_timeout") {
+                None => None,
+                Some(Value::Number(n)) => match n.as_i64() {
+                    Some(secs) if secs >= 0 => Some(format!("{secs}s")),
+                    _ => return Err(invalid("mixed inbound: invalid udp_timeout")),
+                },
+                Some(Value::String(v)) if parse_duration(v).is_some() => Some(v.clone()),
+                Some(_) => return Err(invalid("mixed inbound: invalid udp_timeout")),
+            };
             Ok(Inbound {
                 tag,
                 kind: InboundKind::Mixed {
                     listen: get_str(obj, "listen").unwrap_or_else(|| "127.0.0.1".into()),
                     listen_port: get_u16(obj, "listen_port").unwrap_or(0),
                     users,
+                    udp_timeout,
                 },
             })
         }
@@ -1213,6 +1236,7 @@ fn parse_outbound_tagged(
                     "tag",
                     "detour",
                     "domain_resolver",
+                    "network",
                     "override_address",
                     "override_port",
                 ],
@@ -1335,8 +1359,10 @@ fn parse_outbound_tagged(
             keys.extend(DIALER_UNIMPL);
             check_keys(obj, &keys, "vless outbound")?;
             collect_unimpl(obj, "vless outbound", &[])?;
-            // protocol/vless/outbound.go packet_encoding switch.
-            if let Some(pe) = get_str(obj, "packet_encoding") {
+            // protocol/vless/outbound.go packet_encoding switch:
+            // absent defaults to xudp, "" is plain, packetaddr/xudp.
+            let packet_encoding = get_str(obj, "packet_encoding");
+            if let Some(pe) = &packet_encoding {
                 if !["", "packetaddr", "xudp"].contains(&pe.as_str()) {
                     return Err(invalid(format!("unknown packet encoding: {pe}")));
                 }
@@ -1361,6 +1387,7 @@ fn parse_outbound_tagged(
                 uuid: get_str(obj, "uuid").ok_or_else(|| invalid("vless outbound missing uuid"))?,
                 flow: flow.filter(|f| !f.is_empty()),
                 encryption: None,
+                packet_encoding,
                 tls,
                 transport,
                 detour: get_str(obj, "detour"),
@@ -1407,15 +1434,13 @@ fn parse_outbound_tagged(
                     "vmess: unsupported security type {security}"
                 )));
             }
-            // protocol/vmess/outbound.go packet_encoding switch; the UDP
-            // data plane is not ported yet, so non-empty is unimplemented.
+            // protocol/vmess/outbound.go packet_encoding switch; vmess
+            // UDP relay itself is not ported yet (see core udp.rs).
             match get_str(obj, "packet_encoding").as_deref() {
                 None | Some("") => {}
-                Some("packetaddr" | "xudp") => {
-                    return Err(invalid(
-                        "vmess outbound: packet_encoding unimplemented (no UDP data plane)",
-                    ))
-                }
+                Some("packetaddr" | "xudp") => return Err(invalid(
+                    "vmess outbound: packet_encoding unimplemented (vmess UDP relay not ported)",
+                )),
                 Some(pe) => return Err(invalid(format!("unknown packet encoding: {pe}"))),
             }
             let alter_id = obj.get("alter_id").and_then(Value::as_i64).unwrap_or(0);
@@ -1837,7 +1862,14 @@ fn parse_outbound_tagged(
         }
         other => return Err(invalid(format!("unimplemented outbound type: {other}"))),
     };
-    Ok(Outbound { tag, kind })
+    // DialerOptions.network (option/outbound.go): tcp/udp/icmp list.
+    let network = get_str_list(obj, "network");
+    for n in &network {
+        if !["tcp", "udp", "icmp"].contains(&n.as_str()) {
+            return Err(invalid(format!("unknown network: {n}")));
+        }
+    }
+    Ok(Outbound { tag, kind, network })
 }
 
 /// QUICOptions fields (option/http.go) flattened into QUIC outbounds.
@@ -1964,10 +1996,6 @@ fn collect_unimpl(obj: &Map<String, Value>, what: &str, extra: &[&str]) -> Resul
         == Some(true)
     {
         bad.push("multiplex");
-    }
-    let network = get_str_list(obj, "network");
-    if !network.is_empty() && !network.iter().any(|n| n == "tcp") {
-        bad.push("network(udp-only)");
     }
     if bad.is_empty() {
         Ok(())
@@ -3487,6 +3515,7 @@ fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     detour: None,
                     domain_resolver: None,
                 },
+                network: Vec::new(),
             })
         }
         "trojan" => {
@@ -3502,6 +3531,7 @@ fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     detour: None,
                     domain_resolver: None,
                 },
+                network: Vec::new(),
             })
         }
         "vless" => {
@@ -3523,11 +3553,13 @@ fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     uuid: link.userinfo.clone(),
                     flow: flow.filter(|f| !f.is_empty()),
                     encryption: None,
+                    packet_encoding: None,
                     tls: link.tls(false),
                     transport: link.transport()?,
                     detour: None,
                     domain_resolver: None,
                 },
+                network: Vec::new(),
             })
         }
         "vmess" => {
@@ -3587,6 +3619,7 @@ fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     detour: None,
                     domain_resolver: None,
                 },
+                network: Vec::new(),
             })
         }
         "hysteria2" | "hy2" => {
@@ -3615,6 +3648,7 @@ fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     detour: None,
                     domain_resolver: None,
                 },
+                network: Vec::new(),
             })
         }
         "tuic" => {
@@ -3664,6 +3698,7 @@ fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     detour: None,
                     domain_resolver: None,
                 },
+                network: Vec::new(),
             })
         }
         "anytls" => {
@@ -3688,6 +3723,7 @@ fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     detour: None,
                     domain_resolver: None,
                 },
+                network: Vec::new(),
             })
         }
         other => Err(invalid(format!("unsupported scheme: {other}"))),

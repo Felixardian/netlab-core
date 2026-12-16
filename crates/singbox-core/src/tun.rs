@@ -41,10 +41,12 @@
 //!   creation (Android VpnService / desktop TUN fd) and hands us a
 //!   packet channel via [`TunPlatform`] or [`Engine::start_tun`];
 //!   `interface_name` is passed to the platform, informational here.
-//! - No UDP data plane yet (engine-wide): non-DNS UDP packets are
-//!   dropped and counted in [`TunStats::udp_dropped`], not NATed.
-//!   udp_mapping/udp_filtering non-default values and udp_nat_max
-//!   therefore error at start; udp_timeout is modeled only.
+//! - Non-DNS UDP is NATed through the engine UDP session table
+//!   (sing-tun udp_nat.go mapping/filtering semantics,
+//!   udp_nat_max cap, udp_timeout default 5m); see `udp.rs` for
+//!   deviations (no egress-interface classify, no domain
+//!   unmapping). Unparseable UDP is dropped and counted in
+//!   [`TunStats::udp_dropped`].
 //! - ICMP echo is answered locally by the stack instead of being
 //!   forwarded to the destination through a ping socket
 //!   (sing-tun `ping/destination.go`); it proves stack reachability,
@@ -143,6 +145,8 @@ pub struct TunStats {
     pub tcp_flows: u64,
     pub tcp_rejected: u64,
     pub udp_dropped: u64,
+    pub udp_forwarded: u64,
+    pub udp_rejected: u64,
     pub udp_dns_hijacked: u64,
     pub icmp_echo_requests: u64,
     pub fragments_dropped: u64,
@@ -155,6 +159,8 @@ struct StatsInner {
     tcp_flows: AtomicU64,
     tcp_rejected: AtomicU64,
     udp_dropped: AtomicU64,
+    udp_forwarded: AtomicU64,
+    udp_rejected: AtomicU64,
     udp_dns_hijacked: AtomicU64,
     icmp_echo_requests: AtomicU64,
     fragments_dropped: AtomicU64,
@@ -168,6 +174,8 @@ impl StatsInner {
             tcp_flows: self.tcp_flows.load(Ordering::Relaxed),
             tcp_rejected: self.tcp_rejected.load(Ordering::Relaxed),
             udp_dropped: self.udp_dropped.load(Ordering::Relaxed),
+            udp_forwarded: self.udp_forwarded.load(Ordering::Relaxed),
+            udp_rejected: self.udp_rejected.load(Ordering::Relaxed),
             udp_dns_hijacked: self.udp_dns_hijacked.load(Ordering::Relaxed),
             icmp_echo_requests: self.icmp_echo_requests.load(Ordering::Relaxed),
             fragments_dropped: self.fragments_dropped.load(Ordering::Relaxed),
@@ -275,21 +283,6 @@ fn unimplemented_platform_fields(options: &TunOptions) -> Vec<String> {
         "platform.http_proxy",
     );
     push(options.dns_mode == "native", "dns_mode=native");
-    push(
-        matches!(
-            options.udp_mapping.as_str(),
-            "address_dependent" | "address_and_port_dependent"
-        ),
-        "udp_mapping (no UDP NAT yet)",
-    );
-    push(
-        matches!(
-            options.udp_filtering.as_str(),
-            "address_dependent" | "address_and_port_dependent"
-        ),
-        "udp_filtering (no UDP NAT yet)",
-    );
-    push(options.udp_nat_max != 0, "udp_nat_max (no UDP NAT yet)");
     out
 }
 
@@ -698,6 +691,16 @@ async fn run_stack(
         }
     }
     let hijack_addrs = dns_hijack_addresses(&options);
+    // option/tun.go: udp_timeout default 5m (constant.UDPTimeout),
+    // udp_mapping/udp_filtering default endpoint_independent.
+    let udp_timeout = options
+        .udp_timeout
+        .as_deref()
+        .and_then(singbox_config::parse_duration)
+        .unwrap_or(crate::udp::UDP_TIMEOUT);
+    let udp_mapping = crate::udp::NatBehavior::parse(&options.udp_mapping);
+    let udp_filtering = crate::udp::NatBehavior::parse(&options.udp_filtering);
+    let udp_nat_max = options.udp_nat_max;
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows: HashMap<SocketHandle, Flow> = HashMap::new();
     let (flow_tx, mut flow_rx) = mpsc::channel::<FlowMsg>(1024);
@@ -786,6 +789,7 @@ async fn run_stack(
                 stats.packets_in.fetch_add(1, Ordering::Relaxed); handle_packet(
                     &engine, &tag, packet, &hijack_addrs, &mut device,
                     &mut sockets, &mut flows, &flow_tx, &host_tx, &stats,
+                    udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
                 ).await;
             }
             msg = flow_rx.recv() => {
@@ -826,6 +830,10 @@ async fn handle_packet(
     flow_tx: &mpsc::Sender<FlowMsg>,
     host_tx: &mpsc::Sender<Vec<u8>>,
     stats: &Arc<StatsInner>,
+    udp_timeout: std::time::Duration,
+    udp_mapping: crate::udp::NatBehavior,
+    udp_filtering: crate::udp::NatBehavior,
+    udp_nat_max: u32,
 ) {
     let Some(parsed) = parse_ip(&packet) else {
         return;
@@ -929,8 +937,45 @@ async fn handle_packet(
                     }
                 }
             } else {
-                // No UDP data plane yet: drop explicitly, counted.
-                stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
+                // NAT through the engine UDP session table
+                // (sing-tun udp_nat.go + routePacketConnection).
+                // Spawned so session creation does not stall the
+                // stack loop; the session table serializes
+                // first-packet creation per session key.
+                let engine = engine.clone();
+                let tag = tag.to_string();
+                let host_tx = host_tx.clone();
+                let stats = stats.clone();
+                let src = (parsed.src, src_port);
+                let dst = crate::udp::UdpAddr::new(parsed.dst.to_string(), dst_port);
+                let payload = dns_payload.to_vec();
+                tokio::spawn(async move {
+                    let reply_tx = host_tx.clone();
+                    let result = engine
+                        .udp_forward(
+                            &tag,
+                            src,
+                            &dst,
+                            &payload,
+                            udp_timeout,
+                            udp_mapping,
+                            udp_filtering,
+                            udp_nat_max,
+                            move || crate::udp::ReplySink::Tun {
+                                host_tx: reply_tx,
+                                client: src,
+                            },
+                        )
+                        .await;
+                    match result {
+                        Ok(()) => {
+                            stats.udp_forwarded.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            stats.udp_rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
             }
         }
         PROTO_ICMPV4 | PROTO_ICMPV6 => {
@@ -962,7 +1007,7 @@ fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn build_udp_packet(
+pub(crate) fn build_udp_packet(
     src: IpAddr,
     src_port: u16,
     dst: IpAddr,

@@ -463,7 +463,7 @@ fn hex_encode(data: &[u8]) -> String {
 
 // ---- Shadowsocks AEAD (shadowaead) ----
 
-enum Cipher {
+pub enum Cipher {
     Aes128(aes_gcm::Aes128Gcm),
     Aes192(aes_gcm::AesGcm<aes_gcm::aes::Aes192, aes_gcm::aead::consts::U12>),
     Aes256(aes_gcm::Aes256Gcm),
@@ -714,6 +714,87 @@ fn aes_block_encrypt(key: &[u8], block: &mut [u8; 16]) {
     }
 }
 
+pub fn aes_block_encrypt_pub(key: &[u8], block: &mut [u8; 16]) {
+    aes_block_encrypt(key, block)
+}
+
+pub fn aes_block_decrypt_pub(key: &[u8], block: &mut [u8; 16]) {
+    use aes::cipher::{BlockDecrypt, KeyInit as _};
+    match key.len() {
+        16 => aes::Aes128::new(key.into()).decrypt_block(block.into()),
+        _ => aes::Aes256::new(key.into()).decrypt_block(block.into()),
+    }
+}
+
+/// AEAD seal/open helpers for the UDP codecs in `udp.rs`.
+pub fn cipher_encrypt(cipher: &Cipher, nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    cipher.encrypt(nonce, plaintext)
+}
+
+pub fn cipher_decrypt(
+    cipher: &Cipher,
+    nonce: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    cipher.decrypt(nonce, ciphertext)
+}
+
+pub fn ss2022_cipher_pub(method: &str, key: &[u8]) -> Cipher {
+    ss2022_cipher(method, key)
+}
+
+/// XChaCha20-Poly1305 with the raw PSK (shadowaead_2022 udpCipher).
+pub fn ss2022_xchacha(psk: &[u8]) -> Cipher {
+    Cipher::XChaCha(chacha20poly1305::XChaCha20Poly1305::new(psk.into()))
+}
+
+/// Session subkey (shadowaead_2022 SessionKey).
+pub fn ss2022_session_key(psk: &[u8], salt: &[u8], key_len: usize) -> Vec<u8> {
+    let mut material = psk.to_vec();
+    material.extend_from_slice(salt);
+    blake3_derive("shadowsocks 2022 session subkey", &material, key_len)
+}
+
+/// PSK list parsing/validation shared by TCP and UDP
+/// (shadowaead_2022 NewWithPassword/New): returns
+/// (key_len, psk_list, psk_hash for identity headers).
+#[allow(clippy::type_complexity)]
+pub fn ss2022_psk_list(
+    method: &str,
+    password: &str,
+) -> Result<(usize, Vec<Vec<u8>>, Vec<[u8; 16]>), CoreError> {
+    if password.is_empty() {
+        return Err(msg("shadowsocks 2022: missing psk"));
+    }
+    let key_len = if method == "2022-blake3-aes-128-gcm" {
+        16
+    } else {
+        32
+    };
+    let mut psk_list: Vec<Vec<u8>> = Vec::new();
+    for part in password.split(':') {
+        psk_list.push(base64_decode_std(part)?);
+    }
+    if method == "2022-blake3-chacha20-poly1305" && psk_list.len() > 1 {
+        return Err(msg(
+            "shadowsocks 2022: chacha20-poly1305 does not support multiple psks",
+        ));
+    }
+    for psk in psk_list.iter_mut() {
+        if psk.len() < key_len {
+            return Err(msg("shadowsocks 2022: bad key (psk too short)"));
+        } else if psk.len() > key_len {
+            use sha2::Digest;
+            *psk = sha2::Sha256::digest(&*psk)[..key_len].to_vec();
+        }
+    }
+    let psk_hash: Vec<[u8; 16]> = psk_list[1..]
+        .iter()
+        .map(|psk| blake3::hash(psk).as_bytes()[..16].try_into().unwrap())
+        .collect();
+    Ok((key_len, psk_list, psk_hash))
+}
+
 fn ss_chunk_encrypt(cipher: &Cipher, counter: &mut u64, data: &[u8]) -> Vec<u8> {
     let mut out = cipher.encrypt(&nonce(*counter, 12), &(data.len() as u16).to_be_bytes());
     *counter += 1;
@@ -745,38 +826,7 @@ async fn shadowsocks2022_dial(
     password: &str,
     target: &Target,
 ) -> Result<BoxStream, CoreError> {
-    // NewWithPassword / New (shadowaead_2022/protocol.go).
-    if password.is_empty() {
-        return Err(msg("shadowsocks 2022: missing psk"));
-    }
-    let key_len = if method == "2022-blake3-aes-128-gcm" {
-        16
-    } else {
-        32
-    };
-    let mut psk_list: Vec<Vec<u8>> = Vec::new();
-    for part in password.split(':') {
-        psk_list.push(base64_decode_std(part)?);
-    }
-    if method == "2022-blake3-chacha20-poly1305" && psk_list.len() > 1 {
-        return Err(msg(
-            "shadowsocks 2022: chacha20-poly1305 does not support multiple psks",
-        ));
-    }
-    for psk in psk_list.iter_mut() {
-        if psk.len() < key_len {
-            return Err(msg("shadowsocks 2022: bad key (psk too short)"));
-        } else if psk.len() > key_len {
-            use sha2::Digest;
-            *psk = sha2::Sha256::digest(&*psk)[..key_len].to_vec();
-        }
-    }
-    // pskHash[i] for i>=1: blake3(psk)[:16].
-    let psk_hash: Vec<[u8; 16]> = psk_list[1..]
-        .iter()
-        .map(|psk| blake3::hash(psk).as_bytes()[..16].try_into().unwrap())
-        .collect();
-
+    let (key_len, psk_list, psk_hash) = ss2022_psk_list(method, password)?;
     let salt = random_bytes(key_len);
     let last_psk = psk_list.last().unwrap().clone();
     let session_key = move |salt: &[u8]| {
@@ -882,4 +932,66 @@ async fn shadowsocks2022_dial(
         let _ = app_wr.shutdown().await;
     });
     Ok(Box::pin(app))
+}
+
+// ---- Shadowsocks classic UDP (shadowaead clientPacketConn) ----
+
+pub fn ss_udp_supported(method: &str) -> bool {
+    ss_key_len(method).is_some()
+}
+
+/// Per-packet salt + AEAD(socksaddr || payload) with zero nonce.
+pub fn ss_udp_encode(
+    method: &str,
+    password: &str,
+    dst: &crate::udp::UdpAddr,
+    payload: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let key_len = ss_key_len(method)
+        .ok_or_else(|| msg(format!("shadowsocks method {method} unimplemented")))?;
+    let master = evp_bytes_to_key(password, key_len);
+    let salt = random_bytes(key_len);
+    let cipher = ss_cipher(method, &ss_subkey(&master, &salt, key_len));
+    let mut plain = socksaddr(&dst.host, dst.port);
+    plain.extend_from_slice(payload);
+    let mut out = salt;
+    out.extend_from_slice(&cipher.encrypt(&nonce(0, cipher.nonce_len()), &plain));
+    Ok(out)
+}
+
+pub fn ss_udp_decode(
+    method: &str,
+    password: &str,
+    packet: &[u8],
+) -> Result<(crate::udp::UdpAddr, Vec<u8>), CoreError> {
+    let key_len = ss_key_len(method)
+        .ok_or_else(|| msg(format!("shadowsocks method {method} unimplemented")))?;
+    if packet.len() < key_len {
+        return Err(msg("shadowsocks udp: packet too short"));
+    }
+    let master = evp_bytes_to_key(password, key_len);
+    let cipher = ss_cipher(method, &ss_subkey(&master, &packet[..key_len], key_len));
+    let plain = cipher.decrypt(&nonce(0, cipher.nonce_len()), &packet[key_len..])?;
+    let (dst, used) = crate::udp::parse_socksaddr(&plain)?;
+    Ok((dst, plain[used..].to_vec()))
+}
+
+/// VLESS packet request (sing-vmess vless/protocol.go
+/// WritePacketRequest): version, uuid, zero addons (flow addons
+/// are commented out upstream for packet requests), CommandUDP,
+/// vmess addrport. Payload length-prefixing is the caller's job.
+pub async fn vless_packet_request(
+    stream: &mut BoxStream,
+    uuid: &str,
+    host: &str,
+    port: u16,
+) -> Result<(), CoreError> {
+    let mut header = vec![0u8];
+    header.extend_from_slice(&parse_uuid_pub(uuid));
+    header.push(0); // addons length
+    header.push(0x02); // CommandUDP
+    header.extend_from_slice(&port.to_be_bytes());
+    header.extend_from_slice(&vmess_addr_pub(host));
+    stream.write_all(&header).await?;
+    Ok(())
 }

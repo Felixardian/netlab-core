@@ -11,8 +11,10 @@
 //! - Block outbound rejects dialing: `protocol/block/outbound.go`.
 //!
 //! DNS layer: see `dns.rs`. Provider injection (SBR extension): see
-//! `provider.rs`. TUN inbound: see `tun.rs`. Deviations (explicit,
-//! until ported): no UDP data plane, loadbalance is round-robin only.
+//! `provider.rs`. TUN inbound: see `tun.rs`. UDP data plane
+//! (packet connections, NAT/session table, SOCKS5 UDP ASSOCIATE):
+//! see `udp.rs`. Deviations (explicit, until ported): loadbalance
+//! is round-robin only.
 
 pub mod anytls;
 pub mod dns;
@@ -21,6 +23,7 @@ pub mod provider;
 pub mod quic;
 pub mod shadowtls;
 pub mod tun;
+pub mod udp;
 pub mod urltest;
 pub mod vmess;
 
@@ -31,7 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -53,7 +56,7 @@ fn msg(s: impl Into<String>) -> CoreError {
 pub struct Target {
     pub host: String,
     pub port: u16,
-    pub network: String, // "tcp" (udp not yet ported)
+    pub network: String, // "tcp" or "udp"
     pub inbound: String,
 }
 
@@ -71,6 +74,7 @@ pub struct Engine {
     pub(crate) providers_updating: Mutex<HashSet<String>>,
     pub(crate) providers_started: std::sync::atomic::AtomicBool,
     pub(crate) provider_load_error: Mutex<Option<String>>,
+    pub(crate) udp_sessions: Arc<udp::UdpSessions>,
 }
 
 pub enum RouteDecision {
@@ -95,6 +99,7 @@ impl Engine {
             providers_updating: Mutex::new(HashSet::new()),
             providers_started: std::sync::atomic::AtomicBool::new(false),
             provider_load_error: Mutex::new(None),
+            udp_sessions: Arc::new(udp::UdpSessions::new()),
         });
         // Inline providers hold their nodes from construction
         // (provider/local/lcoal.go NewProviderInline UpdateNodes).
@@ -120,6 +125,15 @@ impl Engine {
     }
 
     pub(crate) fn resolve_group(&self, tag: &str, depth: usize) -> Result<String, CoreError> {
+        self.resolve_group_network(tag, depth, "tcp")
+    }
+
+    pub(crate) fn resolve_group_network(
+        &self,
+        tag: &str,
+        depth: usize,
+        network: &str,
+    ) -> Result<String, CoreError> {
         if depth > 16 {
             return Err(msg("outbound group nesting too deep (cycle?)"));
         }
@@ -140,17 +154,17 @@ impl Engine {
                     .filter(|m| members.contains(m))
                     .or_else(|| default.clone().filter(|d| members.contains(d)))
                     .unwrap_or_else(|| members[0].clone());
-                self.resolve_group(&picked, depth + 1)
+                self.resolve_group_network(&picked, depth + 1, network)
             }
             OutboundKind::UrlTest { .. } => {
                 let members = self.group_members(tag);
-                let picked = self.urltest_pick(tag, &members);
-                self.resolve_group(&picked, depth + 1)
+                let picked = self.urltest_pick_network(tag, &members, network);
+                self.resolve_group_network(&picked, depth + 1, network)
             }
             OutboundKind::LoadBalance { .. } => {
                 let members = self.group_members(tag);
                 let i = self.rr.fetch_add(1, Ordering::Relaxed) % members.len();
-                self.resolve_group(&members[i], depth + 1)
+                self.resolve_group_network(&members[i], depth + 1, network)
             }
             _ => Ok(tag.to_string()),
         }
@@ -167,7 +181,7 @@ impl Engine {
                 // DNS router.
                 RuleAction::HijackDns => return Ok(RouteDecision::HijackDns),
                 RuleAction::Route { outbound } => {
-                    let leaf = self.resolve_group(outbound, 0)?;
+                    let leaf = self.resolve_group_network(outbound, 0, &target.network)?;
                     // SBR `pass` extension: continue to next rule.
                     if matches!(self.kind_clone(&leaf), Some(OutboundKind::Pass)) {
                         continue;
@@ -183,7 +197,11 @@ impl Engine {
             .clone()
             .or_else(|| self.options.outbounds.first().map(|o| o.tag.clone()))
             .ok_or_else(|| msg("no outbound available"))?;
-        Ok(RouteDecision::Outbound(self.resolve_group(&final_tag, 0)?))
+        Ok(RouteDecision::Outbound(self.resolve_group_network(
+            &final_tag,
+            0,
+            &target.network,
+        )?))
     }
 
     /// Outbound kind by tag: static config, provider-injected nodes,
@@ -202,6 +220,43 @@ impl Engine {
             });
         }
         None
+    }
+
+    /// DialerOptions.network restriction for a leaf tag (empty =
+    /// unrestricted).
+    pub(crate) fn outbound_network(&self, tag: &str) -> Vec<String> {
+        if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
+            return outbound.network.clone();
+        }
+        if let Some(outbound) = self.dynamic.lock().unwrap().get(tag) {
+            return outbound.network.clone();
+        }
+        Vec::new()
+    }
+
+    /// Whether a group member supports a network (urltest
+    /// Select(network) member filter; adapter Network lists).
+    pub(crate) fn member_supports_network(&self, tag: &str, network: &str) -> bool {
+        let restriction = self.outbound_network(tag);
+        if !restriction.is_empty() {
+            return restriction.iter().any(|n| n == network);
+        }
+        match self.kind_clone(tag) {
+            // protocol/shadowtls/outbound.go: TCP only upstream.
+            Some(OutboundKind::ShadowTls { .. }) => network == "tcp",
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    fn check_network(&self, tag: &str, network: &str) -> Result<(), CoreError> {
+        if self.member_supports_network(tag, network) {
+            Ok(())
+        } else {
+            Err(msg(format!(
+                "outbound {tag} does not support network {network}"
+            )))
+        }
     }
 
     /// Dial `target` through the routed outbound. `via` forces a leaf tag
@@ -237,6 +292,17 @@ impl Engine {
     ) -> Result<BoxStream, CoreError> {
         if depth > 16 {
             return Err(msg("detour chain too deep (cycle?)"));
+        }
+        // Groups resolve to a leaf below; restriction applies to leaves.
+        if !matches!(
+            self.kind_clone(tag),
+            Some(
+                OutboundKind::Selector { .. }
+                    | OutboundKind::UrlTest { .. }
+                    | OutboundKind::LoadBalance { .. }
+            )
+        ) {
+            self.check_network(tag, "tcp")?;
         }
         match self.kind_clone(tag) {
             Some(OutboundKind::Direct {
@@ -544,6 +610,8 @@ impl Engine {
                         uuid: &uuid,
                         password: &password,
                         congestion_control: &congestion_control,
+                        udp_relay_mode: "",
+                        udp_over_stream: false,
                         zero_rtt_handshake,
                         heartbeat: heartbeat.as_deref(),
                         tls,
@@ -613,6 +681,472 @@ impl Engine {
         Err(last_err)
     }
 
+    /// Open a routed UDP packet connection to `target`
+    /// (route/route.go routePacketConnection + outbound
+    /// ListenPacket). Reject/hijack-dns route actions error here;
+    /// inbounds handle hijack-dns themselves.
+    pub async fn listen_packet(
+        self: &Arc<Self>,
+        target: &Target,
+    ) -> Result<udp::PacketConn, CoreError> {
+        self.urltest_touch();
+        let mut owned;
+        let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
+            match self.dns_state.fakeip_reverse(ip) {
+                Some(domain) => {
+                    owned = target.clone();
+                    owned.host = domain;
+                    owned.network = "udp".into();
+                    &owned
+                }
+                None => target,
+            }
+        } else {
+            target
+        };
+        let mut udp_target = target.clone();
+        udp_target.network = "udp".into();
+        match self.route(&udp_target)? {
+            RouteDecision::Outbound(leaf) => {
+                let dst = udp::UdpAddr::new(udp_target.host.clone(), udp_target.port);
+                self.listen_packet_leaf(&leaf, &dst, &udp_target.inbound, 0)
+                    .await
+            }
+            RouteDecision::Reject => Err(msg("rejected by route rule")),
+            RouteDecision::HijackDns => Err(msg("hijack-dns handled at inbound")),
+        }
+    }
+
+    /// Forward one client UDP packet through the NAT/session table
+    /// (tun/socks inbounds). Route evaluation happens once per
+    /// session, on its first destination.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn udp_forward(
+        self: &Arc<Self>,
+        inbound: &str,
+        src: (IpAddr, u16),
+        dst: &udp::UdpAddr,
+        payload: &[u8],
+        timeout: std::time::Duration,
+        mapping: udp::NatBehavior,
+        filtering: udp::NatBehavior,
+        nat_max: u32,
+        reply: impl FnOnce() -> udp::ReplySink,
+    ) -> Result<(), CoreError> {
+        self.urltest_touch();
+        // route/splice.go packetTimeout: protocol timeout caps the
+        // inbound session timeout.
+        let timeout = match udp::protocol_timeout(dst.port) {
+            Some(protocol) => timeout.min(protocol),
+            None => timeout,
+        };
+        let engine = self.clone();
+        let inbound_owned = inbound.to_string();
+        let dst_owned = dst.clone();
+        self.udp_sessions
+            .forward(
+                inbound,
+                src,
+                dst,
+                payload,
+                timeout,
+                mapping,
+                filtering,
+                nat_max,
+                reply,
+                || async move {
+                    let target = Target {
+                        host: dst_owned.host.clone(),
+                        port: dst_owned.port,
+                        network: "udp".into(),
+                        inbound: inbound_owned,
+                    };
+                    engine.listen_packet(&target).await
+                },
+            )
+            .await
+    }
+
+    pub fn udp_session_count(&self) -> usize {
+        self.udp_sessions.count()
+    }
+
+    /// Datagram transport to a proxy server: through the detour
+    /// outbound's packet connection, else a connected UDP socket
+    /// to the resolved server address.
+    async fn datagram_transport(
+        self: &Arc<Self>,
+        server: &str,
+        server_port: u16,
+        detour: Option<&str>,
+        domain_resolver: Option<&singbox_config::DomainResolver>,
+        inbound: &str,
+        depth: usize,
+    ) -> Result<udp::DatagramTransport, CoreError> {
+        if let Some(detour) = detour {
+            let leaf = self.resolve_group_network(detour, 0, "udp")?;
+            let server_addr = udp::UdpAddr::new(server.to_string(), server_port);
+            let conn =
+                Box::pin(self.listen_packet_leaf(&leaf, &server_addr, inbound, depth + 1)).await?;
+            return Ok(udp::DatagramTransport::Packet(Box::new(conn), server_addr));
+        }
+        let resolver = domain_resolver.or(self.options.route.default_domain_resolver.as_ref());
+        let ips = self
+            .resolve_domain(
+                server,
+                resolver.map(|r| r.server.as_str()),
+                resolver.and_then(|r| r.strategy.as_deref()),
+                inbound,
+                false,
+            )
+            .await?;
+        let mut last_err = msg("server did not resolve");
+        for ip in ips {
+            let local: std::net::SocketAddr = if ip.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
+            match UdpSocket::bind(local).await {
+                Ok(socket) => match socket.connect((ip, server_port)).await {
+                    Ok(()) => return Ok(udp::DatagramTransport::Socket(Arc::new(socket))),
+                    Err(e) => last_err = e.into(),
+                },
+                Err(e) => last_err = e.into(),
+            }
+        }
+        Err(last_err)
+    }
+
+    pub(crate) async fn listen_packet_leaf(
+        self: &Arc<Self>,
+        tag: &str,
+        dst: &udp::UdpAddr,
+        inbound: &str,
+        depth: usize,
+    ) -> Result<udp::PacketConn, CoreError> {
+        if depth > 16 {
+            return Err(msg("detour chain too deep (cycle?)"));
+        }
+        if !matches!(
+            self.kind_clone(tag),
+            Some(
+                OutboundKind::Selector { .. }
+                    | OutboundKind::UrlTest { .. }
+                    | OutboundKind::LoadBalance { .. }
+            )
+        ) {
+            self.check_network(tag, "udp")?;
+        }
+        match self.kind_clone(tag) {
+            Some(OutboundKind::Direct {
+                detour,
+                domain_resolver,
+            }) => {
+                if let Some(detour) = detour {
+                    let leaf = self.resolve_group_network(&detour, 0, "udp")?;
+                    return Box::pin(self.listen_packet_leaf(&leaf, dst, inbound, depth + 1)).await;
+                }
+                // protocol/direct/outbound.go ListenPacket: bind an
+                // unconnected UDP socket (endpoint-independent
+                // replies from any peer reach the NAT filter).
+                let resolver = domain_resolver.as_ref().or(self
+                    .options
+                    .route
+                    .default_domain_resolver
+                    .as_ref());
+                let ips = self
+                    .resolve_domain(
+                        &dst.host,
+                        resolver.map(|r| r.server.as_str()),
+                        resolver.and_then(|r| r.strategy.as_deref()),
+                        inbound,
+                        false,
+                    )
+                    .await?;
+                let v6 = ips.first().is_some_and(|ip| ip.is_ipv6());
+                let local: std::net::SocketAddr = if v6 {
+                    "[::]:0".parse().unwrap()
+                } else {
+                    "0.0.0.0:0".parse().unwrap()
+                };
+                let socket = UdpSocket::bind(local).await?;
+                Ok(udp::PacketConn::Direct(Box::new(udp::DirectPacket {
+                    socket: Arc::new(socket),
+                    engine: self.clone(),
+                    inbound: inbound.to_string(),
+                    resolver: domain_resolver,
+                })))
+            }
+            Some(OutboundKind::Block) => Err(msg("blocked by block outbound")),
+            Some(OutboundKind::Pass) => Err(msg("pass outbound cannot dial")),
+            Some(OutboundKind::Socks {
+                server,
+                server_port,
+                username,
+                password,
+                detour,
+                domain_resolver,
+                ..
+            }) => {
+                // sing protocol/socks/client.go DialContext(udp):
+                // TCP control + UDP ASSOCIATE for the destination,
+                // then datagrams to the reply bind address
+                // (unspecified bind falls back to the server).
+                let target = Target {
+                    host: dst.host.clone(),
+                    port: dst.port,
+                    network: "udp".into(),
+                    inbound: inbound.to_string(),
+                };
+                let mut control = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        &target,
+                        depth,
+                    )
+                    .await?;
+                let bind = socks5_client_handshake_cmd(
+                    &mut control,
+                    username.as_deref(),
+                    password.as_deref(),
+                    &dst.host,
+                    dst.port,
+                    0x03,
+                )
+                .await?;
+                let relay = if bind.host == "0.0.0.0" || bind.host == "::" {
+                    udp::UdpAddr::new(server.clone(), bind.port)
+                } else {
+                    bind
+                };
+                let transport = self
+                    .datagram_transport(
+                        &relay.host,
+                        relay.port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        inbound,
+                        depth,
+                    )
+                    .await?;
+                Ok(udp::PacketConn::Socks {
+                    transport,
+                    _control: tokio::sync::Mutex::new(control),
+                })
+            }
+            Some(OutboundKind::Shadowsocks {
+                server,
+                server_port,
+                method,
+                password,
+                detour,
+                domain_resolver,
+            }) => {
+                let codec = udp::SsUdpCodec::new(&method, &password)?;
+                let transport = self
+                    .datagram_transport(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        inbound,
+                        depth,
+                    )
+                    .await?;
+                Ok(udp::PacketConn::Shadowsocks { transport, codec })
+            }
+            Some(OutboundKind::Vless {
+                server,
+                server_port,
+                uuid,
+                flow,
+                packet_encoding,
+                tls,
+                transport,
+                detour,
+                domain_resolver,
+                ..
+            }) => {
+                if flow.is_some() {
+                    return Err(msg(
+                        "vless outbound: flow xtls-rprx-vision UDP unimplemented (vision padding data plane not ported)",
+                    ));
+                }
+                let target = Target {
+                    host: dst.host.clone(),
+                    port: dst.port,
+                    network: "udp".into(),
+                    inbound: inbound.to_string(),
+                };
+                let stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        &target,
+                        depth,
+                    )
+                    .await?;
+                let mut stream =
+                    protocol::wrap_tls_transport(stream, tls.as_ref(), transport.as_ref(), &server)
+                        .await?;
+                // protocol/vless/outbound.go: absent = xudp.
+                match packet_encoding.as_deref() {
+                    None | Some("xudp") => {
+                        // DialEarlyXUDPPacketConn: request with
+                        // CommandMux (no destination), then XUDP
+                        // frames carry destinations.
+                        let mut header = vec![0u8];
+                        header.extend_from_slice(&protocol::parse_uuid_pub(&uuid));
+                        header.push(0); // addons length
+                        header.push(0x03); // CommandMux
+                        stream.write_all(&header).await?;
+                        let (read, write) = tokio::io::split(stream);
+                        Ok(udp::PacketConn::Xudp(Box::new(udp::XudpPacket {
+                            write: tokio::sync::Mutex::new(write),
+                            read: tokio::sync::Mutex::new(read),
+                            destination: dst.clone(),
+                            first: std::sync::atomic::AtomicBool::new(true),
+                        })))
+                    }
+                    Some("packetaddr") => {
+                        if !dst.is_ip() {
+                            return Err(msg("packetaddr: domain destination is not supported"));
+                        }
+                        // PacketConn to the packetaddr magic address.
+                        protocol::vless_packet_request(
+                            &mut stream,
+                            &uuid,
+                            "sp.packet-addr.v2fly.arpa",
+                            0,
+                        )
+                        .await?;
+                        let (read, write) = tokio::io::split(stream);
+                        let inner = udp::PacketConn::Vless(Box::new(udp::VlessPacket {
+                            write: tokio::sync::Mutex::new(write),
+                            read: tokio::sync::Mutex::new(udp::VlessRead {
+                                half: read,
+                                response_read: false,
+                            }),
+                            destination: dst.clone(),
+                        }));
+                        Ok(udp::PacketConn::PacketAddr {
+                            inner: Box::new(inner),
+                        })
+                    }
+                    Some("") => {
+                        protocol::vless_packet_request(&mut stream, &uuid, &dst.host, dst.port)
+                            .await?;
+                        let (read, write) = tokio::io::split(stream);
+                        Ok(udp::PacketConn::Vless(Box::new(udp::VlessPacket {
+                            write: tokio::sync::Mutex::new(write),
+                            read: tokio::sync::Mutex::new(udp::VlessRead {
+                                half: read,
+                                response_read: false,
+                            }),
+                            destination: dst.clone(),
+                        })))
+                    }
+                    Some(other) => Err(msg(format!("unknown packet encoding: {other}"))),
+                }
+            }
+            Some(OutboundKind::Hysteria2 {
+                server,
+                server_port,
+                up_mbps,
+                down_mbps,
+                obfs_password,
+                password,
+                tls,
+                quic: quic_options,
+                domain_resolver,
+                ..
+            }) => {
+                let cache = self.quic_cache(tag);
+                let tls = tls.as_ref().expect("config requires tls");
+                let session = quic::hysteria2_listen_packet(
+                    self,
+                    &cache,
+                    &quic::Hysteria2Params {
+                        server: &server,
+                        server_port,
+                        up_mbps,
+                        down_mbps,
+                        obfs_password: obfs_password.as_deref(),
+                        password: &password,
+                        tls,
+                        quic: &quic_options,
+                        domain_resolver: domain_resolver.as_ref(),
+                    },
+                    inbound,
+                )
+                .await?;
+                Ok(udp::PacketConn::Quic(session))
+            }
+            Some(OutboundKind::Tuic {
+                server,
+                server_port,
+                uuid,
+                password,
+                congestion_control,
+                udp_relay_mode,
+                udp_over_stream,
+                zero_rtt_handshake,
+                heartbeat,
+                tls,
+                quic: quic_options,
+                domain_resolver,
+                ..
+            }) => {
+                let cache = self.quic_cache(tag);
+                let tls = tls.as_ref().expect("config requires tls");
+                let session = quic::tuic_listen_packet(
+                    self,
+                    &cache,
+                    &quic::TuicParams {
+                        server: &server,
+                        server_port,
+                        uuid: &uuid,
+                        password: &password,
+                        congestion_control: &congestion_control,
+                        udp_relay_mode: &udp_relay_mode,
+                        udp_over_stream,
+                        zero_rtt_handshake,
+                        heartbeat: heartbeat.as_deref(),
+                        tls,
+                        quic: &quic_options,
+                        domain_resolver: domain_resolver.as_ref(),
+                    },
+                    inbound,
+                )
+                .await?;
+                Ok(udp::PacketConn::Quic(session))
+            }
+            Some(OutboundKind::Vmess { .. }) => Err(msg(
+                "vmess outbound: UDP relay unimplemented (packet_encoding/xudp not ported)",
+            )),
+            Some(OutboundKind::Trojan { .. }) => Err(msg(
+                "trojan outbound: UDP relay unimplemented (CommandUDP not ported)",
+            )),
+            Some(OutboundKind::AnyTls { .. }) => Err(msg(
+                "anytls outbound: UDP relay unimplemented (UoT not ported)",
+            )),
+            Some(OutboundKind::ShadowTls { .. }) => Err(msg(
+                "shadowtls outbound: UDP unsupported (TCP only upstream)",
+            )),
+            Some(_) => {
+                let leaf = self.resolve_group_network(tag, 0, "udp")?;
+                Box::pin(self.listen_packet_leaf(&leaf, dst, inbound, depth + 1)).await
+            }
+            None => Err(msg(format!("unknown outbound: {tag}"))),
+        }
+    }
+
     /// Start all mixed inbounds; returns bound addresses by tag.
     pub async fn start_inbounds(
         self: &Arc<Self>,
@@ -638,6 +1172,7 @@ impl Engine {
                 listen,
                 listen_port,
                 users,
+                udp_timeout,
             } = &inbound.kind
             else {
                 continue;
@@ -647,13 +1182,19 @@ impl Engine {
             let engine = self.clone();
             let tag = inbound.tag.clone();
             let users = users.clone();
+            // option/inbound.go UDPTimeoutCompat: default 5m
+            // (constant.UDPTimeout).
+            let udp_timeout = udp_timeout
+                .as_deref()
+                .and_then(singbox_config::parse_duration)
+                .unwrap_or(udp::UDP_TIMEOUT);
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let engine = engine.clone();
                     let tag = tag.clone();
                     let users = users.clone();
                     tokio::spawn(async move {
-                        let _ = handle_mixed(engine, stream, &tag, &users).await;
+                        let _ = handle_mixed(engine, stream, &tag, &users, udp_timeout).await;
                     });
                 }
             });
@@ -731,6 +1272,22 @@ async fn socks5_client_handshake(
     host: &str,
     port: u16,
 ) -> Result<(), CoreError> {
+    socks5_client_handshake_cmd(stream, username, password, host, port, 0x01)
+        .await
+        .map(|_| ())
+}
+
+/// SOCKS5 client request with command (0x01 CONNECT, 0x03 UDP
+/// ASSOCIATE); returns the reply bind address (sing
+/// protocol/socks/client.go, socks5/protocol.go ReadResponse).
+async fn socks5_client_handshake_cmd(
+    stream: &mut BoxStream,
+    username: Option<&str>,
+    password: Option<&str>,
+    host: &str,
+    port: u16,
+    command: u8,
+) -> Result<udp::UdpAddr, CoreError> {
     if username.is_some() {
         stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
     } else {
@@ -754,7 +1311,7 @@ async fn socks5_client_handshake(
             return Err(msg("socks5: auth failed"));
         }
     }
-    let mut req = vec![0x05, 0x01, 0x00];
+    let mut req = vec![0x05, command, 0x00];
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
         req.push(0x01);
         req.extend_from_slice(&ip.octets());
@@ -773,19 +1330,29 @@ async fn socks5_client_handshake(
     if head[1] != 0x00 {
         return Err(msg(format!("socks5: connect reply {}", head[1])));
     }
-    let skip = match head[3] {
-        0x01 => 4,
-        0x04 => 16,
+    let bind_host = match head[3] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            stream.read_exact(&mut ip).await?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            stream.read_exact(&mut ip).await?;
+            std::net::Ipv6Addr::from(ip).to_string()
+        }
         0x03 => {
             let mut len = [0u8; 1];
             stream.read_exact(&mut len).await?;
-            len[0] as usize
+            let mut name = vec![0u8; len[0] as usize];
+            stream.read_exact(&mut name).await?;
+            String::from_utf8_lossy(&name).into_owned()
         }
         _ => return Err(msg("socks5: bad address type in reply")),
     };
-    let mut rest = vec![0u8; skip + 2];
-    stream.read_exact(&mut rest).await?;
-    Ok(())
+    let mut bind_port = [0u8; 2];
+    stream.read_exact(&mut bind_port).await?;
+    Ok(udp::UdpAddr::new(bind_host, u16::from_be_bytes(bind_port)))
 }
 
 /// Mixed inbound: first byte 0x05 = SOCKS5, otherwise HTTP
@@ -795,11 +1362,12 @@ async fn handle_mixed(
     stream: TcpStream,
     inbound_tag: &str,
     users: &[singbox_config::User],
+    udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
     let mut first = [0u8; 1];
     stream.peek(&mut first).await?;
     if first[0] == 0x05 {
-        handle_socks5(engine, stream, inbound_tag, users).await
+        handle_socks5(engine, stream, inbound_tag, users, udp_timeout).await
     } else {
         handle_http(engine, stream, inbound_tag, users).await
     }
@@ -810,6 +1378,7 @@ async fn handle_socks5(
     mut stream: TcpStream,
     inbound_tag: &str,
     users: &[singbox_config::User],
+    udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await?;
@@ -844,12 +1413,13 @@ async fn handle_socks5(
     }
     let mut req = [0u8; 4];
     stream.read_exact(&mut req).await?;
-    if req[1] != 0x01 {
+    if req[1] != 0x01 && req[1] != 0x03 {
         stream
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await?;
-        return Err(msg("socks5 inbound: only CONNECT supported"));
+        return Err(msg("socks5 inbound: only CONNECT/UDP ASSOCIATE supported"));
     }
+    let command = req[1];
     let host = match req[3] {
         0x01 => {
             let mut ip = [0u8; 4];
@@ -872,6 +1442,13 @@ async fn handle_socks5(
     };
     let mut port = [0u8; 2];
     stream.read_exact(&mut port).await?;
+    if command == 0x03 {
+        // UDP ASSOCIATE (sing protocol/socks/handshake.go): listen
+        // on the TCP connection's local address, port 0, and relay
+        // until the control connection closes or the first packet
+        // misses the udp timeout.
+        return handle_socks5_udp_associate(engine, stream, inbound_tag, udp_timeout).await;
+    }
     let target = Target {
         host,
         port: u16::from_be_bytes(port),
@@ -899,6 +1476,120 @@ async fn handle_socks5(
             Err(e)
         }
     }
+}
+
+/// SOCKS5 UDP ASSOCIATE relay (sing protocol/socks/handshake.go
+/// serverHandleUDP + protocol/socks/packet.go datagram headers).
+/// The relay socket is bound on the TCP local address with an
+/// ephemeral port; only the first client's source is accepted;
+/// the association ends when the TCP control connection closes,
+/// or when no first packet arrives within `udp_timeout`.
+async fn handle_socks5_udp_associate(
+    engine: Arc<Engine>,
+    mut stream: TcpStream,
+    inbound_tag: &str,
+    udp_timeout: std::time::Duration,
+) -> Result<(), CoreError> {
+    let local = stream.local_addr()?;
+    let socket = Arc::new(UdpSocket::bind((local.ip(), 0)).await?);
+    let bound = socket.local_addr()?;
+    // Reply with the relay bind address (unspecified listen IPs
+    // are reported as-is; clients on the same host substitute the
+    // TCP peer address, as upstream does).
+    let mut reply = vec![0x05, 0x00, 0x00];
+    match bound.ip() {
+        IpAddr::V4(ip) => {
+            reply.push(0x01);
+            reply.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            reply.push(0x04);
+            reply.extend_from_slice(&ip.octets());
+        }
+    }
+    reply.extend_from_slice(&bound.port().to_be_bytes());
+    stream.write_all(&reply).await?;
+
+    let relay = {
+        let engine = engine.clone();
+        let socket = socket.clone();
+        let inbound_tag = inbound_tag.to_string();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            let mut client: Option<std::net::SocketAddr> = None;
+            loop {
+                let recv = socket.recv_from(&mut buf);
+                let (n, src) = if client.is_none() {
+                    match tokio::time::timeout(udp_timeout, recv).await {
+                        Ok(Ok(pair)) => pair,
+                        _ => return,
+                    }
+                } else {
+                    match recv.await {
+                        Ok(pair) => pair,
+                        Err(_) => return,
+                    }
+                };
+                match client {
+                    None => client = Some(src),
+                    Some(expected) if expected != src => continue,
+                    _ => {}
+                }
+                let Ok((dst, payload)) = udp::socks_udp_decode(&buf[..n]) else {
+                    continue;
+                };
+                let target = Target {
+                    host: dst.host.clone(),
+                    port: dst.port,
+                    network: "udp".into(),
+                    inbound: inbound_tag.clone(),
+                };
+                // hijack-dns over UDP: answer from the DNS layer.
+                if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
+                    if let Ok(query) = crate::dns::Message::decode(&payload) {
+                        if let Ok(response) = engine.dns_exchange(&query, &inbound_tag).await {
+                            let packet = udp::socks_udp_encode(&dst, &response.encode());
+                            let _ = socket.send_to(&packet, src).await;
+                        }
+                    }
+                    continue;
+                }
+                let sink_socket = socket.clone();
+                let result = engine
+                    .udp_forward(
+                        &inbound_tag,
+                        (src.ip(), src.port()),
+                        &dst,
+                        &payload,
+                        udp_timeout,
+                        udp::NatBehavior::EndpointIndependent,
+                        udp::NatBehavior::EndpointIndependent,
+                        0,
+                        move || udp::ReplySink::Socks {
+                            socket: sink_socket,
+                            client: src,
+                        },
+                    )
+                    .await;
+                if result.is_err() {
+                    // Rejected/failed session: end the association
+                    // so the client sees the failure instead of
+                    // hanging (route reject semantics).
+                    return;
+                }
+            }
+        })
+    };
+    // Hold until the control connection closes.
+    let mut sink = [0u8; 64];
+    loop {
+        match stream.read(&mut sink).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    relay.abort();
+    Ok(())
 }
 
 async fn handle_http(

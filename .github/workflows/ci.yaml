@@ -30,3 +30,7 @@ jobs:
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: cargo test -p singbox-core --test protocol4 -- --ignored
+      - name: Real UDP data plane (socks5 associate + tun NAT) test
+        env:
+          SINGBOX_RUST_UDP_TESTS: "1"
+        run: cargo test -p singbox-core --test udp -- --ignored

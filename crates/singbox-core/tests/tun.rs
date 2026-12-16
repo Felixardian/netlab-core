@@ -245,7 +245,7 @@ async fn tun_tcp_flow_via_memory_channel_to_direct_echo() {
 }
 
 #[tokio::test]
-async fn tun_udp_dns_hijack_and_udp_drop_and_icmp_echo() {
+async fn tun_udp_dns_hijack_and_udp_nat_and_icmp_echo() {
     let json = r#"{
       "dns": {
         "servers": [{"type": "hosts", "tag": "hosts",
@@ -288,7 +288,9 @@ async fn tun_udp_dns_hijack_and_udp_drop_and_icmp_echo() {
     let resp = singbox_core::dns::Message::decode(&reply[28..]).unwrap();
     assert_eq!(resp.answers[0].ip(), Some("127.0.0.1".parse().unwrap()));
 
-    // Non-DNS UDP: dropped and counted (no UDP data plane yet).
+    // Non-DNS UDP: NATed through the UDP session table to direct
+    // (send may fail where UDP egress is unavailable; either way
+    // it is forwarded/rejected, never silently dropped).
     let mut udp2 = Vec::new();
     udp2.extend_from_slice(&53001u16.to_be_bytes());
     udp2.extend_from_slice(&123u16.to_be_bytes());
@@ -316,11 +318,12 @@ async fn tun_udp_dns_hijack_and_udp_drop_and_icmp_echo() {
     assert_eq!(reply[9], 1, "expected ICMP reply");
     assert_eq!(reply[20], 0, "expected echo reply type 0");
 
-    // Give the stack a moment to count the dropped UDP packet.
+    // Give the stack a moment to count the NATed UDP packet.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let stats = handle.stats();
     assert_eq!(stats.udp_dns_hijacked, 1);
-    assert_eq!(stats.udp_dropped, 1);
+    assert_eq!(stats.udp_dropped, 0);
+    assert_eq!(stats.udp_forwarded + stats.udp_rejected, 1);
     assert_eq!(stats.icmp_echo_requests, 1);
     handle.shutdown().await;
 }
@@ -344,10 +347,11 @@ async fn tun_platform_fields_error_listed_at_start() {
         "strict_route",
         "stack=gvisor",
         "include_package",
-        "udp_mapping",
     ] {
         assert!(text.contains(needle), "missing {needle} in: {text}");
     }
+    // udp_mapping is implemented (NAT session table), not an error.
+    assert!(!text.contains("udp_mapping"), "{text}");
     // start_inbounds refuses tun without a platform channel.
     let err = engine.start_inbounds().await.err().unwrap();
     assert!(err.to_string().contains("platform packet channel"));

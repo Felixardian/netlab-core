@@ -10,8 +10,14 @@
 //!   `https://www.gstatic.com/generate_204`, HEAD request, no redirect
 //!   following, delay = whole probe in ms, timeout TCPTimeout (15s).
 //!
-//! Deviations (explicit): single selected outbound (no separate TCP/UDP
-//! selection; no UDP data plane yet), nested groups are probed through
+//! TCP and UDP selections are separate (protocol/group/urltest.go
+//! selectedOutboundTCP/selectedOutboundUDP, Select(network)
+//! filters members by network support and applies tolerance
+//! against the per-network current selection; the probe itself is
+//! the same TCP HEAD probe, history keyed by the member's real
+//! tag via selector.go RealTag).
+//!
+//! Deviations (explicit): nested groups are probed through
 //! their currently selected leaf instead of recursing into the nested
 //! group, multiplex warm-up probe not ported, probe start is not reset
 //! after handshake (NeedHandshakeForWrite), all-members-failed keeps the
@@ -34,7 +40,8 @@ pub struct UrlTestState {
     idle_timeout: Duration,
     #[allow(dead_code)] // modeled; see module deviations
     interrupt_exist_connections: bool,
-    selected: Mutex<Option<String>>,
+    selected_tcp: Mutex<Option<String>>,
+    selected_udp: Mutex<Option<String>>,
     latencies: Mutex<HashMap<String, u16>>,
     last_active: Mutex<Instant>,
     checking: AtomicBool,
@@ -69,7 +76,8 @@ impl UrlTestState {
             tolerance: tolerance.filter(|t| *t != 0).unwrap_or(50),
             idle_timeout: dur(idle_timeout, 1800),
             interrupt_exist_connections: *interrupt_exist_connections,
-            selected: Mutex::new(None),
+            selected_tcp: Mutex::new(None),
+            selected_udp: Mutex::new(None),
             latencies: Mutex::new(HashMap::new()),
             last_active: Mutex::new(Instant::now()),
             checking: AtomicBool::new(false),
@@ -89,11 +97,29 @@ impl Engine {
             .collect()
     }
 
-    pub(crate) fn urltest_pick(&self, tag: &str, members: &[String]) -> String {
-        self.urltest
-            .get(tag)
-            .and_then(|s| s.selected.lock().unwrap().clone())
+    /// Select(network): per-network selection, falling back to the
+    /// first member supporting the network.
+    pub(crate) fn urltest_pick_network(
+        &self,
+        tag: &str,
+        members: &[String],
+        network: &str,
+    ) -> String {
+        let selected = self.urltest.get(tag).and_then(|s| {
+            if network == "udp" {
+                s.selected_udp.lock().unwrap().clone()
+            } else {
+                s.selected_tcp.lock().unwrap().clone()
+            }
+        });
+        selected
             .filter(|m| members.contains(m))
+            .or_else(|| {
+                members
+                    .iter()
+                    .find(|m| self.member_supports_network(m, network))
+                    .cloned()
+            })
             .unwrap_or_else(|| members[0].clone())
     }
 
@@ -156,7 +182,13 @@ impl Engine {
     pub fn urltest_selected(&self, group: &str) -> Option<String> {
         self.urltest
             .get(group)
-            .and_then(|s| s.selected.lock().unwrap().clone())
+            .and_then(|s| s.selected_tcp.lock().unwrap().clone())
+    }
+
+    pub fn urltest_selected_udp(&self, group: &str) -> Option<String> {
+        self.urltest
+            .get(group)
+            .and_then(|s| s.selected_udp.lock().unwrap().clone())
     }
 
     async fn urltest_run(
@@ -212,31 +244,49 @@ impl Engine {
                 }
             }
         }
-        // Select: current selection is the baseline; a candidate wins
-        // only if baseline_delay > candidate_delay + tolerance.
-        let mut selected = state.selected.lock().unwrap();
-        let current = selected.clone().filter(|m| members.contains(m));
-        let mut best: Option<(String, u16)> = current
-            .as_ref()
-            .and_then(|m| latencies.get(m).map(|d| (m.clone(), *d)));
-        for member in &members {
-            let Some(delay) = latencies.get(member) else {
-                continue;
+        // Select(network) for TCP and UDP separately: the
+        // per-network current selection is the baseline; a
+        // candidate supporting the network wins only if
+        // baseline_delay > candidate_delay + tolerance.
+        for network in ["tcp", "udp"] {
+            let selected_mutex = if network == "udp" {
+                &state.selected_udp
+            } else {
+                &state.selected_tcp
             };
-            let wins = match &best {
-                None => true,
-                Some((_, best_delay)) => *best_delay > delay.saturating_add(state.tolerance),
-            };
-            if wins {
-                best = Some((member.clone(), *delay));
+            let mut selected = selected_mutex.lock().unwrap();
+            let current = selected.clone().filter(|m| members.contains(m));
+            let mut best: Option<(String, u16)> = current
+                .as_ref()
+                .and_then(|m| latencies.get(m).map(|d| (m.clone(), *d)));
+            for member in &members {
+                if !self.member_supports_network(member, network) {
+                    continue;
+                }
+                let Some(delay) = latencies.get(member) else {
+                    continue;
+                };
+                let wins = match &best {
+                    None => true,
+                    Some((_, best_delay)) => *best_delay > delay.saturating_add(state.tolerance),
+                };
+                if wins {
+                    best = Some((member.clone(), *delay));
+                }
             }
+            *selected = match best {
+                Some((member, _)) => Some(member),
+                // All failed: keep previous selection (deviation,
+                // see module docs), else first member supporting
+                // the network.
+                None => current.or_else(|| {
+                    members
+                        .iter()
+                        .find(|m| self.member_supports_network(m, network))
+                        .cloned()
+                }),
+            };
         }
-        *selected = match best {
-            Some((member, _)) => Some(member),
-            // All failed: keep previous selection (deviation, see module
-            // docs), else first member.
-            None => current.or_else(|| members.first().cloned()),
-        };
         Ok(latencies.clone())
     }
 
