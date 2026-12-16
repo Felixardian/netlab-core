@@ -17,19 +17,32 @@
 //! the same TCP HEAD probe, history keyed by the member's real
 //! tag via selector.go RealTag).
 //!
+//! SBR extensions: `fallback` (option/group.go
+//! URLTestFallbackOptions, protocol/group/urltest.go Select fallback
+//! branch) and the loadbalance group (option/group.go
+//! LoadBalanceOutboundOptions, protocol/group/loadbalance.go:
+//! health-check url/interval/idle_timeout/ttl, round-robin over
+//! alive members, nextFallback rotation when none is alive;
+//! consistent-hashing/sticky-sessions error at config parse, they
+//! need the dial destination key).
+//!
+//! interrupt_exist_connections (selector.go SelectOutbound,
+//! urltest.go performUpdateCheck, common/interrupt): switching a
+//! selector/urltest selection interrupts existing connections of
+//! that group — internal connections always, external (routed
+//! inbound) connections only when the flag is set. See lib.rs
+//! group connection tracking.
+//!
 //! Deviations (explicit): nested groups are probed through
 //! their currently selected leaf instead of recursing into the nested
 //! group, multiplex warm-up probe not ported, probe start is not reset
-//! after handshake (NeedHandshakeForWrite), all-members-failed keeps the
-//! previous selection (official falls back to first member),
-//! interrupt_exist_connections is modeled only (connections are not
-//! tracked per outbound yet, so switching does not interrupt them).
+//! after handshake (NeedHandshakeForWrite).
 
 use crate::Engine;
 use common::{msg, split_host_port, CoreError, Target};
 use option::{parse_duration, OutboundKind, TlsOptions};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,8 +52,9 @@ pub struct UrlTestState {
     interval: Duration,
     tolerance: u16,
     idle_timeout: Duration,
-    #[allow(dead_code)] // modeled; see module deviations
     interrupt_exist_connections: bool,
+    fallback_enabled: bool,
+    fallback_max_delay_ms: i64,
     selected_tcp: Mutex<Option<String>>,
     selected_udp: Mutex<Option<String>>,
     latencies: Mutex<HashMap<String, u16>>,
@@ -57,6 +71,8 @@ impl UrlTestState {
             tolerance,
             idle_timeout,
             interrupt_exist_connections,
+            fallback_enabled,
+            fallback_max_delay,
             ..
         } = kind
         else {
@@ -77,6 +93,17 @@ impl UrlTestState {
             tolerance: tolerance.filter(|t| *t != 0).unwrap_or(50),
             idle_timeout: dur(idle_timeout, 1800),
             interrupt_exist_connections: *interrupt_exist_connections,
+            fallback_enabled: *fallback_enabled,
+            // NewURLTest: max_delay only read when fallback enabled.
+            fallback_max_delay_ms: if *fallback_enabled {
+                fallback_max_delay
+                    .as_deref()
+                    .and_then(parse_duration)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0)
+            } else {
+                0
+            },
             selected_tcp: Mutex::new(None),
             selected_udp: Mutex::new(None),
             latencies: Mutex::new(HashMap::new()),
@@ -98,29 +125,41 @@ impl Engine {
             .collect()
     }
 
-    /// Select(network): per-network selection, falling back to the
-    /// first member supporting the network.
+    /// Select(network): stored per-network selection when valid,
+    /// else recomputed from history (urltest_select with no current
+    /// selection), else the first member supporting the network.
     pub(crate) fn urltest_pick_network(
         &self,
         tag: &str,
         members: &[String],
         network: &str,
     ) -> String {
-        let selected = self.urltest.get(tag).and_then(|s| {
-            if network == "udp" {
-                s.selected_udp.lock().unwrap().clone()
+        if let Some(state) = self.urltest.get(tag) {
+            let selected = if network == "udp" {
+                state.selected_udp.lock().unwrap().clone()
             } else {
-                s.selected_tcp.lock().unwrap().clone()
+                state.selected_tcp.lock().unwrap().clone()
+            };
+            if let Some(selected) = selected.filter(|m| members.contains(m)) {
+                return selected;
             }
-        });
-        selected
-            .filter(|m| members.contains(m))
-            .or_else(|| {
-                members
-                    .iter()
-                    .find(|m| self.member_supports_network(m, network))
-                    .cloned()
-            })
+            let latencies = state.latencies.lock().unwrap().clone();
+            if let Some(picked) = urltest_select(
+                members,
+                &latencies,
+                None,
+                state.tolerance,
+                state.fallback_enabled,
+                state.fallback_max_delay_ms,
+                |m| self.member_supports_network(m, network),
+            ) {
+                return picked;
+            }
+        }
+        members
+            .iter()
+            .find(|m| self.member_supports_network(m, network))
+            .cloned()
             .unwrap_or_else(|| members[0].clone())
     }
 
@@ -131,6 +170,10 @@ impl Engine {
         for (tag, state) in &self.urltest {
             *state.last_active.lock().unwrap() = Instant::now();
             self.urltest_ensure_loop(tag.clone(), state.clone());
+        }
+        for (tag, state) in &self.loadbalance {
+            *state.last_active.lock().unwrap() = Instant::now();
+            self.loadbalance_ensure_loop(tag.clone(), state.clone());
         }
     }
 
@@ -214,25 +257,7 @@ impl Engine {
             return Err(msg(format!("{group} is not a urltest group")));
         }
         let members = self.group_members(group);
-        // Concurrent probes, batch concurrency 10 (urlTestOutbounds).
-        let mut results: HashMap<String, Option<u16>> = HashMap::new();
-        for chunk in members.chunks(10) {
-            let mut set = tokio::task::JoinSet::new();
-            for member in chunk {
-                let engine = self.clone();
-                let member = member.clone();
-                let url = state.url.clone();
-                set.spawn(async move {
-                    let delay = engine.probe(&member, &url).await.ok();
-                    (member, delay)
-                });
-            }
-            while let Some(joined) = set.join_next().await {
-                if let Ok((member, delay)) = joined {
-                    results.insert(member, delay);
-                }
-            }
-        }
+        let results = self.probe_members(&members, &state.url).await;
         // Store successes, delete failed history.
         let mut latencies = state.latencies.lock().unwrap();
         for member in &members {
@@ -245,10 +270,11 @@ impl Engine {
                 }
             }
         }
-        // Select(network) for TCP and UDP separately: the
-        // per-network current selection is the baseline; a
-        // candidate supporting the network wins only if
-        // baseline_delay > candidate_delay + tolerance.
+        // performUpdateCheck: Select per network; when the previous
+        // selection exists and changes, interrupt the group's
+        // existing connections (external ones only when
+        // interrupt_exist_connections is set).
+        let mut updated = false;
         for network in ["tcp", "udp"] {
             let selected_mutex = if network == "udp" {
                 &state.selected_udp
@@ -257,38 +283,194 @@ impl Engine {
             };
             let mut selected = selected_mutex.lock().unwrap();
             let current = selected.clone().filter(|m| members.contains(m));
-            let mut best: Option<(String, u16)> = current
-                .as_ref()
-                .and_then(|m| latencies.get(m).map(|d| (m.clone(), *d)));
-            for member in &members {
-                if !self.member_supports_network(member, network) {
-                    continue;
-                }
-                let Some(delay) = latencies.get(member) else {
-                    continue;
-                };
-                let wins = match &best {
-                    None => true,
-                    Some((_, best_delay)) => *best_delay > delay.saturating_add(state.tolerance),
-                };
-                if wins {
-                    best = Some((member.clone(), *delay));
+            let picked = urltest_select(
+                &members,
+                &latencies,
+                current.as_deref(),
+                state.tolerance,
+                state.fallback_enabled,
+                state.fallback_max_delay_ms,
+                |m| self.member_supports_network(m, network),
+            );
+            if current.is_some() && picked != current {
+                updated = true;
+            }
+            *selected = picked;
+        }
+        let snapshot = latencies.clone();
+        drop(latencies);
+        if updated {
+            self.interrupt_group_connections(group, state.interrupt_exist_connections);
+        }
+        Ok(snapshot)
+    }
+
+    /// Concurrent probes, batch concurrency 10 (urlTestOutbounds).
+    async fn probe_members(
+        self: &Arc<Self>,
+        members: &[String],
+        url: &str,
+    ) -> HashMap<String, Option<u16>> {
+        let mut results: HashMap<String, Option<u16>> = HashMap::new();
+        for chunk in members.chunks(10) {
+            let mut set = tokio::task::JoinSet::new();
+            for member in chunk {
+                let engine = self.clone();
+                let member = member.clone();
+                let url = url.to_string();
+                set.spawn(async move {
+                    let delay = engine.probe(&member, &url).await.ok();
+                    (member, delay)
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                if let Ok((member, delay)) = joined {
+                    results.insert(member, delay);
                 }
             }
-            *selected = match best {
-                Some((member, _)) => Some(member),
-                // All failed: keep previous selection (deviation,
-                // see module docs), else first member supporting
-                // the network.
-                None => current.or_else(|| {
-                    members
-                        .iter()
-                        .find(|m| self.member_supports_network(m, network))
-                        .cloned()
-                }),
-            };
+        }
+        results
+    }
+
+    // ---- loadbalance (protocol/group/loadbalance.go) ----
+
+    pub(crate) fn build_loadbalance_states(
+        options: &option::Options,
+    ) -> HashMap<String, Arc<LoadBalanceState>> {
+        options
+            .outbounds
+            .iter()
+            .filter_map(|o| {
+                LoadBalanceState::from_kind(&o.kind).map(|s| (o.tag.clone(), Arc::new(s)))
+            })
+            .collect()
+    }
+
+    fn loadbalance_ensure_loop(self: &Arc<Self>, tag: String, state: Arc<LoadBalanceState>) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if state.loop_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            // PostStart initial check, Touch ticker every interval,
+            // stop when idle beyond idle_timeout.
+            let _ = engine.loadbalance_run(&tag, &state).await;
+            loop {
+                tokio::time::sleep(state.interval).await;
+                if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
+                    state.loop_started.store(false, Ordering::SeqCst);
+                    return;
+                }
+                let _ = engine.loadbalance_run(&tag, &state).await;
+            }
+        });
+    }
+
+    /// Manual health-check trigger; returns member -> delay ms for
+    /// reachable (alive) members.
+    pub async fn loadbalance_check(
+        self: &Arc<Self>,
+        group: &str,
+    ) -> Result<HashMap<String, u16>, CoreError> {
+        let state = self
+            .loadbalance
+            .get(group)
+            .ok_or_else(|| msg(format!("{group} is not a loadbalance group")))?
+            .clone();
+        *state.last_active.lock().unwrap() = Instant::now();
+        self.loadbalance_ensure_loop(group.to_string(), state.clone());
+        self.loadbalance_run(group, &state).await
+    }
+
+    pub fn loadbalance_latencies(&self, group: &str) -> HashMap<String, u16> {
+        self.loadbalance
+            .get(group)
+            .map(|s| s.latencies.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    async fn loadbalance_run(
+        self: &Arc<Self>,
+        group: &str,
+        state: &Arc<LoadBalanceState>,
+    ) -> Result<HashMap<String, u16>, CoreError> {
+        if state.checking.swap(true, Ordering::SeqCst) {
+            return Ok(state.latencies.lock().unwrap().clone());
+        }
+        let result = self.loadbalance_run_inner(group, state).await;
+        state.checking.store(false, Ordering::SeqCst);
+        result
+    }
+
+    async fn loadbalance_run_inner(
+        self: &Arc<Self>,
+        group: &str,
+        state: &Arc<LoadBalanceState>,
+    ) -> Result<HashMap<String, u16>, CoreError> {
+        if !matches!(
+            self.kind_clone(group),
+            Some(OutboundKind::LoadBalance { .. })
+        ) {
+            return Err(msg(format!("{group} is not a loadbalance group")));
+        }
+        let members = self.group_members(group);
+        let results = self.probe_members(&members, &state.url).await;
+        let mut latencies = state.latencies.lock().unwrap();
+        for member in &members {
+            match results.get(member) {
+                Some(Some(delay)) => {
+                    latencies.insert(member.clone(), *delay);
+                }
+                _ => {
+                    latencies.remove(member);
+                }
+            }
         }
         Ok(latencies.clone())
+    }
+
+    /// strategyRoundRobin + nextFallback: scan from the round-robin
+    /// index for the first alive member supporting the network and
+    /// advance past it; when none is alive, rotate through the
+    /// network-filtered members (fallback index starts at 0 and
+    /// pre-increments, so the first fallback pick is index 1).
+    pub(crate) fn loadbalance_pick(
+        &self,
+        tag: &str,
+        members: &[String],
+        network: &str,
+    ) -> String {
+        let Some(state) = self.loadbalance.get(tag) else {
+            return members[0].clone();
+        };
+        let latencies = state.latencies.lock().unwrap();
+        let alive = |m: &String| {
+            latencies.contains_key(m) && self.member_supports_network(m, network)
+        };
+        if members.iter().any(&alive) {
+            let mut index = state.rr_index.lock().unwrap();
+            for offset in 0..members.len() {
+                let i = (*index + offset) % members.len();
+                if alive(&members[i]) {
+                    *index = (i + 1) % members.len();
+                    return members[i].clone();
+                }
+            }
+        }
+        drop(latencies);
+        let candidates: Vec<&String> = members
+            .iter()
+            .filter(|m| self.member_supports_network(m, network))
+            .collect();
+        if candidates.is_empty() {
+            return members[0].clone();
+        }
+        let next = (state.fallback_index.fetch_add(1, Ordering::SeqCst) as usize + 1)
+            % candidates.len();
+        candidates[next].clone()
     }
 
     /// common/urltest.URLTest: dial probe host through the member, HEAD
@@ -395,5 +577,143 @@ impl Engine {
         }
         *self.selections.lock().unwrap() = selections;
         Ok(())
+    }
+}
+
+/// protocol/group/urltest.go Select(network): the current selection
+/// (when it has history) is the baseline; a candidate supporting
+/// the network wins only if baseline_delay > candidate_delay +
+/// tolerance. With no history at all (every member failed, history
+/// deleted) the first member supporting the network is returned —
+/// the previous selection is NOT kept.
+///
+/// SBR fallback branch (fallback_enabled): current selection and
+/// tolerance are ignored; the first member in group order with
+/// delay <= max_delay wins (max_delay <= 0 means any delay), except
+/// a 0 delay does not break the scan; when every delay exceeds
+/// max_delay the smallest delay wins.
+pub(crate) fn urltest_select(
+    members: &[String],
+    latencies: &HashMap<String, u16>,
+    current: Option<&str>,
+    tolerance: u16,
+    fallback_enabled: bool,
+    fallback_max_delay_ms: i64,
+    supports: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if fallback_enabled {
+        let mut best: Option<(&String, u16)> = None;
+        for member in members {
+            if !supports(member) {
+                continue;
+            }
+            let Some(delay) = latencies.get(member) else {
+                continue;
+            };
+            let delay = *delay;
+            if fallback_max_delay_ms <= 0 || i64::from(delay) <= fallback_max_delay_ms {
+                best = Some((member, delay));
+                if delay != 0 {
+                    break;
+                }
+            } else if best.is_none_or(|(_, best_delay)| delay < best_delay) {
+                best = Some((member, delay));
+            }
+        }
+        if let Some((member, _)) = best {
+            return Some(member.clone());
+        }
+        return members.iter().find(|m| supports(m)).cloned();
+    }
+    let mut best: Option<(&String, u16)> =
+        current.and_then(|m| latencies.get(m).map(|d| (m, *d))).map(|(m, d)| {
+            (
+                members.iter().find(|x| x.as_str() == m).unwrap_or(&members[0]),
+                d,
+            )
+        });
+    if best.is_none() {
+        // No baseline history: first supporting member with history
+        // becomes the baseline only through the tolerance scan
+        // below; with no history at all Select returns the first
+        // supporting member.
+        if !members
+            .iter()
+            .any(|m| supports(m) && latencies.contains_key(m))
+        {
+            return members.iter().find(|m| supports(m)).cloned();
+        }
+    }
+    for member in members {
+        if !supports(member) {
+            continue;
+        }
+        let Some(delay) = latencies.get(member) else {
+            continue;
+        };
+        let wins = match best {
+            None => true,
+            Some((_, best_delay)) => best_delay > delay.saturating_add(tolerance),
+        };
+        if wins {
+            best = Some((member, *delay));
+        }
+    }
+    best.map(|(member, _)| member.clone())
+}
+
+/// protocol/group/loadbalance.go group state: health-check history
+/// (alive = successful probe), round-robin index, fallback index.
+pub struct LoadBalanceState {
+    url: String,
+    interval: Duration,
+    idle_timeout: Duration,
+    /// ttl: sticky-sessions lifetime (default 10m); stored and
+    /// validated, sticky-sessions itself is unimplemented.
+    #[allow(dead_code)]
+    ttl: Duration,
+    latencies: Mutex<HashMap<String, u16>>,
+    last_active: Mutex<Instant>,
+    checking: AtomicBool,
+    loop_started: AtomicBool,
+    rr_index: Mutex<usize>,
+    fallback_index: AtomicU32,
+}
+
+impl LoadBalanceState {
+    fn from_kind(kind: &OutboundKind) -> Option<Self> {
+        let OutboundKind::LoadBalance {
+            url,
+            interval,
+            idle_timeout,
+            ttl,
+            ..
+        } = kind
+        else {
+            return None;
+        };
+        let dur = |v: &Option<String>, default_secs: u64| {
+            v.as_deref()
+                .and_then(parse_duration)
+                .filter(|d| !d.is_zero())
+                .unwrap_or(Duration::from_secs(default_secs))
+        };
+        Some(Self {
+            // NewLoadBalanceGroup: empty url defaults to the
+            // generate_204 link.
+            url: url
+                .clone()
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into()),
+            interval: dur(interval, 180),
+            idle_timeout: dur(idle_timeout, 1800),
+            ttl: dur(ttl, 600),
+            latencies: Mutex::new(HashMap::new()),
+            last_active: Mutex::new(Instant::now()),
+            checking: AtomicBool::new(false),
+            loop_started: AtomicBool::new(false),
+            rr_index: Mutex::new(0),
+            fallback_index: AtomicU32::new(0),
+        })
     }
 }
