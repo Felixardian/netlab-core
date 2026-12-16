@@ -369,9 +369,11 @@ async fn unimplemented_services_listed_at_startup() {
       "log": {"disabled": true},
       "outbounds": [{"type": "direct", "tag": "direct"}],
       "services": [
-        {"type": "api", "tag": "api", "listen": "127.0.0.1", "listen_port": 9090},
-        {"type": "derp", "tag": "derp", "listen_port": 8443},
-        {"type": "ccm", "tag": "ccm"}
+        {"type": "api", "tag": "api", "listen": "127.0.0.1", "listen_port": 9090,
+         "dashboard": {"enabled": true, "download_url": "https://example.com/ui.zip"}},
+        {"type": "derp", "tag": "derp", "listen_port": 8443,
+         "mesh_with": [{"server": "derp.example.com"}]},
+        {"type": "ccm", "tag": "ccm", "usages_path": "/tmp/usages.json"}
       ],
       "certificate_providers": [{"type": "acme", "tag": "acme", "domain": ["example.com"]}],
       "http_clients": [{"tag": "hc"}],
@@ -389,9 +391,9 @@ async fn unimplemented_services_listed_at_startup() {
     let engine = Engine::new(option::parse(config).unwrap());
     let err = engine.start_services().await.unwrap_err().to_string();
     for needle in [
-        "service api[api]",
-        "service derp[derp]",
-        "service ccm[ccm]",
+        "service api[api] dashboard download",
+        "service derp[derp] mesh_with",
+        "service ccm[ccm] usages_path",
         "certificate_provider acme[acme]",
         "http_client[hc]",
         "network_namespace default[ns]",

@@ -415,10 +415,7 @@ impl Engine {
         let options = &self.options;
         let mut bad: Vec<String> = Vec::new();
         for service in &options.services {
-            bad.push(format!(
-                "service {}[{}] unimplemented",
-                service.service_type, service.tag
-            ));
+            bad.extend(crate::service_runtime::service_unimplemented(service));
         }
         for provider in &options.certificate_providers {
             bad.push(format!(
@@ -534,6 +531,7 @@ impl Engine {
             )));
         }
         self.start_cache_file()?;
+        self.start_service_runtimes().await?;
         if self.options.experimental.clash_api.is_some() {
             self.start_clash_api().await?;
         }

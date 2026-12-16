@@ -1180,6 +1180,23 @@ pub async fn handle_shadowsocks(
     password: &str,
     users: &[option::NamedUser],
 ) -> Result<(), CoreError> {
+    handle_shadowsocks_with(engine, stream, tag, source, method, password, users, None).await
+}
+
+/// Like `handle_shadowsocks`, with an ssm-api traffic tracker
+/// wrapping the accepted stream (official
+/// `service/ssmapi.TrafficManager.NewTCPConnection`).
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_shadowsocks_with(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    method: &str,
+    password: &str,
+    users: &[option::NamedUser],
+    tracker: Option<Arc<dyn adapter::TrafficTracker>>,
+) -> Result<(), CoreError> {
     let mut passwords: Vec<String> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     if !users.is_empty() {
@@ -1194,6 +1211,10 @@ pub async fn handle_shadowsocks(
     let (stream, dst, index) =
         crate::outbound::protocol::shadowsocks_accept(stream, method, &passwords).await?;
     let auth_user = names.get(index).filter(|n| !n.is_empty()).cloned();
+    let stream = match &tracker {
+        Some(tracker) => tracker.wrap_tcp(auth_user.as_deref().unwrap_or(""), stream),
+        None => stream,
+    };
     let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), auth_user);
     relay_routed(engine, stream, target, Vec::new(), |s| async move { Ok(s) }).await
 }
@@ -1247,6 +1268,89 @@ pub async fn serve_shadowsocks_udp(
             tokio::spawn(async move {
                 while let Some((src, data)) = reply_rx.recv().await {
                     if let Ok(encoded) = codecs[index].encode(&src, &data) {
+                        let _ = socket.send_to(&encoded, source).await;
+                    }
+                }
+            });
+        }
+        let engine = engine.clone();
+        let tag = tag.clone();
+        tokio::spawn(async move {
+            let _ = forward_udp(
+                &engine,
+                &tag,
+                source,
+                &dst,
+                &payload,
+                timeout,
+                ReplySink::Channel(reply_tx),
+            )
+            .await;
+        });
+    }
+}
+
+/// Shadowsocks UDP loop for ssm-api managed inbounds: the user
+/// list is re-read per packet (official UpdateUsers swaps the
+/// server user set), traffic counted through `tracker`.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_shadowsocks_udp_dynamic(
+    engine: Arc<dyn DialContext>,
+    socket: Arc<tokio::net::UdpSocket>,
+    tag: String,
+    method: String,
+    users_fn: Arc<dyn Fn() -> Vec<option::NamedUser> + Send + Sync>,
+    tracker: Option<Arc<dyn adapter::TrafficTracker>>,
+    timeout: std::time::Duration,
+) {
+    let mut buf = vec![0u8; 65_536];
+    let mut sessions: std::collections::HashMap<SocketAddr, std::time::Instant> =
+        std::collections::HashMap::new();
+    loop {
+        let Ok((n, source)) = socket.recv_from(&mut buf).await else {
+            return;
+        };
+        let packet = buf[..n].to_vec();
+        let users = users_fn();
+        let codecs: Vec<crate::outbound::udp::SsUdpCodec> = users
+            .iter()
+            .filter_map(|u| crate::outbound::udp::SsUdpCodec::new(&method, &u.password).ok())
+            .collect();
+        let mut decoded: Option<(usize, UdpAddr, Vec<u8>)> = None;
+        for (index, codec) in codecs.iter().enumerate() {
+            if let Ok((dst, payload)) = codec.decode(&packet) {
+                decoded = Some((index, dst, payload));
+                break;
+            }
+        }
+        let Some((index, dst, payload)) = decoded else {
+            continue;
+        };
+        let user_name = users.get(index).map(|u| u.name.clone()).unwrap_or_default();
+        if let Some(tracker) = &tracker {
+            let now = std::time::Instant::now();
+            let fresh = sessions
+                .get(&source)
+                .is_none_or(|seen| now.duration_since(*seen) > timeout);
+            if fresh {
+                tracker.udp_session(&user_name);
+            }
+            sessions.insert(source, now);
+            tracker.count_udp(&user_name, true, payload.len());
+        }
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+        {
+            let socket = socket.clone();
+            let codec = crate::outbound::udp::SsUdpCodec::new(&method, &users[index].password).ok();
+            let tracker = tracker.clone();
+            let user_name = user_name.clone();
+            tokio::spawn(async move {
+                let Some(codec) = codec else { return };
+                while let Some((src, data)) = reply_rx.recv().await {
+                    if let Some(tracker) = &tracker {
+                        tracker.count_udp(&user_name, false, data.len());
+                    }
+                    if let Ok(encoded) = codec.encode(&src, &data) {
                         let _ = socket.send_to(&encoded, source).await;
                     }
                 }

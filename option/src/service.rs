@@ -41,9 +41,11 @@
 //! fails startup listing all of them (see engine services module),
 //! so a config is never silently accepted with no effect.
 
+use crate::inbound::{parse_inbound_tls, parse_listen};
 use crate::{
     check_keys, get_bool, get_str, get_str_list, get_u16, invalid, obj_of, parse_duration,
-    parse_memory_bytes, ConfigError, DIALER_UNIMPL,
+    parse_headers, parse_memory_bytes, ConfigError, InboundTlsOptions, ListenOptions,
+    DIALER_UNIMPL,
 };
 use serde_json::{Map, Value};
 
@@ -371,43 +373,92 @@ const LISTEN_KEYS: &[&str] = &[
     "proxy_protocol_accept_no_header",
 ];
 
-/// InboundTLSOptions fields (`option/tls.go`), shallow-validated.
-const INBOUND_TLS_KEYS: &[&str] = &[
-    "enabled",
-    "server_name",
-    "insecure",
-    "alpn",
-    "min_version",
-    "max_version",
-    "cipher_suites",
-    "curve_preferences",
-    "certificate",
-    "certificate_path",
-    "client_authentication",
-    "client_certificate",
-    "client_certificate_path",
-    "client_certificate_sha256",
-    "client_certificate_public_key_sha256",
-    "ech",
-    "reality",
-    "certificate_provider",
-];
-
-fn check_tls_container(obj: &Map<String, Value>, what: &str) -> Result<(), ConfigError> {
-    if let Some(tls) = obj.get("tls") {
-        let tls = obj_of(tls, &format!("{what}.tls"))?;
-        check_keys(tls, INBOUND_TLS_KEYS, &format!("{what}.tls"))?;
-    }
-    Ok(())
-}
-
-/// One `services[]` entry. All types are modeled/validated; none
-/// has a ported runtime yet, so the engine fails startup listing
-/// every configured service.
-#[derive(Debug, Clone)]
+/// One `services[]` entry with typed fields per type. Runtimes
+/// live in engine::service_runtime; fields whose runtime subset
+/// cannot honor them fail startup listing all of them.
+#[derive(Debug, Clone, Default)]
 pub struct Service {
     pub service_type: String,
     pub tag: String,
+    pub listen: Option<ListenOptions>,
+    pub tls: Option<InboundTlsOptions>,
+    /// api secret / derp home etc. per type below.
+    pub secret: Option<String>,
+    pub access_control_allow_origin: Vec<String>,
+    pub access_control_allow_private_network: bool,
+    /// api dashboard (enabled, path); download_url/http_client/
+    /// update_interval are recorded as unimplemented flags.
+    pub dashboard_enabled: bool,
+    pub dashboard_path: Option<String>,
+    pub dashboard_download: bool,
+    /// ssm-api: (route prefix, inbound tag) in config order
+    /// (`option/ssmapi.go` Servers TypedMap).
+    pub ssm_servers: Vec<(String, String)>,
+    pub cache_path: Option<String>,
+    /// derp (`option/tailscale.go` DERPServiceOptions).
+    pub config_path: Option<String>,
+    pub verify_client_endpoint: Vec<String>,
+    pub verify_client_url: Vec<String>,
+    pub verify_client_inbound: Vec<String>,
+    pub verify_client_key: Vec<String>,
+    pub home: Option<String>,
+    pub mesh_with: bool,
+    pub mesh_psk: Option<String>,
+    pub mesh_psk_file: Option<String>,
+    pub stun_listen: Option<ListenOptions>,
+    pub stun_enabled: bool,
+    /// hysteria-realm users (name, token, max_realms).
+    pub realm_users: Vec<(String, String, i64)>,
+    /// oom-killer (`option/oom_killer.go`).
+    pub memory_limit: Option<u64>,
+    pub safety_margin: Option<u64>,
+    pub min_interval: Option<String>,
+    pub max_interval: Option<String>,
+    /// usbip (`option/usbip.go`).
+    pub usbip_provider: String,
+    pub usbip_devices: Vec<UsbipDeviceMatch>,
+    pub server: Option<String>,
+    pub server_port: Option<u16>,
+    pub detour: Option<String>,
+    pub unimplemented_dialer: Vec<String>,
+    /// ccm/ocm (SBR `option/ccm.go`, `option/ocm.go`).
+    pub credential_path: Option<String>,
+    pub users: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub usages_path: Option<String>,
+}
+
+/// `option/usbip.go` USBIPDeviceMatch.
+#[derive(Debug, Clone, Default)]
+pub struct UsbipDeviceMatch {
+    pub bus_id: String,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub serial: String,
+}
+
+fn parse_usbip_devices(obj: &Map<String, Value>) -> Result<Vec<UsbipDeviceMatch>, ConfigError> {
+    let mut out = Vec::new();
+    if let Some(devices) = obj.get("devices") {
+        let devices = devices
+            .as_array()
+            .ok_or_else(|| invalid("usbip devices must be an array"))?;
+        for device in devices {
+            let device = obj_of(device, "usbip device")?;
+            check_keys(
+                device,
+                &["bus_id", "vendor_id", "product_id", "serial"],
+                "usbip device",
+            )?;
+            out.push(UsbipDeviceMatch {
+                bus_id: get_str(device, "bus_id").unwrap_or_default(),
+                vendor_id: get_u16(device, "vendor_id").unwrap_or(0),
+                product_id: get_u16(device, "product_id").unwrap_or(0),
+                serial: get_str(device, "serial").unwrap_or_default(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigError> {
@@ -507,26 +558,32 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
         allowed.extend_from_slice(DIALER_KEYS);
     }
     check_keys(obj, &allowed, &format!("services[{service_type}]"))?;
+    let mut service = Service {
+        tag: get_str(obj, "tag").unwrap_or_else(|| index.to_string()),
+        service_type: service_type.clone(),
+        ..Default::default()
+    };
+    if listen {
+        service.listen = Some(parse_listen(obj, &format!("services[{service_type}]"))?);
+    }
     if tls {
-        check_tls_container(obj, &format!("services[{service_type}]"))?;
+        service.tls = parse_inbound_tls(obj, &format!("services[{service_type}]"))?;
     }
     match service_type.as_str() {
-        "ssm-api" if !obj.contains_key("servers") => {
-            return Err(invalid("services[ssm-api]: missing servers"));
-        }
-        "hysteria-realm" if !obj.contains_key("users") => {
-            return Err(invalid("services[hysteria-realm]: missing users"));
-        }
-        "usbip-server" => {
-            let provider = get_str(obj, "provider").unwrap_or_default();
-            if !["", "default", "dynamic"].contains(&provider.as_str()) {
-                // option/usbip.go UnmarshalJSON error text.
-                return Err(invalid(format!("unknown usbip provider type: {provider}")));
-            }
-        }
         "api" => {
-            if let Some(Value::Object(dashboard)) = obj.get("dashboard") {
-                {
+            service.secret = get_str(obj, "secret").filter(|s| !s.is_empty());
+            service.access_control_allow_origin = get_str_list(obj, "access_control_allow_origin");
+            service.access_control_allow_private_network =
+                get_bool(obj, "access_control_allow_private_network");
+            // option/api.go APIDashboardOptions: bool | path string
+            // | object forms.
+            match obj.get("dashboard") {
+                Some(Value::Bool(enabled)) => service.dashboard_enabled = *enabled,
+                Some(Value::String(path)) => {
+                    service.dashboard_enabled = true;
+                    service.dashboard_path = Some(path.clone());
+                }
+                Some(Value::Object(dashboard)) => {
                     check_keys(
                         dashboard,
                         &[
@@ -538,15 +595,191 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                         ],
                         "services[api].dashboard",
                     )?;
+                    service.dashboard_enabled = get_bool(dashboard, "enabled");
+                    service.dashboard_path = get_str(dashboard, "path").filter(|s| !s.is_empty());
+                    service.dashboard_download = dashboard.contains_key("download_url")
+                        || dashboard.contains_key("http_client")
+                        || dashboard.contains_key("update_interval");
+                }
+                Some(_) => return Err(invalid("services[api].dashboard: invalid form")),
+                None => {}
+            }
+        }
+        "resolved" => {
+            // option/resolved.go defaults 127.0.0.53:53.
+            let listen = service.listen.get_or_insert_with(Default::default);
+            if listen.listen.is_none() {
+                listen.listen = Some("127.0.0.53".into());
+            }
+            if listen.listen_port == 0 {
+                listen.listen_port = 53;
+            }
+        }
+        "ssm-api" => {
+            let Some(servers) = obj.get("servers").and_then(Value::as_object) else {
+                // service/ssmapi/server.go NewService error text.
+                return Err(invalid("missing servers"));
+            };
+            if servers.is_empty() {
+                return Err(invalid("missing servers"));
+            }
+            for (prefix, inbound) in servers {
+                let inbound = inbound
+                    .as_str()
+                    .ok_or_else(|| invalid("services[ssm-api]: servers values must be strings"))?;
+                service
+                    .ssm_servers
+                    .push((prefix.clone(), inbound.to_string()));
+            }
+            service.cache_path = get_str(obj, "cache_path").filter(|s| !s.is_empty());
+        }
+        "derp" => {
+            service.config_path = get_str(obj, "config_path").filter(|s| !s.is_empty());
+            service.verify_client_endpoint = get_str_list(obj, "verify_client_endpoint");
+            service.verify_client_inbound = get_str_list(obj, "verify_client_inbound");
+            service.verify_client_key = get_str_list(obj, "verify_client_key");
+            // verify_client_url entries are objects with url +
+            // http client options (option/tailscale.go); only the
+            // URL is modeled, client options error at startup.
+            for entry in match obj.get("verify_client_url") {
+                Some(Value::Array(a)) => a.clone(),
+                Some(v) => vec![v.clone()],
+                None => Vec::new(),
+            } {
+                match &entry {
+                    Value::String(url) => service.verify_client_url.push(url.clone()),
+                    Value::Object(o) => {
+                        let url = get_str(o, "url").unwrap_or_default();
+                        if o.len() > 1 {
+                            service
+                                .verify_client_url
+                                .push(format!("{url}\u{1}http_client"));
+                        } else {
+                            service.verify_client_url.push(url);
+                        }
+                    }
+                    _ => return Err(invalid("services[derp]: invalid verify_client_url")),
+                }
+            }
+            service.home = get_str(obj, "home").filter(|s| !s.is_empty());
+            service.mesh_with = obj
+                .get("mesh_with")
+                .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()));
+            service.mesh_psk = get_str(obj, "mesh_psk").filter(|s| !s.is_empty());
+            service.mesh_psk_file = get_str(obj, "mesh_psk_file").filter(|s| !s.is_empty());
+            if let Some(stun) = obj.get("stun") {
+                let stun = obj_of(stun, "services[derp].stun")?;
+                let mut keys: Vec<&str> = vec!["enabled"];
+                keys.extend_from_slice(LISTEN_KEYS);
+                check_keys(stun, &keys, "services[derp].stun")?;
+                service.stun_enabled = get_bool(stun, "enabled");
+                let mut stun_listen = parse_listen(stun, "services[derp].stun")?;
+                // service/derp/service.go STUN defaults ::/3478.
+                if stun_listen.listen.is_none() {
+                    stun_listen.listen = Some("::".into());
+                }
+                if stun_listen.listen_port == 0 {
+                    stun_listen.listen_port = 3478;
+                }
+                service.stun_listen = Some(stun_listen);
+            }
+        }
+        "hysteria-realm" => {
+            let Some(users) = obj.get("users").and_then(Value::as_array) else {
+                // protocol/hysteria2/realm.go NewRealmService text.
+                return Err(invalid("missing users"));
+            };
+            if users.is_empty() {
+                return Err(invalid("missing users"));
+            }
+            for (i, user) in users.iter().enumerate() {
+                let user = obj_of(user, "services[hysteria-realm] user")?;
+                check_keys(user, &["name", "token", "max_realms"], "realm user")?;
+                let name = get_str(user, "name").unwrap_or_default();
+                let token = get_str(user, "token").unwrap_or_default();
+                if name.is_empty() {
+                    return Err(invalid(format!("missing name for user[{i}]")));
+                }
+                if token.is_empty() {
+                    return Err(invalid(format!("missing token for user[{i}]")));
+                }
+                service.realm_users.push((
+                    name,
+                    token,
+                    user.get("max_realms").and_then(Value::as_i64).unwrap_or(0),
+                ));
+            }
+        }
+        "oom-killer" => {
+            for (field, slot) in [
+                ("memory_limit", &mut service.memory_limit),
+                ("safety_margin", &mut service.safety_margin),
+            ] {
+                if let Some(v) = obj.get(field) {
+                    *slot = Some(
+                        parse_memory_bytes(v)
+                            .ok_or_else(|| invalid(format!("oom-killer: invalid {field}")))?,
+                    );
+                }
+            }
+            service.min_interval = get_str(obj, "min_interval");
+            service.max_interval = get_str(obj, "max_interval");
+            for interval in [&service.min_interval, &service.max_interval]
+                .into_iter()
+                .flatten()
+            {
+                if parse_duration(interval).is_none() {
+                    return Err(invalid(format!("oom-killer: invalid interval: {interval}")));
                 }
             }
         }
+        "usbip-server" => {
+            let provider = get_str(obj, "provider").unwrap_or_default();
+            if !["", "default", "dynamic"].contains(&provider.as_str()) {
+                // option/usbip.go UnmarshalJSON error text.
+                return Err(invalid(format!("unknown usbip provider type: {provider}")));
+            }
+            service.usbip_provider = if provider.is_empty() {
+                "default".into()
+            } else {
+                provider
+            };
+            service.usbip_devices = parse_usbip_devices(obj)?;
+            // service/usbip/server.go default port 3240.
+            let listen = service.listen.get_or_insert_with(Default::default);
+            if listen.listen_port == 0 {
+                listen.listen_port = 3240;
+            }
+        }
+        "usbip-client" => {
+            service.server = get_str(obj, "server").filter(|s| !s.is_empty());
+            service.server_port = get_u16(obj, "server_port");
+            service.usbip_devices = parse_usbip_devices(obj)?;
+            service.detour = get_str(obj, "detour").filter(|s| !s.is_empty());
+            service.unimplemented_dialer = unimplemented_dialer(obj);
+        }
+        "ccm" | "ocm" => {
+            service.credential_path = get_str(obj, "credential_path").filter(|s| !s.is_empty());
+            if let Some(users) = obj.get("users") {
+                let users = users
+                    .as_array()
+                    .ok_or_else(|| invalid("services users must be an array"))?;
+                for user in users {
+                    let user = obj_of(user, "service user")?;
+                    check_keys(user, &["name", "token"], "service user")?;
+                    service.users.push((
+                        get_str(user, "name").unwrap_or_default(),
+                        get_str(user, "token").unwrap_or_default(),
+                    ));
+                }
+            }
+            service.headers = parse_headers(obj, &format!("services[{service_type}]"))?;
+            service.detour = get_str(obj, "detour").filter(|s| !s.is_empty());
+            service.usages_path = get_str(obj, "usages_path").filter(|s| !s.is_empty());
+        }
         _ => {}
     }
-    Ok(Service {
-        service_type,
-        tag: get_str(obj, "tag").unwrap_or_else(|| index.to_string()),
-    })
+    Ok(service)
 }
 
 /// `option/experimental.go` CacheFileOptions.

@@ -24,6 +24,7 @@ pub mod processing;
 pub mod provider;
 pub mod route;
 pub mod ruleset;
+pub mod service_runtime;
 pub mod services;
 pub mod srs;
 pub mod udp;
@@ -86,6 +87,11 @@ pub struct Engine {
     pub(crate) owner_finder: Mutex<Option<host::OwnerFinder>>,
     pub(crate) owner_cache: Mutex<HashMap<host::OwnerCacheKey, Option<common::ConnectionOwner>>>,
     pub processing: Arc<processing::Processing>,
+    pub(crate) service_addrs: Mutex<HashMap<String, SocketAddr>>,
+    pub(crate) ssm_states: Mutex<HashMap<String, Arc<service_runtime::SsmState>>>,
+    pub(crate) oom_state: Arc<service_runtime::OomState>,
+    pub(crate) credential_proxy_upstream: Mutex<HashMap<String, String>>,
+    pub(crate) started_at: u64,
 }
 
 impl Engine {
@@ -150,6 +156,11 @@ impl Engine {
             owner_finder: Mutex::new(None),
             owner_cache: Mutex::new(HashMap::new()),
             processing,
+            service_addrs: Mutex::new(HashMap::new()),
+            ssm_states: Mutex::new(HashMap::new()),
+            oom_state: Arc::new(service_runtime::OomState::default()),
+            credential_proxy_upstream: Mutex::new(HashMap::new()),
+            started_at: service_runtime::unix_now(),
         });
         *engine.weak.lock().unwrap() = Arc::downgrade(&engine);
         // Inline providers hold their nodes from construction

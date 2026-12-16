@@ -16,3 +16,17 @@ pub use inbound::{PacketChannel, TunPlatform};
 pub use outbound::{channel_pair, DatagramTransport, PacketConn, PacketConnection};
 pub use provider::ProviderMembers;
 pub use route::{NatBehavior, ReplySink, RouteDecision, RoutePlan, SniffRequest};
+
+/// Traffic accounting hook (official `service/ssmapi`
+/// TrafficManager): the engine installs one per managed
+/// shadowsocks inbound; proto wraps accepted streams / counts
+/// UDP packets through it.
+pub trait TrafficTracker: Send + Sync {
+    /// Wrap an accepted TCP stream; reads count as uplink,
+    /// writes as downlink, one TCP session per call.
+    fn wrap_tcp(&self, user: &str, stream: common::BoxStream) -> common::BoxStream;
+    /// Count one UDP packet (`up` = client -> target).
+    fn count_udp(&self, user: &str, up: bool, bytes: usize);
+    /// One UDP session started for `user`.
+    fn udp_session(&self, user: &str);
+}

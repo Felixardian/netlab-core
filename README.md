@@ -47,7 +47,9 @@ adapter traits.
   `protocol/{wireguard,masque,openvpn,openconnect,ikev2,tailscale}/`.
 - `engine` — route evaluation, DNS layer, providers, UDP NAT
   sessions, urltest health checks, rule-sets/SRS, services
-  (log, cache_file, clash_api, ntp).
+  (log, cache_file, clash_api, ntp, api, resolved, ssm-api,
+  derp, hysteria-realm, oom-killer, usbip-server/client,
+  ccm/ocm).
 - `box` — instance assembly, lifecycle, MitM surface re-export, CLI
   (`check <config>`), integration tests.
 - `ffi` — SBR host interface (libbox equivalent): C-ABI `sbffi_*`
@@ -130,6 +132,26 @@ Not yet ported in processing (explicit startup errors): MitM
 h3/QUIC + block_quic enforcement, raw-TCP MitM, stream/websocket
 scripts, gRPC unary, jq body rewrite, file/URL resources and
 remote script_path, tun-inbound processing.
-Other services/experimental sections are modeled and rejected
+Services runtime (reference: `service/` + SBR `service/ccm`,
+`service/ocm`): api (gRPC-Web unary subset + dashboard static +
+CORS + Bearer secret; streaming methods return gRPC
+Unimplemented, native h2 gRPC and the websocket bridge not
+ported), resolved (DNS listener UDP+TCP default 127.0.0.53:53;
+D-Bus resolve1 registration not ported), ssm-api (user CRUD +
+traffic stats wired to managed shadowsocks inbounds, cache_path
+persistence), derp (frame relay with naclbox ClientInfo,
+verify_client_key, mesh-key WatchConns/ClosePeer/ForwardPacket,
+probe/bootstrap-dns/home/robots/generate_204, STUN binding;
+mesh_with dial-out and verify_client_endpoint/inbound/url error
+at startup), hysteria-realm (register/heartbeat/events SSE/
+connect punch flow over HTTP/1.1), oom-killer (memory_limit /
+available pressure via /proc on Linux/Android, closes tracked
+connections on trigger), usbip-server/client (OP_REQ_DEVLIST/
+OP_REQ_IMPORT wire protocol, sysfs enumeration; URB forwarding
+and VHCI attach not ported, import returns DeviceError),
+ccm/ocm (credential loading, user Bearer auth, reverse proxy
+with OAuth Authorization injection; usages_path accounting and
+the ocm websocket relay not ported).
+Other experimental sections are modeled and rejected
 at startup listing all of them. Everything else reports unimplemented
 explicitly; deviations are stated in module docs.

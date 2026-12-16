@@ -452,6 +452,9 @@ pub enum InboundKind {
         method: String,
         password: String,
         users: Vec<NamedUser>,
+        /// option/shadowsocks.go Managed: users are owned by an
+        /// ssm-api service (adapter.ManagedSSMServer).
+        managed: bool,
     },
     Vless {
         listen: ListenOptions,
@@ -770,11 +773,6 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 "shadowsocks inbound",
             )?;
             check_multiplex(obj, "shadowsocks inbound")?;
-            if get_bool(obj, "managed") {
-                return Err(invalid(
-                    "shadowsocks inbound: managed mode unimplemented (ssm-api service)",
-                ));
-            }
             if obj
                 .get("destinations")
                 .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
@@ -806,6 +804,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 method,
                 password: get_str(obj, "password").unwrap_or_default(),
                 users: parse_named_users(obj, "shadowsocks inbound", &["name", "password"])?,
+                managed: get_bool(obj, "managed"),
             }
         }
         "vless" => {

@@ -249,6 +249,7 @@ impl Engine {
                 method,
                 password,
                 users,
+                managed,
                 ..
             } => {
                 let mut addr = None;
@@ -257,15 +258,35 @@ impl Engine {
                     let socket =
                         Arc::new(tokio::net::UdpSocket::bind((bind.0.as_str(), bind.1)).await?);
                     addr = socket.local_addr().ok();
-                    tokio::spawn(server::serve_shadowsocks_udp(
-                        self.clone() as Arc<dyn DialContext>,
-                        socket,
-                        inbound.tag.clone(),
-                        method.clone(),
-                        password.clone(),
-                        users.clone(),
-                        udp_timeout,
-                    ));
+                    if *managed {
+                        // ssm-api managed: users re-read per packet.
+                        let state = self.ssm_state(&inbound.tag);
+                        let initial = users.clone();
+                        let users_fn: Arc<dyn Fn() -> Vec<option::NamedUser> + Send + Sync> =
+                            Arc::new(move || match &state {
+                                Some(state) => state.current_users(),
+                                None => initial.clone(),
+                            });
+                        tokio::spawn(server::serve_shadowsocks_udp_dynamic(
+                            self.clone() as Arc<dyn DialContext>,
+                            socket,
+                            inbound.tag.clone(),
+                            method.clone(),
+                            users_fn,
+                            self.ssm_tracker(&inbound.tag),
+                            udp_timeout,
+                        ));
+                    } else {
+                        tokio::spawn(server::serve_shadowsocks_udp(
+                            self.clone() as Arc<dyn DialContext>,
+                            socket,
+                            inbound.tag.clone(),
+                            method.clone(),
+                            password.clone(),
+                            users.clone(),
+                            udp_timeout,
+                        ));
+                    }
                 }
                 if network_has(network, "tcp") {
                     addr = Some(self.start_tcp_inbound(inbound).await?);
@@ -518,12 +539,31 @@ impl Engine {
                     method,
                     password,
                     users,
+                    managed,
                     ..
                 } => {
-                    server::handle_shadowsocks(
-                        engine, stream, &tag, source, method, password, users,
-                    )
-                    .await
+                    if *managed {
+                        let current = self
+                            .ssm_state(&tag)
+                            .map(|state| state.current_users())
+                            .unwrap_or_else(|| users.clone());
+                        server::handle_shadowsocks_with(
+                            engine,
+                            stream,
+                            &tag,
+                            source,
+                            method,
+                            password,
+                            &current,
+                            self.ssm_tracker(&tag),
+                        )
+                        .await
+                    } else {
+                        server::handle_shadowsocks(
+                            engine, stream, &tag, source, method, password, users,
+                        )
+                        .await
+                    }
                 }
                 InboundKind::Vless {
                     users,

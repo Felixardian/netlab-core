@@ -54,3 +54,4 @@ proto = { path = "../proto", package = "sing-box-proto" }
 endpoint = { path = "../endpoint", package = "sing-box-endpoint" }
 adapter = { path = "../adapter", package = "sing-box-adapter" }
 engine = { path = "../engine", package = "sing-box-engine" }
+crypto_box = { workspace = true }
