@@ -14,6 +14,10 @@ use std::time::Duration;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Result of the processing hook: `None` = consumed, `Some` =
+/// stream + buffered prefix handed back to the caller.
+pub type HandleTcpResult = Result<Option<(tokio::net::TcpStream, Vec<u8>)>, CoreError>;
+
 pub trait DialContext: Send + Sync {
     fn options(&self) -> &Options;
     fn resolve_domain<'a>(
@@ -59,6 +63,29 @@ pub trait DialContext: Send + Sync {
         query: &'a [u8],
         inbound: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, CoreError>>;
+    /// SBR deep processing (MitM/rewrite/scripts) route-layer
+    /// hook (`route/sbr_httpdebug.go`). `prefix` carries bytes
+    /// the inbound already read. Returns None when the
+    /// connection was consumed, or the stream + buffered prefix
+    /// back for the caller to dial/copy itself.
+    /// Whether deep processing may consume this connection
+    /// (inbounds reply success early only then, preserving
+    /// dial-failure reply codes otherwise).
+    fn processing_wants(&self, target: &Target) -> bool {
+        let _ = target;
+        false
+    }
+    fn handle_tcp<'a>(
+        &'a self,
+        stream: tokio::net::TcpStream,
+        target: &'a Target,
+        prefix: Vec<u8>,
+    ) -> BoxFuture<'a, HandleTcpResult> {
+        Box::pin(async move {
+            let _ = target;
+            Ok(Some((stream, prefix)))
+        })
+    }
     /// hijack-dns over TCP: length-framed queries on `stream`
     /// (official: `route/route.go` HijackDNS).
     fn handle_hijack_dns<'a>(

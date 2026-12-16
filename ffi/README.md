@@ -85,12 +85,17 @@ yet and must not be assumed:
   HTTP client factory (`NewHTTPClient`), `Pause`/`Wake`/
   `RecordScreenState`/`ResetNetwork`/`NeedWIFIState`/
   `NeedFindProcess` (host drives refresh explicitly).
-- SBR `ui_*.go` config-editing transforms (nodes/modules/MitM CA/
-  capture/LAN/WARP document editing): these are pure config
-  document functions in the Go kernel; the Rust kernel does not
-  port them in this increment. Provider/rule-set *runtime*
-  commands above are covered; module/MitM runtime is itself not
-  yet ported in the kernel.
+- SBR `ui_*.go` config-editing transforms (nodes/capture/LAN/WARP
+  document editing): pure config document functions in the Go
+  kernel, not ported. Module/MitM *runtime* is ported:
+  `sbffi_mitm_generate_ca` (cert PEM/DER + key PEM; SBR keeps the
+  key in Android Keystore via a signer — the kernel exposes the
+  same external-signer hook in Rust, the C surface takes cert+key
+  PEM), `sbffi_needs_mitm_ca`, `sbffi_service_set_mitm_ca`,
+  `sbffi_service_set_processing_directory`,
+  `sbffi_processing_status` (ReadUICaptureStatus subset),
+  `sbffi_modules`, `sbffi_describe_module`, `sbffi_module_panels`,
+  `sbffi_run_script_task`, `sbffi_notify_script_event`.
 
 ## Deviations
 

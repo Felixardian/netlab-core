@@ -136,6 +136,25 @@ async fn handle_socks5(
             .handle_hijack_dns(Box::pin(stream), inbound_tag)
             .await;
     }
+    // SBR deep processing hook (route/sbr_httpdebug.go): MitM /
+    // rewrite / scripts may consume the routed connection. Only
+    // then is success replied before dialing; otherwise the
+    // dial result decides the reply code (official behavior).
+    if engine.processing_wants(&target) {
+        stream
+            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+        let (mut stream, prefix) = match engine.handle_tcp(stream, &target, Vec::new()).await? {
+            None => return Ok(()),
+            Some(pair) => pair,
+        };
+        let mut upstream = engine.dial(&target).await?;
+        if !prefix.is_empty() {
+            upstream.write_all(&prefix).await?;
+        }
+        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+        return Ok(());
+    }
     match engine.dial(&target).await {
         Ok(mut upstream) => {
             stream
@@ -144,11 +163,11 @@ async fn handle_socks5(
             tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
             Ok(())
         }
-        Err(e) => {
+        Err(error) => {
             let _ = stream
                 .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
-            Err(e)
+            Err(error)
         }
     }
 }
@@ -364,19 +383,50 @@ async fn handle_http(
             .handle_hijack_dns(Box::pin(stream), inbound_tag)
             .await;
     }
-    let mut upstream = engine.dial(&target).await?;
-    if method.eq_ignore_ascii_case("CONNECT") {
-        stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-    } else {
-        upstream.write_all(&leftover).await?;
-    }
+    let mut prefix = leftover;
     if buf.len() > head_end {
-        upstream.write_all(&buf[head_end..]).await?;
+        prefix.extend_from_slice(&buf[head_end..]);
     }
-    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
-    Ok(())
+    // SBR deep processing hook (route/sbr_httpdebug.go).
+    if engine.processing_wants(&target) {
+        if method.eq_ignore_ascii_case("CONNECT") {
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+        }
+        let (mut stream, prefix) = match engine.handle_tcp(stream, &target, prefix).await? {
+            None => return Ok(()),
+            Some(pair) => pair,
+        };
+        let mut upstream = engine.dial(&target).await?;
+        if !prefix.is_empty() {
+            upstream.write_all(&prefix).await?;
+        }
+        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+        return Ok(());
+    }
+    match engine.dial(&target).await {
+        Ok(mut upstream) => {
+            if method.eq_ignore_ascii_case("CONNECT") {
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await?;
+            }
+            if !prefix.is_empty() {
+                upstream.write_all(&prefix).await?;
+            }
+            tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+            Ok(())
+        }
+        Err(error) => {
+            if method.eq_ignore_ascii_case("CONNECT") {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(crate) fn split_host_port(s: &str, default_port: u16) -> (String, u16) {

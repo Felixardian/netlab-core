@@ -10,7 +10,7 @@ pub mod outbound;
 pub mod provider;
 pub mod route;
 
-pub use context::{BoxFuture, DialContext};
+pub use context::{BoxFuture, DialContext, HandleTcpResult};
 pub use endpoint::Endpoint;
 pub use inbound::{PacketChannel, TunPlatform};
 pub use outbound::{channel_pair, DatagramTransport, PacketConn, PacketConnection};

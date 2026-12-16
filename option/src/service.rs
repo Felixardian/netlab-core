@@ -600,24 +600,6 @@ pub struct ObservabilityOptions {
     pub expose_sensitive: bool,
 }
 
-/// SBR deep processing sections (mitm/scripts/http_rewrite):
-/// top-level fields validated, runtime not ported.
-#[derive(Debug, Clone, Default)]
-pub struct ProcessingOptions {
-    pub enabled: bool,
-}
-
-/// SBR `option/processing.go` ModuleOptions.
-#[derive(Debug, Clone, Default)]
-pub struct ModuleOptions {
-    pub id: Option<String>,
-    pub name: Option<String>,
-    pub url: Option<String>,
-    pub enabled: bool,
-    pub content: Option<String>,
-    pub updated_at: i64,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct ExperimentalOptions {
     pub cache_file: Option<CacheFileOptions>,
@@ -626,10 +608,10 @@ pub struct ExperimentalOptions {
     /// DebugOptions present with any field set (Go runtime knobs).
     pub debug_set: bool,
     pub observability: Option<ObservabilityOptions>,
-    pub http_rewrite: Option<ProcessingOptions>,
-    pub mitm: Option<ProcessingOptions>,
-    pub scripts: Option<ProcessingOptions>,
-    pub modules: Vec<ModuleOptions>,
+    pub http_rewrite: Option<crate::RewriteOptions>,
+    pub mitm: Option<crate::MitmOptions>,
+    pub scripts: Option<crate::ScriptsOptions>,
+    pub modules: Vec<crate::ModuleOptions>,
     pub urltest_unified_delay: bool,
 }
 
@@ -723,18 +705,6 @@ fn parse_clash_api(v: &Value) -> Result<ClashApiOptions, ConfigError> {
     })
 }
 
-fn parse_processing(
-    v: &Value,
-    what: &str,
-    keys: &[&str],
-) -> Result<ProcessingOptions, ConfigError> {
-    let obj = obj_of(v, what)?;
-    check_keys(obj, keys, what)?;
-    Ok(ProcessingOptions {
-        enabled: get_bool(obj, "enabled"),
-    })
-}
-
 pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, ConfigError> {
     let obj = obj_of(v, "experimental")?;
     check_keys(
@@ -824,93 +794,18 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
         });
     }
     // SBR experimental/httpdebug/{mitm,rewrite,script}_config.go
-    // top-level fields.
+    // full field modeling lives in processing.rs.
     if let Some(v) = obj.get("mitm") {
-        out.mitm = Some(parse_processing(
-            v,
-            "experimental.mitm",
-            &[
-                "enabled",
-                "hosts",
-                "ports",
-                "packages",
-                "tcp",
-                "h2",
-                "h3",
-                "skip_server_cert_verify",
-                "block_quic",
-            ],
-        )?);
+        out.mitm = Some(crate::processing::parse_mitm(v)?);
     }
     if let Some(v) = obj.get("scripts") {
-        out.scripts = Some(parse_processing(
-            v,
-            "experimental.scripts",
-            &[
-                "enabled",
-                "ports",
-                "packages",
-                "max_body_bytes",
-                "http",
-                "stream",
-                "cron",
-                "event",
-                "generic",
-                "resources",
-            ],
-        )?);
+        out.scripts = Some(crate::processing::parse_scripts(v)?);
     }
     if let Some(v) = obj.get("http_rewrite") {
-        out.http_rewrite = Some(parse_processing(
-            v,
-            "experimental.http_rewrite",
-            &[
-                "enabled",
-                "ports",
-                "packages",
-                "max_body_bytes",
-                "max_request_body_bytes",
-                "max_response_body_bytes",
-                "header_rewrite",
-                "url_rewrite",
-                "map_remote",
-                "body_rewrite",
-                "map_local",
-                "resources",
-            ],
-        )?);
+        out.http_rewrite = Some(crate::processing::parse_rewrite(v)?);
     }
     if let Some(v) = obj.get("modules") {
-        let modules = v
-            .as_array()
-            .ok_or_else(|| invalid("experimental.modules must be an array"))?;
-        for module in modules {
-            let module = obj_of(module, "experimental.modules[]")?;
-            check_keys(
-                module,
-                &[
-                    "id",
-                    "name",
-                    "url",
-                    "enabled",
-                    "content",
-                    "attachments",
-                    "updated_at",
-                ],
-                "experimental.modules[]",
-            )?;
-            out.modules.push(ModuleOptions {
-                id: get_str(module, "id"),
-                name: get_str(module, "name"),
-                url: get_str(module, "url"),
-                enabled: get_bool(module, "enabled"),
-                content: get_str(module, "content"),
-                updated_at: module
-                    .get("updated_at")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0),
-            });
-        }
+        out.modules = crate::processing::parse_modules(v)?;
     }
     Ok(out)
 }

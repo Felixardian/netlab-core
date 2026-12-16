@@ -498,26 +498,14 @@ impl Engine {
         if exp.observability.as_ref().is_some_and(|o| o.enabled) {
             bad.push("experimental.observability unimplemented".into());
         }
-        if exp.mitm.as_ref().is_some_and(|o| o.enabled) {
-            bad.push("experimental.mitm unimplemented".into());
+        // SBR deep processing (mitm/http_rewrite/scripts/modules)
+        // runs in engine::processing; compile problems and a
+        // missing CA fail startup listing all of them.
+        if let Some(error) = &self.processing.compile_error {
+            bad.push(format!("experimental processing: {error}"));
         }
-        if exp.scripts.as_ref().is_some_and(|o| o.enabled) {
-            bad.push("experimental.scripts unimplemented".into());
-        }
-        if exp.http_rewrite.as_ref().is_some_and(|o| o.enabled) {
-            bad.push("experimental.http_rewrite unimplemented".into());
-        }
-        for module in &exp.modules {
-            if module.enabled {
-                bad.push(format!(
-                    "experimental.modules[{}] unimplemented",
-                    module
-                        .id
-                        .as_deref()
-                        .or(module.name.as_deref())
-                        .unwrap_or("?")
-                ));
-            }
+        if exp.mitm.as_ref().is_some_and(|mitm| mitm.active()) && self.processing.ca().is_none() {
+            bad.push("MITM needs a generated CA: set one via the host interface first".into());
         }
         if exp.urltest_unified_delay {
             bad.push("experimental.urltest_unified_delay unimplemented".into());
@@ -551,6 +539,14 @@ impl Engine {
         }
         if self.options.ntp.enabled {
             self.start_ntp();
+        }
+        if self.processing.active() {
+            self.processing.clone().start_cron(self.clone());
+            self.processing.notify_event(self, "engine-started");
+            self.log(
+                LogLevel::Info,
+                "Profile MITM, HTTP rewrite and script settings applied",
+            );
         }
         self.log(LogLevel::Info, "sing-box started");
         Ok(())

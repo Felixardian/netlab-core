@@ -68,6 +68,7 @@ pub mod dns;
 pub mod endpoint;
 pub mod inbound;
 pub mod outbound;
+pub mod processing;
 pub mod provider;
 pub mod route;
 pub mod rule_set;
@@ -78,6 +79,7 @@ pub use dns::*;
 pub use endpoint::*;
 pub use inbound::*;
 pub use outbound::*;
+pub use processing::*;
 pub use provider::*;
 pub use route::*;
 pub use rule_set::*;
@@ -283,6 +285,25 @@ pub struct XHttpOptions {
 }
 
 pub fn parse(input: &str) -> Result<Options, ConfigError> {
+    // SBR libbox expandModuleConfig (experimental/libbox/
+    // ui_modules.go): enabled modules expand into the profile
+    // before parsing; the stored module list is retained on the
+    // result for host status queries. Enabling a module never
+    // flips the mitm/http_rewrite/scripts master switches.
+    let stored_modules = {
+        let raw: Value = serde_json::from_str(input)?;
+        match raw.get("experimental").and_then(|exp| exp.get("modules")) {
+            Some(modules) => parse_modules(modules)?,
+            None => Vec::new(),
+        }
+    };
+    let expanded;
+    let input = if stored_modules.is_empty() {
+        input
+    } else {
+        expanded = expand_modules(input)?;
+        &expanded
+    };
     let value: Value = serde_json::from_str(input)?;
     let obj = value
         .as_object()
@@ -428,6 +449,7 @@ pub fn parse(input: &str) -> Result<Options, ConfigError> {
             Err(e) => problems.push(e.to_string()),
         }
     }
+    options.experimental.modules = stored_modules;
     validate(&options, &mut problems);
     if problems.is_empty() {
         Ok(options)

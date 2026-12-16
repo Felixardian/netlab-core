@@ -381,7 +381,8 @@ async fn unimplemented_services_listed_at_startup() {
         "debug": {"listen": "127.0.0.1:6060"},
         "observability": {"enabled": true},
         "mitm": {"enabled": true},
-        "modules": [{"id": "m1", "enabled": true}]
+        "modules": [{"id": "m1", "enabled": true,
+          "content": "{\"format\":\"sbr-module\",\"version\":1}"}]
       }
     }"#;
     // modeling/validation passes; startup lists everything
@@ -397,8 +398,8 @@ async fn unimplemented_services_listed_at_startup() {
         "experimental.v2ray_api",
         "experimental.debug",
         "experimental.observability",
-        "experimental.mitm",
-        "experimental.modules[m1]",
+        // experimental.mitm/modules are implemented now (SBR
+        // deep processing); mitm without hosts is inactive.
     ] {
         assert!(err.contains(needle), "missing {needle} in: {err}");
     }

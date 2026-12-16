@@ -120,6 +120,26 @@ int32_t sbffi_send_notification(SbService *service, const char *identifier,
                                 const char *type_name, int32_t type_id,
                                 const char *title, const char *body,
                                 const char *open_url, char **err_out);
+/* SBR deep processing: MitM CA, modules, scripts. */
+int32_t sbffi_mitm_generate_ca(char **out_json, char **err_out);
+int32_t sbffi_needs_mitm_ca(const char *config, int32_t *out_needs,
+                            char **err_out);
+int32_t sbffi_service_set_mitm_ca(SbService *service, const char *cert_pem,
+                                  const char *key_pem, char **err_out);
+int32_t sbffi_service_set_processing_directory(SbService *service,
+                                               const char *directory,
+                                               char **err_out);
+int32_t sbffi_processing_status(SbService *service, char **out_json,
+                                char **err_out);
+int32_t sbffi_modules(const char *config, char **out_json, char **err_out);
+int32_t sbffi_describe_module(const char *config, const char *id,
+                              char **out_json, char **err_out);
+int32_t sbffi_module_panels(const char *config, char **out_json,
+                            char **err_out);
+int32_t sbffi_run_script_task(SbService *service, const char *kind,
+                              int32_t index, char **err_out);
+int32_t sbffi_notify_script_event(SbService *service, const char *event,
+                                  char **err_out);
 /* Always errors naming the unported libbox feature. */
 int32_t sbffi_unimplemented(const char *feature, char **err_out);
 

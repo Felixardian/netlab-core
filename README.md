@@ -43,7 +43,7 @@ adapter traits.
 - `engine` — route evaluation, DNS layer, providers, UDP NAT
   sessions, urltest health checks, rule-sets/SRS, services
   (log, cache_file, clash_api, ntp).
-- `box` — instance assembly, lifecycle, MitM placeholder, CLI
+- `box` — instance assembly, lifecycle, MitM surface re-export, CLI
   (`check <config>`), integration tests.
 - `ffi` — SBR host interface (libbox equivalent): C-ABI `sbffi_*`
   plus Android JNI thin layer; see `ffi/README.md` for the
@@ -88,7 +88,25 @@ ECH config parsing with explicit handshake error, TLS fields
 incl. pinning/custom roots/client cert/fragment, ws early data,
 grpc/httpupgrade/http/quic/xhttp transports, multiplex
 smux/yamux/h2mux with padding, vless vision padding, vless
-encryption mlkem768x25519plus).
+encryption mlkem768x25519plus),
+and the SBR deep-processing extension (reference:
+Felixardian/sing-box branch SBR `experimental/httpdebug/` +
+`experimental/libbox/ui_*.go`): MitM CA generation (ECDSA P-256,
+`SBR Root CA <fingerprint>` CN, rcgen) with per-host leaf signing
+and an external-signer hook for Android Keystore, TLS SNI sniffing
+with hostname allowlist (Surge host-list semantics) terminating
+h1/h2 and passing non-matching traffic through untouched, HTTP
+rewrite (header/url reject+redirect/map-remote/body regex/
+map-local), Surge-style scripts on the pure-Rust boa engine
+($request/$response/$done/$httpClient/$persistentStore/
+$notification/$environment/$network/$script/$argument/console/
+timers, cron/event/generic tasks), and modules (`sbr-module`
+.sbrmd + legacy `b-box-module` .bbmd, expansion ordering, master
+switches never flipped by enabling a module, panels/describe).
+Not yet ported in processing (explicit startup errors): MitM
+h3/QUIC + block_quic enforcement, raw-TCP MitM, stream/websocket
+scripts, gRPC unary, jq body rewrite, file/URL resources and
+remote script_path, tun-inbound processing.
 Other services/experimental sections are modeled and rejected
 at startup listing all of them. Everything else reports unimplemented
 explicitly; deviations are stated in module docs.

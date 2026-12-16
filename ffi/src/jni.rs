@@ -629,6 +629,10 @@ jni_json!(
     Java_com_sbr_box_core_SingBoxNative_nativeStatus,
     sbffi_status
 );
+jni_json!(
+    Java_com_sbr_box_core_SingBoxNative_nativeProcessingStatus,
+    sbffi_processing_status
+);
 
 macro_rules! jni_string_arg {
     ($name:ident, $call:expr) => {
@@ -670,6 +674,14 @@ jni_string_arg!(
 jni_string_arg!(
     Java_com_sbr_box_core_SingBoxNative_nativeUpdateHostEnvironment,
     sbffi_update_host_environment
+);
+jni_string_arg!(
+    Java_com_sbr_box_core_SingBoxNative_nativeSetProcessingDirectory,
+    sbffi_service_set_processing_directory
+);
+jni_string_arg!(
+    Java_com_sbr_box_core_SingBoxNative_nativeNotifyScriptEvent,
+    sbffi_notify_script_event
 );
 
 #[no_mangle]
