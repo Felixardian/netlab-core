@@ -505,6 +505,8 @@ impl Scope {
     }
 }
 
+type QuicSessionKey = (String, std::net::IpAddr, u16, String, u16);
+
 pub struct Processing {
     mitm: Option<MitmOptions>,
     mitm_hosts: Vec<MitmHost>,
@@ -521,12 +523,7 @@ pub struct Processing {
     skipped: AtomicI64,
     parsed_requests: AtomicI64,
     blocked_quic: AtomicI64,
-    quic_sessions: Mutex<
-        HashMap<
-            (String, std::net::IpAddr, u16, String, u16),
-            tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-        >,
-    >,
+    quic_sessions: Mutex<HashMap<QuicSessionKey, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
 }
 
 struct RewriteProgram {
