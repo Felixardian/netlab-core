@@ -45,6 +45,16 @@ pub struct TargetMeta {
     pub query_type: Option<u16>,
     /// SBR `domain_is_ech`: destination was sniffed as ECH.
     pub domain_is_ech: bool,
+    /// Domain from sniffing (adapter.InboundContext.Domain);
+    /// domain conditions match it while dialing keeps `host`.
+    pub sniffed_domain: Option<String>,
+    /// Inbound domain_resolver (server tag, strategy): resolve
+    /// the destination domain at the inbound before routing
+    /// (option/inbound.go DomainResolver).
+    pub domain_resolver: Option<(String, Option<String>)>,
+    /// IPs from a DNS evaluate response, for response-based
+    /// ip_cidr/ip_is_private matching (dns/router.go).
+    pub response_ips: Vec<IpAddr>,
     pub interface_addresses: Vec<IpAddr>,
 }
 

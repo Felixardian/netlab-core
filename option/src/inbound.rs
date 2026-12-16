@@ -1,3 +1,20 @@
+//! Inbound options (official: `option/inbound.go` ListenOptions,
+//! `option/simple.go` socks/http/mixed, `option/direct.go`,
+//! `option/shadowsocks.go`, `option/vless.go`, `option/vmess.go`,
+//! `option/trojan.go`, `option/anytls.go`, `option/shadowtls.go`,
+//! `option/naive.go`, `option/hysteria.go`, `option/hysteria2.go`,
+//! `option/tuic.go`, `option/snell.go`, `option/redir.go`,
+//! `option/cloudflared.go`, `option/tailcat.go`, `option/tls.go`
+//! InboundTLSOptions; SBR extension `ebpf` from Felixardian/sing-box
+//! branch SBR `constant/proxy.go` + `include/ebpf*.go`).
+//!
+//! Legacy inbound sniff fields are rejected with the official
+//! message (sniffing is a route rule action since 1.11, removed
+//! from inbounds in 1.13). Listen fields without a runtime
+//! (bind_interface/routing_mark/reuse_addr/netns/tcp_fast_open/
+//! tcp_multi_path/udp_fragment/keep-alive tuning) error explicitly
+//! when set to a non-default value, listing all of them.
+
 use crate::*;
 use serde_json::{Map, Value};
 
@@ -7,18 +24,552 @@ pub struct Inbound {
     pub kind: InboundKind,
 }
 
+impl Inbound {
+    pub fn type_name(&self) -> &'static str {
+        self.kind.type_name()
+    }
+    pub fn listen(&self) -> Option<&ListenOptions> {
+        self.kind.listen()
+    }
+}
+
+/// `option/inbound.go` ListenOptions (runtime-supported subset;
+/// the rest is validated and errors when set, see parse_listen).
+#[derive(Debug, Clone, Default)]
+pub struct ListenOptions {
+    pub listen: Option<String>,
+    pub listen_port: u16,
+    /// UDPTimeoutCompat normalized to a Go duration string;
+    /// None = 5m default (constant/timeout.go UDPTimeout).
+    pub udp_timeout: Option<String>,
+    /// Inbound detour tag (route/route.go InboundDetour): the
+    /// accepted connection is injected into that inbound.
+    pub detour: Option<String>,
+}
+
+impl ListenOptions {
+    pub fn udp_timeout_duration(&self) -> std::time::Duration {
+        self.udp_timeout
+            .as_deref()
+            .and_then(parse_duration)
+            .unwrap_or(std::time::Duration::from_secs(300))
+    }
+    /// TCP bind address; official listener_tcp.go defaults the
+    /// listen IP to 127.0.0.1 when unset.
+    pub fn tcp_bind(&self) -> (String, u16) {
+        (
+            self.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+            self.listen_port,
+        )
+    }
+    /// UDP bind address; official listener.go defaults the
+    /// listen IP to 0.0.0.0 when unset.
+    pub fn udp_bind(&self) -> (String, u16) {
+        (
+            self.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
+            self.listen_port,
+        )
+    }
+}
+
+pub(crate) const LISTEN_KEYS: &[&str] = &[
+    "listen",
+    "listen_port",
+    "bind_interface",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "disable_tcp_keep_alive",
+    "tcp_keep_alive",
+    "tcp_keep_alive_interval",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "udp_fragment",
+    "udp_timeout",
+    "detour",
+    "proxy_protocol",
+    "proxy_protocol_accept_no_header",
+    // Legacy inbound fields: recognized for the official rejection.
+    "sniff",
+    "sniff_override_destination",
+    "sniff_timeout",
+    "domain_strategy",
+    "udp_disable_domain_unmapping",
+];
+
+pub(crate) fn parse_listen(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<ListenOptions, ConfigError> {
+    // option/inbound.go UnmarshalJSONContext legacy rejection.
+    if get_bool(obj, "sniff")
+        || get_bool(obj, "sniff_override_destination")
+        || obj.get("sniff_timeout").is_some_and(|v| !v.is_null())
+        || get_str(obj, "domain_strategy").is_some_and(|s| !s.is_empty())
+        || get_bool(obj, "udp_disable_domain_unmapping")
+    {
+        return Err(invalid(
+            "legacy inbound fields are deprecated in sing-box 1.11.0 and removed in sing-box 1.13.0, checkout migration: https://sing-box.sagernet.org/en/docs/migration/#migrate-legacy-inbound-fields-to-rule-actions",
+        ));
+    }
+    let mut problems: Vec<String> = Vec::new();
+    // Platform socket options with no runtime yet: non-default
+    // values error explicitly, all listed at once.
+    for key in [
+        "bind_interface",
+        "netns",
+        "reuse_addr",
+        "disable_tcp_keep_alive",
+        "tcp_fast_open",
+        "tcp_multi_path",
+        "proxy_protocol",
+        "proxy_protocol_accept_no_header",
+    ] {
+        let set = match obj.get(key) {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(Value::Null) | None => false,
+            Some(_) => true,
+        };
+        if set {
+            problems.push(key.to_string());
+        }
+    }
+    if obj
+        .get("routing_mark")
+        .is_some_and(|v| !v.is_null() && v.as_u64() != Some(0) && v.as_str() != Some("0"))
+    {
+        problems.push("routing_mark".into());
+    }
+    for key in ["tcp_keep_alive", "tcp_keep_alive_interval"] {
+        if let Some(v) = obj.get(key) {
+            let zero = v
+                .as_str()
+                .is_some_and(|s| parse_duration(s).is_some_and(|d| d.is_zero()))
+                || v.as_u64() == Some(0);
+            if !v.is_null() && !zero {
+                problems.push(key.to_string());
+            }
+        }
+    }
+    if obj.get("udp_fragment").is_some_and(|v| !v.is_null()) {
+        problems.push("udp_fragment".into());
+    }
+    if !problems.is_empty() {
+        return Err(invalid(format!(
+            "{what}: unimplemented listen fields: {}",
+            problems.join(", ")
+        )));
+    }
+    let listen = get_str(obj, "listen").filter(|s| !s.is_empty());
+    if let Some(addr) = &listen {
+        if addr.parse::<std::net::IpAddr>().is_err() {
+            return Err(invalid(format!("{what}: invalid listen address: {addr}")));
+        }
+    }
+    let udp_timeout = match obj.get("udp_timeout") {
+        None => None,
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(secs) if secs >= 0 => Some(format!("{secs}s")),
+            _ => return Err(invalid(format!("{what}: invalid udp_timeout"))),
+        },
+        Some(Value::String(v)) if parse_duration(v).is_some() => Some(v.clone()),
+        Some(_) => return Err(invalid(format!("{what}: invalid udp_timeout"))),
+    };
+    Ok(ListenOptions {
+        listen,
+        listen_port: get_u16(obj, "listen_port").unwrap_or(0),
+        udp_timeout,
+        detour: get_str(obj, "detour").filter(|s| !s.is_empty()),
+    })
+}
+
+/// `option/tls.go` InboundTLSOptions (runtime-supported subset;
+/// ech/reality/acme/certificate_provider/kernel_tx/rx and custom
+/// cipher/curve lists error explicitly when set).
+#[derive(Debug, Clone, Default)]
+pub struct InboundTlsOptions {
+    pub enabled: bool,
+    pub server_name: Option<String>,
+    pub alpn: Vec<String>,
+    pub min_version: String,
+    pub max_version: String,
+    pub certificate: Vec<String>,
+    pub certificate_path: String,
+    pub key: Vec<String>,
+    pub key_path: String,
+    /// "", "no", "request", "require-any", "verify-if-given",
+    /// "require-and-verify" (option/tls.go ClientAuthType).
+    pub client_authentication: String,
+    pub client_certificate: Vec<String>,
+    pub client_certificate_path: Vec<String>,
+    pub handshake_timeout: Option<String>,
+}
+
+pub(crate) fn parse_inbound_tls(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<Option<InboundTlsOptions>, ConfigError> {
+    let Some(tls) = obj.get("tls") else {
+        return Ok(None);
+    };
+    let tls = obj_of(tls, &format!("{what}.tls"))?;
+    check_keys(
+        tls,
+        &[
+            "enabled",
+            "server_name",
+            "insecure",
+            "alpn",
+            "min_version",
+            "max_version",
+            "cipher_suites",
+            "curve_preferences",
+            "certificate",
+            "certificate_path",
+            "client_authentication",
+            "client_certificate",
+            "client_certificate_path",
+            "client_certificate_sha256",
+            "client_certificate_public_key_sha256",
+            "key",
+            "key_path",
+            "kernel_tx",
+            "kernel_rx",
+            "handshake_timeout",
+            "certificate_provider",
+            "acme",
+            "ech",
+            "reality",
+        ],
+        &format!("{what}.tls"),
+    )?;
+    let mut problems: Vec<String> = Vec::new();
+    for key in [
+        "cipher_suites",
+        "curve_preferences",
+        "client_certificate_sha256",
+        "client_certificate_public_key_sha256",
+    ] {
+        if !get_str_list(tls, key).is_empty() {
+            problems.push(key.into());
+        }
+    }
+    for key in ["kernel_tx", "kernel_rx"] {
+        if get_bool(tls, key) {
+            problems.push(key.into());
+        }
+    }
+    for key in ["certificate_provider", "acme", "ech", "reality"] {
+        if tls.get(key).is_some_and(|v| !v.is_null()) {
+            problems.push(key.into());
+        }
+    }
+    if !problems.is_empty() {
+        return Err(invalid(format!(
+            "{what}.tls: unimplemented fields: {}",
+            problems.join(", ")
+        )));
+    }
+    let min_version = get_str(tls, "min_version").unwrap_or_default();
+    let max_version = get_str(tls, "max_version").unwrap_or_default();
+    for (name, value) in [("min_version", &min_version), ("max_version", &max_version)] {
+        if !matches!(value.as_str(), "" | "1.0" | "1.1" | "1.2" | "1.3") {
+            return Err(invalid(format!("{what}.tls: unknown {name}: {value}")));
+        }
+    }
+    let client_authentication = get_str(tls, "client_authentication").unwrap_or_default();
+    if !matches!(
+        client_authentication.as_str(),
+        "" | "no" | "request" | "require-any" | "verify-if-given" | "require-and-verify"
+    ) {
+        return Err(invalid(format!(
+            "{what}.tls: unknown client_authentication: {client_authentication}"
+        )));
+    }
+    let handshake_timeout = get_str(tls, "handshake_timeout");
+    if let Some(v) = &handshake_timeout {
+        if parse_duration(v).is_none() {
+            return Err(invalid(format!(
+                "{what}.tls: invalid handshake_timeout: {v}"
+            )));
+        }
+    }
+    Ok(Some(InboundTlsOptions {
+        enabled: get_bool(tls, "enabled"),
+        server_name: get_str(tls, "server_name").filter(|s| !s.is_empty()),
+        alpn: get_str_list(tls, "alpn"),
+        min_version,
+        max_version,
+        certificate: get_str_list(tls, "certificate"),
+        certificate_path: get_str(tls, "certificate_path").unwrap_or_default(),
+        key: get_str_list(tls, "key"),
+        key_path: get_str(tls, "key_path").unwrap_or_default(),
+        client_authentication,
+        client_certificate: get_str_list(tls, "client_certificate"),
+        client_certificate_path: get_str_list(tls, "client_certificate_path"),
+        handshake_timeout,
+    }))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct User {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+/// Users with a display name (trojan/vless/vmess/anytls/hy2/tuic/
+/// shadowtls/shadowsocks user lists in their option files).
+#[derive(Debug, Clone, Default)]
+pub struct NamedUser {
+    pub name: String,
+    pub password: String,
+    pub uuid: String,
+    pub alter_id: i64,
+    pub flow: String,
+}
+
+fn parse_users(obj: &Map<String, Value>, what: &str) -> Result<Vec<User>, ConfigError> {
+    match obj.get("users") {
+        Some(u) => {
+            serde_json::from_value(u.clone()).map_err(|e| invalid(format!("{what} users: {e}")))
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+fn parse_named_users(
+    obj: &Map<String, Value>,
+    what: &str,
+    keys: &[&str],
+) -> Result<Vec<NamedUser>, ConfigError> {
+    let mut out = Vec::new();
+    let Some(users) = obj.get("users") else {
+        return Ok(out);
+    };
+    let users = users
+        .as_array()
+        .ok_or_else(|| invalid(format!("{what} users must be an array")))?;
+    for user in users {
+        let user = obj_of(user, &format!("{what} user"))?;
+        check_keys(user, keys, &format!("{what} user"))?;
+        out.push(NamedUser {
+            name: get_str(user, "name").unwrap_or_default(),
+            password: get_str(user, "password").unwrap_or_default(),
+            uuid: get_str(user, "uuid").unwrap_or_default(),
+            alter_id: user.get("alterId").and_then(Value::as_i64).unwrap_or(0),
+            flow: get_str(user, "flow").unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
+fn parse_network_list(obj: &Map<String, Value>, what: &str) -> Result<Vec<String>, ConfigError> {
+    let list = get_str_list(obj, "network");
+    for item in &list {
+        if item != "tcp" && item != "udp" {
+            return Err(invalid(format!("{what}: unknown network: {item}")));
+        }
+    }
+    Ok(list)
+}
+
+/// Inbound multiplex (option/multiplex.go InboundMultiplexOptions):
+/// modeled; enabled errors explicitly (smux server not ported).
+fn check_multiplex(obj: &Map<String, Value>, what: &str) -> Result<(), ConfigError> {
+    if let Some(mux) = obj.get("multiplex") {
+        let mux = obj_of(mux, &format!("{what}.multiplex"))?;
+        check_keys(
+            mux,
+            &["enabled", "padding", "brutal"],
+            &format!("{what}.multiplex"),
+        )?;
+        if get_bool(mux, "enabled") {
+            return Err(invalid(format!("{what}: multiplex inbound unimplemented")));
+        }
+    }
+    Ok(())
+}
+
+/// V2Ray transport on a server inbound (option/v2ray_transport.go):
+/// modeled via the shared parser; ws/httpupgrade servers are
+/// implemented, the rest error explicitly at parse time.
+fn parse_inbound_transport(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<Option<Transport>, ConfigError> {
+    match obj.get("transport") {
+        None => Ok(None),
+        Some(_) => {
+            let transport = parse_transport(obj, what)?;
+            match &transport {
+                Some(Transport::WebSocket { .. }) | Some(Transport::HttpUpgrade { .. }) => {
+                    Ok(transport)
+                }
+                Some(other) => Err(invalid(format!(
+                    "{what}: inbound transport {} unimplemented (websocket/httpupgrade only)",
+                    other.type_name()
+                ))),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum InboundKind {
     Mixed {
-        listen: String,
-        listen_port: u16,
+        listen: ListenOptions,
         users: Vec<User>,
-        /// ListenOptions.udp_timeout (option/inbound.go
-        /// UDPTimeoutCompat: bare number = seconds); None = 5m
-        /// default (constant/timeout.go UDPTimeout).
-        udp_timeout: Option<String>,
+        tls: Option<InboundTlsOptions>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    Socks {
+        listen: ListenOptions,
+        users: Vec<User>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    Http {
+        listen: ListenOptions,
+        users: Vec<User>,
+        tls: Option<InboundTlsOptions>,
+        domain_resolver: Option<DomainResolver>,
+        /// option/simple.go HTTPInboundOptions.Version (default [1,2]).
+        versions: Vec<i64>,
+    },
+    Direct {
+        listen: ListenOptions,
+        network: Vec<String>,
+        override_address: Option<String>,
+        override_port: u16,
+    },
+    Shadowsocks {
+        listen: ListenOptions,
+        network: Vec<String>,
+        method: String,
+        password: String,
+        users: Vec<NamedUser>,
+    },
+    Vless {
+        listen: ListenOptions,
+        users: Vec<NamedUser>,
+        tls: Option<InboundTlsOptions>,
+        transport: Option<Transport>,
+    },
+    Vmess {
+        listen: ListenOptions,
+        users: Vec<NamedUser>,
+        tls: Option<InboundTlsOptions>,
+        transport: Option<Transport>,
+    },
+    Trojan {
+        listen: ListenOptions,
+        users: Vec<NamedUser>,
+        tls: Option<InboundTlsOptions>,
+        transport: Option<Transport>,
+        fallback: Option<(String, u16)>,
+        fallback_for_alpn: Vec<(String, String, u16)>,
+    },
+    AnyTls {
+        listen: ListenOptions,
+        users: Vec<NamedUser>,
+        tls: Option<InboundTlsOptions>,
+        padding_scheme: Vec<String>,
+    },
+    ShadowTls {
+        listen: ListenOptions,
+        version: i64,
+        password: String,
+        users: Vec<NamedUser>,
+        handshake: Option<(String, u16)>,
+        handshake_for_server_name: Vec<(String, String, u16)>,
+        strict_mode: bool,
+        wildcard_sni: String,
+    },
+    Hysteria2 {
+        listen: ListenOptions,
+        up_mbps: i64,
+        down_mbps: i64,
+        obfs_type: String,
+        obfs_password: String,
+        users: Vec<NamedUser>,
+        ignore_client_bandwidth: bool,
+        tls: Option<InboundTlsOptions>,
+        quic: QuicOptions,
+        masquerade: Option<String>,
+        bbr_profile: String,
+    },
+    Tuic {
+        listen: ListenOptions,
+        users: Vec<NamedUser>,
+        congestion_control: String,
+        auth_timeout: Option<String>,
+        zero_rtt_handshake: bool,
+        heartbeat: Option<String>,
+        tls: Option<InboundTlsOptions>,
+        quic: QuicOptions,
+    },
+    Naive {
+        listen: ListenOptions,
+        users: Vec<User>,
+        network: Vec<String>,
+        quic_congestion_control: String,
+        tls: Option<InboundTlsOptions>,
     },
     Tun(Box<TunOptions>),
+    /// Modeled/validated types whose runtime is platform- or
+    /// endpoint-bound and not ported; startup errors explicitly
+    /// listing every such inbound (redirect/tproxy need original
+    /// destination syscalls, cloudflared/tailcat need their
+    /// control planes, ebpf is the SBR kernel module, hysteria v1
+    /// and snell servers are not ported yet).
+    Unimplemented {
+        type_name: String,
+        reason: String,
+    },
+}
+
+impl InboundKind {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            InboundKind::Mixed { .. } => "mixed",
+            InboundKind::Socks { .. } => "socks",
+            InboundKind::Http { .. } => "http",
+            InboundKind::Direct { .. } => "direct",
+            InboundKind::Shadowsocks { .. } => "shadowsocks",
+            InboundKind::Vless { .. } => "vless",
+            InboundKind::Vmess { .. } => "vmess",
+            InboundKind::Trojan { .. } => "trojan",
+            InboundKind::AnyTls { .. } => "anytls",
+            InboundKind::ShadowTls { .. } => "shadowtls",
+            InboundKind::Hysteria2 { .. } => "hysteria2",
+            InboundKind::Tuic { .. } => "tuic",
+            InboundKind::Naive { .. } => "naive",
+            InboundKind::Tun(_) => "tun",
+            InboundKind::Unimplemented { .. } => "unimplemented",
+        }
+    }
+    pub fn listen(&self) -> Option<&ListenOptions> {
+        match self {
+            InboundKind::Mixed { listen, .. }
+            | InboundKind::Socks { listen, .. }
+            | InboundKind::Http { listen, .. }
+            | InboundKind::Direct { listen, .. }
+            | InboundKind::Shadowsocks { listen, .. }
+            | InboundKind::Vless { listen, .. }
+            | InboundKind::Vmess { listen, .. }
+            | InboundKind::Trojan { listen, .. }
+            | InboundKind::AnyTls { listen, .. }
+            | InboundKind::ShadowTls { listen, .. }
+            | InboundKind::Hysteria2 { listen, .. }
+            | InboundKind::Tuic { listen, .. }
+            | InboundKind::Naive { listen, .. } => Some(listen),
+            InboundKind::Tun(_) | InboundKind::Unimplemented { .. } => None,
+        }
+    }
 }
 
 /// `option/tun.go` TunInboundOptions (all fields; SBR branch adds
@@ -97,67 +648,584 @@ pub struct TunHttpProxyOptions {
     pub match_domain: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct User {
-    pub username: String,
-    #[serde(default)]
-    pub password: String,
+fn keys_with(extra: &'static [&'static str]) -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = vec!["type", "tag"];
+    keys.extend_from_slice(LISTEN_KEYS);
+    keys.extend_from_slice(extra);
+    keys
+}
+
+fn server_options_of(v: &Value, what: &str) -> Result<(String, u16), ConfigError> {
+    let obj = obj_of(v, what)?;
+    check_keys(obj, &["server", "server_port"], what)?;
+    Ok((
+        get_str(obj, "server").ok_or_else(|| invalid(format!("{what} missing server")))?,
+        get_u16(obj, "server_port")
+            .ok_or_else(|| invalid(format!("{what} missing server_port")))?,
+    ))
 }
 
 pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigError> {
     let obj = obj_of(v, "inbound")?;
     let ty = get_str(obj, "type").ok_or_else(|| invalid("inbound missing type"))?;
     let tag = tag_of(obj, index);
-    match ty.as_str() {
+    let kind = match ty.as_str() {
         "mixed" => {
             check_keys(
                 obj,
-                &[
-                    "type",
-                    "tag",
-                    "listen",
-                    "listen_port",
-                    "users",
-                    "set_system_proxy",
-                    "udp_timeout",
-                ],
+                &keys_with(&["users", "set_system_proxy", "domain_resolver", "tls"]),
                 "mixed inbound",
             )?;
             if get_bool(obj, "set_system_proxy") {
                 return Err(invalid("mixed inbound: set_system_proxy is unimplemented"));
             }
-            let users: Vec<User> = match obj.get("users") {
-                Some(u) => serde_json::from_value(u.clone())
-                    .map_err(|e| invalid(format!("mixed inbound users: {e}")))?,
-                None => Vec::new(),
-            };
-            // ListenOptions.udp_timeout (UDPTimeoutCompat).
-            let udp_timeout = match obj.get("udp_timeout") {
-                None => None,
-                Some(Value::Number(n)) => match n.as_i64() {
-                    Some(secs) if secs >= 0 => Some(format!("{secs}s")),
-                    _ => return Err(invalid("mixed inbound: invalid udp_timeout")),
-                },
-                Some(Value::String(v)) if parse_duration(v).is_some() => Some(v.clone()),
-                Some(_) => return Err(invalid("mixed inbound: invalid udp_timeout")),
-            };
-            Ok(Inbound {
-                tag,
-                kind: InboundKind::Mixed {
-                    listen: get_str(obj, "listen").unwrap_or_else(|| "127.0.0.1".into()),
-                    listen_port: get_u16(obj, "listen_port").unwrap_or(0),
-                    users,
-                    udp_timeout,
-                },
-            })
+            InboundKind::Mixed {
+                listen: parse_listen(obj, "mixed inbound")?,
+                users: parse_users(obj, "mixed inbound")?,
+                tls: parse_inbound_tls(obj, "mixed inbound")?,
+                domain_resolver: opt_resolver(obj)?,
+            }
         }
-        "tun" => Ok(Inbound {
-            tag,
-            kind: InboundKind::Tun(Box::new(parse_tun(obj)?)),
-        }),
-        other => Err(invalid(format!("unimplemented inbound type: {other}"))),
-    }
+        "socks" => {
+            check_keys(
+                obj,
+                &keys_with(&["users", "domain_resolver"]),
+                "socks inbound",
+            )?;
+            InboundKind::Socks {
+                listen: parse_listen(obj, "socks inbound")?,
+                users: parse_users(obj, "socks inbound")?,
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "http" => {
+            check_keys(
+                obj,
+                &keys_with(&[
+                    "users",
+                    "set_system_proxy",
+                    "domain_resolver",
+                    "version",
+                    "tls",
+                ]),
+                "http inbound",
+            )?;
+            if get_bool(obj, "set_system_proxy") {
+                return Err(invalid("http inbound: set_system_proxy is unimplemented"));
+            }
+            let mut versions: Vec<i64> = Vec::new();
+            match obj.get("version") {
+                Some(Value::Number(n)) => {
+                    versions.push(n.as_i64().unwrap_or(0));
+                }
+                Some(Value::Array(a)) => {
+                    for item in a {
+                        versions.push(item.as_i64().unwrap_or(0));
+                    }
+                }
+                Some(_) => return Err(invalid("http inbound: invalid version")),
+                None => {}
+            }
+            for version in &versions {
+                if ![1, 2, 3].contains(version) {
+                    return Err(invalid(format!("http inbound: unknown version: {version}")));
+                }
+            }
+            if versions.is_empty() {
+                versions = vec![1, 2];
+            }
+            InboundKind::Http {
+                listen: parse_listen(obj, "http inbound")?,
+                users: parse_users(obj, "http inbound")?,
+                tls: parse_inbound_tls(obj, "http inbound")?,
+                domain_resolver: opt_resolver(obj)?,
+                versions,
+            }
+        }
+        "direct" => {
+            check_keys(
+                obj,
+                &keys_with(&["network", "override_address", "override_port"]),
+                "direct inbound",
+            )?;
+            InboundKind::Direct {
+                listen: parse_listen(obj, "direct inbound")?,
+                network: parse_network_list(obj, "direct inbound")?,
+                override_address: get_str(obj, "override_address").filter(|s| !s.is_empty()),
+                override_port: get_u16(obj, "override_port").unwrap_or(0),
+            }
+        }
+        "shadowsocks" => {
+            check_keys(
+                obj,
+                &keys_with(&[
+                    "network",
+                    "method",
+                    "password",
+                    "users",
+                    "destinations",
+                    "multiplex",
+                    "managed",
+                ]),
+                "shadowsocks inbound",
+            )?;
+            check_multiplex(obj, "shadowsocks inbound")?;
+            if get_bool(obj, "managed") {
+                return Err(invalid(
+                    "shadowsocks inbound: managed mode unimplemented (ssm-api service)",
+                ));
+            }
+            if obj
+                .get("destinations")
+                .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            {
+                return Err(invalid("shadowsocks inbound: destinations unimplemented"));
+            }
+            let method = get_str(obj, "method")
+                .ok_or_else(|| invalid("shadowsocks inbound missing method"))?;
+            // option/shadowsocks.go ShadowsocksInboundOptions enum.
+            if !matches!(
+                method.as_str(),
+                "none"
+                    | "aes-128-gcm"
+                    | "aes-192-gcm"
+                    | "aes-256-gcm"
+                    | "chacha20-ietf-poly1305"
+                    | "xchacha20-ietf-poly1305"
+                    | "2022-blake3-aes-128-gcm"
+                    | "2022-blake3-aes-256-gcm"
+                    | "2022-blake3-chacha20-poly1305"
+            ) {
+                return Err(invalid(format!(
+                    "shadowsocks inbound: unknown method: {method}"
+                )));
+            }
+            InboundKind::Shadowsocks {
+                listen: parse_listen(obj, "shadowsocks inbound")?,
+                network: parse_network_list(obj, "shadowsocks inbound")?,
+                method,
+                password: get_str(obj, "password").unwrap_or_default(),
+                users: parse_named_users(obj, "shadowsocks inbound", &["name", "password"])?,
+            }
+        }
+        "vless" => {
+            check_keys(
+                obj,
+                &keys_with(&["users", "tls", "multiplex", "transport"]),
+                "vless inbound",
+            )?;
+            check_multiplex(obj, "vless inbound")?;
+            let users = parse_named_users(obj, "vless inbound", &["name", "uuid", "flow"])?;
+            for user in &users {
+                if user.uuid.is_empty() {
+                    return Err(invalid("vless inbound: user missing uuid"));
+                }
+                if !matches!(user.flow.as_str(), "" | "xtls-rprx-vision") {
+                    return Err(invalid(format!(
+                        "vless inbound: unknown flow: {}",
+                        user.flow
+                    )));
+                }
+            }
+            InboundKind::Vless {
+                listen: parse_listen(obj, "vless inbound")?,
+                users,
+                tls: parse_inbound_tls(obj, "vless inbound")?,
+                transport: parse_inbound_transport(obj, "vless inbound")?,
+            }
+        }
+        "vmess" => {
+            check_keys(
+                obj,
+                &keys_with(&["users", "tls", "multiplex", "transport"]),
+                "vmess inbound",
+            )?;
+            check_multiplex(obj, "vmess inbound")?;
+            let users = parse_named_users(obj, "vmess inbound", &["name", "uuid", "alterId"])?;
+            for user in &users {
+                if user.uuid.is_empty() {
+                    return Err(invalid("vmess inbound: user missing uuid"));
+                }
+            }
+            InboundKind::Vmess {
+                listen: parse_listen(obj, "vmess inbound")?,
+                users,
+                tls: parse_inbound_tls(obj, "vmess inbound")?,
+                transport: parse_inbound_transport(obj, "vmess inbound")?,
+            }
+        }
+        "trojan" => {
+            check_keys(
+                obj,
+                &keys_with(&[
+                    "users",
+                    "tls",
+                    "fallback",
+                    "fallback_for_alpn",
+                    "multiplex",
+                    "transport",
+                ]),
+                "trojan inbound",
+            )?;
+            check_multiplex(obj, "trojan inbound")?;
+            let fallback = match obj.get("fallback") {
+                Some(v) if !v.is_null() => Some(server_options_of(v, "trojan inbound fallback")?),
+                _ => None,
+            };
+            let mut fallback_for_alpn = Vec::new();
+            if let Some(map) = obj.get("fallback_for_alpn") {
+                let map = obj_of(map, "trojan inbound fallback_for_alpn")?;
+                for (alpn, v) in map {
+                    let (server, port) = server_options_of(v, "trojan inbound fallback_for_alpn")?;
+                    fallback_for_alpn.push((alpn.clone(), server, port));
+                }
+            }
+            InboundKind::Trojan {
+                listen: parse_listen(obj, "trojan inbound")?,
+                users: parse_named_users(obj, "trojan inbound", &["name", "password"])?,
+                tls: parse_inbound_tls(obj, "trojan inbound")?,
+                transport: parse_inbound_transport(obj, "trojan inbound")?,
+                fallback,
+                fallback_for_alpn,
+            }
+        }
+        "anytls" => {
+            check_keys(
+                obj,
+                &keys_with(&["users", "tls", "padding_scheme"]),
+                "anytls inbound",
+            )?;
+            InboundKind::AnyTls {
+                listen: parse_listen(obj, "anytls inbound")?,
+                users: parse_named_users(obj, "anytls inbound", &["name", "password"])?,
+                tls: parse_inbound_tls(obj, "anytls inbound")?,
+                padding_scheme: get_str_list(obj, "padding_scheme"),
+            }
+        }
+        "shadowtls" => {
+            check_keys(
+                obj,
+                &keys_with(&[
+                    "version",
+                    "password",
+                    "users",
+                    "handshake",
+                    "handshake_for_server_name",
+                    "strict_mode",
+                    "wildcard_sni",
+                ]),
+                "shadowtls inbound",
+            )?;
+            let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+            if ![0, 1, 2, 3].contains(&version) {
+                return Err(invalid(format!(
+                    "shadowtls inbound: unknown version: {version}"
+                )));
+            }
+            let handshake = match obj.get("handshake") {
+                Some(v) if !v.is_null() => {
+                    let hs = obj_of(v, "shadowtls inbound handshake")?;
+                    // ShadowTLSHandshakeOptions = ServerOptions +
+                    // DialerOptions; dialer fields error if set.
+                    let mut allowed: Vec<&str> = vec!["server", "server_port"];
+                    allowed.extend_from_slice(DIALER_KEYS);
+                    check_keys(hs, &allowed, "shadowtls inbound handshake")?;
+                    collect_unimpl(hs, "shadowtls inbound handshake", &[])?;
+                    Some((
+                        get_str(hs, "server")
+                            .ok_or_else(|| invalid("shadowtls inbound handshake missing server"))?,
+                        get_u16(hs, "server_port").unwrap_or(443),
+                    ))
+                }
+                _ => None,
+            };
+            let mut handshake_for_server_name = Vec::new();
+            if let Some(map) = obj.get("handshake_for_server_name") {
+                let map = obj_of(map, "shadowtls inbound handshake_for_server_name")?;
+                for (name, v) in map {
+                    let hs = obj_of(v, "shadowtls inbound handshake_for_server_name")?;
+                    let mut allowed: Vec<&str> = vec!["server", "server_port"];
+                    allowed.extend_from_slice(DIALER_KEYS);
+                    check_keys(hs, &allowed, "shadowtls inbound handshake")?;
+                    collect_unimpl(hs, "shadowtls inbound handshake", &[])?;
+                    handshake_for_server_name.push((
+                        name.clone(),
+                        get_str(hs, "server")
+                            .ok_or_else(|| invalid("shadowtls inbound handshake missing server"))?,
+                        get_u16(hs, "server_port").unwrap_or(443),
+                    ));
+                }
+            }
+            let wildcard_sni = get_str(obj, "wildcard_sni").unwrap_or_default();
+            if !matches!(wildcard_sni.as_str(), "" | "off" | "authed" | "all") {
+                return Err(invalid(format!(
+                    "shadowtls inbound: unknown wildcard_sni: {wildcard_sni}"
+                )));
+            }
+            InboundKind::ShadowTls {
+                listen: parse_listen(obj, "shadowtls inbound")?,
+                version,
+                password: get_str(obj, "password").unwrap_or_default(),
+                users: parse_named_users(obj, "shadowtls inbound", &["name", "password"])?,
+                handshake,
+                handshake_for_server_name,
+                strict_mode: get_bool(obj, "strict_mode"),
+                wildcard_sni,
+            }
+        }
+        "hysteria2" => {
+            let mut allowed = keys_with(&[
+                "up_mbps",
+                "down_mbps",
+                "obfs",
+                "users",
+                "ignore_client_bandwidth",
+                "tls",
+                "masquerade",
+                "bbr_profile",
+                "brutal_debug",
+                "realm",
+            ]);
+            allowed.extend_from_slice(QUIC_KEYS);
+            check_keys(obj, &allowed, "hysteria2 inbound")?;
+            if get_bool(obj, "brutal_debug") {
+                return Err(invalid("hysteria2 inbound: brutal_debug unimplemented"));
+            }
+            if obj.get("realm").is_some_and(|v| !v.is_null()) {
+                return Err(invalid("hysteria2 inbound: realm unimplemented"));
+            }
+            let (mut obfs_type, mut obfs_password) = (String::new(), String::new());
+            if let Some(obfs) = obj.get("obfs") {
+                let obfs = obj_of(obfs, "hysteria2 inbound obfs")?;
+                check_keys(
+                    obfs,
+                    &["type", "password", "min_packet_size", "max_packet_size"],
+                    "hysteria2 inbound obfs",
+                )?;
+                obfs_type = get_str(obfs, "type").unwrap_or_default();
+                obfs_password = get_str(obfs, "password").unwrap_or_default();
+                if !matches!(obfs_type.as_str(), "" | "salamander" | "gecko") {
+                    return Err(invalid(format!(
+                        "hysteria2 inbound: unknown obfs type: {obfs_type}"
+                    )));
+                }
+                if obfs_type == "gecko" {
+                    return Err(invalid("hysteria2 inbound: gecko obfs unimplemented"));
+                }
+                if !obfs_type.is_empty() && obfs_password.is_empty() {
+                    return Err(invalid("hysteria2 inbound: obfs password is required"));
+                }
+            }
+            let masquerade = match obj.get("masquerade") {
+                Some(v) if !v.is_null() => {
+                    let m = obj_of(v, "hysteria2 inbound masquerade")?;
+                    check_keys(
+                        m,
+                        &[
+                            "type",
+                            "directory",
+                            "url",
+                            "rewrite_host",
+                            "status_code",
+                            "headers",
+                            "content",
+                        ],
+                        "hysteria2 inbound masquerade",
+                    )?;
+                    Some(get_str(m, "type").unwrap_or_default())
+                }
+                _ => None,
+            };
+            let bbr_profile = get_str(obj, "bbr_profile").unwrap_or_default();
+            if !matches!(
+                bbr_profile.as_str(),
+                "" | "standard" | "conservative" | "aggressive"
+            ) {
+                return Err(invalid(format!(
+                    "hysteria2 inbound: unknown bbr_profile: {bbr_profile}"
+                )));
+            }
+            InboundKind::Hysteria2 {
+                listen: parse_listen(obj, "hysteria2 inbound")?,
+                up_mbps: obj.get("up_mbps").and_then(Value::as_i64).unwrap_or(0),
+                down_mbps: obj.get("down_mbps").and_then(Value::as_i64).unwrap_or(0),
+                obfs_type,
+                obfs_password,
+                users: parse_named_users(obj, "hysteria2 inbound", &["name", "password"])?,
+                ignore_client_bandwidth: get_bool(obj, "ignore_client_bandwidth"),
+                tls: parse_inbound_tls(obj, "hysteria2 inbound")?,
+                quic: parse_quic(obj, "hysteria2 inbound")?,
+                masquerade,
+                bbr_profile,
+            }
+        }
+        "tuic" => {
+            let mut allowed = keys_with(&[
+                "users",
+                "congestion_control",
+                "auth_timeout",
+                "zero_rtt_handshake",
+                "heartbeat",
+                "tls",
+            ]);
+            allowed.extend_from_slice(QUIC_KEYS);
+            check_keys(obj, &allowed, "tuic inbound")?;
+            let congestion_control = get_str(obj, "congestion_control").unwrap_or_default();
+            if !matches!(
+                congestion_control.as_str(),
+                "" | "cubic" | "new_reno" | "bbr"
+            ) {
+                return Err(invalid(format!(
+                    "tuic inbound: unknown congestion_control: {congestion_control}"
+                )));
+            }
+            InboundKind::Tuic {
+                listen: parse_listen(obj, "tuic inbound")?,
+                users: parse_named_users(obj, "tuic inbound", &["name", "uuid", "password"])?,
+                congestion_control,
+                auth_timeout: get_str(obj, "auth_timeout"),
+                zero_rtt_handshake: get_bool(obj, "zero_rtt_handshake"),
+                heartbeat: get_str(obj, "heartbeat"),
+                tls: parse_inbound_tls(obj, "tuic inbound")?,
+                quic: parse_quic(obj, "tuic inbound")?,
+            }
+        }
+        "naive" => {
+            check_keys(
+                obj,
+                &keys_with(&["users", "network", "quic_congestion_control", "tls"]),
+                "naive inbound",
+            )?;
+            let quic_congestion_control =
+                get_str(obj, "quic_congestion_control").unwrap_or_default();
+            if !matches!(
+                quic_congestion_control.as_str(),
+                "" | "bbr" | "cubic" | "reno"
+            ) {
+                return Err(invalid(format!(
+                    "naive inbound: unknown quic_congestion_control: {quic_congestion_control}"
+                )));
+            }
+            InboundKind::Naive {
+                listen: parse_listen(obj, "naive inbound")?,
+                users: parse_users(obj, "naive inbound")?,
+                network: parse_network_list(obj, "naive inbound")?,
+                quic_congestion_control,
+                tls: parse_inbound_tls(obj, "naive inbound")?,
+            }
+        }
+        "tun" => InboundKind::Tun(Box::new(parse_tun(obj)?)),
+        // Modeled/validated, runtime not ported (explicit at start).
+        "redirect" => {
+            check_keys(obj, &keys_with(&[]), "redirect inbound")?;
+            let _ = parse_listen(obj, "redirect inbound")?;
+            InboundKind::Unimplemented {
+                type_name: ty.clone(),
+                reason: "redirect inbound requires SO_ORIGINAL_DST (iptables REDIRECT) platform support, unimplemented".into(),
+            }
+        }
+        "tproxy" => {
+            check_keys(
+                obj,
+                &keys_with(&["network", "udp_mapping", "udp_filtering", "udp_nat_max"]),
+                "tproxy inbound",
+            )?;
+            let _ = parse_listen(obj, "tproxy inbound")?;
+            let _ = parse_network_list(obj, "tproxy inbound")?;
+            InboundKind::Unimplemented {
+                type_name: ty.clone(),
+                reason: "tproxy inbound requires IP_TRANSPARENT platform support, unimplemented"
+                    .into(),
+            }
+        }
+        "hysteria" => {
+            let mut allowed = keys_with(&[
+                "up",
+                "up_mbps",
+                "down",
+                "down_mbps",
+                "obfs",
+                "users",
+                "recv_window_conn",
+                "recv_window_client",
+                "max_conn_client",
+                "disable_mtu_discovery",
+                "tls",
+            ]);
+            allowed.extend_from_slice(QUIC_KEYS);
+            check_keys(obj, &allowed, "hysteria inbound")?;
+            let _ = parse_listen(obj, "hysteria inbound")?;
+            let _ = parse_inbound_tls(obj, "hysteria inbound")?;
+            InboundKind::Unimplemented {
+                type_name: ty.clone(),
+                reason: "hysteria (v1) inbound server unimplemented".into(),
+            }
+        }
+        "snell" => {
+            check_keys(
+                obj,
+                &keys_with(&["version", "psk", "users", "obfs_mode", "obfs_host"]),
+                "snell inbound",
+            )?;
+            let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+            if ![5, 6].contains(&version) {
+                return Err(invalid(format!(
+                    "snell inbound: unsupported version: {version}"
+                )));
+            }
+            let _ = parse_listen(obj, "snell inbound")?;
+            InboundKind::Unimplemented {
+                type_name: ty.clone(),
+                reason: "snell inbound server unimplemented".into(),
+            }
+        }
+        "cloudflared" => {
+            check_keys(
+                obj,
+                &[
+                    "type",
+                    "tag",
+                    "token",
+                    "ha_connections",
+                    "protocol",
+                    "post_quantum",
+                    "edge_ip_version",
+                    "datagram_version",
+                    "grace_period",
+                    "region",
+                    "control_dialer",
+                    "tunnel_dialer",
+                ],
+                "cloudflared inbound",
+            )?;
+            InboundKind::Unimplemented {
+                type_name: ty.clone(),
+                reason: "cloudflared inbound requires the Cloudflare tunnel control plane, unimplemented".into(),
+            }
+        }
+        "tailcat" => {
+            let mut allowed: Vec<&str> =
+                vec!["type", "tag", "private_key", "pre_shared_key", "users"];
+            allowed.extend_from_slice(DIALER_KEYS);
+            check_keys(obj, &allowed, "tailcat inbound")?;
+            InboundKind::Unimplemented {
+                type_name: ty.clone(),
+                reason: "tailcat inbound requires the tailscale DERP/mesh endpoint, unimplemented"
+                    .into(),
+            }
+        }
+        "ebpf" => {
+            // SBR extension (include/ebpf.go): kernel eBPF capture.
+            InboundKind::Unimplemented {
+                type_name: ty.clone(),
+                reason:
+                    "ebpf inbound (SBR extension) requires the eBPF kernel module, unimplemented"
+                        .into(),
+            }
+        }
+        other => return Err(invalid(format!("unknown inbound type: {other}"))),
+    };
+    Ok(Inbound { tag, kind })
 }
 
 /// TUN inbound: `option/tun.go` + `protocol/tun/inbound.go` NewInbound

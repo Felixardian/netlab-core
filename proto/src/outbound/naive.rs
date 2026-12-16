@@ -68,12 +68,15 @@ pub fn generate_padding_header() -> String {
 const PADDING_COUNT: usize = 8;
 
 /// paddingConn write side: first 8 chunks framed.
-struct PaddingWriter {
+pub(crate) struct PaddingWriter {
     count: usize,
 }
 
 impl PaddingWriter {
-    fn encode(&mut self, data: &[u8]) -> Vec<u8> {
+    pub(crate) fn new() -> Self {
+        Self { count: 0 }
+    }
+    pub(crate) fn encode(&mut self, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut rest = data;
         while !rest.is_empty() {
@@ -97,7 +100,7 @@ impl PaddingWriter {
 
 /// paddingConn read side state machine over a byte stream.
 #[derive(Default)]
-struct PaddingReader {
+pub(crate) struct PaddingReader {
     count: usize,
     /// Remaining original-data bytes in current frame.
     remaining: usize,
@@ -109,7 +112,7 @@ struct PaddingReader {
 
 impl PaddingReader {
     /// Feed raw bytes, return decoded stream bytes.
-    fn decode(&mut self, mut input: &[u8]) -> Vec<u8> {
+    pub(crate) fn decode(&mut self, mut input: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         while !input.is_empty() {
             if self.remaining > 0 {

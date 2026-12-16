@@ -1,0 +1,936 @@
+//! Server inbound real-chain tests: own client outbound ->
+//! own server inbound -> echo, plus sniff/route-options and
+//! DNS evaluate/respond/route-options/ECS/reverse_mapping.
+//! QUIC tests are UDP-gated (CI mandatory step).
+
+use singbox::dns::{Message, Record, TYPE_A};
+use singbox::Engine;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+async fn echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn start(json: &str) -> (Arc<Engine>, HashMap<String, SocketAddr>) {
+    let options = option::parse(json).unwrap();
+    let engine = Engine::new(options);
+    let addrs = engine.start_inbounds().await.unwrap();
+    (engine, addrs)
+}
+
+/// Client engine: mixed inbound + one outbound, final route.
+async fn client(outbound_json: String) -> (Arc<Engine>, SocketAddr) {
+    let json = format!(
+        r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+            "outbounds":[{outbound_json},{{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"proxy"}}}}"#
+    );
+    let (engine, addrs) = start(&json).await;
+    (engine, addrs["in"])
+}
+
+async fn socks5_echo(proxy: SocketAddr, target: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [0x05, 0x00]);
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    match target.ip() {
+        IpAddr::V4(ip) => req.extend_from_slice(&ip.octets()),
+        _ => unreachable!(),
+    }
+    req.extend_from_slice(&target.port().to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[1], 0x00, "socks connect failed: {head:?}");
+    stream.write_all(payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_exact(&mut got),
+    )
+    .await
+    .expect("echo timeout")
+    .unwrap();
+    got
+}
+
+/// Socks connect must fail (error reply or close), not echo.
+async fn socks5_must_fail(proxy: SocketAddr, target: SocketAddr) {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    match target.ip() {
+        IpAddr::V4(ip) => req.extend_from_slice(&ip.octets()),
+        _ => unreachable!(),
+    }
+    req.extend_from_slice(&target.port().to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_exact(&mut head),
+    )
+    .await
+    {
+        Ok(Ok(_)) if head[1] != 0x00 => return,
+        Ok(Err(_)) => return,
+        Err(_) => panic!("connect neither succeeded nor failed in 10s"),
+        _ => {}
+    }
+    // Lazy dial: socks success may precede server auth; the
+    // echo must still fail.
+    stream.write_all(b"must-not-echo").await.unwrap();
+    let mut got = [0u8; 13];
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut got),
+    )
+    .await
+    {
+        Ok(Ok(_)) => assert_ne!(&got, b"must-not-echo", "wrong credentials echoed"),
+        Ok(Err(_)) => {}
+        Err(_) => {}
+    }
+}
+
+fn cert_json() -> (String, String) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let cert_lines: Vec<&str> = cert_pem.lines().collect();
+    let key_lines: Vec<&str> = key_pem.lines().collect();
+    (
+        serde_json::to_string(&cert_lines).unwrap(),
+        serde_json::to_string(&key_lines).unwrap(),
+    )
+}
+
+fn tls_inbound_json() -> String {
+    let (cert, key) = cert_json();
+    format!(r#"{{"enabled":true,"server_name":"localhost","certificate":{cert},"key":{key}}}"#)
+}
+
+/// Inbound TLS JSON + client certificate JSON (naive outbound
+/// rejects insecure, needs the cert pinned).
+fn tls_pair_json() -> (String, String) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let cert_lines: Vec<&str> = cert_pem.lines().collect();
+    let key_lines: Vec<&str> = key_pem.lines().collect();
+    let inbound = format!(
+        r#"{{"enabled":true,"server_name":"localhost","certificate":{},"key":{}}}"#,
+        serde_json::to_string(&cert_lines).unwrap(),
+        serde_json::to_string(&key_lines).unwrap()
+    );
+    let client_cert = serde_json::to_string(&vec![cert_pem]).unwrap();
+    (inbound, client_cert)
+}
+
+const UUID: &str = "123e4567-e89b-12d3-a456-426614174000";
+const UUID2: &str = "123e4567-e89b-12d3-a456-426614174001";
+
+#[tokio::test]
+async fn socks_http_direct_inbounds() {
+    let echo = echo_server().await;
+    let (_engine, addrs) = start(&format!(
+        r#"{{"inbounds":[
+              {{"type":"socks","tag":"socks-in","listen":"127.0.0.1","listen_port":0,
+                "users":[{{"username":"u","password":"p"}}]}},
+              {{"type":"http","tag":"http-in","listen":"127.0.0.1","listen_port":0}},
+              {{"type":"direct","tag":"direct-in","listen":"127.0.0.1","listen_port":0,
+                "network":["tcp"],"override_address":"127.0.0.1","override_port":{}}}] ,
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+        echo.port()
+    ))
+    .await;
+    // socks with auth
+    let mut stream = TcpStream::connect(addrs["socks-in"]).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [0x05, 0x02]);
+    stream
+        .write_all(&[0x01, 0x01, b'u', 0x01, b'p'])
+        .await
+        .unwrap();
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [0x01, 0x00]);
+    let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[1], 0x00);
+    stream.write_all(b"socks-in").await.unwrap();
+    let mut got = [0u8; 8];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"socks-in");
+    // http CONNECT
+    let mut stream = TcpStream::connect(addrs["http-in"]).await.unwrap();
+    stream
+        .write_all(format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut resp = [0u8; 39];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp).contains("200"));
+    stream.write_all(b"http-in").await.unwrap();
+    let mut got = [0u8; 7];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"http-in");
+    // direct override
+    let mut stream = TcpStream::connect(addrs["direct-in"]).await.unwrap();
+    stream.write_all(b"direct-in").await.unwrap();
+    let mut got = [0u8; 9];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"direct-in");
+}
+
+#[tokio::test]
+async fn shadowsocks_server_chain_and_wrong_password() {
+    let echo = echo_server().await;
+    for (method, password) in [
+        ("aes-128-gcm", "secret"),
+        ("chacha20-ietf-poly1305", "secret"),
+        ("2022-blake3-aes-128-gcm", "AAAAAAAAAAAAAAAAAAAAAA=="),
+        ("none", ""),
+    ] {
+        let (_server, addrs) = start(&format!(
+            r#"{{"inbounds":[{{"type":"shadowsocks","tag":"ss-in","listen":"127.0.0.1",
+                  "listen_port":0,"network":["tcp"],"method":"{method}","password":"{password}"}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+        ))
+        .await;
+        let port = addrs["ss-in"].port();
+        let (_client, proxy) = client(format!(
+            r#"{{"type":"shadowsocks","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                "method":"{method}","password":"{password}"}}"#
+        ))
+        .await;
+        assert_eq!(
+            socks5_echo(proxy, echo, b"hello ss server").await,
+            b"hello ss server",
+            "method {method}"
+        );
+        if method != "none" {
+            let wrong = if method.starts_with("2022") {
+                "AAAAAAAAAAAAAAAAAAAAAQ=="
+            } else {
+                "wrong"
+            };
+            let (_client, proxy) = client(format!(
+                r#"{{"type":"shadowsocks","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                    "method":"{method}","password":"{wrong}"}}"#
+            ))
+            .await;
+            socks5_must_fail(proxy, echo).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn vless_server_chain_vision_and_wrong_uuid() {
+    let echo = echo_server().await;
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"vless","tag":"vless-in","listen":"127.0.0.1","listen_port":0,
+              "users":[{{"name":"alice","uuid":"{UUID}","flow":"xtls-rprx-vision"}}]}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    ))
+    .await;
+    let port = addrs["vless-in"].port();
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "uuid":"{UUID}","flow":"xtls-rprx-vision"}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_echo(proxy, echo, b"hello vless vision").await,
+        b"hello vless vision"
+    );
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "uuid":"{UUID2}"}}"#
+    ))
+    .await;
+    socks5_must_fail(proxy, echo).await;
+}
+
+#[tokio::test]
+async fn trojan_server_chain_and_wrong_password() {
+    let echo = echo_server().await;
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"trojan","tag":"trojan-in","listen":"127.0.0.1","listen_port":0,
+              "users":[{{"name":"alice","password":"secret"}}],"tls":{}}}] ,
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+        tls_inbound_json()
+    ))
+    .await;
+    let port = addrs["trojan-in"].port();
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"trojan","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "password":"secret","tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_echo(proxy, echo, b"hello trojan server").await,
+        b"hello trojan server"
+    );
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"trojan","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "password":"wrong","tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
+    ))
+    .await;
+    socks5_must_fail(proxy, echo).await;
+}
+
+#[tokio::test]
+async fn vmess_server_chain_and_wrong_uuid() {
+    let echo = echo_server().await;
+    for alter_id in [0, 1] {
+        let (_server, addrs) = start(&format!(
+            r#"{{"inbounds":[{{"type":"vmess","tag":"vmess-in","listen":"127.0.0.1","listen_port":0,
+                  "users":[{{"name":"alice","uuid":"{UUID}","alterId":{alter_id}}}]}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+        ))
+        .await;
+        let port = addrs["vmess-in"].port();
+        let (_client, proxy) = client(format!(
+            r#"{{"type":"vmess","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                "uuid":"{UUID}","alter_id":{alter_id},"security":"aes-128-gcm"}}"#
+        ))
+        .await;
+        assert_eq!(
+            socks5_echo(proxy, echo, b"hello vmess server").await,
+            b"hello vmess server",
+            "alter_id {alter_id}"
+        );
+        let (_client, proxy) = client(format!(
+            r#"{{"type":"vmess","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                "uuid":"{UUID2}","alter_id":{alter_id},"security":"aes-128-gcm"}}"#
+        ))
+        .await;
+        socks5_must_fail(proxy, echo).await;
+    }
+}
+
+#[tokio::test]
+async fn anytls_server_chain_and_wrong_password() {
+    let echo = echo_server().await;
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"anytls","tag":"anytls-in","listen":"127.0.0.1","listen_port":0,
+              "users":[{{"name":"alice","password":"secret"}}],"tls":{}}}] ,
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+        tls_inbound_json()
+    ))
+    .await;
+    let port = addrs["anytls-in"].port();
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"anytls","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "password":"secret","tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_echo(proxy, echo, b"hello anytls server").await,
+        b"hello anytls server"
+    );
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"anytls","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "password":"wrong","tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
+    ))
+    .await;
+    socks5_must_fail(proxy, echo).await;
+}
+
+#[tokio::test]
+async fn naive_h2_server_chain_and_wrong_password() {
+    let echo = echo_server().await;
+    let (tls_in, client_cert) = tls_pair_json();
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"naive","tag":"naive-in","listen":"127.0.0.1","listen_port":0,
+              "network":["tcp"],"users":[{{"username":"user","password":"pass"}}],"tls":{tls_in}}}] ,
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    ))
+    .await;
+    let port = addrs["naive-in"].port();
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"naive","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "username":"user","password":"pass",
+            "tls":{{"enabled":true,"server_name":"localhost","certificate":{client_cert}}}}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_echo(proxy, echo, b"hello naive server").await,
+        b"hello naive server"
+    );
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"naive","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "username":"user","password":"wrong",
+            "tls":{{"enabled":true,"server_name":"localhost","certificate":{client_cert}}}}}"#
+    ))
+    .await;
+    socks5_must_fail(proxy, echo).await;
+}
+
+/// TLS handshake server for shadowtls handshake forwarding.
+#[allow(deprecated)]
+async fn tls_handshake_server() -> u16 {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_der = cert.cert.der().clone();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acceptor.accept(stream).await {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if tls.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn shadowtls_v2_detour_to_shadowsocks_chain() {
+    let echo = echo_server().await;
+    let handshake_port = tls_handshake_server().await;
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[
+              {{"type":"shadowtls","tag":"stls-in","listen":"127.0.0.1","listen_port":0,
+                "version":2,"password":"secret","detour":"ss-in",
+                "handshake":{{"server":"127.0.0.1","server_port":{handshake_port}}}}},
+              {{"type":"shadowsocks","tag":"ss-in","listen":"127.0.0.1","listen_port":0,
+                "network":["tcp"],"method":"aes-128-gcm","password":"ss-secret"}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    ))
+    .await;
+    let port = addrs["stls-in"].port();
+    let json = format!(
+        r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+            "outbounds":[
+              {{"type":"shadowsocks","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                "method":"aes-128-gcm","password":"ss-secret","detour":"stls-out"}},
+              {{"type":"shadowtls","tag":"stls-out","server":"127.0.0.1","server_port":{port},
+                "version":2,"password":"secret",
+                "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}},
+              {{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"proxy"}}}}"#
+    );
+    let (_client, addrs) = start(&json).await;
+    assert_eq!(
+        socks5_echo(addrs["in"], echo, b"hello shadowtls server").await,
+        b"hello shadowtls server"
+    );
+}
+
+#[tokio::test]
+async fn sniff_http_host_and_tls_sni_domain_route() {
+    let echo = echo_server().await;
+    let (_engine, addrs) = start(
+        r#"{"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+            "outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
+            "route":{"rules":[
+              {"action":"sniff"},
+              {"domain":"example.com","action":"route","outbound":"direct"}],
+              "final":"block"}}"#,
+    )
+    .await;
+    let proxy = addrs["in"];
+    // HTTP Host sniff -> direct -> echo replies the request.
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[1], 0x00);
+    let http = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    stream.write_all(http).await.unwrap();
+    let mut got = vec![0u8; http.len()];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut got),
+    )
+    .await
+    .expect("sniff http echo timeout")
+    .unwrap();
+    assert_eq!(got, http);
+    // Other host -> final block.
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    stream.read_exact(&mut resp).await.unwrap();
+    stream.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    // Official: socks success reply precedes sniff+route; the
+    // block then closes without echoing.
+    stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[1], 0x00);
+    let http = b"GET / HTTP/1.1\r\nHost: other.com\r\n\r\n";
+    stream.write_all(http).await.unwrap();
+    let mut got = vec![0u8; http.len()];
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut got),
+    )
+    .await
+    {
+        Ok(Ok(_)) => assert_ne!(got, http),
+        Ok(Err(_)) => {}
+        Err(_) => panic!("blocked sniff connection hung"),
+    }
+}
+
+#[tokio::test]
+async fn route_options_override_address() {
+    let echo = echo_server().await;
+    let (_engine, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "route":{{"rules":[
+              {{"action":"route-options","override_address":"127.0.0.1","override_port":{}}}],
+              "final":"direct"}}}}"#,
+        echo.port()
+    ))
+    .await;
+    let bogus: SocketAddr = "10.255.255.1:1234".parse().unwrap();
+    assert_eq!(
+        socks5_echo(addrs["in"], bogus, b"override").await,
+        b"override"
+    );
+}
+
+#[tokio::test]
+async fn unimplemented_inbounds_listed_at_startup() {
+    let options = option::parse(
+        r#"{"inbounds":[
+              {"type":"redirect","tag":"redir","listen_port":0},
+              {"type":"tproxy","tag":"tproxy","listen_port":0},
+              {"type":"ebpf","tag":"ebpf","listen_port":0}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+    let engine = Engine::new(options);
+    let err = engine.start_inbounds().await.unwrap_err().to_string();
+    assert!(err.contains("redir"), "{err}");
+    assert!(err.contains("tproxy"), "{err}");
+    assert!(err.contains("ebpf"), "{err}");
+}
+
+/// Fake TCP DNS upstream: answer depends on name; captures ECS.
+async fn fake_dns(
+    answers: Vec<(&'static str, Ipv4Addr)>,
+    captured: Arc<Mutex<Vec<Message>>>,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let answers = answers.clone();
+            let captured = captured.clone();
+            tokio::spawn(async move {
+                loop {
+                    let mut len = [0u8; 2];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        break;
+                    }
+                    let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+                    if stream.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    let query = Message::decode(&buf).unwrap();
+                    captured.lock().unwrap().push(query.clone());
+                    let mut resp = query.response_to(0);
+                    if query.questions[0].qtype == TYPE_A {
+                        let ip = answers
+                            .iter()
+                            .find(|(name, _)| *name == query.questions[0].name)
+                            .map(|(_, ip)| *ip)
+                            .unwrap_or(Ipv4Addr::new(9, 9, 9, 9));
+                        resp.answers
+                            .push(Record::a(&query.questions[0].name, 300, ip));
+                    }
+                    let payload = resp.encode();
+                    if stream
+                        .write_all(&(payload.len() as u16).to_be_bytes())
+                        .await
+                        .is_err()
+                        || stream.write_all(&payload).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn dns_evaluate_respond_route_options_ecs() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let fake1 = fake_dns(
+        vec![("match.test", Ipv4Addr::new(1, 2, 3, 4))],
+        captured.clone(),
+    )
+    .await;
+    let fake2 = fake_dns(vec![], captured.clone()).await;
+    let (engine, _addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "dns":{{"servers":[
+                {{"type":"tcp","tag":"fake1","server":"127.0.0.1","server_port":{}}},
+                {{"type":"tcp","tag":"fake2","server":"127.0.0.1","server_port":{}}}] ,
+              "rules":[
+                {{"action":"route-options","client_subnet":"203.0.113.0/24"}},
+                {{"action":"evaluate","server":"fake1"}},
+                {{"ip_cidr":"1.2.3.0/24","action":"respond"}}],
+              "final":"fake2"}}}}"#,
+        fake1.port(),
+        fake2.port()
+    ))
+    .await;
+    // match.test evaluates to 1.2.3.4 -> ip_cidr matches -> respond.
+    let resp = engine
+        .dns_exchange(&Message::query(1, "match.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.answers[0].ip(),
+        Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)))
+    );
+    // ECS option reached the upstream.
+    let queries = captured.lock().unwrap().clone();
+    assert!(
+        queries.iter().any(|q| q
+            .edns
+            .as_ref()
+            .is_some_and(|e| e.options.iter().any(|(code, _)| *code == 8))),
+        "no ECS option captured: {queries:?}"
+    );
+    // other.test evaluates to 9.9.9.9 -> no match -> final fake2.
+    let resp = engine
+        .dns_exchange(&Message::query(2, "other.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.answers[0].ip(),
+        Some(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)))
+    );
+    // respond without evaluate errors explicitly.
+    let (engine, _addrs) = start(
+        r#"{"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+            "outbounds":[{"type":"direct","tag":"direct"}],
+            "dns":{"servers":[{"type":"local","tag":"local"}],
+                   "rules":[{"action":"respond"}],"final":"local"}}"#,
+    )
+    .await;
+    let err = engine
+        .dns_exchange(&Message::query(3, "x.test", TYPE_A), "in")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("respond"), "{err}");
+}
+
+#[tokio::test]
+async fn dns_reverse_mapping_domain_route() {
+    let echo = echo_server().await;
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let fake = fake_dns(vec![("example.com", Ipv4Addr::new(127, 0, 0, 1))], captured).await;
+    let (engine, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}},{{"type":"block","tag":"block"}}],
+            "route":{{"rules":[{{"domain":"example.com","action":"route","outbound":"block"}}],
+                      "final":"direct"}},
+            "dns":{{"reverse_mapping":true,
+                    "servers":[{{"type":"tcp","tag":"fake","server":"127.0.0.1","server_port":{}}}] ,
+                    "final":"fake"}}}}"#,
+        fake.port()
+    ))
+    .await;
+    // Before any DNS query, dialing the IP goes direct.
+    assert_eq!(socks5_echo(addrs["in"], echo, b"before").await, b"before");
+    let resp = engine
+        .dns_exchange(&Message::query(1, "example.com", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.answers[0].ip(),
+        Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+    );
+    // After reverse_mapping records 127.0.0.1 -> example.com,
+    // the domain rule blocks the same dial.
+    socks5_must_fail(addrs["in"], echo).await;
+}
+
+fn require_udp() {
+    assert_eq!(
+        std::env::var("SINGBOX_RUST_UDP_TESTS").as_deref(),
+        Ok("1"),
+        "SINGBOX_RUST_UDP_TESTS=1 required for real UDP test"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn hysteria2_tuic_naive_h3_server_chains() {
+    require_udp();
+    let echo = echo_server().await;
+    // hysteria2 (with salamander obfs)
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"hysteria2","tag":"hy2-in","listen":"127.0.0.1","listen_port":0,
+              "up_mbps":100,"down_mbps":100,
+              "obfs":{{"type":"salamander","password":"obfs-secret"}},
+              "users":[{{"name":"alice","password":"secret"}}],"tls":{}}}] ,
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+        tls_inbound_json()
+    ))
+    .await;
+    let port = addrs["hy2-in"].port();
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"hysteria2","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "up_mbps":100,"down_mbps":100,
+            "obfs":{{"type":"salamander","password":"obfs-secret"}},
+            "password":"secret",
+            "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_echo(proxy, echo, b"hello hy2 server").await,
+        b"hello hy2 server"
+    );
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"hysteria2","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "obfs":{{"type":"salamander","password":"obfs-secret"}},
+            "password":"wrong",
+            "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
+    ))
+    .await;
+    socks5_must_fail(proxy, echo).await;
+    // tuic
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"tuic","tag":"tuic-in","listen":"127.0.0.1","listen_port":0,
+              "users":[{{"name":"alice","uuid":"{UUID}","password":"secret"}}],
+              "congestion_control":"bbr","tls":{}}}] ,
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+        tls_inbound_json()
+    ))
+    .await;
+    let port = addrs["tuic-in"].port();
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"tuic","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "uuid":"{UUID}","password":"secret","congestion_control":"bbr",
+            "tls":{{"enabled":true,"server_name":"localhost","insecure":true,"alpn":["h3"]}}}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_echo(proxy, echo, b"hello tuic server").await,
+        b"hello tuic server"
+    );
+    // naive h3 (network udp)
+    let (tls_in, client_cert) = tls_pair_json();
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"naive","tag":"naive-in","listen":"127.0.0.1","listen_port":0,
+              "network":["udp"],"users":[{{"username":"user","password":"pass"}}],"tls":{tls_in}}}] ,
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    ))
+    .await;
+    let port = addrs["naive-in"].port();
+    let (_client, proxy) = client(format!(
+        r#"{{"type":"naive","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "username":"user","password":"pass","quic":true,
+            "tls":{{"enabled":true,"server_name":"localhost","certificate":{client_cert}}}}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_echo(proxy, echo, b"hello naive h3 server").await,
+        b"hello naive h3 server"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+#[allow(deprecated)]
+async fn dns_quic_h3_mock_chains() {
+    require_udp();
+    // Mock DoQ + DoH3 servers on quinn endpoints.
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_der = cert.cert.der().clone();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let make_endpoint = |alpn: &[u8]| {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der.clone_key())
+            .unwrap();
+        config.alpn_protocols = vec![alpn.to_vec()];
+        config.max_early_data_size = u32::MAX;
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(config)).unwrap();
+        let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap()
+    };
+    // DoQ mock
+    let endpoint = make_endpoint(b"doq");
+    let doq_port = endpoint.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    tokio::spawn(async move {
+                        let mut len = [0u8; 2];
+                        if recv.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+                        if recv.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        let query = Message::decode(&buf).unwrap();
+                        let mut resp = query.response_to(0);
+                        resp.answers.push(Record::a(
+                            &query.questions[0].name,
+                            300,
+                            Ipv4Addr::new(1, 1, 1, 1),
+                        ));
+                        let payload = resp.encode();
+                        let _ = send.write_all(&(payload.len() as u16).to_be_bytes()).await;
+                        let _ = send.write_all(&payload).await;
+                        let _ = send.finish();
+                    });
+                }
+            });
+        }
+    });
+    // DoH3 mock
+    let endpoint = make_endpoint(b"h3");
+    let doh3_port = endpoint.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let Ok(mut h3_conn) =
+                    h3::server::Connection::<_, bytes::Bytes>::new(h3_quinn::Connection::new(conn))
+                        .await
+                else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    tokio::spawn(async move {
+                        let Ok((_request, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        let mut raw = Vec::new();
+                        while let Ok(Some(chunk)) = stream.recv_data().await {
+                            use bytes::Buf;
+                            raw.extend_from_slice(chunk.chunk());
+                        }
+                        let query = Message::decode(&raw).unwrap();
+                        let mut resp = query.response_to(0);
+                        resp.answers.push(Record::a(
+                            &query.questions[0].name,
+                            300,
+                            Ipv4Addr::new(8, 8, 8, 8),
+                        ));
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/dns-message")
+                            .body(())
+                            .unwrap();
+                        let _ = stream.send_response(response).await;
+                        let _ = stream.send_data(bytes::Bytes::from(resp.encode())).await;
+                        let _ = stream.finish().await;
+                    });
+                }
+            });
+        }
+    });
+    let (engine, _addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "dns":{{"servers":[
+                {{"type":"quic","tag":"doq","server":"127.0.0.1","server_port":{doq_port},
+                  "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}},
+                {{"type":"h3","tag":"doh3","server":"127.0.0.1","server_port":{doh3_port},
+                  "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}],
+              "rules":[
+                {{"domain_suffix":"doq.test","action":"route","server":"doq"}},
+                {{"domain_suffix":"doh3.test","action":"route","server":"doh3"}}],
+              "final":"doq"}}}}"#
+    ))
+    .await;
+    let resp = engine
+        .dns_exchange(&Message::query(1, "a.doq.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.answers[0].ip(),
+        Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
+    );
+    let resp = engine
+        .dns_exchange(&Message::query(2, "a.doh3.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.answers[0].ip(),
+        Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))
+    );
+}

@@ -28,3 +28,6 @@ sha2 = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
+quinn = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }

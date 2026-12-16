@@ -8,6 +8,18 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             problems.push(format!("duplicate inbound tag: {}", inbound.tag));
         }
     }
+    for inbound in &options.inbounds {
+        if let Some(detour) = inbound.listen().and_then(|l| l.detour.as_deref()) {
+            if !inbound_tags.contains(detour) {
+                problems.push(format!(
+                    "inbound detour references unknown inbound: {detour}"
+                ));
+            }
+            if detour == inbound.tag {
+                problems.push(format!("inbound detour loop: {detour}"));
+            }
+        }
+    }
     let mut outbound_tags = HashSet::new();
     for outbound in &options.outbounds {
         if !outbound_tags.insert(outbound.tag.clone()) {
@@ -258,7 +270,7 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         match rule {
             Rule::Default { conditions, action } => {
                 check_conditions(conditions, inbound_tags, rule_set_tags, problems);
-                if let RuleAction::Route { outbound } = action {
+                if let RuleAction::Route { outbound, .. } = action {
                     check_ref(outbound, "rule outbound", problems);
                 }
             }
@@ -266,7 +278,7 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                 for sub in rules {
                     check_route_rule(sub, inbound_tags, rule_set_tags, check_ref, problems);
                 }
-                if let RuleAction::Route { outbound } = action {
+                if let RuleAction::Route { outbound, .. } = action {
                     check_ref(outbound, "rule outbound", problems);
                 }
             }
@@ -303,7 +315,9 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             DnsServerKind::Udp(r)
             | DnsServerKind::Tcp(r)
             | DnsServerKind::Tls(r)
-            | DnsServerKind::Https { remote: r, .. } => {
+            | DnsServerKind::Quic(r)
+            | DnsServerKind::Https { remote: r, .. }
+            | DnsServerKind::H3 { remote: r, .. } => {
                 if let Some(d) = &r.detour {
                     check_ref(d, "dns server detour", problems);
                 }
@@ -311,7 +325,15 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                     check_dns_ref(&resolver.server, "dns server domain_resolver", problems);
                 }
             }
-            DnsServerKind::Local { detour: Some(d) } => {
+            DnsServerKind::Local {
+                detour: Some(d), ..
+            }
+            | DnsServerKind::Dhcp {
+                detour: Some(d), ..
+            }
+            | DnsServerKind::Mdns {
+                detour: Some(d), ..
+            } => {
                 check_ref(d, "dns server detour", problems);
             }
             _ => {}
@@ -345,10 +367,13 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                 action
             }
         };
-        if let DnsAction::Route {
-            server: Some(tag), ..
-        } = action
-        {
+        let action_server = match action {
+            DnsAction::Route { server, .. } | DnsAction::Evaluate { server, .. } => {
+                server.as_deref()
+            }
+            _ => None,
+        };
+        if let Some(tag) = action_server {
             if !dns_tags.contains(tag) {
                 problems.push(format!("dns rule references unknown dns server: {tag}"));
             }

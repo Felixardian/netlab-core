@@ -11,6 +11,15 @@ pub struct DnsOptions {
     pub disable_cache: bool,
     pub independent_cache: bool,
     pub cache_capacity: Option<u32>,
+    /// option/dns.go RawDNSOptions.reverse_mapping.
+    pub reverse_mapping: bool,
+    /// DNSClientOptions.disable_expire: cache entries never expire.
+    pub disable_expire: bool,
+    /// DNSClientOptions.optimistic (bool or {enabled, timeout}).
+    pub optimistic: bool,
+    pub optimistic_timeout: Option<String>,
+    /// DNSClientOptions.client_subnet (EDNS ECS prefix).
+    pub client_subnet: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -30,8 +39,41 @@ pub enum DnsServerKind {
         method: Option<String>,
         headers: Vec<(String, String)>,
     },
+    /// DNS over QUIC (constant/dns.go DNSTypeQUIC, ALPN "doq",
+    /// default port 853; dns/transport/quic/quic.go).
+    Quic(RemoteDns),
+    /// DNS over HTTP/3 (DNSTypeHTTP3, ALPN "h3", port 443;
+    /// dns/transport/quic/http3.go).
+    H3 {
+        remote: RemoteDns,
+        path: Option<String>,
+        method: Option<String>,
+        headers: Vec<(String, String)>,
+    },
     Local {
         detour: Option<String>,
+        prefer_go: bool,
+        neighbor_domain: Vec<String>,
+    },
+    /// DHCP-discovered servers (option/dns.go
+    /// DHCPDNSServerOptions); runtime needs platform DHCP lease
+    /// access and errors explicitly at exchange time.
+    Dhcp {
+        interface: Option<String>,
+        detour: Option<String>,
+    },
+    /// mDNS (MDNSDNSServerOptions); runtime needs multicast
+    /// platform access and errors explicitly at exchange time.
+    Mdns {
+        interface: Vec<String>,
+        detour: Option<String>,
+    },
+    /// Endpoint-bound servers (tailscale/ikev2/openconnect/
+    /// openvpn): modeled, exchange errors explicitly naming the
+    /// endpoint dependency.
+    Endpoint {
+        type_name: String,
+        endpoint: Option<String>,
     },
     Hosts {
         path: Vec<String>,
@@ -63,6 +105,9 @@ pub struct DomainResolver {
     pub strategy: Option<String>,
     pub disable_cache: bool,
     pub rewrite_ttl: Option<u32>,
+    pub timeout: Option<String>,
+    pub disable_optimistic_cache: bool,
+    pub client_subnet: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,12 +124,38 @@ pub enum DnsRule {
     },
 }
 
+/// AbstractDNSRouteActionOptions (option/rule_action.go).
+#[derive(Debug, Clone, Default)]
+pub struct DnsActionOptions {
+    pub timeout: Option<String>,
+    pub disable_cache: bool,
+    pub disable_optimistic_cache: bool,
+    pub rewrite_ttl: Option<u32>,
+    pub client_subnet: Option<String>,
+    pub remove_client_subnet: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum DnsAction {
     Route {
         server: Option<String>,
-        disable_cache: bool,
-        rewrite_ttl: Option<u32>,
+        speculative: bool,
+        options: DnsActionOptions,
+    },
+    /// Evaluate via a server and continue matching; the response
+    /// feeds later response-based conditions and `respond`
+    /// (dns/router.go launchDNSEvaluate).
+    Evaluate {
+        server: Option<String>,
+        tag: Option<String>,
+        speculative: bool,
+        options: DnsActionOptions,
+    },
+    /// Return the evaluated response (dns/router.go).
+    Respond,
+    /// Non-terminal query options for later actions.
+    RouteOptions {
+        options: DnsActionOptions,
     },
     Reject {
         method: String,
@@ -92,6 +163,8 @@ pub enum DnsAction {
     Predefined {
         rcode: Option<u16>,
         answer: Vec<String>,
+        ns: Vec<String>,
+        extra: Vec<String>,
     },
 }
 
@@ -103,6 +176,9 @@ pub(crate) fn parse_domain_resolver(v: &Value) -> Result<DomainResolver, ConfigE
             strategy: None,
             disable_cache: false,
             rewrite_ttl: None,
+            timeout: None,
+            disable_optimistic_cache: false,
+            client_subnet: None,
         });
     }
     let obj = obj_of(v, "domain_resolver")?;
@@ -119,10 +195,12 @@ pub(crate) fn parse_domain_resolver(v: &Value) -> Result<DomainResolver, ConfigE
         ],
         "domain_resolver",
     )?;
-    if obj.contains_key("client_subnet") || get_bool(obj, "disable_optimistic_cache") {
-        return Err(invalid(
-            "domain_resolver: client_subnet/disable_optimistic_cache unimplemented",
-        ));
+    let client_subnet = parse_client_subnet(obj, "domain_resolver")?;
+    let timeout = get_str(obj, "timeout");
+    if let Some(v) = &timeout {
+        if parse_duration(v).is_none() {
+            return Err(invalid(format!("domain_resolver: invalid timeout: {v}")));
+        }
     }
     Ok(DomainResolver {
         server: get_str(obj, "server").ok_or_else(|| invalid("domain_resolver missing server"))?,
@@ -132,6 +210,9 @@ pub(crate) fn parse_domain_resolver(v: &Value) -> Result<DomainResolver, ConfigE
             .get("rewrite_ttl")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
+        timeout,
+        disable_optimistic_cache: get_bool(obj, "disable_optimistic_cache"),
+        client_subnet,
     })
 }
 
@@ -149,6 +230,30 @@ pub(crate) fn opt_resolver(
     match obj.get("domain_resolver") {
         Some(v) => Ok(Some(parse_domain_resolver(v)?)),
         None => Ok(None),
+    }
+}
+
+/// badoption.Prefixable client_subnet: "1.2.3.0/24" or a bare IP
+/// (treated as /32 or /128 host prefix).
+pub(crate) fn parse_client_subnet(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<Option<String>, ConfigError> {
+    match obj.get("client_subnet") {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => {
+            let valid = if s.contains('/') {
+                parse_cidr(s).is_some()
+            } else {
+                s.parse::<std::net::IpAddr>().is_ok()
+            };
+            if valid {
+                Ok(Some(s.clone()))
+            } else {
+                Err(invalid(format!("{what}: invalid client_subnet: {s}")))
+            }
+        }
+        Some(_) => Err(invalid(format!("{what}: invalid client_subnet"))),
     }
 }
 
@@ -179,25 +284,22 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
             "legacy DNS fakeip options are deprecated in sing-box 1.12.0 and removed in sing-box 1.14.0",
         ));
     }
-    let mut unimpl = Vec::new();
-    if get_bool(obj, "reverse_mapping") {
-        unimpl.push("reverse_mapping");
-    }
-    if get_bool(obj, "disable_expire") {
-        unimpl.push("disable_expire");
-    }
-    if obj.contains_key("optimistic") {
-        unimpl.push("optimistic");
-    }
-    if obj.contains_key("client_subnet") {
-        unimpl.push("client_subnet");
-    }
-    if !unimpl.is_empty() {
-        return Err(invalid(format!(
-            "dns: unimplemented fields: {}",
-            unimpl.join(", ")
-        )));
-    }
+    // OptimisticDNSOptions: bool or {enabled, timeout}.
+    let (optimistic, optimistic_timeout) = match obj.get("optimistic") {
+        None => (false, None),
+        Some(Value::Bool(enabled)) => (*enabled, None),
+        Some(v) => {
+            let optimistic = obj_of(v, "dns.optimistic")?;
+            check_keys(optimistic, &["enabled", "timeout"], "dns.optimistic")?;
+            let timeout = get_str(optimistic, "timeout");
+            if let Some(t) = &timeout {
+                if parse_duration(t).is_none() {
+                    return Err(invalid(format!("dns.optimistic: invalid timeout: {t}")));
+                }
+            }
+            (get_bool(optimistic, "enabled"), timeout)
+        }
+    };
     let mut dns = DnsOptions {
         final_server: get_str(obj, "final"),
         strategy: check_strategy(get_str(obj, "strategy"))?,
@@ -208,6 +310,11 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
             .get("cache_capacity")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
+        reverse_mapping: get_bool(obj, "reverse_mapping"),
+        disable_expire: get_bool(obj, "disable_expire"),
+        optimistic,
+        optimistic_timeout,
+        client_subnet: parse_client_subnet(obj, "dns")?,
         ..Default::default()
     };
     if let Some(servers) = obj.get("servers") {
@@ -320,19 +427,131 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
                 headers,
             }
         }
+        "quic" => {
+            check_keys(obj, &remote_keys, "quic dns server")?;
+            DnsServerKind::Quic(parse_remote_dns(obj, "quic dns server")?)
+        }
+        "h3" => {
+            let mut keys = remote_keys.to_vec();
+            keys.extend(["path", "method", "headers"]);
+            check_keys(obj, &keys, "h3 dns server")?;
+            let method = get_str(obj, "method");
+            if let Some(m) = &method {
+                if m != "POST" && m != "GET" {
+                    return Err(invalid(format!("h3 dns server method {m} unimplemented")));
+                }
+            }
+            let mut headers = Vec::new();
+            if let Some(h) = obj.get("headers") {
+                let h = obj_of(h, "h3 dns server headers")?;
+                for (k, val) in h {
+                    match val {
+                        Value::String(v) => headers.push((k.clone(), v.clone())),
+                        Value::Array(a) => {
+                            for item in a {
+                                if let Some(v) = item.as_str() {
+                                    headers.push((k.clone(), v.to_string()));
+                                }
+                            }
+                        }
+                        _ => return Err(invalid("h3 dns server headers must be strings")),
+                    }
+                }
+            }
+            DnsServerKind::H3 {
+                remote: parse_remote_dns(obj, "h3 dns server")?,
+                path: get_str(obj, "path"),
+                method,
+                headers,
+            }
+        }
         "local" => {
             check_keys(
                 obj,
-                &["type", "tag", "detour", "domain_resolver", "prefer_go", "neighbor_domain"],
+                &[
+                    "type",
+                    "tag",
+                    "detour",
+                    "domain_resolver",
+                    "prefer_go",
+                    "neighbor_domain",
+                    "bind_interface",
+                    "inet4_bind_address",
+                    "inet6_bind_address",
+                    "bind_address_no_port",
+                    "protect_path",
+                    "routing_mark",
+                    "reuse_addr",
+                    "netns",
+                    "connect_timeout",
+                    "tcp_fast_open",
+                    "tcp_multi_path",
+                    "disable_tcp_keep_alive",
+                    "tcp_keep_alive",
+                    "tcp_keep_alive_interval",
+                    "udp_fragment",
+                    "network_strategy",
+                    "network_type",
+                    "fallback_network_type",
+                    "fallback_delay",
+                    "domain_strategy",
+                ],
                 "local dns server",
             )?;
-            if get_bool(obj, "prefer_go") || obj.contains_key("neighbor_domain") {
-                return Err(invalid(
-                    "local dns server: prefer_go/neighbor_domain unimplemented",
-                ));
-            }
+            collect_unimpl(obj, "local dns server", &[])?;
             DnsServerKind::Local {
                 detour: get_str(obj, "detour"),
+                prefer_go: get_bool(obj, "prefer_go"),
+                neighbor_domain: get_str_list(obj, "neighbor_domain"),
+            }
+        }
+        "dhcp" => {
+            check_keys(
+                obj,
+                &[
+                    "type",
+                    "tag",
+                    "interface",
+                    "detour",
+                    "domain_resolver",
+                    "prefer_go",
+                    "neighbor_domain",
+                ],
+                "dhcp dns server",
+            )?;
+            DnsServerKind::Dhcp {
+                interface: get_str(obj, "interface").filter(|s| !s.is_empty()),
+                detour: get_str(obj, "detour"),
+            }
+        }
+        "mdns" => {
+            check_keys(
+                obj,
+                &[
+                    "type",
+                    "tag",
+                    "interface",
+                    "detour",
+                    "domain_resolver",
+                    "prefer_go",
+                    "neighbor_domain",
+                ],
+                "mdns dns server",
+            )?;
+            DnsServerKind::Mdns {
+                interface: get_str_list(obj, "interface"),
+                detour: get_str(obj, "detour"),
+            }
+        }
+        "tailscale" | "ikev2" | "openconnect" | "openvpn" => {
+            check_keys(
+                obj,
+                &["type", "tag", "endpoint", "detour", "domain_resolver"],
+                "endpoint dns server",
+            )?;
+            DnsServerKind::Endpoint {
+                type_name: ty.clone(),
+                endpoint: get_str(obj, "endpoint").filter(|s| !s.is_empty()),
             }
         }
         "hosts" => {
@@ -369,7 +588,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
                 servers: get_str_list(obj, "servers"),
             }
         }
-        other => return Err(invalid(format!("unimplemented dns server type: {other}"))),
+        other => return Err(invalid(format!("unknown dns server type: {other}"))),
     };
     Ok(DnsServer { tag, kind })
 }
@@ -410,6 +629,47 @@ pub(crate) fn rcode_code(v: &Value) -> Result<u16, ConfigError> {
     }
 }
 
+fn parse_dns_action_options(obj: &Map<String, Value>) -> Result<DnsActionOptions, ConfigError> {
+    let timeout = get_str(obj, "timeout");
+    if let Some(v) = &timeout {
+        if parse_duration(v).is_none() {
+            return Err(invalid(format!("dns rule action: invalid timeout: {v}")));
+        }
+    }
+    Ok(DnsActionOptions {
+        timeout,
+        disable_cache: get_bool(obj, "disable_cache"),
+        disable_optimistic_cache: get_bool(obj, "disable_optimistic_cache"),
+        rewrite_ttl: obj
+            .get("rewrite_ttl")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()),
+        client_subnet: parse_client_subnet(obj, "dns rule action")?,
+        remove_client_subnet: get_bool(obj, "remove_client_subnet"),
+    })
+}
+
+pub(crate) const DNS_ACTION_KEYS: &[&str] = &[
+    "action",
+    "race",
+    "server",
+    "tag",
+    "speculative",
+    "timeout",
+    "strategy",
+    "disable_cache",
+    "disable_optimistic_cache",
+    "rewrite_ttl",
+    "client_subnet",
+    "remove_client_subnet",
+    "method",
+    "no_drop",
+    "rcode",
+    "answer",
+    "ns",
+    "extra",
+];
+
 pub(crate) fn parse_dns_action(
     obj: &Map<String, Value>,
     nested: bool,
@@ -418,15 +678,35 @@ pub(crate) fn parse_dns_action(
     if nested && action.is_some() {
         return Err(invalid("nested dns rule must not carry an action"));
     }
+    if get_bool(obj, "race") {
+        return Err(invalid("dns rule action: race unimplemented"));
+    }
     match action.as_deref() {
         None | Some("route") => Ok(DnsAction::Route {
             server: get_str(obj, "server"),
-            disable_cache: get_bool(obj, "disable_cache"),
-            rewrite_ttl: obj
-                .get("rewrite_ttl")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok()),
+            speculative: get_bool(obj, "speculative"),
+            options: parse_dns_action_options(obj)?,
         }),
+        Some("evaluate") => Ok(DnsAction::Evaluate {
+            server: get_str(obj, "server"),
+            tag: get_str(obj, "tag").filter(|s| !s.is_empty()),
+            speculative: get_bool(obj, "speculative"),
+            options: parse_dns_action_options(obj)?,
+        }),
+        Some("respond") => Ok(DnsAction::Respond),
+        Some("route-options") => {
+            let options = parse_dns_action_options(obj)?;
+            if options.timeout.is_none()
+                && !options.disable_cache
+                && !options.disable_optimistic_cache
+                && options.rewrite_ttl.is_none()
+                && options.client_subnet.is_none()
+                && !options.remove_client_subnet
+            {
+                return Err(invalid("empty DNS route option action"));
+            }
+            Ok(DnsAction::RouteOptions { options })
+        }
         Some("reject") => {
             let method = get_str(obj, "method").unwrap_or_else(|| "default".into());
             if !["default", "drop", "reply"].contains(&method.as_str()) {
@@ -440,8 +720,10 @@ pub(crate) fn parse_dns_action(
                 None => None,
             },
             answer: get_str_list(obj, "answer"),
+            ns: get_str_list(obj, "ns"),
+            extra: get_str_list(obj, "extra"),
         }),
-        Some(other) => Err(invalid(format!("unimplemented dns rule action: {other}"))),
+        Some(other) => Err(invalid(format!("unknown dns rule action: {other}"))),
     }
 }
 
@@ -458,12 +740,23 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
                     "rules",
                     "invert",
                     "action",
+                    "race",
                     "server",
+                    "tag",
+                    "speculative",
+                    "timeout",
+                    "strategy",
+                    "disable_cache",
+                    "disable_optimistic_cache",
+                    "rewrite_ttl",
+                    "client_subnet",
+                    "remove_client_subnet",
                     "method",
+                    "no_drop",
                     "rcode",
                     "answer",
-                    "disable_cache",
-                    "rewrite_ttl",
+                    "ns",
+                    "extra",
                 ],
                 "logical dns rule",
             )?;
@@ -490,21 +783,14 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
         }
         "default" => {
             let mut allowed: Vec<&str> = DNS_CONDITION_KEYS.to_vec();
-            allowed.extend([
-                "type",
-                "action",
-                "server",
-                "method",
-                "rcode",
-                "answer",
-                "disable_cache",
-                "rewrite_ttl",
-            ]);
+            allowed.extend(["type"]);
+            allowed.extend_from_slice(DNS_ACTION_KEYS);
             check_keys(obj, &allowed, "dns rule")?;
             let conditions = parse_conditions(obj, "dns rule")?;
-            if conditions.is_empty() && !nested {
-                // Official IsValid: empty default rule is invalid
-                // (option/rule_dns.go DefaultDNSRule.IsValid).
+            // Official DefaultDNSRule.IsValid compares the whole
+            // rule incl. action: action-only rules (evaluate,
+            // route-options, respond) are valid.
+            if conditions.is_empty() && !nested && get_str(obj, "action").is_none() {
                 return Err(invalid("empty dns rule"));
             }
             Ok(DnsRule::Default {

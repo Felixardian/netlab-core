@@ -3066,7 +3066,7 @@ pub fn parse_client_hello(record: &[u8]) -> Option<(Option<String>, Vec<String>)
 
 struct ReplayStream {
     prefix: std::io::Cursor<Vec<u8>>,
-    inner: tokio::net::TcpStream,
+    inner: common::BoxStream,
 }
 
 impl tokio::io::AsyncRead for ReplayStream {
@@ -3117,7 +3117,7 @@ impl Processing {
     pub async fn handle_tcp(
         self: &Arc<Self>,
         engine: &Arc<crate::Engine>,
-        mut stream: tokio::net::TcpStream,
+        mut stream: common::BoxStream,
         target: &Target,
         prefix: Vec<u8>,
     ) -> adapter::HandleTcpResult {
@@ -3204,7 +3204,7 @@ impl Processing {
     async fn passthrough(
         &self,
         engine: &Arc<crate::Engine>,
-        stream: tokio::net::TcpStream,
+        stream: common::BoxStream,
         target: &Target,
         buffered: Vec<u8>,
     ) -> adapter::HandleTcpResult {
@@ -3222,7 +3222,7 @@ impl Processing {
     async fn serve_mitm(
         self: &Arc<Self>,
         engine: &Arc<crate::Engine>,
-        stream: tokio::net::TcpStream,
+        stream: common::BoxStream,
         target: &Target,
         buffered: Vec<u8>,
         host: &str,

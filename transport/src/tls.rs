@@ -799,3 +799,144 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
             .supported_schemes()
     }
 }
+
+// ---- Inbound TLS server (official: common/tls std_server.go,
+// option/tls.go InboundTLSOptions) ----
+
+/// Build a rustls server config from InboundTLSOptions.
+/// `default_alpn` applies when tls.alpn is empty (naive/hy2: h3,
+/// http inbound: h2+http/1.1, trojan: http/1.1 upstream default
+/// is none; callers pass what their protocol needs).
+/// Deviations: certificate_provider/acme/ech/reality error at
+/// config parse; client_authentication request/require-any/
+/// verify-if-given map to rustls WebPkiClientVerifier modes
+/// (optional vs mandatory); insecure is ignored server-side
+/// (official only uses it for the self-signed fallback name).
+pub fn tls_server_config(
+    tls: &option::InboundTlsOptions,
+    default_alpn: &[&str],
+) -> Result<Arc<rustls::ServerConfig>, CoreError> {
+    let cert_pem = read_pem_source(&tls.certificate, &tls.certificate_path, "certificate")?
+        .ok_or_else(|| msg("tls: missing certificate"))?;
+    let key_pem =
+        read_pem_source(&tls.key, &tls.key_path, "key")?.ok_or_else(|| msg("tls: missing key"))?;
+    let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
+        pem_blocks(&cert_pem, "CERTIFICATE")
+            .into_iter()
+            .map(rustls::pki_types::CertificateDer::from)
+            .collect();
+    if chain.is_empty() {
+        return Err(msg("tls: failed to parse certificate"));
+    }
+    let key_der = pem_blocks(&key_pem, "")
+        .into_iter()
+        .next()
+        .ok_or_else(|| msg("tls: failed to parse key"))?;
+    let key = rustls::pki_types::PrivateKeyDer::try_from(key_der)
+        .map_err(|e| msg(format!("tls: parse key: {e}")))?;
+    let versions: Vec<&'static rustls::SupportedProtocolVersion> =
+        match (tls.min_version.as_str(), tls.max_version.as_str()) {
+            ("1.0" | "1.1", _) | (_, "1.0" | "1.1") => {
+                return Err(msg("tls: TLS 1.0/1.1 unimplemented (rustls supports 1.2+)"))
+            }
+            ("1.3", _) => vec![&rustls::version::TLS13],
+            (_, "1.2") => vec![&rustls::version::TLS12],
+            _ => vec![&rustls::version::TLS13, &rustls::version::TLS12],
+        };
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&versions)
+        .map_err(|e| msg(format!("tls: config: {e}")))?;
+    // Client authentication (common/tls std_server.go).
+    let client_roots = {
+        let mut roots = rustls::RootCertStore::empty();
+        let mut pems: Vec<String> = tls.client_certificate.clone();
+        for path in &tls.client_certificate_path {
+            pems.push(
+                std::fs::read_to_string(path)
+                    .map_err(|e| msg(format!("tls: read client certificate: {e}")))?,
+            );
+        }
+        for pem in &pems {
+            for der in pem_blocks(pem, "CERTIFICATE") {
+                roots
+                    .add(rustls::pki_types::CertificateDer::from(der))
+                    .map_err(|e| msg(format!("tls: client certificate: {e}")))?;
+            }
+        }
+        roots
+    };
+    let builder = match tls.client_authentication.as_str() {
+        "" | "no" => builder.with_no_client_auth(),
+        "require-and-verify" => {
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
+                .build()
+                .map_err(|e| msg(format!("tls: client verifier: {e}")))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        "request" | "verify-if-given" | "require-any" => {
+            // rustls has no require-any (any cert, unverified);
+            // optional verification is the closest mapping and is
+            // stated as a deviation in the increment report.
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
+                .allow_unauthenticated()
+                .build()
+                .map_err(|e| msg(format!("tls: client verifier: {e}")))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        other => return Err(msg(format!("tls: unknown client_authentication: {other}"))),
+    };
+    let mut config = builder
+        .with_single_cert(chain, key)
+        .map_err(|e| msg(format!("tls: key pair: {e}")))?;
+    config.alpn_protocols = if tls.alpn.is_empty() {
+        default_alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
+    } else {
+        tls.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
+    };
+    // QUIC 0-RTT (tuic zero_rtt_handshake / hy2 early data).
+    config.max_early_data_size = u32::MAX;
+    Ok(Arc::new(config))
+}
+
+/// Accept one TLS connection (handshake_timeout honored).
+pub async fn tls_accept(
+    stream: BoxStream,
+    config: Arc<rustls::ServerConfig>,
+    handshake_timeout: Option<std::time::Duration>,
+) -> Result<BoxStream, CoreError> {
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let accept = acceptor.accept(stream);
+    let tls = match handshake_timeout {
+        Some(timeout) if !timeout.is_zero() => tokio::time::timeout(timeout, accept)
+            .await
+            .map_err(|_| msg("tls: handshake timeout"))?,
+        _ => accept.await,
+    }
+    .map_err(|e| msg(format!("tls: handshake: {e}")))?;
+    Ok(Box::pin(tls))
+}
+
+/// Like `tls_accept`, also returning negotiated ALPN
+/// (trojan fallback_for_alpn, naive/http h2 selection).
+pub async fn tls_accept_alpn(
+    stream: BoxStream,
+    config: Arc<rustls::ServerConfig>,
+    handshake_timeout: Option<std::time::Duration>,
+) -> Result<(BoxStream, Option<String>), CoreError> {
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let accept = acceptor.accept(stream);
+    let tls = match handshake_timeout {
+        Some(timeout) if !timeout.is_zero() => tokio::time::timeout(timeout, accept)
+            .await
+            .map_err(|_| msg("tls: handshake timeout"))?,
+        _ => accept.await,
+    }
+    .map_err(|e| msg(format!("tls: handshake: {e}")))?;
+    let alpn = tls
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .map(|p| String::from_utf8_lossy(p).into_owned());
+    Ok((Box::pin(tls), alpn))
+}

@@ -119,6 +119,21 @@ fn padding_block(uuid: Option<&[u8; 16]>, command: u8, content: &[u8], is_tls: b
 /// Without vision only the response header [version][addons len]
 /// [addons] is consumed (vless/protocol.go ReadResponse).
 pub fn wrap_vless_response(stream: BoxStream, vision_uuid: Option<[u8; 16]>) -> BoxStream {
+    wrap_vless(stream, vision_uuid, true)
+}
+
+/// Server side (sing-vmess vless/server.go): request header
+/// already consumed, response header written by the caller;
+/// padding data plane in both directions.
+pub fn wrap_vless_server(stream: BoxStream, uuid: [u8; 16]) -> BoxStream {
+    wrap_vless(stream, Some(uuid), false)
+}
+
+fn wrap_vless(
+    stream: BoxStream,
+    vision_uuid: Option<[u8; 16]>,
+    consume_response: bool,
+) -> BoxStream {
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let (mut rd, mut wr) = tokio::io::split(stream);
@@ -167,18 +182,20 @@ pub fn wrap_vless_response(stream: BoxStream, vision_uuid: Option<[u8; 16]>) -> 
         let _ = wr.shutdown().await;
     });
     tokio::spawn(async move {
-        // ReadResponse: version + addons length + addons.
-        let mut head = [0u8; 2];
-        if rd.read_exact(&mut head).await.is_err() {
-            let _ = app_wr.shutdown().await;
-            return;
-        }
-        let addons_len = head[1] as usize;
-        if addons_len > 0 {
-            let mut addons = vec![0u8; addons_len];
-            if rd.read_exact(&mut addons).await.is_err() {
+        if consume_response {
+            // ReadResponse: version + addons length + addons.
+            let mut head = [0u8; 2];
+            if rd.read_exact(&mut head).await.is_err() {
                 let _ = app_wr.shutdown().await;
                 return;
+            }
+            let addons_len = head[1] as usize;
+            if addons_len > 0 {
+                let mut addons = vec![0u8; addons_len];
+                if rd.read_exact(&mut addons).await.is_err() {
+                    let _ = app_wr.shutdown().await;
+                    return;
+                }
             }
         }
         let Some(uuid) = vision_uuid else {

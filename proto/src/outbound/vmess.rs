@@ -639,8 +639,8 @@ pub async fn vmess_open(
                     let Some(ct) = read_chunk(
                         &mut rd,
                         &kind,
-                        &request_key,
-                        &request_nonce,
+                        &resp_key,
+                        &resp_nonce,
                         option,
                         &mut shake,
                         &mut length_counter,
@@ -790,4 +790,527 @@ fn hmac_md5(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut outer: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
     outer.extend_from_slice(&inner_hash);
     md5::Md5::digest(&outer).to_vec()
+}
+
+// ---- VMess server (sing-vmess server.go, reversed) ----
+
+pub enum VmessAccepted {
+    Tcp {
+        stream: BoxStream,
+        dst: common::UdpAddr,
+        auth_user: Option<String>,
+    },
+    Udp {
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        dst: common::UdpAddr,
+        auth_user: Option<String>,
+    },
+}
+
+fn aes_ecb_decrypt(key: &[u8], block: &mut [u8; 16]) {
+    use aes::cipher::BlockDecrypt;
+    match key.len() {
+        16 => aes::Aes128::new(key.into()).decrypt_block(block.into()),
+        32 => aes::Aes256::new(key.into()).decrypt_block(block.into()),
+        _ => unreachable!(),
+    }
+}
+
+struct VmessHeader {
+    request_nonce: [u8; 16],
+    request_key: [u8; 16],
+    response_header: u8,
+    option: u8,
+    sec: u8,
+    command: u8,
+    dst: common::UdpAddr,
+}
+
+fn parse_vmess_header(header: &[u8]) -> Result<VmessHeader, CoreError> {
+    if header.len() < 42 || header[0] != 1 {
+        return Err(msg("vmess: bad header"));
+    }
+    let request_nonce: [u8; 16] = header[1..17].try_into().unwrap();
+    let request_key: [u8; 16] = header[17..33].try_into().unwrap();
+    let response_header = header[33];
+    let option = header[34];
+    let padding_len = (header[35] >> 4) as usize;
+    let sec = header[35] & 0x0f;
+    let command = header[37];
+    let port = u16::from_be_bytes([header[38], header[39]]);
+    let (host, used) = match header[40] {
+        1 => {
+            if header.len() < 45 {
+                return Err(msg("vmess: short header"));
+            }
+            (
+                std::net::Ipv4Addr::new(header[41], header[42], header[43], header[44]).to_string(),
+                45,
+            )
+        }
+        3 => {
+            if header.len() < 57 {
+                return Err(msg("vmess: short header"));
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&header[41..57]);
+            (std::net::Ipv6Addr::from(octets).to_string(), 57)
+        }
+        2 => {
+            if header.len() < 42 {
+                return Err(msg("vmess: short header"));
+            }
+            let len = header[41] as usize;
+            if header.len() < 42 + len {
+                return Err(msg("vmess: short header"));
+            }
+            (
+                String::from_utf8_lossy(&header[42..42 + len]).into_owned(),
+                42 + len,
+            )
+        }
+        other => return Err(msg(format!("vmess: unknown address family {other}"))),
+    };
+    if header.len() < used + padding_len + 4 {
+        return Err(msg("vmess: short header padding"));
+    }
+    let fnv = u32::from_be_bytes(
+        header[used + padding_len..used + padding_len + 4]
+            .try_into()
+            .unwrap(),
+    );
+    if fnv1a(&header[..used + padding_len]) != fnv {
+        return Err(msg("vmess: header checksum mismatch"));
+    }
+    Ok(VmessHeader {
+        request_nonce,
+        request_key,
+        response_header,
+        option,
+        sec,
+        command,
+        dst: common::UdpAddr { host, port },
+    })
+}
+
+/// Accept one vmess connection (AEAD header, or legacy alterId
+/// header for users with alter_id > 0). Wrong uuid = no user
+/// decrypts the header, connection dropped.
+pub async fn vmess_accept(
+    mut stream: BoxStream,
+    users: &[option::NamedUser],
+) -> Result<VmessAccepted, CoreError> {
+    // Peek the first 16 bytes: AEAD AuthID or legacy id hash.
+    let mut first = vec![0u8; 16];
+    stream.read_exact(&mut first).await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Try AEAD users first.
+    let mut aead_match: Option<(usize, [u8; 16])> = None; // (user, key)
+    for (index, user) in users.iter().enumerate() {
+        if user.alter_id > 0 {
+            continue;
+        }
+        let uuid = crate::outbound::protocol::parse_uuid_pub(&user.uuid);
+        let key = vmess_key(&uuid);
+        let auth_key = kdf(&key, "AES Auth ID Encryption", &[]);
+        let mut block: [u8; 16] = first.clone().try_into().unwrap();
+        aes_ecb_decrypt(&auth_key[..16], &mut block);
+        let ts = u64::from_be_bytes(block[..8].try_into().unwrap());
+        let crc = u32::from_be_bytes(block[12..16].try_into().unwrap());
+        if crc32_ieee(&block[..12]) == crc && now.abs_diff(ts) <= 120 {
+            aead_match = Some((index, key));
+            break;
+        }
+    }
+    let (user_index, header, alter) = if let Some((index, key)) = aead_match {
+        let auth_id = first.clone();
+        let mut rest = vec![0u8; 18 + 8];
+        stream.read_exact(&mut rest).await?;
+        let (len_ct, connection_nonce) = rest.split_at(18);
+        let length_key = kdf(
+            &key,
+            "VMess Header AEAD Key_Length",
+            &[&auth_id, connection_nonce],
+        );
+        let length_nonce = kdf(
+            &key,
+            "VMess Header AEAD Nonce_Length",
+            &[&auth_id, connection_nonce],
+        );
+        let len_pt = aes_gcm::Aes128Gcm::new((&length_key[..16]).into())
+            .decrypt(
+                (&length_nonce[..12]).into(),
+                aes_gcm::aead::Payload {
+                    msg: len_ct,
+                    aad: &auth_id,
+                },
+            )
+            .map_err(|_| msg("vmess: header length decrypt failed"))?;
+        let header_len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+        if header_len > 4096 {
+            return Err(msg("vmess: header too large"));
+        }
+        let mut header_ct = vec![0u8; header_len + 16];
+        stream.read_exact(&mut header_ct).await?;
+        let header_key = kdf(&key, "VMess Header AEAD Key", &[&auth_id, connection_nonce]);
+        let header_nonce = kdf(
+            &key,
+            "VMess Header AEAD Nonce",
+            &[&auth_id, connection_nonce],
+        );
+        let header = aes_gcm::Aes128Gcm::new((&header_key[..16]).into())
+            .decrypt(
+                (&header_nonce[..12]).into(),
+                aes_gcm::aead::Payload {
+                    msg: &header_ct,
+                    aad: &auth_id,
+                },
+            )
+            .map_err(|_| msg("vmess: header decrypt failed"))?;
+        (index, parse_vmess_header(&header)?, false)
+    } else {
+        // Legacy: id hash = HMAC-MD5(alterKey, timestamp).
+        let mut legacy_match: Option<(usize, [u8; 16], u64)> = None;
+        for (index, user) in users.iter().enumerate() {
+            if user.alter_id <= 0 {
+                continue;
+            }
+            let uuid = crate::outbound::protocol::parse_uuid_pub(&user.uuid);
+            let alter = alter_key(&uuid);
+            for delta in -120i64..=120 {
+                let ts = (now as i64 + delta) as u64;
+                if hmac_md5(&alter, &ts.to_be_bytes()) == first {
+                    legacy_match = Some((index, vmess_key(&uuid), ts));
+                    break;
+                }
+            }
+            if legacy_match.is_some() {
+                break;
+            }
+        }
+        let (index, key, ts) = legacy_match.ok_or_else(|| msg("vmess: unknown user (bad uuid)"))?;
+        let mut time_buf = Vec::new();
+        for _ in 0..4 {
+            time_buf.extend_from_slice(&ts.to_be_bytes());
+        }
+        let iv = md5(&time_buf);
+        let mut cfb = AesCfb::new(&key, &iv, false);
+        // Decrypt incrementally until the header parses.
+        let mut plain: Vec<u8> = Vec::new();
+        let header = loop {
+            let mut chunk = [0u8; 64];
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(msg("vmess: truncated legacy header"));
+            }
+            let mut data = chunk[..n].to_vec();
+            cfb.apply(&mut data);
+            plain.extend_from_slice(&data);
+            match parse_vmess_header(&plain) {
+                Ok(header) => {
+                    // Bytes past the header belong to the data
+                    // plane; legacy header length is derivable:
+                    // re-serialize length from parsed fields.
+                    let header_len = vmess_header_len(&plain)?;
+                    let leftover = plain[header_len..].to_vec();
+                    stream = crate::inbound::server::prefixed(leftover, stream);
+                    break header;
+                }
+                Err(_) if plain.len() < 1024 => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        (index, header, true)
+    };
+    let user = &users[user_index];
+    let auth_user = (!user.name.is_empty()).then(|| user.name.clone());
+    let (tx, rx) = vmess_server_open(stream, &header, alter).await?;
+    match header.command {
+        COMMAND_TCP => {
+            let (app, bridge) = tokio::io::duplex(64 * 1024);
+            let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+            let mut rx = rx;
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 15000];
+                loop {
+                    match app_rd.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send(buf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(plain) = rx.recv().await {
+                    if app_wr.write_all(&plain).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = app_wr.shutdown().await;
+            });
+            Ok(VmessAccepted::Tcp {
+                stream: Box::pin(app),
+                dst: header.dst,
+                auth_user,
+            })
+        }
+        COMMAND_UDP | COMMAND_MUX => Ok(VmessAccepted::Udp {
+            tx,
+            rx,
+            dst: header.dst,
+            auth_user,
+        }),
+        other => Err(msg(format!("vmess: unknown command {other}"))),
+    }
+}
+
+fn vmess_header_len(header: &[u8]) -> Result<usize, CoreError> {
+    let padding_len = (header[35] >> 4) as usize;
+    let used = match header[40] {
+        1 => 45,
+        3 => 57,
+        2 => 42 + header[41] as usize,
+        other => return Err(msg(format!("vmess: unknown address family {other}"))),
+    };
+    Ok(used + padding_len + 4)
+}
+
+/// Server data plane: decrypt request chunks, encrypt response
+/// chunks (response header first). Mirrors vmess_open reversed.
+async fn vmess_server_open(
+    stream: BoxStream,
+    header: &VmessHeader,
+    alter: bool,
+) -> Result<
+    (
+        tokio::sync::mpsc::Sender<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ),
+    CoreError,
+> {
+    let sec = header.sec;
+    let option = header.option;
+    let request_key = header.request_key;
+    let request_nonce = header.request_nonce;
+    let (resp_key, resp_nonce): ([u8; 16], [u8; 16]) = if alter {
+        (md5(&request_key), md5(&request_nonce))
+    } else {
+        let k = sha2::Sha256::digest(request_key);
+        let n = sha2::Sha256::digest(request_nonce);
+        (k[..16].try_into().unwrap(), n[..16].try_into().unwrap())
+    };
+    let (rd, mut wr) = tokio::io::split(stream);
+    // Response header.
+    if alter {
+        let mut cfb = AesCfb::new(&resp_key, &resp_nonce, true);
+        let mut head = [header.response_header, 0, 0, 0];
+        cfb.apply(&mut head);
+        wr.write_all(&head).await?;
+        // Writer continues the same CFB state for legacy data.
+        return vmess_server_tasks(rd, wr, header, alter, Some(cfb), resp_key, resp_nonce);
+    }
+    let resp_plain = [header.response_header, 0, 0, 0];
+    let len_key = kdf(&resp_key, "AEAD Resp Header Len Key", &[]);
+    let len_nonce = kdf(&resp_nonce, "AEAD Resp Header Len IV", &[]);
+    let len_ct = aes_gcm::Aes128Gcm::new((&len_key[..16]).into())
+        .encrypt((&len_nonce[..12]).into(), &4u16.to_be_bytes()[..])
+        .unwrap();
+    let head_key = kdf(&resp_key, "AEAD Resp Header Key", &[]);
+    let head_nonce = kdf(&resp_nonce, "AEAD Resp Header IV", &[]);
+    let head_ct = aes_gcm::Aes128Gcm::new((&head_key[..16]).into())
+        .encrypt((&head_nonce[..12]).into(), &resp_plain[..])
+        .unwrap();
+    wr.write_all(&len_ct).await?;
+    wr.write_all(&head_ct).await?;
+    let _ = (sec, option);
+    vmess_server_tasks(rd, wr, header, alter, None, resp_key, resp_nonce)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn vmess_server_tasks(
+    mut rd: tokio::io::ReadHalf<BoxStream>,
+    mut wr: tokio::io::WriteHalf<BoxStream>,
+    header: &VmessHeader,
+    alter: bool,
+    resp_cfb: Option<AesCfb>,
+    resp_key: [u8; 16],
+    resp_nonce: [u8; 16],
+) -> Result<
+    (
+        tokio::sync::mpsc::Sender<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ),
+    CoreError,
+> {
+    let sec = header.sec;
+    let option = header.option;
+    let request_key = header.request_key;
+    let request_nonce = header.request_nonce;
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    // Writer: response chunks.
+    tokio::spawn(async move {
+        let mut shake = if option & (OPT_GLOBAL_PADDING | OPT_CHUNK_MASKING) != 0 {
+            Some(Shake::new(&resp_nonce))
+        } else {
+            None
+        };
+        let mut cfb = resp_cfb;
+        let mut counter: u16 = 0;
+        let mut length_counter: u16 = 0;
+        while let Some(data) = out_rx.recv().await {
+            let frame: Vec<u8> = match sec {
+                SEC_NONE => {
+                    if option & OPT_CHUNK_STREAM != 0 {
+                        let mut framed = (data.len() as u16).to_be_bytes().to_vec();
+                        framed.extend_from_slice(&data);
+                        framed
+                    } else {
+                        data
+                    }
+                }
+                SEC_LEGACY => {
+                    let state = cfb.as_mut().unwrap();
+                    let mut inner = fnv1a(&data).to_be_bytes().to_vec();
+                    inner.extend_from_slice(&data);
+                    let mut framed = (inner.len() as u16).to_be_bytes().to_vec();
+                    framed.extend_from_slice(&inner);
+                    state.apply(&mut framed);
+                    framed
+                }
+                _ => {
+                    let kind = if sec == SEC_AES {
+                        AeadKind::Aes
+                    } else {
+                        AeadKind::ChaCha
+                    };
+                    let ct = aead_encrypt(&kind, &resp_key, &resp_nonce, counter, &data);
+                    counter = counter.wrapping_add(1);
+                    frame_chunk(
+                        &kind,
+                        &resp_key,
+                        &resp_nonce,
+                        option,
+                        &mut shake,
+                        &mut length_counter,
+                        ct,
+                    )
+                }
+            };
+            if wr.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    // Reader: request chunks.
+    tokio::spawn(async move {
+        if sec == SEC_NONE && option & OPT_CHUNK_STREAM == 0 {
+            let mut buf = [0u8; 16384];
+            loop {
+                match rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if in_tx.send(buf[..n].to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let mut shake = if option & (OPT_GLOBAL_PADDING | OPT_CHUNK_MASKING) != 0 {
+            Some(Shake::new(&request_nonce))
+        } else {
+            None
+        };
+        let mut cfb = if sec == SEC_LEGACY {
+            Some(AesCfb::new(&request_key, &request_nonce, false))
+        } else {
+            None
+        };
+        let _ = alter;
+        let mut counter: u16 = 0;
+        let mut length_counter: u16 = 0;
+        loop {
+            let plain: Vec<u8> = match sec {
+                SEC_NONE => {
+                    let mut len_buf = [0u8; 2];
+                    if rd.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    if len == 0 {
+                        break;
+                    }
+                    let mut data = vec![0u8; len];
+                    if rd.read_exact(&mut data).await.is_err() {
+                        break;
+                    }
+                    data
+                }
+                SEC_LEGACY => {
+                    let state = cfb.as_mut().unwrap();
+                    let mut len_buf = [0u8; 2];
+                    if rd.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    state.apply(&mut len_buf);
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    if len == 0 {
+                        break;
+                    }
+                    let mut inner = vec![0u8; len];
+                    if rd.read_exact(&mut inner).await.is_err() {
+                        break;
+                    }
+                    state.apply(&mut inner);
+                    if inner.len() < 4
+                        || fnv1a(&inner[4..]) != u32::from_be_bytes(inner[..4].try_into().unwrap())
+                    {
+                        break;
+                    }
+                    inner[4..].to_vec()
+                }
+                _ => {
+                    let kind = if sec == SEC_AES {
+                        AeadKind::Aes
+                    } else {
+                        AeadKind::ChaCha
+                    };
+                    let Some(ct) = read_chunk(
+                        &mut rd,
+                        &kind,
+                        &request_key,
+                        &request_nonce,
+                        option,
+                        &mut shake,
+                        &mut length_counter,
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    match aead_decrypt(&kind, &request_key, &request_nonce, counter, &ct) {
+                        Ok(pt) => {
+                            counter = counter.wrapping_add(1);
+                            pt
+                        }
+                        Err(_) => break,
+                    }
+                }
+            };
+            if in_tx.send(plain).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok((out_tx, in_rx))
 }

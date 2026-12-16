@@ -358,7 +358,13 @@ impl Engine {
         match_source: bool,
     ) -> bool {
         let meta = &target.meta;
-        let host = target.host.to_ascii_lowercase();
+        // Domain conditions match the sniffed domain when set
+        // (adapter.InboundContext.Domain), else the destination.
+        let host = meta
+            .sniffed_domain
+            .as_deref()
+            .unwrap_or(&target.host)
+            .to_ascii_lowercase();
         let dest_ip: Option<IpAddr> = target.host.parse().ok();
         let mut matched = true;
         let mut check = |ok: bool| {
@@ -448,10 +454,19 @@ impl Engine {
             } else {
                 dest_ip
             };
-            check(ip.is_some_and(|ip| cidr_match(&c.ip_cidr, ip)));
+            check(
+                ip.is_some_and(|ip| cidr_match(&c.ip_cidr, ip))
+                    || meta
+                        .response_ips
+                        .iter()
+                        .any(|ip| cidr_match(&c.ip_cidr, *ip)),
+            );
         }
         if c.ip_is_private {
-            check(dest_ip.is_some_and(is_private_ip));
+            check(
+                dest_ip.is_some_and(is_private_ip)
+                    || meta.response_ips.iter().any(|ip| is_private_ip(*ip)),
+            );
         }
         if !c.source_port.is_empty() {
             check(meta.source_port.is_some_and(|p| c.source_port.contains(&p)));

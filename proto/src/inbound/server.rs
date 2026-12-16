@@ -1,0 +1,2251 @@
+//! Server inbounds (official: `protocol/socks/inbound.go`,
+//! `protocol/http/inbound.go`, `protocol/direct/inbound.go`,
+//! `protocol/shadowsocks/inbound.go`, `protocol/vless/inbound.go`,
+//! `protocol/trojan/inbound.go`, `protocol/vmess/inbound.go`,
+//! `protocol/anytls/inbound.go`, `protocol/shadowtls/inbound.go`,
+//! `protocol/naive/inbound.go`, `protocol/hysteria2/inbound.go`,
+//! `protocol/tuic/inbound.go`; wire formats from the same
+//! sing-* libraries the outbound clients use, reversed).
+//!
+//! Sniffing (official `common/sniff`, `route/route.go`
+//! actionSniff): TLS ClientHello SNI, HTTP Host, SSH banner,
+//! DNS query name, QUIC Initial SNI (packet), STUN/DTLS/NTP
+//! protocol tags. Deviations: bittorrent/rdp sniffers only tag
+//! the protocol when the signature is unambiguous; QUIC sniff
+//! needs the Initial keys (implemented, RFC 9001) but fragmented
+//! ClientHello across packets is not reassembled.
+
+use adapter::{DialContext, NatBehavior, ReplySink, RouteDecision};
+use common::{msg, parse_socksaddr, BoxStream, CoreError, Target, UdpAddr};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub fn target_of(
+    inbound: &str,
+    host: String,
+    port: u16,
+    network: &str,
+    source: Option<SocketAddr>,
+    auth_user: Option<String>,
+) -> Target {
+    Target {
+        host,
+        port,
+        network: network.into(),
+        inbound: inbound.to_string(),
+        meta: common::TargetMeta {
+            source_ip: source.map(|a| a.ip()),
+            source_port: source.map(|a| a.port()),
+            auth_user,
+            ..Default::default()
+        },
+    }
+}
+
+/// Stream with a buffered prefix replayed first (sniff peek /
+/// transport leftover).
+pub struct Prefixed {
+    pub prefix: std::collections::VecDeque<u8>,
+    pub inner: BoxStream,
+}
+
+impl tokio::io::AsyncRead for Prefixed {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let n = self.prefix.len().min(buf.remaining());
+            let chunk: Vec<u8> = self.prefix.drain(..n).collect();
+            buf.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+impl tokio::io::AsyncWrite for Prefixed {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub fn prefixed(prefix: Vec<u8>, inner: BoxStream) -> BoxStream {
+    if prefix.is_empty() {
+        inner
+    } else {
+        Box::pin(Prefixed {
+            prefix: prefix.into(),
+            inner,
+        })
+    }
+}
+
+// ---- sniff (common/sniff) ----
+
+#[derive(Debug, Default, Clone)]
+pub struct SniffResult {
+    pub protocol: Option<String>,
+    pub domain: Option<String>,
+    pub client: Option<String>,
+}
+
+/// TLS ClientHello SNI (common/sniff/tls.go). Returns
+/// NeedMore when the record is incomplete.
+enum SniffParse {
+    Done(SniffResult),
+    NeedMore,
+    NoMatch,
+}
+
+pub(crate) fn tls_sni(handshake: &[u8]) -> Option<String> {
+    let mut record = vec![0x16, 0x03, 0x01];
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(handshake);
+    match sniff_tls(&record) {
+        SniffParse::Done(result) => result.domain,
+        _ => None,
+    }
+}
+
+fn sniff_tls(buf: &[u8]) -> SniffParse {
+    if buf.len() < 5 {
+        return SniffParse::NeedMore;
+    }
+    if buf[0] != 0x16 || buf[1] != 0x03 {
+        return SniffParse::NoMatch;
+    }
+    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if buf.len() < 5 + record_len.min(4) {
+        return SniffParse::NeedMore;
+    }
+    let body = &buf[5..];
+    if body.is_empty() || body[0] != 0x01 {
+        return SniffParse::NoMatch;
+    }
+    // handshake header 4 + version 2 + random 32 + session id
+    let mut pos = 4 + 2 + 32;
+    if body.len() <= pos {
+        return SniffParse::NeedMore;
+    }
+    pos += 1 + body[pos] as usize;
+    if body.len() < pos + 2 {
+        return SniffParse::NeedMore;
+    }
+    let cipher_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+    pos += 2 + cipher_len;
+    if body.len() <= pos {
+        return SniffParse::NeedMore;
+    }
+    pos += 1 + body[pos] as usize; // compression methods
+    if body.len() < pos + 2 {
+        return SniffParse::NeedMore;
+    }
+    let ext_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+    pos += 2;
+    let ext_end = (pos + ext_len).min(body.len());
+    let mut result = SniffResult {
+        protocol: Some("tls".into()),
+        ..Default::default()
+    };
+    while pos + 4 <= ext_end {
+        let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > body.len() {
+            return SniffParse::NeedMore;
+        }
+        if ext_type == 0 && len >= 5 {
+            // server_name list: len2, type1, len2, name
+            let list = &body[pos..pos + len];
+            let name_len = u16::from_be_bytes([list[3], list[4]]) as usize;
+            if list[2] == 0 && 5 + name_len <= list.len() {
+                result.domain = Some(String::from_utf8_lossy(&list[5..5 + name_len]).into_owned());
+            }
+        }
+        pos += len;
+    }
+    SniffParse::Done(result)
+}
+
+fn sniff_http(buf: &[u8]) -> SniffParse {
+    let text = String::from_utf8_lossy(buf);
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return SniffParse::NeedMore;
+    };
+    let mut parts = first.split_whitespace();
+    let (Some(method), Some(_uri), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return if buf.len() < 16 {
+            SniffParse::NeedMore
+        } else {
+            SniffParse::NoMatch
+        };
+    };
+    if !version.starts_with("HTTP/") || !method.chars().all(|c| c.is_ascii_uppercase()) {
+        return SniffParse::NoMatch;
+    }
+    let mut result = SniffResult {
+        protocol: Some("http".into()),
+        ..Default::default()
+    };
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("host") {
+                let host = value.trim();
+                let (host, _) = common::split_host_port(host, 0);
+                result.domain = Some(host);
+            }
+        }
+    }
+    if result.domain.is_none() && !text.contains("\r\n\r\n") && buf.len() < 8192 {
+        return SniffParse::NeedMore;
+    }
+    SniffParse::Done(result)
+}
+
+fn sniff_ssh(buf: &[u8]) -> SniffParse {
+    if buf.len() < 4 {
+        return SniffParse::NeedMore;
+    }
+    if &buf[..4] == b"SSH-" {
+        let banner = String::from_utf8_lossy(buf);
+        let client = banner.lines().next().map(|l| l.trim().to_string());
+        SniffParse::Done(SniffResult {
+            protocol: Some("ssh".into()),
+            client,
+            ..Default::default()
+        })
+    } else {
+        SniffParse::NoMatch
+    }
+}
+
+fn sniff_dns_stream(buf: &[u8]) -> SniffParse {
+    // StreamDomainNameQuery: length-framed DNS.
+    if buf.len() < 2 {
+        return SniffParse::NeedMore;
+    }
+    let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    if !(12..=4096).contains(&len) {
+        return SniffParse::NoMatch;
+    }
+    if buf.len() < 2 + len.min(64) {
+        return SniffParse::NeedMore;
+    }
+    match sniff_dns_packet(&buf[2..]) {
+        SniffParse::Done(mut r) => {
+            r.protocol = Some("dns".into());
+            SniffParse::Done(r)
+        }
+        other => other,
+    }
+}
+
+fn sniff_dns_packet(buf: &[u8]) -> SniffParse {
+    if buf.len() < 12 {
+        return SniffParse::NeedMore;
+    }
+    let qd = u16::from_be_bytes([buf[4], buf[5]]);
+    if qd == 0 || qd > 16 {
+        return SniffParse::NoMatch;
+    }
+    let mut pos = 12;
+    let mut labels = Vec::new();
+    loop {
+        if pos >= buf.len() {
+            return SniffParse::NeedMore;
+        }
+        let len = buf[pos] as usize;
+        if len == 0 {
+            break;
+        }
+        if len > 63 || pos + 1 + len > buf.len() {
+            return SniffParse::NoMatch;
+        }
+        labels.push(String::from_utf8_lossy(&buf[pos + 1..pos + 1 + len]).into_owned());
+        pos += 1 + len;
+    }
+    if labels.is_empty() {
+        return SniffParse::NoMatch;
+    }
+    SniffParse::Done(SniffResult {
+        protocol: Some("dns".into()),
+        domain: Some(labels.join(".")),
+        ..Default::default()
+    })
+}
+
+/// Packet sniffers (common/sniff/{quic,stun,dtls,ntp,dns}.go
+/// subset): returns protocol/domain tags for one datagram.
+pub fn sniff_packet(buf: &[u8], sniffers: &[String]) -> SniffResult {
+    let want = |name: &str| sniffers.is_empty() || sniffers.iter().any(|s| s == name);
+    if want("quic") {
+        if let Some(domain) = sniff_quic_sni(buf) {
+            return SniffResult {
+                protocol: Some("quic".into()),
+                domain: Some(domain),
+                ..Default::default()
+            };
+        }
+        // QUIC long header without decryptable SNI still tags.
+        if buf.len() > 5 && buf[0] & 0xc0 == 0xc0 {
+            return SniffResult {
+                protocol: Some("quic".into()),
+                ..Default::default()
+            };
+        }
+    }
+    if want("dns") {
+        if let SniffParse::Done(r) = sniff_dns_packet(buf) {
+            return r;
+        }
+    }
+    if want("stun") && buf.len() >= 20 && buf[0] & 0xc0 == 0 {
+        let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        if cookie == 0x2112_A442 {
+            return SniffResult {
+                protocol: Some("stun".into()),
+                ..Default::default()
+            };
+        }
+    }
+    if want("dtls")
+        && buf.len() >= 13
+        && (20..=64).contains(&buf[0])
+        && buf[1] == 0xfe
+        && matches!(buf[2], 0xff | 0xfd | 0xfc)
+    {
+        return SniffResult {
+            protocol: Some("dtls".into()),
+            ..Default::default()
+        };
+    }
+    if want("ntp") && buf.len() == 48 && buf[0] & 0x07 == 3 {
+        return SniffResult {
+            protocol: Some("ntp".into()),
+            ..Default::default()
+        };
+    }
+    SniffResult::default()
+}
+
+/// QUIC Initial SNI (RFC 9001 initial keys + AES-128-GCM header
+/// protection removal, CRYPTO frame reassembly within one packet).
+fn sniff_quic_sni(buf: &[u8]) -> Option<String> {
+    use aes::cipher::{BlockEncrypt, KeyInit as _};
+    if buf.len() < 7 || buf[0] & 0xc0 != 0xc0 {
+        return None;
+    }
+    let version = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    if version != 1 && version != 0x6b33_43cf {
+        return None;
+    }
+    let mut pos = 5;
+    let dcid_len = *buf.get(pos)? as usize;
+    pos += 1;
+    let dcid = buf.get(pos..pos + dcid_len)?;
+    pos += dcid_len;
+    let scid_len = *buf.get(pos)? as usize;
+    pos += 1 + scid_len;
+    // token
+    let (token_len, n) = transport::quic::varint_decode(&buf[pos..])?;
+    pos += n + token_len as usize;
+    let (packet_len, n) = transport::quic::varint_decode(&buf[pos..])?;
+    pos += n;
+    let pn_offset = pos;
+    if pn_offset + 4 > buf.len() {
+        return None;
+    }
+    // Initial secret (RFC 9001 §5.2).
+    let salt: [u8; 20] = if version == 1 {
+        [
+            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
+            0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+        ]
+    } else {
+        [
+            0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26,
+            0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
+        ]
+    };
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), dcid);
+    let mut initial_secret = [0u8; 32];
+    hk.expand(&[], &mut initial_secret).ok()?;
+    let expand_label = |secret: &[u8; 32], label: &str, len: usize| -> Vec<u8> {
+        // TLS 1.3 HKDF-Expand-Label with "quic " prefix (RFC 9001).
+        let full_label = format!("quic {label}");
+        let mut info = Vec::new();
+        info.extend_from_slice(&(len as u16).to_be_bytes());
+        info.push(full_label.len() as u8);
+        info.extend_from_slice(full_label.as_bytes());
+        info.push(0);
+        let hk = hkdf::Hkdf::<sha2::Sha256>::from_prk(secret).unwrap();
+        let mut out = vec![0u8; len];
+        hk.expand(&info, &mut out).unwrap();
+        out
+    };
+    let client_secret_vec = expand_label(&initial_secret, "client in", 32);
+    let client_secret: [u8; 32] = client_secret_vec.try_into().ok()?;
+    let key = expand_label(&client_secret, "key", 16);
+    let iv = expand_label(&client_secret, "iv", 12);
+    let hp = expand_label(&client_secret, "hp", 16);
+    // Header protection sample at pn_offset+4.
+    let sample = buf.get(pn_offset + 4..pn_offset + 20)?;
+    let mut mask_block: [u8; 16] = sample.try_into().ok()?;
+    aes::Aes128::new((&hp[..16]).into()).encrypt_block((&mut mask_block).into());
+    let first = buf[0] ^ (mask_block[0] & 0x0f);
+    let pn_len = (first & 0x03) as usize + 1;
+    let mut packet_number: u64 = 0;
+    for i in 0..pn_len {
+        packet_number = (packet_number << 8) | (buf[pn_offset + i] ^ mask_block[1 + i]) as u64;
+    }
+    let payload_start = pn_offset + pn_len;
+    let payload_end = (pn_offset + packet_len as usize).min(buf.len());
+    if payload_end <= payload_start + 16 {
+        return None;
+    }
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&iv);
+    for i in 0..8 {
+        nonce[11 - i] ^= (packet_number >> (8 * i)) as u8;
+    }
+    // AAD: header with protection removed.
+    let mut header = buf[..payload_start].to_vec();
+    header[0] = first;
+    for i in 0..pn_len {
+        header[pn_offset + i] = buf[pn_offset + i] ^ mask_block[1 + i];
+    }
+    use aes_gcm::aead::Aead;
+    let plain = aes_gcm::Aes128Gcm::new((&key[..16]).into())
+        .decrypt(
+            (&nonce).into(),
+            aes_gcm::aead::Payload {
+                msg: &buf[payload_start..payload_end],
+                aad: &header,
+            },
+        )
+        .ok()?;
+    // CRYPTO frames -> ClientHello bytes.
+    let mut crypto: Vec<u8> = Vec::new();
+    let mut pos = 0;
+    while pos < plain.len() {
+        let frame = plain[pos];
+        pos += 1;
+        match frame {
+            0x00 => {} // PADDING
+            0x06 => {
+                let (offset, n) = transport::quic::varint_decode(&plain[pos..])?;
+                pos += n;
+                let (len, n) = transport::quic::varint_decode(&plain[pos..])?;
+                pos += n;
+                let data = plain.get(pos..pos + len as usize)?;
+                let offset = offset as usize;
+                if crypto.len() < offset + data.len() {
+                    crypto.resize(offset + data.len(), 0);
+                }
+                crypto[offset..offset + data.len()].copy_from_slice(data);
+                pos += len as usize;
+            }
+            _ => break,
+        }
+    }
+    if crypto.len() < 4 || crypto[0] != 0x01 {
+        return None;
+    }
+    // Reuse TLS parser by wrapping in a fake record.
+    let mut record = vec![0x16, 0x03, 0x01];
+    record.extend_from_slice(&(crypto.len() as u16).to_be_bytes());
+    record.extend_from_slice(&crypto);
+    match sniff_tls(&record) {
+        SniffParse::Done(r) => r.domain,
+        _ => None,
+    }
+}
+
+/// Sniff already-buffered bytes (mixed inbound peeks without
+/// consuming; official buffers the peeked payload).
+pub fn sniff_bytes(buf: &[u8], sniffers: &[String]) -> SniffResult {
+    let want = |name: &str| sniffers.is_empty() || sniffers.iter().any(|s| s == name);
+    let parsers: Vec<fn(&[u8]) -> SniffParse> = {
+        let mut v: Vec<fn(&[u8]) -> SniffParse> = Vec::new();
+        if want("tls") {
+            v.push(sniff_tls);
+        }
+        if want("http") {
+            v.push(sniff_http);
+        }
+        if want("dns") {
+            v.push(sniff_dns_stream);
+        }
+        if want("ssh") {
+            v.push(sniff_ssh);
+        }
+        v
+    };
+    for parse in parsers {
+        if let SniffParse::Done(r) = parse(buf) {
+            return r;
+        }
+    }
+    SniffResult::default()
+}
+
+/// Peek a stream for sniffing (common/sniff PeekStream): read
+/// until a sniffer matches, data is conclusive, or timeout.
+/// Returns sniffed metadata + buffered prefix (never lost).
+pub async fn sniff_stream(
+    stream: &mut BoxStream,
+    sniffers: &[String],
+    timeout: std::time::Duration,
+) -> (SniffResult, Vec<u8>) {
+    let want = |name: &str| sniffers.is_empty() || sniffers.iter().any(|s| s == name);
+    let mut buf: Vec<u8> = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let mut chunk = [0u8; 4096];
+        let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await;
+        match read {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+        }
+        let mut need_more = false;
+        let mut result = None;
+        let parsers: Vec<fn(&[u8]) -> SniffParse> = {
+            let mut v: Vec<fn(&[u8]) -> SniffParse> = Vec::new();
+            if want("tls") {
+                v.push(sniff_tls);
+            }
+            if want("http") {
+                v.push(sniff_http);
+            }
+            if want("dns") {
+                v.push(sniff_dns_stream);
+            }
+            if want("ssh") {
+                v.push(sniff_ssh);
+            }
+            v
+        };
+        for parse in parsers {
+            match parse(&buf) {
+                SniffParse::Done(r) => {
+                    result = Some(r);
+                    break;
+                }
+                SniffParse::NeedMore => need_more = true,
+                SniffParse::NoMatch => {}
+            }
+        }
+        if let Some(r) = result {
+            return (r, buf);
+        }
+        if !need_more || buf.len() > 64 * 1024 {
+            break;
+        }
+    }
+    (SniffResult::default(), buf)
+}
+
+// ---- generic routed relay ----
+
+/// Route + relay one accepted TCP stream to its target,
+/// honoring sniff/route-options actions, hijack-dns and the
+/// SBR processing hook. `prefix` is bytes already read past the
+/// protocol header. `reply_ok` runs once routing decided to
+/// dial (protocol success reply); returning Err aborts.
+pub async fn relay_routed<F, Fut>(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    target: Target,
+    prefix: Vec<u8>,
+    reply_ok: F,
+) -> Result<(), CoreError>
+where
+    F: FnOnce(BoxStream) -> Fut,
+    Fut: std::future::Future<Output = Result<BoxStream, CoreError>>,
+{
+    relay_routed_full(engine, stream, target, prefix, reply_ok, |s| async move {
+        Ok(s)
+    })
+    .await
+}
+
+/// Like `relay_routed`, with a protocol failure reply written
+/// on route reject / dial failure (socks 0x05, http 502, hy2
+/// status 1).
+pub async fn relay_routed_full<F, Fut, G, Gut>(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    mut target: Target,
+    prefix: Vec<u8>,
+    reply_ok: F,
+    reply_err: G,
+) -> Result<(), CoreError>
+where
+    F: FnOnce(BoxStream) -> Fut,
+    Fut: std::future::Future<Output = Result<BoxStream, CoreError>>,
+    G: FnOnce(BoxStream) -> Gut,
+    Gut: std::future::Future<Output = Result<BoxStream, CoreError>>,
+{
+    // Inbound detour injection is handled by the caller before
+    // protocol parsing; here target.inbound is already final.
+    if target.meta.sniffed_domain.is_none() {
+        if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
+            target.meta.sniffed_domain = engine.reverse_domain(ip);
+        }
+    }
+    if let Some((server, strategy)) = target.meta.domain_resolver.clone() {
+        if target.host.parse::<std::net::IpAddr>().is_err() {
+            let ips = engine
+                .resolve_domain(
+                    &target.host,
+                    Some(&server),
+                    strategy.as_deref(),
+                    &target.inbound,
+                    true,
+                )
+                .await?;
+            if let Some(ip) = ips.first() {
+                if target.meta.sniffed_domain.is_none() {
+                    target.meta.sniffed_domain = Some(target.host.clone());
+                }
+                target.host = ip.to_string();
+            }
+        }
+    }
+    let mut from = 0usize;
+    let mut prefix = prefix;
+    let mut reply_ok = Some(reply_ok);
+    let mut reply_err = Some(reply_err);
+    let plan = loop {
+        let plan = engine.route_plan(&target, from, true)?;
+        if let Some(sniff) = &plan.sniff {
+            // Official socks/http reply success before routing;
+            // clients only send payload (to sniff) after the
+            // reply. Reply first when nothing is buffered yet.
+            // Deviation: vision-wrapped streams sniff padded
+            // bytes and simply do not match.
+            if prefix.is_empty() {
+                if let Some(reply) = reply_ok.take() {
+                    stream = reply(stream).await?;
+                }
+            }
+            let mut combined = prefixed(prefix.clone(), stream);
+            let (result, peeked) =
+                sniff_stream(&mut combined, &sniff.sniffers, sniff.timeout).await;
+            stream = combined;
+            prefix = peeked;
+            if let Some(protocol) = result.protocol {
+                target.meta.protocol = Some(protocol);
+            }
+            if let Some(domain) = result.domain {
+                target.meta.sniffed_domain = Some(domain);
+            }
+            if let Some(client) = result.client {
+                target.meta.client = Some(client);
+            }
+            from = sniff.rule_index + 1;
+            continue;
+        }
+        break plan;
+    };
+    let decision = plan.decision.clone().unwrap_or(RouteDecision::Reject);
+    if decision == RouteDecision::HijackDns {
+        let stream = match reply_ok.take() {
+            Some(reply) => reply(stream).await?,
+            None => stream,
+        };
+        return engine
+            .handle_hijack_dns(prefixed(prefix, stream), &target.inbound)
+            .await;
+    }
+    if decision == RouteDecision::Reject {
+        if let Some(reply) = reply_err.take() {
+            let _ = reply(stream).await;
+        }
+        return Err(msg("connection rejected by route rule"));
+    }
+    plan.apply_override(&mut target);
+    // SBR deep processing hook (route/sbr_httpdebug.go): reply
+    // success first, then MitM/rewrite/scripts may consume the
+    // connection (official mixed behavior, now for all TCP
+    // server inbounds).
+    if engine.processing_wants(&target) {
+        let stream = match reply_ok.take() {
+            Some(reply) => reply(stream).await?,
+            None => stream,
+        };
+        let (mut stream, prefix) = match engine.handle_tcp(stream, &target, prefix).await? {
+            None => return Ok(()),
+            Some(pair) => pair,
+        };
+        let mut upstream = engine.dial(&target).await?;
+        if !prefix.is_empty() {
+            upstream.write_all(&prefix).await?;
+        }
+        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+        return Ok(());
+    }
+    // Dial first, then protocol success reply (official: dial
+    // result decides the reply).
+    let mut upstream = match engine.dial(&target).await {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            if let Some(reply) = reply_err.take() {
+                let _ = reply(stream).await;
+            }
+            return Err(error);
+        }
+    };
+    let stream = match reply_ok.take() {
+        Some(reply) => reply(stream).await?,
+        None => stream,
+    };
+    let mut stream = prefixed(prefix, stream);
+    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+    Ok(())
+}
+
+/// UDP forward helper for server inbounds: one packet in,
+/// replies through `sink`.
+pub async fn forward_udp(
+    engine: &Arc<dyn DialContext>,
+    inbound: &str,
+    source: SocketAddr,
+    dst: &UdpAddr,
+    payload: &[u8],
+    timeout: std::time::Duration,
+    sink: ReplySink,
+) -> Result<(), CoreError> {
+    let target = target_of(
+        inbound,
+        dst.host.clone(),
+        dst.port,
+        "udp",
+        Some(source),
+        None,
+    );
+    if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
+        if let Ok(response) = engine.dns_exchange_raw(payload, inbound).await {
+            sink.deliver(dst, &response).await;
+        }
+        return Ok(());
+    }
+    engine
+        .udp_forward(
+            inbound,
+            (source.ip(), source.port()),
+            dst,
+            payload,
+            timeout,
+            NatBehavior::EndpointIndependent,
+            NatBehavior::EndpointIndependent,
+            0,
+            sink,
+        )
+        .await
+}
+
+pub async fn read_exact_vec(stream: &mut BoxStream, n: usize) -> Result<Vec<u8>, CoreError> {
+    let mut buf = vec![0u8; n];
+    stream.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+/// Read a socksaddr from a stream.
+pub async fn read_socksaddr(stream: &mut BoxStream) -> Result<UdpAddr, CoreError> {
+    let atyp = read_exact_vec(stream, 1).await?[0];
+    let mut buf = vec![atyp];
+    match atyp {
+        0x01 => buf.extend_from_slice(&read_exact_vec(stream, 6).await?),
+        0x04 => buf.extend_from_slice(&read_exact_vec(stream, 18).await?),
+        0x03 => {
+            let len = read_exact_vec(stream, 1).await?[0];
+            buf.push(len);
+            buf.extend_from_slice(&read_exact_vec(stream, len as usize + 2).await?);
+        }
+        other => return Err(msg(format!("socksaddr: unknown address type {other}"))),
+    }
+    Ok(parse_socksaddr(&buf)?.0)
+}
+
+/// vmess addrport: port BE + family(1=v4,2=domain,3=v6) + addr
+/// (sing-vmess AddressSerializer).
+pub async fn read_vmess_addrport(stream: &mut BoxStream) -> Result<UdpAddr, CoreError> {
+    let head = read_exact_vec(stream, 3).await?;
+    let port = u16::from_be_bytes([head[0], head[1]]);
+    let host = match head[2] {
+        1 => {
+            let ip = read_exact_vec(stream, 4).await?;
+            std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]).to_string()
+        }
+        3 => {
+            let ip = read_exact_vec(stream, 16).await?;
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&ip);
+            std::net::Ipv6Addr::from(octets).to_string()
+        }
+        2 => {
+            let len = read_exact_vec(stream, 1).await?[0];
+            String::from_utf8_lossy(&read_exact_vec(stream, len as usize).await?).into_owned()
+        }
+        other => return Err(msg(format!("vmess addrport: unknown family {other}"))),
+    };
+    Ok(UdpAddr { host, port })
+}
+
+pub fn base64_decode_loose(s: &str) -> Vec<u8> {
+    transport::tls::base64_decode(s).unwrap_or_default()
+}
+
+pub fn check_users(users: &[option::User], username: &str, password: &str) -> bool {
+    users.is_empty()
+        || users
+            .iter()
+            .any(|u| u.username == username && u.password == password)
+}
+
+pub fn ip_of(addr: SocketAddr) -> IpAddr {
+    addr.ip()
+}
+
+// ---- TLS / v2ray transport accept ----
+
+/// Wrap an accepted stream in inbound TLS when configured
+/// (protocol/*/inbound.go: listener -> tls -> transport).
+pub async fn accept_tls(
+    stream: BoxStream,
+    tls: &Option<option::InboundTlsOptions>,
+    default_alpn: &[&str],
+    what: &str,
+) -> Result<BoxStream, CoreError> {
+    match tls {
+        Some(tls) if tls.enabled => {
+            let config = transport::tls::tls_server_config(tls, default_alpn)?;
+            let timeout = tls
+                .handshake_timeout
+                .as_deref()
+                .and_then(option::parse_duration);
+            transport::tls::tls_accept(stream, config, timeout).await
+        }
+        _ => Err(msg(format!(
+            "{what}: tls.enabled is required (official inbound requires TLS)"
+        ))),
+    }
+}
+
+pub async fn accept_tls_alpn(
+    stream: BoxStream,
+    tls: &Option<option::InboundTlsOptions>,
+    default_alpn: &[&str],
+    what: &str,
+) -> Result<(BoxStream, Option<String>), CoreError> {
+    match tls {
+        Some(tls) if tls.enabled => {
+            let config = transport::tls::tls_server_config(tls, default_alpn)?;
+            let timeout = tls
+                .handshake_timeout
+                .as_deref()
+                .and_then(option::parse_duration);
+            transport::tls::tls_accept_alpn(stream, config, timeout).await
+        }
+        _ => Err(msg(format!(
+            "{what}: tls.enabled is required (official inbound requires TLS)"
+        ))),
+    }
+}
+
+/// Optional TLS (vless/vmess/http/mixed may run plaintext).
+pub async fn accept_tls_optional(
+    stream: BoxStream,
+    tls: &Option<option::InboundTlsOptions>,
+    default_alpn: &[&str],
+) -> Result<BoxStream, CoreError> {
+    match tls {
+        Some(tls) if tls.enabled => {
+            let config = transport::tls::tls_server_config(tls, default_alpn)?;
+            let timeout = tls
+                .handshake_timeout
+                .as_deref()
+                .and_then(option::parse_duration);
+            transport::tls::tls_accept(stream, config, timeout).await
+        }
+        _ => Ok(stream),
+    }
+}
+
+async fn read_http_head(stream: &mut BoxStream) -> Result<(String, Vec<u8>), CoreError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(msg("http head: unexpected EOF"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos + 4]).into_owned();
+            return Ok((head, buf[pos + 4..].to_vec()));
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(msg("http head too large"));
+        }
+    }
+}
+
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// WebSocket server accept (transport/v2raywebsocket server):
+/// 101 upgrade, binary frames, early data via
+/// Sec-WebSocket-Protocol base64url when present.
+pub async fn accept_websocket(
+    mut stream: BoxStream,
+    expected_path: Option<&str>,
+) -> Result<BoxStream, CoreError> {
+    let (head, leftover) = read_http_head(&mut stream).await?;
+    let request_line = head.lines().next().unwrap_or_default();
+    let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+    if let Some(expected) = expected_path {
+        let expected = if expected.starts_with('/') {
+            expected.to_string()
+        } else {
+            format!("/{expected}")
+        };
+        if path.split('?').next() != Some(expected.as_str()) {
+            stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            return Err(msg(format!("websocket: unexpected path {path}")));
+        }
+    }
+    let key = header_value(&head, "sec-websocket-key")
+        .ok_or_else(|| msg("websocket: missing Sec-WebSocket-Key"))?;
+    use sha1::Digest;
+    let accept = transport::stream::base64_encode(&sha1::Sha1::digest(
+        format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+    ));
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    // Early data (max_early_data): base64url in the protocol header.
+    let mut early: Vec<u8> = Vec::new();
+    if let Some(proto) = header_value(&head, "sec-websocket-protocol") {
+        if let Some(decoded) = transport::tls::base64_decode_url(proto) {
+            early = decoded;
+        }
+    }
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    let (mut rd, mut wr) = tokio::io::split(prefixed(leftover, stream));
+    tokio::spawn(async move {
+        if !early.is_empty() && app_wr.write_all(&early).await.is_err() {
+            return;
+        }
+        let mut pending: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        'outer: loop {
+            let frame = loop {
+                if let Some(f) = try_parse_ws_frame(&mut pending) {
+                    break f;
+                }
+                match rd.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break 'outer,
+                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                }
+            };
+            let (opcode, payload) = frame;
+            match opcode {
+                0x0..=0x2 => {
+                    if app_wr.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+                0x8 => break,
+                0x9 => {} // ping: pong omitted (deviation, harmless)
+                _ => {}
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    // Server frames are unmasked binary.
+                    let mut frame = vec![0x82u8];
+                    if n < 126 {
+                        frame.push(n as u8);
+                    } else if n <= 0xFFFF {
+                        frame.push(126);
+                        frame.extend_from_slice(&(n as u16).to_be_bytes());
+                    } else {
+                        frame.push(127);
+                        frame.extend_from_slice(&(n as u64).to_be_bytes());
+                    }
+                    frame.extend_from_slice(&buf[..n]);
+                    if wr.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    Ok(Box::pin(app))
+}
+
+fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let opcode = buf[0] & 0x0F;
+    let masked = buf[1] & 0x80 != 0;
+    let mut len = (buf[1] & 0x7F) as usize;
+    let mut pos = 2;
+    if len == 126 {
+        if buf.len() < pos + 2 {
+            return None;
+        }
+        len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+        pos += 2;
+    } else if len == 127 {
+        if buf.len() < pos + 8 {
+            return None;
+        }
+        len = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+    }
+    let mask = if masked {
+        if buf.len() < pos + 4 {
+            return None;
+        }
+        let m: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        pos += 4;
+        Some(m)
+    } else {
+        None
+    };
+    if buf.len() < pos + len {
+        return None;
+    }
+    let mut payload: Vec<u8> = buf.drain(..pos + len).skip(pos).collect();
+    if let Some(mask) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    Some((opcode, payload))
+}
+
+/// HTTPUpgrade server accept (transport/v2rayhttpupgrade).
+pub async fn accept_httpupgrade(
+    mut stream: BoxStream,
+    expected_path: &str,
+) -> Result<BoxStream, CoreError> {
+    let (head, leftover) = read_http_head(&mut stream).await?;
+    let request_line = head.lines().next().unwrap_or_default();
+    let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let expected = if expected_path.is_empty() {
+        "/".to_string()
+    } else if expected_path.starts_with('/') {
+        expected_path.to_string()
+    } else {
+        format!("/{expected_path}")
+    };
+    if path.split('?').next() != Some(expected.as_str()) {
+        stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Err(msg(format!("httpupgrade: unexpected path {path}")));
+    }
+    stream
+        .write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .await?;
+    Ok(prefixed(leftover, stream))
+}
+
+pub async fn accept_transport(
+    stream: BoxStream,
+    transport: &Option<option::Transport>,
+) -> Result<BoxStream, CoreError> {
+    match transport {
+        None => Ok(stream),
+        Some(option::Transport::WebSocket { path, .. }) => {
+            accept_websocket(stream, path.as_deref()).await
+        }
+        Some(option::Transport::HttpUpgrade { path, .. }) => accept_httpupgrade(stream, path).await,
+        Some(other) => Err(msg(format!(
+            "inbound transport {} unimplemented",
+            other.type_name()
+        ))),
+    }
+}
+
+// ---- direct inbound (protocol/direct/inbound.go) ----
+
+pub async fn handle_direct(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    override_address: Option<String>,
+    override_port: u16,
+) -> Result<(), CoreError> {
+    // Origin destination is the listen address the client dialed;
+    // override replaces address and/or port (overrideOption 1/2/3).
+    let local = match stream_local_addr(&stream) {
+        Some(addr) => addr,
+        None => source,
+    };
+    let host = override_address.unwrap_or_else(|| local.ip().to_string());
+    let port = if override_port != 0 {
+        override_port
+    } else {
+        local.port()
+    };
+    let target = target_of(tag, host, port, "tcp", Some(source), None);
+    relay_routed(engine, stream, target, Vec::new(), |s| async move { Ok(s) }).await
+}
+
+fn stream_local_addr(_stream: &BoxStream) -> Option<SocketAddr> {
+    // BoxStream erases the socket; engine passes the listen addr
+    // via handle_direct_at when override is absent. This fallback
+    // is only hit for fully-overridden destinations.
+    None
+}
+
+pub async fn handle_direct_at(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    local: SocketAddr,
+    override_address: Option<String>,
+    override_port: u16,
+) -> Result<(), CoreError> {
+    let host = override_address.unwrap_or_else(|| local.ip().to_string());
+    let port = if override_port != 0 {
+        override_port
+    } else {
+        local.port()
+    };
+    let target = target_of(tag, host, port, "tcp", Some(source), None);
+    relay_routed(engine, stream, target, Vec::new(), |s| async move { Ok(s) }).await
+}
+
+// ---- shadowsocks inbound ----
+
+pub async fn handle_shadowsocks(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    method: &str,
+    password: &str,
+    users: &[option::NamedUser],
+) -> Result<(), CoreError> {
+    let mut passwords: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    if !users.is_empty() {
+        for user in users {
+            passwords.push(user.password.clone());
+            names.push(user.name.clone());
+        }
+    } else {
+        passwords.push(password.to_string());
+        names.push(String::new());
+    }
+    let (stream, dst, index) =
+        crate::outbound::protocol::shadowsocks_accept(stream, method, &passwords).await?;
+    let auth_user = names.get(index).filter(|n| !n.is_empty()).cloned();
+    let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), auth_user);
+    relay_routed(engine, stream, target, Vec::new(), |s| async move { Ok(s) }).await
+}
+
+/// Shadowsocks UDP server socket loop (shadowaead packet conn):
+/// decode with any user password, forward, encode replies with
+/// the matched password.
+pub async fn serve_shadowsocks_udp(
+    engine: Arc<dyn DialContext>,
+    socket: Arc<tokio::net::UdpSocket>,
+    tag: String,
+    method: String,
+    password: String,
+    users: Vec<option::NamedUser>,
+    timeout: std::time::Duration,
+) {
+    let mut passwords: Vec<String> = Vec::new();
+    if !users.is_empty() {
+        passwords.extend(users.iter().map(|u| u.password.clone()));
+    } else {
+        passwords.push(password);
+    }
+    let codecs: Vec<crate::outbound::udp::SsUdpCodec> = passwords
+        .iter()
+        .filter_map(|pw| crate::outbound::udp::SsUdpCodec::new(&method, pw).ok())
+        .collect();
+    if codecs.is_empty() {
+        return;
+    }
+    let codecs = Arc::new(codecs);
+    let mut buf = vec![0u8; 65_536];
+    loop {
+        let Ok((n, source)) = socket.recv_from(&mut buf).await else {
+            return;
+        };
+        let packet = buf[..n].to_vec();
+        let mut decoded: Option<(usize, UdpAddr, Vec<u8>)> = None;
+        for (index, codec) in codecs.iter().enumerate() {
+            if let Ok((dst, payload)) = codec.decode(&packet) {
+                decoded = Some((index, dst, payload));
+                break;
+            }
+        }
+        let Some((index, dst, payload)) = decoded else {
+            continue;
+        };
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+        {
+            let socket = socket.clone();
+            let codecs = codecs.clone();
+            tokio::spawn(async move {
+                while let Some((src, data)) = reply_rx.recv().await {
+                    if let Ok(encoded) = codecs[index].encode(&src, &data) {
+                        let _ = socket.send_to(&encoded, source).await;
+                    }
+                }
+            });
+        }
+        let engine = engine.clone();
+        let tag = tag.clone();
+        tokio::spawn(async move {
+            let _ = forward_udp(
+                &engine,
+                &tag,
+                source,
+                &dst,
+                &payload,
+                timeout,
+                ReplySink::Channel(reply_tx),
+            )
+            .await;
+        });
+    }
+}
+
+// ---- vless inbound (sing-vmess vless/server.go) ----
+
+pub async fn handle_vless(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    users: &[option::NamedUser],
+    udp_timeout: std::time::Duration,
+) -> Result<(), CoreError> {
+    let head = read_exact_vec(&mut stream, 18).await?;
+    if head[0] != 0 {
+        return Err(msg("vless: bad version"));
+    }
+    let uuid: [u8; 16] = head[1..17].try_into().unwrap();
+    let user = users
+        .iter()
+        .find(|u| crate::outbound::protocol::parse_uuid_pub(&u.uuid) == uuid)
+        .ok_or_else(|| msg("vless: unknown user"))?;
+    let auth_user = (!user.name.is_empty()).then(|| user.name.clone());
+    let addons_len = head[17] as usize;
+    let mut flow = String::new();
+    if addons_len > 0 {
+        let addons = read_exact_vec(&mut stream, addons_len).await?;
+        // protobuf: field 1 (flow) wire type 2.
+        let mut pos = 0;
+        while pos < addons.len() {
+            let key = addons[pos];
+            pos += 1;
+            if key == (1 << 3) | 2 && pos < addons.len() {
+                let len = addons[pos] as usize;
+                pos += 1;
+                if pos + len <= addons.len() {
+                    flow = String::from_utf8_lossy(&addons[pos..pos + len]).into_owned();
+                }
+                pos += len;
+            } else {
+                break;
+            }
+        }
+    }
+    if !flow.is_empty() && flow != user.flow {
+        return Err(msg("vless: flow mismatch"));
+    }
+    let command = read_exact_vec(&mut stream, 1).await?[0];
+    let dst = read_vmess_addrport(&mut stream).await?;
+    match command {
+        0x01 => {
+            // Response header: version + addons len 0. With vision
+            // flow the padding layer wraps both directions.
+            let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), auth_user);
+            if flow == "xtls-rprx-vision" {
+                // Response header is raw; padding wraps after it.
+                relay_routed(engine, stream, target, Vec::new(), |mut s| async move {
+                    s.write_all(&[0, 0]).await?;
+                    Ok(crate::outbound::vision::wrap_vless_server(s, uuid))
+                })
+                .await
+            } else {
+                relay_routed(engine, stream, target, Vec::new(), |mut s| async move {
+                    s.write_all(&[0, 0]).await?;
+                    Ok(s)
+                })
+                .await
+            }
+        }
+        0x02 => {
+            // CommandUDP: length-prefixed packets (plain), or
+            // packetaddr/xudp magic destinations.
+            stream.write_all(&[0, 0]).await?;
+            handle_vless_udp(engine, stream, tag, source, dst, udp_timeout).await
+        }
+        other => Err(msg(format!("vless: unknown command {other}"))),
+    }
+}
+
+async fn handle_vless_udp(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    dst: UdpAddr,
+    timeout: std::time::Duration,
+) -> Result<(), CoreError> {
+    use crate::outbound::udp::{packetaddr_decode, packetaddr_encode, xudp_encode};
+    let magic = dst.host == "sp.v2.udp-over-tcp.arpa" || dst.host.ends_with(".udp-over-tcp.arpa");
+    let xudp = dst.host == "v1.mux.cool";
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+    let bound = dst.clone();
+    tokio::spawn(async move {
+        while let Some((src, data)) = reply_rx.recv().await {
+            let frame = if xudp {
+                match xudp_encode(false, &src, &data) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                }
+            } else if magic {
+                match packetaddr_encode(&src, &data) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                }
+            } else {
+                let mut f = (data.len() as u16).to_be_bytes().to_vec();
+                f.extend_from_slice(&data);
+                f
+            };
+            if wr.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    loop {
+        let packet: Vec<u8>;
+        let mut packet_dst = bound.clone();
+        if xudp {
+            // XUDP frames via the shared parser in udp.rs is
+            // client-side; server reads length+meta+data here.
+            let mut head = [0u8; 6];
+            if rd.read_exact(&mut head).await.is_err() {
+                return Ok(());
+            }
+            let length = u16::from_be_bytes([head[0], head[1]]) as usize;
+            if length < 4 {
+                return Err(msg("xudp: invalid frame length"));
+            }
+            let status = head[4];
+            let option = head[5];
+            let meta_len = length - 4;
+            let mut meta = vec![0u8; meta_len];
+            rd.read_exact(&mut meta).await?;
+            if status == 2 && meta_len > 0 {
+                // meta: [network][addrport]
+                let mut cursor = Box::pin(std::io::Cursor::new(meta[1..].to_vec())) as BoxStream;
+                packet_dst = read_vmess_addrport(&mut cursor).await?;
+            }
+            if option & 1 == 1 {
+                let mut len = [0u8; 2];
+                rd.read_exact(&mut len).await?;
+                let data_len = u16::from_be_bytes(len) as usize;
+                let mut data = vec![0u8; data_len];
+                rd.read_exact(&mut data).await?;
+                if status == 4 {
+                    continue;
+                }
+                packet = data;
+            } else {
+                continue;
+            }
+        } else {
+            let mut len = [0u8; 2];
+            if rd.read_exact(&mut len).await.is_err() {
+                return Ok(());
+            }
+            let data_len = u16::from_be_bytes(len) as usize;
+            let mut data = vec![0u8; data_len];
+            rd.read_exact(&mut data).await?;
+            if magic {
+                let (decoded_dst, payload) = packetaddr_decode(&data)?;
+                packet_dst = decoded_dst;
+                packet = payload;
+            } else {
+                packet = data;
+            }
+        }
+        forward_udp(
+            &engine,
+            tag,
+            source,
+            &packet_dst,
+            &packet,
+            timeout,
+            ReplySink::Channel(reply_tx.clone()),
+        )
+        .await?;
+    }
+}
+
+// ---- trojan inbound (transport/trojan server) ----
+
+pub async fn handle_trojan(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    users: &[option::NamedUser],
+    fallback: Option<(String, u16)>,
+    udp_timeout: std::time::Duration,
+) -> Result<(), CoreError> {
+    // Read key(56 hex) + CRLF; on mismatch, fallback (official:
+    // unauthenticated traffic goes to the fallback server).
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while head.len() < 58 {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    let key = String::from_utf8_lossy(&head).into_owned();
+    let user = users.iter().find(|u| {
+        head.len() == 58
+            && &head[56..58] == b"\r\n"
+            && crate::outbound::protocol::trojan_key_hex(&u.password) == key[..56]
+    });
+    let Some(user) = user else {
+        if let Some((server, port)) = fallback {
+            let mut upstream = common::connect_tcp(
+                tokio::net::lookup_host((server.as_str(), port))
+                    .await?
+                    .next()
+                    .ok_or_else(|| msg("trojan fallback: no address"))?,
+            )
+            .await?;
+            upstream.write_all(&head).await?;
+            let mut stream = stream;
+            tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+            return Ok(());
+        }
+        return Err(msg("trojan: authentication failed"));
+    };
+    let auth_user = (!user.name.is_empty()).then(|| user.name.clone());
+    let command = read_exact_vec(&mut stream, 1).await?[0];
+    let dst = read_socksaddr(&mut stream).await?;
+    let crlf = read_exact_vec(&mut stream, 2).await?;
+    if &crlf != b"\r\n" {
+        return Err(msg("trojan: bad request terminator"));
+    }
+    match command {
+        0x01 => {
+            let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), auth_user);
+            relay_routed(engine, stream, target, Vec::new(), |s| async move { Ok(s) }).await
+        }
+        0x03 => {
+            // CommandUDP: socksaddr + len + CRLF + payload frames.
+            let (rd, mut wr) = tokio::io::split(stream);
+            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+            tokio::spawn(async move {
+                while let Some((src, data)) = reply_rx.recv().await {
+                    let mut frame = common::socksaddr(&src.host, src.port);
+                    frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                    frame.extend_from_slice(b"\r\n");
+                    frame.extend_from_slice(&data);
+                    if wr.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = wr.shutdown().await;
+            });
+            // ReadHalf is not a BoxStream; bridge it through a
+            // duplex so the generic loop can read socksaddrs.
+            let (app, bridge) = tokio::io::duplex(64 * 1024);
+            let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+            let mut rd = rd;
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut rd, &mut app_wr).await;
+                let _ = app_wr.shutdown().await;
+            });
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match app_rd.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            });
+            trojan_udp_loop(
+                engine,
+                Box::pin(app),
+                tag,
+                source,
+                dst,
+                udp_timeout,
+                reply_tx,
+            )
+            .await
+        }
+        other => Err(msg(format!("trojan: unknown command {other}"))),
+    }
+}
+
+async fn trojan_udp_loop(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    mut dst: UdpAddr,
+    timeout: std::time::Duration,
+    reply_tx: tokio::sync::mpsc::Sender<(UdpAddr, Vec<u8>)>,
+) -> Result<(), CoreError> {
+    loop {
+        let mut len = [0u8; 2];
+        stream.read_exact(&mut len).await?;
+        let mut crlf = [0u8; 2];
+        stream.read_exact(&mut crlf).await?;
+        let data_len = u16::from_be_bytes(len) as usize;
+        let mut data = vec![0u8; data_len];
+        stream.read_exact(&mut data).await?;
+        forward_udp(
+            &engine,
+            tag,
+            source,
+            &dst,
+            &data,
+            timeout,
+            ReplySink::Channel(reply_tx.clone()),
+        )
+        .await?;
+        dst = read_socksaddr(&mut stream).await?;
+    }
+}
+
+// ---- vmess inbound ----
+
+pub async fn handle_vmess(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    users: &[option::NamedUser],
+    udp_timeout: std::time::Duration,
+) -> Result<(), CoreError> {
+    use crate::outbound::udp::{packetaddr_decode, packetaddr_encode, xudp_encode};
+    match crate::outbound::vmess::vmess_accept(stream, users).await? {
+        crate::outbound::vmess::VmessAccepted::Tcp {
+            stream,
+            dst,
+            auth_user,
+        } => {
+            let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), auth_user);
+            relay_routed(engine, stream, target, Vec::new(), |s| async move { Ok(s) }).await
+        }
+        crate::outbound::vmess::VmessAccepted::Udp {
+            tx,
+            mut rx,
+            dst,
+            auth_user: _,
+        } => {
+            let magic =
+                dst.host == "sp.v2.udp-over-tcp.arpa" || dst.host.ends_with(".udp-over-tcp.arpa");
+            let xudp = dst.host == "v1.mux.cool";
+            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+            tokio::spawn(async move {
+                while let Some((src, data)) = reply_rx.recv().await {
+                    let frame = if xudp {
+                        xudp_encode(false, &src, &data)
+                    } else if magic {
+                        packetaddr_encode(&src, &data)
+                    } else {
+                        Ok(data)
+                    };
+                    if let Ok(frame) = frame {
+                        if tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            while let Some(packet) = rx.recv().await {
+                let (packet_dst, payload) = if magic {
+                    packetaddr_decode(&packet)?
+                } else if xudp {
+                    // XUDP frame in one chunk: reuse vless parser
+                    // shape [len][id][status][option][meta][datalen][data]
+                    if packet.len() < 6 {
+                        continue;
+                    }
+                    let length = u16::from_be_bytes([packet[0], packet[1]]) as usize;
+                    let status = packet[4];
+                    let option = packet[5];
+                    let meta_len = length.saturating_sub(4);
+                    let mut packet_dst = dst.clone();
+                    if status == 2 && meta_len > 1 {
+                        let mut cursor =
+                            Box::pin(std::io::Cursor::new(packet[6 + 1..6 + meta_len].to_vec()))
+                                as BoxStream;
+                        packet_dst = read_vmess_addrport(&mut cursor).await?;
+                    }
+                    if option & 1 != 1 || packet.len() < 6 + meta_len + 2 {
+                        continue;
+                    }
+                    let data_len =
+                        u16::from_be_bytes([packet[6 + meta_len], packet[6 + meta_len + 1]])
+                            as usize;
+                    let start = 6 + meta_len + 2;
+                    if packet.len() < start + data_len {
+                        continue;
+                    }
+                    (packet_dst, packet[start..start + data_len].to_vec())
+                } else {
+                    (dst.clone(), packet)
+                };
+                forward_udp(
+                    &engine,
+                    tag,
+                    source,
+                    &packet_dst,
+                    &payload,
+                    udp_timeout,
+                    ReplySink::Channel(reply_tx.clone()),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+// ---- anytls inbound (sing-anytls server.go) ----
+
+const ANYTLS_WASTE: u8 = 0;
+const ANYTLS_SYN: u8 = 1;
+const ANYTLS_PSH: u8 = 2;
+const ANYTLS_FIN: u8 = 3;
+const ANYTLS_SETTINGS: u8 = 4;
+const ANYTLS_ALERT: u8 = 5;
+const ANYTLS_SYNACK: u8 = 7;
+const ANYTLS_HEART_REQ: u8 = 8;
+const ANYTLS_HEART_RESP: u8 = 9;
+
+pub async fn handle_anytls(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    users: &[option::NamedUser],
+    padding_scheme: &[String],
+    udp_timeout: std::time::Duration,
+) -> Result<(), CoreError> {
+    use sha2::Digest;
+    let auth = read_exact_vec(&mut stream, 34).await?;
+    let user = users
+        .iter()
+        .find(|u| sha2::Sha256::digest(u.password.as_bytes()).as_slice() == &auth[..32]);
+    let Some(user) = user else {
+        // Official sends an Alert frame then closes.
+        let message = b"authentication failed";
+        let mut frame = vec![ANYTLS_ALERT];
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        frame.extend_from_slice(&(message.len() as u16).to_be_bytes());
+        frame.extend_from_slice(message);
+        let _ = stream.write_all(&frame).await;
+        return Err(msg("anytls: authentication failed"));
+    };
+    let auth_user = (!user.name.is_empty()).then(|| user.name.clone());
+    let padding_len = u16::from_be_bytes([auth[32], auth[33]]) as usize;
+    if padding_len > 0 {
+        let _ = read_exact_vec(&mut stream, padding_len).await?;
+    }
+    if !padding_scheme.is_empty() {
+        // UpdatePaddingScheme to the client (cmd 6).
+        let scheme = padding_scheme.join("\n");
+        let mut frame = vec![6u8];
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        frame.extend_from_slice(&(scheme.len() as u16).to_be_bytes());
+        frame.extend_from_slice(scheme.as_bytes());
+        stream.write_all(&frame).await?;
+    }
+    let (mut rd, wr) = tokio::io::split(stream);
+    let writer = Arc::new(tokio::sync::Mutex::new(wr));
+    // stream_id -> (target, app writer, first PSH consumed flag)
+    #[allow(clippy::type_complexity)]
+    let streams: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<u32, tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>>,
+        >,
+    > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    loop {
+        let mut header = [0u8; 7];
+        if rd.read_exact(&mut header).await.is_err() {
+            return Ok(());
+        }
+        let cmd = header[0];
+        let stream_id = u32::from_be_bytes(header[1..5].try_into().unwrap());
+        let length = u16::from_be_bytes(header[5..7].try_into().unwrap()) as usize;
+        let mut payload = vec![0u8; length];
+        if length > 0 {
+            rd.read_exact(&mut payload).await?;
+        }
+        match cmd {
+            ANYTLS_WASTE | ANYTLS_SETTINGS | ANYTLS_SYNACK | ANYTLS_HEART_RESP => {}
+            ANYTLS_HEART_REQ => {
+                write_anytls_frame(&writer, ANYTLS_HEART_RESP, stream_id, &[]).await?;
+            }
+            ANYTLS_SYN => {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Option<Vec<u8>>>();
+                streams.lock().unwrap().insert(stream_id, tx);
+                let engine = engine.clone();
+                let writer = writer.clone();
+                let tag = tag.to_string();
+                let auth_user = auth_user.clone();
+                tokio::spawn(async move {
+                    let _ = anytls_stream(
+                        engine,
+                        writer,
+                        stream_id,
+                        rx,
+                        &tag,
+                        source,
+                        auth_user,
+                        udp_timeout,
+                    )
+                    .await;
+                });
+            }
+            ANYTLS_PSH => {
+                let tx = streams.lock().unwrap().get(&stream_id).cloned();
+                if let Some(tx) = tx {
+                    let _ = tx.send(Some(payload));
+                }
+            }
+            ANYTLS_FIN => {
+                if let Some(tx) = streams.lock().unwrap().remove(&stream_id) {
+                    let _ = tx.send(None);
+                }
+            }
+            ANYTLS_ALERT => {
+                return Err(msg(format!(
+                    "anytls: alert from client: {}",
+                    String::from_utf8_lossy(&payload)
+                )));
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn write_anytls_frame(
+    writer: &Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>>,
+    cmd: u8,
+    stream_id: u32,
+    data: &[u8],
+) -> Result<(), CoreError> {
+    let mut frame = vec![cmd];
+    frame.extend_from_slice(&stream_id.to_be_bytes());
+    frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    frame.extend_from_slice(data);
+    writer.lock().await.write_all(&frame).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn anytls_stream(
+    engine: Arc<dyn DialContext>,
+    writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>>,
+    stream_id: u32,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+    tag: &str,
+    source: SocketAddr,
+    auth_user: Option<String>,
+    udp_timeout: std::time::Duration,
+) -> Result<(), CoreError> {
+    // First PSH carries the socksaddr request (stream.go).
+    let first = loop {
+        match rx.recv().await {
+            Some(Some(data)) if !data.is_empty() => break data,
+            Some(Some(_)) => continue,
+            _ => return Ok(()),
+        }
+    };
+    let (dst, used) = parse_socksaddr(&first)?;
+    let leftover = first[used..].to_vec();
+    // UoT magic destination: UDP over this stream.
+    if dst.host == "sp.v2.udp-over-tcp.arpa" {
+        return anytls_uot(
+            engine,
+            writer,
+            stream_id,
+            rx,
+            tag,
+            source,
+            leftover,
+            udp_timeout,
+        )
+        .await;
+    }
+    let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), auth_user);
+    // Bridge: rx -> app, app -> PSH frames.
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    tokio::spawn(async move {
+        if !leftover.is_empty() && app_wr.write_all(&leftover).await.is_err() {
+            return;
+        }
+        while let Some(Some(data)) = rx.recv().await {
+            if app_wr.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    let writer2 = writer.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    for chunk in buf[..n].chunks(0xFFFF) {
+                        if write_anytls_frame(&writer2, ANYTLS_PSH, stream_id, chunk)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = write_anytls_frame(&writer2, ANYTLS_FIN, stream_id, &[]).await;
+    });
+    relay_routed(engine, Box::pin(app), target, Vec::new(), |s| async move {
+        Ok(s)
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn anytls_uot(
+    engine: Arc<dyn DialContext>,
+    writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>>,
+    stream_id: u32,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+    tag: &str,
+    source: SocketAddr,
+    leftover: Vec<u8>,
+    udp_timeout: std::time::Duration,
+) -> Result<(), CoreError> {
+    // UoT v2: request header [isConnect][addr] then
+    // [len u16][addr][payload] frames (common/uot).
+    let mut buffered = leftover;
+    let mut read_more = |buffered: &mut Vec<u8>| {
+        let _ = buffered;
+    };
+    let _ = &mut read_more;
+    // Collect the request header first.
+    while buffered.len() < 2 {
+        match rx.recv().await {
+            Some(Some(data)) => buffered.extend_from_slice(&data),
+            _ => return Ok(()),
+        }
+    }
+    let is_connect = buffered[0] != 0;
+    // Parse connect address if present.
+    let mut pos = 1;
+    let mut connect_dst: Option<UdpAddr> = None;
+    if is_connect {
+        loop {
+            match parse_uot_addr(&buffered[pos..]) {
+                Some((dst, used)) => {
+                    connect_dst = Some(dst);
+                    pos += used;
+                    break;
+                }
+                None => match rx.recv().await {
+                    Some(Some(data)) => buffered.extend_from_slice(&data),
+                    _ => return Ok(()),
+                },
+            }
+        }
+    }
+    buffered.drain(..pos);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+    {
+        let writer = writer.clone();
+        let connect_dst = connect_dst.clone();
+        tokio::spawn(async move {
+            while let Some((src, data)) = reply_rx.recv().await {
+                let mut frame = Vec::new();
+                if connect_dst.is_none() {
+                    if let Ok(addr) = crate::outbound::udp::uot_addr_encode(&src) {
+                        frame.extend_from_slice(&addr);
+                    }
+                }
+                // UoT frame: [len][addr?][payload]; len covers
+                // addr+payload in non-connect mode (conn.go).
+                let mut body = frame;
+                body.extend_from_slice(&data);
+                let mut out = (body.len() as u16).to_be_bytes().to_vec();
+                out.extend_from_slice(&body);
+                if write_anytls_frame(&writer, ANYTLS_PSH, stream_id, &out)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+    loop {
+        while buffered.len() < 2 {
+            match rx.recv().await {
+                Some(Some(data)) => buffered.extend_from_slice(&data),
+                _ => return Ok(()),
+            }
+        }
+        let frame_len = u16::from_be_bytes([buffered[0], buffered[1]]) as usize;
+        while buffered.len() < 2 + frame_len {
+            match rx.recv().await {
+                Some(Some(data)) => buffered.extend_from_slice(&data),
+                _ => return Ok(()),
+            }
+        }
+        let frame: Vec<u8> = buffered.drain(..2 + frame_len).skip(2).collect();
+        let (dst, payload) = if let Some(dst) = &connect_dst {
+            (dst.clone(), frame)
+        } else {
+            match parse_uot_addr(&frame) {
+                Some((dst, used)) => (dst, frame[used..].to_vec()),
+                None => continue,
+            }
+        };
+        forward_udp(
+            &engine,
+            tag,
+            source,
+            &dst,
+            &payload,
+            udp_timeout,
+            ReplySink::Channel(reply_tx.clone()),
+        )
+        .await?;
+    }
+}
+
+fn parse_uot_addr(buf: &[u8]) -> Option<(UdpAddr, usize)> {
+    let family = *buf.first()?;
+    let (host, used) = match family {
+        0 => {
+            if buf.len() < 5 {
+                return None;
+            }
+            (
+                std::net::Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]).to_string(),
+                5,
+            )
+        }
+        1 => {
+            if buf.len() < 17 {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[1..17]);
+            (std::net::Ipv6Addr::from(octets).to_string(), 17)
+        }
+        2 => {
+            if buf.len() < 2 {
+                return None;
+            }
+            let len = buf[1] as usize;
+            if buf.len() < 2 + len {
+                return None;
+            }
+            (
+                String::from_utf8_lossy(&buf[2..2 + len]).into_owned(),
+                2 + len,
+            )
+        }
+        _ => return None,
+    };
+    if buf.len() < used + 2 {
+        return None;
+    }
+    Some((
+        UdpAddr {
+            host,
+            port: u16::from_be_bytes([buf[used], buf[used + 1]]),
+        },
+        used + 2,
+    ))
+}
+
+// ---- shadowtls inbound (sing-shadowtls server) ----
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_shadowtls(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    version: i64,
+    password: &str,
+    users: &[option::NamedUser],
+    handshake: Option<(String, u16)>,
+    handshake_for_server_name: &[(String, String, u16)],
+    strict_mode: bool,
+    local: SocketAddr,
+) -> Result<(), CoreError> {
+    let mut passwords: Vec<(String, String)> = Vec::new(); // (name, password)
+    if !users.is_empty() {
+        passwords.extend(users.iter().map(|u| (u.name.clone(), u.password.clone())));
+    } else if !password.is_empty() {
+        passwords.push((String::new(), password.to_string()));
+    }
+    let accepted = crate::outbound::shadowtls::shadowtls_accept(
+        stream,
+        version,
+        &passwords,
+        handshake,
+        handshake_for_server_name,
+        strict_mode,
+    )
+    .await?;
+    let (stream, auth_user) = accepted;
+    // Official: destination is the listener local address;
+    // routing relies on detour (e.g. to a shadowsocks inbound)
+    // or sniff/route-options rules.
+    let target = target_of(
+        tag,
+        local.ip().to_string(),
+        local.port(),
+        "tcp",
+        Some(source),
+        auth_user,
+    );
+    relay_routed(engine, stream, target, Vec::new(), |s| async move { Ok(s) }).await
+}
+
+// ---- naive inbound (protocol/naive/inbound.go) ----
+
+/// NaiveProxy server: HTTP/2 CONNECT (h2) or HTTP/3 CONNECT.
+/// `stream` is already TLS-terminated with ALPN negotiated;
+/// `alpn` decides. Padding headers are accepted and ignored;
+/// responses carry padding like the client expects.
+pub async fn handle_naive_h2(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    users: &[option::User],
+) -> Result<(), CoreError> {
+    handle_connect_h2(engine, stream, tag, source, users, true).await
+}
+
+/// HTTP inbound over h2 (CONNECT, no naive padding).
+pub async fn handle_http_h2(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    users: &[option::User],
+) -> Result<(), CoreError> {
+    handle_connect_h2(engine, stream, tag, source, users, false).await
+}
+
+async fn handle_connect_h2(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    users: &[option::User],
+    padding: bool,
+) -> Result<(), CoreError> {
+    let mut connection = h2::server::handshake(stream)
+        .await
+        .map_err(|e| msg(format!("naive h2 handshake: {e}")))?;
+    while let Some(request) = connection.accept().await {
+        let (request, mut respond) = request.map_err(|e| msg(format!("naive h2 accept: {e}")))?;
+        let engine = engine.clone();
+        let tag = tag.to_string();
+        let users = users.to_vec();
+        tokio::spawn(async move {
+            let _ = naive_h2_request(engine, request, &mut respond, &tag, source, &users, padding)
+                .await;
+        });
+    }
+    Ok(())
+}
+
+async fn naive_h2_request(
+    engine: Arc<dyn DialContext>,
+    request: http::Request<h2::RecvStream>,
+    respond: &mut h2::server::SendResponse<bytes::Bytes>,
+    tag: &str,
+    source: SocketAddr,
+    users: &[option::User],
+    padding: bool,
+) -> Result<(), CoreError> {
+    let (parts, mut body) = request.into_parts();
+    if parts.method != http::Method::CONNECT {
+        let response = http::Response::builder().status(405).body(()).unwrap();
+        let _ = respond.send_response(response, true);
+        return Err(msg("naive: only CONNECT"));
+    }
+    let authority = parts
+        .uri
+        .authority()
+        .map(|a| a.to_string())
+        .unwrap_or_default();
+    if !users.is_empty() {
+        let ok = parts
+            .headers
+            .get(http::header::PROXY_AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Basic "))
+            .is_some_and(|b64| {
+                let decoded = base64_decode_loose(b64.trim());
+                users
+                    .iter()
+                    .any(|u| decoded == format!("{}:{}", u.username, u.password).as_bytes())
+            });
+        if !ok {
+            let response = http::Response::builder()
+                .status(407)
+                .header(http::header::PROXY_AUTHENTICATE, "Basic")
+                .body(())
+                .unwrap();
+            let _ = respond.send_response(response, true);
+            return Err(msg("naive: auth required"));
+        }
+    }
+    let (host, port) = common::split_host_port(&authority, 443);
+    let target = target_of(tag, host, port, "tcp", Some(source), None);
+    // Route first; only then 200 (dial failure -> 502).
+    let plan = engine.route_plan(&target, 0, false)?;
+    if plan.decision == Some(RouteDecision::Reject) {
+        let response = http::Response::builder().status(403).body(()).unwrap();
+        let _ = respond.send_response(response, true);
+        return Err(msg("naive: rejected by route rule"));
+    }
+    let mut target = target;
+    plan.apply_override(&mut target);
+    let upstream = match engine.dial(&target).await {
+        Ok(upstream) => upstream,
+        Err(e) => {
+            let response = http::Response::builder().status(502).body(()).unwrap();
+            let _ = respond.send_response(response, true);
+            return Err(e);
+        }
+    };
+    let mut builder = http::Response::builder().status(200);
+    if padding {
+        builder = builder.header("padding", crate::outbound::naive::generate_padding_header());
+    }
+    let response = builder.body(()).unwrap();
+    let mut send = respond
+        .send_response(response, false)
+        .map_err(|e| msg(format!("naive h2 response: {e}")))?;
+    // Bridge h2 body <-> upstream, stripping naive padding frames
+    // on the first frames like the client does.
+    let (mut up_rd, mut up_wr) = tokio::io::split(upstream);
+    tokio::spawn(async move {
+        let mut writer = crate::outbound::naive::PaddingWriter::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match up_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let framed = if padding {
+                        writer.encode(&buf[..n])
+                    } else {
+                        buf[..n].to_vec()
+                    };
+                    if send.send_data(bytes::Bytes::from(framed), false).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = send.send_data(bytes::Bytes::new(), true);
+    });
+    let mut reader = crate::outbound::naive::PaddingReader::default();
+    while let Some(data) = body.data().await {
+        let data = data.map_err(|e| msg(format!("naive h2 body: {e}")))?;
+        let _ = body.flow_control().release_capacity(data.len());
+        let decoded = if padding {
+            reader.decode(&data)
+        } else {
+            data.to_vec()
+        };
+        if !decoded.is_empty() {
+            up_wr.write_all(&decoded).await?;
+        }
+    }
+    let _ = up_wr.shutdown().await;
+    Ok(())
+}

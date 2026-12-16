@@ -16,37 +16,153 @@
 //! see `udp.rs`. Deviations (explicit, until ported): loadbalance
 //! is round-robin only.
 
+use super::server::{prefixed, relay_routed, relay_routed_full, target_of};
 use adapter::{DialContext, NatBehavior, ReplySink, RouteDecision};
-use common::{msg, socks_udp_decode, socks_udp_encode, CoreError, Target};
-use std::net::IpAddr;
+use common::{msg, socks_udp_decode, socks_udp_encode, BoxStream, CoreError, Target};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 
 /// Mixed inbound: first byte 0x05 = SOCKS5, otherwise HTTP
 /// (`protocol/mixed/inbound.go`).
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_mixed(
     engine: Arc<dyn DialContext>,
-    stream: TcpStream,
+    mut stream: BoxStream,
     inbound_tag: &str,
     users: &[option::User],
     udp_timeout: std::time::Duration,
+    source: SocketAddr,
+    local: SocketAddr,
+    domain_resolver: Option<&option::DomainResolver>,
 ) -> Result<(), CoreError> {
     let mut first = [0u8; 1];
-    stream.peek(&mut first).await?;
+    stream.read_exact(&mut first).await?;
+    let stream = prefixed(first.to_vec(), stream);
     if first[0] == 0x05 {
-        handle_socks5(engine, stream, inbound_tag, users, udp_timeout).await
+        handle_socks5(
+            engine,
+            stream,
+            inbound_tag,
+            users,
+            udp_timeout,
+            source,
+            local,
+            domain_resolver,
+        )
+        .await
     } else {
-        handle_http(engine, stream, inbound_tag, users).await
+        handle_http(engine, stream, inbound_tag, users, source, domain_resolver).await
     }
 }
 
-async fn handle_socks5(
+/// Socks inbound (`protocol/socks/inbound.go`): SOCKS4/4a/5.
+/// SOCKS4 is accepted by official sing (handshake.go); we
+/// implement 4/4a connect as well.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_socks(
     engine: Arc<dyn DialContext>,
-    mut stream: TcpStream,
+    mut stream: BoxStream,
     inbound_tag: &str,
     users: &[option::User],
     udp_timeout: std::time::Duration,
+    source: SocketAddr,
+    local: SocketAddr,
+    domain_resolver: Option<&option::DomainResolver>,
+) -> Result<(), CoreError> {
+    let mut first = [0u8; 1];
+    stream.read_exact(&mut first).await?;
+    let stream = prefixed(first.to_vec(), stream);
+    if first[0] == 0x04 {
+        handle_socks4(engine, stream, inbound_tag, source, domain_resolver).await
+    } else {
+        handle_socks5(
+            engine,
+            stream,
+            inbound_tag,
+            users,
+            udp_timeout,
+            source,
+            local,
+            domain_resolver,
+        )
+        .await
+    }
+}
+
+async fn handle_socks4(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    inbound_tag: &str,
+    source: SocketAddr,
+    domain_resolver: Option<&option::DomainResolver>,
+) -> Result<(), CoreError> {
+    let mut head = [0u8; 8];
+    stream.read_exact(&mut head).await?;
+    if head[1] != 0x01 {
+        stream.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await?;
+        return Err(msg("socks4 inbound: only CONNECT"));
+    }
+    let port = u16::from_be_bytes([head[2], head[3]]);
+    // userid null-terminated, then optional 4a domain.
+    let mut byte = [0u8; 1];
+    loop {
+        stream.read_exact(&mut byte).await?;
+        if byte[0] == 0 {
+            break;
+        }
+    }
+    let host = if head[4] == 0 && head[5] == 0 && head[6] == 0 && head[7] != 0 {
+        let mut name = Vec::new();
+        loop {
+            stream.read_exact(&mut byte).await?;
+            if byte[0] == 0 {
+                break;
+            }
+            name.push(byte[0]);
+        }
+        String::from_utf8_lossy(&name).into_owned()
+    } else {
+        std::net::Ipv4Addr::new(head[4], head[5], head[6], head[7]).to_string()
+    };
+    let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), None);
+    set_domain_resolver(&mut target, domain_resolver);
+    relay_routed(engine, stream, target, Vec::new(), |mut s| async move {
+        s.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0]).await?;
+        Ok(s)
+    })
+    .await
+}
+
+/// HTTP inbound (`protocol/http/inbound.go`).
+pub async fn handle_http_inbound(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    inbound_tag: &str,
+    users: &[option::User],
+    source: SocketAddr,
+    domain_resolver: Option<&option::DomainResolver>,
+) -> Result<(), CoreError> {
+    handle_http(engine, stream, inbound_tag, users, source, domain_resolver).await
+}
+
+fn set_domain_resolver(target: &mut Target, resolver: Option<&option::DomainResolver>) {
+    if let Some(resolver) = resolver {
+        target.meta.domain_resolver = Some((resolver.server.clone(), resolver.strategy.clone()));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_socks5(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    inbound_tag: &str,
+    users: &[option::User],
+    udp_timeout: std::time::Duration,
+    source: SocketAddr,
+    local: SocketAddr,
+    domain_resolver: Option<&option::DomainResolver>,
 ) -> Result<(), CoreError> {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await?;
@@ -115,61 +231,35 @@ async fn handle_socks5(
         // on the TCP connection's local address, port 0, and relay
         // until the control connection closes or the first packet
         // misses the udp timeout.
-        return handle_socks5_udp_associate(engine, stream, inbound_tag, udp_timeout).await;
+        return handle_socks5_udp_associate(engine, stream, inbound_tag, udp_timeout, local).await;
     }
-    let target = Target {
+    let mut target = target_of(
+        inbound_tag,
         host,
-        port: u16::from_be_bytes(port),
-        network: "tcp".into(),
-        inbound: inbound_tag.to_string(),
-        meta: common::TargetMeta {
-            source_ip: stream.peer_addr().ok().map(|a| a.ip()),
-            source_port: stream.peer_addr().ok().map(|a| a.port()),
-            ..Default::default()
-        },
-    };
-    if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
-        stream
-            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
-        return engine
-            .handle_hijack_dns(Box::pin(stream), inbound_tag)
-            .await;
-    }
-    // SBR deep processing hook (route/sbr_httpdebug.go): MitM /
-    // rewrite / scripts may consume the routed connection. Only
-    // then is success replied before dialing; otherwise the
-    // dial result decides the reply code (official behavior).
-    if engine.processing_wants(&target) {
-        stream
-            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
-        let (mut stream, prefix) = match engine.handle_tcp(stream, &target, Vec::new()).await? {
-            None => return Ok(()),
-            Some(pair) => pair,
-        };
-        let mut upstream = engine.dial(&target).await?;
-        if !prefix.is_empty() {
-            upstream.write_all(&prefix).await?;
-        }
-        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
-        return Ok(());
-    }
-    match engine.dial(&target).await {
-        Ok(mut upstream) => {
-            stream
-                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        u16::from_be_bytes(port),
+        "tcp",
+        Some(source),
+        None,
+    );
+    set_domain_resolver(&mut target, domain_resolver);
+    relay_routed_full(
+        engine,
+        stream,
+        target,
+        Vec::new(),
+        |mut s| async move {
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
-            tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
-            Ok(())
-        }
-        Err(error) => {
-            let _ = stream
+            Ok(s)
+        },
+        |mut s| async move {
+            let _ = s
                 .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
-            Err(error)
-        }
-    }
+            Ok(s)
+        },
+    )
+    .await
 }
 
 /// SOCKS5 UDP ASSOCIATE relay (sing protocol/socks/handshake.go
@@ -180,11 +270,11 @@ async fn handle_socks5(
 /// or when no first packet arrives within `udp_timeout`.
 async fn handle_socks5_udp_associate(
     engine: Arc<dyn DialContext>,
-    mut stream: TcpStream,
+    mut stream: BoxStream,
     inbound_tag: &str,
     udp_timeout: std::time::Duration,
+    local: SocketAddr,
 ) -> Result<(), CoreError> {
-    let local = stream.local_addr()?;
     let socket = Arc::new(UdpSocket::bind((local.ip(), 0)).await?);
     let bound = socket.local_addr()?;
     // Reply with the relay bind address (unspecified listen IPs
@@ -287,9 +377,11 @@ async fn handle_socks5_udp_associate(
 
 async fn handle_http(
     engine: Arc<dyn DialContext>,
-    mut stream: TcpStream,
+    mut stream: BoxStream,
     inbound_tag: &str,
     users: &[option::User],
+    source: SocketAddr,
+    domain_resolver: Option<&option::DomainResolver>,
 ) -> Result<(), CoreError> {
     // Read request head (until CRLFCRLF), bounded.
     let mut buf = Vec::new();
@@ -362,71 +454,35 @@ async fn handle_http(
         rewritten.push_str("\r\n");
         (h, p, rewritten.into_bytes())
     };
-    let target = Target {
-        host,
-        port,
-        network: "tcp".into(),
-        inbound: inbound_tag.to_string(),
-        meta: common::TargetMeta {
-            source_ip: stream.peer_addr().ok().map(|a| a.ip()),
-            source_port: stream.peer_addr().ok().map(|a| a.port()),
-            ..Default::default()
-        },
-    };
-    if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
-        if method.eq_ignore_ascii_case("CONNECT") {
-            stream
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await?;
-        }
-        return engine
-            .handle_hijack_dns(Box::pin(stream), inbound_tag)
-            .await;
-    }
+    let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), None);
+    set_domain_resolver(&mut target, domain_resolver);
     let mut prefix = leftover;
     if buf.len() > head_end {
         prefix.extend_from_slice(&buf[head_end..]);
     }
-    // SBR deep processing hook (route/sbr_httpdebug.go).
-    if engine.processing_wants(&target) {
-        if method.eq_ignore_ascii_case("CONNECT") {
-            stream
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await?;
-        }
-        let (mut stream, prefix) = match engine.handle_tcp(stream, &target, prefix).await? {
-            None => return Ok(()),
-            Some(pair) => pair,
-        };
-        let mut upstream = engine.dial(&target).await?;
-        if !prefix.is_empty() {
-            upstream.write_all(&prefix).await?;
-        }
-        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
-        return Ok(());
-    }
-    match engine.dial(&target).await {
-        Ok(mut upstream) => {
-            if method.eq_ignore_ascii_case("CONNECT") {
-                stream
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+    let connect = method.eq_ignore_ascii_case("CONNECT");
+    relay_routed_full(
+        engine,
+        stream,
+        target,
+        prefix,
+        move |mut s| async move {
+            if connect {
+                s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await?;
             }
-            if !prefix.is_empty() {
-                upstream.write_all(&prefix).await?;
-            }
-            tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
-            Ok(())
-        }
-        Err(error) => {
-            if method.eq_ignore_ascii_case("CONNECT") {
-                let _ = stream
+            Ok(s)
+        },
+        move |mut s| async move {
+            if connect {
+                let _ = s
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                     .await;
             }
-            Err(error)
-        }
-    }
+            Ok(s)
+        },
+    )
+    .await
 }
 
 pub(crate) fn split_host_port(s: &str, default_port: u16) -> (String, u16) {

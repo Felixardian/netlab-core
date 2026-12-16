@@ -210,14 +210,21 @@ async fn dns_rules_reject_predefined_and_domain_dial() {
 
 #[tokio::test]
 async fn dns_config_unimplemented_listed() {
-    let err = option::parse(
+    // quic server + evaluate action are implemented now.
+    assert!(option::parse(
         r#"{"dns":{"servers":[{"type":"quic","tag":"q","server":"1.1.1.1"}],
                    "rules":[{"domain":"a.test","action":"evaluate","server":"q"}]},
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#
+    )
+    .is_ok());
+    // Unknown server types still error explicitly.
+    let err = option::parse(
+        r#"{"dns":{"servers":[{"type":"nosuch","tag":"q","server":"1.1.1.1"}]},
             "outbounds":[{"type":"direct","tag":"direct"}]}"#,
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("unimplemented dns server type: quic"), "{err}");
+    assert!(err.contains("nosuch"), "{err}");
 }
 
 /// Real UDP loopback: sandbox forbids UDP sendto, so this runs in CI as a

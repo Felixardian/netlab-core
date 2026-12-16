@@ -11,10 +11,18 @@
 //! - Group server is an SBR/reF1nd extension (sequential fallback here;
 //!   upstream SBR semantics not yet verified — stated deviation).
 //!
+//! Also: quic (DoQ, ALPN doq) and h3 (DoH3) transports
+//! (`dns/transport/quic/`), evaluate/respond/route-options
+//! actions, reverse_mapping, optimistic/disable_expire cache,
+//! client_subnet EDNS ECS, EDNS OPT echo + TC-bit TCP retry.
+//! dhcp/mdns/endpoint-bound servers error explicitly naming the
+//! platform/endpoint dependency.
+//!
 //! Deviations (explicit): local transport only synthesizes A/AAAA via the
-//! system resolver; detour for UDP servers only supports direct leaves
-//! (UDP associate not ported); DNS server given as domain requires a
-//! domain_resolver or detour; no EDNS/client-subnet/optimistic cache.
+//! system resolver (prefer_go is therefore a no-op: the system
+//! resolver is always used); detour for UDP/QUIC servers only
+//! supports direct leaves; DNS server given as domain requires a
+//! domain_resolver or detour; EDNS subset is OPT + ECS only.
 
 use crate::Engine;
 use common::{msg, CoreError, Target};
@@ -82,6 +90,16 @@ impl Record {
     }
 }
 
+/// EDNS OPT subset (RFC 6891): udp size, version, flags
+/// (DO bit etc.), options (ECS = 8).
+#[derive(Debug, Clone, Default)]
+pub struct Edns {
+    pub udp_size: u16,
+    pub version: u8,
+    pub flags: u16,
+    pub options: Vec<(u16, Vec<u8>)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Message {
     pub id: u16,
@@ -90,6 +108,7 @@ pub struct Message {
     pub answers: Vec<Record>,
     pub authority: Vec<Record>,
     pub additional: Vec<Record>,
+    pub edns: Option<Edns>,
 }
 
 impl Message {
@@ -105,6 +124,7 @@ impl Message {
             answers: Vec::new(),
             authority: Vec::new(),
             additional: Vec::new(),
+            edns: None,
         }
     }
     pub fn response_to(&self, rcode: u16) -> Self {
@@ -115,6 +135,12 @@ impl Message {
             answers: Vec::new(),
             authority: Vec::new(),
             additional: Vec::new(),
+            edns: self.edns.as_ref().map(|e| Edns {
+                udp_size: e.udp_size.max(512),
+                version: 0,
+                flags: e.flags & 0x8000,
+                options: Vec::new(),
+            }),
         }
     }
     pub fn rcode(&self) -> u16 {
@@ -128,7 +154,7 @@ impl Message {
             self.questions.len(),
             self.answers.len(),
             self.authority.len(),
-            self.additional.len(),
+            self.additional.len() + usize::from(self.edns.is_some()),
         ] {
             out.extend_from_slice(&(n as u16).to_be_bytes());
         }
@@ -149,6 +175,20 @@ impl Message {
             out.extend_from_slice(&rr.ttl.to_be_bytes());
             out.extend_from_slice(&(rr.rdata.len() as u16).to_be_bytes());
             out.extend_from_slice(&rr.rdata);
+        }
+        if let Some(edns) = &self.edns {
+            out.push(0); // root name
+            out.extend_from_slice(&41u16.to_be_bytes()); // OPT
+            out.extend_from_slice(&edns.udp_size.max(512).to_be_bytes());
+            let ttl = ((edns.version as u32) << 16) | edns.flags as u32;
+            out.extend_from_slice(&ttl.to_be_bytes());
+            let options_len: usize = edns.options.iter().map(|(_, v)| 4 + v.len()).sum();
+            out.extend_from_slice(&(options_len as u16).to_be_bytes());
+            for (code, value) in &edns.options {
+                out.extend_from_slice(&code.to_be_bytes());
+                out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+                out.extend_from_slice(value);
+            }
         }
         out
     }
@@ -216,13 +256,43 @@ impl Message {
             sections.push(records);
         }
         let mut it = sections.into_iter();
+        let answers = it.next().unwrap();
+        let authority = it.next().unwrap();
+        let mut additional = it.next().unwrap();
+        let mut edns = None;
+        additional.retain(|rr| {
+            if rr.rtype == 41 {
+                let mut options = Vec::new();
+                let mut pos = 0;
+                while pos + 4 <= rr.rdata.len() {
+                    let code = u16::from_be_bytes([rr.rdata[pos], rr.rdata[pos + 1]]);
+                    let len = u16::from_be_bytes([rr.rdata[pos + 2], rr.rdata[pos + 3]]) as usize;
+                    pos += 4;
+                    if pos + len > rr.rdata.len() {
+                        break;
+                    }
+                    options.push((code, rr.rdata[pos..pos + len].to_vec()));
+                    pos += len;
+                }
+                edns = Some(Edns {
+                    udp_size: rr.class,
+                    version: (rr.ttl >> 16) as u8,
+                    flags: (rr.ttl & 0xffff) as u16,
+                    options,
+                });
+                false
+            } else {
+                true
+            }
+        });
         Ok(Self {
             id: u16at(0),
             flags: u16at(2),
             questions,
-            answers: it.next().unwrap(),
-            authority: it.next().unwrap(),
-            additional: it.next().unwrap(),
+            answers,
+            authority,
+            additional,
+            edns,
         })
     }
 }
@@ -283,6 +353,7 @@ pub struct DnsState {
     cache: Mutex<HashMap<CacheKey, (Instant, Message)>>,
     fakeip: Mutex<FakeIpState>,
     hosts: Mutex<Option<HashMap<String, Vec<IpAddr>>>>,
+    reverse: Mutex<HashMap<IpAddr, String>>,
 }
 
 #[derive(Default)]
@@ -299,6 +370,16 @@ impl DnsState {
             cache: Mutex::new(HashMap::new()),
             fakeip: Mutex::new(FakeIpState::default()),
             hosts: Mutex::new(None),
+            reverse: Mutex::new(HashMap::new()),
+        }
+    }
+    pub fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
+        self.reverse.lock().unwrap().get(&ip).cloned()
+    }
+    pub fn record_reverse(&self, domain: &str, ips: &[IpAddr]) {
+        let mut map = self.reverse.lock().unwrap();
+        for ip in ips {
+            map.insert(*ip, domain.to_string());
         }
     }
     pub fn fakeip_reverse(&self, ip: IpAddr) -> Option<String> {
@@ -356,6 +437,47 @@ pub struct QueryCtx<'a> {
     pub rewrite_ttl: Option<u32>,
     /// Skip fakeip servers (real resolution for direct dial).
     pub skip_fakeip: bool,
+    pub client_subnet: Option<String>,
+    pub remove_client_subnet: bool,
+    pub disable_optimistic_cache: bool,
+    pub timeout: Option<Duration>,
+}
+
+impl<'a> QueryCtx<'a> {
+    fn basic(inbound: &'a str) -> Self {
+        Self {
+            inbound,
+            server: None,
+            disable_cache: false,
+            rewrite_ttl: None,
+            skip_fakeip: false,
+            client_subnet: None,
+            remove_client_subnet: false,
+            disable_optimistic_cache: false,
+            timeout: None,
+        }
+    }
+    fn with_options(&self, options: &option::DnsActionOptions) -> Self {
+        Self {
+            inbound: self.inbound,
+            server: self.server,
+            disable_cache: self.disable_cache || options.disable_cache,
+            rewrite_ttl: options.rewrite_ttl.or(self.rewrite_ttl),
+            skip_fakeip: self.skip_fakeip,
+            client_subnet: options
+                .client_subnet
+                .clone()
+                .or_else(|| self.client_subnet.clone()),
+            remove_client_subnet: self.remove_client_subnet || options.remove_client_subnet,
+            disable_optimistic_cache: self.disable_optimistic_cache
+                || options.disable_optimistic_cache,
+            timeout: options
+                .timeout
+                .as_deref()
+                .and_then(parse_duration)
+                .or(self.timeout),
+        }
+    }
 }
 
 impl Engine {
@@ -375,17 +497,8 @@ impl Engine {
         query: &Message,
         inbound: &str,
     ) -> Result<Message, CoreError> {
-        self.dns_exchange_ctx(
-            query,
-            &QueryCtx {
-                inbound,
-                server: None,
-                disable_cache: false,
-                rewrite_ttl: None,
-                skip_fakeip: false,
-            },
-        )
-        .await
+        self.dns_exchange_ctx(query, &QueryCtx::basic(inbound))
+            .await
     }
 
     pub async fn dns_exchange_ctx(
@@ -400,8 +513,28 @@ impl Engine {
         if let Some(tag) = ctx.server {
             return self.exchange_via(query, tag, ctx).await;
         }
+        // dns/router.go pipeline: evaluate stores a response and
+        // continues, route-options accumulates query options,
+        // respond returns the evaluated response, route/reject/
+        // predefined are terminal.
+        let mut evaluated: Option<Message> = None;
+        let mut pending = QueryCtx {
+            inbound: ctx.inbound,
+            server: None,
+            disable_cache: ctx.disable_cache,
+            rewrite_ttl: ctx.rewrite_ttl,
+            skip_fakeip: ctx.skip_fakeip,
+            client_subnet: ctx.client_subnet.clone(),
+            remove_client_subnet: ctx.remove_client_subnet,
+            disable_optimistic_cache: ctx.disable_optimistic_cache,
+            timeout: ctx.timeout,
+        };
         for rule in &self.options.dns.rules {
-            if !self.dns_rule_matches(rule, question, ctx.inbound) {
+            let response_ips: Vec<IpAddr> = evaluated
+                .as_ref()
+                .map(|resp| resp.answers.iter().filter_map(|rr| rr.ip()).collect())
+                .unwrap_or_default();
+            if !self.dns_rule_matches(rule, question, ctx.inbound, &response_ips) {
                 continue;
             }
             let action = match rule {
@@ -410,23 +543,40 @@ impl Engine {
             match action {
                 DnsAction::Route {
                     server,
-                    disable_cache,
-                    rewrite_ttl,
+                    speculative: _,
+                    options,
                 } => {
+                    let sub = pending.with_options(options);
                     let tag = server
                         .clone()
                         .or_else(|| self.default_dns_server(ctx.skip_fakeip));
-                    let sub = QueryCtx {
-                        inbound: ctx.inbound,
-                        server: None,
-                        disable_cache: ctx.disable_cache || *disable_cache,
-                        rewrite_ttl: rewrite_ttl.or(ctx.rewrite_ttl),
-                        skip_fakeip: ctx.skip_fakeip,
-                    };
                     return match tag {
                         Some(tag) => self.exchange_via(query, &tag, &sub).await,
-                        None => self.exchange_local(query).await,
+                        None => self.exchange_local(query, &[]).await,
                     };
+                }
+                DnsAction::Evaluate {
+                    server,
+                    tag: _,
+                    speculative: _,
+                    options,
+                } => {
+                    let sub = pending.with_options(options);
+                    let tag = server
+                        .clone()
+                        .or_else(|| self.default_dns_server(ctx.skip_fakeip));
+                    evaluated = Some(match tag {
+                        Some(tag) => self.exchange_via(query, &tag, &sub).await?,
+                        None => self.exchange_local(query, &[]).await?,
+                    });
+                }
+                DnsAction::Respond => {
+                    return evaluated.ok_or_else(|| {
+                        msg("dns: respond action without a preceding evaluate action")
+                    });
+                }
+                DnsAction::RouteOptions { options } => {
+                    pending = pending.with_options(options);
                 }
                 DnsAction::Reject { method } => {
                     if method == "drop" {
@@ -435,18 +585,34 @@ impl Engine {
                     // dns/router.go: default reject replies REFUSED.
                     return Ok(query.response_to(5));
                 }
-                DnsAction::Predefined { rcode, answer } => {
+                DnsAction::Predefined {
+                    rcode,
+                    answer,
+                    ns,
+                    extra,
+                } => {
                     let mut resp = query.response_to(rcode.unwrap_or(0));
                     for line in answer {
                         resp.answers.push(parse_record_line(line, &question.name)?);
+                    }
+                    for line in ns {
+                        resp.authority
+                            .push(parse_record_line(line, &question.name)?);
+                    }
+                    for line in extra {
+                        resp.additional
+                            .push(parse_record_line(line, &question.name)?);
                     }
                     return Ok(resp);
                 }
             }
         }
+        if let Some(resp) = evaluated {
+            return Ok(resp);
+        }
         match self.default_dns_server(ctx.skip_fakeip) {
-            Some(tag) => self.exchange_via(query, &tag, ctx).await,
-            None => self.exchange_local(query).await,
+            Some(tag) => self.exchange_via(query, &tag, &pending).await,
+            None => self.exchange_local(query, &[]).await,
         }
     }
 
@@ -508,15 +674,98 @@ impl Engine {
             question.qtype,
         );
         if cacheable {
-            if let Some((expiry, cached)) = self.dns_state.cache.lock().unwrap().get(&key) {
-                if *expiry > Instant::now() {
-                    let mut resp = cached.clone();
+            let cached = self
+                .dns_state
+                .cache
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|(expiry, cached)| (*expiry, cached.clone()));
+            if let Some((expiry, cached)) = cached {
+                if self.options.dns.disable_expire || expiry > Instant::now() {
+                    let mut resp = cached;
                     resp.id = query.id;
                     return Ok(resp);
                 }
+                // Optimistic cache (dns/client.go): serve the
+                // stale entry and refresh in the background,
+                // bounded by the optimistic timeout window.
+                let optimistic = self.options.dns.optimistic && !ctx.disable_optimistic_cache;
+                if optimistic {
+                    let window = self
+                        .options
+                        .dns
+                        .optimistic_timeout
+                        .as_deref()
+                        .and_then(parse_duration)
+                        .unwrap_or(Duration::from_secs(3 * 24 * 3600));
+                    if Instant::now() < expiry + window {
+                        let engine = self.clone();
+                        let refresh_query = query.clone();
+                        let tag = tag.to_string();
+                        let inbound = ctx.inbound.to_string();
+                        // Background refresh on its own thread:
+                        // the exchange future is not Send (h3
+                        // client), so it cannot tokio::spawn.
+                        std::thread::spawn(move || {
+                            let inbound: &'static str = Box::leak(inbound.into_boxed_str());
+                            let refresh_ctx = QueryCtx {
+                                disable_cache: true,
+                                ..QueryCtx::basic(inbound)
+                            };
+                            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                            {
+                                let _ = runtime.block_on(engine.exchange_via(
+                                    &refresh_query,
+                                    &tag,
+                                    &refresh_ctx,
+                                ));
+                            }
+                        });
+                        let mut resp = cached;
+                        resp.id = query.id;
+                        return Ok(resp);
+                    }
+                }
             }
         }
+        // client_subnet EDNS ECS injection (option/dns.go
+        // DNSClientOptions.client_subnet; action-level wins,
+        // remove_client_subnet strips).
+        let mut wire_query;
+        let query = if ctx.remove_client_subnet {
+            wire_query = query.clone();
+            if let Some(edns) = &mut wire_query.edns {
+                edns.options.retain(|(code, _)| *code != 8);
+            }
+            &wire_query
+        } else if let Some(subnet) =
+            ctx.client_subnet
+                .as_deref()
+                .or(self.options.dns.client_subnet.as_deref())
+        {
+            wire_query = query.clone();
+            let edns = wire_query.edns.get_or_insert_with(|| Edns {
+                udp_size: 1232,
+                ..Default::default()
+            });
+            edns.options.retain(|(code, _)| *code != 8);
+            if let Some(ecs) = ecs_option(subnet) {
+                edns.options.push((8, ecs));
+            }
+            &wire_query
+        } else {
+            query
+        };
         let mut resp = self.transport_exchange(query, &server.kind, ctx).await?;
+        if self.options.dns.reverse_mapping {
+            let ips: Vec<IpAddr> = resp.answers.iter().filter_map(|rr| rr.ip()).collect();
+            if !ips.is_empty() {
+                self.dns_state.record_reverse(&question.name, &ips);
+            }
+        }
         resp.id = query.id;
         if let Some(ttl) = ctx.rewrite_ttl {
             for rr in resp.answers.iter_mut() {
@@ -525,7 +774,7 @@ impl Engine {
         }
         if cacheable && resp.rcode() == 0 && !resp.answers.is_empty() {
             let ttl = resp.answers.iter().map(|r| r.ttl).min().unwrap_or(600);
-            if ttl > 0 {
+            if ttl > 0 || self.options.dns.disable_expire {
                 let mut cache = self.dns_state.cache.lock().unwrap();
                 if let Some(cap) = self.options.dns.cache_capacity {
                     while cache.len() >= cap as usize && !cache.is_empty() {
@@ -573,11 +822,18 @@ impl Engine {
         kind: &DnsServerKind,
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
-        let timeout = self.dns_timeout();
+        let timeout = ctx.timeout.unwrap_or_else(|| self.dns_timeout());
         match kind {
             DnsServerKind::Udp(remote) => {
                 let addr = self.remote_addr(remote, 53, ctx).await?;
-                udp_exchange(addr, query, timeout).await
+                let resp = udp_exchange(addr, query, timeout).await?;
+                if resp.flags & 0x0200 != 0 {
+                    // TC bit: retry over TCP (dns/transport/udp.go
+                    // truncation handling).
+                    let mut stream = self.dial_remote(remote, 53, ctx).await?;
+                    return tcp_exchange(&mut stream, query, timeout).await;
+                }
+                Ok(resp)
             }
             DnsServerKind::Tcp(remote) => {
                 let mut stream = self.dial_remote(remote, 53, ctx).await?;
@@ -604,7 +860,62 @@ impl Engine {
                 )
                 .await
             }
-            DnsServerKind::Local { .. } => self.exchange_local(query).await,
+            DnsServerKind::Quic(remote) => self.quic_exchange(query, remote, ctx).await,
+            DnsServerKind::H3 {
+                remote,
+                path,
+                method,
+                headers,
+            } => {
+                self.h3_exchange(
+                    query,
+                    remote,
+                    path.as_deref(),
+                    method.as_deref(),
+                    headers,
+                    ctx,
+                )
+                .await
+            }
+            DnsServerKind::Local {
+                detour,
+                prefer_go: _,
+                neighbor_domain,
+            } => {
+                if let Some(detour) = detour {
+                    // Local server with detour: resolve through
+                    // the detour outbound as a UDP DNS query to
+                    // the system resolver address is not known;
+                    // official dials the local server via detour.
+                    // We error explicitly instead of guessing.
+                    return Err(msg(format!(
+                        "dns local server detour {detour}: unimplemented (system resolver address unknown)"
+                    )));
+                }
+                self.exchange_local(query, neighbor_domain).await
+            }
+            DnsServerKind::Dhcp { interface, .. } => Err(msg(format!(
+                "dns dhcp server{}: unimplemented (needs platform DHCP lease access)",
+                interface
+                    .as_ref()
+                    .map(|i| format!(" interface {i}"))
+                    .unwrap_or_default()
+            ))),
+            DnsServerKind::Mdns { interface, .. } => Err(msg(format!(
+                "dns mdns server{}: unimplemented (needs multicast platform access)",
+                if interface.is_empty() {
+                    String::new()
+                } else {
+                    format!(" interface {}", interface.join(","))
+                }
+            ))),
+            DnsServerKind::Endpoint {
+                type_name,
+                endpoint,
+            } => Err(msg(format!(
+                "dns {type_name} server: unimplemented (depends on endpoint {})",
+                endpoint.as_deref().unwrap_or("<unset>")
+            ))),
             DnsServerKind::Hosts { path, predefined } => {
                 Ok(self.exchange_hosts(query, path, predefined))
             }
@@ -756,15 +1067,235 @@ impl Engine {
         Message::decode(body)
     }
 
-    async fn exchange_local(&self, query: &Message) -> Result<Message, CoreError> {
+    /// DNS over QUIC (dns/transport/quic/quic.go): ALPN "doq",
+    /// port 853, length-prefixed message on a bi stream.
+    async fn quic_exchange(
+        self: &Arc<Self>,
+        query: &Message,
+        remote: &RemoteDns,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<Message, CoreError> {
+        let timeout = ctx.timeout.unwrap_or_else(|| self.dns_timeout());
+        let conn = self.quic_connect(remote, 853, "doq", ctx).await?;
+        let exchange = async {
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| msg(format!("dns quic open stream: {e}")))?;
+            let payload = query.encode();
+            let mut framed = (payload.len() as u16).to_be_bytes().to_vec();
+            framed.extend_from_slice(&payload);
+            send.write_all(&framed)
+                .await
+                .map_err(|e| msg(format!("dns quic write: {e}")))?;
+            let _ = send.finish();
+            let mut len = [0u8; 2];
+            recv.read_exact(&mut len)
+                .await
+                .map_err(|e| msg(format!("dns quic read: {e}")))?;
+            let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+            recv.read_exact(&mut buf)
+                .await
+                .map_err(|e| msg(format!("dns quic read: {e}")))?;
+            Message::decode(&buf)
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| msg("dns: quic timeout"))?
+    }
+
+    /// DNS over HTTP/3 (dns/transport/quic/http3.go): ALPN
+    /// "h3", port 443, same path/method/headers as https.
+    async fn h3_exchange(
+        self: &Arc<Self>,
+        query: &Message,
+        remote: &RemoteDns,
+        path: Option<&str>,
+        method: Option<&str>,
+        headers: &[(String, String)],
+        ctx: &QueryCtx<'_>,
+    ) -> Result<Message, CoreError> {
+        let timeout = ctx.timeout.unwrap_or_else(|| self.dns_timeout());
+        let conn = self.quic_connect(remote, 443, "h3", ctx).await?;
+        let path = path.unwrap_or("/dns-query");
+        let method = method.unwrap_or("POST");
+        let host = remote
+            .tls_server_name
+            .clone()
+            .unwrap_or_else(|| remote.server.clone());
+        let body = query.encode();
+        let exchange = async {
+            let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
+                .await
+                .map_err(|e| msg(format!("dns h3: {e}")))?;
+            tokio::spawn(async move {
+                let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            });
+            let uri = if method == "GET" {
+                format!("https://{host}{path}?dns={}", base64url(&body))
+            } else {
+                format!("https://{host}{path}")
+            };
+            let mut builder = http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("accept", "application/dns-message");
+            if method != "GET" {
+                builder = builder.header("content-type", "application/dns-message");
+            }
+            for (k, v) in headers {
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+            let request = builder
+                .body(())
+                .map_err(|e| msg(format!("dns h3 request: {e}")))?;
+            let mut stream = send_request
+                .send_request(request)
+                .await
+                .map_err(|e| msg(format!("dns h3: {e}")))?;
+            if method != "GET" {
+                stream
+                    .send_data(bytes::Bytes::from(body))
+                    .await
+                    .map_err(|e| msg(format!("dns h3: {e}")))?;
+            }
+            stream
+                .finish()
+                .await
+                .map_err(|e| msg(format!("dns h3: {e}")))?;
+            let response = stream
+                .recv_response()
+                .await
+                .map_err(|e| msg(format!("dns h3: {e}")))?;
+            if response.status() != http::StatusCode::OK {
+                return Err(msg(format!("dns: h3 status: {}", response.status())));
+            }
+            let mut raw = Vec::new();
+            while let Some(chunk) = stream
+                .recv_data()
+                .await
+                .map_err(|e| msg(format!("dns h3: {e}")))?
+            {
+                use bytes::Buf;
+                raw.extend_from_slice(chunk.chunk());
+            }
+            Message::decode(&raw)
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| msg("dns: h3 timeout"))?
+    }
+
+    async fn quic_connect(
+        self: &Arc<Self>,
+        remote: &RemoteDns,
+        default_port: u16,
+        alpn: &str,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<quinn::Connection, CoreError> {
+        if let Some(detour) = &remote.detour {
+            // QUIC cannot ride a TCP detour stream; only direct
+            // leaves work (same deviation as UDP detour).
+            let leaf = self.resolve_group(detour, 0)?;
+            let kind = self.kind_clone(&leaf);
+            if !matches!(kind, Some(option::OutboundKind::Direct { .. })) {
+                return Err(msg(format!(
+                    "dns quic/h3 detour {detour}: only direct detour supported"
+                )));
+            }
+        }
+        let addr = self.remote_addr(remote, default_port, ctx).await?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = if remote.tls_insecure {
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|e| msg(format!("dns: tls config: {e}")))?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
+                .with_no_client_auth()
+        } else {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|e| msg(format!("dns: tls config: {e}")))?
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        };
+        config.alpn_protocols = vec![alpn.as_bytes().to_vec()];
+        config.enable_early_data = true;
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(config))
+            .map_err(|e| msg(format!("dns quic tls: {e}")))?;
+        let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport.datagram_receive_buffer_size(Some(65_536));
+        client_config.transport_config(Arc::new(transport));
+        let bind: SocketAddr = if addr.is_ipv6() {
+            "[::]:0".parse().unwrap()
+        } else {
+            "0.0.0.0:0".parse().unwrap()
+        };
+        let mut endpoint =
+            quinn::Endpoint::client(bind).map_err(|e| msg(format!("dns quic endpoint: {e}")))?;
+        endpoint.set_default_client_config(client_config);
+        let server_name = remote
+            .tls_server_name
+            .clone()
+            .unwrap_or_else(|| remote.server.clone());
+        let connecting = endpoint
+            .connect(addr, &server_name)
+            .map_err(|e| msg(format!("dns quic connect: {e}")))?;
+        let conn = tokio::time::timeout(self.dns_timeout(), connecting)
+            .await
+            .map_err(|_| msg("dns: quic connect timeout"))?
+            .map_err(|e| msg(format!("dns quic: {e}")))?;
+        // Keep the endpoint alive for the connection lifetime by
+        // leaking it into a background task tied to conn close.
+        let conn_clone = conn.clone();
+        tokio::spawn(async move {
+            let _ = endpoint;
+            conn_clone.closed().await;
+        });
+        Ok(conn)
+    }
+
+    async fn exchange_local(
+        &self,
+        query: &Message,
+        neighbor_domain: &[String],
+    ) -> Result<Message, CoreError> {
         let question = &query.questions[0];
         let mut resp = query.response_to(0);
         if question.qtype != TYPE_A && question.qtype != TYPE_AAAA {
             return Ok(resp);
         }
-        let addrs = tokio::net::lookup_host((question.name.as_str(), 0))
-            .await
-            .map_err(|e| msg(format!("local dns: {e}")))?;
+        // neighbor_domain: try search-domain suffixes for
+        // single-label names (local transport neighbor domain).
+        let mut candidates = vec![question.name.clone()];
+        if !question.name.contains('.') {
+            for suffix in neighbor_domain {
+                candidates.push(format!("{}.{}", question.name, suffix.trim_matches('.')));
+            }
+        }
+        let mut addrs = Vec::new();
+        let mut last_err = None;
+        for candidate in &candidates {
+            match tokio::net::lookup_host((candidate.as_str(), 0)).await {
+                Ok(found) => {
+                    addrs = found.collect();
+                    if !addrs.is_empty() {
+                        break;
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if addrs.is_empty() {
+            if let Some(e) = last_err {
+                return Err(msg(format!("local dns: {e}")));
+            }
+        }
+        let addrs = addrs.into_iter();
         for addr in addrs {
             match (question.qtype, addr.ip()) {
                 (TYPE_A, IpAddr::V4(ip)) => resp.answers.push(Record::a(&question.name, 600, ip)),
@@ -916,11 +1447,9 @@ impl Engine {
             }
             let query = Message::query(rand_id(), domain, qtype);
             let ctx = QueryCtx {
-                inbound,
                 server,
-                disable_cache: false,
-                rewrite_ttl: None,
                 skip_fakeip,
+                ..QueryCtx::basic(inbound)
             };
             match Box::pin(self.dns_exchange_ctx(&query, &ctx)).await {
                 Ok(resp) => {
@@ -949,6 +1478,27 @@ impl Engine {
         }
         Ok(ordered)
     }
+}
+
+/// EDNS Client Subnet option value (RFC 7871): family,
+/// source prefix, scope 0, truncated address.
+fn ecs_option(subnet: &str) -> Option<Vec<u8>> {
+    let (addr, prefix) = match subnet.split_once('/') {
+        Some((addr, prefix)) => (addr, prefix.parse::<u8>().ok()?),
+        None => (subnet, if subnet.contains(':') { 56 } else { 24 }),
+    };
+    let ip: IpAddr = addr.parse().ok()?;
+    let (family, bytes): (u16, Vec<u8>) = match ip {
+        IpAddr::V4(v4) => (1, v4.octets().to_vec()),
+        IpAddr::V6(v6) => (2, v6.octets().to_vec()),
+    };
+    let prefix = prefix.min((bytes.len() * 8) as u8);
+    let keep = (prefix as usize).div_ceil(8);
+    let mut out = family.to_be_bytes().to_vec();
+    out.push(prefix);
+    out.push(0);
+    out.extend_from_slice(&bytes[..keep]);
+    Some(out)
 }
 
 fn rand_id() -> u16 {
@@ -1101,7 +1651,13 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
 }
 
 impl Engine {
-    fn dns_rule_matches(&self, rule: &DnsRule, question: &Question, inbound: &str) -> bool {
+    fn dns_rule_matches(
+        &self,
+        rule: &DnsRule,
+        question: &Question,
+        inbound: &str,
+        response_ips: &[IpAddr],
+    ) -> bool {
         match rule {
             DnsRule::Default { conditions, .. } => {
                 // route/rule/rule_dns.go: DNS rules match on the
@@ -1114,6 +1670,7 @@ impl Engine {
                     meta: Default::default(),
                 };
                 target.meta.query_type = Some(question.qtype);
+                target.meta.response_ips = response_ips.to_vec();
                 let target = self.with_host_environment(&target);
                 self.conditions_match(conditions, &target, false)
             }
@@ -1126,11 +1683,11 @@ impl Engine {
                 let matched = if mode == "and" {
                     rules
                         .iter()
-                        .all(|r| self.dns_rule_matches(r, question, inbound))
+                        .all(|r| self.dns_rule_matches(r, question, inbound, response_ips))
                 } else {
                     rules
                         .iter()
-                        .any(|r| self.dns_rule_matches(r, question, inbound))
+                        .any(|r| self.dns_rule_matches(r, question, inbound, response_ips))
                 };
                 matched ^ invert
             }

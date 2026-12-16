@@ -4,7 +4,7 @@
 //! The engine implements this; proto/endpoint only depend on
 //! the trait, which breaks the engine<->proto cycle.
 
-use crate::route::{NatBehavior, ReplySink, RouteDecision};
+use crate::route::{NatBehavior, ReplySink, RouteDecision, RoutePlan};
 use common::{BoxStream, CoreError, Target, UdpAddr};
 use option::Options;
 use std::future::Future;
@@ -16,7 +16,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Result of the processing hook: `None` = consumed, `Some` =
 /// stream + buffered prefix handed back to the caller.
-pub type HandleTcpResult = Result<Option<(tokio::net::TcpStream, Vec<u8>)>, CoreError>;
+pub type HandleTcpResult = Result<Option<(common::BoxStream, Vec<u8>)>, CoreError>;
 
 pub trait DialContext: Send + Sync {
     fn options(&self) -> &Options;
@@ -30,6 +30,18 @@ pub trait DialContext: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<IpAddr>, CoreError>>;
     fn dial<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<BoxStream, CoreError>>;
     fn route(&self, target: &Target) -> Result<RouteDecision, CoreError>;
+    /// Walk route rules from `from_index`; when `allow_sniff` and
+    /// a sniff action matches first, return it as pending instead
+    /// of a terminal decision.
+    fn route_plan(
+        &self,
+        target: &Target,
+        from_index: usize,
+        allow_sniff: bool,
+    ) -> Result<RoutePlan, CoreError> {
+        let _ = (from_index, allow_sniff);
+        Ok(RoutePlan::terminal(self.route(target)?))
+    }
     fn resolve_group_network(
         &self,
         tag: &str,
@@ -71,13 +83,19 @@ pub trait DialContext: Send + Sync {
     /// Whether deep processing may consume this connection
     /// (inbounds reply success early only then, preserving
     /// dial-failure reply codes otherwise).
+    /// reverse_mapping lookup (dns.reverse_mapping): domain
+    /// last seen resolving to this IP.
+    fn reverse_domain(&self, ip: std::net::IpAddr) -> Option<String> {
+        let _ = ip;
+        None
+    }
     fn processing_wants(&self, target: &Target) -> bool {
         let _ = target;
         false
     }
     fn handle_tcp<'a>(
         &'a self,
-        stream: tokio::net::TcpStream,
+        stream: common::BoxStream,
         target: &'a Target,
         prefix: Vec<u8>,
     ) -> BoxFuture<'a, HandleTcpResult> {

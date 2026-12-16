@@ -198,3 +198,175 @@ pub async fn shadowtls_dial(
         ))),
     }
 }
+
+// ---- ShadowTLS server (sing-shadowtls v2_server.go) ----
+
+/// Accept a shadowtls connection. Only v2 is implemented
+/// server-side: ClientHello and handshake records are relayed
+/// to the handshake server while hashing its replies; the first
+/// application-data record whose 8-byte prefix matches
+/// HMAC-SHA1(password, server handshake bytes) authenticates
+/// (multi-user), non-matching records are forwarded to the
+/// handshake server (fallback behavior). v1/v3 servers are
+/// explicit errors (remaining work), never silent accepts.
+pub async fn shadowtls_accept(
+    stream: BoxStream,
+    version: i64,
+    passwords: &[(String, String)],
+    handshake: Option<(String, u16)>,
+    handshake_for_server_name: &[(String, String, u16)],
+    strict_mode: bool,
+) -> Result<(BoxStream, Option<String>), CoreError> {
+    if version != 2 {
+        return Err(msg(format!(
+            "shadowtls inbound version {version}: server not implemented (only v2); remaining work"
+        )));
+    }
+    let (mut client_rd, mut client_wr) = tokio::io::split(stream);
+    // First record must be a ClientHello; parse SNI for
+    // handshake_for_server_name selection.
+    let first = read_record(&mut client_rd).await?;
+    if first.first() != Some(&22) {
+        return Err(msg("shadowtls: first record is not a handshake"));
+    }
+    let sni = crate::inbound::server::tls_sni(&first[5..]).unwrap_or_default();
+    let target = handshake_for_server_name
+        .iter()
+        .find(|(name, _, _)| *name == sni)
+        .map(|(_, host, port)| (host.clone(), *port))
+        .or(handshake)
+        .ok_or_else(|| msg("shadowtls: no handshake server configured"))?;
+    let handshake_stream = tokio::net::TcpStream::connect((target.0.as_str(), target.1))
+        .await
+        .map_err(|e| msg(format!("shadowtls handshake dial: {e}")))?;
+    let (mut server_rd, mut server_wr) = tokio::io::split(handshake_stream);
+    server_wr.write_all(&first).await?;
+    // Relay until authentication. Server bytes feed every
+    // candidate HMAC; client app-data records are checked.
+    let mut hmacs: Vec<(String, HmacSha1)> = passwords
+        .iter()
+        .map(|(name, pw)| (name.clone(), HmacSha1::new(pw.as_bytes())))
+        .collect();
+    let (server_tx, mut server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    tokio::spawn(async move {
+        while let Ok(record) = read_record(&mut server_rd).await {
+            if server_tx.send(record).await.is_err() {
+                break;
+            }
+        }
+    });
+    let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    tokio::spawn(async move {
+        while let Ok(record) = read_record(&mut client_rd).await {
+            if client_tx.send(record).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut server_closed = false;
+    loop {
+        tokio::select! {
+            record = server_rx.recv(), if !server_closed => {
+                match record {
+                    Some(record) => {
+                        for (_, hmac) in hmacs.iter_mut() {
+                            hmac.write(&record);
+                        }
+                        client_wr.write_all(&record).await?;
+                    }
+                    None => {
+                        server_closed = true;
+                        if strict_mode {
+                            return Err(msg("shadowtls: handshake server closed"));
+                        }
+                    }
+                }
+            }
+            record = client_rx.recv() => {
+                let Some(record) = record else {
+                    return Err(msg("shadowtls: client closed during handshake"));
+                };
+                if record.first() == Some(&APPLICATION_DATA) && record.len() >= 5 + 8 {
+                    let payload = &record[5..];
+                    let matched = hmacs.iter().find(|(_, hmac)| {
+                        hmac.sum()[..8] == payload[..8]
+                    }).map(|(name, _)| name.clone());
+                    if let Some(name) = matched {
+                        // Authenticated: inner stream starts with
+                        // the rest of this record, then record
+                        // layer both ways. Remaining client records
+                        // and server task are abandoned; rebuild a
+                        // stream from channels.
+                        let inner_first = payload[8..].to_vec();
+                        let stream = shadowtls_server_stream(
+                            client_rx, client_wr, inner_first,
+                        );
+                        let auth_user = (!name.is_empty()).then_some(name);
+                        return Ok((stream, auth_user));
+                    }
+                }
+                // Not authenticated (handshake record or fallback
+                // traffic): forward to the handshake server.
+                if server_wr.write_all(&record).await.is_err() {
+                    return Err(msg("shadowtls: handshake server write failed"));
+                }
+            }
+        }
+    }
+}
+
+async fn read_record(rd: &mut (impl AsyncReadExt + Unpin)) -> Result<Vec<u8>, CoreError> {
+    let mut header = [0u8; 5];
+    rd.read_exact(&mut header).await?;
+    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    if len > 18432 {
+        return Err(msg("shadowtls: record too large"));
+    }
+    let mut record = header.to_vec();
+    let start = record.len();
+    record.resize(start + len, 0);
+    rd.read_exact(&mut record[start..]).await?;
+    Ok(record)
+}
+
+/// Data plane after v2 authentication: client records arrive via
+/// channel (already framed), writes are record-framed.
+fn shadowtls_server_stream(
+    mut client_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    mut client_wr: tokio::io::WriteHalf<BoxStream>,
+    inner_first: Vec<u8>,
+) -> BoxStream {
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    tokio::spawn(async move {
+        if !inner_first.is_empty() && app_wr.write_all(&inner_first).await.is_err() {
+            return;
+        }
+        while let Some(record) = client_rx.recv().await {
+            if record.first() != Some(&APPLICATION_DATA) {
+                break;
+            }
+            if app_wr.write_all(&record[5..]).await.is_err() {
+                break;
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let mut buf = [0u8; TLS_MAX_PLAINTEXT];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if client_wr.write_all(&record_header(n)).await.is_err()
+                        || client_wr.write_all(&buf[..n]).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = client_wr.shutdown().await;
+    });
+    Box::pin(app)
+}

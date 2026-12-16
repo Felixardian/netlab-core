@@ -163,11 +163,17 @@ async fn reject_rule_and_unimplemented_listed() {
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("unimplemented inbound type: socks"), "{err}");
     assert!(
         err.contains("unimplemented outbound type: nosuchtype"),
         "{err}"
     );
+    // socks inbound is implemented now; redirect is modeled but
+    // its runtime errors explicitly at startup.
+    assert!(option::parse(
+        r#"{"inbounds":[{"type":"socks","tag":"socks-in","listen_port":0}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#
+    )
+    .is_ok());
     assert!(option::parse(
         r#"{"inbounds":[{"type":"tun","tag":"tun-in","address":["172.19.0.1/24"]}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#

@@ -310,11 +310,7 @@ impl Engine {
             .iter()
             .map(|inbound| OutboundInfo {
                 tag: inbound.tag.clone(),
-                outbound_type: match &inbound.kind {
-                    option::InboundKind::Mixed { .. } => "mixed",
-                    option::InboundKind::Tun(_) => "tun",
-                }
-                .to_string(),
+                outbound_type: inbound.type_name().to_string(),
             })
             .collect()
     }

@@ -19,6 +19,7 @@
 
 pub mod dns;
 pub mod host;
+pub mod inbounds;
 pub mod processing;
 pub mod provider;
 pub mod route;
@@ -41,7 +42,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 pub struct Engine {
     weak: Mutex<std::sync::Weak<Engine>>,
@@ -2451,46 +2451,7 @@ impl Engine {
                 }
             }
         }
-        let mut addrs = HashMap::new();
-        for inbound in &self.options.inbounds {
-            let InboundKind::Mixed {
-                listen,
-                listen_port,
-                users,
-                udp_timeout,
-            } = &inbound.kind
-            else {
-                continue;
-            };
-            let listener = TcpListener::bind((listen.as_str(), *listen_port)).await?;
-            addrs.insert(inbound.tag.clone(), listener.local_addr()?);
-            let engine: Arc<dyn DialContext> = self.clone();
-            let tag = inbound.tag.clone();
-            let users = users.clone();
-            // option/inbound.go UDPTimeoutCompat: default 5m
-            // (constant.UDPTimeout).
-            let udp_timeout = udp_timeout
-                .as_deref()
-                .and_then(option::parse_duration)
-                .unwrap_or(udp::UDP_TIMEOUT);
-            tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    let engine = engine.clone();
-                    let tag = tag.clone();
-                    let users = users.clone();
-                    tokio::spawn(async move {
-                        let _ = proto::inbound::mixed::handle_mixed(
-                            engine,
-                            stream,
-                            &tag,
-                            &users,
-                            udp_timeout,
-                        )
-                        .await;
-                    });
-                }
-            });
-        }
+        let addrs = self.start_all_inbounds().await?;
         Ok((addrs, tun_handles))
     }
 }
@@ -2669,6 +2630,14 @@ impl DialContext for Engine {
     fn route(&self, target: &Target) -> Result<RouteDecision, CoreError> {
         Engine::route(self, target)
     }
+    fn route_plan(
+        &self,
+        target: &Target,
+        from_index: usize,
+        allow_sniff: bool,
+    ) -> Result<adapter::RoutePlan, CoreError> {
+        Engine::route_plan(self, target, from_index, allow_sniff)
+    }
     fn resolve_group_network(
         &self,
         tag: &str,
@@ -2723,12 +2692,18 @@ impl DialContext for Engine {
             Ok(resp.encode())
         })
     }
+    fn reverse_domain(&self, ip: std::net::IpAddr) -> Option<String> {
+        if !self.options.dns.reverse_mapping {
+            return None;
+        }
+        self.dns_state.reverse_lookup(ip)
+    }
     fn processing_wants(&self, target: &Target) -> bool {
         self.processing.wants_tcp(target)
     }
     fn handle_tcp<'a>(
         &'a self,
-        stream: tokio::net::TcpStream,
+        stream: common::BoxStream,
         target: &'a Target,
         prefix: Vec<u8>,
     ) -> adapter::BoxFuture<'a, adapter::HandleTcpResult> {

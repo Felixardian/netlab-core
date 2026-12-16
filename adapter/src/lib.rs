@@ -15,4 +15,4 @@ pub use endpoint::Endpoint;
 pub use inbound::{PacketChannel, TunPlatform};
 pub use outbound::{channel_pair, DatagramTransport, PacketConn, PacketConnection};
 pub use provider::ProviderMembers;
-pub use route::{NatBehavior, ReplySink, RouteDecision};
+pub use route::{NatBehavior, ReplySink, RouteDecision, RoutePlan, SniffRequest};

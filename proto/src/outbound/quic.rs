@@ -333,7 +333,7 @@ fn random_port_offset() -> usize {
 
 /// tokio UdpSocket as quinn AsyncUdpSocket (no obfs).
 #[derive(Debug)]
-struct StdUdpSocket(tokio::net::UdpSocket);
+pub struct StdUdpSocket(pub tokio::net::UdpSocket);
 
 impl quinn::AsyncUdpSocket for StdUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
@@ -406,6 +406,10 @@ pub struct QuicStream {
 }
 
 impl QuicStream {
+    pub fn new_server(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
+        Self::new(send, recv, false)
+    }
+
     fn new(send: quinn::SendStream, recv: quinn::RecvStream, hy2_response: bool) -> Self {
         Self {
             send,

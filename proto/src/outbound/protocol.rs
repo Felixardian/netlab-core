@@ -822,3 +822,306 @@ pub async fn vless_packet_request(
     stream.write_all(&header).await?;
     Ok(())
 }
+
+// ---- Shadowsocks server (sing-shadowsocks shadowaead /
+// shadowaead_2022 server side, reversed from the client above) ----
+
+/// Accept one shadowsocks TCP connection: try each password
+/// (users), decrypt the first chunk, parse the socksaddr header.
+/// Returns the plaintext stream (leftover included), target and
+/// matched password index. Wrong password = decrypt failure for
+/// every candidate, connection dropped (official behavior).
+pub async fn shadowsocks_accept(
+    mut stream: BoxStream,
+    method: &str,
+    passwords: &[String],
+) -> Result<(BoxStream, common::UdpAddr, usize), CoreError> {
+    if method == "none" {
+        let mut buf = vec![0u8; 512];
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Err(msg("shadowsocks: empty connection"));
+        }
+        buf.truncate(n);
+        let (dst, used) = common::parse_socksaddr(&buf)?;
+        let leftover = buf[used..].to_vec();
+        return Ok((prepend(leftover, stream), dst, 0));
+    }
+    if method.starts_with("2022-blake3-") {
+        return shadowsocks2022_accept(stream, method, passwords).await;
+    }
+    let Some(key_len) = ss_key_len(method) else {
+        return Err(msg(format!("shadowsocks method {method} unimplemented")));
+    };
+    let mut salt = vec![0u8; key_len];
+    stream.read_exact(&mut salt).await?;
+    // First chunk: len_ct(18) + body_ct. Read len with each key.
+    let mut len_ct = [0u8; 18];
+    stream.read_exact(&mut len_ct).await?;
+    let mut matched: Option<(usize, Cipher, usize)> = None;
+    for (index, password) in passwords.iter().enumerate() {
+        let master = evp_bytes_to_key(password, key_len);
+        let dec = ss_cipher(method, &ss_subkey(&master, &salt, key_len));
+        if let Ok(len_pt) = dec.decrypt(&nonce(0, dec.nonce_len()), &len_ct) {
+            let len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+            if len <= 0x3FFF {
+                matched = Some((index, dec, len));
+                break;
+            }
+        }
+    }
+    let (index, dec, first_len) =
+        matched.ok_or_else(|| msg("shadowsocks: AEAD decrypt failed (bad password)"))?;
+    let mut body_ct = vec![0u8; first_len + 16];
+    stream.read_exact(&mut body_ct).await?;
+    let first = dec.decrypt(&nonce(1, dec.nonce_len()), &body_ct)?;
+    let (dst, used) = common::parse_socksaddr(&first)?;
+    let leftover = first[used..].to_vec();
+
+    // Response direction: own salt + chunk writer.
+    let master = evp_bytes_to_key(&passwords[index], key_len);
+    let resp_salt = random_bytes(key_len);
+    let enc = ss_cipher(method, &ss_subkey(&master, &resp_salt, key_len));
+    stream.write_all(&resp_salt).await?;
+
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    tokio::spawn(async move {
+        if !leftover.is_empty() && app_wr.write_all(&leftover).await.is_err() {
+            return;
+        }
+        let mut counter = 2u64;
+        loop {
+            let mut len_ct = [0u8; 18];
+            if rd.read_exact(&mut len_ct).await.is_err() {
+                break;
+            }
+            let Ok(len_pt) = dec.decrypt(&nonce(counter, dec.nonce_len()), &len_ct) else {
+                break;
+            };
+            counter += 1;
+            let len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+            if len > 0x3FFF {
+                break;
+            }
+            let mut body_ct = vec![0u8; len + 16];
+            if rd.read_exact(&mut body_ct).await.is_err() {
+                break;
+            }
+            let Ok(body) = dec.decrypt(&nonce(counter, dec.nonce_len()), &body_ct) else {
+                break;
+            };
+            counter += 1;
+            if app_wr.write_all(&body).await.is_err() {
+                break;
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let mut counter = 0u64;
+        let mut buf = [0u8; 0x3FFF];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    for chunk in buf[..n].chunks(0x3FFF) {
+                        let len_ct = enc.encrypt(
+                            &nonce(counter, enc.nonce_len()),
+                            &(chunk.len() as u16).to_be_bytes(),
+                        );
+                        counter += 1;
+                        let body_ct = enc.encrypt(&nonce(counter, enc.nonce_len()), chunk);
+                        counter += 1;
+                        if wr.write_all(&len_ct).await.is_err()
+                            || wr.write_all(&body_ct).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    Ok((Box::pin(app), dst, index))
+}
+
+fn prepend(prefix: Vec<u8>, inner: BoxStream) -> BoxStream {
+    crate::inbound::server::prefixed(prefix, inner)
+}
+
+async fn shadowsocks2022_accept(
+    mut stream: BoxStream,
+    method: &str,
+    passwords: &[String],
+) -> Result<(BoxStream, common::UdpAddr, usize), CoreError> {
+    // Server PSK is the first (identity) key; user PSKs follow in
+    // the client list. With a single configured password the
+    // client must present exactly it. Multi-user: each configured
+    // password is tried as the session PSK (identity headers for
+    // intermediate keys are consumed when present).
+    let key_len = if method == "2022-blake3-aes-128-gcm" {
+        16
+    } else {
+        32
+    };
+    let mut salt = vec![0u8; key_len];
+    stream.read_exact(&mut salt).await?;
+    // Peek identity headers + fixed chunk: we must decide how
+    // many identity headers precede the fixed chunk. Try 0..=8
+    // headers against each password by buffering.
+    let mut buffered: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    // Incremental: the client may send only the header and wait
+    // for the response, so parse as soon as enough bytes arrive
+    // instead of buffering a fixed amount.
+    let mut found: Option<(usize, Cipher, usize, Vec<u8>)> = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while found.is_none() {
+        'outer: for (index, password) in passwords.iter().enumerate() {
+            let Ok((_, psk_list, _)) = ss2022_psk_list(method, password) else {
+                continue;
+            };
+            let last_psk = psk_list.last().unwrap().clone();
+            let session_key = ss2022_session_key(&last_psk, &salt, key_len);
+            let dec = ss2022_cipher(method, &session_key);
+            for identity_count in 0..=8usize {
+                let offset = identity_count * 16;
+                if buffered.len() < offset + 18 {
+                    continue;
+                }
+                let Ok(len_pt) = dec.decrypt(&nonce(0, 12), &buffered[offset..offset + 18]) else {
+                    continue;
+                };
+                let len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+                if len != 11 {
+                    continue;
+                }
+                if buffered.len() < offset + 18 + len + 16 {
+                    continue;
+                }
+                let Ok(fixed) = dec.decrypt(
+                    &nonce(1, 12),
+                    &buffered[offset + 18..offset + 18 + len + 16],
+                ) else {
+                    continue;
+                };
+                if fixed.len() != 11 || fixed[0] != 0 {
+                    continue;
+                }
+                let epoch = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                if now.abs_diff(epoch) > 30 {
+                    continue;
+                }
+                let var_len = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
+                found = Some((index, dec, offset + 18 + len + 16, {
+                    let mut v = Vec::new();
+                    v.extend_from_slice(&(var_len as u16).to_be_bytes());
+                    v
+                }));
+                break 'outer;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+        if buffered.len() > 16 * 8 + 18 + 27 + 4096 {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => buffered.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let (index, dec, mut consumed, var_len_bytes) =
+        found.ok_or_else(|| msg("shadowsocks 2022: bad request header (bad password)"))?;
+    let var_len = u16::from_be_bytes([var_len_bytes[0], var_len_bytes[1]]) as usize;
+    // Variable chunk (counter 2,3).
+    let need = consumed + 18 + var_len + 16;
+    while buffered.len() < need {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(msg("shadowsocks 2022: truncated variable header"));
+        }
+        buffered.extend_from_slice(&chunk[..n]);
+    }
+    let len_pt = dec.decrypt(&nonce(2, 12), &buffered[consumed..consumed + 18])?;
+    let vlen = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+    if vlen != var_len {
+        return Err(msg("shadowsocks 2022: variable header length mismatch"));
+    }
+    let variable = dec.decrypt(
+        &nonce(3, 12),
+        &buffered[consumed + 18..consumed + 18 + var_len + 16],
+    )?;
+    consumed += 18 + var_len + 16;
+    let (dst, used) = common::parse_socksaddr(&variable)?;
+    // variable: socksaddr + padding_len u16 + padding.
+    if variable.len() < used + 2 {
+        return Err(msg("shadowsocks 2022: short variable header"));
+    }
+    let padding_len = u16::from_be_bytes([variable[used], variable[used + 1]]) as usize;
+    if used + 2 + padding_len > variable.len() {
+        return Err(msg("shadowsocks 2022: bad padding length"));
+    }
+    let leftover_cipher = buffered[consumed..].to_vec();
+
+    // Response: salt + fixed(type1, ts, request salt, varlen=0)
+    // + variable(empty) chunks, then app data.
+    let (_, psk_list, _) = ss2022_psk_list(method, &passwords[index])?;
+    let last_psk = psk_list.last().unwrap().clone();
+    let resp_salt = random_bytes(key_len);
+    let enc = ss2022_cipher(method, &ss2022_session_key(&last_psk, &resp_salt, key_len));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut fixed = vec![1u8];
+    fixed.extend_from_slice(&now.to_be_bytes());
+    fixed.extend_from_slice(&salt);
+    fixed.extend_from_slice(&0u16.to_be_bytes());
+    let mut counter = 0u64;
+    let mut response = resp_salt.clone();
+    response.extend_from_slice(&ss_chunk_encrypt(&enc, &mut counter, &fixed));
+    response.extend_from_slice(&ss_chunk_encrypt(&enc, &mut counter, &[]));
+    stream.write_all(&response).await?;
+
+    let stream = prepend(leftover_cipher, stream);
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    tokio::spawn(async move {
+        let mut rcounter = 4u64;
+        loop {
+            let Ok(body) = ss_chunk_decrypt(&mut rd, &dec, &mut rcounter).await else {
+                break;
+            };
+            if app_wr.write_all(&body).await.is_err() {
+                break;
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let mut buf = [0u8; 0x3FFF];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let frame = ss_chunk_encrypt(&enc, &mut counter, &buf[..n]);
+                    if wr.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    Ok((Box::pin(app), dst, index))
+}

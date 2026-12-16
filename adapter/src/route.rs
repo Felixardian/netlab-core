@@ -11,6 +11,48 @@ pub enum RouteDecision {
     HijackDns,
 }
 
+/// A matched sniff rule action (route/route.go actionSniff):
+/// the inbound peeks the stream, fills protocol/domain metadata,
+/// then re-walks rules after `rule_index`.
+#[derive(Debug, Clone)]
+pub struct SniffRequest {
+    pub rule_index: usize,
+    pub sniffers: Vec<String>,
+    pub timeout: std::time::Duration,
+}
+
+/// Result of walking route rules: either a terminal decision
+/// (with any route-options override collected on the way), or a
+/// pending sniff action.
+#[derive(Debug, Clone)]
+pub struct RoutePlan {
+    pub decision: Option<RouteDecision>,
+    pub override_address: Option<String>,
+    pub override_port: u16,
+    pub sniff: Option<SniffRequest>,
+}
+
+impl RoutePlan {
+    pub fn terminal(decision: RouteDecision) -> Self {
+        Self {
+            decision: Some(decision),
+            override_address: None,
+            override_port: 0,
+            sniff: None,
+        }
+    }
+    /// Apply collected override to a target (route-options /
+    /// route action override_address/override_port).
+    pub fn apply_override(&self, target: &mut common::Target) {
+        if let Some(address) = &self.override_address {
+            target.host = address.clone();
+        }
+        if self.override_port != 0 {
+            target.port = self.override_port;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NatBehavior {
     #[default]

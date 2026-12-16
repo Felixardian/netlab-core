@@ -1224,7 +1224,7 @@ impl Engine {
             .inbounds
             .iter()
             .find_map(|inbound| match &inbound.kind {
-                option::InboundKind::Mixed { listen_port, .. } => Some(*listen_port),
+                option::InboundKind::Mixed { listen, .. } => Some(listen.listen_port),
                 _ => None,
             })
             .unwrap_or(0)
@@ -1448,7 +1448,9 @@ impl Engine {
                     }
                 };
                 let proxy = match rule.action() {
-                    option::RuleAction::Route { outbound } => outbound.clone(),
+                    option::RuleAction::Route { outbound, .. } => outbound.clone(),
+                    option::RuleAction::RouteOptions { .. } => "route-options".into(),
+                    option::RuleAction::Sniff { .. } => "sniff".into(),
                     option::RuleAction::Reject => "reject".into(),
                     option::RuleAction::HijackDns => "hijack-dns".into(),
                 };

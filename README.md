@@ -53,7 +53,25 @@ Dependencies: tokio (async runtime), serde/serde_json (config), thiserror.
 
 ## Status
 
-Implemented so far: mixed inbound (SOCKS5 + HTTP CONNECT), tun inbound
+Implemented so far: server inbounds mixed/socks (4/4a/5)/http
+(1.1 + h2/h3 CONNECT)/direct (override, tcp+udp)/shadowsocks
+(classic AEAD + 2022 + none, tcp+udp, multi-user)/vless (vision,
+udp plain/packetaddr/xudp)/vmess (AEAD + legacy alterId)/trojan
+(fallback + fallback_for_alpn)/anytls (padding scheme, UoT)/
+shadowtls v2 (handshake relay + HMAC auth, detour injection;
+v1/v3 servers error explicitly)/naive (h2+h3)/hysteria2 (h3 auth,
+masquerade string form, salamander obfs, udp datagrams)/tuic
+(exporter-token auth, udp datagram + uni-stream), inbound detour
+injection with loop detection, route sniff action (TLS SNI/HTTP
+Host/SSH/DNS stream; QUIC/STUN/DTLS/NTP packet) feeding domain
+conditions, route-options override; redirect/tproxy/cloudflared/
+tailcat/ebpf/hysteria-v1/snell inbounds are modeled and error at
+startup listing all of them. DNS: udp/tcp/tls/https/quic (DoQ)/
+h3 (DoH3)/local/hosts/fakeip/group servers (dhcp/mdns/endpoint-
+bound error explicitly), route/evaluate/respond/route-options/
+reject/predefined actions, reverse_mapping, optimistic +
+disable_expire cache, client_subnet EDNS ECS, EDNS OPT echo and
+TC-bit TCP retry. Plus tun inbound
 (host packet channel + smoltcp userspace stack, TCP flows routed to
 outbounds, DNS hijack; host-owned platform fields such as auto_route
 are delivered to the host open_tun callback, kernel-unimplemented

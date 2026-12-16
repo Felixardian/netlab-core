@@ -47,6 +47,21 @@ impl Rule {
 pub enum RuleAction {
     Route {
         outbound: String,
+        override_address: Option<String>,
+        override_port: u16,
+    },
+    /// Non-terminal: set destination override, keep matching
+    /// (option/rule_action.go RouteOptionsActionOptions subset;
+    /// network_strategy/tls_fragment/spoof/udp_* error at parse).
+    RouteOptions {
+        override_address: Option<String>,
+        override_port: u16,
+    },
+    /// Non-terminal: sniff protocol/domain, keep matching
+    /// (option/rule_action.go RouteActionSniff; common/sniff).
+    Sniff {
+        sniffers: Vec<String>,
+        timeout: Option<String>,
     },
     #[default]
     Reject,
@@ -136,6 +151,33 @@ pub(crate) fn parse_route(v: &Value) -> Result<Route, ConfigError> {
     Ok(route)
 }
 
+pub(crate) const ROUTE_ACTION_KEYS: &[&str] = &[
+    "action",
+    "outbound",
+    "override_address",
+    "override_port",
+    "network_strategy",
+    "fallback_delay",
+    "udp_disable_domain_unmapping",
+    "udp_connect",
+    "udp_timeout",
+    "tls_fragment",
+    "tls_fragment_fallback_delay",
+    "tls_spoof",
+    "tls_spoof_method",
+    "tls_record_fragment",
+    "method",
+    "no_drop",
+    "sniffer",
+    "timeout",
+    "server",
+    "strategy",
+    "disable_cache",
+    "disable_optimistic_cache",
+    "rewrite_ttl",
+    "client_subnet",
+];
+
 fn parse_action(
     obj: &serde_json::Map<String, Value>,
     nested: bool,
@@ -144,12 +186,87 @@ fn parse_action(
     if nested && action_name.is_some() {
         return Err(invalid("nested rule must not carry an action"));
     }
+    // RawRouteOptionsActionOptions fields beyond override_* are
+    // not ported; setting them errors explicitly, all listed.
+    let unimpl: Vec<&str> = [
+        "network_strategy",
+        "fallback_delay",
+        "udp_disable_domain_unmapping",
+        "udp_connect",
+        "udp_timeout",
+        "tls_fragment",
+        "tls_fragment_fallback_delay",
+        "tls_spoof",
+        "tls_spoof_method",
+        "tls_record_fragment",
+    ]
+    .into_iter()
+    .filter(|k| {
+        obj.get(*k).is_some_and(|v| {
+            !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new())
+        })
+    })
+    .collect();
+    if !unimpl.is_empty() {
+        return Err(invalid(format!(
+            "route rule action: unimplemented fields: {}",
+            unimpl.join(", ")
+        )));
+    }
     match action_name.as_deref() {
         None | Some("route") => Ok(RuleAction::Route {
             outbound: get_str(obj, "outbound")
                 .ok_or_else(|| invalid("route rule missing outbound"))?,
+            override_address: get_str(obj, "override_address").filter(|s| !s.is_empty()),
+            override_port: get_u16(obj, "override_port").unwrap_or(0),
         }),
-        Some("reject") => Ok(RuleAction::Reject),
+        Some("route-options") => {
+            let override_address = get_str(obj, "override_address").filter(|s| !s.is_empty());
+            let override_port = get_u16(obj, "override_port").unwrap_or(0);
+            if override_address.is_none() && override_port == 0 {
+                return Err(invalid("empty route option action"));
+            }
+            Ok(RuleAction::RouteOptions {
+                override_address,
+                override_port,
+            })
+        }
+        Some("sniff") => {
+            let sniffers = get_str_list(obj, "sniffer");
+            for sniffer in &sniffers {
+                if !matches!(
+                    sniffer.as_str(),
+                    "tls"
+                        | "http"
+                        | "quic"
+                        | "dns"
+                        | "stun"
+                        | "bittorrent"
+                        | "dtls"
+                        | "ssh"
+                        | "rdp"
+                        | "ntp"
+                ) {
+                    return Err(invalid(format!("unknown sniffer: {sniffer}")));
+                }
+            }
+            let timeout = get_str(obj, "timeout");
+            if let Some(v) = &timeout {
+                if parse_duration(v).is_none() {
+                    return Err(invalid(format!("sniff action: invalid timeout: {v}")));
+                }
+            }
+            Ok(RuleAction::Sniff { sniffers, timeout })
+        }
+        Some("reject") => {
+            let method = get_str(obj, "method").unwrap_or_default();
+            if !matches!(method.as_str(), "" | "default") {
+                return Err(invalid(format!(
+                    "route reject method {method} unimplemented"
+                )));
+            }
+            Ok(RuleAction::Reject)
+        }
         Some("hijack-dns") => Ok(RuleAction::HijackDns),
         Some(other) => Err(invalid(format!("unimplemented route rule action: {other}"))),
     }
@@ -170,6 +287,28 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
                     "domain_match_strategy",
                     "action",
                     "outbound",
+                    "override_address",
+                    "override_port",
+                    "network_strategy",
+                    "fallback_delay",
+                    "udp_disable_domain_unmapping",
+                    "udp_connect",
+                    "udp_timeout",
+                    "tls_fragment",
+                    "tls_fragment_fallback_delay",
+                    "tls_spoof",
+                    "tls_spoof_method",
+                    "tls_record_fragment",
+                    "method",
+                    "no_drop",
+                    "sniffer",
+                    "timeout",
+                    "server",
+                    "strategy",
+                    "disable_cache",
+                    "disable_optimistic_cache",
+                    "rewrite_ttl",
+                    "client_subnet",
                 ],
                 "logical route rule",
             )?;
@@ -199,19 +338,28 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
         }
         "default" => {
             let mut allowed: Vec<&str> = ROUTE_CONDITION_KEYS.to_vec();
-            allowed.extend(["type", "action", "outbound"]);
+            allowed.extend(["type"]);
+            allowed.extend_from_slice(ROUTE_ACTION_KEYS);
             check_keys(obj, &allowed, "route rule")?;
             let conditions = parse_conditions(obj, "route rule")?;
-            if conditions.is_empty() && !nested {
+            let action = if nested {
+                RuleAction::Reject
+            } else {
+                parse_action(obj, nested)?
+            };
+            // Official DefaultRule.IsValid compares the whole
+            // rule incl. action: action-only rules (sniff,
+            // route-options) are valid.
+            if conditions.is_empty()
+                && !nested
+                && action == RuleAction::Reject
+                && get_str(obj, "action").is_none()
+            {
                 return Err(invalid("empty route rule"));
             }
             Ok(Rule::Default {
                 conditions: Box::new(conditions),
-                action: if nested {
-                    RuleAction::Reject
-                } else {
-                    parse_action(obj, nested)?
-                },
+                action,
             })
         }
         other => Err(invalid(format!("unknown rule type: {other}"))),

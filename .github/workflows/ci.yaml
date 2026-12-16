@@ -50,6 +50,10 @@ jobs:
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: cargo test -p sing-box-box --test protocol6 -- --ignored
+      - name: Real UDP server inbound (hy2/tuic/naive-h3) + DoQ/DoH3 test
+        env:
+          SINGBOX_RUST_UDP_TESTS: "1"
+        run: cargo test -p sing-box-box --test inbound -- --ignored
       - name: Real UDP hysteria v1 / naive quic test
         env:
           SINGBOX_RUST_UDP_TESTS: "1"

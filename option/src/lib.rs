@@ -284,6 +284,45 @@ pub struct XHttpOptions {
     pub user_agent: String,
 }
 
+impl Transport {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Transport::WebSocket { .. } => "ws",
+            Transport::Http { .. } => "http",
+            Transport::Quic => "quic",
+            Transport::Grpc { .. } => "grpc",
+            Transport::HttpUpgrade { .. } => "httpupgrade",
+            Transport::XHttp(_) => "xhttp",
+        }
+    }
+}
+
+/// DialerOptions keys (option/outbound.go).
+pub(crate) const DIALER_KEYS: &[&str] = &[
+    "detour",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "bind_address_no_port",
+    "protect_path",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "disable_tcp_keep_alive",
+    "tcp_keep_alive",
+    "tcp_keep_alive_interval",
+    "udp_fragment",
+    "domain_resolver",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+    "fallback_delay",
+    "domain_strategy",
+];
+
 pub fn parse(input: &str) -> Result<Options, ConfigError> {
     // SBR libbox expandModuleConfig (experimental/libbox/
     // ui_modules.go): enabled modules expand into the profile
