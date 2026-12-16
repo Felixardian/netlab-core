@@ -57,7 +57,7 @@ jobs:
       - name: JNI layer type-check (host, no NDK)
         env:
           RUSTFLAGS: "--cfg sbffi_jni_check"
-        run: cargo check -p sing-box-ffi
+        run: cargo check -p sing-box-ffi -j2
   android-check:
     runs-on: ubuntu-latest
     steps:
