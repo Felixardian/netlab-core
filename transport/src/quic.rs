@@ -88,14 +88,6 @@ impl PacketConnSocket {
         });
         tokio::spawn(async move {
             while let Ok((src, data)) = packet.recv_from().await {
-                if std::env::var_os("SB_DEBUG_QUIC_DETOUR").is_some() {
-                    eprintln!(
-                        "detour quic recv {} <- {}:{}",
-                        data.len(),
-                        src.host,
-                        src.port
-                    );
-                }
                 let Ok(ip) = src.host.parse::<std::net::IpAddr>() else {
                     continue;
                 };
