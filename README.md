@@ -28,19 +28,19 @@ common ← option/adapter ← transport ← proto/endpoint/engine ← box;
 the engine/provider ↔ proto construction cycle is broken through the
 adapter traits.
 
-- `crates/common` — shared primitives (addr, error, stream, log).
-- `crates/option` — JSON config parsing + strict validation, split by
+- `common` — shared primitives (addr, error, stream, log).
+- `option` — JSON config parsing + strict validation, split by
   inbound/outbound/endpoint/route/dns/provider (reference: `option/`).
-- `crates/adapter` — traits between layers (context, inbound, outbound,
+- `adapter` — traits between layers (context, inbound, outbound,
   endpoint, route, dns, provider).
-- `crates/transport` — TLS, QUIC socket helpers, stream transports
+- `transport` — TLS, QUIC socket helpers, stream transports
   (WebSocket etc.), userspace IP stack device; reality placeholder.
-- `crates/proto` — inbound (mixed, tun) and outbound protocol
+- `proto` — inbound (mixed, tun) and outbound protocol
   implementations plus groups (reference: `protocol/`).
-- `crates/endpoint` — WireGuard endpoint (reference: `protocol/wireguard/`).
-- `crates/engine` — route evaluation, DNS layer, providers, UDP NAT
+- `endpoint` — WireGuard endpoint (reference: `protocol/wireguard/`).
+- `engine` — route evaluation, DNS layer, providers, UDP NAT
   sessions, urltest health checks; srs placeholder.
-- `crates/box` — instance assembly, lifecycle, MitM placeholder, CLI
+- `box` — instance assembly, lifecycle, MitM placeholder, CLI
   (`check <config>`), integration tests.
 
 Dependencies: tokio (async runtime), serde/serde_json (config), thiserror.
