@@ -177,10 +177,10 @@ impl Engine {
         group: &str,
         state: &Arc<UrlTestState>,
     ) -> Result<HashMap<String, u16>, CoreError> {
-        let members = match self.kind_of(group) {
-            Some(OutboundKind::UrlTest { outbounds, .. }) => outbounds.clone(),
-            _ => return Err(msg(format!("{group} is not a urltest group"))),
-        };
+        if !matches!(self.kind_clone(group), Some(OutboundKind::UrlTest { .. })) {
+            return Err(msg(format!("{group} is not a urltest group")));
+        }
+        let members = self.group_members(group);
         // Concurrent probes, batch concurrency 10 (urlTestOutbounds).
         let mut results: HashMap<String, Option<u16>> = HashMap::new();
         for chunk in members.chunks(10) {
@@ -243,6 +243,16 @@ impl Engine {
     /// common/urltest.URLTest: dial probe host through the member, HEAD
     /// request, any response counts, delay in ms, 15s timeout.
     async fn probe(self: &Arc<Self>, member: &str, url: &str) -> Result<u16, CoreError> {
+        self.probe_timeout(member, url, Duration::from_secs(15))
+            .await
+    }
+
+    pub(crate) async fn probe_timeout(
+        self: &Arc<Self>,
+        member: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<u16, CoreError> {
         let (scheme, rest) = url
             .split_once("://")
             .ok_or_else(|| msg(format!("invalid urltest url: {url}")))?;
@@ -300,7 +310,7 @@ impl Engine {
             }
             Ok::<(), CoreError>(())
         };
-        tokio::time::timeout(Duration::from_secs(15), probe)
+        tokio::time::timeout(timeout, probe)
             .await
             .map_err(|_| msg("urltest probe timeout"))??;
         Ok(start.elapsed().as_millis().min(u16::MAX as u128) as u16)
@@ -318,9 +328,9 @@ impl Engine {
     pub fn restore_selections(&self, selections: HashMap<String, String>) -> Result<(), CoreError> {
         let mut problems = Vec::new();
         for (group, member) in &selections {
-            match self.kind_of(group) {
-                Some(OutboundKind::Selector { outbounds, .. }) => {
-                    if !outbounds.contains(member) {
+            match self.kind_clone(group) {
+                Some(OutboundKind::Selector { .. }) => {
+                    if !self.group_members(group).contains(member) {
                         problems.push(format!("{member} is not a member of {group}"));
                     }
                 }

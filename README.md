@@ -31,6 +31,11 @@ Dependencies: tokio (async runtime), serde/serde_json (config), thiserror.
 
 ## Status
 
-End-to-end slice: mixed inbound (SOCKS5 + HTTP CONNECT) → route rules →
-selector/urltest/loadbalance groups → direct / socks5 outbound → real
-connection. Everything else reports unimplemented.
+Implemented so far: mixed inbound (SOCKS5 + HTTP CONNECT), route rules,
+selector/urltest (health checks)/loadbalance groups, DNS layer,
+direct/block/pass/socks/shadowsocks (incl. 2022-blake3)/vless/vmess/
+trojan/anytls/shadowtls (v1-v3)/hysteria2/tuic outbounds, and SBR
+providers (local/remote/inline injection into groups, subscription
+parsing for sing-box JSON and share links, refresh with failure
+retention, health checks). Everything else reports unimplemented
+explicitly; deviations are stated in module docs.

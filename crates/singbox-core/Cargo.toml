@@ -30,6 +30,7 @@ blake2 = { workspace = true }
 bytes = { workspace = true }
 ring = { workspace = true }
 rustls-webpki = { workspace = true }
+regex = { workspace = true }
 
 [dev-dependencies]
 rcgen = "0.13"

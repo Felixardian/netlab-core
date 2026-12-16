@@ -10,19 +10,21 @@
 //!   outbound): `route/route.go`, `route/rule/`.
 //! - Block outbound rejects dialing: `protocol/block/outbound.go`.
 //!
-//! DNS layer: see `dns.rs`. Deviations (explicit, until ported): no UDP
-//! data plane, loadbalance is round-robin only.
+//! DNS layer: see `dns.rs`. Provider injection (SBR extension): see
+//! `provider.rs`. Deviations (explicit, until ported): no UDP data
+//! plane, loadbalance is round-robin only.
 
 pub mod anytls;
 pub mod dns;
 pub mod protocol;
+pub mod provider;
 pub mod quic;
 pub mod shadowtls;
 pub mod urltest;
 pub mod vmess;
 
 use singbox_config::{parse_cidr, InboundKind, Options, OutboundKind, Rule, RuleAction};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,12 +58,18 @@ pub struct Target {
 
 pub struct Engine {
     pub(crate) options: Options,
-    selections: Mutex<HashMap<String, String>>,
+    pub(crate) selections: Mutex<HashMap<String, String>>,
     pub(crate) urltest: HashMap<String, Arc<urltest::UrlTestState>>,
     rr: AtomicUsize,
     pub(crate) dns_state: dns::DnsState,
     anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
     pub(crate) quic_clients: Mutex<HashMap<String, Arc<quic::QuicCache>>>,
+    /// Provider-injected nodes by full tag (`<provider>/<node>`).
+    pub(crate) dynamic: Mutex<HashMap<String, singbox_config::Outbound>>,
+    pub(crate) providers_state: Mutex<HashMap<String, provider::ProviderState>>,
+    pub(crate) providers_updating: Mutex<HashSet<String>>,
+    pub(crate) providers_started: std::sync::atomic::AtomicBool,
+    pub(crate) provider_load_error: Mutex<Option<String>>,
 }
 
 pub enum RouteDecision {
@@ -73,7 +81,7 @@ pub enum RouteDecision {
 impl Engine {
     pub fn new(options: Options) -> Arc<Self> {
         let urltest = Self::build_urltest_states(&options);
-        Arc::new(Self {
+        let engine = Arc::new(Self {
             options,
             selections: Mutex::new(HashMap::new()),
             urltest,
@@ -81,19 +89,22 @@ impl Engine {
             dns_state: dns::DnsState::new(),
             anytls_clients: Mutex::new(HashMap::new()),
             quic_clients: Mutex::new(HashMap::new()),
-        })
+            dynamic: Mutex::new(HashMap::new()),
+            providers_state: Mutex::new(HashMap::new()),
+            providers_updating: Mutex::new(HashSet::new()),
+            providers_started: std::sync::atomic::AtomicBool::new(false),
+            provider_load_error: Mutex::new(None),
+        });
+        // Inline providers hold their nodes from construction
+        // (provider/local/lcoal.go NewProviderInline UpdateNodes).
+        engine.load_inline_providers();
+        engine
     }
 
     pub fn select(&self, group: &str, member: &str) -> Result<(), CoreError> {
-        let outbound = self
-            .options
-            .outbounds
-            .iter()
-            .find(|o| o.tag == group)
-            .ok_or_else(|| msg(format!("unknown outbound: {group}")))?;
-        match &outbound.kind {
-            OutboundKind::Selector { outbounds, .. } => {
-                if !outbounds.iter().any(|m| m == member) {
+        match self.kind_clone(group) {
+            Some(OutboundKind::Selector { .. }) => {
+                if !self.group_members(group).iter().any(|m| m == member) {
                     return Err(msg(format!("{member} is not a member of {group}")));
                 }
                 self.selections
@@ -102,7 +113,8 @@ impl Engine {
                     .insert(group.to_string(), member.to_string());
                 Ok(())
             }
-            _ => Err(msg(format!("{group} is not a selector"))),
+            Some(_) => Err(msg(format!("{group} is not a selector"))),
+            None => Err(msg(format!("unknown outbound: {group}"))),
         }
     }
 
@@ -110,33 +122,34 @@ impl Engine {
         if depth > 16 {
             return Err(msg("outbound group nesting too deep (cycle?)"));
         }
-        let outbound = self
-            .options
-            .outbounds
-            .iter()
-            .find(|o| o.tag == tag)
+        let kind = self
+            .kind_clone(tag)
             .ok_or_else(|| msg(format!("unknown outbound: {tag}")))?;
-        match &outbound.kind {
-            OutboundKind::Selector {
-                outbounds, default, ..
-            } => {
+        match &kind {
+            OutboundKind::Selector { default, .. } => {
+                // selector.go outboundSelect: explicit selection, then
+                // default, then first member (Compatible if empty).
+                let members = self.group_members(tag);
                 let picked = self
                     .selections
                     .lock()
                     .unwrap()
                     .get(tag)
                     .cloned()
-                    .or_else(|| default.clone())
-                    .unwrap_or_else(|| outbounds[0].clone());
+                    .filter(|m| members.contains(m))
+                    .or_else(|| default.clone().filter(|d| members.contains(d)))
+                    .unwrap_or_else(|| members[0].clone());
                 self.resolve_group(&picked, depth + 1)
             }
-            OutboundKind::UrlTest { outbounds, .. } => {
-                let picked = self.urltest_pick(tag, outbounds);
+            OutboundKind::UrlTest { .. } => {
+                let members = self.group_members(tag);
+                let picked = self.urltest_pick(tag, &members);
                 self.resolve_group(&picked, depth + 1)
             }
-            OutboundKind::LoadBalance { outbounds, .. } => {
-                let i = self.rr.fetch_add(1, Ordering::Relaxed) % outbounds.len();
-                self.resolve_group(&outbounds[i], depth + 1)
+            OutboundKind::LoadBalance { .. } => {
+                let members = self.group_members(tag);
+                let i = self.rr.fetch_add(1, Ordering::Relaxed) % members.len();
+                self.resolve_group(&members[i], depth + 1)
             }
             _ => Ok(tag.to_string()),
         }
@@ -155,7 +168,7 @@ impl Engine {
                 RuleAction::Route { outbound } => {
                     let leaf = self.resolve_group(outbound, 0)?;
                     // SBR `pass` extension: continue to next rule.
-                    if matches!(self.kind_of(&leaf), Some(OutboundKind::Pass)) {
+                    if matches!(self.kind_clone(&leaf), Some(OutboundKind::Pass)) {
                         continue;
                     }
                     return Ok(RouteDecision::Outbound(leaf));
@@ -172,12 +185,22 @@ impl Engine {
         Ok(RouteDecision::Outbound(self.resolve_group(&final_tag, 0)?))
     }
 
-    pub(crate) fn kind_of(&self, tag: &str) -> Option<&OutboundKind> {
-        self.options
-            .outbounds
-            .iter()
-            .find(|o| o.tag == tag)
-            .map(|o| &o.kind)
+    /// Outbound kind by tag: static config, provider-injected nodes,
+    /// then the implicit Compatible direct fallback.
+    pub(crate) fn kind_clone(&self, tag: &str) -> Option<OutboundKind> {
+        if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
+            return Some(outbound.kind.clone());
+        }
+        if let Some(outbound) = self.dynamic.lock().unwrap().get(tag) {
+            return Some(outbound.kind.clone());
+        }
+        if tag == "Compatible" && !self.options.providers.is_empty() {
+            return Some(OutboundKind::Direct {
+                detour: None,
+                domain_resolver: None,
+            });
+        }
+        None
     }
 
     /// Dial `target` through the routed outbound. `via` forces a leaf tag
@@ -214,7 +237,7 @@ impl Engine {
         if depth > 16 {
             return Err(msg("detour chain too deep (cycle?)"));
         }
-        match self.kind_of(tag).cloned() {
+        match self.kind_clone(tag) {
             Some(OutboundKind::Direct {
                 detour,
                 domain_resolver,
@@ -593,6 +616,7 @@ impl Engine {
     pub async fn start_inbounds(
         self: &Arc<Self>,
     ) -> Result<HashMap<String, SocketAddr>, CoreError> {
+        self.start_providers().await?;
         self.urltest_touch();
         let mut addrs = HashMap::new();
         for inbound in &self.options.inbounds {

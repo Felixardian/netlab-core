@@ -32,3 +32,4 @@ blake2 = "0.10"
 bytes = "1"
 ring = "0.17"
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+regex = "1"

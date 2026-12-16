@@ -29,6 +29,11 @@
 //! - Outbound TLS fields: `option/tls.go` (`OutboundTLSOptions`);
 //!   transport fields: `option/v2ray_transport.go`; multiplex:
 //!   `option/multiplex.go`.
+//! - Providers (SBR/reF1nd extension, Felixardian/sing-box branch SBR):
+//!   `option/provider.go` (local/remote/inline, health_check, overrides),
+//!   `option/group.go` `GroupCommonOption` (providers/exclude/include/
+//!   use_all_providers), `constant/provider.go` type names,
+//!   `provider/parser/{parser,sing_box,raw,link}.go` subscription formats.
 //! - Domain resolver: `option/outbound.go` (`DomainResolveOptions`,
 //!   string-or-object form), `option/route.go` (`default_domain_resolver`).
 //! - Strategy names: `option/types.go` (`DomainStrategy`); server type
@@ -79,8 +84,74 @@ const TOP_KEYS: &[&str] = &[
 pub struct Options {
     pub inbounds: Vec<Inbound>,
     pub outbounds: Vec<Outbound>,
+    pub providers: Vec<Provider>,
     pub route: Route,
     pub dns: DnsOptions,
+}
+
+/// SBR/reF1nd extension: `option/provider.go`.
+#[derive(Debug, Clone)]
+pub struct Provider {
+    pub tag: String,
+    pub kind: ProviderKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProviderKind {
+    Local {
+        path: String,
+        health_check: HealthCheck,
+        overrides: ProviderOverrides,
+    },
+    Remote {
+        url: String,
+        path: Option<String>,
+        initial_path: Option<String>,
+        user_agent: Option<String>,
+        update_interval: Option<String>,
+        exclude: Option<String>,
+        include: Option<String>,
+        health_check: HealthCheck,
+        overrides: ProviderOverrides,
+        download_detour: Option<String>,
+    },
+    Inline {
+        outbounds: Vec<Outbound>,
+        health_check: HealthCheck,
+    },
+}
+
+/// `option/provider.go` ProviderHealthCheckOptions. Defaults applied in
+/// core (adapter/provider/adapter.go NewAdapter: timeout 3s, interval
+/// 10m with 1m minimum).
+#[derive(Debug, Clone, Default)]
+pub struct HealthCheck {
+    pub enabled: bool,
+    pub url: Option<String>,
+    pub interval: Option<String>,
+    pub timeout: Option<String>,
+}
+
+/// Supported subset of override_dialer/override_tls/override_anytls
+/// (`option/provider.go`); other fields are explicit unimplemented errors.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderOverrides {
+    pub dialer_detour: Option<String>,
+    pub dialer_domain_resolver: Option<DomainResolver>,
+    pub tls_enabled: Option<bool>,
+    pub tls_disable_sni: Option<bool>,
+    pub tls_server_name: Option<String>,
+    pub tls_insecure: Option<bool>,
+    pub anytls_client_metadata: Option<String>,
+}
+
+/// `option/group.go` GroupCommonOption provider binding.
+#[derive(Debug, Clone, Default)]
+pub struct GroupProviders {
+    pub providers: Vec<String>,
+    pub exclude: Option<String>,
+    pub include: Option<String>,
+    pub use_all_providers: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -264,6 +335,7 @@ pub enum OutboundKind {
         outbounds: Vec<String>,
         default: Option<String>,
         interrupt_exist_connections: bool,
+        group: GroupProviders,
     },
     UrlTest {
         outbounds: Vec<String>,
@@ -272,6 +344,7 @@ pub enum OutboundKind {
         tolerance: Option<u16>,
         idle_timeout: Option<String>,
         interrupt_exist_connections: bool,
+        group: GroupProviders,
     },
     Shadowsocks {
         server: String,
@@ -370,6 +443,7 @@ pub enum OutboundKind {
     LoadBalance {
         outbounds: Vec<String>,
         strategy: Option<String>,
+        group: GroupProviders,
     },
 }
 
@@ -422,7 +496,6 @@ pub fn parse(input: &str) -> Result<Options, ConfigError> {
         "http_clients",
         "network_namespaces",
         "endpoints",
-        "providers",
         "services",
         "experimental",
     ] {
@@ -449,6 +522,17 @@ pub fn parse(input: &str) -> Result<Options, ConfigError> {
         {
             match parse_outbound(item, i) {
                 Ok(v) => options.outbounds.push(v),
+                Err(e) => problems.push(e.to_string()),
+            }
+        }
+    }
+    if let Some(providers) = obj.get("providers") {
+        for (i, item) in as_array(providers, "providers", &mut problems)
+            .into_iter()
+            .enumerate()
+        {
+            match parse_provider(item, i) {
+                Ok(v) => options.providers.push(v),
                 Err(e) => problems.push(e.to_string()),
             }
         }
@@ -575,9 +659,24 @@ fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigError> {
 }
 
 fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
+    parse_outbound_tagged(v, index, true)
+}
+
+/// Provider nodes keep an empty tag when unset: the provider adapter
+/// names them `<provider>/<index>` (adapter/provider/adapter.go
+/// resolveOutboundTags), unlike top-level outbounds.
+fn parse_outbound_tagged(
+    v: &Value,
+    index: usize,
+    default_tag: bool,
+) -> Result<Outbound, ConfigError> {
     let obj = obj_of(v, "outbound")?;
     let ty = get_str(obj, "type").ok_or_else(|| invalid("outbound missing type"))?;
-    let tag = tag_of(obj, index);
+    let tag = if default_tag {
+        tag_of(obj, index)
+    } else {
+        get_str(obj, "tag").unwrap_or_default()
+    };
     let kind = match ty.as_str() {
         "direct" => {
             check_keys(
@@ -1114,6 +1213,10 @@ fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
                     "type",
                     "tag",
                     "outbounds",
+                    "providers",
+                    "exclude",
+                    "include",
+                    "use_all_providers",
                     "default",
                     "interrupt_exist_connections",
                 ],
@@ -1121,8 +1224,9 @@ fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
             )?;
             OutboundKind::Selector {
                 outbounds: get_str_list(obj, "outbounds"),
-                default: get_str(obj, "default"),
+                default: get_str(obj, "default").filter(|d| !d.is_empty()),
                 interrupt_exist_connections: get_bool(obj, "interrupt_exist_connections"),
+                group: parse_group_providers(obj, "selector outbound")?,
             }
         }
         "urltest" => {
@@ -1132,14 +1236,29 @@ fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
                     "type",
                     "tag",
                     "outbounds",
+                    "providers",
+                    "exclude",
+                    "include",
+                    "use_all_providers",
                     "url",
                     "interval",
                     "tolerance",
                     "idle_timeout",
                     "interrupt_exist_connections",
+                    "fallback",
                 ],
                 "urltest outbound",
             )?;
+            if obj
+                .get("fallback")
+                .and_then(|f| f.get("enabled"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Err(invalid(
+                    "urltest outbound: fallback (SBR extension) unimplemented",
+                ));
+            }
             OutboundKind::UrlTest {
                 outbounds: get_str_list(obj, "outbounds"),
                 url: get_str(obj, "url"),
@@ -1147,17 +1266,46 @@ fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
                 tolerance: get_u16(obj, "tolerance"),
                 idle_timeout: get_str(obj, "idle_timeout"),
                 interrupt_exist_connections: get_bool(obj, "interrupt_exist_connections"),
+                group: parse_group_providers(obj, "urltest outbound")?,
             }
         }
         "loadbalance" => {
             check_keys(
                 obj,
-                &["type", "tag", "outbounds", "strategy"],
+                &[
+                    "type",
+                    "tag",
+                    "outbounds",
+                    "providers",
+                    "exclude",
+                    "include",
+                    "use_all_providers",
+                    "url",
+                    "interval",
+                    "idle_timeout",
+                    "ttl",
+                    "strategy",
+                ],
                 "loadbalance outbound",
             )?;
+            // option/group.go LoadBalanceOutboundOptions health-check
+            // fields are not ported (round-robin only, see core docs).
+            let mut bad = Vec::new();
+            for k in ["url", "interval", "idle_timeout", "ttl"] {
+                if get_str(obj, k).is_some_and(|v| !v.is_empty()) {
+                    bad.push(k);
+                }
+            }
+            if !bad.is_empty() {
+                return Err(invalid(format!(
+                    "loadbalance outbound: unimplemented fields: {}",
+                    bad.join(", ")
+                )));
+            }
             OutboundKind::LoadBalance {
                 outbounds: get_str_list(obj, "outbounds"),
                 strategy: get_str(obj, "strategy"),
+                group: parse_group_providers(obj, "loadbalance outbound")?,
             }
         }
         other => return Err(invalid(format!("unimplemented outbound type: {other}"))),
@@ -2027,6 +2175,998 @@ fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigError> {
     }
 }
 
+/// option/group.go GroupCommonOption.
+fn parse_group_providers(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<GroupProviders, ConfigError> {
+    let group = GroupProviders {
+        providers: get_str_list(obj, "providers"),
+        exclude: get_str(obj, "exclude").filter(|v| !v.is_empty()),
+        include: get_str(obj, "include").filter(|v| !v.is_empty()),
+        use_all_providers: get_bool(obj, "use_all_providers"),
+    };
+    for (name, pattern) in [("exclude", &group.exclude), ("include", &group.include)] {
+        if let Some(pattern) = pattern {
+            regex::Regex::new(pattern)
+                .map_err(|e| invalid(format!("{what}: invalid {name} regexp: {e}")))?;
+        }
+    }
+    Ok(group)
+}
+
+fn parse_health_check(obj: &Map<String, Value>, what: &str) -> Result<HealthCheck, ConfigError> {
+    let Some(hc) = obj.get("health_check") else {
+        return Ok(HealthCheck::default());
+    };
+    let hc = obj_of(hc, "health_check")?;
+    check_keys(
+        hc,
+        &["enabled", "url", "interval", "timeout"],
+        "health_check",
+    )?;
+    for field in ["interval", "timeout"] {
+        if let Some(v) = get_str(hc, field).filter(|v| !v.is_empty()) {
+            if parse_duration(&v).is_none() {
+                return Err(invalid(format!(
+                    "{what}: invalid health_check.{field}: {v}"
+                )));
+            }
+        }
+    }
+    Ok(HealthCheck {
+        enabled: get_bool(hc, "enabled"),
+        url: get_str(hc, "url").filter(|v| !v.is_empty()),
+        interval: get_str(hc, "interval").filter(|v| !v.is_empty()),
+        timeout: get_str(hc, "timeout").filter(|v| !v.is_empty()),
+    })
+}
+
+/// option/provider.go override_* subset. Fields that map onto dialer/TLS
+/// features this kernel has not ported are collected and reported.
+fn parse_provider_overrides(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<ProviderOverrides, ConfigError> {
+    let mut overrides = ProviderOverrides::default();
+    let mut bad: Vec<String> = Vec::new();
+    let nonempty = |v: &Value| !v.is_null() && v != &Value::Bool(false);
+    if let Some(d) = obj.get("override_dialer") {
+        let d = obj_of(d, "override_dialer")?;
+        check_keys(
+            d,
+            &[
+                "detour",
+                "bind_interface",
+                "inet4_bind_address",
+                "inet6_bind_address",
+                "protect_path",
+                "routing_mark",
+                "reuse_addr",
+                "connect_timeout",
+                "tcp_fast_open",
+                "tcp_multi_path",
+                "tcp_keep_alive",
+                "tcp_keep_alive_interval",
+                "udp_gso",
+                "udp_fragment",
+                "domain_resolver",
+                "network_strategy",
+                "network_type",
+                "fallback_network_type",
+                "fallback_delay",
+                "tcp_keep_alive_count",
+                "disable_tcp_keep_alive",
+                "domain_strategy",
+            ],
+            "override_dialer",
+        )?;
+        overrides.dialer_detour = get_str(d, "detour");
+        if let Some(r) = d.get("domain_resolver") {
+            overrides.dialer_domain_resolver = Some(parse_domain_resolver(r)?);
+        }
+        for (k, v) in d {
+            if !["detour", "domain_resolver"].contains(&k.as_str()) && nonempty(v) {
+                bad.push(format!("override_dialer.{k}"));
+            }
+        }
+    }
+    if let Some(t) = obj.get("override_tls") {
+        let t = obj_of(t, "override_tls")?;
+        check_keys(
+            t,
+            &[
+                "enabled",
+                "disable_sni",
+                "server_name",
+                "certificate_server_name",
+                "insecure",
+                "alpn",
+                "min_version",
+                "max_version",
+                "cipher_suites",
+                "curve_preferences",
+                "certificate",
+                "certificate_path",
+                "certificate_public_key_sha256",
+                "client_certificate",
+                "client_certificate_path",
+                "client_key",
+                "client_key_path",
+                "certificate_pin_sha256",
+                "fragment",
+                "fragment_fallback_delay",
+                "record_fragment",
+                "kernel_tx",
+                "kernel_rx",
+                "ech",
+                "utls",
+                "reality",
+            ],
+            "override_tls",
+        )?;
+        overrides.tls_enabled = t.get("enabled").and_then(Value::as_bool);
+        overrides.tls_disable_sni = t.get("disable_sni").and_then(Value::as_bool);
+        overrides.tls_server_name = get_str(t, "server_name");
+        overrides.tls_insecure = t.get("insecure").and_then(Value::as_bool);
+        for (k, v) in t {
+            if !["enabled", "disable_sni", "server_name", "insecure"].contains(&k.as_str())
+                && nonempty(v)
+            {
+                bad.push(format!("override_tls.{k}"));
+            }
+        }
+    }
+    if let Some(a) = obj.get("override_anytls") {
+        let a = obj_of(a, "override_anytls")?;
+        check_keys(a, &["client_metadata", "disable_reuse"], "override_anytls")?;
+        overrides.anytls_client_metadata = get_str(a, "client_metadata");
+        if a.get("disable_reuse").is_some_and(nonempty) {
+            bad.push("override_anytls.disable_reuse".into());
+        }
+    }
+    if let Some(e) = obj.get("override_endpoint") {
+        let e = obj_of(e, "override_endpoint")?;
+        check_keys(e, &["on_demand"], "override_endpoint")?;
+        if e.get("on_demand").is_some_and(nonempty) {
+            bad.push("override_endpoint.on_demand".into());
+        }
+    }
+    if bad.is_empty() {
+        Ok(overrides)
+    } else {
+        Err(invalid(format!(
+            "{what}: unimplemented fields: {}",
+            bad.join(", ")
+        )))
+    }
+}
+
+/// option/provider.go Provider{Local,Remote,Inline}Options;
+/// constant/provider.go type names. Unknown type mirrors
+/// option/provider.go UnmarshalJSONContext ("unknown provider type").
+fn parse_provider(v: &Value, index: usize) -> Result<Provider, ConfigError> {
+    let obj = obj_of(v, "provider")?;
+    let ty = get_str(obj, "type").ok_or_else(|| invalid("provider missing type"))?;
+    let tag = tag_of(obj, index);
+    let kind = match ty.as_str() {
+        "local" => {
+            check_keys(
+                obj,
+                &[
+                    "type",
+                    "tag",
+                    "path",
+                    "health_check",
+                    "override_dialer",
+                    "override_endpoint",
+                    "override_tls",
+                    "override_anytls",
+                ],
+                "local provider",
+            )?;
+            // provider/local/lcoal.go NewProviderLocal.
+            let path = get_str(obj, "path").filter(|p| !p.is_empty());
+            let path = path.ok_or_else(|| invalid("provider path is required"))?;
+            ProviderKind::Local {
+                path,
+                health_check: parse_health_check(obj, "local provider")?,
+                overrides: parse_provider_overrides(obj, "local provider")?,
+            }
+        }
+        "remote" => {
+            check_keys(
+                obj,
+                &[
+                    "type",
+                    "tag",
+                    "url",
+                    "path",
+                    "initial_path",
+                    "user_agent",
+                    "http_client",
+                    "update_interval",
+                    "exclude",
+                    "include",
+                    "health_check",
+                    "override_dialer",
+                    "override_endpoint",
+                    "override_tls",
+                    "override_anytls",
+                    "download_detour",
+                ],
+                "remote provider",
+            )?;
+            // provider/remote/remote.go NewProviderRemote.
+            let url = get_str(obj, "url").filter(|u| !u.is_empty());
+            let url = url.ok_or_else(|| invalid("provider URL is required"))?;
+            let path = get_str(obj, "path").filter(|p| !p.is_empty());
+            let initial_path = get_str(obj, "initial_path").filter(|p| !p.is_empty());
+            if path.is_some() && initial_path.is_some() {
+                return Err(invalid(
+                    "provider path and initial_path are mutually exclusive",
+                ));
+            }
+            let user_agent = get_str(obj, "user_agent").filter(|u| !u.is_empty());
+            let download_detour = get_str(obj, "download_detour").filter(|d| !d.is_empty());
+            let http_client_nonempty = obj.get("http_client").is_some_and(|v| {
+                v.as_str().is_some_and(|s| !s.is_empty())
+                    || v.as_object().is_some_and(|o| !o.is_empty())
+            });
+            if user_agent.is_some() && http_client_nonempty {
+                return Err(invalid(
+                    "user_agent conflicts with http_client: configure User-Agent via http_client.headers instead",
+                ));
+            }
+            if http_client_nonempty && download_detour.is_some() {
+                return Err(invalid(
+                    "http_client conflicts with deprecated download_detour field",
+                ));
+            }
+            if http_client_nonempty {
+                return Err(invalid(
+                    "remote provider: http_client unimplemented (use download_detour)",
+                ));
+            }
+            let update_interval = get_str(obj, "update_interval").filter(|v| !v.is_empty());
+            if let Some(interval) = &update_interval {
+                // Negative disables auto-update (normalizeUpdateInterval).
+                if parse_signed_duration(interval).is_none() {
+                    return Err(invalid(format!(
+                        "remote provider: invalid update_interval: {interval}"
+                    )));
+                }
+            }
+            let exclude = get_str(obj, "exclude").filter(|v| !v.is_empty());
+            let include = get_str(obj, "include").filter(|v| !v.is_empty());
+            for (name, pattern) in [("exclude", &exclude), ("include", &include)] {
+                if let Some(pattern) = pattern {
+                    regex::Regex::new(pattern).map_err(|e| {
+                        invalid(format!("remote provider: invalid {name} regexp: {e}"))
+                    })?;
+                }
+            }
+            ProviderKind::Remote {
+                url,
+                path,
+                initial_path,
+                user_agent,
+                update_interval,
+                exclude,
+                include,
+                health_check: parse_health_check(obj, "remote provider")?,
+                overrides: parse_provider_overrides(obj, "remote provider")?,
+                download_detour,
+            }
+        }
+        "inline" => {
+            check_keys(
+                obj,
+                &["type", "tag", "outbounds", "endpoints", "health_check"],
+                "inline provider",
+            )?;
+            if obj
+                .get("endpoints")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                return Err(invalid(
+                    "inline provider: endpoints unimplemented (no endpoint layer yet)",
+                ));
+            }
+            let mut outbounds = Vec::new();
+            if let Some(items) = obj.get("outbounds") {
+                let items = items
+                    .as_array()
+                    .ok_or_else(|| invalid("inline provider outbounds must be an array"))?;
+                for (i, item) in items.iter().enumerate() {
+                    outbounds.push(parse_outbound_tagged(item, i, false)?);
+                }
+            }
+            ProviderKind::Inline {
+                outbounds,
+                health_check: parse_health_check(obj, "inline provider")?,
+            }
+        }
+        other => return Err(invalid(format!("unknown provider type: {other}"))),
+    };
+    Ok(Provider { tag, kind })
+}
+
+/// Signed Go duration for update_interval ("-1s" disables auto-update).
+pub fn parse_signed_duration(s: &str) -> Option<std::time::Duration> {
+    // Magnitude only; sign handled by caller via the leading '-'.
+    parse_duration(s.trim().strip_prefix('-').unwrap_or(s.trim()))
+}
+
+/// Detour field of a leaf outbound, if it has one.
+pub fn outbound_detour(kind: &OutboundKind) -> Option<&str> {
+    match kind {
+        OutboundKind::Direct { detour, .. }
+        | OutboundKind::Socks { detour, .. }
+        | OutboundKind::Shadowsocks { detour, .. }
+        | OutboundKind::Vless { detour, .. }
+        | OutboundKind::Vmess { detour, .. }
+        | OutboundKind::Trojan { detour, .. }
+        | OutboundKind::AnyTls { detour, .. }
+        | OutboundKind::ShadowTls { detour, .. }
+        | OutboundKind::Hysteria2 { detour, .. }
+        | OutboundKind::Tuic { detour, .. } => detour.as_deref(),
+        _ => None,
+    }
+}
+
+fn set_outbound_detour(kind: &mut OutboundKind, value: Option<String>) {
+    match kind {
+        OutboundKind::Direct { detour, .. }
+        | OutboundKind::Socks { detour, .. }
+        | OutboundKind::Shadowsocks { detour, .. }
+        | OutboundKind::Vless { detour, .. }
+        | OutboundKind::Vmess { detour, .. }
+        | OutboundKind::Trojan { detour, .. }
+        | OutboundKind::AnyTls { detour, .. }
+        | OutboundKind::ShadowTls { detour, .. }
+        | OutboundKind::Hysteria2 { detour, .. }
+        | OutboundKind::Tuic { detour, .. } => *detour = value,
+        _ => {}
+    }
+}
+
+/// provider/parser/parser.go overrideOutbounds + overrideDialerOption +
+/// overrideTLSOption (supported subset): internal detours are prefixed
+/// with `<provider>/`, external detours are cleared, override detour
+/// only fills an empty one.
+pub fn apply_provider_overrides(
+    outbound: &mut Outbound,
+    provider_tag: &str,
+    node_tags: &[String],
+    overrides: &ProviderOverrides,
+) {
+    if let Some(detour) = outbound_detour(&outbound.kind).map(str::to_string) {
+        if node_tags.contains(&detour) {
+            set_outbound_detour(&mut outbound.kind, Some(format!("{provider_tag}/{detour}")));
+        } else if detour
+            .strip_prefix(&format!("{provider_tag}/"))
+            .is_none_or(|rest| !node_tags.iter().any(|t| t == rest))
+        {
+            set_outbound_detour(&mut outbound.kind, None);
+        }
+    }
+    if outbound_detour(&outbound.kind).is_none() {
+        if let Some(detour) = &overrides.dialer_detour {
+            set_outbound_detour(&mut outbound.kind, Some(detour.clone()));
+        }
+    }
+    if let Some(resolver) = &overrides.dialer_domain_resolver {
+        match &mut outbound.kind {
+            OutboundKind::Direct {
+                domain_resolver, ..
+            }
+            | OutboundKind::Socks {
+                domain_resolver, ..
+            }
+            | OutboundKind::Shadowsocks {
+                domain_resolver, ..
+            }
+            | OutboundKind::Vless {
+                domain_resolver, ..
+            }
+            | OutboundKind::Vmess {
+                domain_resolver, ..
+            }
+            | OutboundKind::Trojan {
+                domain_resolver, ..
+            }
+            | OutboundKind::AnyTls {
+                domain_resolver, ..
+            }
+            | OutboundKind::ShadowTls {
+                domain_resolver, ..
+            }
+            | OutboundKind::Hysteria2 {
+                domain_resolver, ..
+            }
+            | OutboundKind::Tuic {
+                domain_resolver, ..
+            } => *domain_resolver = Some(resolver.clone()),
+            _ => {}
+        }
+    }
+    let tls_slot = match &mut outbound.kind {
+        OutboundKind::Vless { tls, .. }
+        | OutboundKind::Vmess { tls, .. }
+        | OutboundKind::Trojan { tls, .. }
+        | OutboundKind::AnyTls { tls, .. }
+        | OutboundKind::ShadowTls { tls, .. }
+        | OutboundKind::Hysteria2 { tls, .. }
+        | OutboundKind::Tuic { tls, .. } => Some(tls),
+        _ => None,
+    };
+    if let Some(slot) = tls_slot {
+        if overrides.tls_enabled == Some(false) {
+            // overrideTLSOption: enabled=false clears the TLS block.
+            *slot = Some(TlsOptions::default());
+        } else if let Some(tls) = slot.as_mut() {
+            if let Some(v) = overrides.tls_disable_sni {
+                tls.disable_sni = v;
+            }
+            if let Some(v) = &overrides.tls_server_name {
+                tls.server_name = Some(v.clone());
+            }
+            if let Some(v) = overrides.tls_insecure {
+                tls.insecure = v;
+            }
+        }
+    }
+    if let OutboundKind::AnyTls {
+        client_metadata, ..
+    } = &mut outbound.kind
+    {
+        if let Some(v) = &overrides.anytls_client_metadata {
+            *client_metadata = v.clone();
+        }
+    }
+}
+
+/// Inline providers only prefix internal detours and keep external ones
+/// (adapter/provider/adapter.go RewriteDetourForProvider).
+pub fn rewrite_inline_detour(outbound: &mut Outbound, provider_tag: &str, node_tags: &[String]) {
+    if let Some(detour) = outbound_detour(&outbound.kind).map(str::to_string) {
+        if node_tags.contains(&detour) {
+            set_outbound_detour(&mut outbound.kind, Some(format!("{provider_tag}/{detour}")));
+        }
+    }
+}
+
+fn base64_decode_flexible(s: &str) -> Option<Vec<u8>> {
+    // provider/parser/raw.go DecodeBase64URLSafe: spaces/slashes/pluses
+    // normalized, padding stripped, raw URL encoding.
+    let normalized: String = s
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            ' ' | '+' => '-',
+            '/' => '_',
+            c => c,
+        })
+        .filter(|c| *c != '=')
+        .collect();
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for c in normalized.bytes() {
+        let v = TABLE.iter().position(|&t| t == c)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Subscription content parsing, provider/parser/parser.go
+/// ParseSubscription order: sing-box JSON, Clash, SIP008, raw links.
+/// Clash YAML and SIP008 are not ported and report explicitly instead
+/// of "no servers found". Returned outbounds keep raw (possibly empty)
+/// tags; naming/filtering/overrides happen in core.
+pub fn parse_subscription(content: &str) -> Result<Vec<Outbound>, ConfigError> {
+    let trimmed = content.trim();
+    if let Ok(nodes) = parse_box_subscription(trimmed) {
+        return Ok(nodes);
+    }
+    if trimmed.contains("\nproxies:") || trimmed.starts_with("proxies:") {
+        return Err(invalid(
+            "clash subscription format unimplemented (provider/parser/clash.go)",
+        ));
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if value.get("servers").is_some() && value.get("version").is_some() {
+            return Err(invalid(
+                "sip008 subscription format unimplemented (provider/parser/sip008.go)",
+            ));
+        }
+    }
+    if let Some(decoded) = base64_decode_flexible(trimmed) {
+        if let Ok(text) = String::from_utf8(decoded) {
+            if text.trim() != trimmed {
+                if let Ok(nodes) = parse_box_subscription(text.trim()) {
+                    return Ok(nodes);
+                }
+                if let Ok(nodes) = parse_raw_links(&text) {
+                    return Ok(nodes);
+                }
+            }
+        }
+    }
+    parse_raw_links(content)
+}
+
+/// provider/parser/sing_box.go ParseBoxSubscription: {outbounds,
+/// endpoints}; direct/block/dns/selector/urltest/loadbalance/pass
+/// entries are dropped.
+fn parse_box_subscription(content: &str) -> Result<Vec<Outbound>, ConfigError> {
+    let value: Value = serde_json::from_str(content)
+        .map_err(|e| invalid(format!("sing-box subscription: {e}")))?;
+    let obj = obj_of(&value, "sing-box subscription")?;
+    if obj
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return Err(invalid(
+            "subscription endpoints unimplemented (no endpoint layer yet)",
+        ));
+    }
+    let items = obj
+        .get("outbounds")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("no servers found"))?;
+    let mut nodes = Vec::new();
+    let mut problems = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if [
+            "direct",
+            "block",
+            "dns",
+            "selector",
+            "urltest",
+            "loadbalance",
+            "pass",
+        ]
+        .contains(&ty)
+        {
+            continue;
+        }
+        match parse_outbound_tagged(item, i, false) {
+            Ok(node) => nodes.push(node),
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(invalid(problems.join("; ")));
+    }
+    if nodes.is_empty() {
+        return Err(invalid("no servers found"));
+    }
+    Ok(nodes)
+}
+
+/// provider/parser/raw.go + link.go subset: ss/trojan/vless/vmess/
+/// hysteria2/tuic/anytls share links, one per line; unparseable lines
+/// are skipped (raw.go), zero servers is an error.
+fn parse_raw_links(content: &str) -> Result<Vec<Outbound>, ConfigError> {
+    let mut nodes = Vec::new();
+    for line in content.replace("\r\n", "\n").lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(node) = parse_link(line) {
+            nodes.push(node);
+        }
+    }
+    if nodes.is_empty() {
+        Err(invalid("no servers found"))
+    } else {
+        Ok(nodes)
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .is_some()
+        {
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+struct Link {
+    userinfo: String,
+    host: String,
+    port: u16,
+    query: Vec<(String, String)>,
+    name: String,
+}
+
+impl Link {
+    fn param(&self, key: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+    fn tls(&self, default_enabled: bool) -> Option<TlsOptions> {
+        let enabled = match self.param("security") {
+            Some("tls") => true,
+            Some("none") => false,
+            _ => default_enabled,
+        };
+        if !enabled {
+            return None;
+        }
+        Some(TlsOptions {
+            enabled: true,
+            server_name: self
+                .param("sni")
+                .or_else(|| self.param("peer"))
+                .map(str::to_string),
+            insecure: matches!(
+                self.param("insecure")
+                    .or_else(|| self.param("allowInsecure"))
+                    .or_else(|| self.param("skip-cert-verify")),
+                Some("1" | "true")
+            ),
+            alpn: self
+                .param("alpn")
+                .map(|a| a.split(',').map(str::to_string).collect())
+                .unwrap_or_default(),
+            disable_sni: false,
+        })
+    }
+    fn transport(&self) -> Result<Option<Transport>, ConfigError> {
+        match self.param("type").unwrap_or("tcp") {
+            "tcp" | "" => Ok(None),
+            "ws" => Ok(Some(Transport::WebSocket {
+                path: self.param("path").map(str::to_string),
+                headers: self
+                    .param("host")
+                    .map(|h| vec![("Host".to_string(), h.to_string())])
+                    .unwrap_or_default(),
+            })),
+            other => Err(invalid(format!(
+                "link transport type {other} unimplemented (only ws)"
+            ))),
+        }
+    }
+}
+
+fn split_link(rest: &str) -> Result<Link, ConfigError> {
+    let (rest, name) = match rest.split_once('#') {
+        Some((r, n)) => (r, percent_decode(n)),
+        None => (rest, String::new()),
+    };
+    let (authority, query) = match rest.split_once('?') {
+        Some((a, q)) => (a, q),
+        None => (rest, ""),
+    };
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, h)) => (percent_decode(u), h),
+        None => (String::new(), authority),
+    };
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        let (host, tail) = stripped
+            .split_once(']')
+            .ok_or_else(|| invalid("link: bad ipv6 host"))?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .ok_or_else(|| invalid("link: missing port"))?;
+        (host.to_string(), port)
+    } else {
+        let (host, port) = hostport
+            .rsplit_once(':')
+            .ok_or_else(|| invalid("link: missing port"))?;
+        (
+            percent_decode(host),
+            port.parse().map_err(|_| invalid("link: bad port"))?,
+        )
+    };
+    let query = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(pair), String::new()),
+        })
+        .collect();
+    Ok(Link {
+        userinfo,
+        host,
+        port,
+        query,
+        name,
+    })
+}
+
+fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
+    let (scheme, rest) = line
+        .split_once("://")
+        .ok_or_else(|| invalid("invalid link"))?;
+    match scheme {
+        "ss" => {
+            // SIP002: ss://base64(method:password)@host:port#name, or
+            // legacy ss://base64(method:password@host:port)#name.
+            let link = if rest.contains('@') {
+                let mut link = split_link(rest)?;
+                if let Some(decoded) = base64_decode_flexible(&link.userinfo) {
+                    if let Ok(text) = String::from_utf8(decoded) {
+                        if text.contains(':') {
+                            link.userinfo = text;
+                        }
+                    }
+                }
+                link
+            } else {
+                let (body, name) = match rest.split_once('#') {
+                    Some((b, n)) => (b, n),
+                    None => (rest, ""),
+                };
+                let decoded = base64_decode_flexible(body)
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .ok_or_else(|| invalid("ss link: bad base64"))?;
+                let mut link = split_link(&decoded)?;
+                link.name = percent_decode(name);
+                link
+            };
+            let (method, password) = link
+                .userinfo
+                .split_once(':')
+                .ok_or_else(|| invalid("ss link: missing method:password"))?;
+            if !SS_METHODS.contains(&method) {
+                return Err(invalid(format!("unknown shadowsocks method: {method}")));
+            }
+            if link.param("plugin").is_some() {
+                return Err(invalid("ss link: plugin unimplemented"));
+            }
+            Ok(Outbound {
+                tag: link.name,
+                kind: OutboundKind::Shadowsocks {
+                    server: link.host,
+                    server_port: link.port,
+                    method: method.to_string(),
+                    password: password.to_string(),
+                    detour: None,
+                    domain_resolver: None,
+                },
+            })
+        }
+        "trojan" => {
+            let link = split_link(rest)?;
+            Ok(Outbound {
+                tag: link.name.clone(),
+                kind: OutboundKind::Trojan {
+                    server: link.host.clone(),
+                    server_port: link.port,
+                    password: link.userinfo.clone(),
+                    tls: link.tls(true),
+                    transport: link.transport()?,
+                    detour: None,
+                    domain_resolver: None,
+                },
+            })
+        }
+        "vless" => {
+            let link = split_link(rest)?;
+            if link.param("security") == Some("reality") {
+                return Err(invalid("vless link: reality unimplemented"));
+            }
+            let flow = link.param("flow").map(str::to_string);
+            if let Some(f) = &flow {
+                if !f.is_empty() && f != "xtls-rprx-vision" {
+                    return Err(invalid(format!("unsupported flow: {f}")));
+                }
+            }
+            Ok(Outbound {
+                tag: link.name.clone(),
+                kind: OutboundKind::Vless {
+                    server: link.host.clone(),
+                    server_port: link.port,
+                    uuid: link.userinfo.clone(),
+                    flow: flow.filter(|f| !f.is_empty()),
+                    encryption: None,
+                    tls: link.tls(false),
+                    transport: link.transport()?,
+                    detour: None,
+                    domain_resolver: None,
+                },
+            })
+        }
+        "vmess" => {
+            // vmess://base64(json) (link.go parseVMessLink).
+            let decoded = base64_decode_flexible(rest)
+                .and_then(|b| String::from_utf8(b).ok())
+                .ok_or_else(|| invalid("vmess link: bad base64"))?;
+            let value: Value =
+                serde_json::from_str(&decoded).map_err(|e| invalid(format!("vmess link: {e}")))?;
+            let obj = obj_of(&value, "vmess link")?;
+            let get = |k: &str| match obj.get(k) {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            let port: u16 = get("port")
+                .parse()
+                .map_err(|_| invalid("vmess link: bad port"))?;
+            let tls = if get("tls") == "tls" {
+                Some(TlsOptions {
+                    enabled: true,
+                    server_name: Some(get("sni")).filter(|s| !s.is_empty()),
+                    insecure: false,
+                    alpn: Vec::new(),
+                    disable_sni: false,
+                })
+            } else {
+                None
+            };
+            let transport = match get("net").as_str() {
+                "" | "tcp" => None,
+                "ws" => Some(Transport::WebSocket {
+                    path: Some(get("path")).filter(|s| !s.is_empty()),
+                    headers: Some(get("host"))
+                        .filter(|s| !s.is_empty())
+                        .map(|h| vec![("Host".to_string(), h)])
+                        .unwrap_or_default(),
+                }),
+                other => {
+                    return Err(invalid(format!(
+                        "vmess link transport {other} unimplemented (only ws)"
+                    )))
+                }
+            };
+            Ok(Outbound {
+                tag: get("ps"),
+                kind: OutboundKind::Vmess {
+                    server: get("add"),
+                    server_port: port,
+                    uuid: get("id"),
+                    security: get("scy"),
+                    alter_id: get("aid").parse().unwrap_or(0),
+                    global_padding: false,
+                    authenticated_length: false,
+                    tls,
+                    transport,
+                    detour: None,
+                    domain_resolver: None,
+                },
+            })
+        }
+        "hysteria2" | "hy2" => {
+            let link = split_link(rest)?;
+            Ok(Outbound {
+                tag: link.name.clone(),
+                kind: OutboundKind::Hysteria2 {
+                    server: link.host.clone(),
+                    server_port: link.port,
+                    up_mbps: 0,
+                    down_mbps: 0,
+                    obfs_password: match link.param("obfs") {
+                        Some("salamander") => link.param("obfs-password").map(str::to_string),
+                        Some(other) => return Err(invalid(format!("unknown obfs type: {other}"))),
+                        None => None,
+                    },
+                    password: link.userinfo.clone(),
+                    tls: Some(TlsOptions {
+                        enabled: true,
+                        server_name: link.param("sni").map(str::to_string),
+                        insecure: matches!(link.param("insecure"), Some("1" | "true")),
+                        alpn: Vec::new(),
+                        disable_sni: false,
+                    }),
+                    quic: QuicOptions::default(),
+                    detour: None,
+                    domain_resolver: None,
+                },
+            })
+        }
+        "tuic" => {
+            let link = split_link(rest)?;
+            let (uuid, password) = link
+                .userinfo
+                .split_once(':')
+                .map(|(u, p)| (u.to_string(), p.to_string()))
+                .unwrap_or_else(|| (link.userinfo.clone(), String::new()));
+            if parse_uuid(&uuid).is_none() {
+                return Err(invalid("invalid uuid"));
+            }
+            Ok(Outbound {
+                tag: link.name.clone(),
+                kind: OutboundKind::Tuic {
+                    server: link.host.clone(),
+                    server_port: link.port,
+                    uuid,
+                    password,
+                    congestion_control: link
+                        .param("congestion_control")
+                        .unwrap_or_default()
+                        .to_string(),
+                    udp_relay_mode: link.param("udp_relay_mode").unwrap_or_default().to_string(),
+                    udp_over_stream: false,
+                    zero_rtt_handshake: matches!(
+                        link.param("zero_rtt_handshake")
+                            .or_else(|| link.param("reduce_rtt")),
+                        Some("1" | "true")
+                    ),
+                    heartbeat: None,
+                    tls: Some(TlsOptions {
+                        enabled: true,
+                        server_name: link.param("sni").map(str::to_string),
+                        insecure: matches!(
+                            link.param("insecure")
+                                .or_else(|| link.param("allow_insecure")),
+                            Some("1" | "true")
+                        ),
+                        alpn: link
+                            .param("alpn")
+                            .map(|a| a.split(',').map(str::to_string).collect())
+                            .unwrap_or_default(),
+                        disable_sni: false,
+                    }),
+                    quic: QuicOptions::default(),
+                    detour: None,
+                    domain_resolver: None,
+                },
+            })
+        }
+        "anytls" => {
+            let link = split_link(rest)?;
+            Ok(Outbound {
+                tag: link.name.clone(),
+                kind: OutboundKind::AnyTls {
+                    server: link.host.clone(),
+                    server_port: link.port,
+                    password: link.userinfo.clone(),
+                    idle_session_check_interval: None,
+                    idle_session_timeout: None,
+                    min_idle_session: 0,
+                    client_metadata: String::new(),
+                    tls: Some(TlsOptions {
+                        enabled: true,
+                        server_name: link.param("sni").map(str::to_string),
+                        insecure: matches!(link.param("insecure"), Some("1" | "true")),
+                        alpn: Vec::new(),
+                        disable_sni: false,
+                    }),
+                    detour: None,
+                    domain_resolver: None,
+                },
+            })
+        }
+        other => Err(invalid(format!("unsupported scheme: {other}"))),
+    }
+}
+
 fn validate(options: &Options, problems: &mut Vec<String>) {
     let mut inbound_tags = HashSet::new();
     for inbound in &options.inbounds {
@@ -2040,11 +3180,69 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
             problems.push(format!("duplicate outbound tag: {}", outbound.tag));
         }
     }
+    let mut provider_tags = HashSet::new();
+    for provider in &options.providers {
+        if !provider_tags.insert(provider.tag.clone()) {
+            problems.push(format!("duplicate provider tag: {}", provider.tag));
+        }
+        if let ProviderKind::Remote {
+            download_detour: Some(detour),
+            ..
+        } = &provider.kind
+        {
+            if !outbound_tags.contains(detour) {
+                problems.push(format!(
+                    "download_detour references unknown outbound: {detour}"
+                ));
+            }
+        }
+        if let ProviderKind::Local { overrides, .. } | ProviderKind::Remote { overrides, .. } =
+            &provider.kind
+        {
+            if let Some(detour) = &overrides.dialer_detour {
+                if !outbound_tags.contains(detour) {
+                    problems.push(format!(
+                        "override_dialer.detour references unknown outbound: {detour}"
+                    ));
+                }
+            }
+        }
+    }
+    // Provider nodes are dynamic (`<provider>/<node>`,
+    // adapter/provider/adapter.go resolveOutboundTags), so a reference
+    // into a known provider cannot be checked statically. The implicit
+    // Compatible fallback exists when providers are configured
+    // (protocol/group/provider_members.go collectProviderOutbounds).
     let check_ref = |tag: &str, what: &str, problems: &mut Vec<String>| {
-        if !outbound_tags.contains(tag) {
+        let provider_node = tag
+            .split_once('/')
+            .is_some_and(|(provider, node)| provider_tags.contains(provider) && !node.is_empty());
+        if !outbound_tags.contains(tag)
+            && !provider_node
+            && !(tag == "Compatible" && !provider_tags.is_empty())
+        {
             problems.push(format!("{what} references unknown outbound: {tag}"));
         }
     };
+    let check_group =
+        |group: &GroupProviders, outbounds: &[String], tag: &str, problems: &mut Vec<String>| {
+            // protocol/group/{selector,urltest,loadbalance}.go start():
+            // provider must exist, direct+provider must not both be empty.
+            for provider in &group.providers {
+                if !provider_tags.contains(provider) {
+                    problems.push(format!("outbound provider not found: {provider}"));
+                }
+            }
+            let mut seen = HashSet::new();
+            for provider in &group.providers {
+                if !seen.insert(provider) {
+                    problems.push(format!("duplicate provider tag in group {tag}: {provider}"));
+                }
+            }
+            if outbounds.is_empty() && group.providers.is_empty() && !group.use_all_providers {
+                problems.push("missing outbound and provider tags".into());
+            }
+        };
     for outbound in &options.outbounds {
         match &outbound.kind {
             OutboundKind::Direct { detour, .. }
@@ -2062,20 +3260,54 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
                 }
             }
             OutboundKind::Selector {
-                outbounds, default, ..
+                outbounds,
+                default,
+                group,
+                ..
             } => {
-                if outbounds.is_empty() {
-                    problems.push(format!("selector {} has no outbounds", outbound.tag));
-                }
+                check_group(group, outbounds, &outbound.tag, problems);
+                let mut seen = HashSet::new();
                 for member in outbounds {
+                    if !seen.insert(member) {
+                        problems.push(format!("duplicate tag: {member}"));
+                    }
                     check_ref(member, "selector member", problems);
                 }
+                // protocol/group/selector.go checkDefault.
                 if let Some(d) = default {
                     if !outbounds.contains(d) {
-                        problems.push(format!(
-                            "selector {} default {d} is not a member",
-                            outbound.tag
-                        ));
+                        let bound: Vec<&String> = if group.use_all_providers {
+                            options.providers.iter().map(|p| &p.tag).collect()
+                        } else {
+                            group.providers.iter().collect()
+                        };
+                        if bound.is_empty() {
+                            problems.push(format!("default outbound not found: {d}"));
+                        } else if outbounds.is_empty() && d == "Compatible" {
+                            // Implicit fallback member.
+                        } else if !bound.iter().any(|provider| {
+                            d.strip_prefix(&format!("{provider}/"))
+                                .is_some_and(|node| !node.is_empty())
+                        }) {
+                            problems.push(format!(
+                                "default outbound not found: {d} (provider outbounds must be referenced as <provider tag>/<outbound tag>)"
+                            ));
+                        } else {
+                            if let Some(exclude) = &group.exclude {
+                                if regex::Regex::new(exclude).is_ok_and(|re| re.is_match(d)) {
+                                    problems.push(format!(
+                                        "default outbound is excluded by exclude: {d}"
+                                    ));
+                                }
+                            }
+                            if let Some(include) = &group.include {
+                                if regex::Regex::new(include).is_ok_and(|re| !re.is_match(d)) {
+                                    problems.push(format!(
+                                        "default outbound is not matched by include: {d}"
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2083,14 +3315,13 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
                 outbounds,
                 interval,
                 idle_timeout,
+                group,
                 ..
             } => {
                 // protocol/group/urltest.go NewURLTest/NewURLTestGroup:
                 // missing/duplicate tags, interval <= idle_timeout after
                 // defaults (constant/timeout.go: 3m / 30m).
-                if outbounds.is_empty() {
-                    problems.push(format!("group {} has no outbounds", outbound.tag));
-                }
+                check_group(group, outbounds, &outbound.tag, problems);
                 let mut seen = HashSet::new();
                 for member in outbounds {
                     if !seen.insert(member) {
@@ -2116,10 +3347,10 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
                     problems.push("interval must be less or equal than idle_timeout".into());
                 }
             }
-            OutboundKind::LoadBalance { outbounds, .. } => {
-                if outbounds.is_empty() {
-                    problems.push(format!("group {} has no outbounds", outbound.tag));
-                }
+            OutboundKind::LoadBalance {
+                outbounds, group, ..
+            } => {
+                check_group(group, outbounds, &outbound.tag, problems);
                 for member in outbounds {
                     check_ref(member, "group member", problems);
                 }
@@ -2390,6 +3621,69 @@ mod tests {
                "tls":{"enabled":true,"alpn":["h3"]}}]}"#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn provider_config_validation() {
+        // option/provider.go + provider/remote/remote.go errors.
+        let err = parse(
+            r#"{"providers":[{"type":"remote","tag":"p"},
+                            {"type":"bogus","tag":"q"},
+                            {"type":"local","tag":"p"}],
+                "outbounds":[{"type":"selector","tag":"s","providers":["nope"],
+                              "default":"bare"}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        for want in [
+            "provider URL is required",
+            "unknown provider type: bogus",
+            "provider path is required",
+            "outbound provider not found: nope",
+            "default outbound not found: bare",
+        ] {
+            assert!(err.contains(want), "{want} missing in {err}");
+        }
+        let err = parse(
+            r#"{"providers":[{"type":"inline","tag":"p","outbounds":[]},
+                            {"type":"inline","tag":"p","outbounds":[]}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("duplicate provider tag: p"), "{err}");
+        let err = parse(
+            r#"{"providers":[{"type":"remote","tag":"p","url":"https://example.com",
+                              "path":"a","initial_path":"b",
+                              "override_dialer":{"bind_interface":"eth0"},
+                              "override_tls":{"utls":{"enabled":true}}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("provider path and initial_path are mutually exclusive"),
+            "{err}"
+        );
+        // Subscription formats: box JSON drops groups/direct, raw links.
+        let nodes = parse_subscription(
+            r#"{"outbounds":[{"type":"direct","tag":"d"},
+                            {"type":"socks","tag":"n","server":"127.0.0.1","server_port":1080}]}"#,
+        )
+        .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].tag, "n");
+        let nodes = parse_subscription(
+            "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8388#node1\ntrojan://pw@127.0.0.1:443?sni=example.com#node2",
+        )
+        .unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].tag, "node1");
+        let err = parse_subscription("proxies:\n  - name: x")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("clash subscription format unimplemented"),
+            "{err}"
+        );
     }
 
     #[test]
