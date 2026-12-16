@@ -975,6 +975,7 @@ async fn shadowtls_v1_and_v3_detour_to_shadowsocks_chain() {
 #[ignore]
 async fn hysteria2_detour_over_shadowsocks_udp_relay() {
     require_udp();
+    eprintln!("detour test: start");
     let echo = echo_server().await;
     let (_server, addrs) = start(&format!(
         r#"{{"inbounds":[
@@ -987,6 +988,7 @@ async fn hysteria2_detour_over_shadowsocks_udp_relay() {
         tls_inbound_json()
     ))
     .await;
+    eprintln!("detour test: server up");
     let hy2_port = addrs["hy2-in"].port();
     let ss_port = addrs["ss-in"].port();
     let (_client, addrs) = start(&format!(
@@ -1001,6 +1003,7 @@ async fn hysteria2_detour_over_shadowsocks_udp_relay() {
             "route":{{"final":"proxy"}}}}"#
     ))
     .await;
+    eprintln!("detour test: client up");
     let reply = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         socks5_echo(addrs["in"], echo, b"hello hy2 detour"),
