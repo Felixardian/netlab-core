@@ -551,7 +551,7 @@ proxies:
             // "100 Mbps" = 12.5MB/s -> 12 * 8 = 96.
             assert_eq!(*up_mbps, 96);
             assert_eq!(*down_mbps, 50);
-            assert_eq!(obfs_password, "obfs-pw");
+            assert_eq!(obfs_password.as_deref(), Some("obfs-pw"));
         }
         other => panic!("hy2: {other:?}"),
     }
