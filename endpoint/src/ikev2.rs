@@ -1,20 +1,2032 @@
-use crate::stack::StackHandle;
+//! IKEv2 endpoint subset (client + server, PSK authentication).
+//!
+//! Reference (official sing-box): `option/ikev2.go`,
+//! `protocol/ikev2/{endpoint,client,server}.go` (official
+//! delegates to sagernet/sing-ikev2). Wire protocol: RFC 7296
+//! (IKEv2), RFC 5282 (AES-GCM in IKEv2), RFC 4106 (AES-GCM ESP),
+//! RFC 3948 (UDP encapsulation), RFC 4753 (P-256 DH).
+//!
+//! Implemented: IKE_SA_INIT (cookie + INVALID_KE_PAYLOAD retry,
+//! NAT-D), IKE_AUTH with shared-key MIC, CFG address/DNS
+//! assignment, TS narrowing, ESP tunnel mode over UDP
+//! encapsulation (non-ESP marker + NAT keepalive), DPD
+//! (INFORMATIONAL), Delete, anti-replay window, retransmission.
+//! Suite: ENCR_AES_GCM_16-256 + PRF_HMAC_SHA2_256, DH groups
+//! 31 (Curve25519) and 19 (P-256). `ike_proposals` /
+//! `esp_proposals` strongSwan strings are parsed; algorithms
+//! outside the subset error explicitly.
+//!
+//! Deviations: certificate/EAP authentication, post-quantum
+//! (ADDKE), IKE fragmentation, MOBIKE, transport mode, AH, ESN,
+//! CBC+HMAC suites and DH group 14 (MODP) are unimplemented and
+//! error explicitly; Child/IKE rekey is not initiated (sessions
+//! run until DPD/delete; lifetimes are not enforced); ESP is
+//! always UDP-encapsulated (no raw IP proto 50).
+
+use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle};
 use adapter::DialContext;
+use aes_gcm::aead::{Aead, KeyInit, Payload as AeadPayload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use common::{msg, CoreError};
+use option::{IkeV2ClientOptions, IkeV2ServerOptions};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use sha1::{Digest, Sha1};
+use sha2::Sha256;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, Mutex};
+
+// Payload types (RFC 7296 §3.2).
+const PL_SA: u8 = 33;
+const PL_KE: u8 = 34;
+const PL_IDI: u8 = 35;
+const PL_IDR: u8 = 36;
+const PL_AUTH: u8 = 39;
+const PL_NONCE: u8 = 40;
+const PL_NOTIFY: u8 = 41;
+const PL_DELETE: u8 = 42;
+const PL_TSI: u8 = 44;
+const PL_TSR: u8 = 45;
+const PL_SK: u8 = 46;
+const PL_CP: u8 = 47;
+
+const EX_SA_INIT: u8 = 34;
+const EX_AUTH: u8 = 35;
+const EX_CREATE_CHILD: u8 = 36;
+const EX_INFORMATIONAL: u8 = 37;
+
+const NOTIFY_COOKIE: u16 = 16390;
+const NOTIFY_NAT_D_SRC: u16 = 16388;
+const NOTIFY_NAT_D_DST: u16 = 16389;
+const NOTIFY_INITIAL_CONTACT: u16 = 16384;
+const NOTIFY_INVALID_KE: u16 = 17;
+const NOTIFY_AUTH_FAILED: u16 = 24;
+const NOTIFY_NO_PROPOSAL: u16 = 14;
+
+const DH_CURVE25519: u16 = 31;
+const DH_P256: u16 = 19;
+
+fn random_bytes(count: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; count];
+    getrandom::fill(&mut buf).expect("getrandom");
+    buf
+}
+
+fn random_u64() -> u64 {
+    let bytes = random_bytes(8);
+    u64::from_be_bytes(bytes.try_into().unwrap()) | 1
+}
+
+fn random_u32() -> u32 {
+    let bytes = random_bytes(4);
+    (u32::from_be_bytes(bytes.try_into().unwrap()) & 0x7fff_ffff) | 0x1000
+}
+
+// ---- HMAC-SHA256 / prf / prf+ (RFC 7296 §2.13) ----
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    inner.extend(key_block.iter().map(|b| b ^ 0x36));
+    inner.extend_from_slice(data);
+    let inner_hash = Sha256::digest(&inner);
+    let mut outer = Vec::with_capacity(64 + 32);
+    outer.extend(key_block.iter().map(|b| b ^ 0x5c));
+    outer.extend_from_slice(&inner_hash);
+    Sha256::digest(&outer).into()
+}
+
+fn prf(key: &[u8], data: &[u8]) -> [u8; 32] {
+    hmac_sha256(key, data)
+}
+
+fn prf_plus(key: &[u8], seed: &[u8], length: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut previous: Vec<u8> = Vec::new();
+    let mut counter = 1u8;
+    while out.len() < length {
+        let mut data = previous.clone();
+        data.extend_from_slice(seed);
+        data.push(counter);
+        previous = prf(key, &data).to_vec();
+        out.extend_from_slice(&previous);
+        counter += 1;
+    }
+    out.truncate(length);
+    out
+}
+
+// ---- DH ----
+
+struct DhKeypair {
+    public: Vec<u8>,
+    secret: DhSecret,
+}
+
+enum DhSecret {
+    X25519(x25519_dalek::StaticSecret),
+    P256(p256::SecretKey),
+}
+
+fn dh_generate(group: u16) -> Result<DhKeypair, CoreError> {
+    match group {
+        DH_CURVE25519 => {
+            let secret = x25519_dalek::StaticSecret::from(
+                <[u8; 32]>::try_from(random_bytes(32).as_slice()).unwrap(),
+            );
+            let public = x25519_dalek::PublicKey::from(&secret).as_bytes().to_vec();
+            Ok(DhKeypair {
+                public,
+                secret: DhSecret::X25519(secret),
+            })
+        }
+        DH_P256 => {
+            let secret = p256::SecretKey::from_slice(&random_bytes(32))
+                .map_err(|e| msg(format!("ikev2: p256 key: {e}")))?;
+            let point = secret.public_key().to_encoded_point(false);
+            let public = point.as_bytes()[1..].to_vec(); // x||y, no 0x04
+            Ok(DhKeypair {
+                public,
+                secret: DhSecret::P256(secret),
+            })
+        }
+        other => Err(msg(format!("ikev2: DH group {other} unimplemented"))),
+    }
+}
+
+fn dh_shared(keypair: &DhKeypair, peer_public: &[u8]) -> Result<Vec<u8>, CoreError> {
+    match &keypair.secret {
+        DhSecret::X25519(secret) => {
+            let peer: [u8; 32] = peer_public
+                .try_into()
+                .map_err(|_| msg("ikev2: invalid Curve25519 public key length"))?;
+            let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+            if shared.as_bytes().iter().all(|b| *b == 0) {
+                return Err(msg("ikev2: all-zero Curve25519 shared secret"));
+            }
+            Ok(shared.as_bytes().to_vec())
+        }
+        DhSecret::P256(secret) => {
+            if peer_public.len() != 64 {
+                return Err(msg("ikev2: invalid P-256 public key length"));
+            }
+            let mut encoded = vec![0x04];
+            encoded.extend_from_slice(peer_public);
+            let peer = p256::PublicKey::from_sec1_bytes(&encoded)
+                .map_err(|e| msg(format!("ikev2: invalid P-256 public key: {e}")))?;
+            let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+            // RFC 4753: g^ir is x||y of the shared point.
+            let point = shared.raw_secret_bytes().as_slice().to_vec();
+            // p256 ecdh returns x only; compute full point via
+            // scalar multiplication to get x||y.
+            let affine = (p256::ProjectivePoint::from(*peer.as_affine())
+                * p256::Scalar::from(secret))
+            .to_affine();
+            let encoded = p256::EncodedPoint::from(affine);
+            let _ = point;
+            Ok(encoded.as_bytes()[1..].to_vec())
+        }
+    }
+}
+
+// ---- Payload chain ----
+
+#[derive(Debug, Clone)]
+struct IkePayload {
+    payload_type: u8,
+    body: Vec<u8>,
+}
+
+fn build_message(
+    spi_i: u64,
+    spi_r: u64,
+    exchange: u8,
+    flags: u8,
+    message_id: u32,
+    payloads: &[IkePayload],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&spi_i.to_be_bytes());
+    out.extend_from_slice(&spi_r.to_be_bytes());
+    out.push(payloads.first().map(|p| p.payload_type).unwrap_or(0));
+    out.push(0x20);
+    out.push(exchange);
+    out.push(flags);
+    out.extend_from_slice(&message_id.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]); // length placeholder
+    for (index, payload) in payloads.iter().enumerate() {
+        let next = payloads.get(index + 1).map(|p| p.payload_type).unwrap_or(0);
+        out.push(next);
+        out.push(0);
+        out.extend_from_slice(&((payload.body.len() + 4) as u16).to_be_bytes());
+        out.extend_from_slice(&payload.body);
+    }
+    let length = out.len() as u32;
+    out[24..28].copy_from_slice(&length.to_be_bytes());
+    out
+}
+
+struct Message {
+    spi_i: u64,
+    spi_r: u64,
+    exchange: u8,
+    flags: u8,
+    message_id: u32,
+    payloads: Vec<IkePayload>,
+    raw: Vec<u8>,
+}
+
+fn parse_message(data: &[u8]) -> Result<Message, CoreError> {
+    if data.len() < 28 {
+        return Err(msg("ikev2: message too short"));
+    }
+    let spi_i = u64::from_be_bytes(data[0..8].try_into().unwrap());
+    let spi_r = u64::from_be_bytes(data[8..16].try_into().unwrap());
+    let mut next = data[16];
+    let exchange = data[18];
+    let flags = data[19];
+    let message_id = u32::from_be_bytes(data[20..24].try_into().unwrap());
+    let length = u32::from_be_bytes(data[24..28].try_into().unwrap()) as usize;
+    if length > data.len() || length < 28 {
+        return Err(msg("ikev2: invalid message length"));
+    }
+    let mut payloads = Vec::new();
+    let mut offset = 28;
+    while next != 0 {
+        if offset + 4 > length {
+            return Err(msg("ikev2: truncated payload header"));
+        }
+        let following = data[offset];
+        let payload_length =
+            u16::from_be_bytes(data[offset + 2..offset + 4].try_into().unwrap()) as usize;
+        if payload_length < 4 || offset + payload_length > length {
+            return Err(msg("ikev2: invalid payload length"));
+        }
+        payloads.push(IkePayload {
+            payload_type: next,
+            body: data[offset + 4..offset + payload_length].to_vec(),
+        });
+        offset += payload_length;
+        if next == PL_SK {
+            // SK generic header next-payload names the first
+            // inner payload; SK itself is always last.
+            break;
+        }
+        next = following;
+    }
+    Ok(Message {
+        spi_i,
+        spi_r,
+        exchange,
+        flags,
+        message_id,
+        payloads,
+        raw: data[..length].to_vec(),
+    })
+}
+
+impl Message {
+    fn find(&self, payload_type: u8) -> Option<&IkePayload> {
+        self.payloads
+            .iter()
+            .find(|p| p.payload_type == payload_type)
+    }
+    fn notifies(&self) -> Vec<(u16, Vec<u8>)> {
+        self.payloads
+            .iter()
+            .filter(|p| p.payload_type == PL_NOTIFY && p.body.len() >= 4)
+            .map(|p| {
+                let spi_size = p.body[1] as usize;
+                let notify_type = u16::from_be_bytes([p.body[2], p.body[3]]);
+                let data = p.body.get(4 + spi_size..).unwrap_or(&[]).to_vec();
+                (notify_type, data)
+            })
+            .collect()
+    }
+}
+
+// ---- SA proposals ----
+
+#[derive(Debug, Clone, PartialEq)]
+struct Proposal {
+    num: u8,
+    protocol: u8, // 1=IKE, 3=ESP
+    spi: Vec<u8>,
+    dh_group: Option<u16>,
+}
+
+fn sa_payload(proposals: &[Proposal]) -> IkePayload {
+    let mut body = Vec::new();
+    for (index, proposal) in proposals.iter().enumerate() {
+        let mut transforms: Vec<(u8, u16, bool)> = vec![(1, 20, true)]; // ENCR AES_GCM_16 + keylen
+        if proposal.protocol == 1 {
+            transforms.push((2, 5, false)); // PRF_HMAC_SHA2_256
+        }
+        if let Some(group) = proposal.dh_group {
+            transforms.push((4, group, false));
+        }
+        if proposal.protocol == 3 {
+            transforms.push((5, 0, false)); // ESN none
+        }
+        let transforms_len: usize = transforms
+            .iter()
+            .map(|(_, _, keylen)| if *keylen { 12 } else { 8 })
+            .sum();
+        let proposal_len = 8 + proposal.spi.len() + transforms_len;
+        body.push(if index + 1 == proposals.len() { 0 } else { 2 });
+        body.push(0);
+        body.extend_from_slice(&(proposal_len as u16).to_be_bytes());
+        body.push(proposal.num);
+        body.push(proposal.protocol);
+        body.push(proposal.spi.len() as u8);
+        body.push(transforms.len() as u8);
+        body.extend_from_slice(&proposal.spi);
+        for (t_index, (t_type, t_id, keylen)) in transforms.iter().enumerate() {
+            body.push(if t_index + 1 == transforms.len() {
+                0
+            } else {
+                3
+            });
+            body.push(0);
+            body.extend_from_slice(&((if *keylen { 12 } else { 8 }) as u16).to_be_bytes());
+            body.push(*t_type);
+            body.push(0);
+            body.extend_from_slice(&t_id.to_be_bytes());
+            if *keylen {
+                body.extend_from_slice(&[0x80, 0x0e, 0x01, 0x00]); // key length 256
+            }
+        }
+    }
+    IkePayload {
+        payload_type: PL_SA,
+        body,
+    }
+}
+
+/// Parse SA payload; returns proposals acceptable to the subset
+/// (AES-GCM-16-256, PRF-SHA256 for IKE, DH 31/19 when present).
+fn parse_sa(body: &[u8]) -> Result<Vec<Proposal>, CoreError> {
+    let mut proposals = Vec::new();
+    let mut offset = 0;
+    while offset + 8 <= body.len() {
+        let proposal_len =
+            u16::from_be_bytes(body[offset + 2..offset + 4].try_into().unwrap()) as usize;
+        if proposal_len < 8 || offset + proposal_len > body.len() {
+            return Err(msg("ikev2: invalid proposal length"));
+        }
+        let num = body[offset + 4];
+        let protocol = body[offset + 5];
+        let spi_size = body[offset + 6] as usize;
+        let num_transforms = body[offset + 7] as usize;
+        let spi = body
+            .get(offset + 8..offset + 8 + spi_size)
+            .ok_or_else(|| msg("ikev2: truncated proposal SPI"))?
+            .to_vec();
+        let mut t_offset = offset + 8 + spi_size;
+        let mut encr_ok = false;
+        let mut prf_ok = protocol != 1;
+        let mut dh_group = None;
+        let mut dh_ok = true;
+        for _ in 0..num_transforms {
+            if t_offset + 8 > offset + proposal_len {
+                return Err(msg("ikev2: truncated transform"));
+            }
+            let t_len =
+                u16::from_be_bytes(body[t_offset + 2..t_offset + 4].try_into().unwrap()) as usize;
+            if t_len < 8 || t_offset + t_len > offset + proposal_len {
+                return Err(msg("ikev2: invalid transform length"));
+            }
+            let t_type = body[t_offset + 4];
+            let t_id = u16::from_be_bytes(body[t_offset + 6..t_offset + 8].try_into().unwrap());
+            match t_type {
+                1 => {
+                    // ENCR: AES_GCM_16 (20) with key length 256.
+                    let mut key_len = None;
+                    let mut a_offset = t_offset + 8;
+                    while a_offset + 4 <= t_offset + t_len {
+                        let attr_type =
+                            u16::from_be_bytes(body[a_offset..a_offset + 2].try_into().unwrap());
+                        if attr_type == 0x800e {
+                            key_len = Some(u16::from_be_bytes(
+                                body[a_offset + 2..a_offset + 4].try_into().unwrap(),
+                            ));
+                            a_offset += 4;
+                        } else if attr_type & 0x8000 != 0 {
+                            a_offset += 4;
+                        } else {
+                            let attr_len = u16::from_be_bytes(
+                                body[a_offset + 2..a_offset + 4].try_into().unwrap(),
+                            ) as usize;
+                            a_offset += 4 + attr_len;
+                        }
+                    }
+                    if t_id == 20 && key_len == Some(256) {
+                        encr_ok = true;
+                    }
+                }
+                2 => {
+                    if t_id == 5 {
+                        prf_ok = true;
+                    }
+                }
+                3 => {
+                    // INTEG: only NONE (0) acceptable with AEAD.
+                    if t_id != 0 {
+                        prf_ok = false;
+                    }
+                }
+                4 => {
+                    if t_id == DH_CURVE25519 || t_id == DH_P256 {
+                        if dh_group.is_none() {
+                            dh_group = Some(t_id);
+                        }
+                    } else if dh_group.is_none() {
+                        dh_ok = false;
+                    }
+                }
+                5 if t_id != 0 => {
+                    dh_ok = false; // ESN unimplemented
+                }
+                5 => {}
+                _ => {}
+            }
+            t_offset += t_len;
+        }
+        if encr_ok && prf_ok && dh_ok {
+            proposals.push(Proposal {
+                num,
+                protocol,
+                spi,
+                dh_group,
+            });
+        }
+        offset += proposal_len;
+    }
+    Ok(proposals)
+}
+
+/// Validate strongSwan-style proposal strings against the subset.
+fn check_proposal_strings(values: &[String], what: &str) -> Result<(), CoreError> {
+    let mut problems = Vec::new();
+    for value in values {
+        for token in value.split('-') {
+            match token.to_ascii_lowercase().as_str() {
+                "aes256gcm16" | "prfsha256" | "sha256" | "curve25519" | "ecp256" | "none"
+                | "default" => {}
+                other => problems.push(format!("{what} algorithm {other}")),
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(msg(format!(
+            "ikev2: unimplemented {} (subset: aes256gcm16-prfsha256-curve25519/ecp256)",
+            problems.join(", ")
+        )))
+    }
+}
+
+// ---- ID / AUTH / CP / TS ----
+
+fn id_payload(payload_type: u8, id: &str, fallback_ip: Option<IpAddr>) -> IkePayload {
+    let mut body = Vec::new();
+    let (id_type, data): (u8, Vec<u8>) = if let Ok(ip) = id.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => (1, v4.octets().to_vec()),
+            IpAddr::V6(v6) => (5, v6.octets().to_vec()),
+        }
+    } else if let Some(hex) = id.strip_prefix("@#") {
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect();
+        (11, bytes)
+    } else if id.contains('@') && !id.starts_with('@') {
+        (3, id.as_bytes().to_vec())
+    } else if !id.is_empty() {
+        (2, id.trim_start_matches('@').as_bytes().to_vec())
+    } else {
+        match fallback_ip {
+            Some(IpAddr::V4(v4)) => (1, v4.octets().to_vec()),
+            Some(IpAddr::V6(v6)) => (5, v6.octets().to_vec()),
+            None => (2, b"sing-box".to_vec()),
+        }
+    };
+    body.push(id_type);
+    body.extend_from_slice(&[0, 0, 0]);
+    body.extend_from_slice(&data);
+    IkePayload { payload_type, body }
+}
+
+fn auth_payload(psk: &[u8], signed_octets: &[u8]) -> IkePayload {
+    let key = prf(psk, b"Key Pad for IKEv2");
+    let auth = prf(&key, signed_octets);
+    let mut body = vec![2, 0, 0, 0];
+    body.extend_from_slice(&auth);
+    IkePayload {
+        payload_type: PL_AUTH,
+        body,
+    }
+}
+
+fn verify_auth(psk: &[u8], signed_octets: &[u8], payload: &IkePayload) -> bool {
+    if payload.body.len() < 4 || payload.body[0] != 2 {
+        return false;
+    }
+    let expected = auth_payload(psk, signed_octets);
+    expected.body[4..] == payload.body[4..]
+}
+
+fn cp_payload(cfg_type: u8, attrs: &[(u16, Vec<u8>)]) -> IkePayload {
+    let mut body = vec![cfg_type, 0, 0, 0];
+    for (attr_type, value) in attrs {
+        body.extend_from_slice(&attr_type.to_be_bytes());
+        body.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        body.extend_from_slice(value);
+    }
+    IkePayload {
+        payload_type: PL_CP,
+        body,
+    }
+}
+
+fn parse_cp(body: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    let mut attrs = Vec::new();
+    if body.len() < 4 {
+        return attrs;
+    }
+    let mut offset = 4;
+    while offset + 4 <= body.len() {
+        let attr_type = u16::from_be_bytes(body[offset..offset + 2].try_into().unwrap()) & 0x7fff;
+        let length = u16::from_be_bytes(body[offset + 2..offset + 4].try_into().unwrap()) as usize;
+        if offset + 4 + length > body.len() {
+            break;
+        }
+        attrs.push((attr_type, body[offset + 4..offset + 4 + length].to_vec()));
+        offset += 4 + length;
+    }
+    attrs
+}
+
+fn ts_payload(payload_type: u8, ranges: &[(IpAddr, IpAddr)]) -> IkePayload {
+    let mut body = vec![ranges.len() as u8, 0, 0, 0];
+    for (start, end) in ranges {
+        match (start, end) {
+            (IpAddr::V4(s), IpAddr::V4(e)) => {
+                body.push(7);
+                body.push(0);
+                body.extend_from_slice(&16u16.to_be_bytes());
+                body.extend_from_slice(&0u16.to_be_bytes());
+                body.extend_from_slice(&65535u16.to_be_bytes());
+                body.extend_from_slice(&s.octets());
+                body.extend_from_slice(&e.octets());
+            }
+            (IpAddr::V6(s), IpAddr::V6(e)) => {
+                body.push(8);
+                body.push(0);
+                body.extend_from_slice(&40u16.to_be_bytes());
+                body.extend_from_slice(&0u16.to_be_bytes());
+                body.extend_from_slice(&65535u16.to_be_bytes());
+                body.extend_from_slice(&s.octets());
+                body.extend_from_slice(&e.octets());
+            }
+            _ => {}
+        }
+    }
+    IkePayload { payload_type, body }
+}
+
+fn parse_ts(body: &[u8]) -> Vec<(IpAddr, IpAddr)> {
+    let mut ranges = Vec::new();
+    if body.len() < 4 {
+        return ranges;
+    }
+    let count = body[0] as usize;
+    let mut offset = 4;
+    for _ in 0..count {
+        if offset + 8 > body.len() {
+            break;
+        }
+        let ts_type = body[offset];
+        let length = u16::from_be_bytes(body[offset + 2..offset + 4].try_into().unwrap()) as usize;
+        if length < 8 || offset + length > body.len() {
+            break;
+        }
+        let selector = &body[offset..offset + length];
+        match ts_type {
+            7 if length >= 16 => {
+                ranges.push((
+                    IpAddr::V4(std::net::Ipv4Addr::new(
+                        selector[8],
+                        selector[9],
+                        selector[10],
+                        selector[11],
+                    )),
+                    IpAddr::V4(std::net::Ipv4Addr::new(
+                        selector[12],
+                        selector[13],
+                        selector[14],
+                        selector[15],
+                    )),
+                ));
+            }
+            8 if length >= 40 => {
+                let mut start = [0u8; 16];
+                let mut end = [0u8; 16];
+                start.copy_from_slice(&selector[8..24]);
+                end.copy_from_slice(&selector[24..40]);
+                ranges.push((
+                    IpAddr::V6(std::net::Ipv6Addr::from(start)),
+                    IpAddr::V6(std::net::Ipv6Addr::from(end)),
+                ));
+            }
+            _ => {}
+        }
+        offset += length;
+    }
+    ranges
+}
+
+fn notify_payload(notify_type: u16, data: &[u8]) -> IkePayload {
+    let mut body = vec![0, 0];
+    body.extend_from_slice(&notify_type.to_be_bytes());
+    body.extend_from_slice(data);
+    IkePayload {
+        payload_type: PL_NOTIFY,
+        body,
+    }
+}
+
+fn nat_d_payload(notify_type: u16, spi_i: u64, spi_r: u64, addr: SocketAddr) -> IkePayload {
+    let mut hasher = Sha1::new();
+    hasher.update(spi_i.to_be_bytes());
+    hasher.update(spi_r.to_be_bytes());
+    match addr.ip() {
+        IpAddr::V4(v4) => hasher.update(v4.octets()),
+        IpAddr::V6(v6) => hasher.update(v6.octets()),
+    }
+    hasher.update(addr.port().to_be_bytes());
+    notify_payload(notify_type, &hasher.finalize())
+}
+
+// ---- IKE SA keys + SK encryption ----
+
+struct IkeKeys {
+    sk_d: Vec<u8>,
+    sk_ei: Vec<u8>, // 32 key + 4 salt
+    sk_er: Vec<u8>,
+    sk_pi: Vec<u8>,
+    sk_pr: Vec<u8>,
+}
+
+fn derive_ike_keys(
+    shared: &[u8],
+    nonce_i: &[u8],
+    nonce_r: &[u8],
+    spi_i: u64,
+    spi_r: u64,
+) -> IkeKeys {
+    let mut seed = nonce_i.to_vec();
+    seed.extend_from_slice(nonce_r);
+    let skeyseed = prf(&seed, shared);
+    let mut expand_seed = seed.clone();
+    expand_seed.extend_from_slice(&spi_i.to_be_bytes());
+    expand_seed.extend_from_slice(&spi_r.to_be_bytes());
+    let material = prf_plus(&skeyseed, &expand_seed, 32 + 36 + 36 + 32 + 32);
+    IkeKeys {
+        sk_d: material[0..32].to_vec(),
+        sk_ei: material[32..68].to_vec(),
+        sk_er: material[68..104].to_vec(),
+        sk_pi: material[104..136].to_vec(),
+        sk_pr: material[136..168].to_vec(),
+    }
+}
+
+fn child_keymat(sk_d: &[u8], nonce_i: &[u8], nonce_r: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut seed = nonce_i.to_vec();
+    seed.extend_from_slice(nonce_r);
+    let material = prf_plus(sk_d, &seed, 72);
+    (material[..36].to_vec(), material[36..].to_vec())
+}
+
+fn sk_encrypt(
+    key_salt: &[u8],
+    header_prefix: &[u8], // IKE header + preceding payloads, length patched later by caller
+    inner: &[IkePayload],
+    iv_counter: u64,
+) -> IkePayload {
+    // Serialize inner chain.
+    let mut plain = Vec::new();
+    for (index, payload) in inner.iter().enumerate() {
+        let next = inner.get(index + 1).map(|p| p.payload_type).unwrap_or(0);
+        plain.push(next);
+        plain.push(0);
+        plain.extend_from_slice(&((payload.body.len() + 4) as u16).to_be_bytes());
+        plain.extend_from_slice(&payload.body);
+    }
+    plain.push(0); // pad length
+    let iv = iv_counter.to_be_bytes();
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(&key_salt[32..36]);
+    nonce[4..].copy_from_slice(&iv);
+    let cipher = Aes256Gcm::new_from_slice(&key_salt[..32]).unwrap();
+    // AAD = header_prefix + SK generic header. The generic header
+    // next-payload is the first inner type; length computed here.
+    let sk_length = 4 + 8 + plain.len() + 16;
+    let mut aad = header_prefix.to_vec();
+    aad.push(inner.first().map(|p| p.payload_type).unwrap_or(0));
+    aad.push(0);
+    aad.extend_from_slice(&(sk_length as u16).to_be_bytes());
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            AeadPayload {
+                msg: &plain,
+                aad: &aad,
+            },
+        )
+        .expect("aes-gcm encrypt");
+    let mut body = iv.to_vec();
+    body.extend_from_slice(&ciphertext);
+    IkePayload {
+        payload_type: PL_SK,
+        body,
+    }
+}
+
+/// Build a full SK-protected message. `preceding` payloads before
+/// SK are not used by the subset (SK is the only payload).
+#[allow(clippy::too_many_arguments)]
+fn build_sk_message(
+    spi_i: u64,
+    spi_r: u64,
+    exchange: u8,
+    flags: u8,
+    message_id: u32,
+    key_salt: &[u8],
+    inner: &[IkePayload],
+    iv_counter: u64,
+) -> Vec<u8> {
+    // Header with placeholder length; AAD uses final length.
+    let inner_len: usize = inner.iter().map(|p| p.body.len() + 4).sum();
+    let total = 28 + 4 + 8 + (inner_len + 1) + 16;
+    let mut header = Vec::new();
+    header.extend_from_slice(&spi_i.to_be_bytes());
+    header.extend_from_slice(&spi_r.to_be_bytes());
+    header.push(PL_SK);
+    header.push(0x20);
+    header.push(exchange);
+    header.push(flags);
+    header.extend_from_slice(&message_id.to_be_bytes());
+    header.extend_from_slice(&(total as u32).to_be_bytes());
+    let sk = sk_encrypt(key_salt, &header, inner, iv_counter);
+    let mut out = header;
+    out.push(inner.first().map(|p| p.payload_type).unwrap_or(0));
+    out.push(0);
+    out.extend_from_slice(&((sk.body.len() + 4) as u16).to_be_bytes());
+    out.extend_from_slice(&sk.body);
+    out
+}
+
+fn sk_decrypt(message: &Message, key_salt: &[u8]) -> Result<Vec<IkePayload>, CoreError> {
+    let sk_index = message
+        .payloads
+        .iter()
+        .position(|p| p.payload_type == PL_SK)
+        .ok_or_else(|| msg("ikev2: missing SK payload"))?;
+    let sk = &message.payloads[sk_index];
+    if sk.body.len() < 8 + 16 + 1 {
+        return Err(msg("ikev2: SK payload too short"));
+    }
+    // Reconstruct AAD: raw bytes up to and including SK generic
+    // header. Find SK offset by walking payload lengths.
+    let mut offset = 28;
+    for payload in &message.payloads[..sk_index] {
+        offset += 4 + payload.body.len();
+    }
+    let aad = &message.raw[..offset + 4];
+    let first_inner = message.raw[offset];
+    let iv = &sk.body[..8];
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(&key_salt[32..36]);
+    nonce[4..].copy_from_slice(iv);
+    let cipher = Aes256Gcm::new_from_slice(&key_salt[..32]).unwrap();
+    let plain = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce),
+            AeadPayload {
+                msg: &sk.body[8..],
+                aad,
+            },
+        )
+        .map_err(|_| msg("ikev2: SK decryption failed"))?;
+    if plain.is_empty() {
+        return Err(msg("ikev2: empty SK plaintext"));
+    }
+    let pad_length = *plain.last().unwrap() as usize;
+    if pad_length + 1 > plain.len() {
+        return Err(msg("ikev2: invalid SK padding"));
+    }
+    let inner_bytes = &plain[..plain.len() - pad_length - 1];
+    let mut payloads = Vec::new();
+    let mut next = first_inner;
+    let mut inner_offset = 0;
+    while next != 0 {
+        if inner_offset + 4 > inner_bytes.len() {
+            return Err(msg("ikev2: truncated inner payload"));
+        }
+        let following = inner_bytes[inner_offset];
+        let length = u16::from_be_bytes(
+            inner_bytes[inner_offset + 2..inner_offset + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        if length < 4 || inner_offset + length > inner_bytes.len() {
+            return Err(msg("ikev2: invalid inner payload length"));
+        }
+        payloads.push(IkePayload {
+            payload_type: next,
+            body: inner_bytes[inner_offset + 4..inner_offset + length].to_vec(),
+        });
+        inner_offset += length;
+        next = following;
+    }
+    Ok(payloads)
+}
+
+// ---- ESP ----
+
+struct EspSa {
+    spi_in: u32,
+    spi_out: u32,
+    key_in: Vec<u8>, // 32 key + 4 salt
+    key_out: Vec<u8>,
+    seq_out: AtomicU32,
+    replay: Mutex<ReplayWindow>,
+}
+
+struct ReplayWindow {
+    highest: u32,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    fn check_and_update(&mut self, seq: u32) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        if seq > self.highest {
+            let shift = seq - self.highest;
+            self.bitmap = if shift >= 64 {
+                1
+            } else {
+                (self.bitmap << shift) | 1
+            };
+            self.highest = seq;
+            true
+        } else {
+            let diff = self.highest - seq;
+            if diff >= 64 {
+                return false;
+            }
+            let mask = 1u64 << diff;
+            if self.bitmap & mask != 0 {
+                return false;
+            }
+            self.bitmap |= mask;
+            true
+        }
+    }
+}
+
+impl EspSa {
+    fn encrypt(&self, packet: &[u8]) -> Vec<u8> {
+        let seq = self.seq_out.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut plain = packet.to_vec();
+        let next_header = if packet.first().map(|b| b >> 4) == Some(6) {
+            41
+        } else {
+            4
+        };
+        let pad = (4 - ((plain.len() + 2) % 4)) % 4;
+        for i in 0..pad {
+            plain.push((i + 1) as u8);
+        }
+        plain.push(pad as u8);
+        plain.push(next_header);
+        let iv = (seq as u64).to_be_bytes();
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&self.key_out[32..36]);
+        nonce[4..].copy_from_slice(&iv);
+        let mut header = Vec::new();
+        header.extend_from_slice(&self.spi_out.to_be_bytes());
+        header.extend_from_slice(&seq.to_be_bytes());
+        let cipher = Aes256Gcm::new_from_slice(&self.key_out[..32]).unwrap();
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                AeadPayload {
+                    msg: &plain,
+                    aad: &header,
+                },
+            )
+            .expect("esp encrypt");
+        let mut out = header;
+        out.extend_from_slice(&iv);
+        out.extend_from_slice(&ciphertext);
+        out
+    }
+
+    async fn decrypt(&self, data: &[u8]) -> Option<Vec<u8>> {
+        if data.len() < 8 + 8 + 16 + 2 {
+            return None;
+        }
+        let spi = u32::from_be_bytes(data[0..4].try_into().unwrap());
+        if spi != self.spi_in {
+            return None;
+        }
+        let seq = u32::from_be_bytes(data[4..8].try_into().unwrap());
+        let iv = &data[8..16];
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&self.key_in[32..36]);
+        nonce[4..].copy_from_slice(iv);
+        let cipher = Aes256Gcm::new_from_slice(&self.key_in[..32]).unwrap();
+        let plain = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                AeadPayload {
+                    msg: &data[16..],
+                    aad: &data[..8],
+                },
+            )
+            .ok()?;
+        if plain.len() < 2 {
+            return None;
+        }
+        let pad_length = plain[plain.len() - 2] as usize;
+        if pad_length + 2 > plain.len() {
+            return None;
+        }
+        if !self.replay.lock().await.check_and_update(seq) {
+            return None;
+        }
+        Some(plain[..plain.len() - pad_length - 2].to_vec())
+    }
+}
+
+// ---- Client ----
 
 pub async fn start_client(
-    _engine: Arc<dyn DialContext>,
+    engine: Arc<dyn DialContext>,
     tag: String,
-    _options: option::IkeV2ClientOptions,
+    options: IkeV2ClientOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
-    Err(msg(format!("ikev2-client endpoint {tag}: unimplemented")))
+    let mut problems = options.common.start_problems("ikev2-client");
+    if options.common.detour.is_some() {
+        problems.push("detour (UDP detour unimplemented)".into());
+    }
+    if !options.certificate.is_empty() || !options.certificate_path.is_empty() {
+        problems.push("certificate (certificate authentication unimplemented)".into());
+    }
+    if !options.username.is_empty() || !options.password.is_empty() {
+        problems.push("username/password (EAP authentication unimplemented)".into());
+    }
+    if options.pre_shared_key.is_empty() {
+        problems.push("missing pre_shared_key (only PSK authentication implemented)".into());
+    }
+    if !problems.is_empty() {
+        return Err(msg(format!(
+            "ikev2-client endpoint {tag}: {}",
+            problems.join(", ")
+        )));
+    }
+    check_proposal_strings(&options.ike_proposals, "ike_proposals")?;
+    check_proposal_strings(&options.esp_proposals, "esp_proposals")?;
+
+    let resolver = options.common.domain_resolver.as_ref();
+    let ips = engine
+        .resolve_domain(
+            &options.server,
+            resolver.map(|r| r.server.as_str()),
+            resolver.and_then(|r| r.strategy.as_deref()),
+            &tag,
+            false,
+        )
+        .await?;
+    let server_ip = ips.first().copied().ok_or_else(|| {
+        msg(format!(
+            "ikev2-client endpoint {tag}: server did not resolve"
+        ))
+    })?;
+    let server_port = if options.server_port == 0 {
+        500
+    } else {
+        options.server_port
+    };
+    let nat_port = if options.nat_traversal_port == 0 {
+        4500
+    } else {
+        options.nat_traversal_port
+    };
+    let encapsulation = options.transport == "udp_encapsulation";
+    let mut peer = SocketAddr::new(server_ip, server_port);
+    let bind: SocketAddr = if server_ip.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let socket = Arc::new(
+        UdpSocket::bind(bind)
+            .await
+            .map_err(|e| msg(format!("ikev2-client bind: {e}")))?,
+    );
+    let local_addr = socket.local_addr().unwrap();
+
+    let spi_i = random_u64();
+    let mut dh_group = DH_CURVE25519;
+    let mut cookie: Option<Vec<u8>> = None;
+    let (message1, message2, keys, nonce_i, nonce_r, spi_r, nat_detected) = loop {
+        let keypair = dh_generate(dh_group)?;
+        let nonce_i = random_bytes(32);
+        let proposals = vec![
+            Proposal {
+                num: 1,
+                protocol: 1,
+                spi: vec![],
+                dh_group: Some(DH_CURVE25519),
+            },
+            Proposal {
+                num: 2,
+                protocol: 1,
+                spi: vec![],
+                dh_group: Some(DH_P256),
+            },
+        ];
+        let mut payloads = Vec::new();
+        if let Some(cookie) = &cookie {
+            payloads.push(notify_payload(NOTIFY_COOKIE, cookie));
+        }
+        payloads.push(sa_payload(&proposals));
+        let mut ke_body = Vec::new();
+        ke_body.extend_from_slice(&dh_group.to_be_bytes());
+        ke_body.extend_from_slice(&[0, 0]);
+        ke_body.extend_from_slice(&keypair.public);
+        payloads.push(IkePayload {
+            payload_type: PL_KE,
+            body: ke_body,
+        });
+        payloads.push(IkePayload {
+            payload_type: PL_NONCE,
+            body: nonce_i.clone(),
+        });
+        payloads.push(nat_d_payload(NOTIFY_NAT_D_SRC, spi_i, 0, local_addr));
+        payloads.push(nat_d_payload(NOTIFY_NAT_D_DST, spi_i, 0, peer));
+        let request = build_message(spi_i, 0, EX_SA_INIT, 0x08, 0, &payloads);
+        let response =
+            exchange(&socket, peer, &request, encapsulation || peer.port() != 500).await?;
+        let message = parse_message(&response)?;
+        if message.exchange != EX_SA_INIT {
+            return Err(msg("ikev2-client: unexpected exchange in SA_INIT response"));
+        }
+        let notifies = message.notifies();
+        if let Some((_, data)) = notifies.iter().find(|(t, _)| *t == NOTIFY_COOKIE) {
+            if cookie.is_some() {
+                return Err(msg("ikev2-client: repeated COOKIE notify"));
+            }
+            cookie = Some(data.clone());
+            continue;
+        }
+        if let Some((_, data)) = notifies.iter().find(|(t, _)| *t == NOTIFY_INVALID_KE) {
+            if data.len() != 2 {
+                return Err(msg("ikev2-client: invalid INVALID_KE_PAYLOAD notify"));
+            }
+            dh_group = u16::from_be_bytes([data[0], data[1]]);
+            continue;
+        }
+        if let Some((notify_type, _)) = notifies.iter().find(|(t, _)| *t < 16384) {
+            return Err(msg(format!(
+                "ikev2-client: SA_INIT error notify {notify_type}"
+            )));
+        }
+        let sa = message
+            .find(PL_SA)
+            .ok_or_else(|| msg("ikev2-client: missing SAr1"))?;
+        let chosen = parse_sa(&sa.body)?;
+        let chosen = chosen
+            .first()
+            .ok_or_else(|| msg("ikev2-client: no acceptable IKE proposal chosen"))?;
+        if chosen.dh_group != Some(dh_group) {
+            return Err(msg("ikev2-client: responder chose different DH group"));
+        }
+        let ke = message
+            .find(PL_KE)
+            .ok_or_else(|| msg("ikev2-client: missing KEr"))?;
+        if ke.body.len() < 4 {
+            return Err(msg("ikev2-client: truncated KEr"));
+        }
+        let shared = dh_shared(&keypair, &ke.body[4..])?;
+        let nonce_r = message
+            .find(PL_NONCE)
+            .ok_or_else(|| msg("ikev2-client: missing Nr"))?
+            .body
+            .clone();
+        let spi_r = message.spi_r;
+        let keys = derive_ike_keys(&shared, &nonce_i, &nonce_r, spi_i, spi_r);
+        // NAT detection: compare NAT-D hashes against observed.
+        let mut nat_detected = encapsulation;
+        for (notify_type, data) in &notifies {
+            let expected = match *notify_type {
+                NOTIFY_NAT_D_SRC => {
+                    nat_d_payload(NOTIFY_NAT_D_SRC, spi_i, spi_r, peer).body[4..].to_vec()
+                }
+                NOTIFY_NAT_D_DST => {
+                    nat_d_payload(NOTIFY_NAT_D_DST, spi_i, spi_r, local_addr).body[4..].to_vec()
+                }
+                _ => continue,
+            };
+            if &expected != data {
+                nat_detected = true;
+            }
+        }
+        break (
+            request,
+            message.raw.clone(),
+            keys,
+            nonce_i,
+            nonce_r,
+            spi_r,
+            nat_detected,
+        );
+    };
+    if nat_detected && peer.port() == 500 {
+        peer.set_port(nat_port);
+    }
+
+    // IKE_AUTH.
+    let esp_spi_in = random_u32();
+    let id_i = id_payload(PL_IDI, &options.local_id, Some(local_addr.ip()));
+    let mut signed = message1.clone();
+    signed.extend_from_slice(&nonce_r);
+    signed.extend_from_slice(&prf(&keys.sk_pi, &id_i.body));
+    let mut inner = vec![id_i];
+    if !options.remote_id.is_empty() {
+        inner.push(id_payload(PL_IDR, &options.remote_id, None));
+    }
+    inner.push(auth_payload(options.pre_shared_key.as_bytes(), &signed));
+    inner.push(cp_payload(
+        1,
+        &[
+            (1, vec![]),
+            (2, vec![]),
+            (3, vec![]),
+            (8, vec![]),
+            (10, vec![]),
+            (13, vec![]),
+            (15, vec![]),
+        ],
+    ));
+    inner.push(sa_payload(&[Proposal {
+        num: 1,
+        protocol: 3,
+        spi: esp_spi_in.to_be_bytes().to_vec(),
+        dh_group: None,
+    }]));
+    let wildcard = vec![
+        (
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(std::net::Ipv4Addr::BROADCAST),
+        ),
+        (
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6(std::net::Ipv6Addr::from(u128::MAX)),
+        ),
+    ];
+    inner.push(ts_payload(PL_TSI, &wildcard));
+    inner.push(ts_payload(PL_TSR, &wildcard));
+    inner.push(notify_payload(NOTIFY_INITIAL_CONTACT, &[]));
+    let auth_request = build_sk_message(spi_i, spi_r, EX_AUTH, 0x08, 1, &keys.sk_ei, &inner, 1);
+    let response = exchange(&socket, peer, &auth_request, true).await?;
+    let message = parse_message(&response)?;
+    if message.exchange != EX_AUTH {
+        return Err(msg("ikev2-client: unexpected exchange in AUTH response"));
+    }
+    let inner = sk_decrypt(&message, &keys.sk_er)?;
+    let find = |payload_type: u8| inner.iter().find(|p| p.payload_type == payload_type);
+    if let Some(notify) = find(PL_NOTIFY) {
+        if notify.body.len() >= 4 {
+            let notify_type = u16::from_be_bytes([notify.body[2], notify.body[3]]);
+            if notify_type < 16384 {
+                return Err(msg(format!(
+                    "ikev2-client: IKE_AUTH error notify {notify_type} (authentication failed?)"
+                )));
+            }
+        }
+    }
+    let id_r = find(PL_IDR).ok_or_else(|| msg("ikev2-client: missing IDr"))?;
+    if !options.remote_id.is_empty() {
+        let expected = id_payload(PL_IDR, &options.remote_id, None);
+        if expected.body != id_r.body {
+            return Err(msg("ikev2-client: remote_id mismatch"));
+        }
+    }
+    let auth = find(PL_AUTH).ok_or_else(|| msg("ikev2-client: missing AUTH"))?;
+    let mut signed_r = message2.clone();
+    signed_r.extend_from_slice(&nonce_i);
+    signed_r.extend_from_slice(&prf(&keys.sk_pr, &id_r.body));
+    if !verify_auth(options.pre_shared_key.as_bytes(), &signed_r, auth) {
+        return Err(msg("ikev2-client: responder AUTH verification failed"));
+    }
+    let sa2 = find(PL_SA).ok_or_else(|| msg("ikev2-client: missing SAr2"))?;
+    let chosen = parse_sa(&sa2.body)?;
+    let esp_spi_out = chosen
+        .first()
+        .and_then(|p| <[u8; 4]>::try_from(p.spi.as_slice()).ok())
+        .map(u32::from_be_bytes)
+        .ok_or_else(|| msg("ikev2-client: missing ESP SPI in SAr2"))?;
+    // Assigned addresses from CP.
+    let mut addresses: Vec<(IpAddr, u8)> = Vec::new();
+    if let Some(cp) = find(PL_CP) {
+        let attrs = parse_cp(&cp.body);
+        let mut v4: Option<IpAddr> = None;
+        let mut v4_bits = 32u8;
+        for (attr_type, value) in &attrs {
+            match attr_type {
+                1 if value.len() == 4 => {
+                    v4 = Some(IpAddr::V4(std::net::Ipv4Addr::new(
+                        value[0], value[1], value[2], value[3],
+                    )));
+                }
+                2 if value.len() == 4 => {
+                    v4_bits =
+                        u32::from_be_bytes(value.as_slice().try_into().unwrap()).count_ones() as u8;
+                }
+                8 if value.len() == 17 => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&value[..16]);
+                    addresses.push((IpAddr::V6(std::net::Ipv6Addr::from(octets)), value[16]));
+                }
+                _ => {}
+            }
+        }
+        if let Some(ip) = v4 {
+            addresses.insert(0, (ip, v4_bits));
+        }
+    }
+    if addresses.is_empty() {
+        // Fall back to TSi single-address selectors.
+        if let Some(tsi) = find(PL_TSI) {
+            for (start, end) in parse_ts(&tsi.body) {
+                if start == end {
+                    addresses.push((start, if start.is_ipv6() { 128 } else { 32 }));
+                }
+            }
+        }
+    }
+    if addresses.is_empty() {
+        return Err(msg(format!(
+            "ikev2-client endpoint {tag}: server assigned no address"
+        )));
+    }
+    let (key_i2r, key_r2i) = child_keymat(&keys.sk_d, &nonce_i, &nonce_r);
+    let esp = Arc::new(EspSa {
+        spi_in: esp_spi_in,
+        spi_out: esp_spi_out,
+        key_in: key_r2i,
+        key_out: key_i2r,
+        seq_out: AtomicU32::new(0),
+        replay: Mutex::new(ReplayWindow {
+            highest: 0,
+            bitmap: 0,
+        }),
+    });
+    let mtu = if options.common.mtu == 0 {
+        1400
+    } else {
+        options.common.mtu as usize
+    };
+    let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (handle, inner_tx) = start_stack(
+        tag.clone(),
+        addresses,
+        mtu,
+        options.common.udp_timeout_duration(),
+        None,
+        packet_out_tx,
+    );
+    let dpd_interval = options
+        .dpd_interval
+        .as_deref()
+        .and_then(option::parse_duration)
+        .unwrap_or(Duration::from_secs(120));
+    tokio::spawn(client_pump(
+        socket,
+        peer,
+        esp,
+        keys,
+        spi_i,
+        spi_r,
+        inner_tx,
+        packet_out_rx,
+        dpd_interval,
+    ));
+    Ok(handle)
+}
+
+async fn exchange(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    request: &[u8],
+    marker: bool,
+) -> Result<Vec<u8>, CoreError> {
+    let mut wire = Vec::new();
+    if marker {
+        wire.extend_from_slice(&[0, 0, 0, 0]);
+    }
+    wire.extend_from_slice(request);
+    let mut timeout = Duration::from_secs(2);
+    for _ in 0..5 {
+        socket
+            .send_to(&wire, peer)
+            .await
+            .map_err(|e| msg(format!("ikev2: send: {e}")))?;
+        let mut buf = vec![0u8; 65536];
+        match tokio::time::timeout(timeout, socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, _))) => {
+                let data = &buf[..n];
+                if data.len() > 4 && data[..4] == [0, 0, 0, 0] {
+                    return Ok(data[4..].to_vec());
+                }
+                return Ok(data.to_vec());
+            }
+            Ok(Err(e)) => return Err(msg(format!("ikev2: receive: {e}"))),
+            Err(_) => timeout *= 2,
+        }
+    }
+    Err(msg("ikev2: exchange timed out"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn client_pump(
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    esp: Arc<EspSa>,
+    keys: IkeKeys,
+    spi_i: u64,
+    spi_r: u64,
+    inner_tx: mpsc::Sender<Vec<u8>>,
+    mut packet_out: mpsc::Receiver<Vec<u8>>,
+    dpd_interval: Duration,
+) {
+    let message_id = AtomicU32::new(2);
+    let iv_counter = AtomicU64::new(2);
+    let mut buf = vec![0u8; 65536];
+    let mut keepalive = tokio::time::interval(Duration::from_secs(20));
+    let mut dpd = tokio::time::interval(dpd_interval);
+    dpd.tick().await;
+    loop {
+        tokio::select! {
+            recv = socket.recv_from(&mut buf) => {
+                let Ok((n, _)) = recv else { break };
+                let data = &buf[..n];
+                if data == [0xff] {
+                    continue;
+                }
+                if data.len() > 4 && data[..4] == [0, 0, 0, 0] {
+                    // IKE message: respond to INFORMATIONAL/DELETE.
+                    if let Ok(message) = parse_message(&data[4..]) {
+                        if message.flags & 0x20 == 0 {
+                            let response = build_sk_message(
+                                spi_i, spi_r, message.exchange, 0x28,
+                                message.message_id, &keys.sk_ei, &[],
+                                iv_counter.fetch_add(1, Ordering::SeqCst),
+                            );
+                            let mut wire = vec![0, 0, 0, 0];
+                            wire.extend_from_slice(&response);
+                            let _ = socket.send_to(&wire, peer).await;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(packet) = esp.decrypt(data).await {
+                    if inner_tx.send(packet).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            packet = packet_out.recv() => {
+                match packet {
+                    Some(packet) => {
+                        let encrypted = esp.encrypt(&packet);
+                        let _ = socket.send_to(&encrypted, peer).await;
+                    }
+                    None => break,
+                }
+            }
+            _ = keepalive.tick() => {
+                let _ = socket.send_to(&[0xff], peer).await;
+            }
+            _ = dpd.tick() => {
+                let request = build_sk_message(
+                    spi_i, spi_r, EX_INFORMATIONAL, 0x08,
+                    message_id.fetch_add(1, Ordering::SeqCst),
+                    &keys.sk_ei, &[],
+                    iv_counter.fetch_add(1, Ordering::SeqCst),
+                );
+                let mut wire = vec![0, 0, 0, 0];
+                wire.extend_from_slice(&request);
+                let _ = socket.send_to(&wire, peer).await;
+            }
+        }
+    }
+}
+
+// ---- Server ----
+
+type IkeSessions = Arc<Mutex<HashMap<u64, Arc<Mutex<ServerSession>>>>>;
+
+struct ServerSession {
+    peer: SocketAddr,
+    spi_i: u64,
+    spi_r: u64,
+    keys: IkeKeys,
+    nonce_i: Vec<u8>,
+    nonce_r: Vec<u8>,
+    message1: Vec<u8>,
+    message2: Vec<u8>,
+    esp: Option<Arc<EspSa>>,
+    client_ips: Vec<IpAddr>,
+    iv_counter: AtomicU64,
+    last_auth_response: Option<Vec<u8>>,
 }
 
 pub async fn start_server(
-    _engine: Arc<dyn DialContext>,
+    engine: Arc<dyn DialContext>,
     tag: String,
-    _options: option::IkeV2ServerOptions,
+    options: IkeV2ServerOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
-    Err(msg(format!("ikev2-server endpoint {tag}: unimplemented")))
+    let mut problems = options.common.start_problems("ikev2-server");
+    if !options.certificate.is_empty() || !options.certificate_path.is_empty() {
+        problems.push("certificate (certificate authentication unimplemented)".into());
+    }
+    if !options.users.is_empty() {
+        problems.push("users (EAP authentication unimplemented)".into());
+    }
+    if options.pre_shared_key.is_empty() {
+        problems.push("missing pre_shared_key (only PSK authentication implemented)".into());
+    }
+    if !problems.is_empty() {
+        return Err(msg(format!(
+            "ikev2-server endpoint {tag}: {}",
+            problems.join(", ")
+        )));
+    }
+    check_proposal_strings(&options.ike_proposals, "ike_proposals")?;
+    check_proposal_strings(&options.esp_proposals, "esp_proposals")?;
+    let addresses = parse_addresses(&options.address);
+    if addresses.is_empty() {
+        return Err(msg(format!("ikev2-server endpoint {tag}: missing address")));
+    }
+    let (bind_host, bind_port) = options.listen.udp_bind();
+    let bind: SocketAddr = format!("{bind_host}:{bind_port}").parse().map_err(|_| {
+        msg(format!(
+            "ikev2-server endpoint {tag}: invalid listen address"
+        ))
+    })?;
+    let socket = Arc::new(
+        UdpSocket::bind(bind)
+            .await
+            .map_err(|e| msg(format!("ikev2-server bind: {e}")))?,
+    );
+    let mtu = if options.common.mtu == 0 {
+        1400
+    } else {
+        options.common.mtu as usize
+    };
+    let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let forwarder = Forwarder {
+        engine: engine.clone(),
+        inbound: tag.clone(),
+        udp_timeout: options.common.udp_timeout_duration(),
+        udp_nat_max: options.common.udp_nat_max,
+    };
+    let (handle, inner_tx) = start_stack(
+        tag.clone(),
+        addresses.clone(),
+        mtu,
+        options.common.udp_timeout_duration(),
+        Some(forwarder),
+        packet_out_tx,
+    );
+    let sessions: IkeSessions = Arc::new(Mutex::new(HashMap::new()));
+    // Return traffic: route by destination IP to a session.
+    let sessions_out = sessions.clone();
+    let socket_out = socket.clone();
+    tokio::spawn(async move {
+        while let Some(packet) = packet_out_rx.recv().await {
+            let Some(parsed) = transport::stack::parse_ip(&packet) else {
+                continue;
+            };
+            let sessions = sessions_out.lock().await;
+            for session in sessions.values() {
+                let session = session.lock().await;
+                if session.client_ips.contains(&parsed.dst) {
+                    if let Some(esp) = &session.esp {
+                        let encrypted = esp.encrypt(&packet);
+                        let _ = socket_out.send_to(&encrypted, session.peer).await;
+                    }
+                    break;
+                }
+            }
+        }
+    });
+    let assigned: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
+    tokio::spawn(server_loop(
+        socket, tag, options, addresses, inner_tx, sessions, assigned,
+    ));
+    Ok(handle)
+}
+
+async fn server_loop(
+    socket: Arc<UdpSocket>,
+    tag: String,
+    options: IkeV2ServerOptions,
+    addresses: Vec<(IpAddr, u8)>,
+    inner_tx: mpsc::Sender<Vec<u8>>,
+    sessions: IkeSessions,
+    assigned: Arc<Mutex<HashSet<IpAddr>>>,
+) {
+    let local_addr = socket.local_addr().unwrap();
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+            break;
+        };
+        let data = buf[..n].to_vec();
+        if data == [0xff] {
+            continue;
+        }
+        if data.len() > 4 && data[..4] == [0, 0, 0, 0] {
+            // IKE message.
+            let Ok(message) = parse_message(&data[4..]) else {
+                continue;
+            };
+            match message.exchange {
+                EX_SA_INIT => {
+                    if let Ok(response) =
+                        handle_sa_init(&message, peer, local_addr, &sessions).await
+                    {
+                        let mut wire = vec![0, 0, 0, 0];
+                        wire.extend_from_slice(&response);
+                        let _ = socket.send_to(&wire, peer).await;
+                    }
+                }
+                EX_AUTH => {
+                    if let Ok(response) = handle_auth(
+                        &message, peer, &tag, &options, &addresses, &sessions, &assigned,
+                    )
+                    .await
+                    {
+                        let mut wire = vec![0, 0, 0, 0];
+                        wire.extend_from_slice(&response);
+                        let _ = socket.send_to(&wire, peer).await;
+                    }
+                }
+                EX_INFORMATIONAL | EX_CREATE_CHILD => {
+                    let session = sessions.lock().await.get(&message.spi_i).cloned();
+                    if let Some(session) = session {
+                        let mut session = session.lock().await;
+                        session.peer = peer;
+                        if message.flags & 0x20 == 0 {
+                            // Check for Delete IKE SA.
+                            let delete_ike = sk_decrypt(&message, &session.keys.sk_ei)
+                                .map(|inner| {
+                                    inner.iter().any(|p| {
+                                        p.payload_type == PL_DELETE && p.body.first() == Some(&1)
+                                    })
+                                })
+                                .unwrap_or(false);
+                            let response = build_sk_message(
+                                session.spi_i,
+                                session.spi_r,
+                                message.exchange,
+                                0x28,
+                                message.message_id,
+                                &session.keys.sk_er,
+                                &[],
+                                session.iv_counter.fetch_add(1, Ordering::SeqCst),
+                            );
+                            let mut wire = vec![0, 0, 0, 0];
+                            wire.extend_from_slice(&response);
+                            let _ = socket.send_to(&wire, peer).await;
+                            if delete_ike {
+                                let spi_i = session.spi_i;
+                                drop(session);
+                                sessions.lock().await.remove(&spi_i);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        // ESP packet: find session by SPI.
+        if data.len() >= 4 {
+            let spi = u32::from_be_bytes(data[0..4].try_into().unwrap());
+            let sessions_snapshot: Vec<Arc<Mutex<ServerSession>>> =
+                sessions.lock().await.values().cloned().collect();
+            for session in sessions_snapshot {
+                let (esp, is_match) = {
+                    let session = session.lock().await;
+                    (
+                        session.esp.clone(),
+                        session.esp.as_ref().is_some_and(|esp| esp.spi_in == spi),
+                    )
+                };
+                if is_match {
+                    if let Some(esp) = esp {
+                        if let Some(packet) = esp.decrypt(&data).await {
+                            // Validate inner source is the client.
+                            if let Some(parsed) = transport::stack::parse_ip(&packet) {
+                                let session = session.lock().await;
+                                if session.client_ips.contains(&parsed.src) {
+                                    let _ = inner_tx.send(packet).await;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_sa_init(
+    message: &Message,
+    peer: SocketAddr,
+    local_addr: SocketAddr,
+    sessions: &IkeSessions,
+) -> Result<Vec<u8>, CoreError> {
+    let sa = message
+        .find(PL_SA)
+        .ok_or_else(|| msg("ikev2-server: missing SAi1"))?;
+    let proposals = parse_sa(&sa.body)?;
+    let ke = message
+        .find(PL_KE)
+        .ok_or_else(|| msg("ikev2-server: missing KEi"))?;
+    if ke.body.len() < 4 {
+        return Err(msg("ikev2-server: truncated KEi"));
+    }
+    let ke_group = u16::from_be_bytes([ke.body[0], ke.body[1]]);
+    let chosen = proposals
+        .iter()
+        .find(|p| p.dh_group == Some(ke_group))
+        .cloned();
+    let Some(chosen) = chosen else {
+        // INVALID_KE_PAYLOAD with the first acceptable group, or
+        // NO_PROPOSAL_CHOSEN when nothing matches.
+        if let Some(first) = proposals.first() {
+            if let Some(group) = first.dh_group {
+                let response = build_message(
+                    message.spi_i,
+                    0,
+                    EX_SA_INIT,
+                    0x28,
+                    0,
+                    &[notify_payload(NOTIFY_INVALID_KE, &group.to_be_bytes())],
+                );
+                return Ok(response);
+            }
+        }
+        let response = build_message(
+            message.spi_i,
+            0,
+            EX_SA_INIT,
+            0x28,
+            0,
+            &[notify_payload(NOTIFY_NO_PROPOSAL, &[])],
+        );
+        return Ok(response);
+    };
+    let nonce_i = message
+        .find(PL_NONCE)
+        .ok_or_else(|| msg("ikev2-server: missing Ni"))?
+        .body
+        .clone();
+    let keypair = dh_generate(ke_group)?;
+    let shared = dh_shared(&keypair, &ke.body[4..])?;
+    let spi_r = random_u64();
+    let nonce_r = random_bytes(32);
+    let keys = derive_ike_keys(&shared, &nonce_i, &nonce_r, message.spi_i, spi_r);
+    let mut ke_body = Vec::new();
+    ke_body.extend_from_slice(&ke_group.to_be_bytes());
+    ke_body.extend_from_slice(&[0, 0]);
+    ke_body.extend_from_slice(&keypair.public);
+    let payloads = vec![
+        sa_payload(&[chosen]),
+        IkePayload {
+            payload_type: PL_KE,
+            body: ke_body,
+        },
+        IkePayload {
+            payload_type: PL_NONCE,
+            body: nonce_r.clone(),
+        },
+        nat_d_payload(NOTIFY_NAT_D_SRC, message.spi_i, spi_r, local_addr),
+        nat_d_payload(NOTIFY_NAT_D_DST, message.spi_i, spi_r, peer),
+    ];
+    let response = build_message(message.spi_i, spi_r, EX_SA_INIT, 0x28, 0, &payloads);
+    let session = ServerSession {
+        peer,
+        spi_i: message.spi_i,
+        spi_r,
+        keys,
+        nonce_i,
+        nonce_r,
+        message1: message.raw.clone(),
+        message2: response.clone(),
+        esp: None,
+        client_ips: Vec::new(),
+        iv_counter: AtomicU64::new(1),
+        last_auth_response: None,
+    };
+    sessions
+        .lock()
+        .await
+        .insert(message.spi_i, Arc::new(Mutex::new(session)));
+    Ok(response)
+}
+
+async fn handle_auth(
+    message: &Message,
+    peer: SocketAddr,
+    _tag: &str,
+    options: &IkeV2ServerOptions,
+    addresses: &[(IpAddr, u8)],
+    sessions: &IkeSessions,
+    assigned: &Arc<Mutex<HashSet<IpAddr>>>,
+) -> Result<Vec<u8>, CoreError> {
+    let session = sessions
+        .lock()
+        .await
+        .get(&message.spi_i)
+        .cloned()
+        .ok_or_else(|| msg("ikev2-server: unknown IKE SA"))?;
+    let mut session = session.lock().await;
+    session.peer = peer;
+    if let Some(cached) = &session.last_auth_response {
+        return Ok(cached.clone());
+    }
+    let inner = sk_decrypt(message, &session.keys.sk_ei)?;
+    let find = |payload_type: u8| inner.iter().find(|p| p.payload_type == payload_type);
+    let id_i = find(PL_IDI).ok_or_else(|| msg("ikev2-server: missing IDi"))?;
+    let auth = find(PL_AUTH).ok_or_else(|| msg("ikev2-server: missing AUTH"))?;
+    let mut signed = session.message1.clone();
+    signed.extend_from_slice(&session.nonce_r);
+    signed.extend_from_slice(&prf(&session.keys.sk_pi, &id_i.body));
+    if !verify_auth(options.pre_shared_key.as_bytes(), &signed, auth) {
+        let response = build_sk_message(
+            session.spi_i,
+            session.spi_r,
+            EX_AUTH,
+            0x28,
+            message.message_id,
+            &session.keys.sk_er,
+            &[notify_payload(NOTIFY_AUTH_FAILED, &[])],
+            session.iv_counter.fetch_add(1, Ordering::SeqCst),
+        );
+        return Ok(response);
+    }
+    let sa2 = find(PL_SA).ok_or_else(|| msg("ikev2-server: missing SAi2"))?;
+    let proposals = parse_sa(&sa2.body)?;
+    let esp_spi_out = proposals
+        .first()
+        .and_then(|p| <[u8; 4]>::try_from(p.spi.as_slice()).ok())
+        .map(u32::from_be_bytes)
+        .ok_or_else(|| msg("ikev2-server: missing ESP SPI in SAi2"))?;
+    // Assign client addresses.
+    let mut client_addresses: Vec<(IpAddr, u8)> = Vec::new();
+    {
+        let mut assigned = assigned.lock().await;
+        for (gateway, bits) in addresses {
+            let mut candidate = next_ip(*gateway);
+            while assigned.contains(&candidate) || addresses.iter().any(|(ip, _)| *ip == candidate)
+            {
+                candidate = next_ip(candidate);
+            }
+            assigned.insert(candidate);
+            client_addresses.push((candidate, *bits));
+        }
+    }
+    session.client_ips = client_addresses.iter().map(|(ip, _)| *ip).collect();
+    let esp_spi_in = random_u32();
+    let (key_i2r, key_r2i) = child_keymat(&session.keys.sk_d, &session.nonce_i, &session.nonce_r);
+    session.esp = Some(Arc::new(EspSa {
+        spi_in: esp_spi_in,
+        spi_out: esp_spi_out,
+        key_in: key_i2r,
+        key_out: key_r2i,
+        seq_out: AtomicU32::new(0),
+        replay: Mutex::new(ReplayWindow {
+            highest: 0,
+            bitmap: 0,
+        }),
+    }));
+    // Response: IDr, AUTH, CP, SAr2, TSi, TSr.
+    let id_r = id_payload(
+        PL_IDR,
+        &options.local_id,
+        addresses.first().map(|(ip, _)| *ip),
+    );
+    let mut signed_r = session.message2.clone();
+    signed_r.extend_from_slice(&session.nonce_i);
+    signed_r.extend_from_slice(&prf(&session.keys.sk_pr, &id_r.body));
+    let mut cp_attrs: Vec<(u16, Vec<u8>)> = Vec::new();
+    for (ip, bits) in &client_addresses {
+        match ip {
+            IpAddr::V4(v4) => {
+                cp_attrs.push((1, v4.octets().to_vec()));
+                let mask = if *bits == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - bits.min(&32))
+                };
+                cp_attrs.push((2, mask.to_be_bytes().to_vec()));
+            }
+            IpAddr::V6(v6) => {
+                let mut value = v6.octets().to_vec();
+                value.push(*bits);
+                cp_attrs.push((8, value));
+            }
+        }
+    }
+    for dns in &options.dns {
+        if let Ok(ip) = dns.parse::<IpAddr>() {
+            match ip {
+                IpAddr::V4(v4) => cp_attrs.push((3, v4.octets().to_vec())),
+                IpAddr::V6(v6) => cp_attrs.push((10, v6.octets().to_vec())),
+            }
+        }
+    }
+    let routes = parse_addresses(&options.advertise_routes);
+    let mut ts_r_ranges: Vec<(IpAddr, IpAddr)> = routes
+        .iter()
+        .map(|(ip, bits)| prefix_range(*ip, *bits))
+        .collect();
+    if ts_r_ranges.is_empty() {
+        ts_r_ranges = vec![
+            (
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                IpAddr::V4(std::net::Ipv4Addr::BROADCAST),
+            ),
+            (
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                IpAddr::V6(std::net::Ipv6Addr::from(u128::MAX)),
+            ),
+        ];
+    }
+    let ts_i_ranges: Vec<(IpAddr, IpAddr)> =
+        client_addresses.iter().map(|(ip, _)| (*ip, *ip)).collect();
+    let inner = vec![
+        id_r,
+        auth_payload(options.pre_shared_key.as_bytes(), &signed_r),
+        cp_payload(2, &cp_attrs),
+        sa_payload(&[Proposal {
+            num: 1,
+            protocol: 3,
+            spi: esp_spi_in.to_be_bytes().to_vec(),
+            dh_group: None,
+        }]),
+        ts_payload(PL_TSI, &ts_i_ranges),
+        ts_payload(PL_TSR, &ts_r_ranges),
+    ];
+    let response = build_sk_message(
+        session.spi_i,
+        session.spi_r,
+        EX_AUTH,
+        0x28,
+        message.message_id,
+        &session.keys.sk_er,
+        &inner,
+        session.iv_counter.fetch_add(1, Ordering::SeqCst),
+    );
+    session.last_auth_response = Some(response.clone());
+    Ok(response)
+}
+
+fn next_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4((u32::from(v4).wrapping_add(1)).into()),
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6).wrapping_add(1)).into()),
+    }
+}
+
+fn prefix_range(ip: IpAddr, bits: u8) -> (IpAddr, IpAddr) {
+    match ip {
+        IpAddr::V4(v4) => {
+            let addr = u32::from(v4);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits.min(32))
+            };
+            (
+                IpAddr::V4((addr & mask).into()),
+                IpAddr::V4((addr | !mask).into()),
+            )
+        }
+        IpAddr::V6(v6) => {
+            let addr = u128::from(v6);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - bits.min(128))
+            };
+            (
+                IpAddr::V6((addr & mask).into()),
+                IpAddr::V6((addr | !mask).into()),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dh_shared_secret_agrees() {
+        for group in [DH_CURVE25519, DH_P256] {
+            let a = dh_generate(group).unwrap();
+            let b = dh_generate(group).unwrap();
+            assert_eq!(
+                dh_shared(&a, &b.public).unwrap(),
+                dh_shared(&b, &a.public).unwrap(),
+                "group {group}"
+            );
+        }
+    }
+
+    #[test]
+    fn sk_roundtrip_and_auth() {
+        let keys = derive_ike_keys(b"shared", b"nonce-i", b"nonce-r", 111, 222);
+        let inner = vec![
+            id_payload(PL_IDI, "client.example.com", None),
+            notify_payload(NOTIFY_INITIAL_CONTACT, &[]),
+        ];
+        let wire = build_sk_message(111, 222, EX_AUTH, 0x08, 1, &keys.sk_ei, &inner, 7);
+        let message = parse_message(&wire).unwrap();
+        let decoded = sk_decrypt(&message, &keys.sk_ei).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].body, inner[0].body);
+        // AUTH verify.
+        let signed = b"signed-octets";
+        let auth = auth_payload(b"psk", signed);
+        assert!(verify_auth(b"psk", signed, &auth));
+        assert!(!verify_auth(b"wrong", signed, &auth));
+    }
+
+    #[tokio::test]
+    async fn esp_roundtrip_and_replay() {
+        let (key_i2r, key_r2i) = child_keymat(&[7u8; 32], b"ni", b"nr");
+        let sender = EspSa {
+            spi_in: 100,
+            spi_out: 200,
+            key_in: key_r2i.clone(),
+            key_out: key_i2r.clone(),
+            seq_out: AtomicU32::new(0),
+            replay: Mutex::new(ReplayWindow {
+                highest: 0,
+                bitmap: 0,
+            }),
+        };
+        let receiver = EspSa {
+            spi_in: 200,
+            spi_out: 100,
+            key_in: key_i2r,
+            key_out: key_r2i,
+            seq_out: AtomicU32::new(0),
+            replay: Mutex::new(ReplayWindow {
+                highest: 0,
+                bitmap: 0,
+            }),
+        };
+        let packet = [0x45u8; 40];
+        let encrypted = sender.encrypt(&packet);
+        assert_eq!(receiver.decrypt(&encrypted).await.unwrap(), packet);
+        // Replay rejected.
+        assert!(receiver.decrypt(&encrypted).await.is_none());
+    }
 }

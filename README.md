@@ -39,7 +39,12 @@ adapter traits.
   (smux/yamux/h2mux), userspace IP stack device.
 - `proto` — inbound (mixed, tun) and outbound protocol
   implementations plus groups (reference: `protocol/`).
-- `endpoint` — WireGuard endpoint (reference: `protocol/wireguard/`).
+- `endpoint` — WireGuard, MASQUE CONNECT-IP (client/server),
+  OpenVPN (static_key + TLS, client/server), OpenConnect CSTP
+  client, IKEv2 PSK (client/server) endpoints on a generic
+  smoltcp inner stack; Tailscale is modeled and errors
+  explicitly (official embeds Go tsnet). Reference:
+  `protocol/{wireguard,masque,openvpn,openconnect,ikev2,tailscale}/`.
 - `engine` — route evaluation, DNS layer, providers, UDP NAT
   sessions, urltest health checks, rule-sets/SRS, services
   (log, cache_file, clash_api, ntp).

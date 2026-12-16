@@ -28,3 +28,6 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 getrandom = { workspace = true }
 x25519-dalek = { workspace = true }
+p256 = { workspace = true }
+md-5 = { workspace = true }
+webpki-roots = { workspace = true }

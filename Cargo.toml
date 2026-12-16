@@ -38,6 +38,7 @@ boringtun = "0.7"
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
 h2 = "0.4"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+p256 = { version = "0.13", features = ["ecdh"] }
 ml-kem = "0.3"
 argon2 = "0.6"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring", "x509-parser"] }

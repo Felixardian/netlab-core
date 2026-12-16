@@ -219,6 +219,7 @@ async fn masque_real_chain_tcp_and_udp_echo() {
 /// Mock AnyConnect gateway: XML aggregate auth + CSTP tunnel,
 /// inner packets bridged to an endpoint stack whose forwarder
 /// dials direct (echo servers on 127.0.0.1).
+#[allow(deprecated)]
 async fn spawn_cstp_gateway() -> u16 {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_der = cert.cert.der().clone();
@@ -414,4 +415,216 @@ async fn openconnect_cstp_real_chain_tcp_and_udp_echo() {
     if std::env::var("SINGBOX_RUST_UDP_TESTS").as_deref() == Ok("1") {
         udp_echo(&client, "127.0.0.1", echo_udp, b"cstp-udp").await;
     }
+}
+
+#[tokio::test]
+#[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
+async fn ikev2_real_chain_tcp_and_udp_echo() {
+    udp_gate();
+    let echo_tcp = spawn_tcp_echo().await;
+    let echo_udp = spawn_udp_echo().await;
+    let server_port = free_udp_port();
+    let server_json = format!(
+        r#"{{
+          "endpoints": [{{
+            "type": "ikev2-server", "tag": "ike-in",
+            "listen": "127.0.0.1", "listen_port": {server_port},
+            "pre_shared_key": "shared-secret",
+            "local_id": "vpn.example.com",
+            "address": ["10.10.0.1/24"],
+            "advertise_routes": ["0.0.0.0/0"],
+            "dns": ["1.1.1.1"]
+          }}],
+          "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "route": {{"final": "direct"}}
+        }}"#
+    );
+    let server = Engine::new(option::parse(&server_json).unwrap());
+    server.start_endpoints().await.unwrap();
+
+    let client_json = format!(
+        r#"{{
+          "inbounds": [{{"type": "mixed", "tag": "mixed-in",
+                         "listen": "127.0.0.1", "listen_port": 0}}],
+          "endpoints": [{{
+            "type": "ikev2-client", "tag": "ike",
+            "server": "127.0.0.1", "server_port": {server_port},
+            "transport": "udp_encapsulation",
+            "pre_shared_key": "shared-secret",
+            "local_id": "client.example.com",
+            "remote_id": "vpn.example.com"
+          }}],
+          "outbounds": [{{"type": "selector", "tag": "proxy", "outbounds": ["ike"]}}],
+          "route": {{"final": "proxy"}}
+        }}"#
+    );
+    let client = std::sync::Arc::new(Engine::new(option::parse(&client_json).unwrap()));
+    let addrs = client.start_inbounds().await.unwrap();
+    let mixed = addrs["mixed-in"];
+    socks_echo(mixed, [127, 0, 0, 1], echo_tcp, b"hello ikev2").await;
+    udp_echo(&client, "127.0.0.1", echo_udp, b"ikev2-udp").await;
+}
+
+fn static_key_lines() -> Vec<String> {
+    // Deterministic 256-byte static key as hex lines.
+    let bytes: Vec<u8> = (0..256).map(|i| (i * 7 + 3) as u8).collect();
+    bytes
+        .chunks(16)
+        .map(|chunk| chunk.iter().map(|b| format!("{b:02x}")).collect())
+        .collect()
+}
+
+#[tokio::test]
+async fn openvpn_static_key_tcp_real_chain() {
+    let echo_tcp = spawn_tcp_echo().await;
+    let server_port = free_udp_port();
+    let key = static_key_lines();
+    let server_json = serde_json::json!({
+        "endpoints": [{
+            "type": "openvpn-server", "tag": "ovpn-in",
+            "listen": "127.0.0.1", "listen_port": server_port,
+            "mode": "static_key", "network": "tcp",
+            "address": ["10.11.0.1/24"], "peer_address": "10.11.0.2",
+            "static_key": key, "key_direction": "server",
+            "cipher": "AES-256-CBC", "auth": "SHA256"
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"final": "direct"}
+    })
+    .to_string();
+    let server = Engine::new(option::parse(&server_json).unwrap());
+    server.start_endpoints().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let client_json = serde_json::json!({
+        "inbounds": [{"type": "mixed", "tag": "mixed-in",
+                      "listen": "127.0.0.1", "listen_port": 0}],
+        "endpoints": [{
+            "type": "openvpn-client", "tag": "ovpn",
+            "server": "127.0.0.1", "server_port": server_port,
+            "mode": "static_key", "network": "tcp",
+            "address": ["10.11.0.2/24"], "peer_address": "10.11.0.1",
+            "static_key": static_key_lines(), "key_direction": "client",
+            "cipher": "AES-256-CBC", "auth": "SHA256"
+        }],
+        "outbounds": [{"type": "selector", "tag": "proxy", "outbounds": ["ovpn"]}],
+        "route": {"final": "proxy"}
+    })
+    .to_string();
+    let client = std::sync::Arc::new(Engine::new(option::parse(&client_json).unwrap()));
+    let addrs = client.start_inbounds().await.unwrap();
+    socks_echo(addrs["mixed-in"], [127, 0, 0, 1], echo_tcp, b"hello static").await;
+}
+
+#[tokio::test]
+async fn openvpn_tls_tcp_real_chain() {
+    let echo_tcp = spawn_tcp_echo().await;
+    let echo_udp = spawn_udp_echo().await;
+    let server_port = free_udp_port();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let server_json = serde_json::json!({
+        "endpoints": [{
+            "type": "openvpn-server", "tag": "ovpn-in",
+            "listen": "127.0.0.1", "listen_port": server_port,
+            "network": "tcp",
+            "address": ["10.12.0.1/24"],
+            "users": [{"username": "alice", "password": "secret"}],
+            "tls": {"certificate": [cert_pem], "key": [key_pem],
+                    "control_wrap": {"type": "tls_crypt",
+                                     "key": static_key_lines()}}
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"final": "direct"}
+    })
+    .to_string();
+    let server = Engine::new(option::parse(&server_json).unwrap());
+    server.start_endpoints().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let client_json = serde_json::json!({
+        "inbounds": [{"type": "mixed", "tag": "mixed-in",
+                      "listen": "127.0.0.1", "listen_port": 0}],
+        "endpoints": [{
+            "type": "openvpn-client", "tag": "ovpn",
+            "server": "127.0.0.1", "server_port": server_port,
+            "network": "tcp",
+            "username": "alice", "password": "secret",
+            "tls": {"server_name": "localhost",
+                    "certificate": [cert_pem],
+                    "control_wrap": {"type": "tls_crypt",
+                                     "key": static_key_lines()}}
+        }],
+        "outbounds": [{"type": "selector", "tag": "proxy", "outbounds": ["ovpn"]}],
+        "route": {"final": "proxy"}
+    })
+    .to_string();
+    let client = std::sync::Arc::new(Engine::new(option::parse(&client_json).unwrap()));
+    let addrs = client.start_inbounds().await.unwrap();
+    socks_echo(
+        addrs["mixed-in"],
+        [127, 0, 0, 1],
+        echo_tcp,
+        b"hello openvpn tls",
+    )
+    .await;
+    if std::env::var("SINGBOX_RUST_UDP_TESTS").as_deref() == Ok("1") {
+        udp_echo(&client, "127.0.0.1", echo_udp, b"ovpn-udp").await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
+async fn openvpn_tls_udp_real_chain() {
+    udp_gate();
+    let echo_tcp = spawn_tcp_echo().await;
+    let echo_udp = spawn_udp_echo().await;
+    let server_port = free_udp_port();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let server_json = serde_json::json!({
+        "endpoints": [{
+            "type": "openvpn-server", "tag": "ovpn-in",
+            "listen": "127.0.0.1", "listen_port": server_port,
+            "address": ["10.13.0.1/24"],
+            "tls": {"certificate": [cert_pem], "key": [key_pem],
+                    "control_wrap": {"type": "tls_auth",
+                                     "key": static_key_lines(),
+                                     "direction": "server"}}
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"final": "direct"}
+    })
+    .to_string();
+    let server = Engine::new(option::parse(&server_json).unwrap());
+    server.start_endpoints().await.unwrap();
+
+    let client_json = serde_json::json!({
+        "inbounds": [{"type": "mixed", "tag": "mixed-in",
+                      "listen": "127.0.0.1", "listen_port": 0}],
+        "endpoints": [{
+            "type": "openvpn-client", "tag": "ovpn",
+            "server": "127.0.0.1", "server_port": server_port,
+            "tls": {"server_name": "localhost",
+                    "certificate": [cert_pem],
+                    "control_wrap": {"type": "tls_auth",
+                                     "key": static_key_lines(),
+                                     "direction": "client"}}
+        }],
+        "outbounds": [{"type": "selector", "tag": "proxy", "outbounds": ["ovpn"]}],
+        "route": {"final": "proxy"}
+    })
+    .to_string();
+    let client = std::sync::Arc::new(Engine::new(option::parse(&client_json).unwrap()));
+    let addrs = client.start_inbounds().await.unwrap();
+    socks_echo(
+        addrs["mixed-in"],
+        [127, 0, 0, 1],
+        echo_tcp,
+        b"hello openvpn udp",
+    )
+    .await;
+    udp_echo(&client, "127.0.0.1", echo_udp, b"ovpn-udp").await;
 }
