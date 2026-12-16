@@ -1,0 +1,221 @@
+//! CLI end-to-end (official cmd/sing-box): check/format/merge/
+//! generate/rule-set/run with signals, through the real binary.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_sing-box")
+}
+
+fn tmpdir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sbcli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run_cli(args: &[&str], cwd: &std::path::Path) -> (i32, String, String) {
+    let out = Command::new(bin())
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn check_format_merge_generate() {
+    let dir = tmpdir("basic");
+    std::fs::write(
+        dir.join("a.json"),
+        r#"{"log":{"level":"info"},"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("b.json"),
+        r#"{"log":{"level":"debug","timestamp":true},"outbounds":[{"type":"block","tag":"block"}]}"#,
+    )
+    .unwrap();
+    let (code, _, _) = run_cli(&["check", "-c", "a.json"], &dir);
+    assert_eq!(code, 0);
+    let (code, _, err) = run_cli(&["check", "-c", "missing.json"], &dir);
+    assert_eq!(code, 1, "{err}");
+    std::fs::write(dir.join("bad.json"), r#"{"outbounds":[{"type":"nope"}]}"#).unwrap();
+    let (code, _, _) = run_cli(&["check", "-c", "bad.json"], &dir);
+    assert_eq!(code, 1);
+    // merge: earlier scalar wins, arrays concatenate (badjson).
+    let (code, _, err) = run_cli(
+        &["merge", "merged.json", "-c", "a.json", "-c", "b.json"],
+        &dir,
+    );
+    assert_eq!(code, 0, "{err}");
+    let merged: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("merged.json")).unwrap()).unwrap();
+    assert_eq!(merged["log"]["level"], "info");
+    assert_eq!(merged["log"]["timestamp"], true);
+    assert_eq!(merged["outbounds"][0]["tag"], "direct");
+    assert_eq!(merged["outbounds"][1]["tag"], "block");
+    let (code, _, _) = run_cli(&["check", "-c", "merged.json"], &dir);
+    assert_eq!(code, 0);
+    // format -w rewrites pretty.
+    let (code, _, _) = run_cli(&["format", "-w", "-c", "a.json"], &dir);
+    assert_eq!(code, 0);
+    assert!(std::fs::read_to_string(dir.join("a.json"))
+        .unwrap()
+        .contains("\n  \"log\""));
+    // generate uuid v4 shape; wg keypair base64 44 chars.
+    let (code, out, _) = run_cli(&["generate", "uuid"], &dir);
+    assert_eq!(code, 0);
+    let uuid = out.trim();
+    assert_eq!(uuid.len(), 36);
+    assert_eq!(&uuid[14..15], "4");
+    let (code, out, _) = run_cli(&["generate", "wg-keypair"], &dir);
+    assert_eq!(code, 0);
+    for line in out.lines() {
+        let value = line.split(": ").nth(1).unwrap();
+        assert_eq!(value.len(), 44, "{line}");
+    }
+    let (code, out, _) = run_cli(&["generate", "rand", "16", "--hex"], &dir);
+    assert_eq!(code, 0);
+    assert_eq!(out.trim().len(), 32);
+    let (code, _, err) = run_cli(&["api", "status"], &dir);
+    assert_eq!(code, 1);
+    assert!(err.contains("not implemented"), "{err}");
+}
+
+#[test]
+fn rule_set_compile_match_decompile() {
+    let dir = tmpdir("ruleset");
+    std::fs::write(
+        dir.join("rs.json"),
+        r#"{"version":3,"rules":[{"domain_suffix":["example.com"]},{"ip_cidr":["10.0.0.0/8"]}]}"#,
+    )
+    .unwrap();
+    let (code, _, err) = run_cli(&["rule-set", "compile", "rs.json", "-o", "rs.srs"], &dir);
+    assert_eq!(code, 0, "{err}");
+    assert!(dir.join("rs.srs").exists());
+    let (code, out, _) = run_cli(
+        &[
+            "rule-set",
+            "match",
+            "rs.srs",
+            "www.example.com",
+            "-f",
+            "binary",
+        ],
+        &dir,
+    );
+    assert_eq!((code, out.trim()), (0, "true"));
+    let (code, out, _) = run_cli(&["rule-set", "match", "rs.json", "10.1.2.3"], &dir);
+    assert_eq!((code, out.trim()), (0, "true"));
+    let (code, out, _) = run_cli(&["rule-set", "match", "rs.json", "other.org"], &dir);
+    assert_eq!((code, out.trim()), (0, "false"));
+    let (code, _, err) = run_cli(
+        &["rule-set", "decompile", "rs.srs", "-o", "back.json"],
+        &dir,
+    );
+    assert_eq!(code, 0, "{err}");
+    let back = std::fs::read_to_string(dir.join("back.json")).unwrap();
+    assert!(back.contains("example.com"), "{back}");
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn wait_port(port: u16, child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("sing-box exited early: {status}");
+        }
+        assert!(Instant::now() < deadline, "port {port} never opened");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_socks_and_signals() {
+    let dir = tmpdir("run");
+    // echo server
+    let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in echo.incoming().map_while(Result::ok) {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = s.read(&mut buf) {
+                    let _ = s.write_all(&buf[..n]);
+                }
+            });
+        }
+    });
+    let port = free_port();
+    let config = format!(
+        r#"{{"log":{{"level":"info"}},"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":{port}}}],"outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    );
+    std::fs::write(dir.join("config.json"), &config).unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "-c", "config.json"])
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_port(port, &mut child);
+    // SOCKS5 handshake to echo.
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(&[5, 1, 0]).unwrap();
+    let mut buf = [0u8; 2];
+    s.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, [5, 0]);
+    let mut req = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    req.extend_from_slice(&echo_port.to_be_bytes());
+    s.write_all(&req).unwrap();
+    let mut reply = [0u8; 10];
+    s.read_exact(&mut reply).unwrap();
+    assert_eq!(reply[1], 0);
+    s.write_all(b"ping").unwrap();
+    let mut pong = [0u8; 4];
+    s.read_exact(&mut pong).unwrap();
+    assert_eq!(&pong, b"ping");
+    drop(s);
+    // SIGHUP reload: same port must come back.
+    unsafe { libc_kill(child.id() as i32, 1) };
+    std::thread::sleep(Duration::from_millis(300));
+    wait_port(port, &mut child);
+    // SIGTERM graceful exit 0.
+    unsafe { libc_kill(child.id() as i32, 15) };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(0));
+            break;
+        }
+        assert!(Instant::now() < deadline, "did not exit on SIGTERM");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+unsafe fn libc_kill(pid: i32, sig: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    kill(pid, sig);
+}

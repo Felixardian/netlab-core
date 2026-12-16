@@ -3483,6 +3483,7 @@ dependencies = [
  "http",
  "md-5",
  "ml-kem",
+ "p256 0.13.2",
  "quinn",
  "rcgen",
  "ring",

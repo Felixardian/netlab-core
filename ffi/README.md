@@ -69,9 +69,10 @@ yet and must not be assumed:
 - System proxy (`Get/SetSystemProxyStatus/Enabled`), deprecated
   notes, group expand persistence, API version negotiation.
 - Network quality test, STUN test (`networkquality.go`, `stun.go`).
-- Tailscale status/ping/SSH/taildrop, USB/IP, OpenConnect/OpenVPN/
-  IKEv2 status+auth (their endpoint types are themselves
-  unimplemented in the kernel and error at config/start).
+- Tailscale status/ping/SSH/taildrop (endpoint modeled, startup
+  error), USB/IP status, OpenConnect/OpenVPN/IKEv2 status+auth
+  subscriptions (the endpoint types themselves are implemented
+  in the kernel; only the libbox status surface is missing).
 - `PlatformInterface` remainder: `LocalDNSTransport` (local DNS
   server uses the system resolver path, not a host transport),
   default-interface monitor start/stop + `RegisterMyInterface`

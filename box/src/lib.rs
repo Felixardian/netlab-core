@@ -2,6 +2,7 @@
 //! `cmd/sing-box`). Re-exports the engine surface for hosts
 //! (SBR via the future ffi layer) and integration tests.
 
+pub mod cli;
 pub mod instance;
 pub mod lifecycle;
 pub mod mitm;

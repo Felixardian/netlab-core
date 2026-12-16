@@ -33,6 +33,22 @@ pub(crate) struct RuleSetState {
     pub last_updated: Option<std::time::SystemTime>,
 }
 
+/// `rule-set match` CLI helper (cmd_rule_set_match.go): does any
+/// headless rule match the given domain/IP literal?
+pub fn match_headless(rules: &[HeadlessRule], target: &str) -> bool {
+    let engine = Engine::new(option::Options::default());
+    let target = Target {
+        host: target.to_string(),
+        port: 0,
+        network: "tcp".to_string(),
+        inbound: String::new(),
+        meta: Default::default(),
+    };
+    rules
+        .iter()
+        .any(|rule| engine.headless_matches(rule, &target, false))
+}
+
 impl Engine {
     /// Load inline/local rule-sets and fetch remote ones
     /// (rule_set_remote.go Start: initial fetch error is fatal
