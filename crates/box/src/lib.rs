@@ -6,7 +6,7 @@ pub mod instance;
 pub mod lifecycle;
 pub mod mitm;
 
-pub use common::{BoxStream, CoreError, Target};
+pub use common::{BoxStream, CoreError, HostEnvironment, Target, TargetMeta};
 pub use engine::Engine;
 pub use instance::Instance;
 
@@ -24,4 +24,8 @@ pub mod tun {
 pub mod udp {
     pub use common::{socks_udp_decode, socks_udp_encode, UdpAddr};
     pub use engine::udp::*;
+}
+
+pub mod srs {
+    pub use engine::srs::{parse_srs, write_srs};
 }

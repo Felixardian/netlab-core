@@ -323,6 +323,7 @@ impl Engine {
             port,
             network: "tcp".into(),
             inbound: String::new(),
+            meta: Default::default(),
         };
         let start = Instant::now();
         let probe = async {

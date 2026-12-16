@@ -351,12 +351,16 @@ async fn bridge_flow(
     to_stack: mpsc::Sender<FlowMsg>,
     hijack_dns: bool,
 ) {
-    let _ = src;
     let target = Target {
         host: dst.0.to_string(),
         port: dst.1,
         network: "tcp".into(),
         inbound: tag.clone(),
+        meta: common::TargetMeta {
+            source_ip: Some(src.0),
+            source_port: Some(src.1),
+            ..Default::default()
+        },
     };
     // RouteDecision::HijackDns (rule action) or tun dns hijack address:
     // serve length-framed DNS over the stream (route/route.go
@@ -645,6 +649,11 @@ async fn handle_packet(
                     port: dst_port,
                     network: "tcp".into(),
                     inbound: tag.to_string(),
+                    meta: common::TargetMeta {
+                        source_ip: Some(parsed.src),
+                        source_port: Some(src_port),
+                        ..Default::default()
+                    },
                 };
                 if matches!(engine.route(&target), Ok(RouteDecision::Reject)) {
                     stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
@@ -700,6 +709,11 @@ async fn handle_packet(
                 port: dst_port,
                 network: "udp".into(),
                 inbound: tag.to_string(),
+                meta: common::TargetMeta {
+                    source_ip: Some(parsed.src),
+                    source_port: Some(src_port),
+                    ..Default::default()
+                },
             };
             let hijack = hijack_addrs.contains(&parsed.dst)
                 || matches!(engine.route(&target), Ok(RouteDecision::HijackDns));

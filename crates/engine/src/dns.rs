@@ -360,7 +360,7 @@ impl Engine {
             return self.exchange_via(query, tag, ctx).await;
         }
         for rule in &self.options.dns.rules {
-            if !dns_rule_matches(rule, question, ctx.inbound) {
+            if !self.dns_rule_matches(rule, question, ctx.inbound) {
                 continue;
             }
             let action = match rule {
@@ -614,6 +614,7 @@ impl Engine {
             port,
             network: "tcp".into(),
             inbound: ctx.inbound.to_string(),
+            meta: Default::default(),
         };
         if let Some(detour) = &remote.detour {
             let leaf = self.resolve_group(detour, 0)?;
@@ -1037,62 +1038,40 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
     }
 }
 
-fn dns_rule_matches(rule: &DnsRule, question: &Question, inbound: &str) -> bool {
-    match rule {
-        DnsRule::Default {
-            inbound: inbounds,
-            domain,
-            domain_suffix,
-            domain_keyword,
-            query_type,
-            invert,
-            ..
-        } => {
-            let host = question.name.to_ascii_lowercase();
-            let mut matched = true;
-            if !inbounds.is_empty() && !inbounds.iter().any(|t| t == inbound) {
-                matched = false;
+impl Engine {
+    fn dns_rule_matches(&self, rule: &DnsRule, question: &Question, inbound: &str) -> bool {
+        match rule {
+            DnsRule::Default { conditions, .. } => {
+                // route/rule/rule_dns.go: DNS rules match on the
+                // query name/type plus connection metadata.
+                let mut target = Target {
+                    host: question.name.trim_end_matches('.').to_string(),
+                    port: 53,
+                    network: "udp".into(),
+                    inbound: inbound.to_string(),
+                    meta: Default::default(),
+                };
+                target.meta.query_type = Some(question.qtype);
+                let target = self.with_host_environment(&target);
+                self.conditions_match(conditions, &target, false)
             }
-            if matched
-                && !domain.is_empty()
-                && !domain.iter().any(|d| d.eq_ignore_ascii_case(&host))
-            {
-                matched = false;
+            DnsRule::Logical {
+                mode,
+                rules,
+                invert,
+                ..
+            } => {
+                let matched = if mode == "and" {
+                    rules
+                        .iter()
+                        .all(|r| self.dns_rule_matches(r, question, inbound))
+                } else {
+                    rules
+                        .iter()
+                        .any(|r| self.dns_rule_matches(r, question, inbound))
+                };
+                matched ^ invert
             }
-            if matched
-                && !domain_suffix.is_empty()
-                && !domain_suffix.iter().any(|s| {
-                    let s = s.trim_start_matches('.').to_ascii_lowercase();
-                    host == s || host.ends_with(&format!(".{s}"))
-                })
-            {
-                matched = false;
-            }
-            if matched
-                && !domain_keyword.is_empty()
-                && !domain_keyword
-                    .iter()
-                    .any(|k| host.contains(&k.to_ascii_lowercase()))
-            {
-                matched = false;
-            }
-            if matched && !query_type.is_empty() && !query_type.contains(&question.qtype) {
-                matched = false;
-            }
-            matched ^ invert
-        }
-        DnsRule::Logical {
-            mode,
-            rules,
-            invert,
-            ..
-        } => {
-            let matched = if mode == "and" {
-                rules.iter().all(|r| dns_rule_matches(r, question, inbound))
-            } else {
-                rules.iter().any(|r| dns_rule_matches(r, question, inbound))
-            };
-            matched ^ invert
         }
     }
 }

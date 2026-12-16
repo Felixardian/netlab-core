@@ -87,6 +87,7 @@ async fn udp_round_trip(engine: &Arc<Engine>, dst: UdpAddr, payload: &[u8]) -> (
         port: dst.port,
         network: "udp".into(),
         inbound: "in".into(),
+        meta: Default::default(),
     };
     let conn = engine.listen_packet(&target).await.unwrap();
     conn.send_to(payload, &dst).await.unwrap();
@@ -214,6 +215,7 @@ async fn ssh_password_echo_and_host_key() {
             port: echo,
             network: "tcp".into(),
             inbound: "in".into(),
+            meta: Default::default(),
         })
         .await
         .err()

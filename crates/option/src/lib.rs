@@ -12,7 +12,9 @@
 //! - Dialer/server fields: `option/outbound.go`
 //!   (`DialerOptions`, `ServerOptions`).
 //! - Route fields: `option/route.go` (`RouteOptions`); rule conditions and
-//!   actions: `option/rule.go`, `option/rule_action.go`.
+//!   actions: `option/rule.go`, `option/rule_action.go`; rule-sets:
+//!   `option/rule_set.go` (plus SBR remote `path` cache field,
+//!   `domain_is_ech`, listable `clash_mode`, `domain_match_strategy`).
 //! - DNS options/servers: `option/dns.go` (`RawDNSOptions`,
 //!   `DNSClientOptions`, typed server options; group server is an
 //!   SBR/reF1nd extension, `GroupDNSServerOptions` in the SBR branch).
@@ -68,6 +70,7 @@ pub mod inbound;
 pub mod outbound;
 pub mod provider;
 pub mod route;
+pub mod rule_set;
 mod validate;
 
 pub use dns::*;
@@ -76,6 +79,7 @@ pub use inbound::*;
 pub use outbound::*;
 pub use provider::*;
 pub use route::*;
+pub use rule_set::*;
 pub(crate) use validate::validate;
 
 use serde::Deserialize;

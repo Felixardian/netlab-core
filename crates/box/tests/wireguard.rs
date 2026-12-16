@@ -469,6 +469,7 @@ async fn wireguard_real_chain_tcp_and_udp_echo() {
         port: 5353,
         network: "udp".into(),
         inbound: "mixed-in".into(),
+        meta: Default::default(),
     };
     let conn = engine.listen_packet(&target).await.unwrap();
     conn.send_to(b"udp-ping", &singbox::udp::UdpAddr::new("10.0.0.1", 5353))

@@ -211,20 +211,64 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     if let Some(final_tag) = &options.route.final_outbound {
         check_ref(final_tag, "route final", problems);
     }
-    for rule in &options.route.rules {
-        for tag in &rule.inbound {
+    let mut rule_set_tags = HashSet::new();
+    for set in &options.route.rule_sets {
+        for tag in &set.tags {
+            if !rule_set_tags.insert(tag.clone()) {
+                problems.push(format!("duplicate rule-set tag: {tag}"));
+            }
+        }
+        if let RuleSetKind::Remote {
+            download_detour: Some(detour),
+            ..
+        } = &set.kind
+        {
+            check_ref(detour, "rule-set download_detour", problems);
+        }
+    }
+    fn check_conditions(
+        conditions: &Conditions,
+        inbound_tags: &HashSet<String>,
+        rule_set_tags: &HashSet<String>,
+        problems: &mut Vec<String>,
+    ) {
+        for tag in &conditions.inbound {
             if !inbound_tags.contains(tag) {
                 problems.push(format!("rule references unknown inbound: {tag}"));
             }
         }
-        if let RuleAction::Route { outbound } = &rule.action {
-            check_ref(outbound, "rule outbound", problems);
-        }
-        for cidr in &rule.ip_cidr {
-            if parse_cidr(cidr).is_none() {
-                problems.push(format!("invalid ip_cidr: {cidr}"));
+        for tag in &conditions.rule_set {
+            if !rule_set_tags.contains(tag) {
+                problems.push(format!("rule references unknown rule-set: {tag}"));
             }
         }
+    }
+    fn check_route_rule(
+        rule: &Rule,
+        inbound_tags: &HashSet<String>,
+        rule_set_tags: &HashSet<String>,
+        check_ref: &dyn Fn(&str, &str, &mut Vec<String>),
+        problems: &mut Vec<String>,
+    ) {
+        match rule {
+            Rule::Default { conditions, action } => {
+                check_conditions(conditions, inbound_tags, rule_set_tags, problems);
+                if let RuleAction::Route { outbound } = action {
+                    check_ref(outbound, "rule outbound", problems);
+                }
+            }
+            Rule::Logical { rules, action, .. } => {
+                for sub in rules {
+                    check_route_rule(sub, inbound_tags, rule_set_tags, check_ref, problems);
+                }
+                if let RuleAction::Route { outbound } = action {
+                    check_ref(outbound, "rule outbound", problems);
+                }
+            }
+        }
+    }
+    for rule in &options.route.rules {
+        check_route_rule(rule, &inbound_tags, &rule_set_tags, &check_ref, problems);
     }
     // DNS reference integrity.
     let mut dns_tags = HashSet::new();
@@ -272,22 +316,26 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         rule: &DnsRule,
         dns_tags: &HashSet<String>,
         inbound_tags: &HashSet<String>,
+        rule_set_tags: &HashSet<String>,
         problems: &mut Vec<String>,
     ) {
         let action = match rule {
-            DnsRule::Default {
-                inbound, action, ..
-            } => {
-                for tag in inbound {
+            DnsRule::Default { conditions, action } => {
+                for tag in &conditions.inbound {
                     if !inbound_tags.contains(tag) {
                         problems.push(format!("dns rule references unknown inbound: {tag}"));
+                    }
+                }
+                for tag in &conditions.rule_set {
+                    if !rule_set_tags.contains(tag) {
+                        problems.push(format!("dns rule references unknown rule-set: {tag}"));
                     }
                 }
                 action
             }
             DnsRule::Logical { rules, action, .. } => {
                 for sub in rules {
-                    check_dns_rule(sub, dns_tags, inbound_tags, problems);
+                    check_dns_rule(sub, dns_tags, inbound_tags, rule_set_tags, problems);
                 }
                 action
             }
@@ -302,7 +350,7 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         }
     }
     for rule in &options.dns.rules {
-        check_dns_rule(rule, &dns_tags, &inbound_tags, problems);
+        check_dns_rule(rule, &dns_tags, &inbound_tags, &rule_set_tags, problems);
     }
     let check_resolver =
         |resolver: &Option<DomainResolver>, what: &str, problems: &mut Vec<String>| {

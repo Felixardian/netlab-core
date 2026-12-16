@@ -1,0 +1,336 @@
+use singbox::{Engine, HostEnvironment};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+async fn echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// SOCKS5 CONNECT by domain; returns reply code.
+async fn socks5_domain(proxy: SocketAddr, host: &str, port: u16) -> u8 {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    req.extend_from_slice(host.as_bytes());
+    req.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    match stream.read_exact(&mut head).await {
+        Ok(_) => head[1],
+        Err(_) => 0xFF,
+    }
+}
+
+#[tokio::test]
+async fn inline_local_remote_rule_sets_route() {
+    let echo = echo_server().await;
+    // Local source-format rule-set file.
+    let dir = std::env::temp_dir().join(format!("sbrs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let local_path = dir.join("local.json");
+    std::fs::write(
+        &local_path,
+        r#"{"version":3,"rules":[{"domain_suffix":"local.test"}]}"#,
+    )
+    .unwrap();
+    // Remote binary (SRS) rule-set served over HTTP with ETag.
+    let srs_body = singbox::srs::write_srs(&[
+        option::HeadlessRule::Default(Box::new(option::Conditions {
+            domain_suffix: vec!["remote.test".into()],
+            ..Default::default()
+        })),
+        option::HeadlessRule::Default(Box::new(option::Conditions {
+            ip_cidr: vec!["203.0.113.0/24".into()],
+            ..Default::default()
+        })),
+    ])
+    .unwrap();
+    let requests = Arc::new(Mutex::new(0usize));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    {
+        let requests = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let requests = requests.clone();
+                let body = srs_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    *requests.lock().unwrap() += 1;
+                    if req.contains("If-None-Match: \"v1\"") {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    }
+                });
+            }
+        });
+    }
+    let json = format!(
+        r#"{{
+          "dns": {{"servers": [{{"type":"hosts","tag":"hosts","predefined":{{
+              "a.inline.test":["127.0.0.1"],"a.local.test":["127.0.0.1"],
+              "a.remote.test":["127.0.0.1"],"other.test":["127.0.0.1"]}}}}],
+            "final": "hosts"}},
+          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"block","tag":"block"}}
+          ],
+          "route": {{
+            "rule_set": [
+              {{"type":"inline","tag":"inline-set","rules":[{{"domain_suffix":"inline.test"}}]}},
+              {{"type":"local","tag":"local-set","path":"{}"}},
+              {{"type":"remote","tag":"remote-set","url":"http://{http_addr}/geo.srs","update_interval":"1h"}}
+            ],
+            "rules": [
+              {{"rule_set":["inline-set","local-set","remote-set"],"outbound":"direct"}}
+            ],
+            "final": "block"
+          }}
+        }}"#,
+        local_path.display()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let addrs = engine.start_inbounds().await.unwrap();
+    let proxy = *addrs.values().next().unwrap();
+    assert!(engine.rule_set_loaded("remote-set"));
+    assert_eq!(engine.rule_set_rule_count("remote-set"), 2);
+    for host in ["a.inline.test", "a.local.test", "a.remote.test"] {
+        assert_eq!(
+            socks5_domain(proxy, host, echo.port()).await,
+            0x00,
+            "{host} should route direct"
+        );
+    }
+    assert_ne!(
+        socks5_domain(proxy, "other.test", echo.port()).await,
+        0x00,
+        "unmatched should hit block final"
+    );
+    // Refresh with ETag -> 304, rules kept.
+    engine.refresh_rule_set("remote-set").await.unwrap();
+    assert!(engine.rule_set_loaded("remote-set"));
+    assert_eq!(*requests.lock().unwrap(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn srs_roundtrip_and_errors() {
+    let rules = vec![
+        option::HeadlessRule::Default(Box::new(option::Conditions {
+            domain: vec!["exact.example.com".into()],
+            domain_suffix: vec!["example.com".into(), ".cdn.example.net".into()],
+            domain_keyword: vec!["tracker".into()],
+            ip_cidr: vec!["10.0.0.0/8".into(), "2001:db8::/32".into()],
+            port: vec![443],
+            port_range: vec!["8000:9000".into()],
+            process_name: vec!["curl".into()],
+            network_type: vec!["wifi".into()],
+            network_is_expensive: true,
+            query_type: vec![1, 28],
+            invert: false,
+            ..Default::default()
+        })),
+        option::HeadlessRule::Logical {
+            mode: "and".into(),
+            rules: vec![option::HeadlessRule::Default(Box::new(
+                option::Conditions {
+                    domain_suffix: vec!["logical.test".into()],
+                    ..Default::default()
+                },
+            ))],
+            invert: true,
+        },
+    ];
+    let bytes = singbox::srs::write_srs(&rules).unwrap();
+    assert_eq!(&bytes[..3], b"SRS");
+    assert_eq!(bytes[3], 5);
+    let parsed = singbox::srs::parse_srs(&bytes).unwrap();
+    assert_eq!(parsed.len(), 2);
+    let option::HeadlessRule::Default(c) = &parsed[0] else {
+        panic!("expected default rule");
+    };
+    assert!(c.domain.contains(&"exact.example.com".to_string()), "{c:?}");
+    assert!(
+        c.domain_suffix.contains(&"example.com".to_string()),
+        "{c:?}"
+    );
+    assert!(c.ip_cidr.contains(&"10.0.0.0/8".to_string()), "{c:?}");
+    assert!(c.ip_cidr.contains(&"2001:db8::/32".to_string()), "{c:?}");
+    assert_eq!(c.port, vec![443]);
+    assert_eq!(c.process_name, vec!["curl".to_string()]);
+    assert_eq!(c.network_type, vec!["wifi".to_string()]);
+    assert!(c.network_is_expensive);
+    assert_eq!(c.query_type, vec![1, 28]);
+    let option::HeadlessRule::Logical { mode, invert, .. } = &parsed[1] else {
+        panic!("expected logical rule");
+    };
+    assert_eq!(mode, "and");
+    assert!(*invert);
+    // Official error messages.
+    assert!(singbox::srs::parse_srs(b"NOPE....")
+        .unwrap_err()
+        .to_string()
+        .contains("invalid sing-box rule-set file"));
+    let mut bad_version = bytes.clone();
+    bad_version[3] = 99;
+    assert!(singbox::srs::parse_srs(&bad_version)
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported version: 99"));
+}
+
+#[tokio::test]
+async fn route_conditions_host_environment_and_logical() {
+    let echo = echo_server().await;
+    let json = r#"{
+      "dns": {"servers": [{"type":"hosts","tag":"hosts","predefined":{"app.example.com":["127.0.0.1"]}}],
+        "final": "hosts"},
+      "inbounds": [{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+      "outbounds": [
+        {"type":"direct","tag":"direct"},
+        {"type":"block","tag":"block"}
+      ],
+      "route": {"rules": [
+        {"type":"logical","mode":"and","rules":[
+           {"domain_regex":"^app\\..*\\.com$"},
+           {"clash_mode":"Rule","network_type":"wifi","wifi_ssid":"HomeNet","process_name":"curl"}
+        ],"outbound":"direct"}
+      ], "final": "block"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let addrs = engine.start_inbounds().await.unwrap();
+    let proxy = *addrs.values().next().unwrap();
+    // No host environment: platform conditions do not match.
+    assert_ne!(
+        socks5_domain(proxy, "app.example.com", echo.port()).await,
+        0x00
+    );
+    engine.set_host_environment(HostEnvironment {
+        clash_mode: Some("Rule".into()),
+        network_type: Some("wifi".into()),
+        wifi_ssid: Some("HomeNet".into()),
+        process_name: Some("curl".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        socks5_domain(proxy, "app.example.com", echo.port()).await,
+        0x00
+    );
+    // Wrong wifi: no match again.
+    engine.set_host_environment(HostEnvironment {
+        clash_mode: Some("Rule".into()),
+        network_type: Some("wifi".into()),
+        wifi_ssid: Some("Cafe".into()),
+        process_name: Some("curl".into()),
+        ..Default::default()
+    });
+    assert_ne!(
+        socks5_domain(proxy, "app.example.com", echo.port()).await,
+        0x00
+    );
+}
+
+#[tokio::test]
+async fn dns_rule_set_predefined() {
+    let json = r#"{
+      "dns": {
+        "servers": [{"type":"hosts","tag":"hosts","predefined":{"x.test":["127.0.0.1"]}}],
+        "rules": [
+          {"rule_set":"ads","action":"predefined","answer":["ads.test. 60 IN A 0.0.0.0"]}
+        ],
+        "final": "hosts"
+      },
+      "outbounds": [{"type":"direct","tag":"direct"}],
+      "route": {"rule_set": [
+        {"type":"inline","tag":"ads","rules":[{"domain_suffix":"ads.test"}]}
+      ]}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    engine.start_rule_sets().await.unwrap();
+    let ips = engine
+        .resolve_domain("x.ads.test", None, None, "in", false)
+        .await
+        .unwrap();
+    assert!(
+        !ips.is_empty()
+            && ips
+                .iter()
+                .all(|ip| *ip == std::net::IpAddr::from([0, 0, 0, 0]))
+    );
+}
+
+#[test]
+fn rule_set_config_errors_listed() {
+    // Unknown rule-set reference.
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"d"}],
+            "route":{"rules":[{"rule_set":"nope","outbound":"d"}]}}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unknown rule-set: nope"), "{err}");
+    // Missing format (no .json/.srs extension).
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"d"}],
+            "route":{"rule_set":[{"type":"remote","tag":"r","url":"https://example.com/list"}]}}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("missing format"), "{err}");
+    // SBR path + initial_path conflict.
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"d"}],
+            "route":{"rule_set":[{"type":"remote","tag":"r","url":"https://example.com/a.srs",
+              "path":"/tmp/a.srs","initial_path":"/tmp/b.srs"}]}}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("mutually exclusive"), "{err}");
+    // Unmatchable condition errors explicitly, not silently.
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"d"}],
+            "route":{"rules":[{"geosite":"cn","outbound":"d"}]}}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("unimplemented rule conditions: geosite"),
+        "{err}"
+    );
+}

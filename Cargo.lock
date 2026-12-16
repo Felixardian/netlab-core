@@ -2267,6 +2267,7 @@ dependencies = [
 name = "sing-box-engine"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "regex",
  "rustls",
  "sing-box-adapter",

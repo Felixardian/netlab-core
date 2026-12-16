@@ -1,0 +1,655 @@
+//! Rule-set loading and headless-rule matching.
+//!
+//! Reference (official sing-box): `route/rule/rule_set.go`
+//! (RuleSet interface, metadata), `route/rule/rule_set_local.go`
+//! (inline + local file, reload on change), `route/rule/
+//! rule_set_remote.go` (initial fetch must succeed unless cached /
+//! initial_path loads, update_interval default 24h, ETag via cache
+//! file, download_detour/http_client), `route/rule/rule_headless.go`
+//! and `route/rule/rule_item_*.go` matching semantics, plus
+//! `route/rule/rule_item_rule_set.go` (match-source semantics).
+//!
+//! Deviations (explicit): no cache_file layer — remote caching uses
+//! the SBR `path` field as a plain file (content + `.etag` sidecar);
+//! without `path`, remote sets live in memory only. Local file
+//! watching is 1s mtime polling (official: fsnotify). Update failure
+//! keeps previous rules (official logs and keeps serving).
+
+use crate::srs;
+use crate::Engine;
+use common::{msg, CoreError, Target};
+use option::{
+    parse_cidr, parse_plain_rule_set, parse_port_range, Conditions, HeadlessRule, RuleSetKind,
+};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+#[derive(Default)]
+pub(crate) struct RuleSetState {
+    pub rules: Vec<HeadlessRule>,
+    pub etag: String,
+    pub loaded: bool,
+    pub last_updated: Option<std::time::SystemTime>,
+}
+
+impl Engine {
+    /// Load inline/local rule-sets and fetch remote ones
+    /// (rule_set_remote.go Start: initial fetch error is fatal
+    /// unless initial_path/cache provided rules).
+    pub async fn start_rule_sets(self: &Arc<Self>) -> Result<(), CoreError> {
+        {
+            let mut started = self.rule_sets_started.lock().unwrap();
+            if *started {
+                return Ok(());
+            }
+            *started = true;
+        }
+        for set in &self.options.route.rule_sets {
+            match &set.kind {
+                RuleSetKind::Inline { rules } => {
+                    for tag in &set.tags {
+                        self.rule_sets_state.lock().unwrap().insert(
+                            tag.clone(),
+                            RuleSetState {
+                                rules: rules.clone(),
+                                loaded: true,
+                                last_updated: Some(std::time::SystemTime::now()),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                RuleSetKind::Local { .. } => {
+                    for tag in &set.tags {
+                        self.load_local_rule_set(tag)?;
+                        self.spawn_local_rule_set_watcher(tag.clone());
+                    }
+                }
+                RuleSetKind::Remote { .. } => {
+                    for tag in &set.tags {
+                        self.load_remote_rule_set_initial(tag).await?;
+                        self.spawn_remote_rule_set_updater(tag.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rule_set_def(&self, tag: &str) -> Option<(Vec<String>, RuleSetKind)> {
+        self.options
+            .route
+            .rule_sets
+            .iter()
+            .find(|s| s.tags.iter().any(|t| t == tag))
+            .map(|s| (s.tags.clone(), s.kind.clone()))
+    }
+
+    fn parse_rule_set_content(
+        format: &str,
+        content: &[u8],
+    ) -> Result<Vec<HeadlessRule>, CoreError> {
+        match format {
+            "binary" => srs::parse_srs(content),
+            _ => parse_plain_rule_set(content).map_err(|e| msg(e.to_string())),
+        }
+    }
+
+    fn load_local_rule_set(&self, tag: &str) -> Result<(), CoreError> {
+        let (_, kind) = self
+            .rule_set_def(tag)
+            .ok_or_else(|| msg(format!("unknown rule-set: {tag}")))?;
+        let RuleSetKind::Local { path, format } = kind else {
+            return Err(msg(format!("rule-set {tag} is not local")));
+        };
+        let path = path.replace("{tag}", tag);
+        let content = std::fs::read(&path)
+            .map_err(|e| msg(format!("load rule-set {tag} from {path}: {e}")))?;
+        let rules = Self::parse_rule_set_content(&format, &content)?;
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        self.rule_sets_state.lock().unwrap().insert(
+            tag.to_string(),
+            RuleSetState {
+                rules,
+                loaded: true,
+                last_updated: mtime,
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    fn spawn_local_rule_set_watcher(self: &Arc<Self>, tag: String) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut last: Option<std::time::SystemTime> = None;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                let Some((_, RuleSetKind::Local { path, .. })) = engine.rule_set_def(&tag) else {
+                    return;
+                };
+                let path = path.replace("{tag}", &tag);
+                let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if mtime.is_some() && mtime != last {
+                    if last.is_some() {
+                        // Reload failure keeps previous rules
+                        // (rule_set_local.go reloadFile error log).
+                        let _ = engine.load_local_rule_set(&tag);
+                    }
+                    last = mtime;
+                }
+            }
+        });
+    }
+
+    async fn load_remote_rule_set_initial(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
+        let (_, kind) = self
+            .rule_set_def(tag)
+            .ok_or_else(|| msg(format!("unknown rule-set: {tag}")))?;
+        let RuleSetKind::Remote {
+            path,
+            initial_path,
+            format,
+            ..
+        } = &kind
+        else {
+            return Err(msg(format!("rule-set {tag} is not remote")));
+        };
+        // SBR cache path / official initial_path: load from file
+        // first; fetch failure afterwards is non-fatal.
+        let seed_path = path
+            .as_ref()
+            .or(initial_path.as_ref())
+            .map(|p| p.replace("{tag}", tag));
+        let mut seeded = false;
+        if let Some(seed) = &seed_path {
+            if let Ok(content) = std::fs::read(seed) {
+                if let Ok(rules) = Self::parse_rule_set_content(format, &content) {
+                    let etag = std::fs::read_to_string(format!("{seed}.etag")).unwrap_or_default();
+                    self.rule_sets_state.lock().unwrap().insert(
+                        tag.to_string(),
+                        RuleSetState {
+                            rules,
+                            etag,
+                            loaded: true,
+                            last_updated: std::fs::metadata(seed).and_then(|m| m.modified()).ok(),
+                        },
+                    );
+                    seeded = true;
+                }
+            }
+        }
+        match self.refresh_rule_set(tag).await {
+            Ok(()) => Ok(()),
+            Err(e) if seeded => {
+                let _ = e;
+                Ok(())
+            }
+            Err(e) => Err(msg(format!("initial rule-set: {tag}: {e}"))),
+        }
+    }
+
+    fn spawn_remote_rule_set_updater(self: &Arc<Self>, tag: String) {
+        let Some((
+            _,
+            RuleSetKind::Remote {
+                update_interval, ..
+            },
+        )) = self.rule_set_def(&tag)
+        else {
+            return;
+        };
+        // rule_set_remote.go: default 24h when unset/zero.
+        let interval = update_interval
+            .filter(|d| !d.is_zero())
+            .unwrap_or(std::time::Duration::from_secs(24 * 3600));
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                let _ = engine.refresh_rule_set(&tag).await;
+            }
+        });
+    }
+
+    /// Fetch and apply a remote rule-set now; failure keeps the
+    /// previous rules.
+    pub async fn refresh_rule_set(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
+        let (_, kind) = self
+            .rule_set_def(tag)
+            .ok_or_else(|| msg(format!("unknown rule-set: {tag}")))?;
+        let RuleSetKind::Remote {
+            url,
+            path,
+            download_detour,
+            http_client,
+            format,
+            ..
+        } = kind
+        else {
+            return Err(msg(format!("rule-set {tag} is not remote")));
+        };
+        if http_client {
+            return Err(msg(
+                "rule-set http_client is unimplemented; use download_detour",
+            ));
+        }
+        let url = url.replace("{tag}", tag);
+        let etag = self
+            .rule_sets_state
+            .lock()
+            .unwrap()
+            .get(tag)
+            .map(|s| s.etag.clone())
+            .unwrap_or_default();
+        let response = self
+            .http_get(&url, None, &etag, download_detour.as_deref())
+            .await?;
+        if response.status == 304 {
+            return Ok(());
+        }
+        if response.status != 200 {
+            return Err(msg(format!(
+                "fetch rule-set {tag}: {} {}",
+                response.status, response.reason
+            )));
+        }
+        let rules = Self::parse_rule_set_content(&format, &response.body)?;
+        if let Some(cache) = &path {
+            let cache = cache.replace("{tag}", tag);
+            let _ = std::fs::write(&cache, &response.body);
+            if !response.etag.is_empty() {
+                let _ = std::fs::write(format!("{cache}.etag"), &response.etag);
+            }
+        }
+        self.rule_sets_state.lock().unwrap().insert(
+            tag.to_string(),
+            RuleSetState {
+                rules,
+                etag: response.etag,
+                loaded: true,
+                last_updated: Some(std::time::SystemTime::now()),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn rule_set_loaded(&self, tag: &str) -> bool {
+        self.rule_sets_state
+            .lock()
+            .unwrap()
+            .get(tag)
+            .is_some_and(|s| s.loaded)
+    }
+
+    pub fn rule_set_last_updated(&self, tag: &str) -> Option<std::time::SystemTime> {
+        self.rule_sets_state
+            .lock()
+            .unwrap()
+            .get(tag)
+            .and_then(|s| s.last_updated)
+    }
+
+    pub fn rule_set_rule_count(&self, tag: &str) -> usize {
+        self.rule_sets_state
+            .lock()
+            .unwrap()
+            .get(tag)
+            .map(|s| s.rules.len())
+            .unwrap_or(0)
+    }
+
+    /// Match a target against a loaded rule-set
+    /// (route/rule/rule_item_rule_set.go).
+    pub(crate) fn rule_set_matches(&self, tag: &str, target: &Target, match_source: bool) -> bool {
+        let state = self.rule_sets_state.lock().unwrap();
+        let Some(state) = state.get(tag) else {
+            return false;
+        };
+        state
+            .rules
+            .iter()
+            .any(|rule| self.headless_matches(rule, target, match_source))
+    }
+
+    pub(crate) fn headless_matches(
+        &self,
+        rule: &HeadlessRule,
+        target: &Target,
+        match_source: bool,
+    ) -> bool {
+        match rule {
+            HeadlessRule::Default(conditions) => {
+                self.conditions_match(conditions, target, match_source)
+            }
+            HeadlessRule::Logical {
+                mode,
+                rules,
+                invert,
+            } => {
+                let matched = if mode == "and" {
+                    rules
+                        .iter()
+                        .all(|r| self.headless_matches(r, target, match_source))
+                } else {
+                    rules
+                        .iter()
+                        .any(|r| self.headless_matches(r, target, match_source))
+                };
+                matched ^ invert
+            }
+        }
+    }
+
+    /// All present conditions must match (route/rule/rule_default.go
+    /// item list); `invert` negates the whole. Absent host metadata
+    /// never matches a condition requiring it.
+    pub(crate) fn conditions_match(
+        &self,
+        c: &Conditions,
+        target: &Target,
+        match_source: bool,
+    ) -> bool {
+        let meta = &target.meta;
+        let host = target.host.to_ascii_lowercase();
+        let dest_ip: Option<IpAddr> = target.host.parse().ok();
+        let mut matched = true;
+        let mut check = |ok: bool| {
+            if matched && !ok {
+                matched = false;
+            }
+        };
+        if !c.inbound.is_empty() {
+            check(c.inbound.contains(&target.inbound));
+        }
+        if let Some(version) = c.ip_version {
+            check(dest_ip.is_some_and(|ip| {
+                if version == 4 {
+                    ip.is_ipv4()
+                } else {
+                    ip.is_ipv6()
+                }
+            }));
+        }
+        if !c.network.is_empty() {
+            check(c.network.contains(&target.network));
+        }
+        if !c.auth_user.is_empty() {
+            check(
+                meta.auth_user
+                    .as_ref()
+                    .is_some_and(|u| c.auth_user.contains(u)),
+            );
+        }
+        if !c.protocol.is_empty() {
+            check(
+                meta.protocol
+                    .as_ref()
+                    .is_some_and(|p| c.protocol.contains(p)),
+            );
+        }
+        if !c.client.is_empty() {
+            check(meta.client.as_ref().is_some_and(|p| c.client.contains(p)));
+        }
+        if !c.domain.is_empty() {
+            check(c.domain.iter().any(|d| d.eq_ignore_ascii_case(&host)));
+        }
+        if !c.domain_suffix.is_empty() {
+            check(c.domain_suffix.iter().any(|s| {
+                let s = s.trim_start_matches('.').to_ascii_lowercase();
+                host == s || host.ends_with(&format!(".{s}"))
+            }));
+        }
+        if !c.domain_keyword.is_empty() {
+            check(
+                c.domain_keyword
+                    .iter()
+                    .any(|k| host.contains(&k.to_ascii_lowercase())),
+            );
+        }
+        if !c.domain_regex.is_empty() {
+            check(
+                c.domain_regex
+                    .iter()
+                    .any(|pattern| regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&host))),
+            );
+        }
+        if c.domain_is_ech {
+            check(meta.domain_is_ech);
+        }
+        if !c.adguard_domain.is_empty() {
+            check(
+                c.adguard_domain
+                    .iter()
+                    .any(|line| adguard_match(line, &host)),
+            );
+        }
+        if !c.source_ip_cidr.is_empty() {
+            check(
+                meta.source_ip
+                    .is_some_and(|ip| cidr_match(&c.source_ip_cidr, ip)),
+            );
+        }
+        if c.source_ip_is_private {
+            check(meta.source_ip.is_some_and(is_private_ip));
+        }
+        if !c.ip_cidr.is_empty() {
+            // rule_item_rule_set.go: rule_set_ip_cidr_match_source
+            // matches ip_cidr against the source address.
+            let ip = if match_source {
+                meta.source_ip
+            } else {
+                dest_ip
+            };
+            check(ip.is_some_and(|ip| cidr_match(&c.ip_cidr, ip)));
+        }
+        if c.ip_is_private {
+            check(dest_ip.is_some_and(is_private_ip));
+        }
+        if !c.source_port.is_empty() {
+            check(meta.source_port.is_some_and(|p| c.source_port.contains(&p)));
+        }
+        if !c.source_port_range.is_empty() {
+            check(meta.source_port.is_some_and(|p| {
+                c.source_port_range
+                    .iter()
+                    .filter_map(|r| parse_port_range(r))
+                    .any(|(start, end)| p >= start && p <= end)
+            }));
+        }
+        if !c.port.is_empty() {
+            check(c.port.contains(&target.port));
+        }
+        if !c.port_range.is_empty() {
+            check(
+                c.port_range
+                    .iter()
+                    .filter_map(|r| parse_port_range(r))
+                    .any(|(start, end)| target.port >= start && target.port <= end),
+            );
+        }
+        if !c.process_name.is_empty() {
+            check(
+                meta.process_name
+                    .as_ref()
+                    .is_some_and(|p| c.process_name.contains(p)),
+            );
+        }
+        if !c.process_path.is_empty() {
+            check(
+                meta.process_path
+                    .as_ref()
+                    .is_some_and(|p| c.process_path.contains(p)),
+            );
+        }
+        if !c.process_path_regex.is_empty() {
+            check(meta.process_path.as_ref().is_some_and(|p| {
+                c.process_path_regex
+                    .iter()
+                    .any(|pattern| regex::Regex::new(pattern).is_ok_and(|re| re.is_match(p)))
+            }));
+        }
+        if !c.package_name.is_empty() {
+            check(
+                meta.package_name
+                    .as_ref()
+                    .is_some_and(|p| c.package_name.contains(p)),
+            );
+        }
+        if !c.package_name_regex.is_empty() {
+            check(meta.package_name.as_ref().is_some_and(|p| {
+                c.package_name_regex
+                    .iter()
+                    .any(|pattern| regex::Regex::new(pattern).is_ok_and(|re| re.is_match(p)))
+            }));
+        }
+        if !c.user.is_empty() {
+            check(meta.user.as_ref().is_some_and(|u| c.user.contains(u)));
+        }
+        if !c.user_id.is_empty() {
+            check(meta.user_id.is_some_and(|id| c.user_id.contains(&id)));
+        }
+        if !c.clash_mode.is_empty() {
+            check(
+                meta.clash_mode
+                    .as_ref()
+                    .is_some_and(|m| c.clash_mode.iter().any(|w| w.eq_ignore_ascii_case(m))),
+            );
+        }
+        if !c.network_type.is_empty() {
+            check(
+                meta.network_type
+                    .as_ref()
+                    .is_some_and(|t| c.network_type.contains(t)),
+            );
+        }
+        if c.network_is_expensive {
+            check(meta.network_is_expensive == Some(true));
+        }
+        if c.network_is_constrained {
+            check(meta.network_is_constrained == Some(true));
+        }
+        if !c.wifi_ssid.is_empty() {
+            check(
+                meta.wifi_ssid
+                    .as_ref()
+                    .is_some_and(|s| c.wifi_ssid.contains(s)),
+            );
+        }
+        if !c.wifi_bssid.is_empty() {
+            check(
+                meta.wifi_bssid
+                    .as_ref()
+                    .is_some_and(|s| c.wifi_bssid.iter().any(|w| w.eq_ignore_ascii_case(s))),
+            );
+        }
+        if !c.source_mac_address.is_empty() {
+            check(meta.source_mac_address.as_ref().is_some_and(|m| {
+                c.source_mac_address
+                    .iter()
+                    .any(|w| w.eq_ignore_ascii_case(m))
+            }));
+        }
+        if !c.source_hostname.is_empty() {
+            check(
+                meta.source_hostname
+                    .as_ref()
+                    .is_some_and(|h| c.source_hostname.contains(h)),
+            );
+        }
+        if !c.interface_address.is_empty() {
+            // SRS network/default interface address: any host
+            // interface address inside any listed prefix. The
+            // interface-type key is not distinguished (host injects
+            // a flat address list) — stated deviation.
+            check(c.interface_address.values().any(|prefixes| {
+                meta.interface_addresses
+                    .iter()
+                    .any(|ip| cidr_match(prefixes, *ip))
+            }));
+        }
+        if !c.query_type.is_empty() {
+            check(meta.query_type.is_some_and(|q| c.query_type.contains(&q)));
+        }
+        if !c.rule_set.is_empty() {
+            check(
+                c.rule_set
+                    .iter()
+                    .any(|tag| self.rule_set_matches(tag, target, c.rule_set_ip_cidr_match_source)),
+            );
+        }
+        matched ^ c.invert
+    }
+}
+
+pub(crate) fn cidr_match(cidrs: &[String], ip: IpAddr) -> bool {
+    cidrs.iter().any(|cidr| {
+        let normalized = if cidr.contains('/') {
+            cidr.clone()
+        } else if cidr.contains(':') {
+            format!("{cidr}/128")
+        } else {
+            format!("{cidr}/32")
+        };
+        match parse_cidr(&normalized) {
+            Some((net, prefix, is_v6)) => {
+                let (addr, bits) = match ip {
+                    IpAddr::V4(v4) if !is_v6 => (u32::from(v4) as u128, 32),
+                    IpAddr::V6(v6) if is_v6 => (u128::from(v6), 128),
+                    _ => return false,
+                };
+                if prefix == 0 {
+                    return true;
+                }
+                let shift = bits - prefix;
+                (addr >> shift) == (net >> shift)
+            }
+            None => false,
+        }
+    })
+}
+
+/// route/rule/rule_item_ip_is_private.go: RFC1918 + loopback +
+/// link-local + CGNAT + ULA (netip Addr.IsPrivate plus sing checks).
+pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// AdGuard domain line matching (adguard_matcher.go semantics,
+/// simplified to recovered lines): `||domain^` suffix, `|domain`
+/// prefix, `domain^` exact-ish end, plain substring.
+fn adguard_match(line: &str, host: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    if let Some(rest) = line.strip_prefix("||") {
+        let domain = rest.trim_end_matches('^');
+        return host == domain || host.ends_with(&format!(".{domain}"));
+    }
+    if let Some(rest) = line.strip_prefix('|') {
+        return host.starts_with(rest.trim_end_matches('^'));
+    }
+    if let Some(rest) = line.strip_suffix('^') {
+        return host == rest || host.ends_with(&format!(".{rest}"));
+    }
+    host.contains(&line)
+}
+
+pub(crate) type RuleSetsState = std::sync::Mutex<HashMap<String, RuleSetState>>;

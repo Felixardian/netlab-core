@@ -27,6 +27,7 @@ fn udp_target(host: &str, port: u16) -> Target {
         port,
         network: "udp".into(),
         inbound: "in".into(),
+        meta: Default::default(),
     }
 }
 

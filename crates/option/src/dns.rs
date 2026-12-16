@@ -68,12 +68,7 @@ pub struct DomainResolver {
 #[derive(Debug, Clone)]
 pub enum DnsRule {
     Default {
-        inbound: Vec<String>,
-        domain: Vec<String>,
-        domain_suffix: Vec<String>,
-        domain_keyword: Vec<String>,
-        query_type: Vec<u16>,
-        invert: bool,
+        conditions: Box<Conditions>,
         action: DnsAction,
     },
     Logical {
@@ -494,67 +489,28 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
             })
         }
         "default" => {
-            check_keys(
-                obj,
-                &[
-                    "type",
-                    "inbound",
-                    "domain",
-                    "domain_suffix",
-                    "domain_keyword",
-                    "query_type",
-                    "invert",
-                    "action",
-                    "server",
-                    "method",
-                    "rcode",
-                    "answer",
-                    "disable_cache",
-                    "rewrite_ttl",
-                ],
-                "dns rule",
-            )?;
-            let mut query_type = Vec::new();
-            match obj.get("query_type") {
-                Some(Value::Array(a)) => {
-                    for item in a {
-                        query_type.push(query_type_code(item)?);
-                    }
-                }
-                Some(single) => query_type.push(query_type_code(single)?),
-                None => {}
+            let mut allowed: Vec<&str> = DNS_CONDITION_KEYS.to_vec();
+            allowed.extend([
+                "type",
+                "action",
+                "server",
+                "method",
+                "rcode",
+                "answer",
+                "disable_cache",
+                "rewrite_ttl",
+            ]);
+            check_keys(obj, &allowed, "dns rule")?;
+            let conditions = parse_conditions(obj, "dns rule")?;
+            if conditions.is_empty() && !nested {
+                // Official IsValid: empty default rule is invalid
+                // (option/rule_dns.go DefaultDNSRule.IsValid).
+                return Err(invalid("empty dns rule"));
             }
-            let rule = DnsRule::Default {
-                inbound: get_str_list(obj, "inbound"),
-                domain: get_str_list(obj, "domain"),
-                domain_suffix: get_str_list(obj, "domain_suffix"),
-                domain_keyword: get_str_list(obj, "domain_keyword"),
-                query_type,
-                invert: get_bool(obj, "invert"),
+            Ok(DnsRule::Default {
+                conditions: Box::new(conditions),
                 action: parse_dns_action(obj, nested)?,
-            };
-            if let DnsRule::Default {
-                inbound,
-                domain,
-                domain_suffix,
-                domain_keyword,
-                query_type,
-                ..
-            } = &rule
-            {
-                if inbound.is_empty()
-                    && domain.is_empty()
-                    && domain_suffix.is_empty()
-                    && domain_keyword.is_empty()
-                    && query_type.is_empty()
-                    && !nested
-                {
-                    // Official IsValid: empty default rule is invalid
-                    // (option/rule_dns.go DefaultDNSRule.IsValid).
-                    return Err(invalid("empty dns rule"));
-                }
-            }
-            Ok(rule)
+            })
         }
         other => Err(invalid(format!("unknown dns rule type: {other}"))),
     }

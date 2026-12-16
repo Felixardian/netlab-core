@@ -620,7 +620,7 @@ impl Engine {
 
     /// Minimal HTTP/1.1 GET with redirects (Go http.Client semantics:
     /// follow up to 10), via download_detour when configured.
-    async fn http_get(
+    pub(crate) async fn http_get(
         self: &Arc<Self>,
         url: &str,
         user_agent: Option<&str>,
@@ -647,6 +647,7 @@ impl Engine {
                 port,
                 network: "tcp".into(),
                 inbound: String::new(),
+                meta: Default::default(),
             };
             let mut stream: crate::BoxStream = if let Some(detour) = download_detour {
                 let leaf = self.resolve_group(detour, 0)?;
@@ -701,13 +702,13 @@ impl Engine {
     }
 }
 
-struct HttpResponse {
-    status: u16,
-    reason: String,
-    etag: String,
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
+    pub(crate) reason: String,
+    pub(crate) etag: String,
     location: Option<String>,
     subscription: Option<SubscriptionInfo>,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 
 async fn read_http_response(stream: &mut crate::BoxStream) -> Result<HttpResponse, CoreError> {

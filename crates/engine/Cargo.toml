@@ -20,3 +20,4 @@ regex = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 webpki-roots = { workspace = true }
+flate2 = { workspace = true }

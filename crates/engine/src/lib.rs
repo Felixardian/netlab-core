@@ -20,6 +20,7 @@
 pub mod dns;
 pub mod provider;
 pub mod route;
+pub mod ruleset;
 pub mod srs;
 pub mod udp;
 pub mod urltest;
@@ -52,6 +53,9 @@ pub struct Engine {
     pub(crate) providers_state: Mutex<HashMap<String, provider::ProviderState>>,
     pub(crate) providers_updating: Mutex<HashSet<String>>,
     pub(crate) providers_started: std::sync::atomic::AtomicBool,
+    pub(crate) rule_sets_state: ruleset::RuleSetsState,
+    pub(crate) rule_sets_started: Mutex<bool>,
+    pub(crate) host_environment: Mutex<common::HostEnvironment>,
     pub(crate) provider_load_error: Mutex<Option<String>>,
     pub(crate) udp_sessions: Arc<udp::UdpSessions>,
     pub(crate) wg_clients:
@@ -75,6 +79,9 @@ impl Engine {
             providers_state: Mutex::new(HashMap::new()),
             providers_updating: Mutex::new(HashSet::new()),
             providers_started: std::sync::atomic::AtomicBool::new(false),
+            rule_sets_state: Mutex::new(HashMap::new()),
+            rule_sets_started: Mutex::new(false),
+            host_environment: Mutex::new(common::HostEnvironment::default()),
             provider_load_error: Mutex::new(None),
             udp_sessions: Arc::new(udp::UdpSessions::new()),
             wg_clients: tokio::sync::Mutex::new(HashMap::new()),
@@ -83,6 +90,7 @@ impl Engine {
         // Inline providers hold their nodes from construction
         // (provider/local/lcoal.go NewProviderInline UpdateNodes).
         engine.load_inline_providers();
+        engine.load_inline_rule_sets();
         engine
     }
 
@@ -100,6 +108,38 @@ impl Engine {
             }
             Some(_) => Err(msg(format!("{group} is not a selector"))),
             None => Err(msg(format!("unknown outbound: {group}"))),
+        }
+    }
+
+    /// Inject host environment values (clash mode, network type,
+    /// wifi, process/package/user) used by route/DNS conditions
+    /// when a connection does not carry them.
+    pub fn set_host_environment(&self, env: common::HostEnvironment) {
+        *self.host_environment.lock().unwrap() = env;
+    }
+
+    pub(crate) fn with_host_environment(&self, target: &Target) -> Target {
+        let mut target = target.clone();
+        let env = self.host_environment.lock().unwrap().clone();
+        target.meta.apply_host_environment(&env);
+        target
+    }
+
+    fn load_inline_rule_sets(&self) {
+        for set in &self.options.route.rule_sets {
+            if let option::RuleSetKind::Inline { rules } = &set.kind {
+                for tag in &set.tags {
+                    self.rule_sets_state.lock().unwrap().insert(
+                        tag.clone(),
+                        ruleset::RuleSetState {
+                            rules: rules.clone(),
+                            loaded: true,
+                            last_updated: Some(std::time::SystemTime::now()),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -723,6 +763,7 @@ impl Engine {
                 port: server_port,
                 network: "tcp".into(),
                 inbound: target.inbound.clone(),
+                meta: Default::default(),
             };
             return Box::pin(self.dial_leaf(&leaf, &server_target, depth + 1)).await;
         }
@@ -822,6 +863,7 @@ impl Engine {
                         port: dst_owned.port,
                         network: "udp".into(),
                         inbound: inbound_owned,
+                        meta: Default::default(),
                     };
                     engine.listen_packet(&target).await
                 },
@@ -967,6 +1009,7 @@ impl Engine {
                     port: dst.port,
                     network: "udp".into(),
                     inbound: inbound.to_string(),
+                    meta: Default::default(),
                 };
                 let mut control = self
                     .connect_server(
@@ -1052,6 +1095,7 @@ impl Engine {
                     port: dst.port,
                     network: "udp".into(),
                     inbound: inbound.to_string(),
+                    meta: Default::default(),
                 };
                 let stream = self
                     .connect_server(
@@ -1233,6 +1277,7 @@ impl Engine {
                     port: dst.port,
                     network: "udp".into(),
                     inbound: inbound.to_string(),
+                    meta: Default::default(),
                 };
                 let stream = self
                     .connect_server(
@@ -1283,6 +1328,7 @@ impl Engine {
                             port: 0,
                             network: "udp".into(),
                             inbound: inbound.to_string(),
+                            meta: Default::default(),
                         };
                         let (tx, rx) =
                             vmess::vmess_open(stream, &params, &magic, vmess::COMMAND_UDP).await?;
@@ -1337,6 +1383,7 @@ impl Engine {
                     port: dst.port,
                     network: "udp".into(),
                     inbound: inbound.to_string(),
+                    meta: Default::default(),
                 };
                 let stream = self
                     .connect_server(
@@ -1413,6 +1460,7 @@ impl Engine {
                     port: 0,
                     network: "tcp".into(),
                     inbound: inbound.to_string(),
+                    meta: Default::default(),
                 };
                 let magic_for_connect = magic.clone();
                 let stream = client
@@ -1464,6 +1512,7 @@ impl Engine {
     pub async fn start_inbounds(
         self: &Arc<Self>,
     ) -> Result<HashMap<String, SocketAddr>, CoreError> {
+        self.start_rule_sets().await?;
         self.start_providers().await?;
         self.start_endpoints().await?;
         self.urltest_touch();

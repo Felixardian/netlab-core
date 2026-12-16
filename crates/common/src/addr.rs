@@ -9,6 +9,105 @@ pub struct Target {
     pub port: u16,
     pub network: String, // "tcp" or "udp"
     pub inbound: String,
+    pub meta: TargetMeta,
+}
+
+/// Per-connection metadata for route/DNS rule matching (official:
+/// `adapter.InboundContext` fields consumed by `route/rule/rule_item_*.go`).
+/// Platform values (process/package/user/network/wifi/clash mode) are
+/// host-injected: the host fills them per connection or via
+/// `HostEnvironment`; absent values simply never match a condition
+/// that requires them (official behavior when find_process/platform
+/// search yields nothing).
+#[derive(Debug, Clone, Default)]
+pub struct TargetMeta {
+    pub source_ip: Option<IpAddr>,
+    pub source_port: Option<u16>,
+    pub auth_user: Option<String>,
+    pub protocol: Option<String>,
+    pub client: Option<String>,
+    pub process_name: Option<String>,
+    pub process_path: Option<String>,
+    pub package_name: Option<String>,
+    pub user: Option<String>,
+    pub user_id: Option<i32>,
+    pub clash_mode: Option<String>,
+    /// "wifi" | "cellular" | "ethernet" | "other"
+    /// (constant/network.go InterfaceType).
+    pub network_type: Option<String>,
+    pub network_is_expensive: Option<bool>,
+    pub network_is_constrained: Option<bool>,
+    pub wifi_ssid: Option<String>,
+    pub wifi_bssid: Option<String>,
+    pub source_mac_address: Option<String>,
+    pub source_hostname: Option<String>,
+    /// DNS query type when matching DNS/headless rules.
+    pub query_type: Option<u16>,
+    /// SBR `domain_is_ech`: destination was sniffed as ECH.
+    pub domain_is_ech: bool,
+    pub interface_addresses: Vec<IpAddr>,
+}
+
+/// Host-injected environment values applied to every connection whose
+/// metadata does not already carry them (official: platform interface
+/// state / clash mode from `experimental.clash_api`, Android package
+/// and wifi state from the platform layer).
+#[derive(Debug, Clone, Default)]
+pub struct HostEnvironment {
+    pub clash_mode: Option<String>,
+    pub network_type: Option<String>,
+    pub network_is_expensive: Option<bool>,
+    pub network_is_constrained: Option<bool>,
+    pub wifi_ssid: Option<String>,
+    pub wifi_bssid: Option<String>,
+    pub process_name: Option<String>,
+    pub process_path: Option<String>,
+    pub package_name: Option<String>,
+    pub user: Option<String>,
+    pub user_id: Option<i32>,
+    /// Host interface addresses for interface_address conditions.
+    pub interface_addresses: Vec<IpAddr>,
+}
+
+impl TargetMeta {
+    pub fn apply_host_environment(&mut self, env: &HostEnvironment) {
+        if self.clash_mode.is_none() {
+            self.clash_mode = env.clash_mode.clone();
+        }
+        if self.network_type.is_none() {
+            self.network_type = env.network_type.clone();
+        }
+        if self.network_is_expensive.is_none() {
+            self.network_is_expensive = env.network_is_expensive;
+        }
+        if self.network_is_constrained.is_none() {
+            self.network_is_constrained = env.network_is_constrained;
+        }
+        if self.wifi_ssid.is_none() {
+            self.wifi_ssid = env.wifi_ssid.clone();
+        }
+        if self.wifi_bssid.is_none() {
+            self.wifi_bssid = env.wifi_bssid.clone();
+        }
+        if self.process_name.is_none() {
+            self.process_name = env.process_name.clone();
+        }
+        if self.process_path.is_none() {
+            self.process_path = env.process_path.clone();
+        }
+        if self.package_name.is_none() {
+            self.package_name = env.package_name.clone();
+        }
+        if self.user.is_none() {
+            self.user = env.user.clone();
+        }
+        if self.user_id.is_none() {
+            self.user_id = env.user_id;
+        }
+        if self.interface_addresses.is_empty() {
+            self.interface_addresses = env.interface_addresses.clone();
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

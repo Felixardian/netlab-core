@@ -122,6 +122,11 @@ async fn handle_socks5(
         port: u16::from_be_bytes(port),
         network: "tcp".into(),
         inbound: inbound_tag.to_string(),
+        meta: common::TargetMeta {
+            source_ip: stream.peer_addr().ok().map(|a| a.ip()),
+            source_port: stream.peer_addr().ok().map(|a| a.port()),
+            ..Default::default()
+        },
     };
     if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
         stream
@@ -213,6 +218,7 @@ async fn handle_socks5_udp_associate(
                     port: dst.port,
                     network: "udp".into(),
                     inbound: inbound_tag.clone(),
+                    meta: Default::default(),
                 };
                 // hijack-dns over UDP: answer from the DNS layer.
                 if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
@@ -342,6 +348,11 @@ async fn handle_http(
         port,
         network: "tcp".into(),
         inbound: inbound_tag.to_string(),
+        meta: common::TargetMeta {
+            source_ip: stream.peer_addr().ok().map(|a| a.ip()),
+            source_port: stream.peer_addr().ok().map(|a| a.port()),
+            ..Default::default()
+        },
     };
     if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
         if method.eq_ignore_ascii_case("CONNECT") {
