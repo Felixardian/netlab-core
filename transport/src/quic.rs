@@ -71,7 +71,11 @@ impl std::fmt::Debug for PacketConnSocket {
 
 impl PacketConnSocket {
     pub fn new(packet: adapter::PacketConn, local: SocketAddr) -> Self {
-        let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, SocketAddr)>(1024);
+        // Unbounded: bounded queue + always-writable poller makes
+        // quinn spin on WouldBlock and starve the runtime; quinn
+        // pacing/congestion bounds in-flight datagrams.
+        let (send_tx, mut send_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>();
         let (recv_tx, recv_rx) = tokio::sync::mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
         let send_packet = packet.clone();
         tokio::spawn(async move {
