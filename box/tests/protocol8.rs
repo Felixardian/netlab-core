@@ -466,7 +466,8 @@ async fn http_v2_fallback_to_http1_and_disable_fallback() {
     let engine2 = self::engine(&format!(
         r#"{{"outbounds":[{{"type":"http","tag":"proxy","server":"127.0.0.1","server_port":{server},"version":2,
             "disable_version_fallback":true,
-            "tls":{{"enabled":true,"server_name":"localhost","certificate":{}}}}}],
+            "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}],
+            "route":{{"final":"proxy"}}}}"#
     ));
     let target = Target {
         host: "127.0.0.1".into(),
