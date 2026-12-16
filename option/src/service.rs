@@ -611,7 +611,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             if listen.listen.is_none() {
                 listen.listen = Some("127.0.0.53".into());
             }
-            if listen.listen_port == 0 {
+            if listen.listen_port == 0 && !obj.contains_key("listen_port") {
                 listen.listen_port = 53;
             }
         }
@@ -678,7 +678,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                 if stun_listen.listen.is_none() {
                     stun_listen.listen = Some("::".into());
                 }
-                if stun_listen.listen_port == 0 {
+                if stun_listen.listen_port == 0 && !stun.contains_key("listen_port") {
                     stun_listen.listen_port = 3478;
                 }
                 service.stun_listen = Some(stun_listen);
@@ -747,7 +747,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             service.usbip_devices = parse_usbip_devices(obj)?;
             // service/usbip/server.go default port 3240.
             let listen = service.listen.get_or_insert_with(Default::default);
-            if listen.listen_port == 0 {
+            if listen.listen_port == 0 && !obj.contains_key("listen_port") {
                 listen.listen_port = 3240;
             }
         }
