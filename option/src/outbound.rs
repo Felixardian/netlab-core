@@ -1522,9 +1522,7 @@ pub(crate) fn parse_outbound_tagged(
                     )));
                 }
                 Some(other) => {
-                    return Err(invalid(format!(
-                        "load-balance strategy not found: {other}"
-                    )));
+                    return Err(invalid(format!("load-balance strategy not found: {other}")));
                 }
             }
             // NewLoadBalanceGroup: interval default 3m, idle_timeout
@@ -1534,9 +1532,7 @@ pub(crate) fn parse_outbound_tagged(
                 let v = get_str(obj, k).filter(|v| !v.is_empty());
                 if let Some(v) = &v {
                     if parse_duration(v).is_none() {
-                        return Err(invalid(format!(
-                            "loadbalance outbound: invalid {k}: {v}"
-                        )));
+                        return Err(invalid(format!("loadbalance outbound: invalid {k}: {v}")));
                     }
                 }
                 Ok(v)
@@ -1555,9 +1551,7 @@ pub(crate) fn parse_outbound_tagged(
                 .filter(|d| !d.is_zero())
                 .unwrap_or(std::time::Duration::from_secs(1800));
             if interval_d > idle_d {
-                return Err(invalid(
-                    "interval must be less or equal than idle_timeout",
-                ));
+                return Err(invalid("interval must be less or equal than idle_timeout"));
             }
             OutboundKind::LoadBalance {
                 outbounds: get_str_list(obj, "outbounds"),

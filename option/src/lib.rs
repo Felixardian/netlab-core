@@ -1619,10 +1619,7 @@ mod tests {
         let err = parse_subscription("proxies:\n  - name: x")
             .unwrap_err()
             .to_string();
-        assert!(
-            err.contains("skipped 1 unknown-type"),
-            "{err}"
-        );
+        assert!(err.contains("skipped 1 unknown-type"), "{err}");
     }
 
     #[test]

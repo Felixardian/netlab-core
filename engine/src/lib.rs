@@ -100,7 +100,6 @@ pub struct Engine {
     pub(crate) started_at: u64,
 }
 
-
 // ---- group connection interruption (common/interrupt) ----
 //
 // selector.go SelectOutbound / urltest.go performUpdateCheck call
@@ -559,12 +558,7 @@ impl Engine {
         Some(handle)
     }
 
-    fn wrap_group_stream(
-        &self,
-        stream: BoxStream,
-        groups: &[String],
-        external: bool,
-    ) -> BoxStream {
+    fn wrap_group_stream(&self, stream: BoxStream, groups: &[String], external: bool) -> BoxStream {
         match self.register_group_connection(groups, external) {
             Some(handle) => Box::pin(InterruptStream {
                 inner: stream,
@@ -574,12 +568,7 @@ impl Engine {
         }
     }
 
-    fn wrap_group_packet(
-        &self,
-        conn: PacketConn,
-        groups: &[String],
-        external: bool,
-    ) -> PacketConn {
+    fn wrap_group_packet(&self, conn: PacketConn, groups: &[String], external: bool) -> PacketConn {
         match self.register_group_connection(groups, external) {
             Some(handle) => Arc::new(InterruptPacket {
                 inner: conn,
@@ -1828,7 +1817,9 @@ impl Engine {
         depth: usize,
     ) -> Result<PacketConn, CoreError> {
         if GROUP_CHAIN.try_with(|_| ()).is_ok() {
-            return self.listen_packet_leaf_inner(tag, dst, inbound, depth).await;
+            return self
+                .listen_packet_leaf_inner(tag, dst, inbound, depth)
+                .await;
         }
         let chain = Arc::new(Mutex::new((Vec::new(), false)));
         let conn = GROUP_CHAIN

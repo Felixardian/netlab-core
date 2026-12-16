@@ -437,19 +437,13 @@ impl Engine {
     /// advance past it; when none is alive, rotate through the
     /// network-filtered members (fallback index starts at 0 and
     /// pre-increments, so the first fallback pick is index 1).
-    pub(crate) fn loadbalance_pick(
-        &self,
-        tag: &str,
-        members: &[String],
-        network: &str,
-    ) -> String {
+    pub(crate) fn loadbalance_pick(&self, tag: &str, members: &[String], network: &str) -> String {
         let Some(state) = self.loadbalance.get(tag) else {
             return members[0].clone();
         };
         let latencies = state.latencies.lock().unwrap();
-        let alive = |m: &String| {
-            latencies.contains_key(m) && self.member_supports_network(m, network)
-        };
+        let alive =
+            |m: &String| latencies.contains_key(m) && self.member_supports_network(m, network);
         if members.iter().any(&alive) {
             let mut index = state.rr_index.lock().unwrap();
             for offset in 0..members.len() {
@@ -468,8 +462,8 @@ impl Engine {
         if candidates.is_empty() {
             return members[0].clone();
         }
-        let next = (state.fallback_index.fetch_add(1, Ordering::SeqCst) as usize + 1)
-            % candidates.len();
+        let next =
+            (state.fallback_index.fetch_add(1, Ordering::SeqCst) as usize + 1) % candidates.len();
         candidates[next].clone()
     }
 
@@ -625,10 +619,14 @@ pub(crate) fn urltest_select(
         }
         return members.iter().find(|m| supports(m)).cloned();
     }
-    let mut best: Option<(&String, u16)> =
-        current.and_then(|m| latencies.get(m).map(|d| (m, *d))).map(|(m, d)| {
+    let mut best: Option<(&String, u16)> = current
+        .and_then(|m| latencies.get(m).map(|d| (m, *d)))
+        .map(|(m, d)| {
             (
-                members.iter().find(|x| x.as_str() == m).unwrap_or(&members[0]),
+                members
+                    .iter()
+                    .find(|x| x.as_str() == m)
+                    .unwrap_or(&members[0]),
                 d,
             )
         });

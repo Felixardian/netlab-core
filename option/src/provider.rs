@@ -1152,7 +1152,11 @@ fn clash_tls(
         // RealityOptions.Build: presence enables reality.
         let mut reality = Map::new();
         reality.insert("enabled".into(), Value::Bool(true));
-        set_str(&mut reality, "public_key", y_str(reality_opts, "public-key"));
+        set_str(
+            &mut reality,
+            "public_key",
+            y_str(reality_opts, "public-key"),
+        );
         set_str(&mut reality, "short_id", y_str(reality_opts, "short-id"));
         tls.insert("reality".into(), Value::Object(reality));
     }
