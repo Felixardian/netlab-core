@@ -15,6 +15,7 @@
 //! data plane, no urltest health checks, loadbalance is round-robin only.
 
 pub mod dns;
+pub mod protocol;
 
 use singbox_config::{parse_cidr, InboundKind, Options, OutboundKind, Rule, RuleAction};
 use std::collections::HashMap;
@@ -22,7 +23,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Debug, Error)]
@@ -32,6 +33,10 @@ pub enum CoreError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
+
+pub trait Io: AsyncRead + AsyncWrite {}
+impl<T: AsyncRead + AsyncWrite> Io for T {}
+pub type BoxStream = std::pin::Pin<Box<dyn Io + Send + Unpin>>;
 
 fn msg(s: impl Into<String>) -> CoreError {
     CoreError::Msg(s.into())
@@ -165,7 +170,7 @@ impl Engine {
 
     /// Dial `target` through the routed outbound. `via` forces a leaf tag
     /// (used for detour chains).
-    pub async fn dial(self: &Arc<Self>, target: &Target) -> Result<TcpStream, CoreError> {
+    pub async fn dial(self: &Arc<Self>, target: &Target) -> Result<BoxStream, CoreError> {
         // FakeIP reverse mapping: route/dial by domain (dns/router.go).
         let mut owned;
         let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
@@ -192,7 +197,7 @@ impl Engine {
         tag: &str,
         target: &Target,
         depth: usize,
-    ) -> Result<TcpStream, CoreError> {
+    ) -> Result<BoxStream, CoreError> {
         if depth > 16 {
             return Err(msg("detour chain too deep (cycle?)"));
         }
@@ -224,7 +229,7 @@ impl Engine {
                 let mut last_err = msg("direct: no addresses");
                 for ip in ips {
                     match TcpStream::connect((ip, target.port)).await {
-                        Ok(stream) => return Ok(stream),
+                        Ok(stream) => return Ok(Box::pin(stream)),
                         Err(e) => last_err = e.into(),
                     }
                 }
@@ -238,26 +243,19 @@ impl Engine {
                 username,
                 password,
                 detour,
+                domain_resolver,
                 ..
             }) => {
-                let server_target = Target {
-                    host: server.clone(),
-                    port: server_port,
-                    network: "tcp".into(),
-                    inbound: target.inbound.clone(),
-                };
-                let mut stream = if let Some(detour) = detour {
-                    let leaf = self.resolve_group(&detour, 0)?;
-                    Box::pin(self.dial_leaf(&leaf, &server_target, depth + 1)).await?
-                } else {
-                    let ips = self
-                        .resolve_domain(&server, None, None, &target.inbound, true)
-                        .await?;
-                    let ip = ips
-                        .first()
-                        .ok_or_else(|| msg("socks server did not resolve"))?;
-                    TcpStream::connect((*ip, server_port)).await?
-                };
+                let mut stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        target,
+                        depth,
+                    )
+                    .await?;
                 socks5_client_handshake(
                     &mut stream,
                     username.as_deref(),
@@ -268,12 +266,124 @@ impl Engine {
                 .await?;
                 Ok(stream)
             }
+            Some(OutboundKind::Shadowsocks {
+                server,
+                server_port,
+                method,
+                password,
+                detour,
+                domain_resolver,
+            }) => {
+                let stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        target,
+                        depth,
+                    )
+                    .await?;
+                protocol::shadowsocks_dial(stream, &method, &password, target).await
+            }
+            Some(OutboundKind::Vless {
+                server,
+                server_port,
+                uuid,
+                flow,
+                tls,
+                transport,
+                detour,
+                domain_resolver,
+                ..
+            }) => {
+                let stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        target,
+                        depth,
+                    )
+                    .await?;
+                let stream =
+                    protocol::wrap_tls_transport(stream, tls.as_ref(), transport.as_ref(), &server)
+                        .await?;
+                protocol::vless_dial(stream, &uuid, flow.as_deref(), target).await
+            }
+            Some(OutboundKind::Trojan {
+                server,
+                server_port,
+                password,
+                tls,
+                transport,
+                detour,
+                domain_resolver,
+            }) => {
+                let stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        target,
+                        depth,
+                    )
+                    .await?;
+                let stream =
+                    protocol::wrap_tls_transport(stream, tls.as_ref(), transport.as_ref(), &server)
+                        .await?;
+                protocol::trojan_dial(stream, &password, target).await
+            }
             Some(_) => {
                 let leaf = self.resolve_group(tag, 0)?;
                 Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await
             }
             None => Err(msg(format!("unknown outbound: {tag}"))),
         }
+    }
+
+    /// Connect to a proxy server: via detour leaf, else resolve the server
+    /// domain through domain_resolver/default resolver and TCP connect
+    /// (common/dialer + ServerOptions semantics).
+    pub(crate) async fn connect_server(
+        self: &Arc<Self>,
+        server: &str,
+        server_port: u16,
+        detour: Option<&str>,
+        domain_resolver: Option<&singbox_config::DomainResolver>,
+        target: &Target,
+        depth: usize,
+    ) -> Result<BoxStream, CoreError> {
+        if let Some(detour) = detour {
+            let leaf = self.resolve_group(detour, 0)?;
+            let server_target = Target {
+                host: server.to_string(),
+                port: server_port,
+                network: "tcp".into(),
+                inbound: target.inbound.clone(),
+            };
+            return Box::pin(self.dial_leaf(&leaf, &server_target, depth + 1)).await;
+        }
+        let resolver = domain_resolver.or(self.options.route.default_domain_resolver.as_ref());
+        let ips = self
+            .resolve_domain(
+                server,
+                resolver.map(|r| r.server.as_str()),
+                resolver.and_then(|r| r.strategy.as_deref()),
+                &target.inbound,
+                true,
+            )
+            .await?;
+        let mut last_err = msg("server did not resolve");
+        for ip in ips {
+            match TcpStream::connect((ip, server_port)).await {
+                Ok(stream) => return Ok(Box::pin(stream)),
+                Err(e) => last_err = e.into(),
+            }
+        }
+        Err(last_err)
     }
 
     /// Start all mixed inbounds; returns bound addresses by tag.
@@ -370,7 +480,7 @@ fn rule_matches(rule: &Rule, target: &Target) -> bool {
 /// SOCKS5 client handshake (RFC 1928/1929), as used by
 /// `protocol/socks/outbound.go`.
 async fn socks5_client_handshake(
-    stream: &mut TcpStream,
+    stream: &mut BoxStream,
     username: Option<&str>,
     password: Option<&str>,
     host: &str,

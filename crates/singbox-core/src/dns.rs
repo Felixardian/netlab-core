@@ -606,7 +606,7 @@ impl Engine {
         remote: &RemoteDns,
         default_port: u16,
         ctx: &QueryCtx<'_>,
-    ) -> Result<TcpStream, CoreError> {
+    ) -> Result<crate::BoxStream, CoreError> {
         let port = remote.server_port.unwrap_or(default_port);
         let target = Target {
             host: remote.server.clone(),
@@ -619,11 +619,10 @@ impl Engine {
             return Box::pin(self.dial_leaf(&leaf, &target, 0)).await;
         }
         let addr = self.remote_addr(remote, default_port, ctx).await?;
-        Ok(
-            tokio::time::timeout(self.dns_timeout(), TcpStream::connect(addr))
-                .await
-                .map_err(|_| msg("dns: connect timeout"))??,
-        )
+        let stream = tokio::time::timeout(self.dns_timeout(), TcpStream::connect(addr))
+            .await
+            .map_err(|_| msg("dns: connect timeout"))??;
+        Ok(Box::pin(stream))
     }
 
     async fn https_exchange(
@@ -958,9 +957,9 @@ where
 
 #[allow(deprecated)]
 async fn tls_connect(
-    stream: TcpStream,
+    stream: crate::BoxStream,
     remote: &RemoteDns,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, CoreError> {
+) -> Result<tokio_rustls::client::TlsStream<crate::BoxStream>, CoreError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = if remote.tls_insecure {
         rustls::ClientConfig::builder_with_provider(provider)

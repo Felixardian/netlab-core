@@ -19,6 +19,11 @@
 //! - DNS rules: `option/rule_dns.go` (`RawDefaultDNSRule`,
 //!   `RawLogicalDNSRule`); DNS actions: `option/rule_action.go`
 //!   (`DNSRouteActionOptions`, `DNSRouteActionPredefined`).
+//! - Shadowsocks/VLESS/Trojan outbound fields: `option/shadowsocks.go`,
+//!   `option/vless.go` (plus SBR `encryption` extension), `option/trojan.go`.
+//! - Outbound TLS fields: `option/tls.go` (`OutboundTLSOptions`);
+//!   transport fields: `option/v2ray_transport.go`; multiplex:
+//!   `option/multiplex.go`.
 //! - Domain resolver: `option/outbound.go` (`DomainResolveOptions`,
 //!   string-or-object form), `option/route.go` (`default_domain_resolver`).
 //! - Strategy names: `option/types.go` (`DomainStrategy`); server type
@@ -195,6 +200,23 @@ pub struct User {
     pub password: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TlsOptions {
+    pub enabled: bool,
+    pub server_name: Option<String>,
+    pub insecure: bool,
+    pub alpn: Vec<String>,
+    pub disable_sni: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Transport {
+    WebSocket {
+        path: Option<String>,
+        headers: Vec<(String, String)>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct Outbound {
     pub tag: String,
@@ -231,6 +253,35 @@ pub enum OutboundKind {
         tolerance: Option<u16>,
         idle_timeout: Option<String>,
         interrupt_exist_connections: bool,
+    },
+    Shadowsocks {
+        server: String,
+        server_port: u16,
+        method: String,
+        password: String,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    Vless {
+        server: String,
+        server_port: u16,
+        uuid: String,
+        flow: Option<String>,
+        /// SBR/reF1nd extension (not in official sing-box).
+        encryption: Option<String>,
+        tls: Option<TlsOptions>,
+        transport: Option<Transport>,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    Trojan {
+        server: String,
+        server_port: u16,
+        password: String,
+        tls: Option<TlsOptions>,
+        transport: Option<Transport>,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
     },
     /// SBR extension (not in official sing-box).
     LoadBalance {
@@ -512,6 +563,131 @@ fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
                 domain_resolver: opt_resolver(obj)?,
             }
         }
+        "shadowsocks" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "method",
+                "password",
+                "plugin",
+                "plugin_opts",
+                "network",
+                "udp_over_tcp",
+                "multiplex",
+            ];
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "shadowsocks outbound")?;
+            let mut extra = Vec::new();
+            if get_str(obj, "plugin").is_some_and(|p| !p.is_empty()) {
+                extra.push("plugin");
+            }
+            if obj.get("udp_over_tcp").is_some_and(|v| {
+                v == &Value::Bool(true) || v.get("enabled").and_then(Value::as_bool) == Some(true)
+            }) {
+                extra.push("udp_over_tcp");
+            }
+            collect_unimpl(obj, "shadowsocks outbound", &extra)?;
+            let method = get_str(obj, "method")
+                .ok_or_else(|| invalid("shadowsocks outbound missing method"))?;
+            if !SS_METHODS.contains(&method.as_str()) {
+                return Err(invalid(format!("unknown shadowsocks method: {method}")));
+            }
+            let (server, server_port) = server_of(obj, "shadowsocks outbound")?;
+            OutboundKind::Shadowsocks {
+                server,
+                server_port,
+                method,
+                password: get_str(obj, "password").unwrap_or_default(),
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "vless" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "uuid",
+                "flow",
+                "encryption",
+                "network",
+                "tls",
+                "multiplex",
+                "transport",
+                "packet_encoding",
+            ];
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "vless outbound")?;
+            collect_unimpl(obj, "vless outbound", &[])?;
+            // protocol/vless/outbound.go packet_encoding switch.
+            if let Some(pe) = get_str(obj, "packet_encoding") {
+                if !["", "packetaddr", "xudp"].contains(&pe.as_str()) {
+                    return Err(invalid(format!("unknown packet encoding: {pe}")));
+                }
+            }
+            // sing-vmess/vless/client.go NewClient flow switch.
+            let flow = get_str(obj, "flow");
+            if let Some(f) = &flow {
+                if !f.is_empty() && f != "xtls-rprx-vision" {
+                    return Err(invalid(format!("unsupported flow: {f}")));
+                }
+            }
+            if get_str(obj, "encryption").is_some_and(|e| !e.is_empty() && e != "none") {
+                return Err(invalid(
+                    "vless outbound: encryption (SBR extension) unimplemented",
+                ));
+            }
+            let (server, server_port) = server_of(obj, "vless outbound")?;
+            let (tls, transport) = parse_tls_transport(obj, "vless outbound")?;
+            OutboundKind::Vless {
+                server,
+                server_port,
+                uuid: get_str(obj, "uuid").ok_or_else(|| invalid("vless outbound missing uuid"))?,
+                flow: flow.filter(|f| !f.is_empty()),
+                encryption: None,
+                tls,
+                transport,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "trojan" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "password",
+                "network",
+                "tls",
+                "multiplex",
+                "transport",
+            ];
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "trojan outbound")?;
+            collect_unimpl(obj, "trojan outbound", &[])?;
+            let (server, server_port) = server_of(obj, "trojan outbound")?;
+            let (tls, transport) = parse_tls_transport(obj, "trojan outbound")?;
+            OutboundKind::Trojan {
+                server,
+                server_port,
+                password: get_str(obj, "password")
+                    .ok_or_else(|| invalid("trojan outbound missing password"))?,
+                tls,
+                transport,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
         "selector" => {
             check_keys(
                 obj,
@@ -569,6 +745,258 @@ fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
     };
     Ok(Outbound { tag, kind })
 }
+
+/// DialerOptions fields (option/outbound.go) not yet ported.
+const DIALER_UNIMPL: &[&str] = &[
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "bind_address_no_port",
+    "protect_path",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "disable_tcp_keep_alive",
+    "tcp_keep_alive",
+    "tcp_keep_alive_interval",
+    "udp_fragment",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+    "fallback_delay",
+    "domain_strategy",
+];
+
+fn collect_unimpl(obj: &Map<String, Value>, what: &str, extra: &[&str]) -> Result<(), ConfigError> {
+    let mut bad: Vec<&str> = DIALER_UNIMPL
+        .iter()
+        .chain(extra)
+        .copied()
+        .filter(|k| {
+            obj.get(*k).is_some_and(|v| {
+                !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new())
+            })
+        })
+        .collect();
+    if obj
+        .get("multiplex")
+        .and_then(|m| m.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        bad.push("multiplex");
+    }
+    let network = get_str_list(obj, "network");
+    if !network.is_empty() && !network.iter().any(|n| n == "tcp") {
+        bad.push("network(udp-only)");
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{what}: unimplemented fields: {}",
+            bad.join(", ")
+        )))
+    }
+}
+
+fn server_of(obj: &Map<String, Value>, what: &str) -> Result<(String, u16), ConfigError> {
+    Ok((
+        get_str(obj, "server").ok_or_else(|| invalid(format!("{what} missing server")))?,
+        get_u16(obj, "server_port")
+            .ok_or_else(|| invalid(format!("{what} missing server_port")))?,
+    ))
+}
+
+/// OutboundTLSOptions (option/tls.go); utls/reality/ech/pinning unimplemented.
+fn parse_tls(obj: &Map<String, Value>, what: &str) -> Result<Option<TlsOptions>, ConfigError> {
+    let Some(tls) = obj.get("tls") else {
+        return Ok(None);
+    };
+    let tls = obj_of(tls, "tls")?;
+    check_keys(
+        tls,
+        &[
+            "enabled",
+            "engine",
+            "disable_sni",
+            "server_name",
+            "insecure",
+            "alpn",
+            "min_version",
+            "max_version",
+            "cipher_suites",
+            "curve_preferences",
+            "certificate",
+            "certificate_path",
+            "certificate_sha256",
+            "certificate_public_key_sha256",
+            "client_certificate",
+            "client_certificate_path",
+            "client_key",
+            "client_key_path",
+            "fragment",
+            "fragment_fallback_delay",
+            "record_fragment",
+            "spoof",
+            "spoof_method",
+            "kernel_tx",
+            "kernel_rx",
+            "handshake_timeout",
+            "ech",
+            "utls",
+            "reality",
+        ],
+        "tls",
+    )?;
+    let mut bad = Vec::new();
+    for k in [
+        "engine",
+        "min_version",
+        "max_version",
+        "cipher_suites",
+        "curve_preferences",
+        "certificate",
+        "certificate_path",
+        "certificate_sha256",
+        "certificate_public_key_sha256",
+        "client_certificate",
+        "client_certificate_path",
+        "client_key",
+        "client_key_path",
+        "fragment",
+        "fragment_fallback_delay",
+        "record_fragment",
+        "spoof",
+        "spoof_method",
+        "kernel_tx",
+        "kernel_rx",
+        "handshake_timeout",
+    ] {
+        if tls
+            .get(k)
+            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+        {
+            bad.push(k);
+        }
+    }
+    for k in ["ech", "utls", "reality"] {
+        if tls
+            .get(k)
+            .and_then(|v| v.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            bad.push(k);
+        }
+    }
+    if !bad.is_empty() {
+        return Err(invalid(format!(
+            "{what} tls: unimplemented fields: {}",
+            bad.join(", ")
+        )));
+    }
+    Ok(Some(TlsOptions {
+        enabled: get_bool(tls, "enabled"),
+        server_name: get_str(tls, "server_name"),
+        insecure: get_bool(tls, "insecure"),
+        alpn: get_str_list(tls, "alpn"),
+        disable_sni: get_bool(tls, "disable_sni"),
+    }))
+}
+
+/// V2RayTransportOptions (option/v2ray_transport.go): ws only for now.
+fn parse_transport(obj: &Map<String, Value>, what: &str) -> Result<Option<Transport>, ConfigError> {
+    let Some(tr) = obj.get("transport") else {
+        return Ok(None);
+    };
+    let tr = obj_of(tr, "transport")?;
+    match get_str(tr, "type").unwrap_or_default().as_str() {
+        "" => Ok(None),
+        "ws" => {
+            check_keys(
+                tr,
+                &[
+                    "type",
+                    "path",
+                    "headers",
+                    "max_early_data",
+                    "early_data_header_name",
+                ],
+                "ws transport",
+            )?;
+            if tr
+                .get("max_early_data")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+            {
+                return Err(invalid(format!(
+                    "{what} transport: max_early_data unimplemented"
+                )));
+            }
+            let mut headers = Vec::new();
+            if let Some(h) = tr.get("headers") {
+                for (k, val) in obj_of(h, "ws headers")? {
+                    match val {
+                        Value::String(s) => headers.push((k.clone(), s.clone())),
+                        Value::Array(a) => {
+                            for item in a {
+                                if let Some(s) = item.as_str() {
+                                    headers.push((k.clone(), s.to_string()));
+                                }
+                            }
+                        }
+                        _ => return Err(invalid("ws headers must be strings")),
+                    }
+                }
+            }
+            Ok(Some(Transport::WebSocket {
+                path: get_str(tr, "path"),
+                headers,
+            }))
+        }
+        other => Err(invalid(format!(
+            "{what} transport type {other} unimplemented (only ws)"
+        ))),
+    }
+}
+
+fn parse_tls_transport(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<(Option<TlsOptions>, Option<Transport>), ConfigError> {
+    match (parse_tls(obj, what), parse_transport(obj, what)) {
+        (Ok(t), Ok(tr)) => Ok((t, tr)),
+        (Err(a), Err(b)) => Err(invalid(format!("{a}; {b}"))),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    }
+}
+
+/// option/shadowsocks.go method enum (outbound).
+const SS_METHODS: &[&str] = &[
+    "none",
+    "aes-128-gcm",
+    "aes-192-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "xchacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+    "aes-128-ctr",
+    "aes-192-ctr",
+    "aes-256-ctr",
+    "aes-128-cfb",
+    "aes-192-cfb",
+    "aes-256-cfb",
+    "rc4-md5",
+    "chacha20-ietf",
+    "xchacha20",
+];
 
 fn parse_route(v: &Value) -> Result<Route, ConfigError> {
     let obj = obj_of(v, "route")?;
@@ -1118,7 +1546,11 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
     };
     for outbound in &options.outbounds {
         match &outbound.kind {
-            OutboundKind::Direct { detour, .. } | OutboundKind::Socks { detour, .. } => {
+            OutboundKind::Direct { detour, .. }
+            | OutboundKind::Socks { detour, .. }
+            | OutboundKind::Shadowsocks { detour, .. }
+            | OutboundKind::Vless { detour, .. }
+            | OutboundKind::Trojan { detour, .. } => {
                 if let Some(d) = detour {
                     check_ref(d, "detour", problems);
                 }
@@ -1267,6 +1699,15 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
             }
             | OutboundKind::Socks {
                 domain_resolver, ..
+            }
+            | OutboundKind::Shadowsocks {
+                domain_resolver, ..
+            }
+            | OutboundKind::Vless {
+                domain_resolver, ..
+            }
+            | OutboundKind::Trojan {
+                domain_resolver, ..
             } => check_resolver(domain_resolver, "domain_resolver", problems),
             _ => {}
         }
@@ -1298,10 +1739,10 @@ mod tests {
 
     #[test]
     fn strict_and_unimplemented_reported() {
-        let err = parse(r#"{"outbounds":[{"type":"vless","tag":"a"}],"bogus":1}"#)
+        let err = parse(r#"{"outbounds":[{"type":"vmess","tag":"a"}],"bogus":1}"#)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("unimplemented outbound type: vless"), "{err}");
+        assert!(err.contains("unimplemented outbound type: vmess"), "{err}");
         assert!(err.contains("unknown top-level field: bogus"), "{err}");
     }
 
