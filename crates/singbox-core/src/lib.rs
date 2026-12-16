@@ -4,18 +4,18 @@
 //! - Mixed inbound dispatch (SOCKS/HTTP on one port): `protocol/mixed/inbound.go`.
 //! - Socks outbound handshake: `protocol/socks/outbound.go`.
 //! - Selector default/selection semantics: `protocol/group/selector.go`.
-//! - URLTest defaults (url `https://www.gstatic.com/generate_204`,
-//!   tolerance 50): `common/urltest/urltest.go`, `protocol/group/urltest.go`.
-//!   Health checking itself is NOT yet ported; pick is first member.
+//! - URLTest health checking: see `urltest.rs`
+//!   (`common/urltest/urltest.go`, `protocol/group/urltest.go`).
 //! - Route rule matching order (first match wins, then final, then first
 //!   outbound): `route/route.go`, `route/rule/`.
 //! - Block outbound rejects dialing: `protocol/block/outbound.go`.
 //!
 //! DNS layer: see `dns.rs`. Deviations (explicit, until ported): no UDP
-//! data plane, no urltest health checks, loadbalance is round-robin only.
+//! data plane, loadbalance is round-robin only.
 
 pub mod dns;
 pub mod protocol;
+pub mod urltest;
 pub mod vmess;
 
 use singbox_config::{parse_cidr, InboundKind, Options, OutboundKind, Rule, RuleAction};
@@ -54,6 +54,7 @@ pub struct Target {
 pub struct Engine {
     pub(crate) options: Options,
     selections: Mutex<HashMap<String, String>>,
+    pub(crate) urltest: HashMap<String, Arc<urltest::UrlTestState>>,
     rr: AtomicUsize,
     pub(crate) dns_state: dns::DnsState,
 }
@@ -66,9 +67,11 @@ pub enum RouteDecision {
 
 impl Engine {
     pub fn new(options: Options) -> Arc<Self> {
+        let urltest = Self::build_urltest_states(&options);
         Arc::new(Self {
             options,
             selections: Mutex::new(HashMap::new()),
+            urltest,
             rr: AtomicUsize::new(0),
             dns_state: dns::DnsState::new(),
         })
@@ -120,9 +123,10 @@ impl Engine {
                     .unwrap_or_else(|| outbounds[0].clone());
                 self.resolve_group(&picked, depth + 1)
             }
-            // Health checks not yet ported (protocol/group/urltest.go):
-            // pick first member until the urltest layer lands.
-            OutboundKind::UrlTest { outbounds, .. } => self.resolve_group(&outbounds[0], depth + 1),
+            OutboundKind::UrlTest { outbounds, .. } => {
+                let picked = self.urltest_pick(tag, outbounds);
+                self.resolve_group(&picked, depth + 1)
+            }
             OutboundKind::LoadBalance { outbounds, .. } => {
                 let i = self.rr.fetch_add(1, Ordering::Relaxed) % outbounds.len();
                 self.resolve_group(&outbounds[i], depth + 1)
@@ -161,7 +165,7 @@ impl Engine {
         Ok(RouteDecision::Outbound(self.resolve_group(&final_tag, 0)?))
     }
 
-    fn kind_of(&self, tag: &str) -> Option<&OutboundKind> {
+    pub(crate) fn kind_of(&self, tag: &str) -> Option<&OutboundKind> {
         self.options
             .outbounds
             .iter()
@@ -172,6 +176,7 @@ impl Engine {
     /// Dial `target` through the routed outbound. `via` forces a leaf tag
     /// (used for detour chains).
     pub async fn dial(self: &Arc<Self>, target: &Target) -> Result<BoxStream, CoreError> {
+        self.urltest_touch();
         // FakeIP reverse mapping: route/dial by domain (dns/router.go).
         let mut owned;
         let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
@@ -432,6 +437,7 @@ impl Engine {
     pub async fn start_inbounds(
         self: &Arc<Self>,
     ) -> Result<HashMap<String, SocketAddr>, CoreError> {
+        self.urltest_touch();
         let mut addrs = HashMap::new();
         for inbound in &self.options.inbounds {
             let InboundKind::Mixed {
@@ -804,7 +810,7 @@ async fn handle_http(
     Ok(())
 }
 
-fn split_host_port(s: &str, default_port: u16) -> (String, u16) {
+pub(crate) fn split_host_port(s: &str, default_port: u16) -> (String, u16) {
     if let Some(rest) = s.strip_prefix('[') {
         if let Some((host, tail)) = rest.split_once(']') {
             let port = tail

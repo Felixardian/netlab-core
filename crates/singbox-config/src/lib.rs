@@ -1659,8 +1659,44 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
                     }
                 }
             }
-            OutboundKind::UrlTest { outbounds, .. }
-            | OutboundKind::LoadBalance { outbounds, .. } => {
+            OutboundKind::UrlTest {
+                outbounds,
+                interval,
+                idle_timeout,
+                ..
+            } => {
+                // protocol/group/urltest.go NewURLTest/NewURLTestGroup:
+                // missing/duplicate tags, interval <= idle_timeout after
+                // defaults (constant/timeout.go: 3m / 30m).
+                if outbounds.is_empty() {
+                    problems.push(format!("group {} has no outbounds", outbound.tag));
+                }
+                let mut seen = HashSet::new();
+                for member in outbounds {
+                    if !seen.insert(member) {
+                        problems.push(format!("duplicate tag: {member}"));
+                    }
+                    check_ref(member, "group member", problems);
+                }
+                let parse_field = |v: &Option<String>, name: &str, problems: &mut Vec<String>| {
+                    v.as_ref().map(|s| {
+                        parse_duration(s).unwrap_or_else(|| {
+                            problems.push(format!("invalid {name}: {s}"));
+                            std::time::Duration::ZERO
+                        })
+                    })
+                };
+                let interval = parse_field(interval, "interval", problems)
+                    .filter(|d| !d.is_zero())
+                    .unwrap_or(std::time::Duration::from_secs(180));
+                let idle = parse_field(idle_timeout, "idle_timeout", problems)
+                    .filter(|d| !d.is_zero())
+                    .unwrap_or(std::time::Duration::from_secs(1800));
+                if interval > idle {
+                    problems.push("interval must be less or equal than idle_timeout".into());
+                }
+            }
+            OutboundKind::LoadBalance { outbounds, .. } => {
                 if outbounds.is_empty() {
                     problems.push(format!("group {} has no outbounds", outbound.tag));
                 }
@@ -1801,6 +1837,38 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
             _ => {}
         }
     }
+}
+
+/// Parse a Go-style duration (`300ms`, `30s`, `3m`, `1h30m`) as used by
+/// `badoption.Duration` fields (option/group.go interval/idle_timeout).
+pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
+    let mut rest = s.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total = std::time::Duration::ZERO;
+    while !rest.is_empty() {
+        let split = rest
+            .find(|c: char| c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let (num, tail) = rest.split_at(split);
+        let value: f64 = num.parse().ok()?;
+        let (unit, next) = ["ms", "us", "µs", "ns", "s", "m", "h"]
+            .iter()
+            .find_map(|u| tail.strip_prefix(u).map(|n| (*u, n)))?;
+        let secs = match unit {
+            "ns" => value / 1e9,
+            "us" | "µs" => value / 1e6,
+            "ms" => value / 1e3,
+            "s" => value,
+            "m" => value * 60.0,
+            "h" => value * 3600.0,
+            _ => unreachable!(),
+        };
+        total += std::time::Duration::from_secs_f64(secs);
+        rest = next;
+    }
+    Some(total)
 }
 
 /// Parse `addr/prefix` into (network address as u128, prefix bits, is_v6).
