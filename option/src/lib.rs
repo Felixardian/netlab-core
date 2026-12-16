@@ -1620,7 +1620,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("clash subscription format unimplemented"),
+            err.contains("skipped 1 unknown-type"),
             "{err}"
         );
     }
