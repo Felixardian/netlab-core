@@ -109,6 +109,13 @@ struct DialParams<'a> {
     tls: &'a TlsOptions,
     quic: &'a QuicOptions,
     salamander_password: Option<&'a str>,
+    /// Hysteria v1 XPlus obfs password (sing-quic hysteria/xplus.go).
+    xplus_password: Option<&'a str>,
+    /// Port hopping (sing-quic hysteria/hop.go).
+    server_ports: &'a [u16],
+    hop_interval: Option<Duration>,
+    /// Default ALPN when tls.alpn is empty (h3 / hysteria).
+    default_alpn: Option<&'a str>,
     bbr: bool,
     hy2_defaults: bool,
     early_data: bool,
@@ -190,9 +197,10 @@ fn tls_config(cache: &QuicCache, p: &DialParams) -> Result<Arc<rustls::ClientCon
     // QUIC requires TLS 1.3.
     let mut config =
         transport::tls::tls_client_config(p.tls, p.server, Some(&[&rustls::version::TLS13]))?;
-    if config.alpn_protocols.is_empty() && p.hy2_defaults {
-        // sing-quic hysteria2/client.go: default ALPN h3.
-        config.alpn_protocols = vec![b"h3".to_vec()];
+    if config.alpn_protocols.is_empty() {
+        if let Some(alpn) = p.default_alpn {
+            config.alpn_protocols = vec![alpn.as_bytes().to_vec()];
+        }
     }
     config.enable_early_data = p.early_data;
     let config = Arc::new(config);
@@ -241,7 +249,7 @@ async fn connect(
         } else {
             "0.0.0.0:0".parse().unwrap()
         };
-        let endpoint = match make_endpoint(local, p.salamander_password).await {
+        let endpoint = match make_endpoint(local, p).await {
             Ok(e) => e,
             Err(e) => {
                 last_err = e;
@@ -276,33 +284,101 @@ async fn connect(
 
 async fn make_endpoint(
     local: SocketAddr,
-    salamander_password: Option<&str>,
+    p: &DialParams<'_>,
 ) -> Result<quinn::Endpoint, CoreError> {
     let runtime = quinn::default_runtime().ok_or_else(|| msg("quic: no async runtime"))?;
-    match salamander_password {
-        None => {
-            let socket = std::net::UdpSocket::bind(local)?;
-            common::protect_std_udp(&socket)?;
-            Ok(quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                None,
-                socket,
-                runtime,
-            )?)
+    let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(password) = p.salamander_password {
+        Arc::new(SalamanderSocket {
+            socket: Arc::new(common::bind_udp(local).await?),
+            password: password.as_bytes().to_vec(),
+        })
+    } else if let Some(password) = p.xplus_password {
+        Arc::new(transport::quic::XPlusSocket {
+            socket: Arc::new(common::bind_udp(local).await?),
+            key: password.as_bytes().to_vec(),
+        })
+    } else {
+        let socket = std::net::UdpSocket::bind(local)?;
+        common::protect_std_udp(&socket)?;
+        // Wrap the std socket through tokio for a uniform
+        // AsyncUdpSocket (hop wrapper needs the trait object).
+        socket.set_nonblocking(true)?;
+        Arc::new(StdUdpSocket(tokio::net::UdpSocket::from_std(socket)?))
+    };
+    let socket: Arc<dyn quinn::AsyncUdpSocket> = if p.server_ports.is_empty() {
+        socket
+    } else {
+        Arc::new(transport::quic::HopSocket {
+            inner: socket,
+            ports: p.server_ports.to_vec(),
+            // sing-quic hysteria/hop.go defaultHopInterval 30s.
+            interval: p.hop_interval.unwrap_or(Duration::from_secs(30)),
+            started: std::time::Instant::now(),
+            offset: (random_port_offset()) % p.server_ports.len(),
+        })
+    };
+    Ok(quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        runtime,
+    )?)
+}
+
+fn random_port_offset() -> usize {
+    let mut byte = [0u8; 2];
+    let _ = getrandom::fill(&mut byte);
+    u16::from_le_bytes(byte) as usize
+}
+
+/// tokio UdpSocket as quinn AsyncUdpSocket (no obfs).
+#[derive(Debug)]
+struct StdUdpSocket(tokio::net::UdpSocket);
+
+impl quinn::AsyncUdpSocket for StdUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        #[derive(Debug)]
+        struct Poller(Arc<StdUdpSocket>);
+        impl quinn::UdpPoller for Poller {
+            fn poll_writable(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.0 .0.poll_send_ready(cx)
+            }
         }
-        Some(password) => {
-            let socket = common::bind_udp(local).await?;
-            let socket: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(SalamanderSocket {
-                socket: Arc::new(socket),
-                password: password.as_bytes().to_vec(),
-            });
-            Ok(quinn::Endpoint::new_with_abstract_socket(
-                quinn::EndpointConfig::default(),
-                None,
-                socket,
-                runtime,
-            )?)
+        Box::pin(Poller(self))
+    }
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.0
+            .try_send_to(transmit.contents, transmit.destination)?;
+        Ok(())
+    }
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut read_buf = tokio::io::ReadBuf::new(&mut bufs[0]);
+        match self.0.poll_recv_from(cx, &mut read_buf) {
+            std::task::Poll::Ready(Ok(addr)) => {
+                let len = read_buf.filled().len();
+                meta[0] = quinn::udp::RecvMeta {
+                    addr,
+                    len,
+                    stride: len,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                std::task::Poll::Ready(Ok(1))
+            }
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
         }
+    }
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
     }
 }
 
@@ -492,6 +568,10 @@ async fn hysteria2_conn(
         tls: params.tls,
         quic: params.quic,
         salamander_password: params.obfs_password,
+        xplus_password: None,
+        server_ports: &[],
+        hop_interval: None,
+        default_alpn: Some("h3"),
         // Official: BBR fallback when no brutal rate.
         bbr: params.up_mbps == 0,
         hy2_defaults: true,
@@ -637,6 +717,10 @@ async fn tuic_conn(
         tls: params.tls,
         quic: params.quic,
         salamander_password: None,
+        xplus_password: None,
+        server_ports: &[],
+        hop_interval: None,
+        default_alpn: None,
         bbr: params.congestion_control == "bbr",
         hy2_defaults: false,
         early_data: params.zero_rtt_handshake,
@@ -760,6 +844,7 @@ fn tuic_handshake(conn: &quinn::Connection, params: &TuicParams<'_>) {
 enum QuicUdpKind {
     Hysteria2,
     Tuic,
+    Hysteria1,
 }
 
 pub struct QuicUdpMessage {
@@ -967,6 +1052,11 @@ fn spawn_datagram_loop(cache: &Arc<QuicCache>, conn: quinn::Connection, kind: Qu
                         dispatch_udp(&sessions, session_id, message);
                     }
                 }
+                QuicUdpKind::Hysteria1 => {
+                    if let Ok((session_id, message)) = hy1_udp_unpack(&data) {
+                        dispatch_udp(&sessions, session_id, message);
+                    }
+                }
                 QuicUdpKind::Tuic => {
                     if data.len() >= 2 && data[0] == 5 && data[1] == 4 {
                         continue; // heartbeat
@@ -1065,6 +1155,8 @@ impl QuicUdpSession {
                 8 + varint.len() + destination.len()
             }
             QuicUdpKind::Tuic => 10 + tuic_addr_encode(Some(dst)).len(),
+            // sing-quic hysteria/packet.go headerSize: 14 + host.
+            QuicUdpKind::Hysteria1 => 14 + dst.host.len(),
         }
     }
 
@@ -1078,6 +1170,14 @@ impl QuicUdpSession {
     ) -> Vec<u8> {
         match self.kind {
             QuicUdpKind::Hysteria2 => hy2_udp_pack(
+                self.session_id,
+                packet_id,
+                fragment_id,
+                fragment_total,
+                dst,
+                data,
+            ),
+            QuicUdpKind::Hysteria1 => hy1_udp_pack(
                 self.session_id,
                 packet_id,
                 fragment_id,
@@ -1142,6 +1242,9 @@ impl QuicUdpSession {
             }
             QuicUdpKind::Tuic if payload.len() > 0xffff => {
                 return Err(msg("tuic udp: packet too large"));
+            }
+            QuicUdpKind::Hysteria1 if payload.len() > 0xffff => {
+                return Err(msg("hysteria udp: packet too large"));
             }
             _ => {}
         }
@@ -1243,6 +1346,334 @@ pub async fn tuic_listen_packet(
         QuicUdpKind::Tuic,
         params.udp_relay_mode == "quic",
     ))
+}
+
+// ---- Hysteria v1 + Naive QUIC ----
+//
+// Reference (official sing-box): `option/hysteria.go`,
+// `protocol/hysteria/outbound.go` + `quic.go`; sagernet/sing-quic
+// `hysteria/protocol.go` (ClientHello version 3 + send/recv BPS
+// + auth, ServerHello, ClientRequest udp/host/port,
+// ServerResponse ok/session/message, ALPN "hysteria", 8MB/20MB
+// windows, 30s idle, 10s keep-alive), `hysteria/client.go`
+// (control stream handshake, per-stream TCP request, UDP
+// session stream + datagrams, speed validation, ParsePorts),
+// `hysteria/packet.go` (UDP message pack/fragment),
+// `hysteria/xplus.go` (obfs), `hysteria/hop.go` (port hopping,
+// 30s default interval).
+// Deviations: Brutal fixed-rate congestion (sing-quic
+// hysteria/congestion) is not ported, as with hysteria2;
+// send/recv BPS are exchanged in the hello only. Port hopping
+// rewrites the destination port on a timer instead of swapping
+// sockets (hop.go), replies are presented from the current
+// port. TCP request header is written eagerly at dial.
+
+pub struct Hysteria1Params<'a> {
+    pub server: &'a str,
+    pub server_port: u16,
+    pub server_ports: &'a [u16],
+    pub hop_interval: Option<Duration>,
+    pub send_bps: u64,
+    pub receive_bps: u64,
+    pub obfs: &'a str,
+    pub auth: &'a str,
+    pub tls: &'a TlsOptions,
+    pub quic: &'a QuicOptions,
+    pub domain_resolver: Option<&'a DomainResolver>,
+}
+
+/// sing-quic hysteria/packet.go udpMessage.pack.
+pub fn hy1_udp_pack(
+    session_id: u32,
+    packet_id: u16,
+    fragment_id: u8,
+    fragment_total: u8,
+    dst: &UdpAddr,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14 + dst.host.len() + data.len());
+    out.extend_from_slice(&session_id.to_be_bytes());
+    out.extend_from_slice(&(dst.host.len() as u16).to_be_bytes());
+    out.extend_from_slice(dst.host.as_bytes());
+    out.extend_from_slice(&dst.port.to_be_bytes());
+    out.extend_from_slice(&packet_id.to_be_bytes());
+    out.push(fragment_id);
+    out.push(fragment_total);
+    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+pub fn hy1_udp_unpack(data: &[u8]) -> Result<(u32, QuicUdpMessage), CoreError> {
+    if data.len() < 14 {
+        return Err(msg("hysteria udp: packet too short"));
+    }
+    let session_id = u32::from_be_bytes(data[0..4].try_into().unwrap());
+    let host_len = u16::from_be_bytes([data[4], data[5]]) as usize;
+    if data.len() < 14 + host_len {
+        return Err(msg("hysteria udp: packet too short"));
+    }
+    let host = String::from_utf8_lossy(&data[6..6 + host_len]).into_owned();
+    let mut pos = 6 + host_len;
+    let port = u16::from_be_bytes([data[pos], data[pos + 1]]);
+    pos += 2;
+    let packet_id = u16::from_be_bytes([data[pos], data[pos + 1]]);
+    pos += 2;
+    let fragment_id = data[pos];
+    let fragment_total = data[pos + 1];
+    pos += 2;
+    let data_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    pos += 2;
+    if data.len() < pos + data_len {
+        return Err(msg("hysteria udp: packet too short"));
+    }
+    Ok((
+        session_id,
+        QuicUdpMessage {
+            packet_id,
+            fragment_id,
+            fragment_total,
+            destination: UdpAddr::new(host, port),
+            data: data[pos..pos + data_len].to_vec(),
+        },
+    ))
+}
+
+async fn hysteria1_conn(
+    engine: &Arc<dyn DialContext>,
+    cache: &Arc<QuicCache>,
+    params: &Hysteria1Params<'_>,
+    inbound: &str,
+) -> Result<quinn::Connection, CoreError> {
+    let mut guard = cache.established.lock().await;
+    if let Some(conn) = guard
+        .as_ref()
+        .filter(|e| e.conn.close_reason().is_none())
+        .map(|e| e.conn.clone())
+    {
+        return Ok(conn);
+    }
+    let dial = DialParams {
+        server: params.server,
+        server_port: params.server_port,
+        domain_resolver: params.domain_resolver,
+        tls: params.tls,
+        quic: params.quic,
+        salamander_password: None,
+        xplus_password: (!params.obfs.is_empty()).then_some(params.obfs),
+        server_ports: params.server_ports,
+        hop_interval: params.hop_interval,
+        // sing-quic hysteria/protocol.go DefaultALPN.
+        default_alpn: Some("hysteria"),
+        bbr: false,
+        // Same window/idle/keep-alive defaults as hy2
+        // (hysteria/protocol.go constants).
+        hy2_defaults: true,
+        early_data: false,
+    };
+    let (endpoint, conn) = connect(engine, cache, &dial, inbound).await?;
+    // Control stream: ClientHello -> ServerHello (10s timeout,
+    // protocol.go ProtocolTimeout).
+    let handshake = async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| msg(format!("hysteria open control stream: {e}")))?;
+        let mut hello = vec![3u8]; // ProtocolVersion
+        hello.extend_from_slice(&params.send_bps.to_be_bytes());
+        hello.extend_from_slice(&params.receive_bps.to_be_bytes());
+        hello.extend_from_slice(&(params.auth.len() as u16).to_be_bytes());
+        hello.extend_from_slice(params.auth.as_bytes());
+        send.write_all(&hello)
+            .await
+            .map_err(|e| msg(format!("hysteria write client hello: {e}")))?;
+        let mut head = [0u8; 19];
+        recv.read_exact(&mut head)
+            .await
+            .map_err(|e| msg(format!("hysteria read server hello: {e}")))?;
+        let ok = head[0] == 1;
+        let recv_bps = u64::from_be_bytes(head[9..17].try_into().unwrap());
+        let message_len = u16::from_be_bytes([head[17], head[18]]) as usize;
+        let mut message = vec![0u8; message_len];
+        if message_len > 0 {
+            recv.read_exact(&mut message)
+                .await
+                .map_err(|e| msg(format!("hysteria read server hello: {e}")))?;
+        }
+        if !ok {
+            return Err(msg(format!(
+                "remote error: {}",
+                String::from_utf8_lossy(&message)
+            )));
+        }
+        if recv_bps == 0 {
+            return Err(msg("invalid receive bandwidth from server"));
+        }
+        Ok::<(), CoreError>(())
+    };
+    tokio::time::timeout(Duration::from_secs(10), handshake)
+        .await
+        .map_err(|_| msg("hysteria handshake timeout"))??;
+    spawn_datagram_loop(cache, conn.clone(), QuicUdpKind::Hysteria1);
+    *guard = Some(Established {
+        _endpoint: endpoint,
+        conn: conn.clone(),
+        _h3_send: None,
+    });
+    Ok(conn)
+}
+
+fn hy1_client_request(udp: bool, host: &str, port: u16) -> Vec<u8> {
+    // sing-quic hysteria/protocol.go WriteClientRequest.
+    let mut out = vec![u8::from(udp)];
+    out.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(&port.to_be_bytes());
+    out
+}
+
+pub async fn hysteria1_dial(
+    engine: &Arc<dyn DialContext>,
+    cache: &Arc<QuicCache>,
+    params: &Hysteria1Params<'_>,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    let conn = hysteria1_conn(engine, cache, params, &target.inbound).await?;
+    let (mut send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| msg(format!("hysteria open stream: {e}")))?;
+    send.write_all(&hy1_client_request(false, &target.host, target.port))
+        .await
+        .map_err(|e| msg(format!("hysteria write request: {e}")))?;
+    Ok(Box::pin(QuicStream::new(send, recv, false)))
+}
+
+pub async fn hysteria1_listen_packet(
+    engine: &Arc<dyn DialContext>,
+    cache: &Arc<QuicCache>,
+    params: &Hysteria1Params<'_>,
+    dst: &UdpAddr,
+    inbound: &str,
+) -> Result<Arc<QuicUdpSession>, CoreError> {
+    let conn = hysteria1_conn(engine, cache, params, inbound).await?;
+    if conn.max_datagram_size().is_none() {
+        return Err(msg("UDP disabled by server"));
+    }
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| msg(format!("hysteria open udp stream: {e}")))?;
+    send.write_all(&hy1_client_request(true, &dst.host, dst.port))
+        .await
+        .map_err(|e| msg(format!("hysteria write udp request: {e}")))?;
+    // ServerResponse: ok, session id, message.
+    let mut head = [0u8; 7];
+    recv.read_exact(&mut head)
+        .await
+        .map_err(|e| msg(format!("hysteria read udp response: {e}")))?;
+    let ok = head[0] == 1;
+    let session_id = u32::from_be_bytes(head[1..5].try_into().unwrap());
+    let message_len = u16::from_be_bytes([head[5], head[6]]) as usize;
+    let mut message = vec![0u8; message_len];
+    if message_len > 0 {
+        recv.read_exact(&mut message)
+            .await
+            .map_err(|e| msg(format!("hysteria read udp response: {e}")))?;
+    }
+    if !ok {
+        return Err(msg(format!(
+            "remote error: {}",
+            String::from_utf8_lossy(&message)
+        )));
+    }
+    // Hold stream: server closing it ends the session
+    // (client.go ListenPacket hold goroutine).
+    let (tx, rx) = mpsc::channel(64);
+    cache.udp_sessions.lock().unwrap().insert(session_id, tx);
+    let sessions = cache.udp_sessions.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        loop {
+            match recv.read(&mut buf).await {
+                Ok(None) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+        sessions.lock().unwrap().remove(&session_id);
+        drop(send);
+    });
+    Ok(Arc::new(QuicUdpSession {
+        conn,
+        kind: QuicUdpKind::Hysteria1,
+        session_id,
+        packet_id: AtomicU32::new(0),
+        udp_stream: false,
+        rx: tokio::sync::Mutex::new(rx),
+        defrag: Mutex::new(HashMap::new()),
+        sessions: cache.udp_sessions.clone(),
+    }))
+}
+
+/// Naive QUIC mode connection (h3 CONNECT streams on one QUIC
+/// connection, cached per outbound).
+pub struct NaiveQuicParams<'a> {
+    pub server: &'a str,
+    pub server_port: u16,
+    pub congestion_control: &'a str,
+    pub session_receive_window: Option<u64>,
+    pub tls: &'a TlsOptions,
+    pub domain_resolver: Option<&'a DomainResolver>,
+}
+
+pub async fn naive_quic_dial(
+    engine: &Arc<dyn DialContext>,
+    cache: &Arc<QuicCache>,
+    params: &NaiveQuicParams<'_>,
+    naive: &crate::outbound::naive::NaiveParams,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    let mut guard = cache.established.lock().await;
+    if guard
+        .as_ref()
+        .is_none_or(|e| e.conn.close_reason().is_some())
+    {
+        let quic_options = QuicOptions {
+            connection_receive_window: params.session_receive_window,
+            ..Default::default()
+        };
+        let dial = DialParams {
+            server: params.server,
+            server_port: params.server_port,
+            domain_resolver: params.domain_resolver,
+            tls: params.tls,
+            quic: &quic_options,
+            salamander_password: None,
+            xplus_password: None,
+            server_ports: &[],
+            hop_interval: None,
+            default_alpn: Some("h3"),
+            bbr: params.congestion_control == "bbr",
+            hy2_defaults: false,
+            early_data: false,
+        };
+        let (endpoint, conn) = connect(engine, cache, &dial, &target.inbound).await?;
+        let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+            .await
+            .map_err(|e| msg(format!("naive http3: {e}")))?;
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        *guard = Some(Established {
+            _endpoint: endpoint,
+            conn,
+            _h3_send: Some(send_request),
+        });
+    }
+    let established = guard.as_mut().unwrap();
+    let conn = established.conn.clone();
+    let send_request = established._h3_send.as_mut().unwrap();
+    crate::outbound::naive::naive_h3_dial(conn, naive, target, send_request).await
 }
 
 #[cfg(test)]

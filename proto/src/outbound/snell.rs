@@ -1,0 +1,1269 @@
+//! Snell outbound v1-v6.
+//!
+//! Reference: official `protocol/snell/outbound.go` +
+//! `option/snell.go` (outbound version 4/6), SBR branch
+//! `protocol/snell/outbound.go` (extends outbound to v1-v6,
+//! simple-obfs layering, v5/v6 QUIC-proxy UDP, validation
+//! messages), sagernet/sing-snell (official pin) and
+//! reF1nd/sing-snell (SBR replace) `snell.go`/`request.go`/
+//! `address.go`/`crypto.go`/`obfs.go`, `legacy/` (v1 chacha20-
+//! poly1305, v2/v3 aes-128-gcm chunk stream), `snellv4/`
+//! (record layer with initial padding + padding/payload byte
+//! swap, reuse pool), `snellv6/` (unshaped + unsafe-raw record
+//! layers), `quic_proxy.go` (v5 / v6 quic_proxy_mode UDP init
+//! frame), SBR `transport/simple-obfs` http/tls obfs.
+//!
+//! Key derivation (sing-snell crypto.go DeriveKey):
+//! Argon2id(psk, salt16, t=3, m=8KiB, p=1, 32)[:16] aes-128-gcm
+//! (legacy v1 uses the full 32 bytes for chacha20-poly1305).
+//! Nonce is a little-endian counter in 12 bytes. Crate choice:
+//! `argon2` (RustCrypto) for Argon2id.
+//!
+//! Deviations (explicit):
+//! - v6 mode=default (shaped profile: sing-snell snellv6/
+//!   profile.go + shaped.go) is not ported and errors at dial
+//!   time; unshaped and unsafe-raw are implemented.
+//! - reuse keeps one idle session per outbound (official pool
+//!   may hold more); a session is only reused after a clean
+//!   zero-chunk EOF in both directions.
+//! - v4 initial-padding bit-ratio shaping (record.go
+//!   fillPadding) is replaced by random padding; wire format
+//!   and the padding/payload swap are identical.
+//! - QUIC-proxy destination cache (SBR outbound.go
+//!   quicDestCache) is not kept: first-packet QUIC Initial
+//!   detection decides, as in the lazy conn without cache hit.
+
+use adapter::BoxFuture;
+use aes_gcm::aead::{Aead, KeyInit};
+use common::{msg, BoxStream, CoreError, Target, UdpAddr};
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use transport::stream::{base64_encode, random_bytes};
+
+#[derive(Clone)]
+pub struct SnellParams {
+    pub version: i64,
+    pub psk: String,
+    pub userkey: String,
+    pub reuse: bool,
+    pub obfs_mode: String,
+    pub obfs_host: String,
+    pub mode: String,
+    pub quic_proxy_mode: bool,
+    pub server_port: u16,
+}
+
+const HEADER_VERSION: u8 = 0x04;
+const SALT_LEN: usize = 16;
+const MAX_PAYLOAD_V4: usize = 0x3fff;
+
+fn derive_key(psk: &[u8], salt: &[u8], key_len: usize) -> Vec<u8> {
+    // sing-snell crypto.go: argon2.IDKey(psk, salt, 3, 8, 1, 32).
+    let mut out = vec![0u8; 32];
+    let params = argon2::Params::new(8, 3, 1, Some(32)).expect("argon2 params");
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+        .hash_password_into(psk, salt, &mut out)
+        .expect("argon2 hash");
+    out.truncate(key_len);
+    out
+}
+
+#[derive(Clone)]
+enum AeadKind {
+    Aes128Gcm(Box<aes_gcm::Aes128Gcm>),
+    ChaCha(Box<chacha20poly1305::ChaCha20Poly1305>),
+}
+
+impl AeadKind {
+    fn seal(&self, nonce: &[u8; 12], plain: &[u8]) -> Vec<u8> {
+        match self {
+            AeadKind::Aes128Gcm(c) => c
+                .encrypt(aes_gcm::Nonce::from_slice(nonce), plain)
+                .expect("aes-gcm seal"),
+            AeadKind::ChaCha(c) => c
+                .encrypt(chacha20poly1305::Nonce::from_slice(nonce), plain)
+                .expect("chacha seal"),
+        }
+    }
+    fn open(&self, nonce: &[u8; 12], cipher: &[u8]) -> Result<Vec<u8>, CoreError> {
+        match self {
+            AeadKind::Aes128Gcm(c) => c
+                .decrypt(aes_gcm::Nonce::from_slice(nonce), cipher)
+                .map_err(|_| msg("snell: open record failed")),
+            AeadKind::ChaCha(c) => c
+                .decrypt(chacha20poly1305::Nonce::from_slice(nonce), cipher)
+                .map_err(|_| msg("snell: open record failed")),
+        }
+    }
+}
+
+fn increase_nonce(nonce: &mut [u8; 12]) {
+    for byte in nonce.iter_mut() {
+        *byte = byte.wrapping_add(1);
+        if *byte != 0 {
+            return;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RecordKind {
+    LegacyV1,
+    Legacy,
+    V4,
+    V6Unshaped,
+    V6Raw,
+}
+
+impl RecordKind {
+    fn max_payload(&self) -> usize {
+        match self {
+            RecordKind::V6Unshaped | RecordKind::V6Raw => 0xffff,
+            _ => MAX_PAYLOAD_V4,
+        }
+    }
+}
+
+fn record_kind(params: &SnellParams) -> Result<RecordKind, CoreError> {
+    Ok(match params.version {
+        1 => RecordKind::LegacyV1,
+        2 | 3 => RecordKind::Legacy,
+        4 | 5 => RecordKind::V4,
+        6 => match params.mode.as_str() {
+            "unshaped" => RecordKind::V6Unshaped,
+            "unsafe-raw" => RecordKind::V6Raw,
+            _ => {
+                return Err(msg(
+                    "snell outbound: version 6 mode default (shaped profile) unimplemented; use mode unshaped or unsafe-raw",
+                ))
+            }
+        },
+        other => return Err(msg(format!("snell: unsupported version: {other}"))),
+    })
+}
+
+struct RecordWriter {
+    kind: RecordKind,
+    psk: Vec<u8>,
+    aead: Option<AeadKind>,
+    nonce: [u8; 12],
+    salt_sent: bool,
+    initial_padding_len: usize,
+    payload_limit: usize,
+    last_write_unix: i64,
+}
+
+impl RecordWriter {
+    fn new(kind: RecordKind, psk: &[u8]) -> Self {
+        Self {
+            kind,
+            psk: psk.to_vec(),
+            aead: None,
+            nonce: [0; 12],
+            salt_sent: false,
+            // snellv4/record.go: initialPaddingMin 0x100, span 0x100.
+            initial_padding_len: 0x100 + (random_bytes(1)[0] as usize),
+            payload_limit: 0,
+            last_write_unix: 0,
+        }
+    }
+
+    fn init(&mut self, out: &mut Vec<u8>) {
+        if self.aead.is_some() || self.kind == RecordKind::V6Raw {
+            return;
+        }
+        let salt = random_bytes(SALT_LEN);
+        out.extend_from_slice(&salt);
+        self.salt_sent = true;
+        self.aead = Some(match self.kind {
+            RecordKind::LegacyV1 => AeadKind::ChaCha(Box::new(
+                chacha20poly1305::ChaCha20Poly1305::new_from_slice(&derive_key(
+                    &self.psk, &salt, 32,
+                ))
+                .unwrap(),
+            )),
+            _ => AeadKind::Aes128Gcm(Box::new(
+                aes_gcm::Aes128Gcm::new_from_slice(&derive_key(&self.psk, &salt, 16)).unwrap(),
+            )),
+        });
+    }
+
+    /// snellv4/record.go payloadLimitFor/advancePayloadLimit.
+    fn next_payload_limit(&mut self) -> usize {
+        const FRAME_SIZE: usize = 1460;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let limit = if !self.salt_sent {
+            FRAME_SIZE - 55 - self.initial_padding_len
+        } else if self.last_write_unix != 0 && now - self.last_write_unix < 31 {
+            if self.payload_limit > 0 {
+                self.payload_limit
+            } else {
+                FRAME_SIZE - 39
+            }
+        } else {
+            FRAME_SIZE - 39
+        };
+        self.last_write_unix = now;
+        self.payload_limit = if limit < MAX_PAYLOAD_V4 {
+            (limit + FRAME_SIZE - 39).min(MAX_PAYLOAD_V4)
+        } else {
+            MAX_PAYLOAD_V4
+        };
+        limit
+    }
+
+    fn seal_record(&mut self, out: &mut Vec<u8>, payload: &[u8], padding_len: usize) {
+        let aead = self.aead.clone().expect("writer initialized");
+        let mut header = [0u8; 7];
+        header[0] = HEADER_VERSION;
+        header[3..5].copy_from_slice(&(padding_len as u16).to_be_bytes());
+        header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(&aead.seal(&self.nonce, &header));
+        increase_nonce(&mut self.nonce);
+        if payload.is_empty() {
+            return;
+        }
+        let mut padding = random_bytes(padding_len);
+        let mut cipher = aead.seal(&self.nonce, payload);
+        increase_nonce(&mut self.nonce);
+        if padding_len > 0 {
+            // snellv4/record.go: swap even-indexed bytes between
+            // padding and payload cipher.
+            let limit = padding.len().min(cipher.len());
+            let mut i = 0;
+            while i < limit {
+                std::mem::swap(&mut padding[i], &mut cipher[i]);
+                i += 2;
+            }
+        }
+        out.extend_from_slice(&padding);
+        out.extend_from_slice(&cipher);
+    }
+
+    /// Encode one write (may split into records). Empty payload
+    /// writes the zero chunk (EOF marker).
+    fn encode(&mut self, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self.kind {
+            RecordKind::LegacyV1 | RecordKind::Legacy => {
+                self.init(&mut out);
+                let aead = self.aead.clone().unwrap();
+                if payload.is_empty() {
+                    // legacy/stream.go writeChunk(nil).
+                    out.extend_from_slice(&aead.seal(&self.nonce, &[0, 0]));
+                    increase_nonce(&mut self.nonce);
+                    out.extend_from_slice(&aead.seal(&self.nonce, &[]));
+                    increase_nonce(&mut self.nonce);
+                    return out;
+                }
+                for chunk in payload.chunks(MAX_PAYLOAD_V4) {
+                    out.extend_from_slice(
+                        &aead.seal(&self.nonce, &(chunk.len() as u16).to_be_bytes()),
+                    );
+                    increase_nonce(&mut self.nonce);
+                    out.extend_from_slice(&aead.seal(&self.nonce, chunk));
+                    increase_nonce(&mut self.nonce);
+                }
+                out
+            }
+            RecordKind::V4 => {
+                let limit = self.next_payload_limit();
+                self.init(&mut out);
+                if payload.is_empty() {
+                    self.seal_record(&mut out, &[], 0);
+                    return out;
+                }
+                let mut first = true;
+                for chunk in payload.chunks(limit) {
+                    let padding = if first && out.len() == SALT_LEN {
+                        self.initial_padding_len
+                    } else {
+                        0
+                    };
+                    first = false;
+                    self.seal_record(&mut out, chunk, padding);
+                }
+                out
+            }
+            RecordKind::V6Unshaped => {
+                self.init(&mut out);
+                if payload.is_empty() {
+                    self.seal_record(&mut out, &[], 0);
+                    return out;
+                }
+                for chunk in payload.chunks(0xffff) {
+                    self.seal_record(&mut out, chunk, 0);
+                }
+                out
+            }
+            RecordKind::V6Raw => {
+                if payload.is_empty() {
+                    let mut header = [0u8; 7];
+                    header[0] = HEADER_VERSION;
+                    out.extend_from_slice(&header);
+                    return out;
+                }
+                for chunk in payload.chunks(0xffff) {
+                    let mut header = [0u8; 7];
+                    header[0] = HEADER_VERSION;
+                    header[5..7].copy_from_slice(&(chunk.len() as u16).to_be_bytes());
+                    out.extend_from_slice(&header);
+                    out.extend_from_slice(chunk);
+                }
+                out
+            }
+        }
+    }
+}
+
+struct RecordReader {
+    kind: RecordKind,
+    psk: Vec<u8>,
+    aead: Option<AeadKind>,
+    nonce: [u8; 12],
+    cache: Vec<u8>,
+}
+
+impl RecordReader {
+    fn new(kind: RecordKind, psk: &[u8]) -> Self {
+        Self {
+            kind,
+            psk: psk.to_vec(),
+            aead: None,
+            nonce: [0; 12],
+            cache: Vec::new(),
+        }
+    }
+
+    async fn init(&mut self, read: &mut tokio::io::ReadHalf<BoxStream>) -> Result<(), CoreError> {
+        if self.aead.is_some() || self.kind == RecordKind::V6Raw {
+            return Ok(());
+        }
+        let mut salt = [0u8; SALT_LEN];
+        read.read_exact(&mut salt).await?;
+        self.aead = Some(match self.kind {
+            RecordKind::LegacyV1 => AeadKind::ChaCha(Box::new(
+                chacha20poly1305::ChaCha20Poly1305::new_from_slice(&derive_key(
+                    &self.psk, &salt, 32,
+                ))
+                .unwrap(),
+            )),
+            _ => AeadKind::Aes128Gcm(Box::new(
+                aes_gcm::Aes128Gcm::new_from_slice(&derive_key(&self.psk, &salt, 16)).unwrap(),
+            )),
+        });
+        Ok(())
+    }
+
+    /// Read one record; Ok(None) on zero-chunk EOF.
+    async fn read_record(
+        &mut self,
+        read: &mut tokio::io::ReadHalf<BoxStream>,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        if !self.cache.is_empty() {
+            return Ok(Some(std::mem::take(&mut self.cache)));
+        }
+        self.init(read).await?;
+        match self.kind {
+            RecordKind::LegacyV1 | RecordKind::Legacy => {
+                let aead = self.aead.clone().unwrap();
+                let mut header = vec![0u8; 2 + 16];
+                read.read_exact(&mut header).await?;
+                let plain = aead.open(&self.nonce, &header)?;
+                increase_nonce(&mut self.nonce);
+                let length = u16::from_be_bytes([plain[0], plain[1]]) as usize;
+                if length == 0 {
+                    // legacy/stream.go errZeroChunk.
+                    let mut body = vec![0u8; 16];
+                    let _ = read.read_exact(&mut body).await;
+                    return Ok(None);
+                }
+                let mut body = vec![0u8; length + 16];
+                read.read_exact(&mut body).await?;
+                let plain = aead.open(&self.nonce, &body)?;
+                increase_nonce(&mut self.nonce);
+                Ok(Some(plain))
+            }
+            RecordKind::V6Raw => {
+                let mut header = [0u8; 7];
+                read.read_exact(&mut header).await?;
+                let (padding_len, payload_len) = parse_header(&header)?;
+                if padding_len != 0 {
+                    return Err(msg("snell: unexpected padding in non-default record"));
+                }
+                if payload_len == 0 {
+                    return Ok(None);
+                }
+                let mut body = vec![0u8; payload_len];
+                read.read_exact(&mut body).await?;
+                Ok(Some(body))
+            }
+            RecordKind::V4 | RecordKind::V6Unshaped => {
+                let aead = self.aead.clone().unwrap();
+                let mut header_cipher = vec![0u8; 7 + 16];
+                read.read_exact(&mut header_cipher).await?;
+                let header = aead.open(&self.nonce, &header_cipher)?;
+                increase_nonce(&mut self.nonce);
+                let (padding_len, payload_len) = parse_header(&header)?;
+                if self.kind == RecordKind::V6Unshaped && padding_len != 0 {
+                    return Err(msg("snell: unexpected padding in non-default record"));
+                }
+                if payload_len == 0 {
+                    return Ok(None);
+                }
+                let mut padding = vec![0u8; padding_len];
+                if padding_len > 0 {
+                    read.read_exact(&mut padding).await?;
+                }
+                let mut body = vec![0u8; payload_len + 16];
+                read.read_exact(&mut body).await?;
+                if padding_len > 0 {
+                    let limit = padding.len().min(body.len());
+                    let mut i = 0;
+                    while i < limit {
+                        std::mem::swap(&mut padding[i], &mut body[i]);
+                        i += 2;
+                    }
+                }
+                let plain = aead.open(&self.nonce, &body)?;
+                increase_nonce(&mut self.nonce);
+                Ok(Some(plain))
+            }
+        }
+    }
+}
+
+fn parse_header(header: &[u8]) -> Result<(usize, usize), CoreError> {
+    if header[0] != HEADER_VERSION {
+        return Err(msg(format!("snell: bad header version {}", header[0])));
+    }
+    if header[1] != 0 || header[2] != 0 {
+        return Err(msg("snell: reserved header octet is non-zero"));
+    }
+    Ok((
+        u16::from_be_bytes([header[3], header[4]]) as usize,
+        u16::from_be_bytes([header[5], header[6]]) as usize,
+    ))
+}
+
+// ---- simple-obfs (SBR transport/simple-obfs) ----
+
+struct ObfsStream {
+    inner: BoxStream,
+    mode: String,
+    host: String,
+    port: u16,
+    first_write: bool,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    first_read_done: bool,
+    /// tls obfs record reassembly state.
+    record_remaining: usize,
+    server_hello_done: bool,
+}
+
+impl ObfsStream {
+    fn new(inner: BoxStream, params: &SnellParams) -> Self {
+        let host = if params.obfs_host.is_empty() {
+            if params.obfs_mode == "tls" {
+                "cloudfront.net".to_string()
+            } else {
+                "bing.com".to_string()
+            }
+        } else {
+            params.obfs_host.clone()
+        };
+        Self {
+            inner,
+            mode: params.obfs_mode.clone(),
+            host,
+            port: params.server_port,
+            first_write: true,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            first_read_done: false,
+            record_remaining: 0,
+            server_hello_done: false,
+        }
+    }
+}
+
+impl AsyncRead for ObfsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.read_pos < self.read_buf.len() {
+            let n = (self.read_buf.len() - self.read_pos).min(buf.remaining());
+            buf.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
+            self.read_pos += n;
+            if self.read_pos == self.read_buf.len() {
+                self.read_buf.clear();
+                self.read_pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if self.mode == "http" && !self.first_read_done {
+            // simple-obfs http.go Read: drop up to first CRLFCRLF.
+            let mut chunk = vec![0u8; 8192];
+            let mut read_buf = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    let filled = read_buf.filled().to_vec();
+                    if filled.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    self.read_buf.extend_from_slice(&filled);
+                    if let Some(pos) = find_subslice(&self.read_buf, b"\r\n\r\n") {
+                        self.read_buf.drain(..pos + 4);
+                        self.first_read_done = true;
+                        return self.poll_read(cx, buf);
+                    }
+                    if self.read_buf.len() > 65536 {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "snell http obfs: response head too large",
+                        )));
+                    }
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                other => other,
+            }
+        } else if self.mode == "tls" {
+            // sing-snell obfs.go tlsObfsRecords.readRecord: first
+            // payload length at 0x69, payload at 0x6b; then
+            // application_data records (5-byte header).
+            if self.record_remaining > 0 {
+                let want = self.record_remaining.min(buf.remaining());
+                let mut tmp = vec![0u8; want];
+                let mut read_buf = ReadBuf::new(&mut tmp);
+                match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => {
+                        let n = read_buf.filled().len();
+                        if n == 0 {
+                            return Poll::Ready(Ok(()));
+                        }
+                        self.record_remaining -= n;
+                        buf.put_slice(&tmp[..n]);
+                        Poll::Ready(Ok(()))
+                    }
+                    other => other,
+                }
+            } else {
+                let header_len = if self.server_hello_done { 5 } else { 0x6b };
+                let mut header = vec![0u8; header_len];
+                // Read header fully via buffered accumulation.
+                while self.read_buf.len() < header_len {
+                    let mut chunk = vec![0u8; 8192];
+                    let mut read_buf = ReadBuf::new(&mut chunk);
+                    match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
+                        Poll::Ready(Ok(())) => {
+                            let filled = read_buf.filled().to_vec();
+                            if filled.is_empty() {
+                                return Poll::Ready(Ok(()));
+                            }
+                            self.read_buf.extend_from_slice(&filled);
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                header.copy_from_slice(&self.read_buf[..header_len]);
+                self.read_buf.drain(..header_len);
+                self.server_hello_done = true;
+                self.record_remaining =
+                    u16::from_be_bytes([header[header_len - 2], header[header_len - 1]]) as usize;
+                if self.record_remaining == 0 {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.poll_read(cx, buf)
+            }
+        } else {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+}
+
+impl AsyncWrite for ObfsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let data = if self.first_write {
+            self.first_write = false;
+            if self.mode == "http" {
+                // simple-obfs http.go Write: GET websocket upgrade
+                // with the whole first packet as body.
+                let host_header = if self.port == 80 {
+                    self.host.clone()
+                } else {
+                    format!("{}:{}", self.host, self.port)
+                };
+                let key = base64_encode(&random_bytes(16));
+                let ua = format!(
+                    "curl/7.{}.{}",
+                    random_bytes(1)[0] % 54,
+                    random_bytes(1)[0] % 2
+                );
+                let mut out = format!(
+                    "GET http://{}/ HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {ua}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nContent-Length: {}\r\n\r\n",
+                    self.host,
+                    buf.len()
+                )
+                .into_bytes();
+                out.extend_from_slice(buf);
+                out
+            } else if self.mode == "tls" {
+                tls_obfs_client_hello(buf, &self.host)
+            } else {
+                buf.to_vec()
+            }
+        } else if self.mode == "tls" {
+            // application_data records, 0x4000 payload each.
+            let mut out = Vec::new();
+            for chunk in buf.chunks(0x4000) {
+                out.extend_from_slice(&[0x17, 0x03, 0x03]);
+                out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                out.extend_from_slice(chunk);
+            }
+            out
+        } else {
+            buf.to_vec()
+        };
+        match Pin::new(&mut self.inner).poll_write(cx, &data) {
+            Poll::Ready(Ok(n)) if n == data.len() => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Ok(_)) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "snell obfs: partial write",
+            ))),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => {
+                self.first_write = true;
+                Poll::Pending
+            }
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// sing-snell obfs.go tlsObfsClientConn.Write first message:
+/// ClientHello template with payload in session-ticket extension.
+fn tls_obfs_client_hello(payload: &[u8], host: &str) -> Vec<u8> {
+    let first = &payload[..payload.len().min(0x400)];
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x16, 0x03, 0x01]);
+    out.extend_from_slice(&((0xd4 + host.len() + first.len()) as u16).to_be_bytes());
+    out.extend_from_slice(&[0x01, 0x00]);
+    out.extend_from_slice(&((0xd0 + host.len() + first.len()) as u16).to_be_bytes());
+    out.extend_from_slice(&[0x03, 0x03]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    out.extend_from_slice(&now.to_be_bytes());
+    out.extend_from_slice(&random_bytes(28));
+    out.push(0x20);
+    out.extend_from_slice(&random_bytes(32));
+    out.extend_from_slice(&0x0038u16.to_be_bytes());
+    out.extend_from_slice(&[
+        0xc0, 0x2c, 0xc0, 0x30, 0x00, 0x9f, 0xcc, 0xa9, 0xcc, 0xa8, 0xcc, 0xaa, 0xc0, 0x2b, 0xc0,
+        0x2f, 0x00, 0x9e, 0xc0, 0x24, 0xc0, 0x28, 0x00, 0x6b, 0xc0, 0x23, 0xc0, 0x27, 0x00, 0x67,
+        0xc0, 0x0a, 0xc0, 0x14, 0x00, 0x39, 0xc0, 0x09, 0xc0, 0x13, 0x00, 0x33, 0x00, 0x9d, 0x00,
+        0x9c, 0x00, 0x3d, 0x00, 0x3c, 0x00, 0x35, 0x00, 0x2f, 0x00, 0xff,
+    ]);
+    out.extend_from_slice(&[0x01, 0x00]);
+    out.extend_from_slice(&((0x4f + host.len() + first.len()) as u16).to_be_bytes());
+    out.extend_from_slice(&0x0023u16.to_be_bytes());
+    out.extend_from_slice(&(first.len() as u16).to_be_bytes());
+    out.extend_from_slice(first);
+    out.extend_from_slice(&0x0000u16.to_be_bytes());
+    out.extend_from_slice(&((host.len() + 5) as u16).to_be_bytes());
+    out.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
+    out.push(0x00);
+    out.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(&[
+        0x00, 0x0b, 0x00, 0x04, 0x03, 0x01, 0x00, 0x02, 0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08, 0x00,
+        0x1d, 0x00, 0x17, 0x00, 0x19, 0x00, 0x18, 0x00, 0x0d, 0x00, 0x20, 0x00, 0x1e, 0x06, 0x01,
+        0x06, 0x02, 0x06, 0x03, 0x05, 0x01, 0x05, 0x02, 0x05, 0x03, 0x04, 0x01, 0x04, 0x02, 0x04,
+        0x03, 0x03, 0x01, 0x03, 0x02, 0x03, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02, 0x03, 0x00, 0x16,
+        0x00, 0x00, 0x00, 0x17, 0x00, 0x00,
+    ]);
+    for chunk in payload[first.len()..].chunks(0x4000) {
+        out.extend_from_slice(&[0x17, 0x03, 0x03]);
+        out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out
+}
+
+fn wrap_obfs(stream: BoxStream, params: &SnellParams) -> BoxStream {
+    if params.obfs_mode.is_empty() || params.obfs_mode == "none" {
+        stream
+    } else {
+        Box::pin(ObfsStream::new(stream, params))
+    }
+}
+
+// ---- request / reply (sing-snell request.go) ----
+
+fn connect_request(params: &SnellParams, host: &str, port: u16) -> Result<Vec<u8>, CoreError> {
+    if host.len() > 255 {
+        return Err(msg(format!("snell: host too long: {host}")));
+    }
+    // legacy/client.go: v2 uses CommandConnectV2, v1/v3
+    // CommandConnect; snellv4/v6 client.go always ConnectV2.
+    let command = match params.version {
+        1 | 3 => 0x01,
+        _ => 0x05,
+    };
+    let userkey = if params.version <= 3 {
+        Vec::new()
+    } else {
+        params.userkey.as_bytes().to_vec()
+    };
+    let mut out = vec![0x01, command, userkey.len() as u8];
+    out.extend_from_slice(&userkey);
+    out.push(host.len() as u8);
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(&port.to_be_bytes());
+    Ok(out)
+}
+
+fn udp_request(params: &SnellParams) -> Vec<u8> {
+    let userkey = if params.version <= 3 {
+        Vec::new()
+    } else {
+        params.userkey.as_bytes().to_vec()
+    };
+    let mut out = vec![0x01, 0x06, userkey.len() as u8];
+    out.extend_from_slice(&userkey);
+    out
+}
+
+/// internal/reuse ParseReply + legacy readReply: first record
+/// starts with ReplyTunnel(0)/ReplyError(2); remainder is cached
+/// stream data. Returns cached remainder.
+fn parse_reply(record: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+    let Some((&reply, rest)) = record.split_first() else {
+        return Err(msg("snell: empty reply record"));
+    };
+    match reply {
+        0x00 => Ok(rest.to_vec()),
+        0x02 => {
+            // request.go ReadServerError: code, message len, message.
+            if rest.len() < 2 {
+                return Err(msg("snell: short server error reply"));
+            }
+            let code = rest[0];
+            let len = rest[1] as usize;
+            let message = String::from_utf8_lossy(&rest[2..2 + len.min(rest.len() - 2)]);
+            Err(msg(format!("snell: server error {code}: {message}")))
+        }
+        other => Err(msg(format!("snell: unexpected reply opcode {other}"))),
+    }
+}
+
+// ---- session / reuse pool ----
+
+struct Session {
+    read: tokio::io::ReadHalf<BoxStream>,
+    write: tokio::io::WriteHalf<BoxStream>,
+    reader: RecordReader,
+    writer: RecordWriter,
+}
+
+pub struct SnellClient {
+    params: SnellParams,
+    idle: std::sync::Mutex<Option<Session>>,
+}
+
+impl SnellClient {
+    pub fn new(params: SnellParams) -> Self {
+        Self {
+            params,
+            idle: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn new_session(&self, stream: BoxStream) -> Result<Session, CoreError> {
+        let kind = record_kind(&self.params)?;
+        let stream = wrap_obfs(stream, &self.params);
+        let (read, write) = tokio::io::split(stream);
+        Ok(Session {
+            read,
+            write,
+            reader: RecordReader::new(kind, self.params.psk.as_bytes()),
+            writer: RecordWriter::new(kind, self.params.psk.as_bytes()),
+        })
+    }
+
+    pub async fn dial<F, Fut>(
+        self: &Arc<Self>,
+        target: &Target,
+        connect: F,
+    ) -> Result<BoxStream, CoreError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<BoxStream, CoreError>>,
+    {
+        let mut session = if self.params.reuse {
+            self.idle.lock().unwrap().take()
+        } else {
+            None
+        };
+        if session.is_none() {
+            session = Some(self.new_session(connect().await?)?);
+        }
+        let mut session = session.unwrap();
+        let request = connect_request(&self.params, &target.host, target.port)?;
+        let encoded = session.writer.encode(&request);
+        if let Err(e) = session.write.write_all(&encoded).await {
+            return Err(e.into());
+        }
+        Ok(self.bridge(session))
+    }
+
+    /// Bridge record layer to a duplex stream; on clean EOF both
+    /// ways the session returns to the reuse pool.
+    fn bridge(self: &Arc<Self>, session: Session) -> BoxStream {
+        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let client = self.clone();
+        tokio::spawn(async move {
+            let Session {
+                mut read,
+                mut write,
+                mut reader,
+                mut writer,
+            } = session;
+            let (mut duplex_read, mut duplex_write) = tokio::io::split(server_side);
+            // Reply record first (lazy upstream; eager here is
+            // wire-identical, data may already be in the record).
+            let reply = async {
+                match reader.read_record(&mut read).await {
+                    Ok(Some(record)) => parse_reply(record),
+                    Ok(None) => Err(msg("snell: server closed before reply")),
+                    Err(e) => Err(e),
+                }
+            }
+            .await;
+            let cached = match reply {
+                Ok(cached) => cached,
+                Err(_) => return,
+            };
+            if !cached.is_empty() && duplex_write.write_all(&cached).await.is_err() {
+                return;
+            }
+            let upload = async {
+                let mut buf = vec![0u8; 32 * 1024];
+                loop {
+                    match duplex_read.read(&mut buf).await {
+                        Ok(0) => {
+                            let encoded = writer.encode(&[]);
+                            let _ = write.write_all(&encoded).await;
+                            return (writer, write, true);
+                        }
+                        Ok(n) => {
+                            let encoded = writer.encode(&buf[..n]);
+                            if write.write_all(&encoded).await.is_err() {
+                                return (writer, write, false);
+                            }
+                        }
+                        Err(_) => return (writer, write, false),
+                    }
+                }
+            };
+            let download = async {
+                loop {
+                    match reader.read_record(&mut read).await {
+                        Ok(Some(record)) => {
+                            if duplex_write.write_all(&record).await.is_err() {
+                                return (reader, read, false);
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = duplex_write.shutdown().await;
+                            return (reader, read, true);
+                        }
+                        Err(_) => return (reader, read, false),
+                    }
+                }
+            };
+            let ((writer, write, up_clean), (reader, read, down_clean)) =
+                tokio::join!(upload, download);
+            if client.params.reuse && up_clean && down_clean {
+                *client.idle.lock().unwrap() = Some(Session {
+                    read,
+                    write,
+                    reader,
+                    writer,
+                });
+            }
+        });
+        Box::pin(client_side)
+    }
+
+    /// UDP over TCP (snellv4/packet.go, legacy/packet.go,
+    /// snellv6/packet.go): CommandUDP request, reply, then one
+    /// record per packet: [0x01, udp-addr, payload] out,
+    /// [udp-response-addr, payload] in.
+    pub async fn listen_packet<F, Fut>(
+        self: &Arc<Self>,
+        connect: F,
+    ) -> Result<Arc<dyn adapter::PacketConnection>, CoreError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<BoxStream, CoreError>>,
+    {
+        if self.params.version < 3 {
+            return Err(msg("snell: UDP requires version 3 or above"));
+        }
+        let mut session = self.new_session(connect().await?)?;
+        let encoded = session.writer.encode(&udp_request(&self.params));
+        session.write.write_all(&encoded).await?;
+        match session.reader.read_record(&mut session.read).await? {
+            Some(record) => {
+                let cached = parse_reply(record)?;
+                if !cached.is_empty() {
+                    session.reader.cache = cached;
+                }
+            }
+            None => return Err(msg("snell: server closed before udp reply")),
+        }
+        Ok(Arc::new(SnellPacket {
+            session: tokio::sync::Mutex::new(session),
+            max_payload: record_kind(&self.params)?.max_payload(),
+        }))
+    }
+}
+
+struct SnellPacket {
+    session: tokio::sync::Mutex<Session>,
+    max_payload: usize,
+}
+
+/// sing-snell address.go WriteUDPRequestAddress.
+fn udp_request_address(dst: &UdpAddr) -> Result<Vec<u8>, CoreError> {
+    let mut out = vec![0x01]; // UDPCommandForward
+    if let Ok(ip) = dst.host.parse::<IpAddr>() {
+        out.push(0x00);
+        match ip {
+            IpAddr::V4(v4) => {
+                out.push(0x04);
+                out.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                out.push(0x06);
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+    } else {
+        if dst.host.is_empty() || dst.host.len() > 255 {
+            return Err(msg(format!("snell: invalid udp host: {}", dst.host)));
+        }
+        out.push(dst.host.len() as u8);
+        out.extend_from_slice(dst.host.as_bytes());
+    }
+    out.extend_from_slice(&dst.port.to_be_bytes());
+    Ok(out)
+}
+
+/// sing-snell address.go ReadUDPResponseAddress.
+fn parse_udp_response(record: &[u8]) -> Result<(UdpAddr, Vec<u8>), CoreError> {
+    let Some((&atyp, rest)) = record.split_first() else {
+        return Err(msg("snell: udp response too short"));
+    };
+    match atyp {
+        0x04 => {
+            if rest.len() < 6 {
+                return Err(msg("snell: udp response too short"));
+            }
+            let ip = IpAddr::from(<[u8; 4]>::try_from(&rest[..4]).unwrap());
+            let port = u16::from_be_bytes([rest[4], rest[5]]);
+            Ok((UdpAddr::new(ip.to_string(), port), rest[6..].to_vec()))
+        }
+        0x06 => {
+            if rest.len() < 18 {
+                return Err(msg("snell: udp response too short"));
+            }
+            let ip = IpAddr::from(<[u8; 16]>::try_from(&rest[..16]).unwrap());
+            let port = u16::from_be_bytes([rest[16], rest[17]]);
+            Ok((UdpAddr::new(ip.to_string(), port), rest[18..].to_vec()))
+        }
+        other => Err(msg(format!(
+            "snell: udp response address type {other} unsupported"
+        ))),
+    }
+}
+
+impl adapter::PacketConnection for SnellPacket {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a UdpAddr,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let mut packet = udp_request_address(dst)?;
+            packet.extend_from_slice(payload);
+            if packet.len() > self.max_payload {
+                return Err(msg("snell: payload length exceeds maximum"));
+            }
+            let mut session = self.session.lock().await;
+            let encoded = session.writer.encode(&packet);
+            session.write.write_all(&encoded).await?;
+            Ok(())
+        })
+    }
+    fn recv_from<'a>(&'a self) -> BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move {
+            let mut session = self.session.lock().await;
+            loop {
+                let Session { read, reader, .. } = &mut *session;
+                match reader.read_record(read).await? {
+                    Some(record) => {
+                        if record.len() < 8 {
+                            return Err(msg("snell: udp response too short"));
+                        }
+                        // v4 packet.go ignores frames whose address
+                        // type is neither IPv4 nor IPv6.
+                        if record[0] != 0x04 && record[0] != 0x06 {
+                            continue;
+                        }
+                        return parse_udp_response(&record);
+                    }
+                    None => return Err(msg("snell: udp connection closed")),
+                }
+            }
+        })
+    }
+}
+
+// ---- QUIC proxy UDP (v5 / v6 quic_proxy_mode) ----
+
+/// quic_proxy.go IsQUICInitial.
+pub fn is_quic_initial(packet: &[u8]) -> bool {
+    if packet.len() < 5 || packet[0] & 0xc0 != 0xc0 {
+        return false;
+    }
+    let version = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
+    if version == 0 {
+        return false;
+    }
+    let packet_type = packet[0] & 0x30;
+    if version == 0x6b33_43cf {
+        packet_type == 0x10
+    } else {
+        packet_type == 0x00
+    }
+}
+
+fn is_quic_looking(first: u8) -> bool {
+    first >= 0xc0 || (0x40..=0x7f).contains(&first)
+}
+
+/// quic_proxy.go encodeQUICProxyFrame + encodeQUICProxyInit.
+pub fn quic_proxy_init_frame(
+    psk: &[u8],
+    userkey: &[u8],
+    destination: &UdpAddr,
+    payload: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    if userkey.len() > 255 {
+        return Err(msg("snell quic proxy: user key too long"));
+    }
+    if destination.host.is_empty() || destination.host.len() > 255 {
+        return Err(msg("snell quic proxy: invalid target host"));
+    }
+    let mut plain = vec![0x01, userkey.len() as u8];
+    plain.extend_from_slice(userkey);
+    plain.push(destination.host.len() as u8);
+    plain.extend_from_slice(destination.host.as_bytes());
+    plain.extend_from_slice(&destination.port.to_be_bytes());
+    plain.extend_from_slice(payload);
+    let mut salt = random_bytes(SALT_LEN);
+    while is_quic_looking(salt[0]) {
+        salt = random_bytes(SALT_LEN);
+    }
+    let aead = AeadKind::Aes128Gcm(Box::new(
+        aes_gcm::Aes128Gcm::new_from_slice(&derive_key(psk, &salt, 16)).unwrap(),
+    ));
+    let mut nonce = [0u8; 12];
+    let mut frame = salt;
+    for chunk in plain.chunks(1417) {
+        let mut header = [0u8; 7];
+        header[0] = HEADER_VERSION;
+        header[5..7].copy_from_slice(&(chunk.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&aead.seal(&nonce, &header));
+        increase_nonce(&mut nonce);
+        frame.extend_from_slice(&aead.seal(&nonce, chunk));
+        increase_nonce(&mut nonce);
+    }
+    Ok(frame)
+}
+
+/// Lazy QUIC-proxy packet conn (SBR outbound.go
+/// quicProxyLazyPacketConn): first packet decides QUIC-proxy
+/// (UDP to server) vs UDP-over-TCP.
+pub type UdpConnectFn = Box<
+    dyn FnOnce() -> BoxFuture<'static, Result<adapter::DatagramTransport, CoreError>> + Send + Sync,
+>;
+pub type TcpConnectFn = Box<
+    dyn FnOnce() -> BoxFuture<'static, Result<Arc<dyn adapter::PacketConnection>, CoreError>>
+        + Send
+        + Sync,
+>;
+
+pub struct SnellQuicProxyPacket {
+    inner: tokio::sync::Mutex<Option<Arc<dyn adapter::PacketConnection>>>,
+    destination: UdpAddr,
+    params: SnellParams,
+    /// Opens UDP datagram transport to the snell server.
+    udp_connect: std::sync::Mutex<Option<UdpConnectFn>>,
+    /// Opens UDP-over-TCP packet conn (fallback).
+    tcp_connect: std::sync::Mutex<Option<TcpConnectFn>>,
+}
+
+impl SnellQuicProxyPacket {
+    #[allow(clippy::type_complexity)]
+    pub fn new(
+        params: SnellParams,
+        destination: UdpAddr,
+        udp_connect: UdpConnectFn,
+        tcp_connect: TcpConnectFn,
+    ) -> Self {
+        Self {
+            inner: tokio::sync::Mutex::new(None),
+            destination,
+            params,
+            udp_connect: std::sync::Mutex::new(Some(udp_connect)),
+            tcp_connect: std::sync::Mutex::new(Some(tcp_connect)),
+        }
+    }
+
+    async fn ensure(
+        &self,
+        first_payload: &[u8],
+    ) -> Result<Arc<dyn adapter::PacketConnection>, CoreError> {
+        let mut guard = self.inner.lock().await;
+        if let Some(conn) = guard.as_ref() {
+            return Ok(conn.clone());
+        }
+        let conn: Arc<dyn adapter::PacketConnection> = if is_quic_initial(first_payload) {
+            let connect = self.udp_connect.lock().unwrap().take().unwrap();
+            let transport = connect().await?;
+            Arc::new(QuicProxyConn {
+                transport,
+                destination: self.destination.clone(),
+                psk: self.params.psk.as_bytes().to_vec(),
+                userkey: self.params.userkey.as_bytes().to_vec(),
+                initial_sent: std::sync::atomic::AtomicBool::new(false),
+            })
+        } else {
+            let connect = self.tcp_connect.lock().unwrap().take().unwrap();
+            connect().await?
+        };
+        *guard = Some(conn.clone());
+        Ok(conn)
+    }
+}
+
+impl adapter::PacketConnection for SnellQuicProxyPacket {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a UdpAddr,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            if payload.is_empty() {
+                return Ok(());
+            }
+            let conn = self.ensure(payload).await?;
+            Box::pin(conn.send_to(payload, dst)).await
+        })
+    }
+    fn recv_from<'a>(&'a self) -> BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move {
+            // Official lazy conn blocks reads until first write
+            // initializes; poll for initialization.
+            loop {
+                if let Some(conn) = self.inner.lock().await.clone() {
+                    return Box::pin(conn.recv_from()).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+    }
+}
+
+struct QuicProxyConn {
+    transport: adapter::DatagramTransport,
+    destination: UdpAddr,
+    psk: Vec<u8>,
+    userkey: Vec<u8>,
+    initial_sent: std::sync::atomic::AtomicBool,
+}
+
+impl adapter::PacketConnection for QuicProxyConn {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        _dst: &'a UdpAddr,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            if payload.is_empty() {
+                return Ok(());
+            }
+            // quic_proxy.go WriteTo: Initial -> init frame,
+            // QUIC-looking -> raw, otherwise init frame. The
+            // first packet always goes through the init frame
+            // (NewQUICProxyPacketConn sendInitFrame).
+            let first = !self
+                .initial_sent
+                .swap(true, std::sync::atomic::Ordering::SeqCst);
+            if first || is_quic_initial(payload) || !is_quic_looking(payload[0]) {
+                let frame =
+                    quic_proxy_init_frame(&self.psk, &self.userkey, &self.destination, payload)?;
+                self.transport.send(&frame).await
+            } else {
+                self.transport.send(payload).await
+            }
+        })
+    }
+    fn recv_from<'a>(&'a self) -> BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move {
+            let data = self.transport.recv().await?;
+            Ok((self.destination.clone(), data))
+        })
+    }
+}
+#[cfg(test)]
+mod send_assert {
+    fn assert_send_sync<T: Send + Sync>() {}
+    #[test]
+    fn send_sync() {
+        assert_send_sync::<super::SnellClient>();
+        assert_send_sync::<super::SnellQuicProxyPacket>();
+        assert_send_sync::<super::SnellPacket>();
+    }
+}

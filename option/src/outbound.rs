@@ -180,6 +180,90 @@ pub enum OutboundKind {
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
     },
+
+    /// option/naive.go NaiveOutboundOptions.
+    Naive {
+        server: String,
+        server_port: u16,
+        username: String,
+        password: String,
+        insecure_concurrency: i64,
+        extra_headers: Vec<(String, String)>,
+        stream_receive_window: Option<u64>,
+        udp_over_tcp_enabled: bool,
+        udp_over_tcp_version: i64,
+        quic: bool,
+        quic_congestion_control: String,
+        quic_session_receive_window: Option<u64>,
+        tls: Option<TlsOptions>,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    /// option/snell.go SnellOutboundOptions (official version 4/6;
+    /// SBR branch extends to 1-6 with quic_proxy_mode on v6 and
+    /// simple-obfs http/tls layering, protocol/snell/outbound.go).
+    Snell {
+        server: String,
+        server_port: u16,
+        version: i64,
+        psk: String,
+        userkey: String,
+        reuse: bool,
+        obfs_mode: String,
+        obfs_host: String,
+        /// v6 mode: ""/default/unshaped/unsafe-raw.
+        mode: String,
+        quic_proxy_mode: bool,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    /// option/hysteria.go HysteriaOutboundOptions (v1).
+    Hysteria {
+        server: String,
+        server_port: u16,
+        server_ports: Vec<String>,
+        hop_interval: Option<String>,
+        /// Resolved send/receive rates in bytes/s (up/up_mbps,
+        /// down/down_mbps; protocol/hysteria/outbound.go).
+        send_bps: u64,
+        receive_bps: u64,
+        obfs: String,
+        auth: String,
+        tls: Option<TlsOptions>,
+        quic: QuicOptions,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    /// SBR extension option/cns.go CNSOutboundOptions.
+    Cns {
+        server: String,
+        server_port: u16,
+        key: String,
+        password: String,
+        flag: String,
+        headers: Vec<(String, String)>,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    /// option/tor.go TorOutboundOptions. Official spawns an
+    /// embedded/external tor process (protocol/tor/outbound.go,
+    /// cretz/bine); modeled here, dialing errors explicitly.
+    Tor {
+        executable_path: String,
+        extra_args: Vec<String>,
+        data_directory: String,
+        torrc: Vec<(String, String)>,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    /// option/bridge.go BridgeOutboundOptions: L3-only platform
+    /// backend (protocol/bridge); modeled, dialing errors.
+    Bridge {
+        interface: String,
+        bridge_name: String,
+        iproute2_table_index: i64,
+        iproute2_rule_index: i64,
+    },
     /// SBR extension (not in official sing-box).
     LoadBalance {
         outbounds: Vec<String>,
@@ -867,6 +951,456 @@ pub(crate) fn parse_outbound_tagged(
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
             }
+        }
+
+        "naive" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "username",
+                "password",
+                "insecure_concurrency",
+                "extra_headers",
+                "stream_receive_window",
+                "udp_over_tcp",
+                "quic",
+                "quic_congestion_control",
+                "quic_session_receive_window",
+                "tls",
+                "network",
+            ];
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "naive outbound")?;
+            collect_unimpl(obj, "naive outbound", &[])?;
+            // protocol/naive/outbound.go NewOutbound TLS restrictions
+            // (cronet client): tls required, no disable_sni/insecure/
+            // alpn/min/max version/cipher_suites/curve_preferences/
+            // client cert/key/fragment/kernel tls/utls/reality.
+            let tls = parse_tls(obj, "naive outbound")?;
+            let tls_ref = tls.as_ref().filter(|t| t.enabled).ok_or_else(|| {
+                invalid("naive outbound: tls required (protocol/naive/outbound.go ErrTLSRequired)")
+            })?;
+            let mut bad_tls = Vec::new();
+            if tls_ref.disable_sni {
+                bad_tls.push("disable_sni is not supported on naive outbound");
+            }
+            if tls_ref.insecure {
+                bad_tls.push("insecure is not supported on naive outbound");
+            }
+            if !tls_ref.alpn.is_empty() {
+                bad_tls.push("alpn is not supported on naive outbound");
+            }
+            if !tls_ref.min_version.is_empty() {
+                bad_tls.push("min_version is not supported on naive outbound");
+            }
+            if !tls_ref.max_version.is_empty() {
+                bad_tls.push("max_version is not supported on naive outbound");
+            }
+            if !tls_ref.cipher_suites.is_empty() {
+                bad_tls.push("cipher_suites is not supported on naive outbound");
+            }
+            if !tls_ref.curve_preferences.is_empty() {
+                bad_tls.push("curve_preferences is not supported on naive outbound");
+            }
+            if !tls_ref.client_certificate.is_empty() || !tls_ref.client_certificate_path.is_empty()
+            {
+                bad_tls.push("client_certificate is not supported on naive outbound");
+            }
+            if !tls_ref.client_key.is_empty() || !tls_ref.client_key_path.is_empty() {
+                bad_tls.push("client_key is not supported on naive outbound");
+            }
+            if tls_ref.fragment || tls_ref.record_fragment {
+                bad_tls.push("fragment is not supported on naive outbound");
+            }
+            if tls_ref.kernel_tx || tls_ref.kernel_rx {
+                bad_tls.push("kernel TLS is not supported on naive outbound");
+            }
+            if tls_ref.utls.as_ref().is_some_and(|u| u.enabled) {
+                bad_tls.push("uTLS is not supported on naive outbound");
+            }
+            if tls_ref.reality.as_ref().is_some_and(|r| r.enabled) {
+                bad_tls.push("reality is not supported on naive outbound");
+            }
+            if !bad_tls.is_empty() {
+                return Err(invalid(bad_tls.join("; ")));
+            }
+            let quic_congestion_control =
+                get_str(obj, "quic_congestion_control").unwrap_or_default();
+            if !["", "bbr", "bbr2", "cubic", "reno"].contains(&quic_congestion_control.as_str()) {
+                return Err(invalid(format!(
+                    "unknown quic congestion control: {quic_congestion_control}"
+                )));
+            }
+            let (uot_enabled, uot_version) = parse_udp_over_tcp(obj, "naive outbound")?;
+            let extra_headers = match obj.get("extra_headers") {
+                None => Vec::new(),
+                Some(_) => {
+                    let mut wrapper = obj.clone();
+                    wrapper.insert("headers".into(), obj.get("extra_headers").cloned().unwrap());
+                    parse_headers(&wrapper, "naive outbound")?
+                }
+            };
+            let window = |field: &str| -> Result<Option<u64>, ConfigError> {
+                match obj.get(field) {
+                    None => Ok(None),
+                    Some(v) => parse_memory_bytes(v)
+                        .map(Some)
+                        .ok_or_else(|| invalid(format!("naive outbound: invalid {field}"))),
+                }
+            };
+            let (server, server_port) = server_of(obj, "naive outbound")?;
+            OutboundKind::Naive {
+                server,
+                server_port,
+                username: get_str(obj, "username").unwrap_or_default(),
+                password: get_str(obj, "password").unwrap_or_default(),
+                insecure_concurrency: obj
+                    .get("insecure_concurrency")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                extra_headers,
+                stream_receive_window: window("stream_receive_window")?,
+                udp_over_tcp_enabled: uot_enabled,
+                udp_over_tcp_version: uot_version,
+                quic: get_bool(obj, "quic"),
+                quic_congestion_control,
+                quic_session_receive_window: window("quic_session_receive_window")?,
+                tls,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "snell" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "version",
+                "psk",
+                "userkey",
+                "reuse",
+                "network",
+                "obfs_mode",
+                "obfs_host",
+                "mode",
+                "quic_proxy_mode",
+            ];
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "snell outbound")?;
+            collect_unimpl(obj, "snell outbound", &[])?;
+            // SBR protocol/snell/outbound.go NewOutbound validation
+            // (official option/snell.go is version 4/6 only; SBR
+            // extends outbound to 1-6).
+            let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+            if version == 0 {
+                return Err(invalid("snell: missing version"));
+            }
+            if !(1..=6).contains(&version) {
+                return Err(invalid(format!("snell: unsupported version: {version}")));
+            }
+            let psk = get_str(obj, "psk").unwrap_or_default();
+            if psk.is_empty() {
+                return Err(invalid("snell: psk is required"));
+            }
+            if version == 6 && !(12..=255).contains(&psk.len()) {
+                return Err(invalid(
+                    "snell: psk length must be between 12 and 255 bytes",
+                ));
+            }
+            let reuse = get_bool(obj, "reuse");
+            if reuse && version <= 3 {
+                return Err(invalid("snell: reuse requires version 4 or above"));
+            }
+            let obfs_mode = get_str(obj, "obfs_mode").unwrap_or_default();
+            let obfs_ok = match version {
+                1..=3 => ["", "none", "http", "tls"].contains(&obfs_mode.as_str()),
+                4 | 5 => ["", "none", "http"].contains(&obfs_mode.as_str()),
+                _ => obfs_mode.is_empty(),
+            };
+            if !obfs_ok {
+                if (version == 4 || version == 5) && obfs_mode == "tls" {
+                    return Err(invalid(format!(
+                        "snell: TLS obfs is unsupported for version {version}; use ShadowTLS instead"
+                    )));
+                }
+                return Err(invalid(format!(
+                    "snell: unsupported obfs mode for version {version}: {obfs_mode}"
+                )));
+            }
+            let mode = get_str(obj, "mode").unwrap_or_default();
+            if version == 6 {
+                if !["", "default", "unshaped", "unsafe-raw"].contains(&mode.as_str()) {
+                    return Err(invalid(format!("snell: unknown v6 mode: {mode}")));
+                }
+            } else if !mode.is_empty() {
+                return Err(invalid("snell outbound: mode is only valid for version 6"));
+            }
+            let quic_proxy_mode = get_bool(obj, "quic_proxy_mode");
+            if quic_proxy_mode && version != 6 {
+                return Err(invalid(
+                    "snell outbound: quic_proxy_mode is only valid for version 6",
+                ));
+            }
+            let userkey = get_str(obj, "userkey").unwrap_or_default();
+            if userkey.len() > 255 {
+                return Err(invalid("snell: user key too long"));
+            }
+            if get_str_list(obj, "network").iter().any(|n| n == "udp") && version < 3 {
+                return Err(invalid("snell: UDP requires version 3 or above"));
+            }
+            let (server, server_port) = server_of(obj, "snell outbound")?;
+            OutboundKind::Snell {
+                server,
+                server_port,
+                version,
+                psk,
+                userkey,
+                reuse,
+                obfs_mode,
+                obfs_host: get_str(obj, "obfs_host").unwrap_or_default(),
+                mode,
+                quic_proxy_mode,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "hysteria" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "server_ports",
+                "hop_interval",
+                "up",
+                "up_mbps",
+                "down",
+                "down_mbps",
+                "obfs",
+                "auth",
+                "auth_str",
+                "recv_window_conn",
+                "recv_window",
+                "disable_mtu_discovery",
+                "network",
+                "tls",
+            ];
+            keys.extend(QUIC_KEYS);
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "hysteria outbound")?;
+            collect_unimpl(obj, "hysteria outbound", &["detour"])?;
+            if let Some(hop) = get_str(obj, "hop_interval") {
+                if parse_duration(&hop).is_none() {
+                    return Err(invalid(format!(
+                        "hysteria outbound: invalid hop_interval: {hop}"
+                    )));
+                }
+            }
+            // protocol/hysteria/outbound.go: auth_str wins over auth
+            // (base64 []byte); up/down (NetworkBytesCompat) win over
+            // up_mbps/down_mbps (MbpsToBps = 125000).
+            let auth = match get_str(obj, "auth_str").filter(|a| !a.is_empty()) {
+                Some(a) => a,
+                None => match get_str(obj, "auth") {
+                    Some(encoded) => base64_decode_flexible(&encoded)
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .ok_or_else(|| invalid("hysteria outbound: invalid auth base64"))?,
+                    None => String::new(),
+                },
+            };
+            let rate = |field: &str, mbps_field: &str| -> Result<u64, ConfigError> {
+                if let Some(v) = obj.get(field) {
+                    return parse_network_bytes(v)
+                        .ok_or_else(|| invalid(format!("hysteria outbound: invalid {field}")));
+                }
+                let mbps = obj.get(mbps_field).and_then(Value::as_i64).unwrap_or(0);
+                if mbps < 0 {
+                    return Err(invalid(format!(
+                        "hysteria outbound: {mbps_field} must not be negative"
+                    )));
+                }
+                Ok(mbps as u64 * 125_000)
+            };
+            let send_bps = rate("up", "up_mbps")?;
+            let receive_bps = rate("down", "down_mbps")?;
+            // sing-quic hysteria/client.go NewClient speed checks.
+            if send_bps == 0 {
+                return Err(invalid("missing upload speed"));
+            }
+            if send_bps < 16384 {
+                return Err(invalid("invalid upload speed"));
+            }
+            if receive_bps == 0 {
+                return Err(invalid("missing download speed"));
+            }
+            if receive_bps < 16384 {
+                return Err(invalid("invalid download speed"));
+            }
+            let server_ports = get_str_list(obj, "server_ports");
+            for range in &server_ports {
+                // sing-quic hysteria/client.go ParsePorts.
+                let Some((start, end)) = range.split_once(':') else {
+                    return Err(invalid(format!("bad port range: {range}")));
+                };
+                if !start.is_empty() && start.parse::<u16>().is_err() {
+                    return Err(invalid(format!("bad port range: {range}")));
+                }
+                if !end.is_empty() && end.parse::<u16>().is_err() {
+                    return Err(invalid(format!("bad port range: {range}")));
+                }
+            }
+            let (server, server_port) = server_of(obj, "hysteria outbound")?;
+            let tls = parse_tls(obj, "hysteria outbound")?;
+            if !tls.as_ref().is_some_and(|t| t.enabled) {
+                return Err(invalid("hysteria outbound: tls required"));
+            }
+            // protocol/hysteria/quic.go buildOutboundQUICOptions:
+            // deprecated recv_window_conn/recv_window/
+            // disable_mtu_discovery fill unset QUIC fields.
+            let mut quic = parse_quic(obj, "hysteria outbound")?;
+            if quic.connection_receive_window.is_none() {
+                quic.connection_receive_window = obj
+                    .get("recv_window_conn")
+                    .and_then(Value::as_u64)
+                    .filter(|v| *v > 0);
+            }
+            if quic.stream_receive_window.is_none() {
+                quic.stream_receive_window = obj
+                    .get("recv_window")
+                    .and_then(Value::as_u64)
+                    .filter(|v| *v > 0);
+            }
+            if !quic.disable_path_mtu_discovery {
+                quic.disable_path_mtu_discovery = get_bool(obj, "disable_mtu_discovery");
+            }
+            OutboundKind::Hysteria {
+                server,
+                server_port,
+                server_ports,
+                hop_interval: get_str(obj, "hop_interval"),
+                send_bps,
+                receive_bps,
+                obfs: get_str(obj, "obfs").unwrap_or_default(),
+                auth,
+                tls,
+                quic,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "cns" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "key",
+                "password",
+                "flag",
+                "network",
+                "headers",
+            ];
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "cns outbound")?;
+            collect_unimpl(obj, "cns outbound", &[])?;
+            let (server, server_port) = server_of(obj, "cns outbound")?;
+            if server_port == 0 {
+                return Err(invalid("invalid CNS server"));
+            }
+            OutboundKind::Cns {
+                server,
+                server_port,
+                key: get_str(obj, "key").unwrap_or_default(),
+                password: get_str(obj, "password").unwrap_or_default(),
+                flag: get_str(obj, "flag").unwrap_or_default(),
+                headers: parse_headers(obj, "cns outbound")?,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "tor" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "executable_path",
+                "extra_args",
+                "data_directory",
+                "torrc",
+                "network",
+            ];
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "tor outbound")?;
+            collect_unimpl(obj, "tor outbound", &[])?;
+            let torrc = match obj.get("torrc") {
+                None => Vec::new(),
+                Some(v) => {
+                    let map = obj_of(v, "tor outbound torrc")?;
+                    let mut out = Vec::new();
+                    for (k, value) in map {
+                        let value = value.as_str().ok_or_else(|| {
+                            invalid(format!(
+                                "tor outbound: torrc value for {k} must be a string"
+                            ))
+                        })?;
+                        out.push((k.clone(), value.to_string()));
+                    }
+                    out
+                }
+            };
+            OutboundKind::Tor {
+                executable_path: get_str(obj, "executable_path").unwrap_or_default(),
+                extra_args: get_str_list(obj, "extra_args"),
+                data_directory: get_str(obj, "data_directory").unwrap_or_default(),
+                torrc,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "bridge" => {
+            check_keys(
+                obj,
+                &[
+                    "type",
+                    "tag",
+                    "interface",
+                    "bridge_name",
+                    "iproute2_table_index",
+                    "iproute2_rule_index",
+                ],
+                "bridge outbound",
+            )?;
+            OutboundKind::Bridge {
+                interface: get_str(obj, "interface").unwrap_or_default(),
+                bridge_name: get_str(obj, "bridge_name").unwrap_or_default(),
+                iproute2_table_index: obj
+                    .get("iproute2_table_index")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                iproute2_rule_index: obj
+                    .get("iproute2_rule_index")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            }
+        }
+        "shadowsocksr" => {
+            // include/registry.go: registered only to reject with
+            // this message (removed in sing-box 1.6.0).
+            return Err(invalid(
+                "ShadowsocksR is deprecated and removed in sing-box 1.6.0",
+            ));
         }
         "selector" => {
             check_keys(

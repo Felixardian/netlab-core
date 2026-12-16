@@ -154,16 +154,20 @@ async fn reject_rule_and_unimplemented_listed() {
     stream.read_exact(&mut head).await.unwrap();
     assert_ne!(head[1], 0x00);
 
-    // tun inbound is implemented (see tests/tun.rs); other unported
-    // types still error explicitly, listed together.
+    // tun inbound is implemented (see tests/tun.rs); tor outbound
+    // is modeled (dial errors explicitly, protocol7); other
+    // unported types still error explicitly, listed together.
     let err = option::parse(
         r#"{"inbounds":[{"type":"socks","tag":"socks-in"}],
-            "outbounds":[{"type":"tor","tag":"v"}]}"#,
+            "outbounds":[{"type":"nosuchtype","tag":"v"}]}"#,
     )
     .unwrap_err()
     .to_string();
     assert!(err.contains("unimplemented inbound type: socks"), "{err}");
-    assert!(err.contains("unimplemented outbound type: tor"), "{err}");
+    assert!(
+        err.contains("unimplemented outbound type: nosuchtype"),
+        "{err}"
+    );
     assert!(option::parse(
         r#"{"inbounds":[{"type":"tun","tag":"tun-in","address":["172.19.0.1/24"]}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#

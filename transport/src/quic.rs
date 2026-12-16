@@ -136,3 +136,157 @@ pub fn varint_decode(buf: &[u8]) -> Option<(u64, usize)> {
     }
     Some((value, len))
 }
+
+// ---- Hysteria v1 XPlus obfs (sing-quic hysteria/xplus.go) ----
+// Each datagram: salt(16) || payload XOR sha256(key||salt)
+// keystream (cyclic 32 bytes).
+
+pub fn xplus_encode(key: &[u8], salt: &[u8; 16], payload: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(key);
+    hasher.update(salt);
+    let stream = hasher.finalize();
+    let mut out = Vec::with_capacity(16 + payload.len());
+    out.extend_from_slice(salt);
+    out.extend(payload.iter().enumerate().map(|(i, b)| b ^ stream[i % 32]));
+    out
+}
+
+pub fn xplus_decode(key: &[u8], datagram: &mut [u8]) -> Option<usize> {
+    use sha2::Digest;
+    if datagram.len() < 16 {
+        return None;
+    }
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(key);
+    hasher.update(&datagram[..16]);
+    let stream = hasher.finalize();
+    datagram.copy_within(16.., 0);
+    let len = datagram.len() - 16;
+    for (i, byte) in datagram[..len].iter_mut().enumerate() {
+        *byte ^= stream[i % 32];
+    }
+    Some(len)
+}
+
+#[derive(Debug)]
+pub struct XPlusSocket {
+    pub socket: Arc<tokio::net::UdpSocket>,
+    pub key: Vec<u8>,
+}
+
+impl quinn::AsyncUdpSocket for XPlusSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(SalamanderPoller {
+            socket: self.socket.clone(),
+        })
+    }
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let datagram = xplus_encode(&self.key, &salt, transmit.contents);
+        self.socket.try_send_to(&datagram, transmit.destination)?;
+        Ok(())
+    }
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        loop {
+            let mut read_buf = ReadBuf::new(&mut bufs[0]);
+            match self.socket.poll_recv_from(cx, &mut read_buf) {
+                Poll::Ready(Ok(addr)) => {
+                    let n = read_buf.filled().len();
+                    match xplus_decode(&self.key, &mut bufs[0][..n]) {
+                        Some(len) => {
+                            meta[0] = quinn::udp::RecvMeta {
+                                addr,
+                                len,
+                                stride: len,
+                                ecn: None,
+                                dst_ip: None,
+                            };
+                            return Poll::Ready(Ok(1));
+                        }
+                        None => continue,
+                    }
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+}
+
+// ---- Hysteria port hopping (sing-quic hysteria/hop.go) ----
+// Destination port rotates through server_ports every
+// hop_interval (default 30s upstream when unset... see
+// hysteria2 hop defaults; v1 hop.go uses the same interval
+// handling). Implemented as a socket wrapper rewriting the
+// destination port; replies from any hop port are accepted and
+// presented as from the current port so quinn path validation
+// sees a stable peer.
+
+#[derive(Debug)]
+pub struct HopSocket {
+    pub inner: Arc<dyn quinn::AsyncUdpSocket>,
+    pub ports: Vec<u16>,
+    pub interval: std::time::Duration,
+    pub started: std::time::Instant,
+    pub offset: usize,
+}
+
+impl HopSocket {
+    fn current_port(&self) -> u16 {
+        if self.ports.is_empty() {
+            return 0;
+        }
+        let hops = if self.interval.is_zero() {
+            0
+        } else {
+            (self.started.elapsed().as_millis() / self.interval.as_millis().max(1)) as usize
+        };
+        self.ports[(self.offset + hops) % self.ports.len()]
+    }
+}
+
+impl quinn::AsyncUdpSocket for HopSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        let mut destination = transmit.destination;
+        destination.set_port(self.current_port());
+        let rewritten = quinn::udp::Transmit {
+            destination,
+            ecn: transmit.ecn,
+            contents: transmit.contents,
+            segment_size: transmit.segment_size,
+            src_ip: transmit.src_ip,
+        };
+        self.inner.try_send(&rewritten)
+    }
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = self.inner.poll_recv(cx, bufs, meta);
+        if let Poll::Ready(Ok(count)) = &result {
+            for meta in meta.iter_mut().take(*count) {
+                meta.addr.set_port(self.current_port());
+            }
+        }
+        result
+    }
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}

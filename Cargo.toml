@@ -39,4 +39,5 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa",
 h2 = "0.4"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 ml-kem = "0.3"
+argon2 = "0.6"
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp"] }

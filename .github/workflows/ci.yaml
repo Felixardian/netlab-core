@@ -50,6 +50,10 @@ jobs:
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: cargo test -p sing-box-box --test protocol6 -- --ignored
+      - name: Real UDP hysteria v1 / naive quic test
+        env:
+          SINGBOX_RUST_UDP_TESTS: "1"
+        run: cargo test -p sing-box-box --test protocol7 -- --ignored
       - name: JNI layer type-check (host, no NDK)
         env:
           RUSTFLAGS: "--cfg sbffi_jni_check"

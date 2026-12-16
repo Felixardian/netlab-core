@@ -1258,6 +1258,12 @@ impl Engine {
             OutboundKind::Tuic { .. } => "TUIC",
             OutboundKind::Ssh { .. } => "SSH",
             OutboundKind::Http { .. } => "HTTP",
+            OutboundKind::Naive { .. } => "Naive",
+            OutboundKind::Snell { .. } => "Snell",
+            OutboundKind::Hysteria { .. } => "Hysteria",
+            OutboundKind::Cns { .. } => "CNS",
+            OutboundKind::Tor { .. } => "Tor",
+            OutboundKind::Bridge { .. } => "Bridge",
         })
     }
 

@@ -612,6 +612,50 @@ pub struct UotPacket {
     pub pending_header: tokio::sync::Mutex<Option<Vec<u8>>>,
 }
 
+/// UoT packet conn as a standalone PacketConnection (naive
+/// udp_over_tcp); same wire format as PacketConnKind::Uot.
+pub struct UotPacketConn {
+    pub write: tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>,
+    pub read: tokio::sync::Mutex<tokio::io::ReadHalf<BoxStream>>,
+    pub pending_header: tokio::sync::Mutex<Option<Vec<u8>>>,
+    pub destination: UdpAddr,
+}
+
+impl adapter::PacketConnection for UotPacketConn {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a UdpAddr,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            if payload.len() > u16::MAX as usize {
+                return Err(msg("uot: packet too large"));
+            }
+            let mut frame = Vec::new();
+            if let Some(header) = self.pending_header.lock().await.take() {
+                frame.extend_from_slice(&header);
+            }
+            frame.extend_from_slice(&uot_addr_encode(dst)?);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            frame.extend_from_slice(payload);
+            let mut write = self.write.lock().await;
+            write.write_all(&frame).await?;
+            Ok(())
+        })
+    }
+    fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move {
+            let mut read = self.read.lock().await;
+            let dst = read_uot_addr_stream(&mut read).await?;
+            let mut len = [0u8; 2];
+            read.read_exact(&mut len).await?;
+            let mut payload = vec![0u8; u16::from_be_bytes(len) as usize];
+            read.read_exact(&mut payload).await?;
+            Ok((dst, payload))
+        })
+    }
+}
+
 /// Bound packet conn over message channels (vmess CommandUDP:
 /// one chunk = one packet, destination fixed at dial).
 pub struct BoundChannel {
@@ -658,6 +702,9 @@ pub enum PacketConnKind {
     BoundChannel(Box<BoundChannel>),
     XudpChannel(Box<XudpChannel>),
     Quic(Arc<crate::outbound::quic::QuicUdpSession>),
+    /// Protocol packet conns implemented in their own modules
+    /// (cns/snell/naive/hysteria1) behind the adapter trait.
+    Generic(Arc<dyn adapter::PacketConnection>),
 }
 
 impl PacketConnKind {
@@ -781,6 +828,7 @@ impl PacketConnKind {
                     .map_err(|_| msg("xudp: session closed"))
             }
             PacketConnKind::Quic(session) => session.send_to(payload, dst).await,
+            PacketConnKind::Generic(conn) => Box::pin(conn.send_to(payload, dst)).await,
         }
     }
 
@@ -882,6 +930,7 @@ impl PacketConnKind {
                 }
             }
             PacketConnKind::Quic(session) => session.recv_from().await,
+            PacketConnKind::Generic(conn) => Box::pin(conn.recv_from()).await,
         }
     }
 }

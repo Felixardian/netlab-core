@@ -32,7 +32,9 @@ pub use adapter::RouteDecision;
 use adapter::{DialContext, PacketConn, ReplySink};
 use common::{msg, BoxStream, CoreError, Target, UdpAddr};
 use option::{InboundKind, Options, OutboundKind};
-use proto::outbound::{anytls, protocol, quic, shadowtls, ssh, udp as proto_udp, vmess};
+use proto::outbound::{
+    anytls, cns, naive, protocol, quic, shadowtls, snell, ssh, udp as proto_udp, vmess,
+};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -52,6 +54,8 @@ pub struct Engine {
     vless_encryption:
         Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessEncryption>>>>,
     ssh_clients: Mutex<HashMap<String, Arc<ssh::SshClient>>>,
+    snell_clients: Mutex<HashMap<String, Arc<snell::SnellClient>>>,
+    naive_clients: Mutex<HashMap<String, Arc<naive::NaiveClient>>>,
     pub(crate) quic_clients: Mutex<HashMap<String, Arc<quic::QuicCache>>>,
     /// Provider-injected nodes by full tag (`<provider>/<node>`).
     pub(crate) dynamic: Mutex<HashMap<String, option::Outbound>>,
@@ -114,6 +118,8 @@ impl Engine {
             mux_clients: Mutex::new(HashMap::new()),
             vless_encryption: Mutex::new(HashMap::new()),
             ssh_clients: Mutex::new(HashMap::new()),
+            snell_clients: Mutex::new(HashMap::new()),
+            naive_clients: Mutex::new(HashMap::new()),
             quic_clients: Mutex::new(HashMap::new()),
             dynamic: Mutex::new(HashMap::new()),
             providers_state: Mutex::new(HashMap::new()),
@@ -421,6 +427,18 @@ impl Engine {
             Some(OutboundKind::ShadowTls { .. }) | Some(OutboundKind::Ssh { .. }) => {
                 network == "tcp"
             }
+            // protocol/naive/outbound.go: UDP only with UoT.
+            Some(OutboundKind::Naive {
+                udp_over_tcp_enabled,
+                ..
+            }) => network == "tcp" || udp_over_tcp_enabled,
+            // SBR protocol/snell/outbound.go: UDP requires v3+.
+            Some(OutboundKind::Snell { version, .. }) => network == "tcp" || version >= 3,
+            // protocol/tor/outbound.go: ListenPacket os.ErrInvalid.
+            Some(OutboundKind::Tor { .. }) => network == "tcp",
+            // protocol/bridge/outbound.go: Network() lists
+            // tcp/udp but Dial/ListenPacket error (L3 only).
+            Some(OutboundKind::Bridge { .. }) => true,
             Some(_) => true,
             None => false,
         }
@@ -951,6 +969,221 @@ impl Engine {
                 )
                 .await
             }
+
+            Some(OutboundKind::Naive {
+                server,
+                server_port,
+                username,
+                password,
+                insecure_concurrency,
+                extra_headers,
+                stream_receive_window,
+                udp_over_tcp_version,
+                quic: naive_quic,
+                quic_congestion_control,
+                quic_session_receive_window,
+                tls,
+                detour,
+                domain_resolver,
+                ..
+            }) => {
+                let params = naive::NaiveParams {
+                    username,
+                    password,
+                    insecure_concurrency,
+                    extra_headers,
+                    stream_receive_window,
+                    udp_over_tcp_version,
+                };
+                if naive_quic {
+                    if detour.is_some() {
+                        return Err(msg(
+                            "naive outbound: quic detour unimplemented (direct UDP dial only)",
+                        ));
+                    }
+                    let cache = self.quic_cache(tag);
+                    let tls = tls.as_ref().expect("config requires tls");
+                    return quic::naive_quic_dial(
+                        &ctx,
+                        &cache,
+                        &quic::NaiveQuicParams {
+                            server: &server,
+                            server_port,
+                            congestion_control: &quic_congestion_control,
+                            session_receive_window: quic_session_receive_window,
+                            tls,
+                            domain_resolver: domain_resolver.as_ref(),
+                        },
+                        &params,
+                        target,
+                    )
+                    .await;
+                }
+                let client = {
+                    let mut clients = self.naive_clients.lock().unwrap();
+                    clients
+                        .entry(tag.to_string())
+                        .or_insert_with(|| Arc::new(naive::NaiveClient::new(params)))
+                        .clone()
+                };
+                let engine = self.clone();
+                let tls = tls.clone();
+                let target_owned = target.clone();
+                client
+                    .dial(target, move || async move {
+                        let stream = engine
+                            .connect_server(
+                                &server,
+                                server_port,
+                                detour.as_deref(),
+                                domain_resolver.as_ref(),
+                                &target_owned,
+                                depth,
+                            )
+                            .await?;
+                        let mut tls = tls.clone().expect("config requires tls");
+                        if tls.alpn.is_empty() {
+                            tls.alpn = vec!["h2".to_string()];
+                        }
+                        transport::tls::tls_wrap(stream, &tls, &server).await
+                    })
+                    .await
+            }
+            Some(OutboundKind::Snell {
+                server,
+                server_port,
+                version,
+                psk,
+                userkey,
+                reuse,
+                obfs_mode,
+                obfs_host,
+                mode,
+                detour,
+                domain_resolver,
+                ..
+            }) => {
+                let client = {
+                    let mut clients = self.snell_clients.lock().unwrap();
+                    clients
+                        .entry(tag.to_string())
+                        .or_insert_with(|| {
+                            Arc::new(snell::SnellClient::new(snell::SnellParams {
+                                version,
+                                psk: psk.clone(),
+                                userkey: userkey.clone(),
+                                reuse,
+                                obfs_mode: obfs_mode.clone(),
+                                obfs_host: obfs_host.clone(),
+                                mode: mode.clone(),
+                                quic_proxy_mode: false,
+                                server_port,
+                            }))
+                        })
+                        .clone()
+                };
+                let engine = self.clone();
+                let target_owned = target.clone();
+                client
+                    .dial(target, move || async move {
+                        engine
+                            .connect_server(
+                                &server,
+                                server_port,
+                                detour.as_deref(),
+                                domain_resolver.as_ref(),
+                                &target_owned,
+                                depth,
+                            )
+                            .await
+                    })
+                    .await
+            }
+            Some(OutboundKind::Hysteria {
+                server,
+                server_port,
+                server_ports,
+                hop_interval,
+                send_bps,
+                receive_bps,
+                obfs,
+                auth,
+                tls,
+                quic: quic_options,
+                domain_resolver,
+                ..
+            }) => {
+                let ports = expand_server_ports(&server_ports)?;
+                let cache = self.quic_cache(tag);
+                let tls = tls.as_ref().expect("config requires tls");
+                quic::hysteria1_dial(
+                    &ctx,
+                    &cache,
+                    &quic::Hysteria1Params {
+                        server: &server,
+                        server_port,
+                        server_ports: &ports,
+                        hop_interval: hop_interval
+                            .as_deref()
+                            .and_then(option::parse_duration),
+                        send_bps,
+                        receive_bps,
+                        obfs: &obfs,
+                        auth: &auth,
+                        tls,
+                        quic: &quic_options,
+                        domain_resolver: domain_resolver.as_ref(),
+                    },
+                    target,
+                )
+                .await
+            }
+            Some(OutboundKind::Cns {
+                server,
+                server_port,
+                key,
+                password,
+                flag,
+                headers,
+                detour,
+                domain_resolver,
+            }) => {
+                let stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        target,
+                        depth,
+                    )
+                    .await?;
+                cns::cns_dial(
+                    stream,
+                    &cns::CnsParams {
+                        server: server.clone(),
+                        key,
+                        password,
+                        flag,
+                        headers,
+                    },
+                    target,
+                )
+                .await
+            }
+            Some(OutboundKind::Tor {
+                executable_path, ..
+            }) => Err(msg(format!(
+                "tor outbound: embedded tor process unimplemented (official protocol/tor spawns {} via cretz/bine and dials its local socks5; run tor externally and use a socks outbound to it)",
+                if executable_path.is_empty() {
+                    "the embedded tor binary"
+                } else {
+                    &executable_path
+                }
+            ))),
+            Some(OutboundKind::Bridge { .. }) => Err(msg(
+                "only L3 traffic is supported by bridge (protocol/bridge/outbound.go; platform backend unimplemented)",
+            )),
             Some(_) => {
                 let leaf = self.resolve_group(tag, 0)?;
                 Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await
@@ -1220,48 +1453,59 @@ impl Engine {
     /// Datagram transport to a proxy server: through the detour
     /// outbound's packet connection, else a connected UDP socket
     /// to the resolved server address.
-    async fn datagram_transport(
-        self: &Arc<Self>,
-        server: &str,
+    fn datagram_transport<'a>(
+        self: &'a Arc<Self>,
+        server: &'a str,
         server_port: u16,
-        detour: Option<&str>,
-        domain_resolver: Option<&option::DomainResolver>,
-        inbound: &str,
+        detour: Option<&'a str>,
+        domain_resolver: Option<&'a option::DomainResolver>,
+        inbound: &'a str,
         depth: usize,
-    ) -> Result<adapter::DatagramTransport, CoreError> {
-        if let Some(detour) = detour {
-            let leaf = self.resolve_group_network(detour, 0, "udp")?;
-            let server_addr = UdpAddr::new(server.to_string(), server_port);
-            let conn =
-                Box::pin(self.listen_packet_leaf(&leaf, &server_addr, inbound, depth + 1)).await?;
-            return Ok(adapter::DatagramTransport::Packet(conn, server_addr));
-        }
-        let resolver = domain_resolver.or(self.options.route.default_domain_resolver.as_ref());
-        let ips = self
-            .resolve_domain(
-                server,
-                resolver.map(|r| r.server.as_str()),
-                resolver.and_then(|r| r.strategy.as_deref()),
-                inbound,
-                false,
-            )
-            .await?;
-        let mut last_err = msg("server did not resolve");
-        for ip in ips {
-            let local: std::net::SocketAddr = if ip.is_ipv6() {
-                "[::]:0".parse().unwrap()
-            } else {
-                "0.0.0.0:0".parse().unwrap()
-            };
-            match common::bind_udp(local).await {
-                Ok(socket) => match socket.connect((ip, server_port)).await {
-                    Ok(()) => return Ok(adapter::DatagramTransport::Socket(Arc::new(socket))),
-                    Err(e) => last_err = e.into(),
-                },
-                Err(e) => last_err = e.into(),
+    ) -> adapter::BoxFuture<'a, Result<adapter::DatagramTransport, CoreError>> {
+        let engine = self.clone();
+        let server = server.to_string();
+        let detour = detour.map(str::to_string);
+        let domain_resolver = domain_resolver.cloned();
+        let inbound = inbound.to_string();
+        Box::pin(async move {
+            if let Some(detour) = detour.as_deref() {
+                let leaf = engine.resolve_group_network(detour, 0, "udp")?;
+                let server_addr = UdpAddr::new(server.clone(), server_port);
+                let conn =
+                    Box::pin(engine.listen_packet_leaf(&leaf, &server_addr, &inbound, depth + 1))
+                        .await?;
+                return Ok(adapter::DatagramTransport::Packet(conn, server_addr));
             }
-        }
-        Err(last_err)
+            let resolver =
+                domain_resolver
+                    .as_ref()
+                    .or(engine.options.route.default_domain_resolver.as_ref());
+            let ips = engine
+                .resolve_domain(
+                    &server,
+                    resolver.map(|r| r.server.as_str()),
+                    resolver.and_then(|r| r.strategy.as_deref()),
+                    &inbound,
+                    false,
+                )
+                .await?;
+            let mut last_err = msg("server did not resolve");
+            for ip in ips {
+                let local: std::net::SocketAddr = if ip.is_ipv6() {
+                    "[::]:0".parse().unwrap()
+                } else {
+                    "0.0.0.0:0".parse().unwrap()
+                };
+                match common::bind_udp(local).await {
+                    Ok(socket) => match socket.connect((ip, server_port)).await {
+                        Ok(()) => return Ok(adapter::DatagramTransport::Socket(Arc::new(socket))),
+                        Err(e) => last_err = e.into(),
+                    },
+                    Err(e) => last_err = e.into(),
+                }
+            }
+            Err(last_err)
+        })
     }
 
     pub(crate) async fn listen_packet_leaf(
@@ -1835,6 +2079,315 @@ impl Engine {
             Some(OutboundKind::ShadowTls { .. }) => Err(msg(
                 "shadowtls outbound: UDP unsupported (TCP only upstream)",
             )),
+
+            Some(OutboundKind::Naive {
+                server,
+                server_port,
+                username,
+                password,
+                insecure_concurrency,
+                extra_headers,
+                stream_receive_window,
+                udp_over_tcp_enabled,
+                udp_over_tcp_version,
+                quic: naive_quic,
+                tls,
+                detour,
+                domain_resolver,
+                ..
+            }) => {
+                if !udp_over_tcp_enabled {
+                    return Err(msg(
+                        "UDP is not supported unless UDP over TCP is enabled",
+                    ));
+                }
+                if naive_quic {
+                    return Err(msg(
+                        "naive outbound: udp_over_tcp over quic unimplemented (h2 path only)",
+                    ));
+                }
+                let client = {
+                    let mut clients = self.naive_clients.lock().unwrap();
+                    clients
+                        .entry(tag.to_string())
+                        .or_insert_with(|| {
+                            Arc::new(naive::NaiveClient::new(naive::NaiveParams {
+                                username,
+                                password,
+                                insecure_concurrency,
+                                extra_headers,
+                                stream_receive_window,
+                                udp_over_tcp_version,
+                            }))
+                        })
+                        .clone()
+                };
+                let engine = self.clone();
+                let tls = tls.clone();
+                let target = Target {
+                    host: dst.host.clone(),
+                    port: dst.port,
+                    network: "udp".into(),
+                    inbound: inbound.to_string(),
+                    meta: Default::default(),
+                };
+                let conn = client
+                    .listen_packet(dst, move || async move {
+                        let stream = engine
+                            .connect_server(
+                                &server,
+                                server_port,
+                                detour.as_deref(),
+                                domain_resolver.as_ref(),
+                                &target,
+                                depth,
+                            )
+                            .await?;
+                        let mut tls = tls.clone().expect("config requires tls");
+                        if tls.alpn.is_empty() {
+                            tls.alpn = vec!["h2".to_string()];
+                        }
+                        transport::tls::tls_wrap(stream, &tls, &server).await
+                    })
+                    .await?;
+                Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Generic(
+                    conn,
+                )))
+            }
+            Some(OutboundKind::Snell {
+                server,
+                server_port,
+                version,
+                psk,
+                userkey,
+                reuse,
+                obfs_mode,
+                obfs_host,
+                mode,
+                quic_proxy_mode,
+                detour,
+                domain_resolver,
+            }) => {
+                let params = snell::SnellParams {
+                    version,
+                    psk,
+                    userkey,
+                    reuse,
+                    obfs_mode,
+                    obfs_host,
+                    mode,
+                    quic_proxy_mode,
+                    server_port,
+                };
+                // SBR protocol/snell/outbound.go ListenPacket:
+                // v5 and v6+quic_proxy_mode try QUIC-proxy first
+                // (lazy), else UDP-over-TCP records.
+                let client = {
+                    let mut clients = self.snell_clients.lock().unwrap();
+                    clients
+                        .entry(tag.to_string())
+                        .or_insert_with(|| Arc::new(snell::SnellClient::new(params.clone())))
+                        .clone()
+                };
+                // SBR protocol/snell/outbound.go ListenPacket:
+                // v5 and v6+quic_proxy_mode try QUIC-proxy first
+                // (lazy), else UDP-over-TCP records.
+                if version == 5 || (version == 6 && quic_proxy_mode) {
+                    let engine = self.clone();
+                    let server_udp = server.clone();
+                    let detour_udp = detour.clone();
+                    let resolver_udp = domain_resolver.clone();
+                    let inbound_udp = inbound.to_string();
+                    let udp_connect: snell::UdpConnectFn = Box::new(move || {
+                        Box::pin(async move {
+                            engine
+                                .datagram_transport(
+                                    &server_udp,
+                                    server_port,
+                                    detour_udp.as_deref(),
+                                    resolver_udp.as_ref(),
+                                    &inbound_udp,
+                                    depth,
+                                )
+                                .await
+                        })
+                    });
+                    let engine = self.clone();
+                    let client_tcp = client.clone();
+                    let inbound_tcp = inbound.to_string();
+                    let dst_tcp = dst.clone();
+                    let tcp_connect: snell::TcpConnectFn = Box::new(move || {
+                        Box::pin(async move {
+                            let target = Target {
+                                host: dst_tcp.host.clone(),
+                                port: dst_tcp.port,
+                                network: "udp".into(),
+                                inbound: inbound_tcp,
+                                meta: Default::default(),
+                            };
+                            client_tcp
+                                .listen_packet(move || async move {
+                                    engine
+                                        .connect_server(
+                                            &server,
+                                            server_port,
+                                            detour.as_deref(),
+                                            domain_resolver.as_ref(),
+                                            &target,
+                                            depth,
+                                        )
+                                        .await
+                                })
+                                .await
+                        })
+                    });
+                    let conn =
+                        snell::SnellQuicProxyPacket::new(params, dst.clone(), udp_connect, tcp_connect);
+                    return Ok(proto_udp::packet_conn(
+                        proto_udp::PacketConnKind::Generic(Arc::new(conn)),
+                    ));
+                }
+                let engine = self.clone();
+                let target = Target {
+                    host: dst.host.clone(),
+                    port: dst.port,
+                    network: "udp".into(),
+                    inbound: inbound.to_string(),
+                    meta: Default::default(),
+                };
+                let conn = client
+                    .listen_packet(move || async move {
+                        engine
+                            .connect_server(
+                                &server,
+                                server_port,
+                                detour.as_deref(),
+                                domain_resolver.as_ref(),
+                                &target,
+                                depth,
+                            )
+                            .await
+                    })
+                    .await?;
+                Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Generic(
+                    conn,
+                )))
+            }
+            Some(OutboundKind::Hysteria {
+                server,
+                server_port,
+                server_ports,
+                hop_interval,
+                send_bps,
+                receive_bps,
+                obfs,
+                auth,
+                tls,
+                quic: quic_options,
+                domain_resolver,
+                ..
+            }) => {
+                let ports = expand_server_ports(&server_ports)?;
+                let cache = self.quic_cache(tag);
+                let tls = tls.as_ref().expect("config requires tls");
+                let session = quic::hysteria1_listen_packet(
+                    &ctx,
+                    &cache,
+                    &quic::Hysteria1Params {
+                        server: &server,
+                        server_port,
+                        server_ports: &ports,
+                        hop_interval: hop_interval
+                            .as_deref()
+                            .and_then(option::parse_duration),
+                        send_bps,
+                        receive_bps,
+                        obfs: &obfs,
+                        auth: &auth,
+                        tls,
+                        quic: &quic_options,
+                        domain_resolver: domain_resolver.as_ref(),
+                    },
+                    dst,
+                    inbound,
+                )
+                .await?;
+                Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Quic(
+                    session,
+                )))
+            }
+            Some(OutboundKind::Cns {
+                server,
+                server_port,
+                key,
+                password,
+                flag,
+                headers,
+                detour,
+                domain_resolver,
+            }) => {
+                // SBR protocol/cns/outbound.go ListenPacket
+                // resolves the destination to an IP first.
+                let dst_ip = if dst.host.parse::<IpAddr>().is_ok() {
+                    dst.clone()
+                } else {
+                    let resolver = domain_resolver
+                        .as_ref()
+                        .or(self.options.route.default_domain_resolver.as_ref());
+                    let ips = self
+                        .resolve_domain(
+                            &dst.host,
+                            resolver.map(|r| r.server.as_str()),
+                            resolver.and_then(|r| r.strategy.as_deref()),
+                            inbound,
+                            false,
+                        )
+                        .await?;
+                    let ip = ips
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| msg("cns: destination did not resolve"))?;
+                    UdpAddr::new(ip.to_string(), dst.port)
+                };
+                let target = Target {
+                    host: dst.host.clone(),
+                    port: dst.port,
+                    network: "udp".into(),
+                    inbound: inbound.to_string(),
+                    meta: Default::default(),
+                };
+                let stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        &target,
+                        depth,
+                    )
+                    .await?;
+                let conn = cns::cns_listen_packet(
+                    stream,
+                    &cns::CnsParams {
+                        server: server.clone(),
+                        key,
+                        password,
+                        flag,
+                        headers,
+                    },
+                    &dst_ip,
+                )
+                .await?;
+                Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Generic(
+                    conn,
+                )))
+            }
+            Some(OutboundKind::Tor { .. }) => Err(msg(
+                "tor outbound: UDP unsupported (protocol/tor ListenPacket returns os.ErrInvalid)",
+            )),
+            Some(OutboundKind::Bridge { .. }) => Err(msg(
+                "only L3 traffic is supported by bridge (protocol/bridge/outbound.go; platform backend unimplemented)",
+            )),
             Some(_) => {
                 let leaf = self.resolve_group_network(tag, 0, "udp")?;
                 Box::pin(self.listen_packet_leaf(&leaf, dst, inbound, depth + 1)).await
@@ -2192,4 +2745,34 @@ impl DialContext for Engine {
             }
         })
     }
+}
+
+/// sing-quic hysteria ParsePorts: "20000-30000" ranges and
+/// single ports (option/hysteria.go server_ports).
+pub(crate) fn expand_server_ports(server_ports: &[String]) -> Result<Vec<u16>, CoreError> {
+    let mut ports = Vec::new();
+    for entry in server_ports {
+        let entry = entry.trim();
+        if let Some((start, end)) = entry.split_once('-') {
+            let start: u16 = start
+                .trim()
+                .parse()
+                .map_err(|_| msg(format!("invalid server_ports: {entry}")))?;
+            let end: u16 = end
+                .trim()
+                .parse()
+                .map_err(|_| msg(format!("invalid server_ports: {entry}")))?;
+            if end < start {
+                return Err(msg(format!("invalid server_ports range: {entry}")));
+            }
+            ports.extend(start..=end);
+        } else if !entry.is_empty() {
+            ports.push(
+                entry
+                    .parse()
+                    .map_err(|_| msg(format!("invalid server_ports: {entry}")))?,
+            );
+        }
+    }
+    Ok(ports)
 }

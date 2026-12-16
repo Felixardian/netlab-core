@@ -104,7 +104,12 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             | OutboundKind::Hysteria2 { detour, .. }
             | OutboundKind::Tuic { detour, .. }
             | OutboundKind::Ssh { detour, .. }
-            | OutboundKind::Http { detour, .. } => {
+            | OutboundKind::Http { detour, .. }
+            | OutboundKind::Naive { detour, .. }
+            | OutboundKind::Snell { detour, .. }
+            | OutboundKind::Hysteria { detour, .. }
+            | OutboundKind::Cns { detour, .. }
+            | OutboundKind::Tor { detour, .. } => {
                 if let Some(d) = detour {
                     check_ref(d, "detour", problems);
                 }
@@ -205,7 +210,7 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                     check_ref(member, "group member", problems);
                 }
             }
-            OutboundKind::Block | OutboundKind::Pass => {}
+            OutboundKind::Block | OutboundKind::Pass | OutboundKind::Bridge { .. } => {}
         }
     }
     if let Some(final_tag) = &options.route.final_outbound {
@@ -398,6 +403,21 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                 domain_resolver, ..
             }
             | OutboundKind::Tuic {
+                domain_resolver, ..
+            }
+            | OutboundKind::Naive {
+                domain_resolver, ..
+            }
+            | OutboundKind::Snell {
+                domain_resolver, ..
+            }
+            | OutboundKind::Hysteria {
+                domain_resolver, ..
+            }
+            | OutboundKind::Cns {
+                domain_resolver, ..
+            }
+            | OutboundKind::Tor {
                 domain_resolver, ..
             } => check_resolver(domain_resolver, "domain_resolver", problems),
             _ => {}

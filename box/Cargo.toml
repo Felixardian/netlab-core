@@ -38,6 +38,7 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 md-5 = { workspace = true }
 getrandom = { workspace = true }
+argon2 = { workspace = true }
 serde_json = { workspace = true }
 option = { path = "../option", package = "sing-box-option" }
 tokio = { workspace = true }

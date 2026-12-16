@@ -853,6 +853,26 @@ pub(crate) fn split_link(rest: &str) -> Result<Link, ConfigError> {
     })
 }
 
+/// split_link with a default port when the link omits it
+/// (naive 443, hysteria 0 in SBR link parsing).
+pub(crate) fn split_link_default_port(rest: &str, default_port: u16) -> Result<Link, ConfigError> {
+    match split_link(rest) {
+        Ok(link) => Ok(link),
+        Err(_) => {
+            let (before, tail) = match rest.find(['?', '#']) {
+                Some(index) => rest.split_at(index),
+                None => (rest, ""),
+            };
+            split_link(&format!(
+                "{}:{}{}",
+                before.trim_end_matches('/'),
+                default_port,
+                tail
+            ))
+        }
+    }
+}
+
 pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
     let (scheme, rest) = line
         .split_once("://")
@@ -1122,6 +1142,214 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                 network: Vec::new(),
             })
         }
+
+        // SBR provider/parser/link.go parseHysteriaLink.
+        "hysteria" => {
+            let link = split_link_default_port(rest, 0)?;
+            let rate = |name: &str, mbps_name: &str| -> u64 {
+                if let Some(value) = link.param(name) {
+                    if let Some(bps) = crate::parse_network_bytes(&Value::String(value.to_string()))
+                    {
+                        return bps;
+                    }
+                }
+                link.param(mbps_name)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(|mbps| mbps * 125_000)
+                    .unwrap_or(0)
+            };
+            if link.param("ca").is_some() || link.param("ca_str").is_some() {
+                return Err(invalid(
+                    "hysteria link: ca/ca_str unimplemented (certificate pinning not ported)",
+                ));
+            }
+            Ok(Outbound {
+                tag: link.name.clone(),
+                kind: OutboundKind::Hysteria {
+                    server: link.host.clone(),
+                    server_port: link.port,
+                    server_ports: Vec::new(),
+                    hop_interval: None,
+                    send_bps: rate("up", "up_mbps"),
+                    receive_bps: rate("down", "down_mbps"),
+                    obfs: link
+                        .param("obfs")
+                        .or_else(|| link.param("obfsParam"))
+                        .unwrap_or_default()
+                        .to_string(),
+                    auth: link.param("auth").unwrap_or_default().to_string(),
+                    tls: Some(TlsOptions {
+                        enabled: true,
+                        server_name: Some(
+                            link.param("peer")
+                                .or_else(|| link.param("sni"))
+                                .unwrap_or(&link.host)
+                                .to_string(),
+                        ),
+                        insecure: matches!(
+                            link.param("insecure")
+                                .or_else(|| link.param("skip-cert-verify")),
+                            Some("1" | "true")
+                        ),
+                        alpn: link
+                            .param("alpn")
+                            .map(|v| v.split(',').map(str::to_string).collect())
+                            .unwrap_or_default(),
+                        disable_sni: false,
+                        ..Default::default()
+                    }),
+                    quic: QuicOptions::default(),
+                    detour: None,
+                    domain_resolver: None,
+                },
+                network: Vec::new(),
+            })
+        }
+        // SBR experimental/libbox/ui_nodes_scheme.go
+        // uiNodeNaiveLink (naive+https / naive+quic).
+        "naive+https" | "naive+quic" => {
+            let link = split_link_default_port(rest, 443)?;
+            let (username, password) = link
+                .userinfo
+                .split_once(':')
+                .map(|(u, p)| (u.to_string(), p.to_string()))
+                .unwrap_or_else(|| (link.userinfo.clone(), String::new()));
+            let uot = link
+                .param("udp_over_tcp")
+                .or_else(|| link.param("udp-over-tcp"));
+            let (uot_enabled, uot_version) = match uot {
+                Some("1" | "true") => (true, 2),
+                Some("2") => (true, 2),
+                Some(other) => {
+                    return Err(invalid(format!(
+                        "naive link: unsupported udp_over_tcp: {other}"
+                    )))
+                }
+                None => (false, 0),
+            };
+            Ok(Outbound {
+                tag: link.name.clone(),
+                kind: OutboundKind::Naive {
+                    server: link.host.clone(),
+                    server_port: link.port,
+                    username,
+                    password,
+                    insecure_concurrency: link
+                        .param("insecure-concurrency")
+                        .or_else(|| link.param("insecure_concurrency"))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                    extra_headers: Vec::new(),
+                    stream_receive_window: None,
+                    udp_over_tcp_enabled: uot_enabled,
+                    udp_over_tcp_version: uot_version,
+                    quic: scheme == "naive+quic",
+                    quic_congestion_control: if scheme == "naive+quic" {
+                        link.param("congestion_control")
+                            .unwrap_or_default()
+                            .to_lowercase()
+                    } else {
+                        String::new()
+                    },
+                    quic_session_receive_window: None,
+                    tls: Some(TlsOptions {
+                        enabled: true,
+                        server_name: link.param("sni").map(str::to_string),
+                        insecure: false,
+                        alpn: Vec::new(),
+                        disable_sni: false,
+                        ..Default::default()
+                    }),
+                    detour: None,
+                    domain_resolver: None,
+                },
+                network: Vec::new(),
+            })
+        }
         other => Err(invalid(format!("unsupported scheme: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::parse_link;
+    use crate::OutboundKind;
+
+    #[test]
+    fn hysteria_link() {
+        // SBR provider/parser/link.go parseHysteriaLink.
+        let node = parse_link(
+            "hysteria://example.com:443?auth=secret&peer=sni.example.com&up_mbps=100&down=50%20Mbps&obfs=xplus&insecure=1#hy1-node",
+        )
+        .unwrap();
+        assert_eq!(node.tag, "hy1-node");
+        match node.kind {
+            OutboundKind::Hysteria {
+                server,
+                server_port,
+                send_bps,
+                receive_bps,
+                obfs,
+                auth,
+                tls,
+                ..
+            } => {
+                assert_eq!(server, "example.com");
+                assert_eq!(server_port, 443);
+                assert_eq!(send_bps, 100 * 125_000);
+                assert_eq!(receive_bps, 50 * 125_000);
+                assert_eq!(obfs, "xplus");
+                assert_eq!(auth, "secret");
+                let tls = tls.unwrap();
+                assert!(tls.enabled && tls.insecure);
+                assert_eq!(tls.server_name.as_deref(), Some("sni.example.com"));
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn naive_links() {
+        // SBR experimental/libbox/ui_nodes_scheme.go uiNodeNaiveLink.
+        let node =
+            parse_link("naive+https://user:pass@example.com?insecure-concurrency=4#naive-node")
+                .unwrap();
+        assert_eq!(node.tag, "naive-node");
+        match node.kind {
+            OutboundKind::Naive {
+                server_port,
+                username,
+                password,
+                insecure_concurrency,
+                quic,
+                ..
+            } => {
+                assert_eq!(server_port, 443);
+                assert_eq!(username, "user");
+                assert_eq!(password, "pass");
+                assert_eq!(insecure_concurrency, 4);
+                assert!(!quic);
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+        let node = parse_link(
+            "naive+quic://user:pass@example.com:8443?congestion_control=BBR&sni=sni.example.com",
+        )
+        .unwrap();
+        match node.kind {
+            OutboundKind::Naive {
+                server_port,
+                quic,
+                quic_congestion_control,
+                tls,
+                ..
+            } => {
+                assert_eq!(server_port, 8443);
+                assert!(quic);
+                assert_eq!(quic_congestion_control, "bbr");
+                assert_eq!(tls.unwrap().server_name.as_deref(), Some("sni.example.com"));
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
     }
 }

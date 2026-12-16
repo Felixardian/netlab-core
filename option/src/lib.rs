@@ -602,6 +602,59 @@ pub(crate) fn parse_memory_bytes(v: &Value) -> Option<u64> {
     num.parse::<f64>().ok().map(|n| (n * mult as f64) as u64)
 }
 
+/// option/udp_over_tcp.go UDPOverTCPOptions: bool or
+/// {enabled, version} (version enum 1,2; 0 = default uot.Version=2).
+pub(crate) fn parse_udp_over_tcp(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<(bool, i64), ConfigError> {
+    match obj.get("udp_over_tcp") {
+        None => Ok((false, 0)),
+        Some(Value::Bool(enabled)) => Ok((*enabled, 0)),
+        Some(v) => {
+            let map = obj_of(v, "udp_over_tcp")?;
+            check_keys(map, &["enabled", "version"], "udp_over_tcp")?;
+            let version = map.get("version").and_then(Value::as_i64).unwrap_or(0);
+            if ![0, 1, 2].contains(&version) {
+                return Err(invalid(format!(
+                    "{what}: unknown udp_over_tcp version: {version}"
+                )));
+            }
+            Ok((get_bool(map, "enabled"), version))
+        }
+    }
+}
+
+/// sing byteformats.NetworkBytesCompat (option/hysteria.go up/down):
+/// plain number is bytes/s; strings carry a bit/byte rate suffix
+/// ("100 Mbps", "1 Gbps", "500 KBps", ...). Returns bytes/s.
+pub(crate) fn parse_network_bytes(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let s = v.as_str()?.trim();
+    // Longest suffix first; bit rates divide by 8.
+    const SUFFIXES: &[(&str, f64)] = &[
+        ("Gbps", 125_000_000.0),
+        ("Mbps", 125_000.0),
+        ("Kbps", 125.0),
+        ("gbps", 125_000_000.0),
+        ("mbps", 125_000.0),
+        ("kbps", 125.0),
+        ("GBps", 1_000_000_000.0),
+        ("MBps", 1_000_000.0),
+        ("KBps", 1_000.0),
+        ("bps", 0.125),
+        ("Bps", 1.0),
+    ];
+    for (suffix, mult) in SUFFIXES {
+        if let Some(num) = s.strip_suffix(suffix) {
+            return num.trim().parse::<f64>().ok().map(|n| (n * mult) as u64);
+        }
+    }
+    s.parse::<f64>().ok().map(|n| n as u64)
+}
+
 pub(crate) fn parse_quic(obj: &Map<String, Value>, what: &str) -> Result<QuicOptions, ConfigError> {
     for field in ["idle_timeout", "keep_alive_period"] {
         if let Some(v) = get_str(obj, field) {
@@ -1381,10 +1434,13 @@ mod tests {
 
     #[test]
     fn strict_and_unimplemented_reported() {
-        let err = parse(r#"{"outbounds":[{"type":"tor","tag":"a"}],"bogus":1}"#)
+        let err = parse(r#"{"outbounds":[{"type":"nosuchtype","tag":"a"}],"bogus":1}"#)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("unimplemented outbound type: tor"), "{err}");
+        assert!(
+            err.contains("unimplemented outbound type: nosuchtype"),
+            "{err}"
+        );
         assert!(err.contains("unknown top-level field: bogus"), "{err}");
     }
 

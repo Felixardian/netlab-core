@@ -106,6 +106,12 @@ fn outbound_type_name(kind: &OutboundKind) -> &'static str {
         OutboundKind::Tuic { .. } => "tuic",
         OutboundKind::Ssh { .. } => "ssh",
         OutboundKind::Http { .. } => "http",
+        OutboundKind::Naive { .. } => "naive",
+        OutboundKind::Snell { .. } => "snell",
+        OutboundKind::Hysteria { .. } => "hysteria",
+        OutboundKind::Cns { .. } => "cns",
+        OutboundKind::Tor { .. } => "tor",
+        OutboundKind::Bridge { .. } => "bridge",
     }
 }
 
