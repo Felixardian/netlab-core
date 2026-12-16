@@ -20,8 +20,8 @@ jobs:
           key: cargo-ubuntu-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-ubuntu-
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -j2 -- -D warnings
+      - run: cargo test --workspace -j2
       - name: Real UDP DNS test
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
