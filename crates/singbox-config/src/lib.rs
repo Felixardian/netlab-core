@@ -19,8 +19,9 @@
 //! - DNS rules: `option/rule_dns.go` (`RawDefaultDNSRule`,
 //!   `RawLogicalDNSRule`); DNS actions: `option/rule_action.go`
 //!   (`DNSRouteActionOptions`, `DNSRouteActionPredefined`).
-//! - Shadowsocks/VLESS/Trojan outbound fields: `option/shadowsocks.go`,
-//!   `option/vless.go` (plus SBR `encryption` extension), `option/trojan.go`.
+//! - Shadowsocks/VLESS/Trojan/VMess outbound fields:
+//!   `option/shadowsocks.go`, `option/vless.go` (plus SBR `encryption`
+//!   extension), `option/trojan.go`, `option/vmess.go`.
 //! - Outbound TLS fields: `option/tls.go` (`OutboundTLSOptions`);
 //!   transport fields: `option/v2ray_transport.go`; multiplex:
 //!   `option/multiplex.go`.
@@ -269,6 +270,19 @@ pub enum OutboundKind {
         flow: Option<String>,
         /// SBR/reF1nd extension (not in official sing-box).
         encryption: Option<String>,
+        tls: Option<TlsOptions>,
+        transport: Option<Transport>,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    Vmess {
+        server: String,
+        server_port: u16,
+        uuid: String,
+        security: String,
+        alter_id: i64,
+        global_padding: bool,
+        authenticated_length: bool,
         tls: Option<TlsOptions>,
         transport: Option<Transport>,
         detour: Option<String>,
@@ -652,6 +666,77 @@ fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
                 uuid: get_str(obj, "uuid").ok_or_else(|| invalid("vless outbound missing uuid"))?,
                 flow: flow.filter(|f| !f.is_empty()),
                 encryption: None,
+                tls,
+                transport,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "vmess" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "uuid",
+                "security",
+                "alter_id",
+                "global_padding",
+                "authenticated_length",
+                "network",
+                "tls",
+                "packet_encoding",
+                "multiplex",
+                "transport",
+            ];
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "vmess outbound")?;
+            collect_unimpl(obj, "vmess outbound", &[])?;
+            // option/vmess.go security enum; sing-vmess client.go NewClient
+            // rejects anything else ("unsupported security type").
+            let security = get_str(obj, "security").unwrap_or_default();
+            if ![
+                "",
+                "auto",
+                "none",
+                "zero",
+                "aes-128-cfb",
+                "aes-128-gcm",
+                "chacha20-poly1305",
+            ]
+            .contains(&security.as_str())
+            {
+                return Err(invalid(format!(
+                    "vmess: unsupported security type {security}"
+                )));
+            }
+            // protocol/vmess/outbound.go packet_encoding switch; the UDP
+            // data plane is not ported yet, so non-empty is unimplemented.
+            match get_str(obj, "packet_encoding").as_deref() {
+                None | Some("") => {}
+                Some("packetaddr" | "xudp") => {
+                    return Err(invalid(
+                        "vmess outbound: packet_encoding unimplemented (no UDP data plane)",
+                    ))
+                }
+                Some(pe) => return Err(invalid(format!("unknown packet encoding: {pe}"))),
+            }
+            let alter_id = obj.get("alter_id").and_then(Value::as_i64).unwrap_or(0);
+            if alter_id < 0 {
+                return Err(invalid("vmess outbound: alter_id must not be negative"));
+            }
+            let (server, server_port) = server_of(obj, "vmess outbound")?;
+            let (tls, transport) = parse_tls_transport(obj, "vmess outbound")?;
+            OutboundKind::Vmess {
+                server,
+                server_port,
+                uuid: get_str(obj, "uuid").ok_or_else(|| invalid("vmess outbound missing uuid"))?,
+                security,
+                alter_id,
+                global_padding: get_bool(obj, "global_padding"),
+                authenticated_length: get_bool(obj, "authenticated_length"),
                 tls,
                 transport,
                 detour: get_str(obj, "detour"),
@@ -1550,6 +1635,7 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
             | OutboundKind::Socks { detour, .. }
             | OutboundKind::Shadowsocks { detour, .. }
             | OutboundKind::Vless { detour, .. }
+            | OutboundKind::Vmess { detour, .. }
             | OutboundKind::Trojan { detour, .. } => {
                 if let Some(d) = detour {
                     check_ref(d, "detour", problems);
@@ -1706,6 +1792,9 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
             | OutboundKind::Vless {
                 domain_resolver, ..
             }
+            | OutboundKind::Vmess {
+                domain_resolver, ..
+            }
             | OutboundKind::Trojan {
                 domain_resolver, ..
             } => check_resolver(domain_resolver, "domain_resolver", problems),
@@ -1739,10 +1828,13 @@ mod tests {
 
     #[test]
     fn strict_and_unimplemented_reported() {
-        let err = parse(r#"{"outbounds":[{"type":"vmess","tag":"a"}],"bogus":1}"#)
+        let err = parse(r#"{"outbounds":[{"type":"hysteria2","tag":"a"}],"bogus":1}"#)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("unimplemented outbound type: vmess"), "{err}");
+        assert!(
+            err.contains("unimplemented outbound type: hysteria2"),
+            "{err}"
+        );
         assert!(err.contains("unknown top-level field: bogus"), "{err}");
     }
 

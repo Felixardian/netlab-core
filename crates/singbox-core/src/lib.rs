@@ -16,6 +16,7 @@
 
 pub mod dns;
 pub mod protocol;
+pub mod vmess;
 
 use singbox_config::{parse_cidr, InboundKind, Options, OutboundKind, Rule, RuleAction};
 use std::collections::HashMap;
@@ -311,6 +312,47 @@ impl Engine {
                     protocol::wrap_tls_transport(stream, tls.as_ref(), transport.as_ref(), &server)
                         .await?;
                 protocol::vless_dial(stream, &uuid, flow.as_deref(), target).await
+            }
+            Some(OutboundKind::Vmess {
+                server,
+                server_port,
+                uuid,
+                security,
+                alter_id,
+                global_padding,
+                authenticated_length,
+                tls,
+                transport,
+                detour,
+                domain_resolver,
+            }) => {
+                let stream = self
+                    .connect_server(
+                        &server,
+                        server_port,
+                        detour.as_deref(),
+                        domain_resolver.as_ref(),
+                        target,
+                        depth,
+                    )
+                    .await?;
+                let tls_enabled = tls.as_ref().is_some_and(|t| t.enabled);
+                let stream =
+                    protocol::wrap_tls_transport(stream, tls.as_ref(), transport.as_ref(), &server)
+                        .await?;
+                vmess::vmess_dial(
+                    stream,
+                    &vmess::VmessParams {
+                        uuid,
+                        security,
+                        alter_id,
+                        global_padding,
+                        authenticated_length,
+                        tls_enabled,
+                    },
+                    target,
+                )
+                .await
             }
             Some(OutboundKind::Trojan {
                 server,

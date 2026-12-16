@@ -17,11 +17,17 @@
 //! - ws transport: `transport/v2raywebsocket` (HTTP upgrade, binary
 //!   frames; path default "/").
 //!
-//! Deviations (explicit): shadowsocks 2022-blake3 and stream-cipher
-//! methods, plugin, multiplex, udp_over_tcp, vless vision padding data
-//! plane (header addon only), utls/reality/ech, ws early data, and
-//! non-ws transports are unimplemented and error out (config layer or
-//! dial time), never silently faked.
+//! Shadowsocks 2022: sagernet/sing-shadowsocks `shadowaead_2022`
+//! (protocol.go: base64 PSK list, blake3 session/identity subkeys,
+//! extended identity headers, fixed+variable request header, response
+//! header validation) over `shadowaead` chunk framing.
+//!
+//! Deviations (explicit): shadowsocks stream-cipher methods, plugin,
+//! multiplex, udp_over_tcp, vless vision padding data plane (header
+//! addon only), utls/reality/ech, ws early data, and non-ws transports
+//! are unimplemented and error out (config layer or dial time), never
+//! silently faked. SS2022 app-data chunk size is 0x3FFF (official
+//! writer allows up to MaxPacketSize); wire format identical.
 
 use crate::{msg, BoxStream, CoreError, Target};
 use aes_gcm::aead::{Aead, KeyInit};
@@ -329,7 +335,7 @@ pub async fn vless_dial(
     target: &Target,
 ) -> Result<BoxStream, CoreError> {
     let mut header = vec![0u8]; // version
-    header.extend_from_slice(&parse_uuid(uuid));
+    header.extend_from_slice(&parse_uuid_pub(uuid));
     if let Some(flow) = flow {
         // addons protobuf: field 1 (flow), wire type 2.
         let mut addons = vec![(1 << 3) | 2, flow.len() as u8];
@@ -342,12 +348,12 @@ pub async fn vless_dial(
     header.push(0x01); // CommandTCP (sing-vmess protocol.go)
                        // vmess AddressSerializer: port first, then address.
     header.extend_from_slice(&target.port.to_be_bytes());
-    header.extend_from_slice(&vmess_addr(&target.host));
+    header.extend_from_slice(&vmess_addr_pub(&target.host));
     stream.write_all(&header).await?;
     Ok(stream)
 }
 
-fn vmess_addr(host: &str) -> Vec<u8> {
+pub fn vmess_addr_pub(host: &str) -> Vec<u8> {
     // sing-vmess AddressSerializer types: 1=ipv4, 2=domain, 3=ipv6.
     let mut out = Vec::new();
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
@@ -364,7 +370,7 @@ fn vmess_addr(host: &str) -> Vec<u8> {
     out
 }
 
-fn parse_uuid(s: &str) -> [u8; 16] {
+pub fn parse_uuid_pub(s: &str) -> [u8; 16] {
     let hex: String = s.chars().filter(|c| *c != '-').collect();
     if hex.len() == 32 {
         let mut out = [0u8; 16];
@@ -510,9 +516,12 @@ pub async fn shadowsocks_dial(
         stream.write_all(&addr).await?;
         return Ok(stream);
     }
+    if method.starts_with("2022-blake3-") {
+        return shadowsocks2022_dial(stream, method, password, target).await;
+    }
     let Some(key_len) = ss_key_len(method) else {
         return Err(msg(format!(
-            "shadowsocks method {method} unimplemented (AEAD classic + none only; 2022-blake3/stream ciphers pending)"
+            "shadowsocks method {method} unimplemented (AEAD classic + 2022-blake3 + none only; stream ciphers pending)"
         )));
     };
     let master = evp_bytes_to_key(password, key_len);
@@ -598,4 +607,235 @@ pub async fn shadowsocks_dial(
 
 pub fn is_ip(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok()
+}
+
+// ---- Shadowsocks 2022 (shadowaead_2022) ----
+
+fn base64_decode_std(s: &str) -> Result<Vec<u8>, CoreError> {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(msg("shadowsocks 2022: decode key: bad base64 length"));
+    }
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u32; 4];
+        let mut pad = 0;
+        for (i, c) in chunk.iter().enumerate() {
+            if *c == b'=' {
+                pad += 1;
+            } else if pad > 0 {
+                return Err(msg("shadowsocks 2022: decode key: bad base64"));
+            } else {
+                vals[i] = T
+                    .iter()
+                    .position(|t| t == c)
+                    .ok_or_else(|| msg("shadowsocks 2022: decode key: bad base64"))?
+                    as u32;
+            }
+        }
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn blake3_derive(context: &str, material: &[u8], out_len: usize) -> Vec<u8> {
+    let mut hasher = blake3::Hasher::new_derive_key(context);
+    hasher.update(material);
+    let mut out = vec![0u8; out_len];
+    hasher.finalize_xof().fill(&mut out);
+    out
+}
+
+fn ss2022_cipher(method: &str, key: &[u8]) -> Cipher {
+    match method {
+        "2022-blake3-aes-128-gcm" => Cipher::Aes128(aes_gcm::Aes128Gcm::new(key.into())),
+        "2022-blake3-aes-256-gcm" => Cipher::Aes256(aes_gcm::Aes256Gcm::new(key.into())),
+        _ => Cipher::ChaCha(chacha20poly1305::ChaCha20Poly1305::new(key.into())),
+    }
+}
+
+fn aes_block_encrypt(key: &[u8], block: &mut [u8; 16]) {
+    use aes::cipher::{BlockEncrypt, KeyInit as _};
+    match key.len() {
+        16 => aes::Aes128::new(key.into()).encrypt_block(block.into()),
+        _ => aes::Aes256::new(key.into()).encrypt_block(block.into()),
+    }
+}
+
+fn ss_chunk_encrypt(cipher: &Cipher, counter: &mut u64, data: &[u8]) -> Vec<u8> {
+    let mut out = cipher.encrypt(&nonce(*counter, 12), &(data.len() as u16).to_be_bytes());
+    *counter += 1;
+    out.extend_from_slice(&cipher.encrypt(&nonce(*counter, 12), data));
+    *counter += 1;
+    out
+}
+
+async fn ss_chunk_decrypt(
+    rd: &mut tokio::io::ReadHalf<BoxStream>,
+    cipher: &Cipher,
+    counter: &mut u64,
+) -> Result<Vec<u8>, CoreError> {
+    let mut len_ct = [0u8; 18];
+    rd.read_exact(&mut len_ct).await?;
+    let len_pt = cipher.decrypt(&nonce(*counter, 12), &len_ct)?;
+    *counter += 1;
+    let len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+    let mut body_ct = vec![0u8; len + 16];
+    rd.read_exact(&mut body_ct).await?;
+    let body = cipher.decrypt(&nonce(*counter, 12), &body_ct)?;
+    *counter += 1;
+    Ok(body)
+}
+
+async fn shadowsocks2022_dial(
+    mut stream: BoxStream,
+    method: &str,
+    password: &str,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    // NewWithPassword / New (shadowaead_2022/protocol.go).
+    if password.is_empty() {
+        return Err(msg("shadowsocks 2022: missing psk"));
+    }
+    let key_len = if method == "2022-blake3-aes-128-gcm" {
+        16
+    } else {
+        32
+    };
+    let mut psk_list: Vec<Vec<u8>> = Vec::new();
+    for part in password.split(':') {
+        psk_list.push(base64_decode_std(part)?);
+    }
+    if method == "2022-blake3-chacha20-poly1305" && psk_list.len() > 1 {
+        return Err(msg(
+            "shadowsocks 2022: chacha20-poly1305 does not support multiple psks",
+        ));
+    }
+    for psk in psk_list.iter_mut() {
+        if psk.len() < key_len {
+            return Err(msg("shadowsocks 2022: bad key (psk too short)"));
+        } else if psk.len() > key_len {
+            use sha2::Digest;
+            *psk = sha2::Sha256::digest(&*psk)[..key_len].to_vec();
+        }
+    }
+    // pskHash[i] for i>=1: blake3(psk)[:16].
+    let psk_hash: Vec<[u8; 16]> = psk_list[1..]
+        .iter()
+        .map(|psk| blake3::hash(psk).as_bytes()[..16].try_into().unwrap())
+        .collect();
+
+    let salt = random_bytes(key_len);
+    let last_psk = psk_list.last().unwrap().clone();
+    let session_key = move |salt: &[u8]| {
+        let mut material = last_psk.clone();
+        material.extend_from_slice(salt);
+        blake3_derive("shadowsocks 2022 session subkey", &material, key_len)
+    };
+    let enc = ss2022_cipher(method, &session_key(&salt));
+
+    // writeRequest: salt + identity headers + fixed chunk + variable chunk.
+    let mut request = salt.clone();
+    if psk_list.len() > 1 {
+        for (i, psk) in psk_list.iter().enumerate() {
+            let mut material = vec![0u8; key_len * 2];
+            material[..key_len].copy_from_slice(psk);
+            material[key_len..].copy_from_slice(&salt);
+            let identity_subkey =
+                blake3_derive("shadowsocks 2022 identity subkey", &material, key_len);
+            let mut header = psk_hash[i];
+            aes_block_encrypt(&identity_subkey, &mut header);
+            request.extend_from_slice(&header);
+            if i == psk_list.len() - 2 {
+                break;
+            }
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Padding: payload empty at dial, official picks 1..=900.
+    let padding_len = 1 + (u16::from_be_bytes(random_bytes(2).try_into().unwrap()) % 900) as usize;
+    let addr = socksaddr(&target.host, target.port);
+    let variable_len = addr.len() + 2 + padding_len;
+    let mut fixed = vec![0u8]; // HeaderTypeClient
+    fixed.extend_from_slice(&now.to_be_bytes());
+    fixed.extend_from_slice(&(variable_len as u16).to_be_bytes());
+    let mut variable = addr;
+    variable.extend_from_slice(&(padding_len as u16).to_be_bytes());
+    variable.resize(variable.len() + padding_len, 0);
+    let mut counter = 0u64;
+    request.extend_from_slice(&ss_chunk_encrypt(&enc, &mut counter, &fixed));
+    request.extend_from_slice(&ss_chunk_encrypt(&enc, &mut counter, &variable));
+    stream.write_all(&request).await?;
+
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 0x3FFF];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let frame = ss_chunk_encrypt(&enc, &mut counter, &buf[..n]);
+                    if wr.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    let method_owned = method.to_string();
+    tokio::spawn(async move {
+        // readResponse validation.
+        let mut resp_salt = vec![0u8; key_len];
+        if rd.read_exact(&mut resp_salt).await.is_err() {
+            return;
+        }
+        let dec = ss2022_cipher(&method_owned, &session_key(&resp_salt));
+        let mut rcounter = 0u64;
+        let Ok(fixed) = ss_chunk_decrypt(&mut rd, &dec, &mut rcounter).await else {
+            return;
+        };
+        if fixed.len() != 1 + 8 + key_len + 2 || fixed[0] != 1 {
+            return; // bad header type
+        }
+        let epoch = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if now.abs_diff(epoch) > 30 {
+            return; // bad timestamp
+        }
+        if fixed[9..9 + key_len] != salt[..] {
+            return; // bad request salt
+        }
+        let var_len =
+            u16::from_be_bytes(fixed[9 + key_len..11 + key_len].try_into().unwrap()) as usize;
+        let Ok(variable) = ss_chunk_decrypt(&mut rd, &dec, &mut rcounter).await else {
+            return;
+        };
+        if variable.len() != var_len {
+            return;
+        }
+        while let Ok(body) = ss_chunk_decrypt(&mut rd, &dec, &mut rcounter).await {
+            if app_wr.write_all(&body).await.is_err() {
+                break;
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    Ok(Box::pin(app))
 }
