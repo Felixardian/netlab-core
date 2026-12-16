@@ -46,3 +46,8 @@ rcgen = { version = "0.13", default-features = false, features = ["pem", "ring",
 boa_engine = { version = "0.22", default-features = false }
 crypto_box = "0.9"
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
+jaq-core = "3"
+jaq-std = "3"
+jaq-json = { version = "2", features = ["sync"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always", "tz-fat"] }

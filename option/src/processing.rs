@@ -633,16 +633,22 @@ fn parse_resources(
                 "" | "text" | "base64" | "tiny-gif" | "file" => {}
                 _ => {
                     return Err(invalid(format!(
-                        "resource {name:?}: embedded data_type must be text, base64 or tiny-gif"
+                        "resource {name:?}: data_type must be text, base64, tiny-gif or file"
                     )))
                 }
+            }
+            let update_interval = get_i64(entry, "update_interval");
+            if update_interval < 0 {
+                return Err(invalid(format!(
+                    "resource {name:?}: update_interval must not be negative"
+                )));
             }
             out.insert(
                 name.clone(),
                 RewriteResource {
                     data_type,
                     data: get_str(entry, "data").unwrap_or_default(),
-                    update_interval: get_i64(entry, "update_interval"),
+                    update_interval,
                 },
             );
         }
@@ -886,6 +892,11 @@ pub(crate) fn parse_rewrite(v: &Value) -> Result<RewriteOptions, ConfigError> {
             resource: get_str(item, "resource").unwrap_or_default(),
             update_interval: get_i64(item, "update_interval"),
         };
+        if rule.update_interval < 0 {
+            return Err(invalid(format!(
+                "{label}: update_interval must not be negative"
+            )));
+        }
         let status = if rule.status == 0 { 200 } else { rule.status };
         if !(200..=999).contains(&status) {
             return Err(invalid(format!(
@@ -909,7 +920,7 @@ pub(crate) fn parse_rewrite(v: &Value) -> Result<RewriteOptions, ConfigError> {
                 "" | "text" | "base64" | "tiny-gif" | "file" => {}
                 _ => {
                     return Err(invalid(format!(
-                        "{label}: embedded data_type must be text, base64 or tiny-gif"
+                        "{label}: data_type must be text, base64, tiny-gif or file"
                     )))
                 }
             }
@@ -1161,6 +1172,11 @@ fn parse_task_fields(
             "{label}: unknown script resource {resource:?}"
         )));
     }
+    if get_i64(item, "script_update_interval") < 0 {
+        return Err(invalid(format!(
+            "{label}: script_update_interval must not be negative"
+        )));
+    }
     let storage_namespace = get_str(item, "storage_namespace").unwrap_or_default();
     if !storage_namespace.is_empty()
         && !storage_namespace
@@ -1322,7 +1338,14 @@ pub(crate) fn parse_scripts(v: &Value) -> Result<ScriptsOptions, ConfigError> {
             direction,
             pattern: get_str(item, "pattern").unwrap_or_default(),
             binary_body: get_bool(item, "binary_body"),
-            max_body_bytes: body_limit(get_i64(item, "max_body_bytes"), &label)?,
+            max_body_bytes: body_limit(
+                if get_i64(item, "max_body_bytes") == 0 {
+                    out.max_body_bytes
+                } else {
+                    get_i64(item, "max_body_bytes")
+                },
+                &label,
+            )?,
         });
     }
     for (i, item) in rule_items(obj, "cron", what)?.into_iter().enumerate() {
