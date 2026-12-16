@@ -54,6 +54,9 @@ jobs:
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: cargo test -p sing-box-box --test protocol7 -- --ignored
+      # Runner disk fills with the full test target dir; the JNI
+      # check rebuilds only ffi deps after a clean.
+      - run: cargo clean
       - name: JNI layer type-check (host, no NDK)
         env:
           RUSTFLAGS: "--cfg sbffi_jni_check"
