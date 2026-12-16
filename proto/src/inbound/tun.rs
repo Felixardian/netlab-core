@@ -411,19 +411,16 @@ async fn bridge_flow(
             let engine2 = engine.clone();
             let target2 = target.clone();
             tokio::spawn(async move {
-                match engine2
+                if let Ok(Some((mut stream, prefix))) = engine2
                     .handle_tcp(Box::pin(server_side), &target2, Vec::new())
                     .await
                 {
-                    Ok(Some((mut stream, prefix))) => {
-                        if let Ok(mut upstream) = engine2.dial(&target2).await {
-                            if !prefix.is_empty() {
-                                let _ = upstream.write_all(&prefix).await;
-                            }
-                            let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                    if let Ok(mut upstream) = engine2.dial(&target2).await {
+                        if !prefix.is_empty() {
+                            let _ = upstream.write_all(&prefix).await;
                         }
+                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
                     }
-                    _ => {}
                 }
             });
             Box::pin(client_side)
