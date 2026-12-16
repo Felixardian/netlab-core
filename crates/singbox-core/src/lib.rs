@@ -27,6 +27,7 @@ pub mod tun;
 pub mod udp;
 pub mod urltest;
 pub mod vmess;
+pub mod wireguard;
 
 use singbox_config::{parse_cidr, InboundKind, Options, OutboundKind, Rule, RuleAction};
 use std::collections::{HashMap, HashSet};
@@ -77,6 +78,7 @@ pub struct Engine {
     pub(crate) providers_started: std::sync::atomic::AtomicBool,
     pub(crate) provider_load_error: Mutex<Option<String>>,
     pub(crate) udp_sessions: Arc<udp::UdpSessions>,
+    pub(crate) wg_clients: tokio::sync::Mutex<HashMap<String, Arc<wireguard::WgEndpoint>>>,
 }
 
 pub enum RouteDecision {
@@ -103,6 +105,7 @@ impl Engine {
             providers_started: std::sync::atomic::AtomicBool::new(false),
             provider_load_error: Mutex::new(None),
             udp_sessions: Arc::new(udp::UdpSessions::new()),
+            wg_clients: tokio::sync::Mutex::new(HashMap::new()),
         });
         // Inline providers hold their nodes from construction
         // (provider/local/lcoal.go NewProviderInline UpdateNodes).
@@ -139,6 +142,9 @@ impl Engine {
     ) -> Result<String, CoreError> {
         if depth > 16 {
             return Err(msg("outbound group nesting too deep (cycle?)"));
+        }
+        if self.is_endpoint(tag) {
+            return Ok(tag.to_string());
         }
         let kind = self
             .kind_clone(tag)
@@ -199,6 +205,7 @@ impl Engine {
             .final_outbound
             .clone()
             .or_else(|| self.options.outbounds.first().map(|o| o.tag.clone()))
+            .or_else(|| self.options.endpoints.first().map(|e| e.tag.clone()))
             .ok_or_else(|| msg("no outbound available"))?;
         Ok(RouteDecision::Outbound(self.resolve_group_network(
             &final_tag,
@@ -240,6 +247,10 @@ impl Engine {
     /// Whether a group member supports a network (urltest
     /// Select(network) member filter; adapter Network lists).
     pub(crate) fn member_supports_network(&self, tag: &str, network: &str) -> bool {
+        if let Some(wg) = self.endpoint_options(tag) {
+            // protocol/wireguard/endpoint.go: tcp/udp/icmp adapter.
+            return wg.network.is_empty() || wg.network.iter().any(|n| n == network);
+        }
         let restriction = self.outbound_network(tag);
         if !restriction.is_empty() {
             return restriction.iter().any(|n| n == network);
@@ -309,6 +320,10 @@ impl Engine {
             )
         ) {
             self.check_network(tag, "tcp")?;
+        }
+        if self.is_endpoint(tag) {
+            self.check_network(tag, "tcp")?;
+            return self.dial_endpoint(tag, target).await;
         }
         match self.kind_clone(tag) {
             Some(OutboundKind::Direct {
@@ -939,6 +954,10 @@ impl Engine {
         ) {
             self.check_network(tag, "udp")?;
         }
+        if self.is_endpoint(tag) {
+            self.check_network(tag, "udp")?;
+            return self.listen_packet_endpoint(tag).await;
+        }
         match self.kind_clone(tag) {
             Some(OutboundKind::Direct {
                 detour,
@@ -1456,6 +1475,7 @@ impl Engine {
         self: &Arc<Self>,
     ) -> Result<HashMap<String, SocketAddr>, CoreError> {
         self.start_providers().await?;
+        self.start_endpoints().await?;
         self.urltest_touch();
         let tun_tags: Vec<&str> = self
             .options

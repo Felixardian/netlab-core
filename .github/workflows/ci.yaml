@@ -38,3 +38,7 @@ jobs:
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: cargo test -p singbox-core --test protocol5 -- --ignored
+      - name: Real UDP wireguard endpoint test
+        env:
+          SINGBOX_RUST_UDP_TESTS: "1"
+        run: cargo test -p singbox-core --test wireguard -- --ignored

@@ -419,15 +419,15 @@ impl Engine {
 
 // ---- packet parsing (pre-stack classification) ----
 
-struct ParsedPacket {
-    src: IpAddr,
-    dst: IpAddr,
-    protocol: u8,
-    payload_offset: usize,
-    fragmented: bool,
+pub(crate) struct ParsedPacket {
+    pub(crate) src: IpAddr,
+    pub(crate) dst: IpAddr,
+    pub(crate) protocol: u8,
+    pub(crate) payload_offset: usize,
+    pub(crate) fragmented: bool,
 }
 
-fn parse_ip(packet: &[u8]) -> Option<ParsedPacket> {
+pub(crate) fn parse_ip(packet: &[u8]) -> Option<ParsedPacket> {
     match packet.first()? >> 4 {
         4 => {
             if packet.len() < 20 {
@@ -479,14 +479,14 @@ const PROTO_ICMPV6: u8 = 58;
 
 // ---- smoltcp device over queues ----
 
-struct QueueDevice {
-    rx: VecDeque<Vec<u8>>,
-    tx: VecDeque<Vec<u8>>,
-    mtu: usize,
+pub(crate) struct QueueDevice {
+    pub(crate) rx: VecDeque<Vec<u8>>,
+    pub(crate) tx: VecDeque<Vec<u8>>,
+    pub(crate) mtu: usize,
 }
 
-struct QueueRxToken(Vec<u8>);
-struct QueueTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+pub(crate) struct QueueRxToken(Vec<u8>);
+pub(crate) struct QueueTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
 
 impl RxToken for QueueRxToken {
     fn consume<R, F>(self, f: F) -> R
