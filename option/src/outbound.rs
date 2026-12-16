@@ -41,6 +41,10 @@ pub enum OutboundKind {
         tolerance: Option<u16>,
         idle_timeout: Option<String>,
         interrupt_exist_connections: bool,
+        /// SBR extension `fallback` (option/group.go
+        /// URLTestFallbackOptions): enabled + max_delay.
+        fallback_enabled: bool,
+        fallback_max_delay: Option<String>,
         group: GroupProviders,
     },
     Shadowsocks {
@@ -268,6 +272,12 @@ pub enum OutboundKind {
     LoadBalance {
         outbounds: Vec<String>,
         strategy: Option<String>,
+        /// SBR option/group.go LoadBalanceOutboundOptions health
+        /// check fields (protocol/group/loadbalance.go).
+        url: Option<String>,
+        interval: Option<String>,
+        idle_timeout: Option<String>,
+        ttl: Option<String>,
         group: GroupProviders,
     },
 }
@@ -1445,16 +1455,25 @@ pub(crate) fn parse_outbound_tagged(
                 ],
                 "urltest outbound",
             )?;
-            if obj
-                .get("fallback")
-                .and_then(|f| f.get("enabled"))
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                return Err(invalid(
-                    "urltest outbound: fallback (SBR extension) unimplemented",
-                ));
-            }
+            // SBR option/group.go URLTestFallbackOptions
+            // {enabled, max_delay}; protocol/group/urltest.go
+            // NewURLTest only reads max_delay when enabled.
+            let (fallback_enabled, fallback_max_delay) = match obj.get("fallback") {
+                None => (false, None),
+                Some(f) => {
+                    let f = obj_of(f, "urltest outbound fallback")?;
+                    check_keys(f, &["enabled", "max_delay"], "urltest outbound fallback")?;
+                    let max_delay = get_str(f, "max_delay").filter(|v| !v.is_empty());
+                    if let Some(v) = &max_delay {
+                        if parse_duration(v).is_none() {
+                            return Err(invalid(format!(
+                                "urltest outbound: invalid fallback.max_delay: {v}"
+                            )));
+                        }
+                    }
+                    (get_bool(f, "enabled"), max_delay)
+                }
+            };
             OutboundKind::UrlTest {
                 outbounds: get_str_list(obj, "outbounds"),
                 url: get_str(obj, "url"),
@@ -1462,6 +1481,8 @@ pub(crate) fn parse_outbound_tagged(
                 tolerance: get_u16(obj, "tolerance"),
                 idle_timeout: get_str(obj, "idle_timeout"),
                 interrupt_exist_connections: get_bool(obj, "interrupt_exist_connections"),
+                fallback_enabled,
+                fallback_max_delay,
                 group: parse_group_providers(obj, "urltest outbound")?,
             }
         }
@@ -1484,23 +1505,61 @@ pub(crate) fn parse_outbound_tagged(
                 ],
                 "loadbalance outbound",
             )?;
-            // option/group.go LoadBalanceOutboundOptions health-check
-            // fields are not ported (round-robin only, see core docs).
-            let mut bad = Vec::new();
-            for k in ["url", "interval", "idle_timeout", "ttl"] {
-                if get_str(obj, k).is_some_and(|v| !v.is_empty()) {
-                    bad.push(k);
+            // SBR protocol/group/loadbalance.go NewLoadBalance:
+            // strategy defaults to round-robin, unknown strategy is
+            // "load-balance strategy not found: <strategy>".
+            // consistent-hashing / sticky-sessions need the dial
+            // destination key, which group resolution here does not
+            // carry yet, so they error explicitly instead of silently
+            // running round-robin (deviation, stated).
+            let strategy = get_str(obj, "strategy").filter(|v| !v.is_empty());
+            match strategy.as_deref() {
+                None | Some("round-robin") => {}
+                Some("consistent-hashing" | "sticky-sessions") => {
+                    return Err(invalid(format!(
+                        "loadbalance outbound: strategy {} unimplemented (round-robin only)",
+                        strategy.as_deref().unwrap_or_default()
+                    )));
+                }
+                Some(other) => {
+                    return Err(invalid(format!("load-balance strategy not found: {other}")));
                 }
             }
-            if !bad.is_empty() {
-                return Err(invalid(format!(
-                    "loadbalance outbound: unimplemented fields: {}",
-                    bad.join(", ")
-                )));
+            // NewLoadBalanceGroup: interval default 3m, idle_timeout
+            // default 30m, interval > idle_timeout is an error;
+            // ttl default 10m (sticky-sessions lifetime).
+            let dur = |k: &str| -> Result<Option<String>, ConfigError> {
+                let v = get_str(obj, k).filter(|v| !v.is_empty());
+                if let Some(v) = &v {
+                    if parse_duration(v).is_none() {
+                        return Err(invalid(format!("loadbalance outbound: invalid {k}: {v}")));
+                    }
+                }
+                Ok(v)
+            };
+            let interval = dur("interval")?;
+            let idle_timeout = dur("idle_timeout")?;
+            let ttl = dur("ttl")?;
+            let interval_d = interval
+                .as_deref()
+                .and_then(parse_duration)
+                .filter(|d| !d.is_zero())
+                .unwrap_or(std::time::Duration::from_secs(180));
+            let idle_d = idle_timeout
+                .as_deref()
+                .and_then(parse_duration)
+                .filter(|d| !d.is_zero())
+                .unwrap_or(std::time::Duration::from_secs(1800));
+            if interval_d > idle_d {
+                return Err(invalid("interval must be less or equal than idle_timeout"));
             }
             OutboundKind::LoadBalance {
                 outbounds: get_str_list(obj, "outbounds"),
-                strategy: get_str(obj, "strategy"),
+                strategy,
+                url: get_str(obj, "url"),
+                interval,
+                idle_timeout,
+                ttl,
                 group: parse_group_providers(obj, "loadbalance outbound")?,
             }
         }

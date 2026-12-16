@@ -17,8 +17,10 @@
 //!   normalization (negative disables, 0 -> 24h, <1h clamped to 1h),
 //!   ETag/304, subscription-userinfo, exclude/include on raw tags,
 //!   cache `path` file with raw header, manual Update().
-//! - `provider/parser/{parser,sing_box,raw,link}.go`: subscription
-//!   formats (see singbox-config parse_subscription).
+//! - `provider/parser/{parser,sing_box,clash,sip008,raw,link}.go`:
+//!   subscription formats in parser order box JSON -> Clash YAML ->
+//!   SIP008 -> raw links (see option parse_subscription_detailed);
+//!   skipped Clash entries are logged, never silent.
 //! - `protocol/group/provider_members.go` collectProviderOutbounds:
 //!   direct members first, then provider nodes in binding order,
 //!   exclude/include on the full tag, self skipped, empty group falls
@@ -30,15 +32,16 @@
 //! subscription with an unported node type fails the whole update and
 //! old nodes are kept; SBR retains per-node), local watching polls the
 //! file instead of fsnotify, `initial_path` errors because there is no
-//! cache_file layer yet, Clash YAML/SIP008 subscriptions and provider
-//! endpoints are unimplemented, health-check results are exposed per
+//! cache_file layer yet, provider endpoints are unimplemented
+//! (Clash wireguard/tailscale/masque proxies skipped with a counted
+//! log note; unknown Clash types likewise, SBR skips silently), health-check results are exposed per
 //! provider instead of a shared history storage, default User-Agent is
 //! `sing-box` without a version suffix.
 
 use crate::Engine;
 use common::{msg, split_host_port, CoreError, Target};
 use option::{
-    apply_provider_overrides, parse_duration, parse_signed_duration, parse_subscription,
+    apply_provider_overrides, parse_duration, parse_signed_duration, parse_subscription_detailed,
     rewrite_inline_detour, GroupProviders, HealthCheck, Outbound, OutboundKind, ProviderKind,
     TlsOptions,
 };
@@ -244,7 +247,14 @@ impl Engine {
         exclude: Option<&str>,
         include: Option<&str>,
     ) -> Result<Vec<String>, CoreError> {
-        let mut nodes = parse_subscription(content).map_err(|e| msg(e.to_string()))?;
+        let (mut nodes, notes) =
+            parse_subscription_detailed(content).map_err(|e| msg(e.to_string()))?;
+        for note in notes {
+            self.log(
+                common::LogLevel::Warn,
+                format!("provider[{provider_tag}]: {note}"),
+            );
+        }
         // provider/remote/remote.go updateProviderFromContent filters
         // on the raw tag, before prefixing.
         if exclude.is_some() || include.is_some() {

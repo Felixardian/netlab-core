@@ -14,8 +14,11 @@
 //! DNS layer: see `dns.rs`. Provider injection (SBR extension): see
 //! `provider.rs`. TUN inbound: see `tun.rs`. UDP data plane
 //! (packet connections, NAT/session table, SOCKS5 UDP ASSOCIATE):
-//! see `udp.rs`. Deviations (explicit, until ported): loadbalance
-//! is round-robin only.
+//! see `udp.rs`. Group selection switching interrupts existing
+//! connections per common/interrupt (internal always, external
+//! only with interrupt_exist_connections); see urltest.rs.
+//! Deviation (explicit): detours pre-resolved outside dial_leaf
+//! in dns.rs/provider.rs do not register for interruption.
 
 pub mod dns;
 pub mod host;
@@ -40,7 +43,7 @@ use proto::outbound::{
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -49,7 +52,10 @@ pub struct Engine {
     pub(crate) options: Options,
     pub(crate) selections: Mutex<HashMap<String, String>>,
     pub(crate) urltest: HashMap<String, Arc<urltest::UrlTestState>>,
-    rr: AtomicUsize,
+    pub(crate) loadbalance: HashMap<String, Arc<urltest::LoadBalanceState>>,
+    /// Existing connections per selector/urltest group, for
+    /// interrupt_exist_connections (common/interrupt.Group).
+    group_connections: Mutex<HashMap<String, Vec<GroupConnection>>>,
     pub(crate) dns_state: dns::DnsState,
     anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
     mux_clients: Mutex<HashMap<String, Arc<transport::mux::MuxClient>>>,
@@ -94,9 +100,146 @@ pub struct Engine {
     pub(crate) started_at: u64,
 }
 
+// ---- group connection interruption (common/interrupt) ----
+//
+// selector.go SelectOutbound / urltest.go performUpdateCheck call
+// interruptGroup.Interrupt(interruptExternalConnections) when the
+// selection changes. common/interrupt.Group.Interrupt closes
+// internal connections always and external ones only when the flag
+// is set. External = routed inbound connections (route/route.go
+// marks them); DNS client and adapter-internal dials are internal.
+//
+// Here every dial runs inside a GROUP_CHAIN task-local scope that
+// records the selector/urltest groups resolved along the way; the
+// resulting stream/packet conn is wrapped in an InterruptStream /
+// InterruptPacket registered under each group. Interrupting sets
+// the handle: reads see EOF, writes/sends fail, pending packet
+// receives wake with an error.
+
+pub(crate) struct GroupConnection {
+    handle: std::sync::Weak<InterruptHandle>,
+    external: bool,
+}
+
+pub(crate) struct InterruptHandle {
+    closed: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl InterruptHandle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            closed: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+    fn interrupt(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+}
+
+tokio::task_local! {
+    /// (groups resolved in this dial, external flag). Arc<Mutex>
+    /// keeps the scope Send across await points.
+    static GROUP_CHAIN: Arc<Mutex<(Vec<String>, bool)>>;
+}
+
+pub(crate) fn record_group_chain(tag: &str) {
+    let _ = GROUP_CHAIN.try_with(|chain| {
+        let mut chain = chain.lock().unwrap();
+        if !chain.0.iter().any(|g| g == tag) {
+            chain.0.push(tag.to_string());
+        }
+    });
+}
+
+struct InterruptStream {
+    inner: BoxStream,
+    handle: Arc<InterruptHandle>,
+}
+
+impl tokio::io::AsyncRead for InterruptStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.handle.is_closed() {
+            return std::task::Poll::Ready(Ok(())); // EOF
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for InterruptStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.handle.is_closed() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection interrupted by group switch",
+            )));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct InterruptPacket {
+    inner: PacketConn,
+    handle: Arc<InterruptHandle>,
+}
+
+impl adapter::PacketConnection for InterruptPacket {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a UdpAddr,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            if self.handle.is_closed() {
+                return Err(msg("connection interrupted by group switch"));
+            }
+            self.inner.send_to(payload, dst).await
+        })
+    }
+    fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move {
+            if self.handle.is_closed() {
+                return Err(msg("connection interrupted by group switch"));
+            }
+            tokio::select! {
+                _ = self.handle.notify.notified() => {
+                    Err(msg("connection interrupted by group switch"))
+                }
+                result = self.inner.recv_from() => result,
+            }
+        })
+    }
+}
+
 impl Engine {
     pub fn new(options: Options) -> Arc<Self> {
         let urltest = Self::build_urltest_states(&options);
+        let loadbalance = Self::build_loadbalance_states(&options);
         // log/log.go New: build logger from log options; a bad
         // output path fails startup (start_services), not silently.
         let (logger, logger_error) = match common::Logger::new(
@@ -120,7 +263,8 @@ impl Engine {
             options,
             selections: Mutex::new(HashMap::new()),
             urltest,
-            rr: AtomicUsize::new(0),
+            loadbalance,
+            group_connections: Mutex::new(HashMap::new()),
             dns_state: dns::DnsState::new(),
             anytls_clients: Mutex::new(HashMap::new()),
             mux_clients: Mutex::new(HashMap::new()),
@@ -231,14 +375,35 @@ impl Engine {
 
     pub fn select(&self, group: &str, member: &str) -> Result<(), CoreError> {
         match self.kind_clone(group) {
-            Some(OutboundKind::Selector { .. }) => {
-                if !self.group_members(group).iter().any(|m| m == member) {
+            Some(OutboundKind::Selector {
+                default,
+                interrupt_exist_connections,
+                ..
+            }) => {
+                let members = self.group_members(group);
+                if !members.iter().any(|m| m == member) {
                     return Err(msg(format!("{member} is not a member of {group}")));
                 }
+                // selector.go SelectOutbound: swapping to the same
+                // member returns without interrupting; a real
+                // change interrupts existing connections (external
+                // only with interrupt_exist_connections).
+                let previous = self
+                    .selections
+                    .lock()
+                    .unwrap()
+                    .get(group)
+                    .cloned()
+                    .filter(|m| members.contains(m))
+                    .or_else(|| default.clone().filter(|d| members.contains(d)))
+                    .or_else(|| members.first().cloned());
                 self.selections
                     .lock()
                     .unwrap()
                     .insert(group.to_string(), member.to_string());
+                if previous.as_deref() != Some(member) {
+                    self.interrupt_group_connections(group, interrupt_exist_connections);
+                }
                 // protocol/group/selector.go SelectOutbound stores
                 // to cache_file when present.
                 if let Some(cache) = self.cache_file() {
@@ -347,6 +512,72 @@ impl Engine {
         }
     }
 
+    /// common/interrupt.Group.Interrupt(flag): internal
+    /// connections always close; external only when flag is set.
+    pub(crate) fn interrupt_group_connections(&self, group: &str, interrupt_external: bool) {
+        let mut handles = Vec::new();
+        {
+            let mut all = self.group_connections.lock().unwrap();
+            if let Some(connections) = all.get_mut(group) {
+                connections.retain(|conn| match conn.handle.upgrade() {
+                    None => false,
+                    Some(handle) => {
+                        if !conn.external || interrupt_external {
+                            handles.push(handle);
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                });
+            }
+        }
+        for handle in handles {
+            handle.interrupt();
+        }
+    }
+
+    fn register_group_connection(
+        &self,
+        groups: &[String],
+        external: bool,
+    ) -> Option<Arc<InterruptHandle>> {
+        if groups.is_empty() {
+            return None;
+        }
+        let handle = InterruptHandle::new();
+        let mut all = self.group_connections.lock().unwrap();
+        for group in groups {
+            let connections = all.entry(group.clone()).or_default();
+            connections.retain(|conn| conn.handle.strong_count() > 0);
+            connections.push(GroupConnection {
+                handle: Arc::downgrade(&handle),
+                external,
+            });
+        }
+        Some(handle)
+    }
+
+    fn wrap_group_stream(&self, stream: BoxStream, groups: &[String], external: bool) -> BoxStream {
+        match self.register_group_connection(groups, external) {
+            Some(handle) => Box::pin(InterruptStream {
+                inner: stream,
+                handle,
+            }),
+            None => stream,
+        }
+    }
+
+    fn wrap_group_packet(&self, conn: PacketConn, groups: &[String], external: bool) -> PacketConn {
+        match self.register_group_connection(groups, external) {
+            Some(handle) => Arc::new(InterruptPacket {
+                inner: conn,
+                handle,
+            }),
+            None => conn,
+        }
+    }
+
     pub(crate) fn resolve_group(&self, tag: &str, depth: usize) -> Result<String, CoreError> {
         self.resolve_group_network(tag, depth, "tcp")
     }
@@ -368,6 +599,7 @@ impl Engine {
             .ok_or_else(|| msg(format!("unknown outbound: {tag}")))?;
         match &kind {
             OutboundKind::Selector { default, .. } => {
+                record_group_chain(tag);
                 // selector.go outboundSelect: explicit selection, then
                 // default, then first member (Compatible if empty).
                 let members = self.group_members(tag);
@@ -383,14 +615,15 @@ impl Engine {
                 self.resolve_group_network(&picked, depth + 1, network)
             }
             OutboundKind::UrlTest { .. } => {
+                record_group_chain(tag);
                 let members = self.group_members(tag);
                 let picked = self.urltest_pick_network(tag, &members, network);
                 self.resolve_group_network(&picked, depth + 1, network)
             }
             OutboundKind::LoadBalance { .. } => {
                 let members = self.group_members(tag);
-                let i = self.rr.fetch_add(1, Ordering::Relaxed) % members.len();
-                self.resolve_group_network(&members[i], depth + 1, network)
+                let picked = self.loadbalance_pick(tag, &members, network);
+                self.resolve_group_network(&picked, depth + 1, network)
             }
             _ => Ok(tag.to_string()),
         }
@@ -475,6 +708,21 @@ impl Engine {
     /// Dial `target` through the routed outbound. `via` forces a leaf tag
     /// (used for detour chains).
     pub async fn dial(self: &Arc<Self>, target: &Target) -> Result<BoxStream, CoreError> {
+        // Routed inbound connection: external for interrupt
+        // purposes (route/route.go). Nested dials inside an
+        // existing scope keep that scope's classification.
+        if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+            return self.dial_routed(target).await;
+        }
+        let chain = Arc::new(Mutex::new((Vec::new(), true)));
+        let stream = GROUP_CHAIN
+            .scope(chain.clone(), self.dial_routed(target))
+            .await?;
+        let groups = chain.lock().unwrap().0.clone();
+        Ok(self.wrap_group_stream(stream, &groups, true))
+    }
+
+    async fn dial_routed(self: &Arc<Self>, target: &Target) -> Result<BoxStream, CoreError> {
         self.urltest_touch();
         // FakeIP reverse mapping: route/dial by domain (dns/router.go).
         let mut owned;
@@ -501,6 +749,26 @@ impl Engine {
     }
 
     pub(crate) async fn dial_leaf(
+        self: &Arc<Self>,
+        tag: &str,
+        target: &Target,
+        depth: usize,
+    ) -> Result<BoxStream, CoreError> {
+        // Internal dial (detour/probe/dns): registers under the
+        // groups it resolves so a selection switch interrupts it
+        // even without interrupt_exist_connections.
+        if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+            return self.dial_leaf_inner(tag, target, depth).await;
+        }
+        let chain = Arc::new(Mutex::new((Vec::new(), false)));
+        let stream = GROUP_CHAIN
+            .scope(chain.clone(), self.dial_leaf_inner(tag, target, depth))
+            .await?;
+        let groups = chain.lock().unwrap().0.clone();
+        Ok(self.wrap_group_stream(stream, &groups, false))
+    }
+
+    async fn dial_leaf_inner(
         self: &Arc<Self>,
         tag: &str,
         target: &Target,
@@ -1397,6 +1665,21 @@ impl Engine {
     /// ListenPacket). Reject/hijack-dns route actions error here;
     /// inbounds handle hijack-dns themselves.
     pub async fn listen_packet(self: &Arc<Self>, target: &Target) -> Result<PacketConn, CoreError> {
+        if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+            return self.listen_packet_routed(target).await;
+        }
+        let chain = Arc::new(Mutex::new((Vec::new(), true)));
+        let conn = GROUP_CHAIN
+            .scope(chain.clone(), self.listen_packet_routed(target))
+            .await?;
+        let groups = chain.lock().unwrap().0.clone();
+        Ok(self.wrap_group_packet(conn, &groups, true))
+    }
+
+    async fn listen_packet_routed(
+        self: &Arc<Self>,
+        target: &Target,
+    ) -> Result<PacketConn, CoreError> {
         self.urltest_touch();
         let mut owned;
         let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
@@ -1539,6 +1822,29 @@ impl Engine {
     }
 
     pub(crate) async fn listen_packet_leaf(
+        self: &Arc<Self>,
+        tag: &str,
+        dst: &UdpAddr,
+        inbound: &str,
+        depth: usize,
+    ) -> Result<PacketConn, CoreError> {
+        if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+            return self
+                .listen_packet_leaf_inner(tag, dst, inbound, depth)
+                .await;
+        }
+        let chain = Arc::new(Mutex::new((Vec::new(), false)));
+        let conn = GROUP_CHAIN
+            .scope(
+                chain.clone(),
+                self.listen_packet_leaf_inner(tag, dst, inbound, depth),
+            )
+            .await?;
+        let groups = chain.lock().unwrap().0.clone();
+        Ok(self.wrap_group_packet(conn, &groups, false))
+    }
+
+    async fn listen_packet_leaf_inner(
         self: &Arc<Self>,
         tag: &str,
         dst: &UdpAddr,
@@ -2704,8 +3010,22 @@ impl DialContext for Engine {
             let engine = self.arc_self()?;
             match detour {
                 Some(detour) => {
-                    let leaf = engine.resolve_group(detour, 0)?;
-                    engine.dial_leaf(&leaf, target, 0).await
+                    if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+                        let leaf = engine.resolve_group(detour, 0)?;
+                        return engine.dial_leaf(&leaf, target, 0).await;
+                    }
+                    let chain = Arc::new(Mutex::new((Vec::new(), false)));
+                    let engine2 = engine.clone();
+                    let detour = detour.to_string();
+                    let target = target.clone();
+                    let stream = GROUP_CHAIN
+                        .scope(chain.clone(), async move {
+                            let leaf = engine2.resolve_group(&detour, 0)?;
+                            engine2.dial_leaf(&leaf, &target, 0).await
+                        })
+                        .await?;
+                    let groups = chain.lock().unwrap().0.clone();
+                    Ok(engine.wrap_group_stream(stream, &groups, false))
                 }
                 None => {
                     // Direct dial (official net.Dialer without detour).

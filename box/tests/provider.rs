@@ -298,3 +298,372 @@ async fn inline_provider_and_compatible_fallback() {
     assert_eq!(socks5_echo(proxy, echo, b"inline").await, b"inline");
     assert!(engine.refresh_provider("seed").await.is_err());
 }
+
+/// Upstream Shadowsocks server: second engine, ss inbound -> direct.
+async fn upstream_shadowsocks() -> SocketAddr {
+    let options = option::parse(
+        r#"{"inbounds":[{"type":"shadowsocks","tag":"ss-in","listen":"127.0.0.1",
+              "listen_port":0,"network":["tcp"],"method":"aes-256-gcm",
+              "password":"clash-secret"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+    let engine = Engine::new(options);
+    let addrs = engine.start_inbounds().await.unwrap();
+    *addrs.values().next().unwrap()
+}
+
+#[tokio::test]
+async fn clash_yaml_provider_real_chain_and_skips() {
+    let echo = echo_server().await;
+    let ss = upstream_shadowsocks().await;
+    let socks = upstream_socks().await;
+    let clash = format!(
+        "proxies:\n  - name: ss-node\n    type: ss\n    server: 127.0.0.1\n    port: {}\n    cipher: aes-256-gcm\n    password: clash-secret\n    udp: true\n  - name: socks-node\n    type: socks5\n    server: 127.0.0.1\n    port: {}\n    udp: true\n  - name: mystery\n    type: ssr\n    server: 127.0.0.1\n    port: 8388\n  - name: wg-node\n    type: wireguard\n    server: 127.0.0.1\n    port: 51820\n",
+        ss.port(),
+        socks.port()
+    );
+    // Unknown types and endpoint types are skipped with counted
+    // notes (SBR skips unknown silently, returns endpoints).
+    let (nodes, notes) = option::parse_subscription_detailed(&clash).unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert!(
+        notes.iter().any(|n| n.contains("skipped 1 unknown-type")),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().any(|n| n.contains("skipped 1 endpoint")),
+        "{notes:?}"
+    );
+
+    let path = temp_path("clash.yaml");
+    std::fs::write(&path, &clash).unwrap();
+    let json = format!(
+        r#"{{
+          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"selector","tag":"sel","providers":["p"],"default":"p/ss-node"}}
+          ],
+          "providers": [{{"type":"local","tag":"p","path":{}}}],
+          "route": {{"final":"sel"}}
+        }}"#,
+        serde_json::to_string(&path.to_string_lossy()).unwrap()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let addrs = engine.start_inbounds().await.unwrap();
+    let proxy = *addrs.values().next().unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/ss-node", "p/socks-node"]);
+    assert_eq!(socks5_echo(proxy, echo, b"clash-ss").await, b"clash-ss");
+    engine.select("sel", "p/socks-node").unwrap();
+    assert_eq!(
+        socks5_echo(proxy, echo, b"clash-socks").await,
+        b"clash-socks"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn sip008_provider_real_chain() {
+    let echo = echo_server().await;
+    let ss = upstream_shadowsocks().await;
+    let sip008 = format!(
+        r#"{{"version":1,"servers":[{{"id":"x","remarks":"sip-node",
+            "server":"127.0.0.1","server_port":{},
+            "password":"clash-secret","method":"aes-256-gcm"}}]}}"#,
+        ss.port()
+    );
+    let path = temp_path("sip008.json");
+    std::fs::write(&path, &sip008).unwrap();
+    let json = format!(
+        r#"{{
+          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"selector","tag":"sel","providers":["p"],"default":"p/sip-node"}}
+          ],
+          "providers": [{{"type":"local","tag":"p","path":{}}}],
+          "route": {{"final":"sel"}}
+        }}"#,
+        serde_json::to_string(&path.to_string_lossy()).unwrap()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let addrs = engine.start_inbounds().await.unwrap();
+    let proxy = *addrs.values().next().unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/sip-node"]);
+    assert_eq!(socks5_echo(proxy, echo, b"sip008").await, b"sip008");
+    let _ = std::fs::remove_file(&path);
+
+    // A plugin server errors explicitly (ss plugin unimplemented).
+    let err = option::parse_subscription(
+        r#"{"version":1,"servers":[{"remarks":"p","server":"127.0.0.1",
+            "server_port":8388,"password":"x","method":"aes-256-gcm",
+            "plugin":"obfs-local","plugin_opts":"obfs=http"}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("plugin"), "{err}");
+}
+
+#[test]
+fn clash_type_mappings() {
+    use option::OutboundKind;
+    let clash = r#"
+proxies:
+  - name: vm
+    type: vmess
+    server: example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: vm.example.com
+    network: ws
+    ws-opts:
+      path: /ws
+      headers: {Host: vm.example.com}
+  - name: vl
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    flow: xtls-rprx-vision
+    tls: true
+    servername: vl.example.com
+    client-fingerprint: chrome
+    reality-opts: {public-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", short-id: abcd}
+  - name: tr
+    type: trojan
+    server: example.com
+    port: 443
+    password: pw
+    skip-cert-verify: true
+    network: grpc
+    grpc-opts: {grpc-service-name: trojan-grpc}
+  - name: hy2
+    type: hysteria2
+    server: example.com
+    port: 443
+    password: pw
+    up: "100 Mbps"
+    down: 50
+    obfs: salamander
+    obfs-password: obfs-pw
+  - name: tu
+    type: tuic
+    server: example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    password: pw
+    congestion-controller: bbr
+    heartbeat-interval: 10
+  - name: at
+    type: anytls
+    server: example.com
+    port: 443
+    password: pw
+    idle-session-check-interval: 30
+    min-idle-session: 2
+  - name: hp
+    type: http
+    server: example.com
+    port: 8080
+    username: user
+    password: pw
+  - name: sh
+    type: ssh
+    server: example.com
+    port: 22
+    username: root
+    password: pw
+  - name: sn
+    type: snell
+    server: example.com
+    port: 443
+    psk: pw
+    version: 4
+    obfs-opts: {mode: http, host: example.com}
+  - name: hy
+    type: hysteria
+    server: example.com
+    port: 443
+    up: 100
+    down: 200
+    auth-str: hy-auth
+"#;
+    let (nodes, notes) = option::parse_subscription_detailed(clash).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(nodes.len(), 10);
+    let by_tag = |tag: &str| nodes.iter().find(|n| n.tag == tag).unwrap();
+    match &by_tag("vm").kind {
+        OutboundKind::Vmess {
+            security,
+            tls,
+            transport,
+            ..
+        } => {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            assert_eq!(security, "aes-128-gcm");
+            assert_eq!(
+                tls.as_ref().unwrap().server_name.as_deref(),
+                Some("vm.example.com")
+            );
+            assert!(matches!(
+                transport,
+                Some(option::Transport::WebSocket { .. })
+            ));
+        }
+        other => panic!("vm: {other:?}"),
+    }
+    match &by_tag("vl").kind {
+        OutboundKind::Vless {
+            flow,
+            packet_encoding,
+            tls,
+            ..
+        } => {
+            assert_eq!(flow.as_deref(), Some("xtls-rprx-vision"));
+            assert_eq!(packet_encoding.as_deref(), Some("xudp"));
+            let tls = tls.as_ref().unwrap();
+            assert_eq!(tls.utls.as_ref().unwrap().fingerprint, "chrome");
+            let reality = tls.reality.as_ref().unwrap();
+            assert!(reality.enabled);
+            assert_eq!(reality.short_id, "abcd");
+        }
+        other => panic!("vl: {other:?}"),
+    }
+    match &by_tag("tr").kind {
+        OutboundKind::Trojan { tls, transport, .. } => {
+            assert!(tls.as_ref().unwrap().insecure);
+            assert!(matches!(transport, Some(option::Transport::Grpc { .. })));
+        }
+        other => panic!("tr: {other:?}"),
+    }
+    match &by_tag("hy2").kind {
+        OutboundKind::Hysteria2 {
+            up_mbps,
+            down_mbps,
+            obfs_password,
+            ..
+        } => {
+            // clashSpeedToIntMbps truncation, same as SBR:
+            // "100 Mbps" = 12.5MB/s -> 12 * 8 = 96.
+            assert_eq!(*up_mbps, 96);
+            assert_eq!(*down_mbps, 50);
+            assert_eq!(obfs_password.as_deref(), Some("obfs-pw"));
+        }
+        other => panic!("hy2: {other:?}"),
+    }
+    match &by_tag("tu").kind {
+        OutboundKind::Tuic {
+            congestion_control,
+            heartbeat,
+            ..
+        } => {
+            assert_eq!(congestion_control, "bbr");
+            assert_eq!(heartbeat.as_deref(), Some("10s"));
+        }
+        other => panic!("tu: {other:?}"),
+    }
+    match &by_tag("at").kind {
+        OutboundKind::AnyTls {
+            idle_session_check_interval,
+            min_idle_session,
+            ..
+        } => {
+            assert_eq!(idle_session_check_interval.as_deref(), Some("30s"));
+            assert_eq!(*min_idle_session, 2);
+        }
+        other => panic!("at: {other:?}"),
+    }
+    assert!(matches!(by_tag("hp").kind, OutboundKind::Http { .. }));
+    match &by_tag("sh").kind {
+        OutboundKind::Ssh { user, .. } => assert_eq!(user, "root"),
+        other => panic!("sh: {other:?}"),
+    }
+    match &by_tag("sn").kind {
+        OutboundKind::Snell {
+            version, obfs_mode, ..
+        } => {
+            assert_eq!(*version, 4);
+            assert_eq!(obfs_mode, "http");
+        }
+        other => panic!("sn: {other:?}"),
+    }
+    match &by_tag("hy").kind {
+        OutboundKind::Hysteria {
+            send_bps,
+            receive_bps,
+            auth,
+            ..
+        } => {
+            assert_eq!(*send_bps, 100 * 125_000);
+            assert_eq!(*receive_bps, 200 * 125_000);
+            assert_eq!(auth, "hy-auth");
+        }
+        other => panic!("hy: {other:?}"),
+    }
+    // Unknown type alone: explicit counted error.
+    let err = option::parse_subscription(
+        "proxies:\n  - name: x\n    type: ssr\n    server: example.com\n    port: 443\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("skipped 1 unknown-type"), "{err}");
+}
+
+#[test]
+fn override_tls_utls_reality_ech_merge() {
+    use option::OutboundKind;
+    let options = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "providers":[{"type":"remote","tag":"p","url":"https://example.com/sub",
+              "override_tls":{
+                "utls":{"enabled":true,"fingerprint":"firefox"},
+                "reality":{"enabled":true,"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","short_id":"abcd"},
+                "ech":{"enabled":true,"config":["-----BEGIN ECH CONFIGS-----","AAAA","-----END ECH CONFIGS-----"]}
+              }}]}"#,
+    )
+    .unwrap();
+    let overrides = match &options.providers[0].kind {
+        option::ProviderKind::Remote { overrides, .. } => overrides.clone(),
+        other => panic!("{other:?}"),
+    };
+    // Node with an existing tls block: sub-blocks merge field-wise,
+    // untouched fields keep node values.
+    let mut nodes = option::parse_subscription(
+        r#"{"outbounds":[{"type":"vless","tag":"vl","server":"example.com",
+            "server_port":443,"uuid":"11111111-2222-3333-4444-555555555555",
+            "tls":{"enabled":true,"server_name":"orig.example.com",
+                   "utls":{"enabled":true,"fingerprint":"chrome"}}}]}"#,
+    )
+    .unwrap();
+    option::apply_provider_overrides(&mut nodes[0], "p", &[], &overrides);
+    match &nodes[0].kind {
+        OutboundKind::Vless { tls, .. } => {
+            let tls = tls.as_ref().unwrap();
+            assert_eq!(tls.server_name.as_deref(), Some("orig.example.com"));
+            assert_eq!(tls.utls.as_ref().unwrap().fingerprint, "firefox");
+            let reality = tls.reality.as_ref().unwrap();
+            assert!(reality.enabled);
+            assert_eq!(reality.short_id, "abcd");
+            let ech = tls.ech.as_ref().unwrap();
+            assert!(ech.enabled);
+            assert_eq!(ech.config.len(), 3);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Node without a tls block stays without one (overrideTLSOption
+    // nil behavior).
+    let mut nodes = option::parse_subscription(
+        r#"{"outbounds":[{"type":"vless","tag":"vl","server":"example.com",
+            "server_port":443,"uuid":"11111111-2222-3333-4444-555555555555"}]}"#,
+    )
+    .unwrap();
+    option::apply_provider_overrides(&mut nodes[0], "p", &[], &overrides);
+    match &nodes[0].kind {
+        OutboundKind::Vless { tls, .. } => assert!(tls.is_none()),
+        other => panic!("{other:?}"),
+    }
+}

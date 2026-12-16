@@ -162,3 +162,283 @@ async fn selector_persistence_roundtrip_and_atomic_reject() {
     assert!(err.contains("a is not a selector"), "{err}");
     assert_eq!(engine2.selections()["sel"], "b");
 }
+
+/// Echo server for real-chain dials through groups.
+async fn echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn target(addr: SocketAddr) -> singbox::Target {
+    singbox::Target {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        network: "tcp".into(),
+        inbound: String::new(),
+        meta: Default::default(),
+    }
+}
+
+async fn echo_roundtrip(stream: &mut singbox::BoxStream, payload: &[u8]) -> bool {
+    if stream.write_all(payload).await.is_err() {
+        return false;
+    }
+    let mut got = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut got))
+        .await
+        .map(|r| r.is_ok() && got == payload)
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn all_members_failed_falls_back_to_first_and_interrupts() {
+    // Killable probe server: aborting stops accepting.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe = listener.local_addr().unwrap();
+    let probe_task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    let echo = echo_server().await;
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let json = format!(
+        r#"{{"outbounds":[
+            {{"type":"urltest","tag":"auto","outbounds":["dead","direct"],
+              "url":"http://127.0.0.1:{}/","interval":"1h","idle_timeout":"2h",
+              "interrupt_exist_connections":true}},
+            {{"type":"socks","tag":"dead","server":"127.0.0.1","server_port":{dead_port}}},
+            {{"type":"direct","tag":"direct"}}],
+           "route":{{"final":"auto"}}}}"#,
+        probe.port()
+    );
+    let engine = engine(&json);
+    engine.urltest_check("auto").await.unwrap();
+    assert_eq!(engine.urltest_selected("auto").as_deref(), Some("direct"));
+    let mut stream = engine.dial(&target(echo)).await.unwrap();
+    assert!(echo_roundtrip(&mut stream, b"before").await);
+
+    // Kill the probe target: every member fails, history is
+    // deleted, Select returns the first member (official), not
+    // the previous selection; the switch interrupts the existing
+    // connection (interrupt_exist_connections).
+    probe_task.abort();
+    for _ in 0..50 {
+        if TcpStream::connect(probe).await.is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let latencies = engine.urltest_check("auto").await.unwrap();
+    assert!(latencies.is_empty(), "{latencies:?}");
+    assert_eq!(engine.urltest_selected("auto").as_deref(), Some("dead"));
+    assert!(!echo_roundtrip(&mut stream, b"after").await);
+}
+
+#[tokio::test]
+async fn urltest_fallback_first_within_max_delay_and_min_over() {
+    let probe = probe_server().await;
+    let slow = slow_socks_server(Duration::from_millis(150)).await;
+    let slower = slow_socks_server(Duration::from_millis(350)).await;
+    let make = |members: &str, max_delay: &str| {
+        engine(&format!(
+            r#"{{"outbounds":[
+                {{"type":"urltest","tag":"auto","outbounds":[{members}],
+                  "url":"http://127.0.0.1:{}/","interval":"1h","idle_timeout":"2h",
+                  "fallback":{{"enabled":true,"max_delay":"{max_delay}"}}}},
+                {{"type":"socks","tag":"slow","server":"127.0.0.1","server_port":{}}},
+                {{"type":"socks","tag":"slower","server":"127.0.0.1","server_port":{}}},
+                {{"type":"direct","tag":"direct"}}],
+               "route":{{"final":"auto"}}}}"#,
+            probe.port(),
+            slow.port(),
+            slower.port()
+        ))
+    };
+    // First member within max_delay wins even though direct is
+    // faster (tolerance/current ignored in fallback mode).
+    let engine = make(r#""slow","direct""#, "1s");
+    engine.urltest_check("auto").await.unwrap();
+    assert_eq!(engine.urltest_selected("auto").as_deref(), Some("slow"));
+    // slow exceeds 10ms, direct is within: direct wins.
+    let engine = make(r#""slow","direct""#, "10ms");
+    engine.urltest_check("auto").await.unwrap();
+    assert_eq!(engine.urltest_selected("auto").as_deref(), Some("direct"));
+    // Both exceed max_delay: smallest delay wins.
+    let engine = make(r#""slower","slow""#, "10ms");
+    engine.urltest_check("auto").await.unwrap();
+    assert_eq!(engine.urltest_selected("auto").as_deref(), Some("slow"));
+    // Unknown fallback keys error explicitly.
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"urltest","tag":"a","outbounds":["direct"],
+            "fallback":{"enabled":true,"bogus":1}},
+           {"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("bogus"), "{err}");
+}
+
+#[tokio::test]
+async fn selector_interrupt_exist_connections_semantics() {
+    let echo = echo_server().await;
+    let make = |interrupt: bool| {
+        engine(&format!(
+            r#"{{"outbounds":[
+                {{"type":"selector","tag":"sel","outbounds":["a","b"],"default":"a",
+                  "interrupt_exist_connections":{interrupt}}},
+                {{"type":"direct","tag":"a"}},
+                {{"type":"direct","tag":"b"}}],
+               "route":{{"final":"sel"}}}}"#
+        ))
+    };
+    // interrupt=true: re-selecting the same member keeps the
+    // connection, switching interrupts it.
+    let engine = make(true);
+    let mut stream = engine.dial(&target(echo)).await.unwrap();
+    assert!(echo_roundtrip(&mut stream, b"one").await);
+    engine.select("sel", "a").unwrap();
+    assert!(echo_roundtrip(&mut stream, b"two").await);
+    engine.select("sel", "b").unwrap();
+    assert!(!echo_roundtrip(&mut stream, b"three").await);
+    // New connections use the new selection and work.
+    let mut stream = engine.dial(&target(echo)).await.unwrap();
+    assert!(echo_roundtrip(&mut stream, b"four").await);
+
+    // interrupt=false: external (routed) connections survive a
+    // switch (common/interrupt: external only when flag set).
+    let engine = make(false);
+    let mut stream = engine.dial(&target(echo)).await.unwrap();
+    assert!(echo_roundtrip(&mut stream, b"one").await);
+    engine.select("sel", "b").unwrap();
+    assert!(echo_roundtrip(&mut stream, b"two").await);
+}
+
+#[tokio::test]
+async fn loadbalance_health_fields_alive_round_robin() {
+    let probe = probe_server().await;
+    let echo = echo_server().await;
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let json = format!(
+        r#"{{"outbounds":[
+            {{"type":"loadbalance","tag":"lb","outbounds":["dead","direct"],
+              "url":"http://127.0.0.1:{}/","interval":"1h","idle_timeout":"2h",
+              "ttl":"5m","strategy":"round-robin"}},
+            {{"type":"socks","tag":"dead","server":"127.0.0.1","server_port":{dead_port}}},
+            {{"type":"direct","tag":"direct"}}],
+           "route":{{"final":"lb"}}}}"#,
+        probe.port()
+    );
+    let engine = engine(&json);
+    let latencies = engine.loadbalance_check("lb").await.unwrap();
+    assert!(latencies.contains_key("direct"), "{latencies:?}");
+    assert!(!latencies.contains_key("dead"), "{latencies:?}");
+    // Only the alive member is picked, repeatedly.
+    for _ in 0..4 {
+        let mut stream = engine.dial(&target(echo)).await.unwrap();
+        assert!(echo_roundtrip(&mut stream, b"lb").await);
+    }
+    // Unknown strategy: SBR error text. Known-but-unimplemented
+    // strategies error explicitly instead of silent round-robin.
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"loadbalance","tag":"lb","outbounds":["direct"],
+            "strategy":"bogus"},{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("load-balance strategy not found: bogus"),
+        "{err}"
+    );
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"loadbalance","tag":"lb","outbounds":["direct"],
+            "strategy":"sticky-sessions"},{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("sticky-sessions unimplemented"), "{err}");
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"loadbalance","tag":"lb","outbounds":["direct"],
+            "interval":"2h","idle_timeout":"1h"},{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("interval must be less or equal than idle_timeout"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn loadbalance_no_alive_fallback_rotates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Counting accept-then-close socks members.
+    let counting = || async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (addr, count)
+    };
+    let (a, count_a) = counting().await;
+    let (b, count_b) = counting().await;
+    let echo = echo_server().await;
+    let json = format!(
+        r#"{{"outbounds":[
+            {{"type":"loadbalance","tag":"lb","outbounds":["a","b"],
+              "url":"http://127.0.0.1:9/","interval":"1h","idle_timeout":"2h"}},
+            {{"type":"socks","tag":"a","server":"127.0.0.1","server_port":{}}},
+            {{"type":"socks","tag":"b","server":"127.0.0.1","server_port":{}}}] ,
+           "route":{{"final":"lb"}}}}"#,
+        a.port(),
+        b.port()
+    );
+    let engine = engine(&json);
+    let latencies = engine.loadbalance_check("lb").await.unwrap();
+    assert!(latencies.is_empty(), "{latencies:?}");
+    count_a.store(0, Ordering::SeqCst);
+    count_b.store(0, Ordering::SeqCst);
+    // No alive member: nextFallback rotates through members.
+    for _ in 0..4 {
+        assert!(engine.dial(&target(echo)).await.is_err());
+    }
+    assert_eq!(count_a.load(Ordering::SeqCst), 2);
+    assert_eq!(count_b.load(Ordering::SeqCst), 2);
+}
