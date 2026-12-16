@@ -393,6 +393,7 @@ pub struct HttpClient {
     flags: std::sync::Mutex<HttpFlags>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum HttpOpenKind {
     Tcp(Target),
     Udp(common::UdpAddr),
@@ -897,17 +898,12 @@ fn h2_body_bridge(
         let _ = send.send_data(bytes::Bytes::new(), true);
     });
     tokio::spawn(async move {
-        loop {
-            match recv_stream.data().await {
-                Some(Ok(data)) => {
-                    let len = data.len();
-                    if peer_write.write_all(&data).await.is_err() {
-                        return;
-                    }
-                    let _ = recv_stream.flow_control().release_capacity(len);
-                }
-                _ => break,
+        while let Some(Ok(data)) = recv_stream.data().await {
+            let len = data.len();
+            if peer_write.write_all(&data).await.is_err() {
+                return;
             }
+            let _ = recv_stream.flow_control().release_capacity(len);
         }
         let _ = peer_write.shutdown().await;
     });

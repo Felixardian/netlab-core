@@ -102,6 +102,7 @@ async fn udp_round_trip(engine: &Arc<Engine>, dst: UdpAddr, payload: &[u8]) -> (
         .unwrap()
 }
 
+#[allow(deprecated)]
 fn tls_acceptor(alpn: &[&[u8]]) -> tokio_rustls::TlsAcceptor {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
