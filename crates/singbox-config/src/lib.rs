@@ -214,6 +214,20 @@ pub struct TlsOptions {
     pub disable_sni: bool,
 }
 
+/// QUICOptions (option/http.go, embedding HTTP2Options): flattened into
+/// hysteria2/tuic outbounds. Windows are byte counts
+/// (byteformats.MemoryBytes: number or "8MB"-style string).
+#[derive(Debug, Clone, Default)]
+pub struct QuicOptions {
+    pub idle_timeout: Option<String>,
+    pub keep_alive_period: Option<String>,
+    pub stream_receive_window: Option<u64>,
+    pub connection_receive_window: Option<u64>,
+    pub max_concurrent_streams: i64,
+    pub initial_packet_size: i64,
+    pub disable_path_mtu_discovery: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Transport {
     WebSocket {
@@ -319,6 +333,36 @@ pub enum OutboundKind {
         version: u8,
         password: String,
         tls: Option<TlsOptions>,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    /// option/hysteria2.go Hysteria2OutboundOptions.
+    Hysteria2 {
+        server: String,
+        server_port: u16,
+        up_mbps: i64,
+        down_mbps: i64,
+        /// Salamander obfs password (only obfs type implemented).
+        obfs_password: Option<String>,
+        password: String,
+        tls: Option<TlsOptions>,
+        quic: QuicOptions,
+        detour: Option<String>,
+        domain_resolver: Option<DomainResolver>,
+    },
+    /// option/tuic.go TUICOutboundOptions.
+    Tuic {
+        server: String,
+        server_port: u16,
+        uuid: String,
+        password: String,
+        congestion_control: String,
+        udp_relay_mode: String,
+        udp_over_stream: bool,
+        zero_rtt_handshake: bool,
+        heartbeat: Option<String>,
+        tls: Option<TlsOptions>,
+        quic: QuicOptions,
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
     },
@@ -895,6 +939,174 @@ fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
                 domain_resolver: opt_resolver(obj)?,
             }
         }
+        "hysteria2" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "server_ports",
+                "hop_interval",
+                "hop_interval_max",
+                "up_mbps",
+                "down_mbps",
+                "obfs",
+                "password",
+                "network",
+                "tls",
+                "bbr_profile",
+                "brutal_debug",
+                "disable_chrome_parrot",
+                "realm",
+            ];
+            keys.extend(QUIC_KEYS);
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "hysteria2 outbound")?;
+            // protocol/hysteria2/outbound.go NewOutbound: obfs password
+            // required, unknown obfs type rejected. Gecko/realm/port
+            // hopping/brutal-debug are unimplemented here; detour needs
+            // a UDP data plane through another outbound (not ported).
+            let mut extra = vec!["detour", "hop_interval", "hop_interval_max", "realm"];
+            if !get_str_list(obj, "server_ports").is_empty() {
+                extra.push("server_ports");
+            }
+            if get_bool(obj, "brutal_debug") {
+                extra.push("brutal_debug");
+            }
+            match get_str(obj, "bbr_profile").as_deref() {
+                None | Some("" | "standard") => {}
+                Some("conservative" | "aggressive") => extra.push("bbr_profile"),
+                Some(other) => {
+                    return Err(invalid(format!("unknown bbr_profile: {other}")));
+                }
+            }
+            let mut obfs_password = None;
+            if let Some(obfs) = obj.get("obfs") {
+                let obfs = obj_of(obfs, "hysteria2 obfs")?;
+                check_keys(
+                    obfs,
+                    &["type", "password", "min_packet_size", "max_packet_size"],
+                    "hysteria2 obfs",
+                )?;
+                if get_str(obfs, "password").is_none_or(|p| p.is_empty()) {
+                    return Err(invalid("missing obfs password"));
+                }
+                match get_str(obfs, "type").as_deref() {
+                    Some("salamander") => obfs_password = get_str(obfs, "password"),
+                    Some("gecko") => extra.push("obfs(gecko)"),
+                    other => {
+                        return Err(invalid(format!(
+                            "unknown obfs type: {}",
+                            other.unwrap_or_default()
+                        )));
+                    }
+                }
+            }
+            collect_unimpl(obj, "hysteria2 outbound", &extra)?;
+            let up_mbps = obj.get("up_mbps").and_then(Value::as_i64).unwrap_or(0);
+            let down_mbps = obj.get("down_mbps").and_then(Value::as_i64).unwrap_or(0);
+            if up_mbps < 0 || down_mbps < 0 {
+                return Err(invalid(
+                    "hysteria2 outbound: up_mbps/down_mbps must not be negative",
+                ));
+            }
+            let (server, server_port) = server_of(obj, "hysteria2 outbound")?;
+            let tls = parse_tls(obj, "hysteria2 outbound")?;
+            if !tls.as_ref().is_some_and(|t| t.enabled) {
+                return Err(invalid("hysteria2 outbound: tls required"));
+            }
+            OutboundKind::Hysteria2 {
+                server,
+                server_port,
+                up_mbps,
+                down_mbps,
+                obfs_password,
+                password: get_str(obj, "password").unwrap_or_default(),
+                tls,
+                quic: parse_quic(obj, "hysteria2 outbound")?,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
+        "tuic" => {
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "server",
+                "server_port",
+                "uuid",
+                "password",
+                "congestion_control",
+                "udp_relay_mode",
+                "udp_over_stream",
+                "zero_rtt_handshake",
+                "heartbeat",
+                "network",
+                "tls",
+            ];
+            keys.extend(QUIC_KEYS);
+            keys.extend(DIALER_UNIMPL);
+            check_keys(obj, &keys, "tuic outbound")?;
+            collect_unimpl(obj, "tuic outbound", &["detour"])?;
+            // protocol/tuic/outbound.go NewOutbound.
+            let uuid = get_str(obj, "uuid").unwrap_or_default();
+            if parse_uuid(&uuid).is_none() {
+                return Err(invalid("invalid uuid"));
+            }
+            let udp_relay_mode = get_str(obj, "udp_relay_mode").unwrap_or_default();
+            if !["", "native", "quic"].contains(&udp_relay_mode.as_str()) {
+                return Err(invalid(format!("unknown udp_relay_mode: {udp_relay_mode}")));
+            }
+            let udp_over_stream = get_bool(obj, "udp_over_stream");
+            if udp_over_stream && !udp_relay_mode.is_empty() {
+                return Err(invalid("udp_over_stream is conflict with udp_relay_mode"));
+            }
+            // sing-quic tuic/client.go NewClient congestion switch;
+            // new_reno has no quinn equivalent (cubic/bbr only).
+            let congestion_control = get_str(obj, "congestion_control").unwrap_or_default();
+            match congestion_control.as_str() {
+                "" | "cubic" | "bbr" => {}
+                "new_reno" => {
+                    return Err(invalid(
+                        "tuic outbound: congestion_control new_reno unimplemented",
+                    ));
+                }
+                other => {
+                    return Err(invalid(format!(
+                        "unknown congestion control algorithm: {other}"
+                    )));
+                }
+            }
+            if let Some(hb) = get_str(obj, "heartbeat") {
+                if parse_duration(&hb).is_none() {
+                    return Err(invalid(format!("tuic outbound: invalid heartbeat: {hb}")));
+                }
+            }
+            let (server, server_port) = server_of(obj, "tuic outbound")?;
+            let tls = parse_tls(obj, "tuic outbound")?;
+            if !tls.as_ref().is_some_and(|t| t.enabled) {
+                return Err(invalid("tuic outbound: tls required"));
+            }
+            OutboundKind::Tuic {
+                server,
+                server_port,
+                uuid,
+                password: get_str(obj, "password").unwrap_or_default(),
+                congestion_control,
+                udp_relay_mode,
+                udp_over_stream,
+                zero_rtt_handshake: get_bool(obj, "zero_rtt_handshake"),
+                heartbeat: get_str(obj, "heartbeat"),
+                tls,
+                quic: parse_quic(obj, "tuic outbound")?,
+                detour: get_str(obj, "detour"),
+                domain_resolver: opt_resolver(obj)?,
+            }
+        }
         "selector" => {
             check_keys(
                 obj,
@@ -953,6 +1165,86 @@ fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
     Ok(Outbound { tag, kind })
 }
 
+/// QUICOptions fields (option/http.go) flattened into QUIC outbounds.
+const QUIC_KEYS: &[&str] = &[
+    "idle_timeout",
+    "keep_alive_period",
+    "stream_receive_window",
+    "connection_receive_window",
+    "max_concurrent_streams",
+    "initial_packet_size",
+    "disable_path_mtu_discovery",
+];
+
+fn parse_memory_bytes(v: &Value) -> Option<u64> {
+    // byteformats.MemoryBytes: plain number, or string with a
+    // B/KB/MB/GB (decimal) or KiB/MiB/GiB (binary) suffix.
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let s = v.as_str()?.trim();
+    let (num, mult) = [
+        ("KiB", 1u64 << 10),
+        ("MiB", 1 << 20),
+        ("GiB", 1 << 30),
+        ("KB", 1_000),
+        ("MB", 1_000_000),
+        ("GB", 1_000_000_000),
+        ("B", 1),
+    ]
+    .iter()
+    .find_map(|(suffix, mult)| s.strip_suffix(suffix).map(|n| (n.trim(), *mult)))
+    .unwrap_or((s, 1));
+    num.parse::<f64>().ok().map(|n| (n * mult as f64) as u64)
+}
+
+fn parse_quic(obj: &Map<String, Value>, what: &str) -> Result<QuicOptions, ConfigError> {
+    for field in ["idle_timeout", "keep_alive_period"] {
+        if let Some(v) = get_str(obj, field) {
+            if parse_duration(&v).is_none() {
+                return Err(invalid(format!("{what}: invalid {field}: {v}")));
+            }
+        }
+    }
+    let window = |field: &str| -> Result<Option<u64>, ConfigError> {
+        match obj.get(field) {
+            None => Ok(None),
+            Some(v) => parse_memory_bytes(v)
+                .map(Some)
+                .ok_or_else(|| invalid(format!("{what}: invalid {field}"))),
+        }
+    };
+    Ok(QuicOptions {
+        idle_timeout: get_str(obj, "idle_timeout"),
+        keep_alive_period: get_str(obj, "keep_alive_period"),
+        stream_receive_window: window("stream_receive_window")?,
+        connection_receive_window: window("connection_receive_window")?,
+        max_concurrent_streams: obj
+            .get("max_concurrent_streams")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        initial_packet_size: obj
+            .get("initial_packet_size")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        disable_path_mtu_discovery: get_bool(obj, "disable_path_mtu_discovery"),
+    })
+}
+
+/// Strict UUID (hyphenated or 32 hex digits), as gofrs/uuid FromString
+/// accepts in protocol/tuic/outbound.go.
+pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || (s.contains('-') && s.len() != 36) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 /// DialerOptions fields (option/outbound.go) not yet ported.
 const DIALER_UNIMPL: &[&str] = &[
     "bind_interface",
@@ -983,9 +1275,11 @@ fn collect_unimpl(obj: &Map<String, Value>, what: &str, extra: &[&str]) -> Resul
         .chain(extra)
         .copied()
         .filter(|k| {
-            obj.get(*k).is_some_and(|v| {
-                !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new())
-            })
+            // Entries like "obfs(gecko)" are literal problem labels.
+            k.contains('(')
+                || obj.get(*k).is_some_and(|v| {
+                    !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new())
+                })
         })
         .collect();
     if obj
@@ -1760,7 +2054,9 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
             | OutboundKind::Vmess { detour, .. }
             | OutboundKind::Trojan { detour, .. }
             | OutboundKind::AnyTls { detour, .. }
-            | OutboundKind::ShadowTls { detour, .. } => {
+            | OutboundKind::ShadowTls { detour, .. }
+            | OutboundKind::Hysteria2 { detour, .. }
+            | OutboundKind::Tuic { detour, .. } => {
                 if let Some(d) = detour {
                     check_ref(d, "detour", problems);
                 }
@@ -1963,6 +2259,12 @@ fn validate(options: &Options, problems: &mut Vec<String>) {
             }
             | OutboundKind::ShadowTls {
                 domain_resolver, ..
+            }
+            | OutboundKind::Hysteria2 {
+                domain_resolver, ..
+            }
+            | OutboundKind::Tuic {
+                domain_resolver, ..
             } => check_resolver(domain_resolver, "domain_resolver", problems),
             _ => {}
         }
@@ -2026,14 +2328,68 @@ mod tests {
 
     #[test]
     fn strict_and_unimplemented_reported() {
-        let err = parse(r#"{"outbounds":[{"type":"hysteria2","tag":"a"}],"bogus":1}"#)
+        let err = parse(r#"{"outbounds":[{"type":"ssh","tag":"a"}],"bogus":1}"#)
             .unwrap_err()
             .to_string();
+        assert!(err.contains("unimplemented outbound type: ssh"), "{err}");
+        assert!(err.contains("unknown top-level field: bogus"), "{err}");
+    }
+
+    #[test]
+    fn quic_outbound_validation() {
+        // option/hysteria2.go + protocol/hysteria2/outbound.go.
+        let err = parse(
+            r#"{"outbounds":[{"type":"hysteria2","tag":"a","server":"127.0.0.1",
+               "server_port":443,"server_ports":["2000:3000"],"hop_interval":"30s",
+               "obfs":{"type":"gecko","password":"x"},"tls":{"enabled":true}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        for want in ["server_ports", "hop_interval", "obfs(gecko)"] {
+            assert!(err.contains(want), "{want} missing in {err}");
+        }
+        let err = parse(
+            r#"{"outbounds":[{"type":"hysteria2","tag":"a","server":"127.0.0.1",
+               "server_port":443,"obfs":{"type":"salamander"}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("missing obfs password"), "{err}");
+        // option/tuic.go + protocol/tuic/outbound.go.
+        let err = parse(
+            r#"{"outbounds":[{"type":"tuic","tag":"a","server":"127.0.0.1",
+               "server_port":443,"uuid":"nope","tls":{"enabled":true}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid uuid"), "{err}");
+        let err = parse(
+            r#"{"outbounds":[{"type":"tuic","tag":"a","server":"127.0.0.1",
+               "server_port":443,"uuid":"00000000-0000-0000-0000-000000000001",
+               "udp_over_stream":true,"udp_relay_mode":"quic",
+               "tls":{"enabled":true}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
-            err.contains("unimplemented outbound type: hysteria2"),
+            err.contains("udp_over_stream is conflict with udp_relay_mode"),
             "{err}"
         );
-        assert!(err.contains("unknown top-level field: bogus"), "{err}");
+        // Valid forms parse (QUICOptions flattened, MemoryBytes string).
+        parse(
+            r#"{"outbounds":[
+              {"type":"hysteria2","tag":"h","server":"example.com","server_port":443,
+               "up_mbps":100,"down_mbps":200,
+               "obfs":{"type":"salamander","password":"x"},"password":"y",
+               "stream_receive_window":"8MB","idle_timeout":"30s",
+               "tls":{"enabled":true,"server_name":"example.com"}},
+              {"type":"tuic","tag":"t","server":"example.com","server_port":443,
+               "uuid":"00000000-0000-0000-0000-000000000001","password":"y",
+               "congestion_control":"bbr","udp_relay_mode":"native",
+               "zero_rtt_handshake":true,"heartbeat":"10s",
+               "tls":{"enabled":true,"alpn":["h3"]}}]}"#,
+        )
+        .unwrap();
     }
 
     #[test]

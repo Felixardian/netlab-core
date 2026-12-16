@@ -156,13 +156,10 @@ async fn reject_rule_and_unimplemented_listed() {
 
     let err = singbox_config::parse(
         r#"{"inbounds":[{"type":"tun","tag":"tun-in"}],
-            "outbounds":[{"type":"hysteria2","tag":"v"}]}"#,
+            "outbounds":[{"type":"ssh","tag":"v"}]}"#,
     )
     .unwrap_err()
     .to_string();
     assert!(err.contains("unimplemented inbound type: tun"), "{err}");
-    assert!(
-        err.contains("unimplemented outbound type: hysteria2"),
-        "{err}"
-    );
+    assert!(err.contains("unimplemented outbound type: ssh"), "{err}");
 }

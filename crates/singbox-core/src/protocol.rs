@@ -54,7 +54,7 @@ pub fn socksaddr(host: &str, port: u16) -> Vec<u8> {
 }
 
 #[allow(deprecated)]
-fn tls_client_config(
+pub(crate) fn tls_client_config(
     tls: &TlsOptions,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Result<rustls::ClientConfig, CoreError> {
@@ -143,7 +143,7 @@ where
 }
 
 #[derive(Debug)]
-struct InsecureVerifier;
+pub(crate) struct InsecureVerifier;
 impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
     fn verify_server_cert(
         &self,

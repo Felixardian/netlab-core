@@ -26,3 +26,7 @@ jobs:
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: cargo test -p singbox-core --test dns -- --ignored udp_dns_real_loopback
+      - name: Real UDP QUIC (hysteria2/tuic) test
+        env:
+          SINGBOX_RUST_UDP_TESTS: "1"
+        run: cargo test -p singbox-core --test protocol4 -- --ignored

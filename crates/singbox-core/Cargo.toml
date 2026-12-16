@@ -22,9 +22,21 @@ getrandom = { workspace = true }
 blake3 = { workspace = true }
 aes = { workspace = true }
 sha3 = { workspace = true }
+quinn = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+http = { workspace = true }
+blake2 = { workspace = true }
+bytes = { workspace = true }
 
 [dev-dependencies]
 rcgen = "0.13"
+quinn = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
+blake2 = { workspace = true }
 blake3 = { workspace = true }
 aes = { workspace = true }
 sha3 = { workspace = true }

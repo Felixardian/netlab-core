@@ -16,6 +16,7 @@
 pub mod anytls;
 pub mod dns;
 pub mod protocol;
+pub mod quic;
 pub mod shadowtls;
 pub mod urltest;
 pub mod vmess;
@@ -60,6 +61,7 @@ pub struct Engine {
     rr: AtomicUsize,
     pub(crate) dns_state: dns::DnsState,
     anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
+    pub(crate) quic_clients: Mutex<HashMap<String, Arc<quic::QuicCache>>>,
 }
 
 pub enum RouteDecision {
@@ -78,6 +80,7 @@ impl Engine {
             rr: AtomicUsize::new(0),
             dns_state: dns::DnsState::new(),
             anytls_clients: Mutex::new(HashMap::new()),
+            quic_clients: Mutex::new(HashMap::new()),
         })
     }
 
@@ -461,12 +464,87 @@ impl Engine {
                 let tls = tls.as_ref().expect("config requires tls");
                 shadowtls::shadowtls_dial(stream, version, &password, tls, &server).await
             }
+            Some(OutboundKind::Hysteria2 {
+                server,
+                server_port,
+                up_mbps,
+                down_mbps,
+                obfs_password,
+                password,
+                tls,
+                quic: quic_options,
+                domain_resolver,
+                ..
+            }) => {
+                let cache = self.quic_cache(tag);
+                let tls = tls.as_ref().expect("config requires tls");
+                quic::hysteria2_dial(
+                    self,
+                    &cache,
+                    &quic::Hysteria2Params {
+                        server: &server,
+                        server_port,
+                        up_mbps,
+                        down_mbps,
+                        obfs_password: obfs_password.as_deref(),
+                        password: &password,
+                        tls,
+                        quic: &quic_options,
+                        domain_resolver: domain_resolver.as_ref(),
+                    },
+                    target,
+                )
+                .await
+            }
+            Some(OutboundKind::Tuic {
+                server,
+                server_port,
+                uuid,
+                password,
+                congestion_control,
+                zero_rtt_handshake,
+                heartbeat,
+                tls,
+                quic: quic_options,
+                domain_resolver,
+                ..
+            }) => {
+                let cache = self.quic_cache(tag);
+                let tls = tls.as_ref().expect("config requires tls");
+                quic::tuic_dial(
+                    self,
+                    &cache,
+                    &quic::TuicParams {
+                        server: &server,
+                        server_port,
+                        uuid: &uuid,
+                        password: &password,
+                        congestion_control: &congestion_control,
+                        zero_rtt_handshake,
+                        heartbeat: heartbeat.as_deref(),
+                        tls,
+                        quic: &quic_options,
+                        domain_resolver: domain_resolver.as_ref(),
+                    },
+                    target,
+                )
+                .await
+            }
             Some(_) => {
                 let leaf = self.resolve_group(tag, 0)?;
                 Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await
             }
             None => Err(msg(format!("unknown outbound: {tag}"))),
         }
+    }
+
+    pub(crate) fn quic_cache(&self, tag: &str) -> Arc<quic::QuicCache> {
+        self.quic_clients
+            .lock()
+            .unwrap()
+            .entry(tag.to_string())
+            .or_insert_with(|| Arc::new(quic::QuicCache::new()))
+            .clone()
     }
 
     /// Connect to a proxy server: via detour leaf, else resolve the server
