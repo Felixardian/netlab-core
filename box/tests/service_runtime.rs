@@ -1453,10 +1453,7 @@ fn decode_chunked(raw: &[u8]) -> Vec<u8> {
         .unwrap_or(raw.len());
     let mut rest = &raw[head_end..];
     let mut out = Vec::new();
-    loop {
-        let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") {
         let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..line_end]).trim(), 16)
             .unwrap_or(0);
         if size == 0 || rest.len() < line_end + 2 + size {
