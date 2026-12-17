@@ -26,6 +26,25 @@ impl Engine {
         from_index: usize,
         allow_sniff: bool,
     ) -> Result<RoutePlan, CoreError> {
+        // FakeIP destinations route by their reverse domain
+        // (route/route.go metadata rewrite), including sync
+        // callers like the tun JudgeFlow reject/hijack
+        // pre-check, which otherwise matched ip_cidr rules
+        // against the fake address instead of domain rules.
+        let mut owned;
+        let target = match target
+            .host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .and_then(|ip| self.dns_state.fakeip_reverse(ip))
+        {
+            Some(domain) => {
+                owned = target.clone();
+                owned.host = domain;
+                &owned
+            }
+            None => target,
+        };
         let target = self.with_host_environment(target);
         let mut plan = RoutePlan {
             decision: None,

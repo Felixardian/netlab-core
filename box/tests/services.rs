@@ -610,3 +610,186 @@ async fn dialer_options_bind_and_timeout() {
     };
     assert!(err.contains("network_type"), "{err}");
 }
+
+/// Stored-method zip, single top directory (GitHub archive shape).
+fn make_ui_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in data {
+            crc ^= *byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let offset = out.len() as u32;
+        let crc = crc32(data);
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[tokio::test]
+async fn external_ui_download_serve_and_failure_does_not_block() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let zip = make_ui_zip(&[
+        ("Yacd-meta-gh-pages/index.html", b"<h1>yacd</h1>"),
+        ("Yacd-meta-gh-pages/assets/app.js", b"console.log(1)"),
+    ]);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    {
+        let hits = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = server.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let zip = zip.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&chunk[..n]);
+                                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nETag: \"ui1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        zip.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&zip).await;
+                });
+            }
+        });
+    }
+    let base = temp_dir("external-ui");
+    let ui_dir = base.join("ui"); // missing: must download, not fail startup
+    let config = format!(
+        r#"{{
+          "log": {{"level": "info"}},
+          "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "route": {{"final": "direct"}},
+          "experimental": {{
+            "clash_api": {{
+              "external_controller": "127.0.0.1:0",
+              "external_ui": {ui:?},
+              "external_ui_download_url": "http://{server_addr}/gh-pages.zip",
+              "external_ui_http_client": {{"detour": "direct"}}
+            }}
+          }}
+        }}"#,
+        ui = ui_dir.to_string_lossy()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api bound");
+    let mut body = String::new();
+    for _ in 0..40 {
+        let (status, text) = http(api, "GET", "/ui/", None, None).await;
+        if status == 200 {
+            body = text;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(body.contains("<h1>yacd</h1>"), "{body}");
+    assert!(ui_dir.join("assets/app.js").exists());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Restart with the managed directory present and the same
+    // URL: no re-download.
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api bound");
+    let (status, body) = http(api, "GET", "/ui/", None, None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("<h1>yacd</h1>"), "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "existing UI re-downloaded");
+
+    // Download failure (closed port, legacy detour field):
+    // startup succeeds, API serves, UI is 404.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+    let missing_dir = base.join("ui-missing");
+    let config = format!(
+        r#"{{
+          "log": {{"level": "info"}},
+          "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "route": {{"final": "direct"}},
+          "experimental": {{
+            "clash_api": {{
+              "external_controller": "127.0.0.1:0",
+              "external_ui": {ui:?},
+              "external_ui_download_url": "http://{closed_addr}/gh-pages.zip",
+              "external_ui_download_detour": "direct"
+            }}
+          }}
+        }}"#,
+        ui = missing_dir.to_string_lossy()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api bound");
+    let (status, _) = http(api, "GET", "/version", None, None).await;
+    assert_eq!(status, 200);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let (status, _) = http(api, "GET", "/ui/", None, None).await;
+    assert_eq!(status, 404);
+}

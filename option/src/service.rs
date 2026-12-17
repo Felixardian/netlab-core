@@ -970,7 +970,7 @@ pub struct ClashApiOptions {
     pub external_ui: Option<String>,
     pub external_ui_download_url: Option<String>,
     pub external_ui_download_detour: Option<String>,
-    pub external_ui_http_client: bool,
+    pub external_ui_http_client: Option<HttpClientRef>,
     pub external_ui_update_interval: Option<String>,
     pub secret: Option<String>,
     pub default_mode: Option<String>,
@@ -1092,7 +1092,10 @@ fn parse_clash_api(v: &Value) -> Result<ClashApiOptions, ConfigError> {
             .filter(|s| !s.is_empty()),
         external_ui_download_detour: get_str(obj, "external_ui_download_detour")
             .filter(|s| !s.is_empty()),
-        external_ui_http_client: obj.contains_key("external_ui_http_client"),
+        external_ui_http_client: match obj.get("external_ui_http_client") {
+            Some(v) => parse_http_client_ref(v, "experimental.clash_api.external_ui_http_client")?,
+            None => None,
+        },
         external_ui_update_interval: get_str(obj, "external_ui_update_interval"),
         secret: get_str(obj, "secret").filter(|s| !s.is_empty()),
         default_mode: get_str(obj, "default_mode").filter(|s| !s.is_empty()),

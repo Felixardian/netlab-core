@@ -42,7 +42,7 @@
 
 use super::{decode, decode_object, encode, err, int_value, Object, UiError, UiResult, Value};
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1022,7 +1022,7 @@ impl HttpTransport for DirectHttpTransport {
         let mut last_error = NetError::Failed;
         let mut stream = None;
         for address in addresses {
-            match TcpStream::connect_timeout(&address, self.timeout) {
+            match common::connect_tcp_std(address, self.timeout) {
                 Ok(connected) => {
                     stream = Some(connected);
                     break;

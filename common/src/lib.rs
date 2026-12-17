@@ -18,11 +18,11 @@ pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
 pub use log::{Level as LogLevel, LogEntry, LogSink, Logger};
 pub use platform::{
     auto_detect_interface, bind_interface, bind_tcp_listener, bind_tproxy_tcp, bind_tproxy_udp,
-    bind_tproxy_writeback, bind_udp, bind_udp_listener, connect_tcp, current_dialer_options,
-    default_interface, default_mark, host_interfaces, original_destination, protect_fd,
-    protect_std_udp, recv_tproxy_udp, set_auto_detect_interface, set_bind_interface,
+    bind_tproxy_writeback, bind_udp, bind_udp_listener, connect_tcp, connect_tcp_std,
+    current_dialer_options, default_interface, default_mark, host_interfaces, original_destination,
+    protect_fd, protect_std_udp, recv_tproxy_udp, set_auto_detect_interface, set_bind_interface,
     set_default_interface, set_default_mark, set_host_interfaces, set_socket_protector,
     socket_protector, with_dialer_options, ConnectionOwner, DefaultInterface, DialerOptions,
     HostInterface, SocketProtector,
 };
-pub use stream::{BoxStream, Io};
+pub use stream::{current_vision_splice, with_vision_splice, BoxStream, Io, VisionSplice};

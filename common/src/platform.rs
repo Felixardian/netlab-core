@@ -17,14 +17,19 @@
 //!
 //! Wiring (official `option/route.go` AutoDetectInterface +
 //! libbox platform): the engine sets [`set_auto_detect_interface`]
-//! from `route.auto_detect_interface` at start. Only then does
-//! egress control apply: the host protector callback when one is
-//! registered (Android `VpnService.protect`), otherwise binding
-//! the socket to the host-pushed default interface
-//! ([`set_default_interface`], fed by libbox
-//! `UpdateDefaultInterface`; SO_BINDTODEVICE on Linux/Android).
-//! With the option off, egress sockets are left alone exactly as
-//! upstream leaves them. Without a host there is no interface
+//! from `route.auto_detect_interface` at start. A registered
+//! host protector callback (Android `VpnService.protect`) is
+//! ALWAYS applied to egress sockets, whether or not the config
+//! sets `auto_detect_interface`: the host registering it means
+//! kernel sockets must bypass its VPN interface, and gating it
+//! on the config flag made every direct/DoH dial loop back into
+//! the tun inbound (connect timeouts, RST aborts) for configs
+//! that omit the flag, which the Go libbox build tolerated.
+//! Interface binding (the desktop auto-detect mechanism,
+//! [`set_default_interface`], fed by libbox
+//! `UpdateDefaultInterface`; SO_BINDTODEVICE on Linux/Android)
+//! still requires `auto_detect_interface`. Without a host there
+//! is no interface
 //! monitor in this kernel, so auto-detect with neither protector
 //! nor pushed interface is a no-op (stated deviation: upstream
 //! desktop builds watch the OS default route themselves).
@@ -485,28 +490,24 @@ fn in_netns<T>(_path: &str, _create: impl FnOnce() -> io::Result<T>) -> io::Resu
 }
 
 /// Apply egress control to `fd`: route.default_mark (SO_MARK),
-/// route.default_interface binding, and auto-detect control
-/// (host protector when registered, else default-interface
-/// binding) when `route.auto_detect_interface` is on. An error
-/// aborts the dial, as upstream.
+/// route.default_interface binding, the host protector callback
+/// whenever one is registered (see module docs: Android
+/// `VpnService.protect` must not depend on the config's
+/// `auto_detect_interface` flag), and default-interface binding
+/// when `route.auto_detect_interface` is on and no protector is
+/// registered. An error aborts the dial, as upstream.
 pub fn protect_fd(fd: i32) -> io::Result<()> {
     set_socket_mark(fd, default_mark())?;
     if let Some(name) = bind_interface() {
         bind_to_interface(fd, &name)?;
     }
-    if !auto_detect_interface() {
+    if let Some(protector) = socket_protector() {
+        return protector(fd);
+    }
+    if !auto_detect_interface() || bind_interface().is_some() {
         return Ok(());
     }
-    match socket_protector() {
-        Some(protector) => protector(fd),
-        None => {
-            if bind_interface().is_some() {
-                Ok(())
-            } else {
-                bind_to_interface(fd, &default_interface().name)
-            }
-        }
-    }
+    bind_to_interface(fd, &default_interface().name)
 }
 
 #[cfg(unix)]
@@ -530,6 +531,90 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<tokio::net::TcpStream> 
         return connect_tcp_network_types(addr, &options).await;
     }
     connect_tcp_with(addr, &options).await
+}
+
+/// Blocking TCP connect for synchronous callers (script
+/// $httpClient, UI direct probe): same pre-connect egress
+/// protection as [`connect_tcp`]. `TcpStream::connect_timeout`
+/// alone would send the SYN through the tun interface before
+/// any protect could run.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::net::TcpStream> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let domain = if addr.is_ipv6() {
+        libc::AF_INET6
+    } else {
+        libc::AF_INET
+    };
+    // SAFETY: plain socket creation; fd owned by the stream.
+    let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd just created and owned here.
+    let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    let options = current_dialer_options();
+    if let Some(bind) = options.bind_address(addr) {
+        // Best-effort parity with connect_tcp_with's bind.
+        let (storage, len) = sockaddr_storage(bind);
+        // SAFETY: storage holds a valid sockaddr of length len.
+        if unsafe { libc::bind(fd, &storage as *const _ as *const libc::sockaddr, len) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    apply_dialer_options(stream.as_raw_fd(), &options, true)?;
+    protect_fd(stream.as_raw_fd())?;
+    stream.set_nonblocking(true)?;
+    let (storage, len) = sockaddr_storage(addr);
+    // SAFETY: storage holds a valid sockaddr of length len.
+    let rc = unsafe { libc::connect(fd, &storage as *const _ as *const libc::sockaddr, len) };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::WouldBlock {
+            return Err(error);
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: poll on the owned fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, millis) };
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("connect {addr} timeout"),
+            ));
+        }
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut err: i32 = 0;
+        let mut err_len = std::mem::size_of::<i32>() as libc::socklen_t;
+        // SAFETY: getsockopt SO_ERROR into local.
+        unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut err as *mut i32 as *mut libc::c_void,
+                &mut err_len,
+            );
+        }
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err));
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::net::TcpStream> {
+    // No pre-connect fd control ported here; the protector
+    // callback is the Android/Linux mechanism above.
+    std::net::TcpStream::connect_timeout(&addr, timeout)
 }
 
 async fn connect_tcp_network_types(
@@ -1284,14 +1369,15 @@ mod tests {
             seen.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })));
-        // Option off: egress control does not apply (upstream).
+        // A registered host protector applies even with
+        // auto_detect_interface off (Android VpnService.protect
+        // must bypass the tun regardless of the config flag).
         set_auto_detect_interface(false);
         protect_fd(0).unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        // Option on: host protector is consulted.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         set_auto_detect_interface(true);
         protect_fd(0).unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         // No protector: bind to the host-pushed default interface.
         set_socket_protector(None);
         set_default_interface(DefaultInterface {

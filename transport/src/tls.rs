@@ -322,7 +322,10 @@ pub async fn tls_wrap(
     let stream = maybe_fragment(stream, tls);
     let handshake = async {
         if (tls.reality.as_ref().is_some_and(|r| r.enabled)
-            || tls.utls.as_ref().is_some_and(|u| u.enabled))
+            || tls.utls.as_ref().is_some_and(|u| u.enabled)
+            // Vision splice needs the hand-written record layer
+            // (rustls cannot hand raw records over mid-stream).
+            || common::current_vision_splice().is_some())
             && !tls.ech.as_ref().is_some_and(|e| e.enabled)
         {
             let roots = custom_roots(tls)?;

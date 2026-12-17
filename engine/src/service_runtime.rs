@@ -4117,16 +4117,24 @@ async fn dashboard_fetch(
         }
         other => return Err(msg(format!("unexpected status: {other}"))),
     }
-    dashboard_extract(dir, &response.body, &response.etag)?;
+    extract_zip_dir(dir, &response.body, &response.etag, "dashboard")?;
     engine.log(LogLevel::Info, "dashboard: updated".to_string());
     Ok(response.etag)
 }
 
 /// Minimal zip extraction (archive/zip): central directory,
 /// stored + deflate entries, single-top-directory trim,
-/// path traversal rejection, atomic dir swap via .tmp.
-fn dashboard_extract(dir: &str, body: &[u8], etag: &str) -> Result<(), CoreError> {
-    let entries = zip_entries(body)?;
+/// path traversal rejection, atomic dir swap via .tmp. Shared by
+/// the api dashboard (service/api/dashboard.go) and clash_api
+/// external UI (experimental/clashapi/server.go) downloads; the
+/// extracted `.etag` file marks the directory as managed.
+pub(crate) fn extract_zip_dir(
+    dir: &str,
+    body: &[u8],
+    etag: &str,
+    label: &str,
+) -> Result<(), CoreError> {
+    let entries = zip_entries(body, label)?;
     let trim_dir = zip_single_directory(&entries);
     let temp_dir = format!("{dir}.tmp");
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -4148,7 +4156,7 @@ fn dashboard_extract(dir: &str, body: &[u8], etag: &str) -> Result<(), CoreError
                 .any(|p| *p == ".." || *p == "." || p.is_empty())
             {
                 return Err(msg(format!(
-                    "invalid dashboard archive entry: {}",
+                    "invalid {label} archive entry: {}",
                     entry.name
                 )));
             }
@@ -4156,7 +4164,7 @@ fn dashboard_extract(dir: &str, body: &[u8], etag: &str) -> Result<(), CoreError
             if let Some(parent) = save_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&save_path, zip_entry_data(body, entry)?)?;
+            std::fs::write(&save_path, zip_entry_data(body, entry, label)?)?;
         }
         std::fs::write(std::path::Path::new(&temp_dir).join(".etag"), etag)?;
         Ok(())
@@ -4177,7 +4185,7 @@ struct ZipEntry {
     local_offset: usize,
 }
 
-fn zip_entries(body: &[u8]) -> Result<Vec<ZipEntry>, CoreError> {
+fn zip_entries(body: &[u8], label: &str) -> Result<Vec<ZipEntry>, CoreError> {
     // End of central directory record (scan last 64KiB).
     let scan = body.len().saturating_sub(65_557);
     let mut eocd = None;
@@ -4187,13 +4195,13 @@ fn zip_entries(body: &[u8]) -> Result<Vec<ZipEntry>, CoreError> {
             break;
         }
     }
-    let eocd = eocd.ok_or_else(|| msg("dashboard archive: not a zip file"))?;
+    let eocd = eocd.ok_or_else(|| msg(format!("{label} archive: not a zip file")))?;
     let count = u16::from_le_bytes(body[eocd + 10..eocd + 12].try_into().unwrap()) as usize;
     let mut pos = u32::from_le_bytes(body[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
     let mut entries = Vec::new();
     for _ in 0..count {
         if pos + 46 > body.len() || body[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
-            return Err(msg("dashboard archive: bad central directory"));
+            return Err(msg(format!("{label} archive: bad central directory")));
         }
         let method = u16::from_le_bytes(body[pos + 10..pos + 12].try_into().unwrap());
         let compressed_size =
@@ -4215,17 +4223,17 @@ fn zip_entries(body: &[u8]) -> Result<Vec<ZipEntry>, CoreError> {
     Ok(entries)
 }
 
-fn zip_entry_data(body: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, CoreError> {
+fn zip_entry_data(body: &[u8], entry: &ZipEntry, label: &str) -> Result<Vec<u8>, CoreError> {
     let pos = entry.local_offset;
     if pos + 30 > body.len() || body[pos..pos + 4] != [0x50, 0x4b, 0x03, 0x04] {
-        return Err(msg("dashboard archive: bad local header"));
+        return Err(msg(format!("{label} archive: bad local header")));
     }
     let name_len = u16::from_le_bytes(body[pos + 26..pos + 28].try_into().unwrap()) as usize;
     let extra_len = u16::from_le_bytes(body[pos + 28..pos + 30].try_into().unwrap()) as usize;
     let start = pos + 30 + name_len + extra_len;
     let end = start + entry.compressed_size;
     if end > body.len() {
-        return Err(msg("dashboard archive: truncated entry"));
+        return Err(msg(format!("{label} archive: truncated entry")));
     }
     match entry.method {
         0 => Ok(body[start..end].to_vec()),
@@ -4235,11 +4243,11 @@ fn zip_entry_data(body: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, CoreError> {
             let mut out = Vec::new();
             decoder
                 .read_to_end(&mut out)
-                .map_err(|e| msg(format!("dashboard archive: inflate: {e}")))?;
+                .map_err(|e| msg(format!("{label} archive: inflate: {e}")))?;
             Ok(out)
         }
         other => Err(msg(format!(
-            "dashboard archive: unsupported compression method {other}"
+            "{label} archive: unsupported compression method {other}"
         ))),
     }
 }

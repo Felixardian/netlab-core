@@ -10,17 +10,19 @@
 //! inner TLS -> pad to 900+rand(500), else rand(256). Content is
 //! reshaped into 8192-byte chunks (xrayChunkSize).
 //!
-//! Deviation (explicit): official VisionConn can switch to
-//! "direct" mode, splicing inner TLS records around the outer TLS
-//! connection (needs raw socket + TLS input buffers). Our stream
-//! is already TLS-decrypted and opaque, so we never send
-//! commandPaddingDirect; when inner TLS application data is seen
-//! we send commandPaddingEnd and keep using the outer TLS, which
-//! is wire-compatible with servers (they stop unpadding and keep
-//! reading through TLS) but loses the splice speedup. If a server
-//! nevertheless sends commandPaddingDirect, following bytes would
-//! be raw inner records outside the outer TLS and cannot be read
-//! through this stream; that case errors by closing the read side.
+//! Downlink splice: when the server sends commandPaddingDirect
+//! its following bytes are raw inner-TLS records outside the
+//! outer TLS. The TLS record layer and this unpadding layer
+//! coordinate through `common::VisionSplice` (record-at-a-time
+//! handover + ack, principle after clash-rs SplicableTlsStream
+//! and meow-rs directional passthrough, implemented
+//! independently): this layer acks every plaintext chunk it
+//! parses and flags raw mode on the direct block, after which
+//! the TLS bridge copies socket bytes through untouched.
+//! Uplink never sends commandPaddingDirect (clash-rs model);
+//! it ends padding with commandPaddingEnd once inner TLS
+//! application data (or non-TLS data) is seen, meow-rs style,
+//! and keeps writing through the outer TLS.
 
 use common::BoxStream;
 use std::sync::{Arc, Mutex};
@@ -159,16 +161,18 @@ fn wrap_vless(
                         f.filter(data);
                         (f.is_tls, f.is_tls12_or_above, f.packets_left)
                     };
-                    // Never send padding-end/direct: official
-                    // peers answer padding-end by switching the
-                    // response to direct splice (raw bytes around
-                    // the outer TLS), which this opaque TLS stream
-                    // cannot read (interop: vless-vision large
-                    // transfer closed after the first END block).
-                    // Padding forever is wire-compatible; cost is
-                    // per-block overhead (module deviation).
-                    let command = COMMAND_CONTINUE;
-                    let _ = (is_tls12, packets_left);
+                    // End padding once the inner flow is TLS
+                    // application data, or immediately for
+                    // non-TLS data (meow-rs vision client);
+                    // never send padding-direct on the uplink
+                    // (clash-rs model: uplink stays in outer TLS).
+                    let starts_app_data = data.len() >= 3 && data[0] == 23 && data[1] == 3;
+                    let command = if (starts_app_data && is_tls) || (!is_tls && packets_left < 8) {
+                        COMMAND_END
+                    } else {
+                        COMMAND_CONTINUE
+                    };
+                    let _ = is_tls12;
                     let block = padding_block(write_uuid.as_ref(), command, data, is_tls);
                     write_uuid = None;
                     let wr_result = wr.write_all(&block).await;
@@ -183,6 +187,7 @@ fn wrap_vless(
         }
         let _ = wr.shutdown().await;
     });
+    let splice = common::current_vision_splice();
     tokio::spawn(async move {
         if consume_response {
             // ReadResponse: version + addons length + addons.
@@ -198,6 +203,9 @@ fn wrap_vless(
                     let _ = app_wr.shutdown().await;
                     return;
                 }
+            }
+            if let Some(splice) = &splice {
+                splice.ack(2 + addons_len as u64);
             }
         }
         let Some(uuid) = vision_uuid else {
@@ -225,12 +233,22 @@ fn wrap_vless(
                 }
                 continue;
             }
-            match rd.read(&mut chunk).await {
+            let chunk_len = match rd.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => pending.extend_from_slice(&chunk[..n]),
-            }
+                Ok(n) => {
+                    pending.extend_from_slice(&chunk[..n]);
+                    n as u64
+                }
+            };
             if !started {
                 if pending.len() < 21 {
+                    // Partial first block: ack so the TLS bridge
+                    // delivers the next record (raw mode can
+                    // only start after a complete direct block,
+                    // which is acked after parsing below).
+                    if let Some(splice) = &splice {
+                        splice.ack(chunk_len);
+                    }
                     continue;
                 }
                 if pending[..16] != uuid {
@@ -240,6 +258,9 @@ fn wrap_vless(
                         break;
                     }
                     pending.clear();
+                    if let Some(splice) = &splice {
+                        splice.ack(chunk_len);
+                    }
                     continue;
                 }
                 pending.drain(..16);
@@ -250,9 +271,14 @@ fn wrap_vless(
             loop {
                 if remaining_content <= 0 && remaining_padding <= 0 {
                     if current_command == COMMAND_DIRECT {
-                        // Server switched to direct splice; raw
-                        // records bypass outer TLS, cannot read
-                        // through this stream (module deviation). break 'outer;
+                        // Handled at block completion below;
+                        // reaching here means the direct block
+                        // was empty.
+                        if let Some(splice) = &splice {
+                            splice.set_raw_read();
+                        }
+                        within_padding = false;
+                        break;
                     }
                     if current_command == COMMAND_END && started && pending.is_empty() {
                         within_padding = false;
@@ -265,7 +291,7 @@ fn wrap_vless(
                     remaining_content = u16::from_be_bytes([pending[1], pending[2]]) as i64;
                     remaining_padding = u16::from_be_bytes([pending[3], pending[4]]) as i64;
                     pending.drain(..5);
-                    if current_command > COMMAND_END {
+                    if current_command > COMMAND_DIRECT {
                         break 'outer;
                     }
                 } else if remaining_content > 0 {
@@ -303,9 +329,107 @@ fn wrap_vless(
                     }
                     break;
                 }
+                if remaining_content == 0
+                    && remaining_padding == 0
+                    && current_command == COMMAND_DIRECT
+                {
+                    // Server downlink leaves the outer TLS
+                    // after this block: flag raw mode before
+                    // acking, so the TLS bridge copies the
+                    // following socket bytes untouched. Any
+                    // pending bytes were already decrypted
+                    // inside this record and are app data.
+                    if let Some(splice) = &splice {
+                        splice.set_raw_read();
+                    }
+                    within_padding = false;
+                    if !pending.is_empty() {
+                        let data = std::mem::take(&mut pending);
+                        if app_wr.write_all(&data).await.is_err() {
+                            break 'outer;
+                        }
+                    }
+                    break;
+                }
+            }
+            if let Some(splice) = &splice {
+                splice.ack(chunk_len);
             }
         }
         let _ = app_wr.shutdown().await;
     });
     Box::pin(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn direct_block_flags_splice_and_raw_bytes_follow() {
+        let uuid = [9u8; 16];
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let splice = common::VisionSplice::new();
+        let mut stream = common::with_vision_splice(splice.clone(), async move {
+            wrap_vless_response(Box::pin(client), Some(uuid))
+        })
+        .await;
+        // Response header, then a padding-direct block, then
+        // raw bytes (as the TLS bridge would deliver after
+        // switching to raw copy).
+        let mut wire = vec![0u8, 0];
+        wire.extend_from_slice(&uuid);
+        wire.push(COMMAND_DIRECT);
+        wire.extend_from_slice(&5u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(b"inner");
+        server.write_all(&wire).await.unwrap();
+        let mut got = [0u8; 5];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"inner");
+        assert!(splice.raw_read(), "direct block must flag splice");
+        server.write_all(b"raw-after").await.unwrap();
+        let mut got = [0u8; 9];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"raw-after");
+    }
+
+    #[tokio::test]
+    async fn uplink_ends_padding_on_inner_app_data() {
+        let uuid = [3u8; 16];
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut stream = wrap_vless_response(Box::pin(client), Some(uuid));
+        // Inner ClientHello-ish, then inner application data.
+        let mut hello = vec![22u8, 3, 1, 0, 4, 1, 0, 0, 0];
+        hello.resize(64, 0);
+        stream.write_all(&hello).await.unwrap();
+        stream
+            .write_all(&[23u8, 3, 3, 0, 4, 1, 2, 3, 4])
+            .await
+            .unwrap();
+        // Parse two padding blocks off the wire.
+        let mut wire = vec![0u8; 4096];
+        let mut filled = 0;
+        let mut commands = Vec::new();
+        while commands.len() < 2 {
+            let n = server.read(&mut wire[filled..]).await.unwrap();
+            assert!(n > 0);
+            filled += n;
+            // Re-parse from scratch each time for simplicity.
+            commands.clear();
+            let mut pos = 16;
+            while pos + 5 <= filled && commands.len() < 2 {
+                let command = wire[pos];
+                let content = u16::from_be_bytes([wire[pos + 1], wire[pos + 2]]) as usize;
+                let padding = u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
+                if pos + 5 + content + padding > filled {
+                    break;
+                }
+                commands.push(command);
+                pos += 5 + content + padding;
+            }
+        }
+        assert_eq!(commands, vec![COMMAND_CONTINUE, COMMAND_END]);
+    }
 }

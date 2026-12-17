@@ -1321,7 +1321,7 @@ fn http_exchange_once(
                 .to_socket_addrs()
                 .map_err(|e| msg(e.to_string()))?
             {
-                match StdTcpStream::connect_timeout(&addr, timeout) {
+                match common::connect_tcp_std(addr, timeout) {
                     Ok(stream) => {
                         connected = Some(stream);
                         break;

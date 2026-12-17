@@ -882,6 +882,15 @@ impl Engine {
                     owned.host = domain;
                     &owned
                 }
+                None if self.is_fakeip_ip(ip) => {
+                    // No mapping (restart without store_fakeip,
+                    // or another app's fake address): dialing
+                    // the fake address literally only times
+                    // out, fail fast with the reason instead.
+                    return Err(msg(format!(
+                        "fakeip {ip} has no domain mapping (mapping lost or not allocated by this instance)"
+                    )));
+                }
                 None => target,
             }
         } else {
@@ -1295,23 +1304,40 @@ impl Engine {
                 domain_resolver,
                 ..
             }) => {
-                let stream = self
-                    .dial_transport_stream(
-                        &server,
-                        server_port,
-                        detour.as_deref(),
-                        domain_resolver.as_ref(),
-                        tls.as_ref(),
-                        transport.as_ref(),
-                        target,
-                        depth,
-                    )
-                    .await?;
-                let stream = match self.vless_encryption_client(tag, encryption.as_deref())? {
-                    Some(client) => client.handshake(stream).await?,
-                    None => stream,
+                // Vision over raw TCP+TLS: arm the downlink
+                // splice so a server padding-direct switch to
+                // raw inner records is read correctly
+                // (common::VisionSplice). Transports (ws/grpc/
+                // xhttp) and VLESS encryption keep the framed
+                // path, as upstream splice needs the TLS layer.
+                let splice = (flow.as_deref() == Some("xtls-rprx-vision")
+                    && transport.is_none()
+                    && encryption.as_deref().is_none_or(|e| e.is_empty()))
+                .then(common::VisionSplice::new);
+                let dial = async {
+                    let stream = self
+                        .dial_transport_stream(
+                            &server,
+                            server_port,
+                            detour.as_deref(),
+                            domain_resolver.as_ref(),
+                            tls.as_ref(),
+                            transport.as_ref(),
+                            target,
+                            depth,
+                        )
+                        .await?;
+                    let stream =
+                        match self.vless_encryption_client(tag, encryption.as_deref())? {
+                            Some(client) => client.handshake(stream).await?,
+                            None => stream,
+                        };
+                    protocol::vless_dial(stream, &uuid, flow.as_deref(), target).await
                 };
-                protocol::vless_dial(stream, &uuid, flow.as_deref(), target).await
+                match splice {
+                    Some(splice) => common::with_vision_splice(splice, dial).await,
+                    None => dial.await,
+                }
             }
             Some(OutboundKind::Vmess {
                 server,
@@ -2365,6 +2391,11 @@ impl Engine {
                     owned.host = domain;
                     owned.network = "udp".into();
                     &owned
+                }
+                None if self.is_fakeip_ip(ip) => {
+                    return Err(msg(format!(
+                        "fakeip {ip} has no domain mapping (mapping lost or not allocated by this instance)"
+                    )));
                 }
                 None => target,
             }
@@ -3963,7 +3994,12 @@ impl DialContext for Engine {
                         .await?;
                     let mut last_error = None;
                     for ip in ips {
-                        match tokio::net::TcpStream::connect((ip, target.port)).await {
+                        // connect_tcp, not TcpStream::connect:
+                        // egress protection (Android
+                        // VpnService.protect) must run before
+                        // the SYN, else it loops into the tun.
+                        match common::connect_tcp(std::net::SocketAddr::new(ip, target.port)).await
+                        {
                             Ok(stream) => {
                                 let _ = stream.set_nodelay(true);
                                 return Ok(Box::pin(stream) as BoxStream);

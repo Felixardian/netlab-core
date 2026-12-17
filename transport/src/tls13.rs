@@ -19,15 +19,24 @@
 //!   ecdhe-mlkem: ek||x25519pk, ct||x25519pk, ss=mlkem||x25519),
 //!   which current XTLS REALITY servers require before X25519.
 //! - No PSK/session resumption (chrome_psk* shapes omit the PSK
-//!   extension), no ECH extension, no delegated credentials /
+//!   extension), GREASE ECH only (no real ECH), no delegated credentials /
 //!   record-size-limit handling beyond advertising, extension
 //!   payloads for SCT/OCSP/status_request are the common forms.
 //! - `random` picks chrome/firefox/safari at process start like
 //!   official; `randomized` shuffles extension order and cipher
 //!   order per connection (utls uses weighted generation).
 //!
-//! REALITY follows reality_client.go exactly for authentication:
-//! session ID plaintext [1,8,2,0,unix32,shortID8,0...] sealed with
+//! Profile tables, GREASE ECH and Chrome extension shuffle
+//! follow meow-rs reality_hello.rs principles; the unified
+//! X25519 key across standalone/hybrid shares and REALITY auth
+//! follows the clash-rs rustls fork (oxi-proxy/rustls
+//! client/reality.rs). Principles borrowed, code independent.
+//!
+//! REALITY follows reality_client.go for authentication, except
+//! ClientVer: session ID plaintext [26,10,31,0,unix32,shortID8]
+//! (current Xray client version, meow-rs principle; sing-box
+//! writes 1.8.2 and minClientVer-enforcing servers divert it),
+//! sealed with
 //! AES-256-GCM under HKDF-SHA256(ECDH(client x25519, server
 //! public_key), salt=clientRandom[:20], info="REALITY"), nonce
 //! clientRandom[20:32], AAD = ClientHello with zeroed session ID.
@@ -269,6 +278,15 @@ struct Shape {
     key_shares: Vec<u16>,
     ec_point_formats: Vec<u8>,
     compress_certificate: Vec<u8>,
+    /// Chrome >= 106 shuffles extension order per hello
+    /// (GREASE first/last stay pinned).
+    shuffle_extensions: bool,
+    /// supported_versions after GREASE.
+    versions: Vec<u16>,
+    /// GREASE ECH extension (0xfe0d) payload shape:
+    /// (aead ids, payload lengths), meow-rs reality_hello
+    /// profile tables.
+    grease_ech: Option<(Vec<u16>, Vec<u16>)>,
 }
 
 fn chrome_shape(pq: bool) -> Shape {
@@ -301,21 +319,25 @@ fn chrome_shape(pq: bool) -> Shape {
             45,    // psk_key_exchange_modes
             27,    // compress_certificate
             17513, // application_settings (ALPS)
+            65037, // GREASE ECH (0xfe0d)
         ],
         grease: true,
         grease_last: true,
         default_alpn: vec!["h2".into(), "http/1.1".into()],
         key_shares: vec![4588, 29],
-        ec_point_formats: vec![3, 0, 1, 2],
+        ec_point_formats: vec![1, 0],
         compress_certificate: vec![2, 0, 2],
+        shuffle_extensions: true,
+        versions: vec![0x0304, 0x0303],
+        grease_ech: Some((vec![0x0001], vec![144, 176, 208, 240])),
     }
 }
 
 fn firefox_shape() -> Shape {
     Shape {
         ciphers: vec![
-            0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc013, 0xc014,
-            0x009c, 0x009d, 0x002f, 0x0035,
+            0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
+            0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
         ],
         groups: vec![29, 23, 24, 25, 256, 257],
         sigalgs: vec![
@@ -323,14 +345,17 @@ fn firefox_shape() -> Shape {
         ],
         extensions: vec![
             0, 23, 65281, 10, 11, 35, 16, 5, 34, // delegated_credentials
-            13, 43, 51, 45, 28, // record_size_limit
+            13, 43, 51, 45, 28, 65037, // record_size_limit, GREASE ECH
         ],
         grease: false,
         grease_last: false,
         default_alpn: vec!["h2".into(), "http/1.1".into()],
         key_shares: vec![29, 23],
-        ec_point_formats: vec![3, 0, 1, 2],
+        ec_point_formats: vec![1, 0],
         compress_certificate: vec![2, 0, 2],
+        shuffle_extensions: false,
+        versions: vec![0x0304, 0x0303],
+        grease_ech: Some((vec![0x0001, 0x0003], vec![239])),
     }
 }
 
@@ -343,12 +368,12 @@ fn safari_shape(ios: bool) -> Shape {
     let _ = ios;
     Shape {
         ciphers: vec![
-            0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009,
+            0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009,
             0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
         ],
         groups: vec![4588, 29, 23, 24, 25],
         sigalgs: vec![
-            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
         ],
         extensions: vec![0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43, 27],
         grease: true,
@@ -357,6 +382,9 @@ fn safari_shape(ios: bool) -> Shape {
         key_shares: vec![4588, 29],
         ec_point_formats: vec![1, 0],
         compress_certificate: vec![2, 0, 1],
+        shuffle_extensions: false,
+        versions: vec![0x0304, 0x0303, 0x0302, 0x0301],
+        grease_ech: None,
     }
 }
 
@@ -366,7 +394,15 @@ fn shape_for(fingerprint: &str) -> Shape {
         "chrome" | "chrome_psk" | "chrome_psk_shuffle" | "chrome_padding_psk_shuffle" | "" => {
             chrome_shape(false)
         }
-        "edge" => chrome_shape(false),
+        "edge" => {
+            // Edge parrot: Chrome base without extension
+            // shuffle or GREASE ECH (meow-rs HelloEdge_85).
+            let mut shape = chrome_shape(false);
+            shape.shuffle_extensions = false;
+            shape.grease_ech = None;
+            shape.extensions.retain(|e| *e != 65037);
+            shape
+        }
         "firefox" => firefox_shape(),
         "safari" => safari_shape(false),
         "ios" => safari_shape(true),
@@ -387,6 +423,9 @@ fn shape_for(fingerprint: &str) -> Shape {
             key_shares: vec![29, 23],
             ec_point_formats: vec![3, 0, 1, 2],
             compress_certificate: vec![2, 0, 2],
+            shuffle_extensions: false,
+            versions: vec![0x0304, 0x0303],
+            grease_ech: None,
         },
         "360" | "qq" => Shape {
             // Older Chromium-based parrots: TLS1.3 ciphers first,
@@ -404,6 +443,9 @@ fn shape_for(fingerprint: &str) -> Shape {
             key_shares: vec![29, 23],
             ec_point_formats: vec![3, 0, 1, 2],
             compress_certificate: vec![2, 0, 2],
+            shuffle_extensions: false,
+            versions: vec![0x0304, 0x0303],
+            grease_ech: None,
         },
         "random" => {
             // Official picks once at init among chrome/firefox/safari.
@@ -457,10 +499,27 @@ struct KeyShare {
 }
 
 fn gen_key_share(group: u16) -> Result<KeyShare, CoreError> {
+    gen_key_share_with_x25519(group, None)
+}
+
+/// `x25519_secret`: reuse one X25519 keypair for the standalone
+/// share and the X25519MLKEM768 hybrid half (clash-rs rustls
+/// fork RealityHybridKeyExchange principle): whichever share a
+/// REALITY server authenticates on, it derives the same auth
+/// key. meow-rs/uTLS keep the two apart and authenticate on the
+/// standalone share; unifying is compatible with both server
+/// behaviours.
+fn gen_key_share_with_x25519(
+    group: u16,
+    x25519_secret: Option<[u8; 32]>,
+) -> Result<KeyShare, CoreError> {
     match group {
         29 => {
             let mut secret = [0u8; 32];
-            secret.copy_from_slice(&rand_bytes(32));
+            match x25519_secret {
+                Some(bytes) => secret = bytes,
+                None => secret.copy_from_slice(&rand_bytes(32)),
+            }
             let private = x25519_dalek::StaticSecret::from(secret);
             let public = x25519_dalek::PublicKey::from(&private).as_bytes().to_vec();
             Ok(KeyShare {
@@ -510,7 +569,10 @@ fn gen_key_share(group: u16) -> Result<KeyShare, CoreError> {
             use ml_kem::KeyExport as _;
             let mut public = dk.encapsulation_key().to_bytes().to_vec();
             let mut secret = [0u8; 32];
-            secret.copy_from_slice(&rand_bytes(32));
+            match x25519_secret {
+                Some(bytes) => secret = bytes,
+                None => secret.copy_from_slice(&rand_bytes(32)),
+            }
             let x25519 = x25519_dalek::StaticSecret::from(secret);
             public.extend_from_slice(x25519_dalek::PublicKey::from(&x25519).as_bytes());
             Ok(KeyShare {
@@ -571,9 +633,8 @@ impl KeyShare {
     fn x25519_secret(&self) -> Option<&x25519_dalek::StaticSecret> {
         match &self.private {
             SharePrivate::X25519(secret) => Some(secret),
-            // XTLS REALITY server reads key shares in ClientHello
-            // order: with the MLKEM share first, the auth key is
-            // derived from the hybrid share's X25519 half.
+            // Hybrid half: same key as the standalone share
+            // under REALITY (gen_key_share_with_x25519).
             SharePrivate::X25519MlKem768 { x25519, .. } => Some(x25519),
             _ => None,
         }
@@ -683,7 +744,7 @@ fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
         28 => Some(0x4001u16.to_be_bytes().to_vec()), // record_size_limit
         34 => {
             // delegated_credentials sigalgs
-            let schemes: [u16; 4] = [0x0403, 0x0503, 0x0603, 0x0807];
+            let schemes: [u16; 4] = [0x0403, 0x0503, 0x0603, 0x0203];
             let mut data = Vec::new();
             data.extend_from_slice(&((schemes.len() * 2) as u16).to_be_bytes());
             for s in schemes {
@@ -697,8 +758,29 @@ fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
             if shape.grease {
                 data.extend_from_slice(&ctx.grease.version.to_be_bytes());
             }
-            data.extend_from_slice(&[0x03, 0x04, 0x03, 0x03]);
+            for version in &shape.versions {
+                data.extend_from_slice(&version.to_be_bytes());
+            }
             data[0] = (data.len() - 1) as u8;
+            Some(data)
+        }
+        65037 => {
+            // GREASE ECH (draft-ietf-tls-esni): outer hello,
+            // HKDF-SHA256, random aead/config_id/enc/payload
+            // shaped like the browser profile (meow-rs
+            // reality_hello grease_ech_data principle).
+            let (aeads, payload_lens) = shape.grease_ech.as_ref()?;
+            let pick = |n: usize| (rand_bytes(1)[0] as usize) % n;
+            let aead = aeads[pick(aeads.len())];
+            let payload_len = payload_lens[pick(payload_lens.len())] as usize;
+            let mut data = vec![0u8]; // outer
+            data.extend_from_slice(&0x0001u16.to_be_bytes());
+            data.extend_from_slice(&aead.to_be_bytes());
+            data.push(rand_bytes(1)[0]); // config_id
+            data.extend_from_slice(&32u16.to_be_bytes());
+            data.extend_from_slice(&rand_bytes(32));
+            data.extend_from_slice(&(payload_len as u16).to_be_bytes());
+            data.extend_from_slice(&rand_bytes(payload_len));
             Some(data)
         }
         45 => Some(vec![1, 1]), // psk_key_exchange_modes: psk_dhe_ke
@@ -720,21 +802,9 @@ fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
             Some(data)
         }
         17513 => {
-            // application_settings (ALPS): supported protocols = alpn
-            let protos = if ctx.alpn.is_empty() {
-                vec!["h2".to_string()]
-            } else {
-                ctx.alpn.clone()
-            };
-            let mut list = Vec::new();
-            for proto in &protos {
-                list.push(proto.len() as u8);
-                list.extend_from_slice(proto.as_bytes());
-            }
-            let mut data = Vec::new();
-            data.extend_from_slice(&(list.len() as u16).to_be_bytes());
-            data.extend_from_slice(&list);
-            Some(data)
+            // application_settings (ALPS): Chrome advertises
+            // only h2 here, whatever the ALPN list carries.
+            Some(vec![0, 3, 2, b'h', b'2'])
         }
         65281 => Some(vec![0]), // renegotiation_info
         _ => None,
@@ -799,7 +869,11 @@ fn build_client_hello_hrr(
     if shape.grease {
         ext(&mut extensions, grease.extension1, &[]);
     }
-    for ext_type in &shape.extensions {
+    let mut extension_order = shape.extensions.clone();
+    if shape.shuffle_extensions {
+        shuffle(&mut extension_order);
+    }
+    for ext_type in &extension_order {
         if let Some(data) = build_extension(*ext_type, &ctx) {
             ext(&mut extensions, *ext_type, &data);
         }
@@ -1119,8 +1193,15 @@ pub async fn dial_tls13(
         }
     }
     let mut shares: Vec<KeyShare> = Vec::new();
+    // REALITY: one X25519 keypair across standalone + hybrid
+    // shares and the auth ECDH (see gen_key_share_with_x25519).
+    let reality_x25519 = reality.map(|_| {
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&rand_bytes(32));
+        secret
+    });
     for group in &share_groups {
-        shares.push(gen_key_share(*group)?);
+        shares.push(gen_key_share_with_x25519(*group, reality_x25519)?);
     }
 
     let mut session_id_arr = [0u8; 32];
@@ -1149,21 +1230,24 @@ pub async fn dial_tls13(
             *b = 0;
         }
         let mut plain = [0u8; 16];
-        // Client version in the session ID, as official
-        // reality_client.go writes it. Xray servers do not
-        // enforce a minimum by default.
-        plain[0] = 1;
-        plain[1] = 8;
-        plain[2] = 2;
+        // ClientVer: Xray servers validate it against
+        // minClientVer/maxClientVer when configured and divert
+        // below-minimum clients to dest. sing-box writes
+        // 1.8.2; servers raising the minimum past that reject
+        // it, so send the version a current Xray client sends
+        // (meow-rs REALITY_CLIENT_VERSION principle; deviation
+        // from sing-box official, stated).
+        plain[0] = 26;
+        plain[1] = 10;
+        plain[2] = 31;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as u32)
             .unwrap_or(0);
         plain[4..8].copy_from_slice(&now.to_be_bytes());
         plain[8..8 + short_id.len()].copy_from_slice(&short_id);
-        // XTLS REALITY server prefers the plain X25519 share for
-        // auth (MLKEM hybrid half is the fallback), matching
-        // sing-box/Xray clients (KeyShareKeys.Ecdhe first).
+        // Standalone and hybrid shares carry the same X25519
+        // key (above), so either server auth choice matches.
         let secret = shares
             .iter()
             .find(|s| s.group == 29)
@@ -1207,7 +1291,13 @@ pub async fn dial_tls13(
             CHANGE_CIPHER_SPEC => continue,
             _ => return Err(msg("tls13: unexpected record before ServerHello")),
         };
-        let (message, suite, group, share, is_hrr, cookie) = parsed;
+        let (message, suite, group, share, is_hrr, cookie, session_id) = parsed;
+        // RFC 8446 4.1.3: ServerHello echoes the ClientHello
+        // session_id (meow-rs checks this explicitly; a cover
+        // site / MITM that does not echo is not our server).
+        if session_id != client_hello[39..71] {
+            return Err(msg("tls13: server did not echo ClientHello session_id"));
+        }
         if !is_hrr {
             transcript.extend_from_slice(&message);
             break (message, suite, group, share);
@@ -1296,6 +1386,13 @@ pub async fn dial_tls13(
             return Err(msg("tls13: unexpected inner content type"));
         }
         pending.extend_from_slice(content);
+        // Pre-authentication bound (meow-rs issue #430
+        // principle): until Finished verifies, cap the server
+        // flight so a peer cannot stream handshake messages
+        // forever and grow the transcript without bound.
+        if pending.len() > 256 * 1024 || transcript.len() > 512 * 1024 {
+            return Err(msg("tls13: server flight too large"));
+        }
         while pending.len() >= 4 {
             let msg_len = u32::from_be_bytes([0, pending[1], pending[2], pending[3]]) as usize;
             if pending.len() < 4 + msg_len {
@@ -1484,7 +1581,7 @@ pub(crate) fn strip_inner(plain: &[u8]) -> Result<(&[u8], u8), CoreError> {
 #[allow(clippy::type_complexity)]
 fn parse_server_hello(
     payload: &[u8],
-) -> Result<(Vec<u8>, Suite, u16, Vec<u8>, bool, Option<Vec<u8>>), CoreError> {
+) -> Result<(Vec<u8>, Suite, u16, Vec<u8>, bool, Option<Vec<u8>>, Vec<u8>), CoreError> {
     let mut reader = Reader::new(payload);
     if reader.u8()? != 2 {
         return Err(msg("tls13: expected ServerHello"));
@@ -1495,7 +1592,7 @@ fn parse_server_hello(
     sh.take(2)?;
     let random = sh.take(32)?.to_vec();
     let is_hrr = random == HRR_RANDOM;
-    sh.vec8()?;
+    let session_id = sh.vec8()?.to_vec();
     let suite_id = sh.u16()?;
     let suite = Suite::from_id(suite_id).ok_or_else(|| {
         msg(format!(
@@ -1543,6 +1640,7 @@ fn parse_server_hello(
         share,
         is_hrr,
         cookie,
+        session_id,
     ))
 }
 
@@ -1671,6 +1769,12 @@ pub(crate) fn app_bridge(
         }
     });
     let (server_key, server_iv) = server;
+    // Vision splice (common::VisionSplice): when armed, hand
+    // plaintext over record by record and wait for the Vision
+    // layer to consume it before reading the next record, so a
+    // padding-direct switch to raw inner records is seen before
+    // those raw bytes are mistaken for outer TLS records.
+    let splice = common::current_vision_splice();
     tokio::spawn(async move {
         let mut seq: u64 = 0;
         let mut pending = leftover_handshake;
@@ -1678,7 +1782,14 @@ pub(crate) fn app_bridge(
         // decrypted; drop complete messages, keep partial tail is
         // not expected across Finished.
         pending.clear();
+        let mut handed_over: u64 = 0;
         loop {
+            if splice.as_ref().is_some_and(|s| s.raw_read()) {
+                // Downlink left the outer TLS (Vision direct):
+                // copy raw inner records through untouched.
+                let _ = tokio::io::copy(&mut rd, &mut app_wr).await;
+                break;
+            }
             let mut header = [0u8; 5];
             if rd.read_exact(&mut header).await.is_err() {
                 break;
@@ -1708,6 +1819,10 @@ pub(crate) fn app_bridge(
                         APPLICATION_DATA => {
                             if app_wr.write_all(content).await.is_err() {
                                 break;
+                            }
+                            if let Some(splice) = &splice {
+                                handed_over += content.len() as u64;
+                                splice.wait_acked(handed_over).await;
                             }
                         }
                         ALERT => break,
@@ -2026,7 +2141,7 @@ pub async fn reality_accept(
         return splice(stream, dest).await;
     }
     let (sh_message, suite, group, dest_share) = match parse_server_hello(&dest_hello) {
-        Ok((message, suite, group, share, false, _)) => (message, suite, group, share),
+        Ok((message, suite, group, share, false, _, _)) => (message, suite, group, share),
         _ => return splice(stream, dest).await,
     };
     // Our key share + shared secret for the selected group.
@@ -2302,5 +2417,27 @@ mod grease_tests {
                 assert_eq!(group_grease & 0x0f0f, 0x0a0a);
             }
         }
+    }
+
+    #[test]
+    fn chrome_hello_has_grease_ech_alps_and_unified_reality_key() {
+        let shape = shape_for("chrome");
+        let secret = [7u8; 32];
+        let shares = vec![
+            gen_key_share_with_x25519(4588, Some(secret)).unwrap(),
+            gen_key_share_with_x25519(29, Some(secret)).unwrap(),
+        ];
+        // Same X25519 public key in hybrid half and standalone.
+        assert_eq!(&shares[0].public[1184..], &shares[1].public[..]);
+        let tls = TlsOptions::default();
+        let (hello, _) = build_client_hello(&tls, "example.com", &shape, &shares, &[0u8; 32]);
+        let ech = ext_data(&hello, 65037).expect("GREASE ECH extension");
+        assert_eq!(ech[0], 0, "outer hello type");
+        assert!(ech.len() > 42, "grease ech payload present");
+        assert_eq!(
+            ext_data(&hello, 17513).expect("ALPS"),
+            &[0, 3, 2, b'h', b'2']
+        );
+        assert_eq!(ext_data(&hello, 11).expect("point formats"), &[1, 0]);
     }
 }

@@ -359,3 +359,74 @@ async fn domain_strategy_ordering_and_filtering() {
         );
     }
 }
+
+#[tokio::test]
+async fn fakeip_cache_not_served_to_real_resolution_and_dial_maps_back() {
+    let echo = echo_server().await;
+    let (upstream, _count) = fake_dns_tcp(Ipv4Addr::new(127, 0, 0, 1)).await;
+    let json = format!(
+        r#"{{
+          "dns": {{
+            "servers": [
+              {{"type":"tcp","tag":"real","server":"127.0.0.1","server_port":{}}},
+              {{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}}
+            ],
+            "rules": [{{"domain_suffix":"fake.test","server":"fake"}}],
+            "final": "real",
+            "strategy": "ipv4_only"
+          }},
+          "outbounds": [{{"type":"direct","tag":"direct"}}],
+          "route": {{"final": "direct", "default_domain_resolver": "real"}}
+        }}"#,
+        upstream.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_inbounds().await.unwrap();
+
+    // App-facing query allocates a fake address.
+    let fake = engine
+        .resolve_domain("app.fake.test", None, None, "in", false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(fake[0], IpAddr::V4(ip) if ip.octets()[0] == 198),
+        "{fake:?}"
+    );
+    // Real resolution (direct dial / route resolve) must not be
+    // served the cached fake address.
+    let real = engine
+        .resolve_domain("app.fake.test", None, None, "in", true)
+        .await
+        .unwrap();
+    assert_eq!(real, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+
+    // Dialing the fake address routes by the mapped domain and
+    // reaches the echo server through direct.
+    let target = singbox::Target {
+        host: fake[0].to_string(),
+        port: echo.port(),
+        network: "tcp".into(),
+        inbound: "tun-in".into(),
+        meta: Default::default(),
+    };
+    let mut stream = engine.dial(&target).await.unwrap();
+    stream.write_all(b"fakeip-echo").await.unwrap();
+    let mut got = [0u8; 11];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"fakeip-echo");
+
+    // An unmapped fake address fails fast with the reason
+    // instead of dialing it literally until timeout.
+    let target = singbox::Target {
+        host: "198.18.9.9".into(),
+        port: echo.port(),
+        network: "tcp".into(),
+        inbound: "tun-in".into(),
+        meta: Default::default(),
+    };
+    let error = match engine.dial(&target).await {
+        Ok(_) => panic!("unmapped fakeip dial must fail"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("no domain mapping"), "{error}");
+}

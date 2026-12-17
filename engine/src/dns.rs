@@ -390,7 +390,10 @@ struct DhcpState {
 
 #[derive(Default)]
 struct FakeIpState {
-    by_domain: HashMap<String, IpAddr>,
+    /// Keyed by (domain, qtype): a domain's A and AAAA fake
+    /// addresses coexist (a single slot made each family evict
+    /// the other and churn allocations).
+    by_domain: HashMap<(String, u16), IpAddr>,
     by_ip: HashMap<IpAddr, String>,
     next4: u32,
     next6: u128,
@@ -430,9 +433,19 @@ impl DnsState {
     /// experimental/cachefile/fakeip.go).
     pub fn restore_fakeip(&self, map: HashMap<String, String>, next4: u32, next6: u128) {
         let mut state = self.fakeip.lock().unwrap();
-        for (domain, ip) in map {
+        for (key, ip) in map {
             if let Ok(ip) = ip.parse::<IpAddr>() {
-                state.by_domain.insert(domain.clone(), ip);
+                // Snapshot keys are `domain#4` / `domain#6`;
+                // plain domains (older cache files) infer the
+                // family from the address.
+                let (domain, qtype) = match key.rsplit_once('#') {
+                    Some((domain, "4")) => (domain.to_string(), TYPE_A),
+                    Some((domain, "6")) => (domain.to_string(), TYPE_AAAA),
+                    _ => (key, if ip.is_ipv6() { TYPE_AAAA } else { TYPE_A }),
+                };
+                state
+                    .by_domain
+                    .insert((domain.to_ascii_lowercase(), qtype), ip);
                 state.by_ip.insert(ip, domain);
             }
         }
@@ -446,7 +459,12 @@ impl DnsState {
             state
                 .by_domain
                 .iter()
-                .map(|(d, ip)| (d.clone(), ip.to_string()))
+                .map(|((d, qtype), ip)| {
+                    (
+                        format!("{d}#{}", if *qtype == TYPE_AAAA { 6 } else { 4 }),
+                        ip.to_string(),
+                    )
+                })
                 .collect(),
             state.next4,
             state.next6,
@@ -714,7 +732,15 @@ impl Engine {
             };
         }
         let question = &query.questions[0];
-        let cacheable = !self.options.dns.disable_cache && !ctx.disable_cache;
+        // FakeIP answers must never enter the shared DNS cache:
+        // with independent_cache off the key has no server tag,
+        // so a cached fake address was later served to real
+        // resolution (skip_fakeip: direct dial, route resolve,
+        // domain_resolver) and dialed literally, timing out.
+        // The fakeip transport keeps its own mapping table.
+        let cacheable = !self.options.dns.disable_cache
+            && !ctx.disable_cache
+            && !matches!(server.kind, DnsServerKind::FakeIp { .. });
         let key: CacheKey = (
             if self.options.dns.independent_cache {
                 tag.to_string()
@@ -732,6 +758,17 @@ impl Engine {
                 .unwrap()
                 .get(&key)
                 .map(|(expiry, cached)| (*expiry, cached.clone()));
+            // A cached fake address (e.g. restored from a
+            // store_dns cache file written before the bypass
+            // above) must not satisfy real resolution either.
+            let cached = cached.filter(|(_, cached)| {
+                !(ctx.skip_fakeip
+                    && cached
+                        .answers
+                        .iter()
+                        .filter_map(|rr| rr.ip())
+                        .any(|ip| self.is_fakeip_ip(ip)))
+            });
             if let Some((expiry, cached)) = cached {
                 if self.options.dns.disable_expire || expiry > Instant::now() {
                     let mut resp = cached;
@@ -1644,12 +1681,14 @@ impl Engine {
         match question.qtype {
             TYPE_A => {
                 if let Some((base, _, _)) = inet4_range.and_then(option::parse_cidr) {
-                    let ip = match state.by_domain.get(&key) {
+                    let ip = match state.by_domain.get(&(key.clone(), TYPE_A)) {
                         Some(IpAddr::V4(ip)) => *ip,
                         _ => {
                             state.next4 += 1;
                             let ip = Ipv4Addr::from(base as u32 + state.next4);
-                            state.by_domain.insert(key.clone(), IpAddr::V4(ip));
+                            state
+                                .by_domain
+                                .insert((key.clone(), TYPE_A), IpAddr::V4(ip));
                             state.by_ip.insert(IpAddr::V4(ip), question.name.clone());
                             ip
                         }
@@ -1659,12 +1698,14 @@ impl Engine {
             }
             TYPE_AAAA => {
                 if let Some((base, _, _)) = inet6_range.and_then(option::parse_cidr) {
-                    let ip = match state.by_domain.get(&key) {
+                    let ip = match state.by_domain.get(&(key.clone(), TYPE_AAAA)) {
                         Some(IpAddr::V6(ip)) => *ip,
                         _ => {
                             state.next6 += 1;
                             let ip = Ipv6Addr::from(base + state.next6);
-                            state.by_domain.insert(key.clone(), IpAddr::V6(ip));
+                            state
+                                .by_domain
+                                .insert((key.clone(), TYPE_AAAA), IpAddr::V6(ip));
                             state.by_ip.insert(IpAddr::V6(ip), question.name.clone());
                             ip
                         }
@@ -1684,6 +1725,27 @@ impl Engine {
             }
         }
         resp
+    }
+
+    /// Whether `ip` falls in a configured fakeip range
+    /// (dns/transport/fakeip inet4_range/inet6_range). Such an
+    /// address is only dialable through its reverse domain
+    /// mapping; dialing it literally always times out.
+    pub(crate) fn is_fakeip_ip(&self, ip: IpAddr) -> bool {
+        self.options
+            .dns
+            .servers
+            .iter()
+            .any(|server| match &server.kind {
+                DnsServerKind::FakeIp {
+                    inet4_range,
+                    inet6_range,
+                } => [inet4_range, inet6_range]
+                    .into_iter()
+                    .flatten()
+                    .any(|range| crate::ruleset::cidr_match(std::slice::from_ref(range), ip)),
+                _ => false,
+            })
     }
 
     /// Resolve a domain to IPs through the DNS layer, honoring strategy
@@ -1724,6 +1786,13 @@ impl Engine {
                 Ok(resp) => {
                     for rr in &resp.answers {
                         if let Some(ip) = rr.ip() {
+                            if skip_fakeip && self.is_fakeip_ip(ip) {
+                                // Defense in depth: a fake
+                                // address from any path (cache,
+                                // predefined, hosts) is not a
+                                // dialable real address.
+                                continue;
+                            }
                             match ip {
                                 IpAddr::V4(_) => v4.push(ip),
                                 IpAddr::V6(_) => v6.push(ip),

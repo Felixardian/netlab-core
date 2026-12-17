@@ -36,10 +36,24 @@
 //!   a compact condition summary, not upstream rule String();
 //!   connection objects carry the fields we track (no process
 //!   info); UDP sessions are connection-tracked like TCP.
-//! - External UI download is not ported: a download URL with a
-//!   missing UI directory is a startup error; an existing
-//!   directory is served statically at /ui/ without auth
-//!   (upstream mounts it outside the auth group too).
+//! - External UI (experimental/clashapi/server.go +
+//!   option/experimental.go ClashAPIOptions): when
+//!   `external_ui` names a missing/empty directory the UI zip
+//!   is downloaded in the background (default
+//!   MetaCubeX/Yacd-meta gh-pages.zip when
+//!   `external_ui_download_url` is empty, through
+//!   `external_ui_http_client` or the legacy
+//!   `external_ui_download_detour` outbound), extracted with
+//!   single-top-directory trim, and served statically at /ui/
+//!   without auth (upstream mounts it outside the auth group
+//!   too). A non-empty user directory is never overwritten; a
+//!   managed directory (`.etag` + `.external-ui-url` markers)
+//!   is re-downloaded when the configured URL changes, and
+//!   periodically when the SBR `external_ui_update_interval`
+//!   is set. Download failure only logs a warning and never
+//!   blocks startup (deviation: upstream downloads during
+//!   Start; backgrounding keeps a dead download URL from
+//!   stalling the VPN, the UI appears once fetched).
 //! - NTP: direct UDP only (detour rejected), write_to_system
 //!   rejected, synced offset is exposed via `ntp_status()` but
 //!   not yet fed into TLS verification (upstream TimeService).
@@ -558,18 +572,11 @@ impl Engine {
                         .into(),
                 );
             }
-            if api.external_ui_download_url.is_some() {
-                let ui_missing = api
-                    .external_ui
-                    .as_deref()
-                    .is_none_or(|dir| !std::path::Path::new(dir).is_dir());
-                if ui_missing {
-                    bad.push("experimental.clash_api external UI download unimplemented".into());
-                }
-            }
-            if api.external_controller.is_none() && api.external_ui.is_some() {
-                bad.push("experimental.clash_api.external_ui requires external_controller".into());
-            }
+            // external_ui download runs in the background at
+            // clash_api start and never blocks startup (see
+            // module docs); without external_controller the
+            // clash API (and its UI) is simply not served,
+            // as upstream only constructs the server then.
         }
         if exp.debug_set {
             bad.push("experimental.debug unimplemented".into());
@@ -1267,6 +1274,116 @@ impl Engine {
         stream.write_all(head.as_bytes()).await.is_ok() && stream.flush().await.is_ok()
     }
 
+    /// Background external UI download/update (see module docs).
+    /// Never blocks or fails startup: every failure is a warning.
+    fn start_external_ui_download(self: &Arc<Self>, api: &option::ClashApiOptions) {
+        let Some(dir) = api.external_ui.clone() else {
+            return;
+        };
+        if api.external_ui_http_client.is_some() && api.external_ui_download_detour.is_some() {
+            // option/experimental.go: the two cannot be combined
+            // upstream; prefer the http client instead of
+            // refusing to start.
+            self.log(
+                LogLevel::Warn,
+                "experimental.clash_api: external_ui_http_client and external_ui_download_detour are both set, using external_ui_http_client",
+            );
+        }
+        let interval = api
+            .external_ui_update_interval
+            .as_deref()
+            .and_then(option::parse_duration)
+            .filter(|d| !d.is_zero());
+        let engine = self.clone();
+        let api = api.clone();
+        tokio::spawn(async move {
+            let url = api
+                .external_ui_download_url
+                .clone()
+                .unwrap_or_else(|| DEFAULT_EXTERNAL_UI_URL.to_string());
+            if external_ui_needs_download(&dir, &url) {
+                if let Err(error) = engine.fetch_external_ui(&api, &dir, &url).await {
+                    engine.log(
+                        LogLevel::Warn,
+                        format!("external UI download failed: {error}"),
+                    );
+                }
+            }
+            if let Some(interval) = interval {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if let Err(error) = engine.fetch_external_ui(&api, &dir, &url).await {
+                        engine.log(
+                            LogLevel::Warn,
+                            format!("external UI update failed: {error}"),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    async fn fetch_external_ui(
+        self: &Arc<Self>,
+        api: &option::ClashApiOptions,
+        dir: &str,
+        url: &str,
+    ) -> Result<(), CoreError> {
+        self.log(
+            LogLevel::Info,
+            format!("downloading external UI from URL: {url}"),
+        );
+        let client = self.resolve_http_client(
+            &api.external_ui_http_client,
+            if api.external_ui_http_client.is_some() {
+                None
+            } else {
+                api.external_ui_download_detour.as_deref()
+            },
+        )?;
+        // Conditional re-download only when content is present;
+        // an empty directory must not accept a 304.
+        let etag = if external_ui_has_content(dir) {
+            std::fs::read_to_string(std::path::Path::new(dir).join(".etag"))
+                .map(|text| text.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let response = tokio::time::timeout(
+            Duration::from_secs(300),
+            self.http_get(url, None, &etag, &client),
+        )
+        .await
+        .map_err(|_| msg("external UI download timeout"))??;
+        match response.status {
+            200 => {}
+            304 => {
+                self.log(LogLevel::Info, "external UI not modified");
+                return Ok(());
+            }
+            other => {
+                return Err(msg(format!(
+                    "unexpected status: {other} {}",
+                    response.reason
+                )))
+            }
+        }
+        crate::service_runtime::extract_zip_dir(
+            dir,
+            &response.body,
+            &response.etag,
+            "external UI",
+        )?;
+        // Managed-directory marker: a later URL change triggers
+        // a re-download (cache_file enabled upstream; here the
+        // marker lives with the UI itself). User-provided
+        // directories have no marker and are never overwritten.
+        let _ = std::fs::write(std::path::Path::new(dir).join(".external-ui-url"), url);
+        self.log(LogLevel::Info, "external UI downloaded");
+        Ok(())
+    }
+
     async fn start_clash_api(self: &Arc<Self>) -> Result<(), CoreError> {
         let api = self
             .options
@@ -1277,8 +1394,15 @@ impl Engine {
         let Some(controller) = api.external_controller.clone() else {
             // Mode manager still runs (default_mode + rules), only
             // the HTTP listener is absent (box.go needClashAPI).
+            if api.external_ui.is_some() {
+                self.log(
+                    LogLevel::Warn,
+                    "experimental.clash_api.external_ui ignored: external_controller is not set",
+                );
+            }
             return Ok(());
         };
+        self.start_external_ui_download(&api);
         let listener = TcpListener::bind(&controller)
             .await
             .map_err(|e| msg(format!("external controller listen error: {e}")))?;
@@ -2097,6 +2221,12 @@ impl Engine {
                     Some("png") => "image/png",
                     Some("svg") => "image/svg+xml",
                     Some("ico") => "image/x-icon",
+                    Some("webp") => "image/webp",
+                    Some("woff") => "font/woff",
+                    Some("woff2") => "font/woff2",
+                    Some("ttf") => "font/ttf",
+                    Some("map") => "application/json",
+                    Some("txt") => "text/plain; charset=utf-8",
                     _ => "application/octet-stream",
                 };
                 self.respond(stream, api, 200, content_type, &body, "")
@@ -2107,6 +2237,34 @@ impl Engine {
                     .await;
             }
         }
+    }
+}
+
+/// option/experimental.go default external UI download URL.
+const DEFAULT_EXTERNAL_UI_URL: &str = "https://github.com/MetaCubeX/Yacd-meta/archive/gh-pages.zip";
+
+fn external_ui_has_content(dir: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.any(|entry| {
+            entry.is_ok_and(|entry| {
+                !matches!(
+                    entry.file_name().to_str(),
+                    Some(".etag") | Some(".external-ui-url")
+                )
+            })
+        })
+    })
+}
+
+/// Download when the directory is missing/empty (upstream), or
+/// when a managed directory was fetched from a different URL.
+fn external_ui_needs_download(dir: &str, url: &str) -> bool {
+    if !external_ui_has_content(dir) {
+        return true;
+    }
+    match std::fs::read_to_string(std::path::Path::new(dir).join(".external-ui-url")) {
+        Ok(previous) => previous.trim() != url,
+        Err(_) => false,
     }
 }
 
