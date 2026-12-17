@@ -2269,6 +2269,8 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     detour: None,
                     domain_resolver: None,
                     multiplex: None,
+                    udp_over_tcp_enabled: false,
+                    udp_over_tcp_version: 2,
                 },
                 network: Vec::new(),
                 dialer: Default::default(),

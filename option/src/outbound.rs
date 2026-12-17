@@ -26,6 +26,8 @@ pub enum OutboundKind {
         server: String,
         server_port: u16,
         version: String,
+        udp_over_tcp_enabled: bool,
+        udp_over_tcp_version: i64,
         username: Option<String>,
         password: Option<String>,
         detour: Option<String>,
@@ -58,6 +60,8 @@ pub enum OutboundKind {
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
         multiplex: Option<MultiplexOptions>,
+        udp_over_tcp_enabled: bool,
+        udp_over_tcp_version: i64,
     },
     Vless {
         server: String,
@@ -298,12 +302,25 @@ pub enum OutboundKind {
     },
 }
 
-/// Endpoint node (`option/options.go` endpoints; endpoints share the
-/// outbound tag namespace and can be routed to / group members).
+/// option UDPOverTCPOptions: bool or {enabled, version}
+/// (sing common/uot; version 1/2, default 2).
+pub(crate) fn parse_udp_over_tcp_flag(obj: &serde_json::Map<String, Value>) -> (bool, i64) {
+    match obj.get("udp_over_tcp") {
+        Some(Value::Bool(enabled)) => (*enabled, 2),
+        Some(v) => (
+            v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            v.get("version").and_then(Value::as_i64).unwrap_or(2),
+        ),
+        None => (false, 2),
+    }
+}
+
 pub(crate) fn parse_outbound(v: &Value, index: usize) -> Result<Outbound, ConfigError> {
     parse_outbound_tagged(v, index, true)
 }
 
+/// Endpoint node (`option/options.go` endpoints; endpoints share the
+/// outbound tag namespace and can be routed to / group members).
 /// Provider nodes keep an empty tag when unset: the provider adapter
 /// names them `<provider>/<index>` (adapter/provider/adapter.go
 /// resolveOutboundTags), unlike top-level outbounds.
@@ -391,13 +408,8 @@ pub(crate) fn parse_outbound_tagged(
             ];
             keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "socks outbound")?;
-            let mut extra = Vec::new();
-            if obj.get("udp_over_tcp").is_some_and(|v| {
-                v == &Value::Bool(true) || v.get("enabled").and_then(Value::as_bool) == Some(true)
-            }) {
-                extra.push("udp_over_tcp");
-            }
-            collect_unimpl(obj, "socks outbound", &extra)?;
+            collect_unimpl(obj, "socks outbound", &[])?;
+            let (udp_over_tcp_enabled, udp_over_tcp_version) = parse_udp_over_tcp_flag(obj);
             let version = get_str(obj, "version").unwrap_or_else(|| "5".into());
             if !matches!(version.as_str(), "4" | "4a" | "5") {
                 return Err(invalid(format!(
@@ -405,6 +417,8 @@ pub(crate) fn parse_outbound_tagged(
                 )));
             }
             OutboundKind::Socks {
+                udp_over_tcp_enabled,
+                udp_over_tcp_version,
                 server: get_str(obj, "server")
                     .ok_or_else(|| invalid("socks outbound missing server"))?,
                 server_port: get_u16(obj, "server_port")
@@ -438,12 +452,8 @@ pub(crate) fn parse_outbound_tagged(
             if get_str(obj, "plugin").is_some_and(|p| !p.is_empty()) {
                 extra.push("plugin");
             }
-            if obj.get("udp_over_tcp").is_some_and(|v| {
-                v == &Value::Bool(true) || v.get("enabled").and_then(Value::as_bool) == Some(true)
-            }) {
-                extra.push("udp_over_tcp");
-            }
             collect_unimpl(obj, "shadowsocks outbound", &extra)?;
+            let (udp_over_tcp_enabled, udp_over_tcp_version) = parse_udp_over_tcp_flag(obj);
             let method = get_str(obj, "method")
                 .ok_or_else(|| invalid("shadowsocks outbound missing method"))?;
             if !SS_METHODS.contains(&method.as_str()) {
@@ -458,6 +468,8 @@ pub(crate) fn parse_outbound_tagged(
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
                 multiplex: parse_multiplex(obj, "shadowsocks outbound")?,
+                udp_over_tcp_enabled,
+                udp_over_tcp_version,
             }
         }
         "vless" => {

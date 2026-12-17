@@ -2338,6 +2338,27 @@ impl Engine {
         if depth > 16 {
             return Err(msg("detour chain too deep (cycle?)"));
         }
+        // udp_over_tcp (sing common/uot Client): socks/shadowsocks
+        // UDP rides a TCP stream dialed to the magic destination
+        // through the same outbound.
+        let uot_version = match self.kind_clone(tag) {
+            Some(OutboundKind::Socks {
+                udp_over_tcp_enabled: true,
+                udp_over_tcp_version,
+                ..
+            })
+            | Some(OutboundKind::Shadowsocks {
+                udp_over_tcp_enabled: true,
+                udp_over_tcp_version,
+                ..
+            }) => Some(udp_over_tcp_version),
+            _ => None,
+        };
+        if let Some(version) = uot_version {
+            let magic = proto_udp::uot_magic_target(version, inbound);
+            let stream = Box::pin(self.dial_leaf(tag, &magic, depth + 1)).await?;
+            return Ok(proto_udp::uot_packet_conn(stream, dst));
+        }
         let ctx: Arc<dyn DialContext> = self.clone();
         if !matches!(
             self.kind_clone(tag),
