@@ -12,14 +12,20 @@
 //! Session/seq placement: path (default), query, header, cookie.
 //! Uplink data placement: body (default), header, cookie
 //! (base64url). Padding: Referer header with x_padding query of
-//! repeated 'X' (100-1000 default, x_padding_bytes range).
+//! repeated 'X' (100-1000 default, x_padding_bytes range);
+//! x_padding_obfs_mode placements cookie/header/query/
+//! queryInHeader with custom key/header and repeat-x/tokenish
+//! methods (transport/v2rayxhttp/xpadding.go), session_id_table/
+//! length custom session IDs (config.go generateSessionID).
 //! Download: Content-Type text/event-stream unless no_sse_header,
 //! upload application/grpc unless no_grpc_header.
 //!
 //! Deviations (explicit): HTTP/1.1 only (official SBR uses h2/h3
-//! when ALPN negotiates them; xmux pooling, download_settings,
-//! padding obfs mode and QUIC congestion fields are rejected at
-//! config parse); user_agent browser header sets are reduced to a
+//! when ALPN negotiates them; xmux pooling, download_settings
+//! and QUIC congestion fields are rejected at config parse;
+//! sc_max_buffered_posts/sc_stream_up_server_secs/
+//! server_max_header_bytes are server-side knobs accepted here);
+//! user_agent browser header sets are reduced to a
 //! User-Agent header only.
 
 use common::{msg, BoxStream, CoreError};
@@ -36,7 +42,29 @@ fn rand_range(range: (i64, i64), default: (i64, i64)) -> i64 {
         % (to - from + 1)
 }
 
-fn session_id() -> String {
+fn session_id(options: &XHttpOptions) -> String {
+    if !options.session_id_table.is_empty() {
+        let table = match options.session_id_table.as_str() {
+            "ALPHABET" => "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "Alphabet" => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+            "BASE36" => "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "Base62" => "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+            "HEX" => "0123456789ABCDEF",
+            "alphabet" => "abcdefghijklmnopqrstuvwxyz",
+            "base36" => "0123456789abcdefghijklmnopqrstuvwxyz",
+            "hex" => "0123456789abcdef",
+            "number" => "0123456789",
+            other => other,
+        };
+        let length = rand_range(options.session_id_length, (0, 0)).max(0) as usize;
+        if length > 0 && !table.is_empty() {
+            let bytes = crate::tls13::rand_bytes(length);
+            return bytes
+                .iter()
+                .map(|b| table.as_bytes()[*b as usize % table.len()] as char)
+                .collect();
+        }
+    }
     let b = crate::tls13::rand_bytes(16);
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -75,6 +103,62 @@ fn place(
         }
     }
     Ok(())
+}
+
+fn huffman_bits(byte: u8) -> usize {
+    // RFC 7541 Appendix B code lengths for base62 + X/Z adjust.
+    match byte {
+        b'0'..=b'2' | b'A' | b'a' | b'c' | b'e' | b'i' | b'o' | b's' | b't' => 5,
+        b'3'..=b'9'
+        | b'b'
+        | b'd'
+        | b'f'
+        | b'g'
+        | b'h'
+        | b'l'
+        | b'm'
+        | b'n'
+        | b'p'
+        | b'r'
+        | b'u' => 6,
+        b'X' | b'Z' => 8,
+        _ => 7,
+    }
+}
+
+fn padding_value(options: &XHttpOptions, length: usize) -> String {
+    if length == 0 {
+        return String::new();
+    }
+    if options.x_padding_obfs_mode && options.x_padding_method == "tokenish" {
+        // xpadding.go generateTokenishPaddingBase62: base62 string
+        // whose HPACK Huffman length matches the target +-2.
+        const CHARSET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        let n = ((length as f64) / 0.8).ceil().max(1.0) as usize;
+        let mut value: Vec<u8> = crate::tls13::rand_bytes(n)
+            .iter()
+            .map(|b| CHARSET[*b as usize % CHARSET.len()])
+            .collect();
+        let mut adjust = b'X';
+        for _ in 0..150 {
+            let bits: usize = value.iter().map(|b| huffman_bits(*b)).sum();
+            let huff_len = bits.div_ceil(8);
+            let diff = huff_len as i64 - length as i64;
+            if diff.abs() <= 2 {
+                break;
+            }
+            if diff < 0 {
+                value.push(adjust);
+                adjust = if adjust == b'X' { b'Z' } else { b'X' };
+            } else if value.len() > 1 {
+                value.pop();
+            } else {
+                break;
+            }
+        }
+        return String::from_utf8_lossy(&value).into_owned();
+    }
+    "X".repeat(length)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -139,17 +223,50 @@ fn build_request(
     for (k, v) in &placement.query {
         query.push(format!("{k}={v}"));
     }
+    // Padding (xpadding.go): default Referer queryInHeader;
+    // obfs mode placements cookie/header/query/queryInHeader.
+    let padding_len = rand_range(options.x_padding_bytes, (100, 1000)).max(0) as usize;
+    let padding = padding_value(options, padding_len);
+    let mut padding_headers: Vec<(String, String)> = Vec::new();
+    let mut padding_cookies: Vec<(String, String)> = Vec::new();
+    if options.x_padding_obfs_mode {
+        let key = if options.x_padding_key.is_empty() {
+            "x_padding"
+        } else {
+            options.x_padding_key.as_str()
+        };
+        let header = if options.x_padding_header.is_empty() {
+            "X-Padding"
+        } else {
+            options.x_padding_header.as_str()
+        };
+        match options.x_padding_placement.as_str() {
+            "" | "queryInHeader" => padding_headers.push((
+                header.to_string(),
+                format!("https://{host}{path_only}?{key}={padding}"),
+            )),
+            "header" => padding_headers.push((header.to_string(), padding)),
+            "cookie" => padding_cookies.push((key.to_string(), padding)),
+            "query" => query.push(format!("{key}={padding}")),
+            other => {
+                return Err(msg(format!(
+                    "xhttp: unsupported padding placement: {other}"
+                )))
+            }
+        }
+    } else {
+        padding_headers.push((
+            "Referer".to_string(),
+            format!("https://{host}{path_only}?x_padding={padding}"),
+        ));
+    }
     if !query.is_empty() {
         path = format!("{path}?{}", query.join("&"));
     }
-    // Padding in Referer (xpadding.go default placement).
-    let padding_len = rand_range(options.x_padding_bytes, (100, 1000)).max(0) as usize;
-    let referer = format!(
-        "https://{host}{}?x_padding={}",
-        path_only,
-        "X".repeat(padding_len)
-    );
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nReferer: {referer}\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    for (k, v) in &padding_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
     if let Some(content_type) = content_type {
         req.push_str(&format!("Content-Type: {content_type}\r\n"));
     }
@@ -179,6 +296,7 @@ fn build_request(
     {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
+    placement.cookies.extend(padding_cookies);
     if !placement.cookies.is_empty() {
         let cookie = placement
             .cookies
@@ -434,7 +552,7 @@ where
         return xhttp_wrap(stream, options, fallback_host).await;
     }
     let host = pick_host(options, fallback_host);
-    let session = session_id();
+    let session = session_id(&options);
     let options = options.clone();
 
     // Download: GET <path>/<session>

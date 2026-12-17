@@ -279,6 +279,16 @@ pub struct XHttpOptions {
     pub mode: String,
     pub headers: Vec<(String, String)>,
     pub x_padding_bytes: (i64, i64),
+    pub x_padding_obfs_mode: bool,
+    pub x_padding_key: String,
+    pub x_padding_header: String,
+    pub x_padding_placement: String,
+    pub x_padding_method: String,
+    pub session_id_table: String,
+    pub session_id_length: (i64, i64),
+    pub sc_max_buffered_posts: i64,
+    pub sc_stream_up_server_secs: (i64, i64),
+    pub server_max_header_bytes: i64,
     pub uplink_http_method: String,
     pub session_placement: String,
     pub session_key: String,
@@ -1621,16 +1631,9 @@ pub(crate) fn parse_xhttp(
             "mode",
             "headers",
             "x_padding_bytes",
-            "x_padding_obfs_mode",
-            "x_padding_key",
-            "x_padding_header",
-            "x_padding_placement",
-            "x_padding_method",
             "uplink_http_method",
             "session_placement",
             "session_key",
-            "session_id_table",
-            "session_id_length",
             "seq_placement",
             "seq_key",
             "uplink_data_placement",
@@ -1640,9 +1643,6 @@ pub(crate) fn parse_xhttp(
             "no_sse_header",
             "sc_max_each_post_bytes",
             "sc_min_posts_interval_ms",
-            "sc_max_buffered_posts",
-            "sc_stream_up_server_secs",
-            "server_max_header_bytes",
             "xmux",
             "download_settings",
             "user_agent",
@@ -1652,22 +1652,7 @@ pub(crate) fn parse_xhttp(
         "xhttp transport",
     )?;
     let mut bad: Vec<&str> = Vec::new();
-    for k in [
-        "x_padding_obfs_mode",
-        "x_padding_key",
-        "x_padding_header",
-        "x_padding_placement",
-        "x_padding_method",
-        "session_id_table",
-        "session_id_length",
-        "sc_max_buffered_posts",
-        "sc_stream_up_server_secs",
-        "server_max_header_bytes",
-        "xmux",
-        "download_settings",
-        "quic_congestion",
-        "quic_up",
-    ] {
+    for k in ["xmux", "download_settings", "quic_congestion", "quic_up"] {
         if tr.get(k).is_some_and(|v| {
             !v.is_null()
                 && v != &Value::Bool(false)
@@ -1689,12 +1674,51 @@ pub(crate) fn parse_xhttp(
             "{what} xhttp transport: unknown mode: {mode}"
         )));
     }
+    // transport/v2rayxhttp/config.go validation.
+    let padding_placement = get_str(tr, "x_padding_placement").unwrap_or_default();
+    if !["", "cookie", "header", "query", "queryInHeader"].contains(&padding_placement.as_str()) {
+        return Err(invalid(format!(
+            "xhttp: unsupported padding placement: {padding_placement}"
+        )));
+    }
+    let padding_method = get_str(tr, "x_padding_method").unwrap_or_default();
+    if !["", "repeat-x", "tokenish"].contains(&padding_method.as_str()) {
+        return Err(invalid(format!(
+            "xhttp: unsupported padding method: {padding_method}"
+        )));
+    }
+    if tr
+        .get("server_max_header_bytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        < 0
+    {
+        return Err(invalid(
+            "xhttp: invalid negative value of server_max_header_bytes",
+        ));
+    }
     Ok(XHttpOptions {
         host: get_str_list(tr, "host"),
         path: get_str(tr, "path").unwrap_or_default(),
         mode,
         headers: parse_transport_headers(tr, "xhttp headers")?,
         x_padding_bytes: parse_xhttp_range(tr, "x_padding_bytes")?,
+        x_padding_obfs_mode: get_bool(tr, "x_padding_obfs_mode"),
+        x_padding_key: get_str(tr, "x_padding_key").unwrap_or_default(),
+        x_padding_header: get_str(tr, "x_padding_header").unwrap_or_default(),
+        x_padding_placement: get_str(tr, "x_padding_placement").unwrap_or_default(),
+        x_padding_method: get_str(tr, "x_padding_method").unwrap_or_default(),
+        session_id_table: get_str(tr, "session_id_table").unwrap_or_default(),
+        session_id_length: parse_xhttp_range(tr, "session_id_length")?,
+        sc_max_buffered_posts: tr
+            .get("sc_max_buffered_posts")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        sc_stream_up_server_secs: parse_xhttp_range(tr, "sc_stream_up_server_secs")?,
+        server_max_header_bytes: tr
+            .get("server_max_header_bytes")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
         uplink_http_method: get_str(tr, "uplink_http_method").unwrap_or_default(),
         session_placement: get_str(tr, "session_placement").unwrap_or_default(),
         session_key: get_str(tr, "session_key").unwrap_or_default(),
