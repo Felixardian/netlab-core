@@ -2256,7 +2256,7 @@ pub async fn reality_accept(
 mod grease_tests {
     use super::*;
 
-    fn ext_data<'a>(hello: &'a [u8], want: u16) -> Option<&'a [u8]> {
+    fn ext_data(hello: &[u8], want: u16) -> Option<&[u8]> {
         // hello: type(1) len(3) version(2) random(32) sid(1+32)
         // ciphers(2+n) compression(1+n) extensions(2+n)
         let mut pos = 4 + 2 + 32;
