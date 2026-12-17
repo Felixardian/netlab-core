@@ -940,16 +940,6 @@ async fn api_grpc_web_chain() {
             .as_deref(),
         Some("block")
     );
-
-    // Streaming method -> Unimplemented (12), explicit.
-    let response = grpc_web(
-        addr,
-        "/daemon.StartedService/SubscribeLog",
-        Some("s3cret"),
-        &[],
-    )
-    .await;
-    assert!(String::from_utf8_lossy(&response).contains("grpc-status: 12"));
 }
 
 #[tokio::test]
@@ -1433,4 +1423,548 @@ async fn api_native_grpc_h2() {
     );
     let trailers = body.trailers().await.unwrap().unwrap();
     assert_eq!(trailers.get("grpc-status").unwrap(), "0");
+}
+
+/// Read until `predicate` matches the accumulated bytes or
+/// the timeout expires; returns what was read.
+async fn read_until(
+    stream: &mut TcpStream,
+    timeout: std::time::Duration,
+    predicate: impl Fn(&[u8]) -> bool,
+) -> Vec<u8> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !predicate(&raw) {
+        match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => raw.extend_from_slice(&chunk[..n]),
+            _ => break,
+        }
+    }
+    raw
+}
+
+/// Decode an HTTP/1.1 chunked body (after the head).
+fn decode_chunked(raw: &[u8]) -> Vec<u8> {
+    let head_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .unwrap_or(raw.len());
+    let mut rest = &raw[head_end..];
+    let mut out = Vec::new();
+    loop {
+        let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..line_end]).trim(), 16)
+            .unwrap_or(0);
+        if size == 0 || rest.len() < line_end + 2 + size {
+            break;
+        }
+        out.extend_from_slice(&rest[line_end + 2..line_end + 2 + size]);
+        rest = &rest[line_end + 2 + size + 2.min(rest.len() - (line_end + 2 + size))..];
+    }
+    out
+}
+
+/// Split gRPC-Web frames into (trailer, payload) pairs.
+fn grpc_frames(body: &[u8]) -> Vec<(bool, Vec<u8>)> {
+    let mut frames = Vec::new();
+    let mut rest = body;
+    while rest.len() >= 5 {
+        let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+        if rest.len() < 5 + len {
+            break;
+        }
+        frames.push((rest[0] & 0x80 != 0, rest[5..5 + len].to_vec()));
+        rest = &rest[5 + len..];
+    }
+    frames
+}
+
+fn ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mask = [0x11u8, 0x22, 0x33, 0x44];
+    let mut out = vec![0x80 | opcode];
+    if payload.len() < 126 {
+        out.push(0x80 | payload.len() as u8);
+    } else {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(&mask);
+    out.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    out
+}
+
+/// Read one unmasked server websocket frame payload.
+async fn ws_read_server_frame(
+    stream: &mut TcpStream,
+    buffered: &mut Vec<u8>,
+) -> Option<(u8, Vec<u8>)> {
+    async fn fill(stream: &mut TcpStream, buffered: &mut Vec<u8>, count: usize) -> bool {
+        let mut chunk = [0u8; 8192];
+        while buffered.len() < count {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut chunk))
+                .await
+            {
+                Ok(Ok(n)) if n > 0 => buffered.extend_from_slice(&chunk[..n]),
+                _ => return false,
+            }
+        }
+        true
+    }
+    if !fill(stream, buffered, 2).await {
+        return None;
+    }
+    let opcode = buffered[0] & 0x0f;
+    let mut length = (buffered[1] & 0x7f) as usize;
+    let mut header_len = 2;
+    if length == 126 {
+        if !fill(stream, buffered, 4).await {
+            return None;
+        }
+        length = u16::from_be_bytes([buffered[2], buffered[3]]) as usize;
+        header_len = 4;
+    } else if length == 127 {
+        if !fill(stream, buffered, 10).await {
+            return None;
+        }
+        length = u64::from_be_bytes(buffered[2..10].try_into().unwrap()) as usize;
+        header_len = 10;
+    }
+    if !fill(stream, buffered, header_len + length).await {
+        return None;
+    }
+    let payload = buffered[header_len..header_len + length].to_vec();
+    buffered.drain(..header_len + length);
+    Some((opcode, payload))
+}
+
+#[tokio::test]
+async fn api_streaming_and_websocket_bridge() {
+    let config = r#"{
+      "log": {"disabled": true},
+      "outbounds": [
+        {"type": "direct", "tag": "direct"},
+        {"type": "block", "tag": "block"},
+        {"type": "selector", "tag": "proxy", "outbounds": ["direct", "block"]}
+      ],
+      "services": [
+        {"type": "api", "tag": "api", "listen": "127.0.0.1", "listen_port": 0,
+         "secret": "s3cret"}
+      ]
+    }"#;
+    let engine = Engine::new(option::parse(config).unwrap());
+    engine.start_services().await.unwrap();
+    let addr = engine.service_addr("api").unwrap();
+
+    async fn grpc_web_stream(addr: SocketAddr, path: &str, payload: &[u8]) -> TcpStream {
+        let mut body = vec![0u8];
+        body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        body.extend_from_slice(payload);
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/grpc-web+proto\r\n\
+             Authorization: Bearer s3cret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream
+    }
+
+    // SubscribeGroups: chunked stream, first message lists the
+    // selector group with its members.
+    let mut stream = grpc_web_stream(addr, "/daemon.StartedService/SubscribeGroups", &[]).await;
+    let raw = read_until(&mut stream, std::time::Duration::from_secs(3), |raw| {
+        String::from_utf8_lossy(raw).contains("proxy")
+    })
+    .await;
+    assert!(
+        String::from_utf8_lossy(&raw).contains("Transfer-Encoding: chunked"),
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    let frames = grpc_frames(&decode_chunked(&raw));
+    assert!(!frames.is_empty() && !frames[0].0, "{frames:?}");
+    let groups = String::from_utf8_lossy(&frames[0].1).into_owned();
+    assert!(
+        groups.contains("proxy") && groups.contains("selector"),
+        "{groups}"
+    );
+    assert!(
+        groups.contains("direct") && groups.contains("block"),
+        "{groups}"
+    );
+    drop(stream);
+
+    // SubscribeStatus with 100ms interval: at least two
+    // messages arrive on the open stream.
+    let mut payload = vec![0x08]; // field 1 varint
+    let mut nanos = 100_000_000u64;
+    loop {
+        let byte = (nanos & 0x7f) as u8;
+        nanos >>= 7;
+        if nanos == 0 {
+            payload.push(byte);
+            break;
+        }
+        payload.push(byte | 0x80);
+    }
+    let mut stream =
+        grpc_web_stream(addr, "/daemon.StartedService/SubscribeStatus", &payload).await;
+    let raw = read_until(&mut stream, std::time::Duration::from_secs(3), |raw| {
+        grpc_frames(&decode_chunked(raw))
+            .iter()
+            .filter(|(trailer, _)| !trailer)
+            .count()
+            >= 2
+    })
+    .await;
+    let frames = grpc_frames(&decode_chunked(&raw));
+    assert!(
+        frames.iter().filter(|(trailer, _)| !trailer).count() >= 2,
+        "{frames:?}"
+    );
+    drop(stream);
+
+    // SubscribeLog: initial reset message.
+    let mut stream = grpc_web_stream(addr, "/daemon.StartedService/SubscribeLog", &[]).await;
+    let raw = read_until(&mut stream, std::time::Duration::from_secs(3), |raw| {
+        !grpc_frames(&decode_chunked(raw)).is_empty()
+    })
+    .await;
+    let frames = grpc_frames(&decode_chunked(&raw));
+    assert!(!frames.is_empty(), "no log frame");
+    // Log.reset is field 2 bool: 0x10 0x01 somewhere in payload.
+    assert!(
+        frames[0].1.windows(2).any(|w| w == [0x10, 0x01]),
+        "{:?}",
+        frames[0].1
+    );
+    drop(stream);
+
+    // Websocket bridge: grpc-websockets subprotocol,
+    // SubscribeClashMode.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            b"GET /daemon.StartedService/SubscribeClashMode HTTP/1.1\r\nHost: x\r\n\
+              Upgrade: websocket\r\nConnection: Upgrade\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\
+              Sec-WebSocket-Protocol: grpc-websockets\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let raw = read_until(&mut stream, std::time::Duration::from_secs(3), |raw| {
+        raw.windows(4).any(|w| w == b"\r\n\r\n")
+    })
+    .await;
+    let head = String::from_utf8_lossy(&raw).into_owned();
+    assert!(head.contains("101"), "{head}");
+    assert!(head.contains("grpc-websockets"), "{head}");
+    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let mut buffered = raw[head_end..].to_vec();
+    // Metadata, body (empty gRPC frame), half-close.
+    stream
+        .write_all(&ws_client_frame(
+            2,
+            b"Authorization: Bearer s3cret\r\nContent-Type: application/grpc-web+proto\r\n",
+        ))
+        .await
+        .unwrap();
+    stream
+        .write_all(&ws_client_frame(2, &[0, 0, 0, 0, 0, 0]))
+        .await
+        .unwrap();
+    stream.write_all(&ws_client_frame(2, &[1])).await.unwrap();
+    // Header metadata frame, then a ClashMode data frame.
+    let (opcode, header_frame) = ws_read_server_frame(&mut stream, &mut buffered)
+        .await
+        .unwrap();
+    assert_eq!(opcode, 2);
+    assert_eq!(header_frame[0], 0x80, "metadata frame flag");
+    let (opcode, data_frame) = ws_read_server_frame(&mut stream, &mut buffered)
+        .await
+        .unwrap();
+    assert_eq!(opcode, 2);
+    assert_eq!(data_frame[0], 0x00, "data frame flag");
+    let mode_payload = &data_frame[5..];
+    // ClashMode.mode is field 3: tag 0x1a, then the mode name.
+    assert_eq!(mode_payload[0], 0x1a, "{mode_payload:?}");
+    assert!(!mode_payload[2..].is_empty(), "{mode_payload:?}");
+    drop(stream);
+}
+
+#[tokio::test]
+async fn ccm_ocm_usage_accounting_and_ocm_websocket() {
+    let reset_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 604_800;
+    // Mock upstream: ccm messages JSON, ocm responses SSE,
+    // ocm websocket upgrade + response.completed.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let head_end = loop {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                let lower = head.to_ascii_lowercase();
+                if lower.contains("upgrade: websocket") {
+                    let response = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                         Connection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\
+                         x-codex-active-limit: codex\r\n\
+                         x-codex-secondary-window-minutes: 10080\r\n\
+                         x-codex-secondary-reset-at: {reset_at}\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    // Read the client's response.create frame.
+                    let mut buffered = raw[head_end..].to_vec();
+                    let _ = ws_read_server_frame(&mut stream, &mut buffered).await;
+                    let event = r#"{"type":"response.completed","response":{"model":"gpt-5.2","service_tier":"default","usage":{"input_tokens":100,"output_tokens":10,"input_tokens_details":{"cached_tokens":0}}}}"#;
+                    let mut frame = vec![0x81u8];
+                    if event.len() < 126 {
+                        frame.push(event.len() as u8);
+                    } else {
+                        frame.push(126);
+                        frame.extend_from_slice(&(event.len() as u16).to_be_bytes());
+                    }
+                    frame.extend_from_slice(event.as_bytes());
+                    let _ = stream.write_all(&frame).await;
+                    let _ = stream.flush().await;
+                    // Keep open until the client goes away.
+                    let mut sink = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut sink).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    return;
+                }
+                // Drain request body by content-length.
+                let content_length: usize = lower
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = raw[head_end..].to_vec();
+                while body.len() < content_length {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => body.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let response = if head.starts_with("POST /v1/messages") {
+                    let body = r#"{"id":"msg_1","type":"message","model":"claude-sonnet-4-5","usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":100,"cache_creation_input_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":50,"ephemeral_1h_input_tokens":0}}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         anthropic-ratelimit-unified-7d-reset: {reset_at}\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.2\",\"service_tier\":\"default\",\"usage\":{\"input_tokens\":2000,\"output_tokens\":300,\"input_tokens_details\":{\"cached_tokens\":500}}}}\n\ndata: [DONE]\n\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                         x-codex-active-limit: codex\r\n\
+                         x-codex-secondary-window-minutes: 10080\r\n\
+                         x-codex-secondary-reset-at: {reset_at}\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    let dir = temp_dir("usage");
+    let ccm_cred = dir.join("claude.json");
+    std::fs::write(
+        &ccm_cred,
+        r#"{"claudeAiOauth":{"accessToken":"oauth-token","refreshToken":"r","expiresAt":9999999999999}}"#,
+    )
+    .unwrap();
+    let ocm_cred = dir.join("codex.json");
+    std::fs::write(
+        &ocm_cred,
+        r#"{"tokens":{"access_token":"codex-token","refresh_token":"r","account_id":"acct-1"}}"#,
+    )
+    .unwrap();
+    let ccm_usages = dir.join("ccm-usages.json");
+    let ocm_usages = dir.join("ocm-usages.json");
+    // Separate ocm instance for the websocket leg: usage
+    // saves throttle to one per minute after the first, so a
+    // shared file would not show the second request promptly
+    // (official scheduleSave semantics).
+    let ocm_ws_usages = dir.join("ocm-ws-usages.json");
+    let config = format!(
+        r#"{{
+          "log": {{"disabled": true}},
+          "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "services": [
+            {{"type": "ccm", "tag": "ccm", "listen": "127.0.0.1", "listen_port": 0,
+              "credential_path": {ccm:?}, "usages_path": {ccm_usages:?},
+              "users": [{{"name": "alice", "token": "user-token"}}]}},
+            {{"type": "ocm", "tag": "ocm", "listen": "127.0.0.1", "listen_port": 0,
+              "credential_path": {ocm:?}, "usages_path": {ocm_usages:?},
+              "users": [{{"name": "alice", "token": "user-token"}}]}},
+            {{"type": "ocm", "tag": "ocm-ws", "listen": "127.0.0.1", "listen_port": 0,
+              "credential_path": {ocm:?}, "usages_path": {ocm_ws_usages:?},
+              "users": [{{"name": "alice", "token": "user-token"}}]}}
+          ]
+        }}"#,
+        ccm = ccm_cred.to_string_lossy(),
+        ocm = ocm_cred.to_string_lossy(),
+        ccm_usages = ccm_usages.to_string_lossy(),
+        ocm_usages = ocm_usages.to_string_lossy(),
+        ocm_ws_usages = ocm_ws_usages.to_string_lossy()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.set_credential_proxy_upstream("ccm", &format!("http://{upstream_addr}"));
+    engine.set_credential_proxy_upstream("ocm", &format!("http://{upstream_addr}"));
+    engine.set_credential_proxy_upstream("ocm-ws", &format!("http://{upstream_addr}"));
+    engine.start_services().await.unwrap();
+    let ccm = engine.service_addr("ccm").unwrap();
+    let ocm = engine.service_addr("ocm").unwrap();
+    let ocm_ws = engine.service_addr("ocm-ws").unwrap();
+
+    let body = r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]}"#;
+    let request = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer user-token\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, text) = http_raw(ccm, &request).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("msg_1"), "{text}");
+
+    let body = r#"{"model":"gpt-5.2","input":"hi"}"#;
+    let request = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer user-token\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, text) = http_raw(ocm, &request).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("response.completed"), "{text}");
+
+    // ocm websocket relay.
+    let mut stream = TcpStream::connect(ocm_ws).await.unwrap();
+    stream
+        .write_all(
+            b"GET /v1/responses HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer user-token\r\n\
+              Upgrade: websocket\r\nConnection: Upgrade\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let raw = read_until(&mut stream, std::time::Duration::from_secs(3), |raw| {
+        raw.windows(4).any(|w| w == b"\r\n\r\n")
+    })
+    .await;
+    let head = String::from_utf8_lossy(&raw).into_owned();
+    assert!(head.contains("101"), "{head}");
+    // Forwardable upstream headers reach the client.
+    assert!(
+        head.to_ascii_lowercase().contains("x-codex-active-limit"),
+        "{head}"
+    );
+    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let mut buffered = raw[head_end..].to_vec();
+    stream
+        .write_all(&ws_client_frame(
+            1,
+            br#"{"type":"response.create","model":"gpt-5.2"}"#,
+        ))
+        .await
+        .unwrap();
+    let (opcode, payload) = ws_read_server_frame(&mut stream, &mut buffered)
+        .await
+        .unwrap();
+    assert_eq!(opcode, 1);
+    assert!(
+        String::from_utf8_lossy(&payload).contains("response.completed"),
+        "{}",
+        String::from_utf8_lossy(&payload)
+    );
+    drop(stream);
+
+    // Usage files: first save is immediate; poll briefly.
+    async fn read_usage(path: &std::path::Path) -> serde_json::Value {
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if value["combinations"][0]["total"]["request_count"]
+                        .as_i64()
+                        .unwrap_or(0)
+                        >= 1
+                    {
+                        return value;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("usage file {path:?} never appeared");
+    }
+    let ccm_usage = read_usage(&ccm_usages).await;
+    let combination = &ccm_usage["combinations"][0];
+    assert_eq!(combination["model"], "claude-sonnet-4-5");
+    assert_eq!(combination["context_window"], 200_000);
+    assert_eq!(
+        combination["week_start_unix"].as_i64().unwrap(),
+        reset_at as i64 - 604_800
+    );
+    assert_eq!(combination["total"]["request_count"], 1);
+    assert_eq!(combination["total"]["messages_count"], 2);
+    assert_eq!(combination["total"]["input_tokens"], 1000);
+    assert_eq!(combination["total"]["output_tokens"], 500);
+    assert_eq!(combination["by_user"]["alice"]["input_tokens"], 1000);
+    // (1000*3 + 500*15 + 100*0.3 + 50*3.75) / 1e6 = 0.0107 -> 0.01
+    assert_eq!(combination["total"]["cost_usd"].as_f64().unwrap(), 0.01);
+    assert_eq!(ccm_usage["costs"]["total_usd"].as_f64().unwrap(), 0.01);
+
+    // ocm HTTP SSE accounting.
+    let ocm_usage = read_usage(&ocm_usages).await;
+    let combination = &ocm_usage["combinations"][0];
+    assert_eq!(combination["model"], "gpt-5.2");
+    assert_eq!(combination["service_tier"], "default");
+    assert_eq!(combination["context_window"], 272_000);
+    assert_eq!(
+        combination["week_start_unix"].as_i64().unwrap(),
+        reset_at as i64 - 604_800
+    );
+    assert_eq!(combination["total"]["request_count"], 1, "{ocm_usage}");
+    assert_eq!(combination["total"]["input_tokens"], 2000);
+    assert_eq!(combination["total"]["output_tokens"], 300);
+    assert_eq!(combination["total"]["cached_tokens"], 500);
+    assert_eq!(combination["by_user"]["alice"]["request_count"], 1);
+    // ocm websocket accounting (response.completed).
+    let ocm_ws_usage = read_usage(&ocm_ws_usages).await;
+    let combination = &ocm_ws_usage["combinations"][0];
+    assert_eq!(combination["model"], "gpt-5.2");
+    assert_eq!(combination["total"]["request_count"], 1, "{ocm_ws_usage}");
+    assert_eq!(combination["total"]["input_tokens"], 100);
+    assert_eq!(combination["total"]["output_tokens"], 10);
+    assert_eq!(combination["by_user"]["alice"]["request_count"], 1);
 }

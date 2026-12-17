@@ -156,14 +156,14 @@ trojan/anytls/naive/snell/hysteria/hysteria2/tuic/cns/direct.
 
 | type | status | notes |
 | --- | --- | --- |
-| api | done | gRPC-Web unary subset + dashboard download/static + CORS + Bearer; streaming/native gRPC/websocket not ported |
+| api | done | gRPC-Web + native gRPC (h2) unary and Subscribe* server streaming + grpc-websockets bridge + dashboard download/static + CORS + Bearer; configured-endpoint status subscribes and bidi/test streams (tailscale ssh/taildrop send, usb provide, network-quality/STUN tests) error Unimplemented |
 | resolved | done | DNS listener UDP+TCP; D-Bus registration not ported |
 | ssm-api | done | user CRUD + traffic stats, cache_path persistence |
 | derp | done | frame relay, naclbox, verify_client_key/url admission, STUN, mesh_with dial-out; verify_client_endpoint/inbound error |
 | hysteria-realm | done | register/heartbeat/SSE/connect over HTTP/1.1 |
 | oom-killer | done | /proc pressure modes, closes tracked connections |
 | usbip-server / usbip-client | done | devlist/import wire protocol + sysfs; URB forwarding/VHCI not ported (import returns DeviceError) |
-| ccm / ocm | done | credential loading, Bearer auth, reverse proxy; usage accounting + ocm websocket not ported |
+| ccm / ocm | done | credential loading, Bearer auth, reverse proxy, usage accounting (usages_path pricing/cost file, weekly cycle, by-user) + ocm websocket relay with usage |
 
 Certificate providers (acme / cloudflare-origin-ca / tailscale),
 network_namespaces, v2ray_api, debug and observability sections
@@ -256,8 +256,9 @@ SBR integration step. "Type coverage complete" is not
 - Corners: snell v6 shaped profile, multiplex brutal, ECH
   DNS-HTTPS query-only, OpenConnect DTLS,
   IKEv2 cert/EAP/rekey, OpenVPN
-  renegotiation, api streaming,
-  usbip URB/VHCI, ccm/ocm usage + websocket,
+  renegotiation, api endpoint-status subscribes with a
+  configured endpoint + bidi/test streams,
+  usbip URB/VHCI,
   certificate providers, network_namespaces,
   DNS dhcp/mdns/endpoint servers, processing
   Surge profile-line syntax, ffi stubs (see ffi/README.md).
