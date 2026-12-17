@@ -297,8 +297,80 @@ impl Engine {
                 }
                 Ok(addr)
             }
+            InboundKind::TProxy { network, .. } => {
+                let mut addr = None;
+                if network_has(network, "udp") {
+                    addr = Some(self.start_tproxy_udp(inbound).await?);
+                }
+                if network_has(network, "tcp") {
+                    addr = Some(self.start_tcp_inbound(inbound).await?);
+                }
+                Ok(addr)
+            }
             _ => Ok(Some(self.start_tcp_inbound(inbound).await?)),
         }
+    }
+
+    async fn start_tproxy_udp(
+        self: &Arc<Self>,
+        inbound: &Inbound,
+    ) -> Result<SocketAddr, CoreError> {
+        let listen = inbound.listen().unwrap();
+        let (host, port) = listen.udp_bind();
+        let bind: SocketAddr = format!("{host}:{port}")
+            .parse()
+            .map_err(|_| msg("tproxy inbound: bad listen address"))?;
+        let socket = Arc::new(common::bind_tproxy_udp(bind)?);
+        let addr = socket.local_addr()?;
+        let engine = self.clone();
+        let tag = inbound.tag.clone();
+        let udp_timeout = listen.udp_timeout_duration();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let (n, source, original) = match common::recv_tproxy_udp(&socket, &mut buf).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("tproxy udp recv error: {e}");
+                        continue;
+                    }
+                };
+                let payload = buf[..n].to_vec();
+                let engine = engine.clone();
+                let tag = tag.clone();
+                tokio::spawn(async move {
+                    let (reply_tx, mut reply_rx) =
+                        tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(64);
+                    // Write-back from the original destination.
+                    tokio::spawn(async move {
+                        let writeback = common::bind_tproxy_writeback(original);
+                        while let Some((_src, data)) = reply_rx.recv().await {
+                            match &writeback {
+                                Ok(socket) => {
+                                    let _ = socket.send_to(&data, source).await;
+                                }
+                                Err(e) => {
+                                    eprintln!("tproxy udp writeback bind error: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    let dst = common::UdpAddr::new(original.ip().to_string(), original.port());
+                    let _ = server::forward_udp(
+                        &(engine as Arc<dyn DialContext>),
+                        &tag,
+                        source,
+                        &dst,
+                        &payload,
+                        udp_timeout,
+                        adapter::ReplySink::Channel(reply_tx),
+                    )
+                    .await;
+                });
+            }
+        });
+        Ok(addr)
     }
 
     async fn start_tcp_inbound(
@@ -307,19 +379,35 @@ impl Engine {
     ) -> Result<SocketAddr, CoreError> {
         let listen = inbound.listen().unwrap();
         let (host, port) = listen.tcp_bind();
-        let listener =
-            common::bind_tcp_listener(SocketAddr::new(host.parse().unwrap(), port), &listen.dialer)
-                .await?;
+        let bind = SocketAddr::new(host.parse().unwrap(), port);
+        let listener = if matches!(inbound.kind, InboundKind::TProxy { .. }) {
+            common::bind_tproxy_tcp(bind)?
+        } else {
+            common::bind_tcp_listener(bind, &listen.dialer).await?
+        };
         let addr = listener.local_addr()?;
         let engine = self.clone();
         let inbound = inbound.clone();
         tokio::spawn(async move {
             while let Ok((stream, source)) = listener.accept().await {
+                // redirect: SO_ORIGINAL_DST; tproxy: local addr
+                // is the original destination (protocol/redirect).
+                let local = match &inbound.kind {
+                    InboundKind::Redirect { .. } => match common::original_destination(&stream) {
+                        Ok(dst) => dst,
+                        Err(e) => {
+                            eprintln!("redirect get original destination: {e}");
+                            continue;
+                        }
+                    },
+                    InboundKind::TProxy { .. } => stream.local_addr().unwrap_or(addr),
+                    _ => addr,
+                };
                 let engine = engine.clone();
                 let inbound = inbound.clone();
                 tokio::spawn(async move {
                     if let Err(e) = engine
-                        .dispatch_conn(inbound, Box::pin(stream), source, addr, Vec::new())
+                        .dispatch_conn(inbound, Box::pin(stream), source, local, Vec::new())
                         .await
                     {
                         eprintln!("inbound dispatch error: {e}");
@@ -724,6 +812,9 @@ impl Engine {
                         udp_timeout,
                     )
                     .await
+                }
+                InboundKind::Redirect { .. } | InboundKind::TProxy { .. } => {
+                    server::handle_direct_at(engine, stream, &tag, source, local, None, 0).await
                 }
                 InboundKind::Hysteria2 { .. } | InboundKind::Tuic { .. } => Err(msg(format!(
                     "inbound {} is QUIC-only and cannot accept TCP detour injection",

@@ -88,8 +88,8 @@ implementing crate; the summary below must not run ahead of code.
 | hysteria2 | done | h3 auth, masquerade (string), salamander, udp; realm/gecko/brutal_debug error |
 | tuic | done | exporter-token auth, udp datagram + uni-stream |
 | tun | done | host packet channel + smoltcp stack, DNS hijack, MitM flows; platform fields host-owned via ffi open_tun, kernel-unimplemented fields error listing all |
-| redirect | error | platform (iptables/nft) inbound not ported |
-| tproxy | error | platform inbound not ported |
+| redirect | done | SO_ORIGINAL_DST (Linux/Android; other platforms explicit error) |
+| tproxy | done | IP_TRANSPARENT TCP + UDP origdst/write-back (Linux/Android, needs CAP_NET_ADMIN) |
 | cloudflared | error | modeled, startup error |
 | tailcat | error | modeled, startup error |
 | hysteria | error | v1 server not ported (client done) |
@@ -251,7 +251,7 @@ SBR integration step. "Type coverage complete" is not
 
 - Decisions: tor (embedded process), bridge (L3 backend),
   tailscale (external implementation).
-- Platform inbounds: redirect, tproxy, cloudflared, tailcat,
+- Platform inbounds: cloudflared, tailcat,
   ebpf, hysteria-v1 server.
 - Corners: snell v6 shaped profile, multiplex brutal, ECH
   P-256/P-384 KEM + DNS-HTTPS query-only, OpenConnect DTLS,

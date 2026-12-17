@@ -573,6 +573,18 @@ pub enum InboundKind {
         obfs_mode: String,
         mode: String,
     },
+    /// option/redirect.go RedirectInboundOptions.
+    Redirect {
+        listen: ListenOptions,
+    },
+    /// option/tproxy.go TProxyInboundOptions.
+    TProxy {
+        listen: ListenOptions,
+        network: Vec<String>,
+        udp_mapping: String,
+        udp_filtering: String,
+        udp_nat_max: u32,
+    },
     Tun(Box<TunOptions>),
     /// Modeled/validated types whose runtime is platform- or
     /// endpoint-bound and not ported; startup errors explicitly
@@ -603,6 +615,8 @@ impl InboundKind {
             InboundKind::Tuic { .. } => "tuic",
             InboundKind::Naive { .. } => "naive",
             InboundKind::Snell { .. } => "snell",
+            InboundKind::Redirect { .. } => "redirect",
+            InboundKind::TProxy { .. } => "tproxy",
             InboundKind::Tun(_) => "tun",
             InboundKind::Unimplemented { .. } => "unimplemented",
         }
@@ -622,7 +636,9 @@ impl InboundKind {
             | InboundKind::Hysteria2 { listen, .. }
             | InboundKind::Tuic { listen, .. }
             | InboundKind::Naive { listen, .. }
-            | InboundKind::Snell { listen, .. } => Some(listen),
+            | InboundKind::Snell { listen, .. }
+            | InboundKind::Redirect { listen }
+            | InboundKind::TProxy { listen, .. } => Some(listen),
             InboundKind::Tun(_) | InboundKind::Unimplemented { .. } => None,
         }
     }
@@ -1188,10 +1204,8 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
         // Modeled/validated, runtime not ported (explicit at start).
         "redirect" => {
             check_keys(obj, &keys_with(&[]), "redirect inbound")?;
-            let _ = parse_listen(obj, "redirect inbound")?;
-            InboundKind::Unimplemented {
-                type_name: ty.clone(),
-                reason: "redirect inbound requires SO_ORIGINAL_DST (iptables REDIRECT) platform support, unimplemented".into(),
+            InboundKind::Redirect {
+                listen: parse_listen(obj, "redirect inbound")?,
             }
         }
         "tproxy" => {
@@ -1200,12 +1214,12 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 &keys_with(&["network", "udp_mapping", "udp_filtering", "udp_nat_max"]),
                 "tproxy inbound",
             )?;
-            let _ = parse_listen(obj, "tproxy inbound")?;
-            let _ = parse_network_list(obj, "tproxy inbound")?;
-            InboundKind::Unimplemented {
-                type_name: ty.clone(),
-                reason: "tproxy inbound requires IP_TRANSPARENT platform support, unimplemented"
-                    .into(),
+            InboundKind::TProxy {
+                listen: parse_listen(obj, "tproxy inbound")?,
+                network: parse_network_list(obj, "tproxy inbound")?,
+                udp_mapping: get_str(obj, "udp_mapping").unwrap_or_default(),
+                udp_filtering: get_str(obj, "udp_filtering").unwrap_or_default(),
+                udp_nat_max: obj.get("udp_nat_max").and_then(Value::as_u64).unwrap_or(0) as u32,
             }
         }
         "hysteria" => {
