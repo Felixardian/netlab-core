@@ -891,10 +891,23 @@ pub(crate) struct HttpResponse {
 }
 
 async fn read_http_response(stream: &mut crate::BoxStream) -> Result<HttpResponse, CoreError> {
+    // TLS peers closing without close_notify surface as
+    // UnexpectedEof in rustls; Go http.Transport treats that as
+    // EOF once a response is in flight.
+    async fn read_or_eof(
+        stream: &mut crate::BoxStream,
+        chunk: &mut [u8],
+    ) -> Result<usize, CoreError> {
+        match stream.read(chunk).await {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let head_end = loop {
-        let n = stream.read(&mut chunk).await?;
+        let n = read_or_eof(stream, &mut chunk).await?;
         if n == 0 {
             return Err(msg("provider download: empty response"));
         }
@@ -944,7 +957,7 @@ async fn read_http_response(stream: &mut crate::BoxStream) -> Result<HttpRespons
                 body = decoded;
                 break;
             }
-            let n = stream.read(&mut chunk).await?;
+            let n = read_or_eof(stream, &mut chunk).await?;
             if n == 0 {
                 return Err(msg("provider download: truncated chunked body"));
             }
@@ -952,7 +965,7 @@ async fn read_http_response(stream: &mut crate::BoxStream) -> Result<HttpRespons
         }
     } else if let Some(length) = content_length {
         while body.len() < length {
-            let n = stream.read(&mut chunk).await?;
+            let n = read_or_eof(stream, &mut chunk).await?;
             if n == 0 {
                 break;
             }
@@ -961,7 +974,7 @@ async fn read_http_response(stream: &mut crate::BoxStream) -> Result<HttpRespons
         body.truncate(length);
     } else {
         loop {
-            let n = stream.read(&mut chunk).await?;
+            let n = read_or_eof(stream, &mut chunk).await?;
             if n == 0 {
                 break;
             }

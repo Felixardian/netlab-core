@@ -1115,10 +1115,35 @@ impl Engine {
         if method != "GET" {
             tls.write_all(&body).await?;
         }
+        // Read the HTTP response by framing, not to EOF: DoH
+        // servers (e.g. Tencent 1.12.12.12) close without TLS
+        // close_notify, and rustls read_to_end then errors with
+        // UnexpectedEof discarding a complete response (Go
+        // http.Transport tolerates this). Stop once headers +
+        // Content-Length / terminal chunk are in; an EOF error
+        // with a parseable response is success.
         let mut raw = Vec::new();
-        tokio::time::timeout(self.dns_timeout(), tls.read_to_end(&mut raw))
-            .await
-            .map_err(|_| msg("dns: https timeout"))??;
+        let read_deadline = tokio::time::Instant::now() + self.dns_timeout();
+        loop {
+            if http_response_complete(&raw) {
+                break;
+            }
+            let mut chunk = [0u8; 8192];
+            match tokio::time::timeout_at(read_deadline, tls.read(&mut chunk)).await {
+                Err(_) => return Err(msg("dns: https timeout")),
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => raw.extend_from_slice(&chunk[..n]),
+                Ok(Err(e)) => {
+                    if raw.is_empty() {
+                        return Err(e.into());
+                    }
+                    break;
+                }
+            }
+            if raw.len() > 1024 * 1024 {
+                return Err(msg("dns: https response too large"));
+            }
+        }
         let split = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
@@ -1632,6 +1657,7 @@ impl Engine {
         };
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
+        let mut last_err: Option<CoreError> = None;
         for (qtype, want) in [(TYPE_A, want4), (TYPE_AAAA, want6)] {
             if !want {
                 continue;
@@ -1654,9 +1680,20 @@ impl Engine {
                     }
                 }
                 Err(e) => {
-                    if v4.is_empty() && v6.is_empty() && qtype == TYPE_AAAA {
-                        return Err(e);
-                    }
+                    // dns/client.go Lookup: a failed family does not
+                    // mask the other, but when nothing resolves the
+                    // underlying exchange error is the diagnosis
+                    // (previously ipv4_only swallowed it into a bare
+                    // "no addresses", hiding bootstrap failures).
+                    self.log(
+                        common::LogLevel::Warn,
+                        &format!(
+                            "dns: lookup {domain} type {} via {} failed: {e}",
+                            if qtype == TYPE_A { "A" } else { "AAAA" },
+                            server.unwrap_or("<routing>")
+                        ),
+                    );
+                    last_err = Some(e);
                 }
             }
         }
@@ -1665,7 +1702,10 @@ impl Engine {
             _ => [v4, v6].concat(),
         };
         if ordered.is_empty() {
-            return Err(msg(format!("dns: no addresses for {domain}")));
+            return Err(match last_err {
+                Some(e) => msg(format!("dns: no addresses for {domain}: {e}")),
+                None => msg(format!("dns: no addresses for {domain}")),
+            });
         }
         Ok(ordered)
     }
@@ -1945,6 +1985,45 @@ fn base64url(data: &[u8]) -> String {
         }
     }
     out
+}
+
+/// True once `raw` holds a full HTTP response head plus a body
+/// satisfying Content-Length, or a terminal chunk. No framing
+/// header means read-to-EOF semantics (not complete).
+fn http_response_complete(raw: &[u8]) -> bool {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let body = &raw[split + 4..];
+    if head.contains("transfer-encoding: chunked") {
+        // Terminal 0-chunk (trailers ignored).
+        let mut pos = 0;
+        loop {
+            let Some(nl) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+                return false;
+            };
+            let size_str = String::from_utf8_lossy(&body[pos..pos + nl]).into_owned();
+            let Ok(size) = usize::from_str_radix(size_str.trim(), 16) else {
+                return false;
+            };
+            pos += nl + 2;
+            if size == 0 {
+                return true;
+            }
+            if pos + size + 2 > body.len() {
+                return false;
+            }
+            pos += size + 2;
+        }
+    }
+    match head.lines().find_map(|l| {
+        l.strip_prefix("content-length:")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    }) {
+        Some(len) => body.len() >= len,
+        None => false,
+    }
 }
 
 fn decode_chunked(body: &[u8]) -> Vec<u8> {

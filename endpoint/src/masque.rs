@@ -1694,16 +1694,26 @@ async fn serve_tcp_connection(
                     }
                 }
             });
-            serve_tcp_session(
-                &options,
-                &addresses,
-                inner_tx.clone(),
-                sessions.clone(),
-                assigned.clone(),
-                capsule_out_tx,
-                inbound_rx,
-            )
-            .await;
+            // Spawn the session: the h2 connection must keep
+            // being polled in accept() to drive frames, or the
+            // response/capsules never flush.
+            let options = options.clone();
+            let addresses = addresses.clone();
+            let inner_tx = inner_tx.clone();
+            let sessions = sessions.clone();
+            let assigned = assigned.clone();
+            tokio::spawn(async move {
+                serve_tcp_session(
+                    &options,
+                    &addresses,
+                    inner_tx,
+                    sessions,
+                    assigned,
+                    capsule_out_tx,
+                    inbound_rx,
+                )
+                .await;
+            });
         }
         return Ok(());
     }
