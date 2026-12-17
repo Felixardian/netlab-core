@@ -342,24 +342,24 @@ fn rule_set_config_errors_listed() {
 async fn route_resolve_match_only_enables_ip_rule() {
     let echo = echo_server().await;
     let json = r#"{
-          "dns": {{
-            "servers": [{{"type":"hosts","tag":"hosts","predefined":{{"echo.test":["127.0.0.1"]}}}}],
+          "dns": {
+            "servers": [{"type":"hosts","tag":"hosts","predefined":{"echo.test":["127.0.0.1"]}}],
             "final": "hosts",
             "strategy": "ipv4_only"
-          }},
-          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          },
+          "inbounds": [{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
           "outbounds": [
-            {{"type":"direct","tag":"direct"}},
-            {{"type":"block","tag":"block"}}
+            {"type":"direct","tag":"direct"},
+            {"type":"block","tag":"block"}
           ],
-          "route": {{
+          "route": {
             "rules": [
-              {{"action":"resolve","match_only":true,"strategy":"ipv4_only"}},
-              {{"ip_cidr":"127.0.0.0/8","outbound":"direct"}}
+              {"action":"resolve","match_only":true,"strategy":"ipv4_only"},
+              {"ip_cidr":"127.0.0.0/8","outbound":"direct"}
             ],
             "final": "block",
             "default_domain_resolver": "hosts"
-          }}
+          }
         }"#
     .to_string();
     let options = option::parse(&json).unwrap();
