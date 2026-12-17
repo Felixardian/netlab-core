@@ -40,18 +40,8 @@ jobs:
             # musl libc headers and cross-links aarch64-musl.
             curl -fL --retry 3 -o /tmp/zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
             tar xJf /tmp/zig.tar.xz -C /tmp
-            # cc-rs passes --target=<rust triple>, which zig rejects;
-            # the wrappers drop it (target is pinned here instead).
-            cat > /tmp/zig-cc <<'EOS'
-            #!/bin/sh
-            args=""
-            for a in "$@"; do case "$a" in --target=*) ;; *) args="$args
-            $a";; esac; done
-            IFS='
-            '
-            exec /tmp/zig-linux-x86_64-0.13.0/zig cc -target aarch64-linux-musl $args
-            EOS
-            sed 's/zig cc/zig c++/' /tmp/zig-cc > /tmp/zig-cxx
+            cp tools/zig-cc.sh /tmp/zig-cc
+            cp tools/zig-cc.sh /tmp/zig-cxx
             chmod +x /tmp/zig-cc /tmp/zig-cxx
           else
             sudo apt-get update && sudo apt-get install -y musl-tools
