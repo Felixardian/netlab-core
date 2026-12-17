@@ -438,7 +438,7 @@ async fn unimplemented_services_listed_at_startup() {
         // derp mesh_with dial-out is implemented now; the derp
         // service in this config still fails later on missing
         // TLS/config_path, after the unimplemented listing.
-        "service ccm[ccm] usages_path",
+        // ccm usages_path usage accounting is implemented now.
         "certificate_provider acme[acme]",
         // http_clients[hc] is implemented for downloads now;
         // an unused client does not block startup.
