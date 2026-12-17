@@ -505,23 +505,21 @@ fn warp_two_phase_masque_registration() {
         field(&tls, "certificate_public_key_sha256"),
         &Value::List(vec![Value::Str(peer_hash)])
     );
-    // Deviation: this kernel's masque-client does not implement
-    // cf-connect-ip yet, so config check / node merge refuse the
-    // node explicitly (never silently) until the endpoint lands.
-    let check = option::parse(&format!(r#"{{"endpoints":[{result}]}}"#)).unwrap_err();
-    assert!(check.to_string().contains("cf-connect-ip"), "{check}");
+    // The generated node parses as a masque-client endpoint
+    // (cf-connect-ip + http2 plain + capsule without context id
+    // implemented in the endpoint batch) and merges as a node.
+    // Runtime interop with Cloudflare is not verified here; the
+    // transport above is a mock.
+    let parsed = option::parse(&format!(r#"{{"endpoints":[{result}]}}"#)).unwrap();
+    assert_eq!(parsed.endpoints.len(), 1);
     let merge = super::add_config_nodes(
         r#"{"outbounds":[{"type":"direct","tag":"direct"},{"type":"selector","tag":"proxy","outbounds":["direct"]}]}"#,
         &format!("[{result}]"),
         false,
-    );
-    match merge {
-        Ok(update) => {
-            assert_eq!(update.added, 0);
-            assert_eq!(update.skipped, 1);
-        }
-        Err(message) => assert!(message.contains("cf-connect-ip"), "{message}"),
-    }
+    )
+    .unwrap();
+    assert_eq!(merge.added, 1);
+    assert_eq!(merge.skipped, 0);
     // One-shot: reuse is an explicit error, no more API calls.
     assert!(task
         .register("again", 2)

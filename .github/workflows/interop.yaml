@@ -36,9 +36,12 @@ jobs:
         run: cargo build -p sing-box-box --bin sing-box --release -j2
       # Official release binary cached by version: a version bump
       # changes the key, so a stale binary can never be restored.
-      - name: Cache official sing-box
+      # restore/save split (not actions/cache combined): the
+      # combined post-save is skipped when the matrix job fails,
+      # so the cache would never populate while any case is red.
+      - name: Restore official sing-box cache
         id: official-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /home/runner/work/sing-box-rust/sing-box-rust/official-singbox
           key: official-sing-box-${{ env.OFFICIAL_SINGBOX_VERSION }}-linux-amd64
@@ -50,6 +53,12 @@ jobs:
           curl -fsSL -o "$archive" "https://github.com/SagerNet/sing-box/releases/download/v${version}/${archive}"
           mkdir -p official-singbox
           tar -xzf "$archive" -C official-singbox
+      - name: Save official sing-box cache
+        if: steps.official-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/work/sing-box-rust/sing-box-rust/official-singbox
+          key: official-sing-box-${{ env.OFFICIAL_SINGBOX_VERSION }}-linux-amd64
       - name: Locate official sing-box
         run: |
           version="$OFFICIAL_SINGBOX_VERSION"
@@ -93,9 +102,9 @@ jobs:
       # Note: ssserver-rust:latest is a mutable tag; the cache pins
       # whatever was first pulled under this key until the key
       # changes (bump the suffix to force a refresh).
-      - name: Cache peer images
+      - name: Restore peer images cache
         id: peer-images-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /home/runner/work/sing-box-rust/sing-box-rust/docker-images
           key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-ssserver-rust-latest-v1
@@ -112,5 +121,11 @@ jobs:
           mkdir -p docker-images
           docker save "ghcr.io/sagernet/sing-box:v${OFFICIAL_SINGBOX_VERSION}" -o docker-images/sing-box.tar
           docker save ghcr.io/shadowsocks/ssserver-rust:latest -o docker-images/ssserver-rust.tar
+      - name: Save peer images cache
+        if: steps.peer-images-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/work/sing-box-rust/sing-box-rust/docker-images
+          key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-ssserver-rust-latest-v1
       - name: Run docker peer interop tests
         run: cargo test -p sing-box-box --test interop -j2 -- --ignored --nocapture --test-threads=1
