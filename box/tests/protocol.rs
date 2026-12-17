@@ -363,19 +363,20 @@ async fn trojan_tls_echo() {
 
 #[test]
 fn unimplemented_fields_listed() {
-    // utls/reality/grpc/multiplex, dialer bind_interface and
-    // shadowsocks plugin are implemented; inbound quic transport
-    // remains an explicit error.
+    // utls/reality/grpc/multiplex, dialer bind_interface,
+    // shadowsocks plugin and inbound quic/xhttp transports are
+    // implemented; hysteria2 realm remains an explicit error.
     let err = option::parse(
         r#"{"inbounds":[
-          {"type":"vless","tag":"b","listen_port":443,
-           "users":[{"name":"u","uuid":"b831381d-6324-4d53-ad4f-8cda48b30811"}],
-           "transport":{"type":"quic"}}
+          {"type":"hysteria2","tag":"b","listen_port":443,
+           "users":[{"name":"u","password":"pw"}],
+           "tls":{"enabled":true,"server_name":"example.com"},
+           "realm":{"server_url":"https://realm.example.com","token":"t","realm_id":"r1"}}
         ]}"#,
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("quic"), "{err}");
+    assert!(err.contains("realm"), "{err}");
     // Implemented surface parses: reality+utls+grpc+multiplex.
     option::parse(
         r#"{"outbounds":[

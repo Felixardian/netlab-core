@@ -546,7 +546,11 @@ impl Stack {
                         inner.push(packet);
                     }
                 }
-                TunnResult::Done | TunnResult::Err(_) => break,
+                TunnResult::Done => break,
+                TunnResult::Err(e) => {
+                    eprintln!("wireguard decapsulate error from {src:?}: {e:?}");
+                    break;
+                }
             }
         }
         inner
