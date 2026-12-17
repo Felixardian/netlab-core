@@ -1635,7 +1635,10 @@ async fn serve_tcp_connection(
         .map(|p| p.to_vec())
         .unwrap_or_default();
     if alpn == b"h2" {
-        let mut connection = h2::server::handshake(tls_stream)
+        let mut builder = h2::server::Builder::new();
+        builder.enable_connect_protocol();
+        let mut connection = builder
+            .handshake(tls_stream)
             .await
             .map_err(|e| msg(format!("masque-server h2: {e}")))?;
         while let Some(request) = connection.accept().await {
