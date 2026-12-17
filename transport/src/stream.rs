@@ -363,6 +363,56 @@ fn h2_bridge(
     Box::pin(app)
 }
 
+fn h2_bridge_grpc(
+    send_stream: h2::SendStream<bytes::Bytes>,
+    response: h2::client::ResponseFuture,
+) -> BoxStream {
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    let mut send_stream = send_stream;
+    tokio::spawn(async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if send_stream.send_data(grpc_frame(&buf[..n]), false).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = send_stream.send_data(bytes::Bytes::new(), true);
+    });
+    tokio::spawn(async move {
+        let mut recv_stream = match response.await {
+            Ok(response) if response.status() == http::StatusCode::OK => response.into_body(),
+            _ => {
+                let _ = app_wr.shutdown().await;
+                return;
+            }
+        };
+        let mut pending: Vec<u8> = Vec::new();
+        while let Some(Ok(data)) = recv_stream.data().await {
+            let _ = recv_stream.flow_control().release_capacity(data.len());
+            pending.extend_from_slice(&data);
+            loop {
+                match grpc_unframe(&mut pending) {
+                    Ok(Some(payload)) => {
+                        if app_wr.write_all(&payload).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    Box::pin(app)
+}
+
 /// gRPC message: [0][u32 len][protobuf Hunk{bytes data = 1}]
 /// (transport/v2raygrpc/stream.proto).
 pub fn grpc_frame(payload: &[u8]) -> bytes::Bytes {
@@ -507,16 +557,12 @@ pub async fn grpc_wrap(
     let (response, send_stream) = send_request
         .send_request(request, false)
         .map_err(|e| msg(format!("grpc transport: {e}")))?;
-    let response = response
-        .await
-        .map_err(|e| msg(format!("grpc transport: {e}")))?;
-    if response.status() != http::StatusCode::OK {
-        return Err(msg(format!(
-            "grpc transport: unexpected status {}",
-            response.status()
-        )));
-    }
-    Ok(h2_bridge(send_stream, response.into_body(), true))
+    // Do not await response headers before uploading: the
+    // official grpc server sends headers only after the first
+    // request message (verified vs 1.15.0-beta.1), so awaiting
+    // here deadlocks. Bridge upload immediately and resolve
+    // the response in the download pump.
+    Ok(h2_bridge_grpc(send_stream, response))
 }
 
 /// transport/v2rayhttp client: HTTP/2 request, method default PUT.

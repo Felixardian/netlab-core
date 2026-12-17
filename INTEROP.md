@@ -17,15 +17,29 @@ nginx:stable, plus locally built openvpn/openconnect images.
 ## Current Rust interop coverage
 
 - Python binary matrix (`scripts/interop/run_matrix.py`,
-  workflow job `matrix`): 22 protocols x 2 directions
+  workflow job `matrix`): 27 protocols x 2 directions
   (ss2022, ss-aes128, ss-aes256, ss-chacha, ss2022-aes256,
   ss2022-chacha, trojan, vmess, vless, vless-vision, vless-ws,
-  vmess-ws, trojan-ws, hysteria2, hysteria2-salamander, tuic,
-  anytls, socks, http, naive, snell, snell-raw), TCP small +
+  vmess-ws, trojan-ws, hysteria2, hysteria2-salamander,
+  hysteria2-gecko, tuic, anytls, socks, http, naive, snell,
+  snell-raw, vless-grpc, shadowtls, vless-reality,
+  wireguard), TCP small +
   256 KiB SHA256 via
   SOCKS5. New cases verified locally against the official
   binary 2026-12-17 (TCP ones; UDP salamander relies on CI,
-  sandbox UDP is restricted).
+  sandbox UDP is restricted). shadowtls (local TLS1.3 camo
+  server) passes both directions locally; vless-grpc
+  rust_to_go passes after fixing the same class of deadlock
+  as snell (awaited response headers before uploading; Go
+  grpc server sends headers after first message).
+  vless-reality rust_to_go uses google.com:443 handshake
+  (official test topology; local camo dest was rejected,
+  sandbox proxy intercepts google, so this case is
+  CI-verified only). wireguard rust_to_go likewise
+  CI-verified only (sandbox blocks official sendmmsg).
+  Explicit skips: vless-reality/vless-grpc/wireguard
+  go_to_rust (rust server sides unimplemented, see
+  SKIP_DIRECTIONS reasons).
 - Docker peers (`box/tests/interop.rs`, workflow job
   `docker-peers`, `#[ignore]` + `SINGBOX_RUST_INTEROP=1`):
   ss2022 outbound vs ssserver-rust, ss2022 inbound vs official

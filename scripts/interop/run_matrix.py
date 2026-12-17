@@ -68,6 +68,47 @@ class TcpEchoServer(threading.Thread):
                 conn.sendall(data)
 
 
+class TlsHandshakeServer(threading.Thread):
+    """Real TLS endpoint for shadowtls/reality handshake
+    forwarding (official servers steal/forward the handshake
+    to a real TLS site; local self-signed is enough)."""
+
+    def __init__(self, cert, key):
+        super().__init__(daemon=True)
+        import ssl
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(cert, key)
+        self.ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        self.ctx.options |= ssl.OP_NO_TICKET
+        self.ctx.set_alpn_protocols(["h2", "http/1.1"])
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,),
+                             daemon=True).start()
+
+    def _handle(self, conn):
+        try:
+            with self.ctx.wrap_socket(conn, server_side=True) as tls:
+                while tls.recv(65536):
+                    pass
+        except (OSError, Exception):  # noqa: BLE001
+            pass
+
+
+# Set per-case by run_case for shadowtls/reality.
+TLS_HANDSHAKE_PORT = None
+
+
 def wait_port(port, timeout=10.0, udp=False):
     """TCP: probe-connect (note: this can pollute handshake-style
     inbounds such as shadowtls; this matrix has none). UDP: sleep
@@ -237,6 +278,92 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
                     "username": "u", "password": PASSWORD,
                     "tls": {"enabled": True, "server_name": "local.test",
                             "certificate": cert_lines}}
+    elif proto == "vless-grpc":
+        transport = {"type": "grpc", "service_name": "GunService"}
+        inbound = {"type": "vless", "tag": "in", **listen,
+                   "users": [{"name": "u", "uuid": UUID}],
+                   "tls": tls_server(cert, key, ["h2"]),
+                   "transport": transport}
+        outbound = {"type": "vless", "tag": "proxy", **server_addr,
+                    "uuid": UUID, "tls": tls_client(["h2"]),
+                    "transport": transport}
+    elif proto == "shadowtls":
+        # ss2022 inner protocol via detour (official
+        # test/shadowtls_test.go topology).
+        inbound = {"type": "shadowtls", "tag": "in", **listen,
+                   "version": 3,
+                   "users": [{"name": "u", "password": PASSWORD}],
+                   "handshake": {"server": "127.0.0.1",
+                                 "server_port": TLS_HANDSHAKE_PORT},
+                   "detour": "ss-in"}
+        outbound = {"type": "shadowsocks", "tag": "proxy",
+                    "server": "127.0.0.1", "server_port": server_port,
+                    "method": "2022-blake3-aes-128-gcm",
+                    "password": SS2022_PASSWORD,
+                    "detour": "shadowtls-out"}
+    elif proto == "vless-reality":
+        inbound = {"type": "vless", "tag": "in", **listen,
+                   "users": [{"name": "u", "uuid": UUID,
+                              "flow": "xtls-rprx-vision"}],
+                   "tls": {"enabled": True,
+                           "server_name": "google.com",
+                           "reality": {
+                               "enabled": True,
+                               "handshake": {
+                                   "server": "google.com",
+                                   "server_port": 443},
+                               "private_key":
+                                   "uKKhI5gnCXes64sf4iTwcGz4w-Au_i2gZgKZ3OBl0kM",
+                               "short_id": ["0123456789abcdef"]}}}
+        outbound = {"type": "vless", "tag": "proxy", **server_addr,
+                    "uuid": UUID, "flow": "xtls-rprx-vision",
+                    "tls": {"enabled": True,
+                            "server_name": "google.com",
+                            "utls": {"enabled": True,
+                                     "fingerprint": "chrome"},
+                            "reality": {
+                                "enabled": True,
+                                "public_key":
+                                    "uiDsDkIZKQSCxtHZIAr3hVPhWmmKvtUkVUM_N7ns20E",
+                                "short_id": "0123456789abcdef"}}}
+    elif proto == "wireguard":
+        # Endpoint pair; full configs returned directly.
+        server = {
+            "log": {"level": "info"},
+            "endpoints": [{
+                "type": "wireguard", "tag": "wg-in",
+                "listen_port": server_port,
+                "mtu": 1280,
+                "address": ["10.0.0.1/24"],
+                "private_key":
+                    "gMLpgZdSpAqoulGlwMBr6wIW6vYZTQU8rsxsjWylmGA=",
+                "peers": [{
+                    "public_key":
+                        "/UFf+gAq5rf19RiJVI05gKqqPw9lMNsMtHYKPFH6u0M=",
+                    "allowed_ips": ["10.0.0.2/32"]}]}],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct"},
+        }
+        client = {
+            "log": {"level": "info"},
+            "inbounds": [{"type": "mixed", "tag": "mixed-in",
+                          "listen": "127.0.0.1",
+                          "listen_port": client_port}],
+            "endpoints": [{
+                "type": "wireguard", "tag": "proxy",
+                "mtu": 1280,
+                "address": ["10.0.0.2/24"],
+                "private_key":
+                    "wD1iJb2Qr36PDoiYncE9d7ZFP2oLfbUiOfY+FeaBaXU=",
+                "peers": [{
+                    "address": "127.0.0.1", "port": server_port,
+                    "public_key":
+                        "MB6DQdkNOeq+S79NLEyqCRwiYDmoyiB2j3YytbrkASI=",
+                    "allowed_ips": ["0.0.0.0/0"]}]}],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "proxy"},
+        }
+        return server, client, True
     elif proto in ("snell", "snell-raw"):
         # v6 mode is a wire-format choice with no negotiation:
         # both ends must match (official default is shaped).
@@ -262,17 +389,29 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
         "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
         "route": {"final": "proxy"},
     }
+    if proto == "shadowtls":
+        server["inbounds"].append({
+            "type": "shadowsocks", "tag": "ss-in",
+            "method": "2022-blake3-aes-128-gcm",
+            "password": SS2022_PASSWORD})
+        client["outbounds"].append({
+            "type": "shadowtls", "tag": "shadowtls-out",
+            "server": "127.0.0.1", "server_port": server_port,
+            "version": 3, "password": PASSWORD,
+            "tls": {"enabled": True, "server_name": "local.test",
+                    "insecure": True}})
     return server, client, udp
 
 
-def socks5_roundtrip(client_port, echo_port, payload, timeout):
+def socks5_roundtrip(client_port, echo_port, payload, timeout,
+                      echo_host="127.0.0.1"):
     with socket.create_connection(("127.0.0.1", client_port), timeout=timeout) as sock:
         sock.settimeout(timeout)
         sock.sendall(b"\x05\x01\x00")
         greeting = sock.recv(2)
         if greeting != b"\x05\x00":
             raise IOError(f"socks greeting {greeting!r}")
-        request = b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") \
+        request = b"\x05\x01\x00\x01" + socket.inet_aton(echo_host) \
             + echo_port.to_bytes(2, "big")
         sock.sendall(request)
         reply = b""
@@ -300,6 +439,11 @@ def run_case(proto, direction, rust_bin, official_bin, out_dir, echo, timeout):
     case_dir = out_dir / f"{proto}__{direction}"
     case_dir.mkdir(parents=True, exist_ok=True)
     cert, key = make_cert(case_dir)
+    global TLS_HANDSHAKE_PORT
+    if proto in ("shadowtls", "vless-reality"):
+        tls_server_thread = TlsHandshakeServer(cert, key)
+        tls_server_thread.start()
+        TLS_HANDSHAKE_PORT = tls_server_thread.port
     server_port, client_port = free_port(), free_port()
     server_cfg, client_cfg, udp = build_pair_configs(
         proto, server_port, client_port, cert, key)
@@ -322,16 +466,20 @@ def run_case(proto, direction, rust_bin, official_bin, out_dir, echo, timeout):
             )
             procs.append(proc)
             port = server_port if name == "server" else client_port
-            if not wait_port(port, udp=(udp and name == "server")):
+            no_probe = udp or proto in ("shadowtls", "vless-reality")
+            if not wait_port(port, udp=(no_probe and name == "server")):
                 return "fail", f"{name} did not listen on {port}"
             if proc.poll() is not None:
                 return "fail", f"{name} exited early rc={proc.returncode}"
         small = b"interop-ping"
-        got = socks5_roundtrip(client_port, echo.port, small, timeout)
+        echo_host = "127.0.0.1"
+        got = socks5_roundtrip(client_port, echo.port, small, timeout,
+                               echo_host)
         if got != small:
             return "fail", "small payload mismatch"
         payload = secrets.token_bytes(256 * 1024)
-        got = socks5_roundtrip(client_port, echo.port, payload, timeout)
+        got = socks5_roundtrip(client_port, echo.port, payload, timeout,
+                               echo_host)
         if hashlib.sha256(got).digest() != hashlib.sha256(payload).digest():
             return "fail", "256KiB payload sha256 mismatch"
         return "pass", ""
@@ -355,11 +503,19 @@ PROTOCOLS = [
     "vless-ws", "vmess-ws", "trojan-ws",
     "hysteria2", "hysteria2-salamander", "hysteria2-gecko", "tuic", "anytls",
     "socks", "http", "naive", "snell", "snell-raw",
+    "vless-grpc", "shadowtls", "vless-reality", "wireguard",
 ]
 
 # Directions that cannot pass by design (explicit, with reason;
 # never used to hide a failure that should pass).
-SKIP_DIRECTIONS = {}
+SKIP_DIRECTIONS = {
+    ("vless-reality", "go_to_rust"):
+        "rust inbound reality server unimplemented (PARITY item)",
+    ("vless-grpc", "go_to_rust"):
+        "rust inbound grpc transport unimplemented (accept_transport)",
+    ("wireguard", "go_to_rust"):
+        "rust wg endpoint does not route unsolicited inbound flows",
+}
 
 
 def main():
