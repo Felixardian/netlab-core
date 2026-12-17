@@ -500,7 +500,12 @@ def run_case(proto, direction, rust_bin, official_bin, out_dir, echo, timeout):
             if proc.poll() is not None:
                 return "fail", f"{name} exited early rc={proc.returncode}"
         small = b"interop-ping"
-        echo_host = "127.0.0.1"
+        # WireGuard: destination is the server tunnel address;
+        # official endpoint rewrites its own address to loopback
+        # (protocol/wireguard/endpoint.go NewConnectionEx), and
+        # a loopback inner destination never leaves the client
+        # userspace stack.
+        echo_host = "10.0.0.1" if proto == "wireguard" else "127.0.0.1"
         got = socks5_roundtrip(client_port, echo.port, small, timeout,
                                echo_host)
         if got != small:

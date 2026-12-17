@@ -418,7 +418,7 @@ async fn interop_trojan_outbound_xray() {
               "settings":{{"clients":[{{"password":"{PASSWORD}"}}]}},
               "streamSettings":{{"network":"tcp","security":"tls",
                 "tlsSettings":{{"certificates":[{{"certificateFile":"/etc/peer/cert.pem","keyFile":"/etc/peer/key.pem"}}]}}}}}}],
-            "outbounds":[{{"protocol":"freedom"}}]}}"#
+            "outbounds":[{{"protocol":"freedom","settings":{{"finalRules":[{{"action":"allow"}}]}}}}]}}"#
     );
     let _docker = peer_server(
         "interop-xray-trojan",
@@ -451,10 +451,10 @@ async fn interop_vless_reality_outbound_xray() {
             "inbounds":[{{"port":{port},"listen":"127.0.0.1","protocol":"vless",
               "settings":{{"clients":[{{"id":"{UUID}","flow":"xtls-rprx-vision"}}],"decryption":"none"}},
               "streamSettings":{{"network":"tcp","security":"reality",
-                "realitySettings":{{"dest":"google.com:443","serverNames":["google.com"],
+                "realitySettings":{{"show":true,"dest":"google.com:443","serverNames":["google.com"],
                   "privateKey":"uKKhI5gnCXes64sf4iTwcGz4w-Au_i2gZgKZ3OBl0kM",
                   "shortIds":["0123456789abcdef"]}}}}}}],
-            "outbounds":[{{"protocol":"freedom"}}]}}"#
+            "outbounds":[{{"protocol":"freedom","settings":{{"finalRules":[{{"action":"allow"}}]}}}}]}}"#
     );
     let _docker = peer_server(
         "interop-xray-reality",
