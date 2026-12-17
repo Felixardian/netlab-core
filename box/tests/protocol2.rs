@@ -368,12 +368,18 @@ async fn ss2022_server(method: &'static str, psks: Vec<Vec<u8>>) -> u16 {
                 }
                 let dec =
                     TestCipher::new(method, &session_key(psks.last().unwrap(), &salt, key_len));
-                let mut counter = 0u64;
-                let fixed = read_chunk(&mut s, &dec, &mut counter).await.unwrap();
+                // SIP022: fixed/variable headers are single AEAD
+                // messages (nonce 0/1); app chunks start at 2.
+                let mut fixed_ct = vec![0u8; 11 + 16];
+                s.read_exact(&mut fixed_ct).await.unwrap();
+                let fixed = dec.decrypt(0, &fixed_ct);
                 assert_eq!(fixed[0], 0, "header type client");
                 let var_len = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
-                let variable = read_chunk(&mut s, &dec, &mut counter).await.unwrap();
+                let mut variable_ct = vec![0u8; var_len + 16];
+                s.read_exact(&mut variable_ct).await.unwrap();
+                let variable = dec.decrypt(1, &variable_ct);
                 assert_eq!(variable.len(), var_len);
+                let mut counter = 2u64;
                 // Response: salt + fixed chunk + variable chunk.
                 let resp_salt = vec![9u8; key_len];
                 let enc = TestCipher::new(
@@ -388,10 +394,10 @@ async fn ss2022_server(method: &'static str, psks: Vec<Vec<u8>>) -> u16 {
                 resp_fixed.extend_from_slice(&now.to_be_bytes());
                 resp_fixed.extend_from_slice(&salt);
                 resp_fixed.extend_from_slice(&0u16.to_be_bytes());
-                let mut ecounter = 0u64;
+                let mut ecounter = 2u64;
                 let mut out = resp_salt;
-                out.extend_from_slice(&write_chunk(&enc, &mut ecounter, &resp_fixed));
-                out.extend_from_slice(&write_chunk(&enc, &mut ecounter, &[]));
+                out.extend_from_slice(&enc.encrypt(0, &resp_fixed));
+                out.extend_from_slice(&enc.encrypt(1, &[]));
                 if s.write_all(&out).await.is_err() {
                     return;
                 }
