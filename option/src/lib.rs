@@ -1952,9 +1952,16 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        for want in ["server_ports", "hop_interval", "obfs(gecko)"] {
-            assert!(err.contains(want), "{want} missing in {err}");
-        }
+        // server_ports/hop_interval parse and store (port-hopping
+        // runtime pending); gecko obfs is still explicit-error.
+        assert!(err.contains("obfs(gecko)"), "{err}");
+        assert!(!err.contains("server_ports"), "{err}");
+        parse(
+            r#"{"outbounds":[{"type":"hysteria2","tag":"a","server":"127.0.0.1",
+               "server_port":443,"server_ports":["2000:3000"],"hop_interval":"30s",
+               "tls":{"enabled":true}}]}"#,
+        )
+        .unwrap();
         let err = parse(
             r#"{"outbounds":[{"type":"hysteria2","tag":"a","server":"127.0.0.1",
                "server_port":443,"obfs":{"type":"salamander"}}]}"#,
