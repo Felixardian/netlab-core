@@ -101,6 +101,8 @@ pub struct Engine {
     pub(crate) connection_seq: AtomicU64,
     pub(crate) traffic_up: Arc<AtomicU64>,
     pub(crate) traffic_down: Arc<AtomicU64>,
+    /// v2ray_api stats counters by v2ray counter name.
+    pub(crate) stats_counters: Mutex<HashMap<String, Arc<AtomicU64>>>,
     pub(crate) ntp_status: Mutex<services::NtpStatus>,
     pub(crate) clash_mode_hook: Mutex<Option<host::ClashModeHook>>,
     pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
@@ -342,6 +344,7 @@ impl Engine {
             connection_seq: AtomicU64::new(0),
             traffic_up: Arc::new(AtomicU64::new(0)),
             traffic_down: Arc::new(AtomicU64::new(0)),
+            stats_counters: Mutex::new(HashMap::new()),
             ntp_status: Mutex::new(services::NtpStatus::default()),
             clash_mode_hook: Mutex::new(None),
             select_hook: Mutex::new(None),

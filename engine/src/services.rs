@@ -282,6 +282,8 @@ struct CountingStream {
     download: Arc<AtomicU64>,
     total_up: Arc<AtomicU64>,
     total_down: Arc<AtomicU64>,
+    extra_up: Vec<Arc<AtomicU64>>,
+    extra_down: Vec<Arc<AtomicU64>>,
     closed: Arc<AtomicBool>,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -301,6 +303,9 @@ impl AsyncRead for CountingStream {
             let n = (buf.filled().len() - before) as u64;
             self.download.fetch_add(n, Ordering::Relaxed);
             self.total_down.fetch_add(n, Ordering::Relaxed);
+            for counter in &self.extra_down {
+                counter.fetch_add(n, Ordering::Relaxed);
+            }
         }
         result
     }
@@ -322,6 +327,9 @@ impl AsyncWrite for CountingStream {
         if let Poll::Ready(Ok(n)) = &result {
             self.upload.fetch_add(*n as u64, Ordering::Relaxed);
             self.total_up.fetch_add(*n as u64, Ordering::Relaxed);
+            for counter in &self.extra_up {
+                counter.fetch_add(*n as u64, Ordering::Relaxed);
+            }
         }
         result
     }
@@ -352,6 +360,8 @@ struct CountingPacket {
     download: Arc<AtomicU64>,
     total_up: Arc<AtomicU64>,
     total_down: Arc<AtomicU64>,
+    extra_up: Vec<Arc<AtomicU64>>,
+    extra_down: Vec<Arc<AtomicU64>>,
     closed: Arc<AtomicBool>,
     on_drop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -378,6 +388,9 @@ impl adapter::PacketConnection for CountingPacket {
             let n = payload.len() as u64;
             self.upload.fetch_add(n, Ordering::Relaxed);
             self.total_up.fetch_add(n, Ordering::Relaxed);
+            for counter in &self.extra_up {
+                counter.fetch_add(n, Ordering::Relaxed);
+            }
             Ok(())
         })
     }
@@ -392,6 +405,9 @@ impl adapter::PacketConnection for CountingPacket {
             let n = payload.len() as u64;
             self.download.fetch_add(n, Ordering::Relaxed);
             self.total_down.fetch_add(n, Ordering::Relaxed);
+            for counter in &self.extra_down {
+                counter.fetch_add(n, Ordering::Relaxed);
+            }
             Ok((source, payload))
         })
     }
@@ -533,11 +549,6 @@ impl Engine {
                 bad.push("experimental.clash_api.external_ui requires external_controller".into());
             }
         }
-        if let Some(v2ray) = &exp.v2ray_api {
-            if v2ray.listen.is_some() {
-                bad.push("experimental.v2ray_api unimplemented".into());
-            }
-        }
         if exp.debug_set {
             bad.push("experimental.debug unimplemented".into());
         }
@@ -585,6 +596,7 @@ impl Engine {
         if self.options.experimental.clash_api.is_some() {
             self.start_clash_api().await?;
         }
+        self.start_v2ray_api().await?;
         if self.options.ntp.enabled {
             self.start_ntp();
         }
@@ -810,12 +822,15 @@ impl Engine {
             .unwrap()
             .insert(id.clone(), info.clone());
         let weak = Arc::downgrade(self);
+        let (extra_up, extra_down) = self.stats_counters_for(target, leaf);
         Box::pin(CountingStream {
             inner: stream,
             upload: info.upload.clone(),
             download: info.download.clone(),
             total_up: self.traffic_up.clone(),
             total_down: self.traffic_down.clone(),
+            extra_up,
+            extra_down,
             closed: info.closed.clone(),
             on_drop: Some(Box::new(move || {
                 if let Some(engine) = weak.upgrade() {
@@ -823,6 +838,43 @@ impl Engine {
                 }
             })),
         })
+    }
+
+    /// v2ray_api counters for one connection, honoring the
+    /// stats inbounds/outbounds/users allow-lists (empty list =
+    /// all, upstream experimental/v2rayapi stats config).
+    fn stats_counters_for(
+        &self,
+        target: &Target,
+        leaf: &str,
+    ) -> (Vec<Arc<AtomicU64>>, Vec<Arc<AtomicU64>>) {
+        let Some(api) = &self.options.experimental.v2ray_api else {
+            return (Vec::new(), Vec::new());
+        };
+        if !api.stats_enabled {
+            return (Vec::new(), Vec::new());
+        }
+        let mut names = Vec::new();
+        if api.stats_inbounds.is_empty() || api.stats_inbounds.contains(&target.inbound) {
+            names.push(format!("inbound>>>{}", target.inbound));
+        }
+        if api.stats_outbounds.is_empty() || api.stats_outbounds.iter().any(|t| t == leaf) {
+            names.push(format!("outbound>>>{leaf}"));
+        }
+        if let Some(user) = &target.meta.auth_user {
+            if api.stats_users.is_empty() || api.stats_users.contains(user) {
+                names.push(format!("user>>>{user}"));
+            }
+        }
+        let up = names
+            .iter()
+            .map(|name| self.stat_counter(&format!("{name}>>>traffic>>>uplink")))
+            .collect();
+        let down = names
+            .iter()
+            .map(|name| self.stat_counter(&format!("{name}>>>traffic>>>downlink")))
+            .collect();
+        (up, down)
     }
 
     /// Wrap a routed UDP packet connection with traffic
@@ -862,12 +914,15 @@ impl Engine {
             .unwrap()
             .insert(id.clone(), info.clone());
         let weak = Arc::downgrade(self);
+        let (extra_up, extra_down) = self.stats_counters_for(target, leaf);
         Arc::new(CountingPacket {
             inner: conn,
             upload: info.upload.clone(),
             download: info.download.clone(),
             total_up: self.traffic_up.clone(),
             total_down: self.traffic_down.clone(),
+            extra_up,
+            extra_down,
             closed: info.closed.clone(),
             on_drop: Mutex::new(Some(Box::new(move || {
                 if let Some(engine) = weak.upgrade() {
@@ -2058,4 +2113,274 @@ fn summarize_conditions(conditions: &option::Conditions) -> String {
         parts.push("invert".into());
     }
     parts.join(" ")
+}
+
+// ---- experimental.v2ray_api StatsService (gRPC h2c) ----
+//
+// experimental/v2rayapi: v2ray.core.app.stats.command
+// StatsService GetStats/QueryStats/GetSysStats. Counter names
+// follow v2ray: inbound>>>tag>>>traffic>>>uplink|downlink,
+// outbound>>>tag>>>traffic>>>..., user>>>name>>>traffic>>>...
+
+fn proto_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn proto_string(out: &mut Vec<u8>, field: u64, value: &str) {
+    proto_varint(out, (field << 3) | 2);
+    proto_varint(out, value.len() as u64);
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn proto_int64(out: &mut Vec<u8>, field: u64, value: i64) {
+    proto_varint(out, field << 3);
+    proto_varint(out, value as u64);
+}
+
+fn proto_message(out: &mut Vec<u8>, field: u64, body: &[u8]) {
+    proto_varint(out, (field << 3) | 2);
+    proto_varint(out, body.len() as u64);
+    out.extend_from_slice(body);
+}
+
+/// Parse a protobuf message into (field, wire, value bytes /
+/// varint) tuples; enough for the stats requests.
+fn proto_fields(body: &[u8]) -> Vec<(u64, u64, Vec<u8>)> {
+    fn read_varint(body: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut value = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = *body.get(*pos)?;
+            *pos += 1;
+            value |= ((byte & 0x7f) as u64) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+            shift += 7;
+            if shift > 63 {
+                return None;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let Some(tag) = read_varint(body, &mut pos) else {
+            break;
+        };
+        let field = tag >> 3;
+        match tag & 7 {
+            0 => {
+                let Some(value) = read_varint(body, &mut pos) else {
+                    break;
+                };
+                out.push((field, 0, value.to_be_bytes().to_vec()));
+            }
+            2 => {
+                let Some(len) = read_varint(body, &mut pos) else {
+                    break;
+                };
+                let len = len as usize;
+                if pos + len > body.len() {
+                    break;
+                }
+                out.push((field, 2, body[pos..pos + len].to_vec()));
+                pos += len;
+            }
+            5 => {
+                if pos + 4 > body.len() {
+                    break;
+                }
+                out.push((field, 5, body[pos..pos + 4].to_vec()));
+                pos += 4;
+            }
+            1 => {
+                if pos + 8 > body.len() {
+                    break;
+                }
+                out.push((field, 1, body[pos..pos + 8].to_vec()));
+                pos += 8;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn stat_message(name: &str, value: i64) -> Vec<u8> {
+    let mut stat = Vec::new();
+    proto_string(&mut stat, 1, name);
+    proto_int64(&mut stat, 2, value);
+    stat
+}
+
+impl Engine {
+    pub(crate) fn stat_counter(&self, name: &str) -> Arc<AtomicU64> {
+        self.stats_counters
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone()
+    }
+
+    fn stats_snapshot(&self, reset: bool) -> Vec<(String, i64)> {
+        let counters = self.stats_counters.lock().unwrap();
+        let mut out: Vec<(String, i64)> = counters
+            .iter()
+            .map(|(name, counter)| {
+                let value = if reset {
+                    counter.swap(0, Ordering::Relaxed)
+                } else {
+                    counter.load(Ordering::Relaxed)
+                };
+                (name.clone(), value as i64)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    async fn start_v2ray_api(self: &Arc<Self>) -> Result<(), CoreError> {
+        let Some(api) = &self.options.experimental.v2ray_api else {
+            return Ok(());
+        };
+        let Some(listen) = &api.listen else {
+            return Ok(());
+        };
+        let listener = TcpListener::bind(listen)
+            .await
+            .map_err(|e| msg(format!("v2ray_api listen {listen}: {e}")))?;
+        self.service_addrs
+            .lock()
+            .unwrap()
+            .insert("v2ray_api".to_string(), listener.local_addr().unwrap());
+        let engine = self.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let engine = engine.clone();
+                tokio::spawn(async move {
+                    let _ = engine.serve_v2ray_api_conn(tcp).await;
+                });
+            }
+        });
+        Ok(())
+    }
+
+    async fn serve_v2ray_api_conn(self: &Arc<Self>, tcp: TcpStream) -> Result<(), CoreError> {
+        let mut connection = h2::server::handshake(tcp)
+            .await
+            .map_err(|e| msg(format!("v2ray_api h2: {e}")))?;
+        while let Some(request) = connection.accept().await {
+            let (request, mut respond) =
+                request.map_err(|e| msg(format!("v2ray_api accept: {e}")))?;
+            let path = request.uri().path().to_string();
+            let mut body = request.into_body();
+            let mut raw = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.map_err(|e| msg(format!("v2ray_api body: {e}")))?;
+                let _ = body.flow_control().release_capacity(chunk.len());
+                raw.extend_from_slice(&chunk);
+            }
+            // gRPC frame: compressed flag + length + message.
+            let message: &[u8] = if raw.len() >= 5 {
+                let len = u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
+                &raw[5..(5 + len).min(raw.len())]
+            } else {
+                &[]
+            };
+            let (status, payload) = self.v2ray_api_dispatch(&path, message);
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut send = respond
+                .send_response(response, false)
+                .map_err(|e| msg(format!("v2ray_api respond: {e}")))?;
+            if let Some(payload) = payload {
+                let mut frame = vec![0u8];
+                frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                frame.extend_from_slice(&payload);
+                let _ = send.send_data(bytes::Bytes::from(frame), false);
+            }
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", status.to_string().parse().unwrap());
+            let _ = send.send_trailers(trailers);
+        }
+        Ok(())
+    }
+
+    fn v2ray_api_dispatch(&self, path: &str, message: &[u8]) -> (u32, Option<Vec<u8>>) {
+        let fields = proto_fields(message);
+        let get_string = |field: u64| {
+            fields
+                .iter()
+                .find(|(f, w, _)| *f == field && *w == 2)
+                .map(|(_, _, v)| String::from_utf8_lossy(v).into_owned())
+                .unwrap_or_default()
+        };
+        let get_bool = |field: u64| {
+            fields
+                .iter()
+                .find(|(f, w, _)| *f == field && *w == 0)
+                .is_some_and(|(_, _, v)| v.iter().any(|b| *b != 0))
+        };
+        match path {
+            "/v2ray.core.app.stats.command.StatsService/GetStats" => {
+                let name = get_string(1);
+                let reset = get_bool(2);
+                let counter = self.stat_counter(&name);
+                let value = if reset {
+                    counter.swap(0, Ordering::Relaxed)
+                } else {
+                    counter.load(Ordering::Relaxed)
+                };
+                let mut out = Vec::new();
+                proto_message(&mut out, 1, &stat_message(&name, value as i64));
+                (0, Some(out))
+            }
+            "/v2ray.core.app.stats.command.StatsService/QueryStats" => {
+                let pattern = get_string(1);
+                let reset = get_bool(2);
+                let regexp = get_bool(3);
+                let matcher = if regexp {
+                    regex::Regex::new(&pattern).ok()
+                } else {
+                    None
+                };
+                let mut out = Vec::new();
+                for (name, value) in self.stats_snapshot(reset) {
+                    let matched = match &matcher {
+                        Some(regex) => regex.is_match(&name),
+                        None => pattern.is_empty() || name.contains(&pattern),
+                    };
+                    if matched {
+                        proto_message(&mut out, 1, &stat_message(&name, value));
+                    }
+                }
+                (0, Some(out))
+            }
+            "/v2ray.core.app.stats.command.StatsService/GetSysStats" => {
+                let mut out = Vec::new();
+                // NumGoroutine/NumGC/Alloc/... are Go runtime
+                // figures; report uptime and zeros elsewhere.
+                proto_int64(
+                    &mut out,
+                    10,
+                    unix_now().saturating_sub(self.started_at) as i64,
+                );
+                (0, Some(out))
+            }
+            _ => (12, None), // UNIMPLEMENTED
+        }
+    }
 }

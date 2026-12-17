@@ -1308,3 +1308,83 @@ async fn api_dashboard_download_and_serve() {
     assert_eq!(status, 302);
     assert!(text.contains("Location: /dashboard/"), "{text}");
 }
+
+#[tokio::test]
+async fn v2ray_api_stats_grpc() {
+    let echo = echo_server().await;
+    let config = r#"{
+      "log": {"disabled": true},
+      "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "experimental": {
+        "v2ray_api": {"listen": "127.0.0.1:0", "stats": {"enabled": true}}
+      }
+    }"#;
+    let engine = Arc::new(Engine::new(option::parse(config).unwrap()));
+    engine.start_services().await.unwrap();
+    let addrs = engine.start_all_inbounds().await.unwrap();
+    let mixed = addrs["in"];
+    let api = engine.service_addr("v2ray_api").unwrap();
+    // Traffic through mixed -> direct -> echo.
+    let mut stream = TcpStream::connect(mixed).await.unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut buf = [0u8; 2];
+    stream.read_exact(&mut buf).await.unwrap();
+    let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    request.extend_from_slice(&echo.port().to_be_bytes());
+    stream.write_all(&request).await.unwrap();
+    let mut reply = [0u8; 10];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0);
+    stream.write_all(b"hello-v2ray-stats").await.unwrap();
+    let mut echoed = [0u8; 17];
+    stream.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"hello-v2ray-stats");
+    drop(stream);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // gRPC QueryStats over h2c.
+    let tcp = TcpStream::connect(api).await.unwrap();
+    let (mut send_request, connection) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    fn proto_string(field: u8, value: &str) -> Vec<u8> {
+        let mut out = vec![(field << 3) | 2, value.len() as u8];
+        out.extend_from_slice(value.as_bytes());
+        out
+    }
+    let message = proto_string(1, "traffic");
+    let mut frame = vec![0u8];
+    frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&message);
+    let request = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("http://localhost/v2ray.core.app.stats.command.StatsService/QueryStats")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let (response, mut send_stream) = send_request.send_request(request, false).unwrap();
+    send_stream
+        .send_data(bytes::Bytes::from(frame), true)
+        .unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body();
+    let mut raw = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        let _ = body.flow_control().release_capacity(chunk.len());
+        raw.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("inbound>>>in>>>traffic>>>uplink"), "{text:?}");
+    assert!(
+        text.contains("outbound>>>direct>>>traffic>>>downlink"),
+        "{text:?}"
+    );
+    // Value 17 appears as varint in stat messages.
+    assert!(raw.contains(&17), "{raw:?}");
+    let trailers = body.trailers().await.unwrap().unwrap();
+    assert_eq!(trailers.get("grpc-status").unwrap(), "0");
+}

@@ -259,6 +259,6 @@ SBR integration step. "Type coverage complete" is not
   renegotiation, api streaming/native gRPC,
   usbip URB/VHCI, ccm/ocm usage + websocket,
   certificate providers, network_namespaces,
-  v2ray_api, DNS dhcp/mdns/endpoint servers, processing
+  DNS dhcp/mdns/endpoint servers, processing
   Surge profile-line syntax, ffi stubs (see ffi/README.md).
 - Next: SBR client integration + real-device verification.

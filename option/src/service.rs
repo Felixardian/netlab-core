@@ -986,6 +986,9 @@ pub struct ClashApiOptions {
 pub struct V2RayApiOptions {
     pub listen: Option<String>,
     pub stats_enabled: bool,
+    pub stats_inbounds: Vec<String>,
+    pub stats_outbounds: Vec<String>,
+    pub stats_users: Vec<String>,
 }
 
 /// SBR `option/experimental.go` ObservabilityOptions.
@@ -1135,6 +1138,9 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
         let v2ray = obj_of(v, "experimental.v2ray_api")?;
         check_keys(v2ray, &["listen", "stats"], "experimental.v2ray_api")?;
         let mut stats_enabled = false;
+        let mut stats_inbounds = Vec::new();
+        let mut stats_outbounds = Vec::new();
+        let mut stats_users = Vec::new();
         if let Some(stats) = v2ray.get("stats") {
             let stats = obj_of(stats, "experimental.v2ray_api.stats")?;
             check_keys(
@@ -1143,10 +1149,16 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
                 "experimental.v2ray_api.stats",
             )?;
             stats_enabled = get_bool(stats, "enabled");
+            stats_inbounds = get_str_list(stats, "inbounds");
+            stats_outbounds = get_str_list(stats, "outbounds");
+            stats_users = get_str_list(stats, "users");
         }
         out.v2ray_api = Some(V2RayApiOptions {
             listen: get_str(v2ray, "listen").filter(|s| !s.is_empty()),
             stats_enabled,
+            stats_inbounds,
+            stats_outbounds,
+            stats_users,
         });
     }
     if let Some(v) = obj.get("debug") {

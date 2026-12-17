@@ -443,7 +443,7 @@ async fn unimplemented_services_listed_at_startup() {
         // http_clients[hc] is implemented for downloads now;
         // an unused client does not block startup.
         "network_namespace default[ns]",
-        "experimental.v2ray_api",
+        // experimental.v2ray_api StatsService is implemented now.
         "experimental.debug",
         "experimental.observability",
         // experimental.mitm/modules are implemented now (SBR
