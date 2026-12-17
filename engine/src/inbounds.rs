@@ -479,7 +479,10 @@ impl Engine {
                             .dispatch_conn(synthetic, stream, source, local, Vec::new())
                             .await
                         {
-                            eprintln!("quic transport inbound dispatch error: {e}");
+                            engine.log(
+                                common::LogLevel::Warn,
+                                format!("quic transport inbound dispatch error: {e}"),
+                            );
                         }
                     })
                 });
@@ -510,7 +513,10 @@ impl Engine {
                 let (n, source, original) = match common::recv_tproxy_udp(&socket, &mut buf).await {
                     Ok(v) => v,
                     Err(e) => {
-                        eprintln!("tproxy udp recv error: {e}");
+                        engine.log(
+                            common::LogLevel::Warn,
+                            format!("tproxy udp recv error: {e}"),
+                        );
                         continue;
                     }
                 };
@@ -521,6 +527,7 @@ impl Engine {
                     let (reply_tx, mut reply_rx) =
                         tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(64);
                     // Write-back from the original destination.
+                    let engine_log = engine.clone();
                     tokio::spawn(async move {
                         let writeback = common::bind_tproxy_writeback(original);
                         while let Some((_src, data)) = reply_rx.recv().await {
@@ -529,7 +536,10 @@ impl Engine {
                                     let _ = socket.send_to(&data, source).await;
                                 }
                                 Err(e) => {
-                                    eprintln!("tproxy udp writeback bind error: {e}");
+                                    engine_log.log(
+                                        common::LogLevel::Warn,
+                                        format!("tproxy udp writeback bind error: {e}"),
+                                    );
                                     break;
                                 }
                             }
@@ -575,7 +585,10 @@ impl Engine {
                     InboundKind::Redirect { .. } => match common::original_destination(&stream) {
                         Ok(dst) => dst,
                         Err(e) => {
-                            eprintln!("redirect get original destination: {e}");
+                            engine.log(
+                                common::LogLevel::Warn,
+                                format!("redirect get original destination: {e}"),
+                            );
                             continue;
                         }
                     },
@@ -585,11 +598,15 @@ impl Engine {
                 let engine = engine.clone();
                 let inbound = inbound.clone();
                 tokio::spawn(async move {
+                    let tag = inbound.tag.clone();
                     if let Err(e) = engine
                         .dispatch_conn(inbound, Box::pin(stream), source, local, Vec::new())
                         .await
                     {
-                        eprintln!("inbound dispatch error: {e}");
+                        engine.log(
+                            common::LogLevel::Warn,
+                            format!("inbound[{tag}] dispatch error: {e}"),
+                        );
                     }
                 });
             }

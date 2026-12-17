@@ -263,9 +263,12 @@ struct Shape {
     /// Extension types in order; payloads built by build_extension.
     extensions: Vec<u16>,
     grease: bool,
+    grease_last: bool,
     default_alpn: Vec<String>,
     /// Key-share groups actually sent (subset of groups we can do).
     key_shares: Vec<u16>,
+    ec_point_formats: Vec<u8>,
+    compress_certificate: Vec<u8>,
 }
 
 fn chrome_shape(pq: bool) -> Shape {
@@ -300,8 +303,11 @@ fn chrome_shape(pq: bool) -> Shape {
             17513, // application_settings (ALPS)
         ],
         grease: true,
+        grease_last: true,
         default_alpn: vec!["h2".into(), "http/1.1".into()],
         key_shares: vec![4588, 29],
+        ec_point_formats: vec![3, 0, 1, 2],
+        compress_certificate: vec![2, 0, 2],
     }
 }
 
@@ -320,29 +326,37 @@ fn firefox_shape() -> Shape {
             13, 43, 51, 45, 28, // record_size_limit
         ],
         grease: false,
+        grease_last: false,
         default_alpn: vec!["h2".into(), "http/1.1".into()],
         key_shares: vec![29, 23],
+        ec_point_formats: vec![3, 0, 1, 2],
+        compress_certificate: vec![2, 0, 2],
     }
 }
 
 fn safari_shape(ios: bool) -> Shape {
+    // Current Safari hello as sent by official sing-box uTLS
+    // (GREASE, X25519MLKEM768 + X25519 shares, zlib cert
+    // compression, application_settings_new). REALITY servers
+    // validate hello consistency; the old Safari 16 shape with
+    // an injected MLKEM share is rejected.
+    let _ = ios;
     Shape {
         ciphers: vec![
-            0x1301, 0x1302, 0x1303, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc02b, 0xc02f, 0xc00a, 0xc009,
-            0xc014, 0xc013, 0x009d, 0x009c, 0x003d, 0x003c, 0x0035, 0x002f,
+            0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009,
+            0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
         ],
-        groups: vec![29, 23, 24, 25],
+        groups: vec![4588, 29, 23, 24, 25],
         sigalgs: vec![
-            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
         ],
-        extensions: if ios {
-            vec![0, 23, 65281, 10, 11, 16, 5, 13, 18, 43, 51, 45]
-        } else {
-            vec![65281, 0, 23, 10, 11, 16, 5, 13, 18, 43, 51, 45, 35]
-        },
-        grease: false,
+        extensions: vec![0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43, 27],
+        grease: true,
+        grease_last: true,
         default_alpn: vec!["h2".into(), "http/1.1".into()],
-        key_shares: vec![29, 23],
+        key_shares: vec![4588, 29],
+        ec_point_formats: vec![1, 0],
+        compress_certificate: vec![2, 0, 1],
     }
 }
 
@@ -368,8 +382,11 @@ fn shape_for(fingerprint: &str) -> Shape {
             ],
             extensions: vec![0, 23, 65281, 10, 11, 35, 16, 5, 13, 43, 51, 45],
             grease: false,
+            grease_last: false,
             default_alpn: vec!["h2".into(), "http/1.1".into()],
             key_shares: vec![29, 23],
+            ec_point_formats: vec![3, 0, 1, 2],
+            compress_certificate: vec![2, 0, 2],
         },
         "360" | "qq" => Shape {
             // Older Chromium-based parrots: TLS1.3 ciphers first,
@@ -382,8 +399,11 @@ fn shape_for(fingerprint: &str) -> Shape {
             sigalgs: vec![0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806],
             extensions: vec![0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 43, 51, 45],
             grease: false,
+            grease_last: false,
             default_alpn: vec!["h2".into(), "http/1.1".into()],
             key_shares: vec![29, 23],
+            ec_point_formats: vec![3, 0, 1, 2],
+            compress_certificate: vec![2, 0, 2],
         },
         "random" => {
             // Official picks once at init among chrome/firefox/safari.
@@ -551,6 +571,10 @@ impl KeyShare {
     fn x25519_secret(&self) -> Option<&x25519_dalek::StaticSecret> {
         match &self.private {
             SharePrivate::X25519(secret) => Some(secret),
+            // XTLS REALITY server reads key shares in ClientHello
+            // order: with the MLKEM share first, the auth key is
+            // derived from the hybrid share's X25519 half.
+            SharePrivate::X25519MlKem768 { x25519, .. } => Some(x25519),
             _ => None,
         }
     }
@@ -596,7 +620,7 @@ fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
             data.extend_from_slice(&list);
             Some(data)
         }
-        11 => Some(vec![3, 0, 1, 2]),
+        11 => Some(shape.ec_point_formats.clone()),
         13 => {
             let mut data = Vec::new();
             data.extend_from_slice(&((shape.sigalgs.len() * 2) as u16).to_be_bytes());
@@ -619,9 +643,9 @@ fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
             data.extend_from_slice(&list);
             Some(data)
         }
-        18 => Some(Vec::new()),                       // SCT
-        23 => Some(Vec::new()),                       // extended_master_secret
-        27 => Some(vec![2, 0, 2]),                    // compress_certificate: brotli
+        18 => Some(Vec::new()), // SCT
+        23 => Some(Vec::new()), // extended_master_secret
+        27 => Some(shape.compress_certificate.clone()),
         28 => Some(0x4001u16.to_be_bytes().to_vec()), // record_size_limit
         34 => {
             // delegated_credentials sigalgs
@@ -738,7 +762,7 @@ fn build_client_hello_hrr(
     // values too).
     let grease_first = grease_value();
     if shape.grease {
-        ext(&mut extensions, grease_first, &[0]);
+        ext(&mut extensions, grease_first, &[]);
     }
     for ext_type in &shape.extensions {
         if let Some(data) = build_extension(*ext_type, &ctx) {
@@ -757,12 +781,12 @@ fn build_client_hello_hrr(
         let pad = 512 - approx - 4;
         ext(&mut extensions, 21, &vec![0u8; pad]);
     }
-    if shape.grease {
+    if shape.grease && shape.grease_last {
         let mut grease_last = grease_value();
         while grease_last == grease_first {
             grease_last = grease_value();
         }
-        ext(&mut extensions, grease_last, &[]);
+        ext(&mut extensions, grease_last, &[0]);
     }
 
     let mut body = Vec::new();
@@ -1083,19 +1107,27 @@ pub async fn dial_tls13(
             *b = 0;
         }
         let mut plain = [0u8; 16];
-        plain[0] = 1;
-        plain[1] = 8;
-        plain[2] = 2;
+        // Client version in the session ID: current Xray REALITY
+        // servers default minClientVer to 26.3.27 and silently
+        // fall back to the dest site for older versions
+        // (sing-box writes 1.8.1 and is rejected the same way).
+        plain[0] = 26;
+        plain[1] = 3;
+        plain[2] = 27;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as u32)
             .unwrap_or(0);
         plain[4..8].copy_from_slice(&now.to_be_bytes());
         plain[8..8 + short_id.len()].copy_from_slice(&short_id);
+        // First share carrying an X25519 secret, in ClientHello
+        // order (MLKEM hybrid half before the plain share): the
+        // order the REALITY server tries them in.
         let secret = shares
             .iter()
             .find(|s| s.group == 29)
             .and_then(|s| s.x25519_secret())
+            .or_else(|| shares.iter().find_map(|s| s.x25519_secret()))
             .expect("x25519 share for reality");
         let peer: [u8; 32] = public_key.as_slice().try_into().unwrap();
         let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));

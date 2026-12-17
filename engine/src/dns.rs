@@ -908,7 +908,9 @@ impl Engine {
             }
             DnsServerKind::Tls(remote) => {
                 let stream = self.dial_remote(remote, 853, ctx).await?;
-                let mut tls = tls_connect(stream, remote).await?;
+                let mut tls = tokio::time::timeout(timeout, tls_connect(stream, remote))
+                    .await
+                    .map_err(|_| msg("dns: tls handshake timeout"))??;
                 tcp_exchange(&mut tls, query, timeout).await
             }
             DnsServerKind::Https {
@@ -1107,7 +1109,12 @@ impl Engine {
         };
         if let Some(detour) = &remote.detour {
             let leaf = self.resolve_group(detour, 0)?;
-            return Box::pin(self.dial_leaf(&leaf, &target, 0)).await;
+            return tokio::time::timeout(
+                self.dns_timeout(),
+                Box::pin(self.dial_leaf(&leaf, &target, 0)),
+            )
+            .await
+            .map_err(|_| msg("dns: connect timeout"))?;
         }
         let addr = self.remote_addr(remote, default_port, ctx).await?;
         let stream = tokio::time::timeout(
@@ -1132,7 +1139,9 @@ impl Engine {
         let path = path.unwrap_or("/dns-query");
         let method = method.unwrap_or("POST");
         let stream = self.dial_remote(remote, 443, ctx).await?;
-        let mut tls = tls_connect(stream, remote).await?;
+        let mut tls = tokio::time::timeout(self.dns_timeout(), tls_connect(stream, remote))
+            .await
+            .map_err(|_| msg("dns: tls handshake timeout"))??;
         let host = remote
             .tls_server_name
             .clone()

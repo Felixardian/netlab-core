@@ -304,8 +304,11 @@ pub async fn tls_wrap(
             bad.join(", ")
         )));
     }
+    // common/tls: handshake_timeout defaults to TCPTimeout (15s);
+    // without it a REALITY dest-fallback or dead node hangs the
+    // dial forever with no error.
     let timeout = if tls.handshake_timeout.is_empty() {
-        None
+        Some(std::time::Duration::from_secs(15))
     } else {
         Some(
             option::parse_duration(&tls.handshake_timeout)

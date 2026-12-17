@@ -1212,7 +1212,7 @@ pub async fn recv_tproxy_udp(
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = control.len();
+            msg.msg_controllen = control.len() as _;
             let n = libc::recvmsg(fd, &mut msg, 0);
             if n < 0 {
                 Err(io::Error::last_os_error())
