@@ -640,8 +640,6 @@ PROTOCOLS = [
 # Directions that cannot pass by design (explicit, with reason;
 # never used to hide a failure that should pass).
 SKIP_DIRECTIONS = {
-    ("vless-reality", "go_to_rust"):
-        "rust inbound reality server unimplemented (PARITY item)",
 }
 
 

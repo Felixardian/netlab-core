@@ -315,10 +315,19 @@ pub(crate) fn parse_inbound_tls(
         }
         _ => (Vec::new(), String::new()),
     };
+    // REALITY server implemented in transport::tls13
+    // (reality_accept); official rejects cert/acme/client-auth
+    // combinations (common/tls/reality_server.go).
     if reality.as_ref().is_some_and(|r| r.enabled) {
-        return Err(invalid(format!(
-            "{what}.tls: unimplemented fields: reality (inbound reality server)"
-        )));
+        let reality = reality.as_ref().unwrap();
+        if reality.private_key.is_empty() {
+            return Err(invalid(format!("{what}.tls.reality: missing private_key")));
+        }
+        if reality.handshake_server.is_empty() {
+            return Err(invalid(format!(
+                "{what}.tls.reality: missing handshake server"
+            )));
+        }
     }
     Ok(Some(InboundTlsOptions {
         enabled: get_bool(tls, "enabled"),

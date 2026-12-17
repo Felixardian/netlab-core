@@ -1002,12 +1002,71 @@ pub fn ip_of(addr: SocketAddr) -> IpAddr {
 
 /// Wrap an accepted stream in inbound TLS when configured
 /// (protocol/*/inbound.go: listener -> tls -> transport).
+
+/// REALITY inbound accept when tls.reality.enabled: dial the
+/// handshake destination (system resolution; handshake dialer
+/// options are not modeled) and mirror via
+/// transport::tls13::reality_accept.
+async fn accept_reality(
+    stream: BoxStream,
+    tls: &option::InboundTlsOptions,
+) -> Result<BoxStream, CoreError> {
+    let reality = tls.reality.as_ref().unwrap();
+    let private_key = transport::tls::base64_decode_url(reality.private_key.trim())
+        .filter(|k| k.len() == 32)
+        .ok_or_else(|| msg("reality: invalid private_key"))?;
+    let mut short_ids: Vec<[u8; 8]> = Vec::new();
+    if reality.short_id.is_empty() {
+        short_ids.push([0u8; 8]);
+    }
+    for value in &reality.short_id {
+        let decoded = transport::tls13::decode_hex(value)
+            .filter(|d| d.len() <= 8)
+            .ok_or_else(|| msg(format!("reality: decode short_id: {value}")))?;
+        let mut short_id = [0u8; 8];
+        short_id[..decoded.len()].copy_from_slice(&decoded);
+        short_ids.push(short_id);
+    }
+    let port = if reality.handshake_server_port == 0 {
+        443
+    } else {
+        reality.handshake_server_port
+    };
+    let dest_addr = tokio::net::lookup_host((reality.handshake_server.as_str(), port))
+        .await
+        .map_err(|e| msg(format!("reality: resolve handshake server: {e}")))?
+        .next()
+        .ok_or_else(|| msg("reality: handshake server did not resolve"))?;
+    let dest = common::connect_tcp(dest_addr)
+        .await
+        .map_err(|e| msg(format!("reality: failed to dial dest: {e}")))?;
+    let config = transport::tls13::RealityServerConfig {
+        server_name: tls.server_name.clone().unwrap_or_default(),
+        alpn: tls.alpn.clone(),
+        private_key: private_key.as_slice().try_into().unwrap(),
+        short_ids,
+        max_time_difference: reality
+            .max_time_difference
+            .as_deref()
+            .and_then(option::parse_duration),
+    };
+    transport::tls13::reality_accept(stream, &config, Box::pin(dest)).await
+}
+
+fn reality_enabled(tls: &Option<option::InboundTlsOptions>) -> bool {
+    tls.as_ref()
+        .is_some_and(|t| t.enabled && t.reality.as_ref().is_some_and(|r| r.enabled))
+}
+
 pub async fn accept_tls(
     stream: BoxStream,
     tls: &Option<option::InboundTlsOptions>,
     default_alpn: &[&str],
     what: &str,
 ) -> Result<BoxStream, CoreError> {
+    if reality_enabled(tls) {
+        return accept_reality(stream, tls.as_ref().unwrap()).await;
+    }
     match tls {
         Some(tls) if tls.enabled => {
             let config = transport::tls::tls_server_config(tls, default_alpn)?;
@@ -1029,6 +1088,10 @@ pub async fn accept_tls_alpn(
     default_alpn: &[&str],
     what: &str,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
+    if reality_enabled(tls) {
+        let alpn = tls.as_ref().unwrap().alpn.first().cloned();
+        return Ok((accept_reality(stream, tls.as_ref().unwrap()).await?, alpn));
+    }
     match tls {
         Some(tls) if tls.enabled => {
             let config = transport::tls::tls_server_config(tls, default_alpn)?;
@@ -1050,6 +1113,9 @@ pub async fn accept_tls_optional(
     tls: &Option<option::InboundTlsOptions>,
     default_alpn: &[&str],
 ) -> Result<BoxStream, CoreError> {
+    if reality_enabled(tls) {
+        return accept_reality(stream, tls.as_ref().unwrap()).await;
+    }
     match tls {
         Some(tls) if tls.enabled => {
             let config = transport::tls::tls_server_config(tls, default_alpn)?;
