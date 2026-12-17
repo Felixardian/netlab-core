@@ -1,4 +1,4 @@
-//! XHTTP (splithttp) client transport, SBR extension
+//! XHTTP (splithttp) client + HTTP/1.1 server transport, SBR extension
 //! (Felixardian/sing-box branch SBR: `option/v2rayxhttp.go`,
 //! `transport/v2rayxhttp/`; semantics from XTLS/Xray-core
 //! splithttp). Official sing-box has no xhttp transport.
@@ -712,4 +712,414 @@ where
         });
     }
     Ok(Box::pin(app))
+}
+
+// ---- XHTTP server (transport/v2rayxhttp server.go semantics,
+// HTTP/1.1): stream-one (single POST chunked both ways),
+// stream-up (GET download + POST upload), packet-up (GET
+// download + sequenced POSTs, reordered). Sessions are shared
+// across connections via a process-wide registry keyed by
+// base path + session id (the per-connection dispatch has no
+// inbound-scoped state slot); entries are removed when the
+// download stream ends. h2/h3 server modes are not ported.
+
+struct XHttpSession {
+    upload_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    seq: std::sync::Mutex<(u64, std::collections::BTreeMap<u64, Vec<u8>>)>,
+}
+
+fn xhttp_sessions(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<XHttpSession>>> {
+    static SESSIONS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<XHttpSession>>>,
+    > = std::sync::OnceLock::new();
+    SESSIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn header_get<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn cookie_get(headers: &[(String, String)], name: &str) -> Option<String> {
+    let cookie = header_get(headers, "cookie")?;
+    for part in cookie.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k == name {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn query_get(query: &str, name: &str) -> Option<String> {
+    for part in query.split('&') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k == name {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn read_request_head(
+    stream: &mut BoxStream,
+) -> Result<(String, String, Vec<(String, String)>, Vec<u8>), CoreError> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(msg("xhttp server: empty request"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+            let mut lines = head.lines();
+            let first = lines.next().unwrap_or_default();
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_string();
+            let target = parts.next().unwrap_or_default().to_string();
+            let headers = lines
+                .filter_map(|line| {
+                    line.split_once(':')
+                        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                })
+                .collect();
+            return Ok((method, target, headers, buf[pos + 4..].to_vec()));
+        }
+        if buf.len() > 256 * 1024 {
+            return Err(msg("xhttp server: request head too large"));
+        }
+    }
+}
+
+/// Pump a request body (chunked or content-length) into a sink
+/// closure; returns when the body ends.
+async fn pump_body<S, F, Fut>(
+    stream: &mut S,
+    headers: &[(String, String)],
+    leftover: Vec<u8>,
+    mut sink: F,
+) where
+    S: tokio::io::AsyncRead + Unpin,
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let chunked = header_get(headers, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    if chunked {
+        let mut pending = leftover;
+        let mut chunk = [0u8; 16 * 1024];
+        'outer: loop {
+            let size = loop {
+                if let Some(pos) = pending.windows(2).position(|w| w == b"\r\n") {
+                    let line = String::from_utf8_lossy(&pending[..pos]).into_owned();
+                    pending.drain(..pos + 2);
+                    match usize::from_str_radix(
+                        line.split(';').next().unwrap_or_default().trim(),
+                        16,
+                    ) {
+                        Ok(size) => break size,
+                        Err(_) => break 'outer,
+                    }
+                }
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break 'outer,
+                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                }
+            };
+            if size == 0 {
+                break;
+            }
+            let mut remaining = size;
+            while remaining > 0 {
+                if pending.is_empty() {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break 'outer,
+                        Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let take = remaining.min(pending.len());
+                let data: Vec<u8> = pending.drain(..take).collect();
+                if !sink(data).await {
+                    return;
+                }
+                remaining -= take;
+            }
+            let mut crlf = 0;
+            while crlf < 2 {
+                if pending.is_empty() {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break 'outer,
+                        Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                pending.drain(..1);
+                crlf += 1;
+            }
+        }
+        return;
+    }
+    let mut remaining = header_get(headers, "content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut pending = leftover;
+    let mut chunk = [0u8; 16 * 1024];
+    while remaining > 0 {
+        if pending.is_empty() {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => pending.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let take = remaining.min(pending.len());
+        let data: Vec<u8> = pending.drain(..take).collect();
+        remaining -= take;
+        if !sink(data).await {
+            return;
+        }
+    }
+}
+
+pub async fn xhttp_serve(
+    mut stream: BoxStream,
+    options: &XHttpOptions,
+    handler: crate::stream::H2StreamHandler,
+) -> Result<(), CoreError> {
+    let (method, target, headers, leftover) = read_request_head(&mut stream).await?;
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.clone(), String::new()),
+    };
+    let base = if options.path.is_empty() {
+        "/".to_string()
+    } else if options.path.starts_with('/') {
+        options.path.clone()
+    } else {
+        format!("/{}", options.path)
+    };
+    let base = base
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .trim_end_matches('/')
+        .to_string();
+    let suffix = if base.is_empty() {
+        path.trim_start_matches('/').to_string()
+    } else if path == base || path == format!("{base}/") {
+        String::new()
+    } else if let Some(rest) = path.strip_prefix(&format!("{base}/")) {
+        rest.to_string()
+    } else {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Ok(());
+    };
+    let segments: Vec<&str> = suffix.split('/').filter(|s| !s.is_empty()).collect();
+    let placed = |placement: &str,
+                  key: &str,
+                  default_key: &str,
+                  path_value: Option<&str>|
+     -> Option<String> {
+        let key = if key.is_empty() { default_key } else { key };
+        match placement {
+            "" | "path" => path_value.map(|s| s.to_string()),
+            "query" => query_get(&query, key),
+            "header" => header_get(&headers, key).map(|s| s.to_string()),
+            "cookie" => cookie_get(&headers, key),
+            _ => None,
+        }
+    };
+    let session = placed(
+        &options.session_placement,
+        &options.session_key,
+        "x_session",
+        segments.first().copied(),
+    );
+    let seq = placed(
+        &options.seq_placement,
+        &options.seq_key,
+        "x_seq",
+        segments.get(1).copied(),
+    )
+    .and_then(|v| v.parse::<u64>().ok());
+
+    let download_head = |options: &XHttpOptions| -> String {
+        let mut head = "HTTP/1.1 200 OK\r\n".to_string();
+        if !options.no_sse_header {
+            head.push_str("Content-Type: text/event-stream\r\n");
+        }
+        head.push_str("Cache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n");
+        head
+    };
+
+    if method.eq_ignore_ascii_case("GET") {
+        // Download stream: create session + handler stream.
+        let Some(session_id) = session else {
+            let _ = stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Ok(());
+        };
+        let key = format!("{base}\0{session_id}");
+        let (app, bridge) = tokio::io::duplex(64 * 1024);
+        let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
+        let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        tokio::spawn(async move {
+            while let Some(data) = upload_rx.recv().await {
+                if bridge_wr.write_all(&data).await.is_err() {
+                    break;
+                }
+            }
+            let _ = bridge_wr.shutdown().await;
+        });
+        {
+            let mut sessions = xhttp_sessions().lock().unwrap();
+            sessions.insert(
+                key.clone(),
+                std::sync::Arc::new(XHttpSession {
+                    upload_tx,
+                    seq: std::sync::Mutex::new((0, std::collections::BTreeMap::new())),
+                }),
+            );
+        }
+        tokio::spawn(async move {
+            handler(Box::pin(app)).await;
+        });
+        stream.write_all(download_head(options).as_bytes()).await?;
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match bridge_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if write_chunk(&mut stream, &buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = stream.write_all(b"0\r\n\r\n").await;
+        xhttp_sessions().lock().unwrap().remove(&key);
+        return Ok(());
+    }
+
+    // Upload (POST or configured uplink method).
+    let Some(session_id) = session else {
+        // stream-one: chunked up + chunked down on one request.
+        let (app, bridge) = tokio::io::duplex(64 * 1024);
+        let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
+        tokio::spawn(async move {
+            handler(Box::pin(app)).await;
+        });
+        stream.write_all(download_head(options).as_bytes()).await?;
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        tokio::spawn(async move {
+            while let Some(data) = upload_rx.recv().await {
+                if bridge_wr.write_all(&data).await.is_err() {
+                    break;
+                }
+            }
+            let _ = bridge_wr.shutdown().await;
+        });
+        let upload = async {
+            pump_body(&mut rd, &headers, leftover, move |data| {
+                let upload_tx = upload_tx.clone();
+                async move { upload_tx.send(data).await.is_ok() }
+            })
+            .await;
+        };
+        let download = async {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match bridge_rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if write_chunk(&mut wr, &buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = wr.write_all(b"0\r\n\r\n").await;
+            let _ = wr.shutdown().await;
+        };
+        tokio::join!(upload, download);
+        return Ok(());
+    };
+
+    let key = format!("{base}\0{session_id}");
+    let Some(session_state) = xhttp_sessions().lock().unwrap().get(&key).cloned() else {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Ok(());
+    };
+    // Uplink data placement header/cookie carries the payload.
+    let data_key = if options.uplink_data_key.is_empty() {
+        "x_data"
+    } else {
+        options.uplink_data_key.as_str()
+    };
+    let placed_data = match options.uplink_data_placement.as_str() {
+        "header" => header_get(&headers, data_key).and_then(crate::tls::base64_decode_url),
+        "cookie" => cookie_get(&headers, data_key).and_then(|v| crate::tls::base64_decode_url(&v)),
+        _ => None,
+    };
+    if let Some(seq) = seq {
+        // packet-up: collect body, deliver in seq order.
+        let mut body = placed_data.unwrap_or_default();
+        if body.is_empty() {
+            let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_collected = collected.clone();
+            pump_body(&mut stream, &headers, leftover, move |data| {
+                let collected = sink_collected.clone();
+                async move {
+                    collected.lock().unwrap().extend_from_slice(&data);
+                    true
+                }
+            })
+            .await;
+            body = collected.lock().unwrap().clone();
+        }
+        let mut deliver = Vec::new();
+        {
+            let mut state = session_state.seq.lock().unwrap();
+            state.1.insert(seq, body);
+            while let Some(data) = {
+                let next = state.0;
+                state.1.remove(&next)
+            } {
+                state.0 += 1;
+                deliver.push(data);
+            }
+        }
+        for data in deliver {
+            let _ = session_state.upload_tx.send(data).await;
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Ok(());
+    }
+    // stream-up: chunked upload body into the session.
+    let _ = stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        .await;
+    if let Some(data) = placed_data {
+        let _ = session_state.upload_tx.send(data).await;
+    }
+    let upload_tx = session_state.upload_tx.clone();
+    pump_body(&mut stream, &headers, leftover, move |data| {
+        let upload_tx = upload_tx.clone();
+        async move { upload_tx.send(data).await.is_ok() }
+    })
+    .await;
+    Ok(())
 }

@@ -1366,6 +1366,9 @@ pub async fn accept_transport_handler(
         Some(option::Transport::Http {
             host, path, method, ..
         }) => transport::stream::http_serve(stream, host, path, method, handler).await,
+        Some(option::Transport::XHttp(options)) => {
+            transport::xhttp::xhttp_serve(stream, options, handler).await
+        }
         _ => {
             let stream = accept_transport(stream, transport).await?;
             handler(stream).await;

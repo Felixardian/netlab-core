@@ -26,8 +26,7 @@ Conditional/runtime items still explicit-error (field script
 counts them implemented because the fields parse): server
 ECH, ACME/certificate providers, hy2 realm client + inbound
 realm registration, snell v6 shaped + tls obfs server,
-inbound xhttp transport, xhttp xmux/download_settings/
-quic, bbr_profile conservative/aggressive, multiplex brutal,
+xhttp xmux/download_settings/quic client fields, bbr_profile conservative/aggressive, multiplex brutal,
 set_system_proxy, bridge L3 backend, provider endpoints.
 Platform/decision items: cloudflared/tailcat/dns dhcp/mdns
 explicit errors; ebpf not doing (user decision); tailscale
