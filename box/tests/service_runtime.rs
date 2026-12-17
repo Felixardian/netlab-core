@@ -632,8 +632,19 @@ async fn derp_verify_client_url_admission() {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             raw.extend_from_slice(&chunk[..n]);
-                            if raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() > 100 {
-                                break;
+                            let text = String::from_utf8_lossy(&raw).into_owned();
+                            if let Some(head_end) = text.find("\r\n\r\n") {
+                                let length = text[..head_end]
+                                    .lines()
+                                    .find_map(|line| {
+                                        line.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                if raw.len() >= head_end + 4 + length {
+                                    break;
+                                }
                             }
                         }
                     }
