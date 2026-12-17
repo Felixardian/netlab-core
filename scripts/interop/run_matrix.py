@@ -584,9 +584,12 @@ def run_case(proto, direction, rust_bin, official_bin, out_dir, echo, timeout):
             ("client", client_bin, "client.json"),
         ):
             log = open(case_dir / f"{name}.log", "wb")
+            env = dict(os.environ)
+            if proto == "wireguard":
+                env["SINGBOX_WG_DEBUG"] = "1"
             proc = subprocess.Popen(
                 [binary, "run", "-c", str(case_dir / cfg)],
-                stdout=log, stderr=subprocess.STDOUT,
+                stdout=log, stderr=subprocess.STDOUT, env=env,
             )
             procs.append(proc)
             port = server_port if name == "server" else client_port

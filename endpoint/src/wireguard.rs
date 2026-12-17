@@ -504,6 +504,13 @@ impl Stack {
             };
             match result {
                 TunnResult::WriteToNetwork(out) => {
+                    if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
+                        eprintln!(
+                            "wg write-to-network {} bytes type={}",
+                            out.len(),
+                            out.first().copied().unwrap_or(0)
+                        );
+                    }
                     let out = out.to_vec();
                     // Roaming: authenticated peer traffic updates the
                     // endpoint (wireguard-go); handshake responses
@@ -517,6 +524,9 @@ impl Stack {
                     self.send_datagram(peer_index, out).await;
                 }
                 TunnResult::WriteToTunnelV4(packet, src_ip) => {
+                    if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
+                        eprintln!("wg inner v4 {} bytes from {src_ip}", packet.len());
+                    }
                     let packet = packet.to_vec();
                     if self.peers[peer_index]
                         .allowed_ips
@@ -822,6 +832,9 @@ async fn run_stack(
                 }
             } => {
                 if let Ok((n, src)) = recv {
+                    if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
+                        eprintln!("wg recv {n} bytes type={} from {src}", recv_buf.first().copied().unwrap_or(0));
+                    }
                     let data = recv_buf[..n].to_vec();
                     // Demux: configured/roamed endpoint match first;
                     // unknown sources try inbound-only peers, then
