@@ -368,8 +368,7 @@ async fn loadbalance_health_fields_alive_round_robin() {
         let mut stream = engine.dial(&target(echo)).await.unwrap();
         assert!(echo_roundtrip(&mut stream, b"lb").await);
     }
-    // Unknown strategy: SBR error text. Known-but-unimplemented
-    // strategies error explicitly instead of silent round-robin.
+    // Unknown strategy: SBR error text.
     let err = option::parse(
         r#"{"outbounds":[{"type":"loadbalance","tag":"lb","outbounds":["direct"],
             "strategy":"bogus"},{"type":"direct","tag":"direct"}]}"#,
@@ -380,13 +379,14 @@ async fn loadbalance_health_fields_alive_round_robin() {
         err.contains("load-balance strategy not found: bogus"),
         "{err}"
     );
-    let err = option::parse(
-        r#"{"outbounds":[{"type":"loadbalance","tag":"lb","outbounds":["direct"],
-            "strategy":"sticky-sessions"},{"type":"direct","tag":"direct"}]}"#,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("sticky-sessions unimplemented"), "{err}");
+    // consistent-hashing / sticky-sessions parse (implemented).
+    for strategy in ["consistent-hashing", "sticky-sessions"] {
+        option::parse(&format!(
+            r#"{{"outbounds":[{{"type":"loadbalance","tag":"lb","outbounds":["direct"],
+                "strategy":"{strategy}"}},{{"type":"direct","tag":"direct"}}]}}"#
+        ))
+        .unwrap();
+    }
     let err = option::parse(
         r#"{"outbounds":[{"type":"loadbalance","tag":"lb","outbounds":["direct"],
             "interval":"2h","idle_timeout":"1h"},{"type":"direct","tag":"direct"}]}"#,
@@ -441,4 +441,36 @@ async fn loadbalance_no_alive_fallback_rotates() {
     }
     assert_eq!(count_a.load(Ordering::SeqCst), 2);
     assert_eq!(count_b.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn loadbalance_consistent_and_sticky_pin_member() {
+    // Two alive direct members are indistinguishable by dial, so
+    // use one alive (direct) + one dead: hashing/sticky must
+    // still land on the alive member every time (retry/scan),
+    // and repeated dials succeed.
+    let probe = probe_server().await;
+    let echo = echo_server().await;
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    for strategy in ["consistent-hashing", "sticky-sessions"] {
+        let json = format!(
+            r#"{{"outbounds":[
+                {{"type":"loadbalance","tag":"lb","outbounds":["dead","direct"],
+                  "url":"http://127.0.0.1:{}/","interval":"1h","idle_timeout":"2h",
+                  "ttl":"5m","strategy":"{strategy}"}},
+                {{"type":"socks","tag":"dead","server":"127.0.0.1","server_port":{dead_port}}},
+                {{"type":"direct","tag":"direct"}}],
+               "route":{{"final":"lb"}}}}"#,
+            probe.port()
+        );
+        let engine = engine(&json);
+        let latencies = engine.loadbalance_check("lb").await.unwrap();
+        assert!(latencies.contains_key("direct"), "{strategy} {latencies:?}");
+        for _ in 0..4 {
+            let mut stream = engine.dial(&target(echo)).await.unwrap();
+            assert!(echo_roundtrip(&mut stream, b"lb").await, "{strategy}");
+        }
+    }
 }

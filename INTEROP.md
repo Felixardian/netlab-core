@@ -17,11 +17,12 @@ nginx:stable, plus locally built openvpn/openconnect images.
 ## Current Rust interop coverage
 
 - Python binary matrix (`scripts/interop/run_matrix.py`,
-  workflow job `matrix`): 20 protocols x 2 directions
+  workflow job `matrix`): 22 protocols x 2 directions
   (ss2022, ss-aes128, ss-aes256, ss-chacha, ss2022-aes256,
   ss2022-chacha, trojan, vmess, vless, vless-vision, vless-ws,
   vmess-ws, trojan-ws, hysteria2, hysteria2-salamander, tuic,
-  anytls, socks, http, naive), TCP small + 256 KiB SHA256 via
+  anytls, socks, http, naive, snell, snell-raw), TCP small +
+  256 KiB SHA256 via
   SOCKS5. New cases verified locally against the official
   binary 2026-12-17 (TCP ones; UDP salamander relies on CI,
   sandbox UDP is restricted).
@@ -38,11 +39,14 @@ nginx:stable, plus locally built openvpn/openconnect images.
 
 ## Known interop failures found, not hidden
 
-- snell v6 client (unshaped and unsafe-raw) times out against
-  the official snell server (2026-12-17 local matrix --only
-  snell). Kept out of the default matrix until the record
-  layer is fixed; rust snell inbound is unimplemented
-  (platform item), so go_to_rust is an explicit skip.
+- snell v6 timeout root-caused 2026-12-17: matrix mode
+  mismatch (inbound modeless = official shaped default vs
+  client unshaped; v6 mode is a wire-format choice with no
+  negotiation). Both ends now pin the mode; snell +
+  snell-raw are in the default matrix (rust_to_go; rust
+  snell inbound unimplemented, go_to_rust explicit skip).
+  Rust v6 mode=default (shaped profile) still explicit
+  error — separate gap from the matrix bug.
 
 ## Per-file official test inventory vs coverage
 

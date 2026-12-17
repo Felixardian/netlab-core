@@ -90,7 +90,7 @@ impl Engine {
                     &["h3"],
                     quic,
                     obfs,
-                    !bbr_profile.is_empty(),
+                    if bbr_profile.is_empty() { "" } else { "bbr" },
                 )
                 .await?;
                 let addr = endpoint.local_addr().ok();
@@ -120,15 +120,9 @@ impl Engine {
                 let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
                     .parse()
                     .map_err(|_| msg("tuic inbound: bad listen address"))?;
-                let endpoint = quic_server::quic_endpoint(
-                    bind,
-                    tls,
-                    &["h3"],
-                    quic,
-                    None,
-                    congestion_control == "bbr",
-                )
-                .await?;
+                let endpoint =
+                    quic_server::quic_endpoint(bind, tls, &["h3"], quic, None, congestion_control)
+                        .await?;
                 let addr = endpoint.local_addr().ok();
                 tokio::spawn(quic_server::serve_tuic(
                     self.clone() as Arc<dyn DialContext>,
@@ -164,7 +158,7 @@ impl Engine {
                         &["h3"],
                         &option::QuicOptions::default(),
                         None,
-                        quic_congestion_control == "bbr",
+                        quic_congestion_control,
                     )
                     .await?;
                     addr = endpoint.local_addr().ok();
@@ -199,7 +193,7 @@ impl Engine {
                     &["h3"],
                     &option::QuicOptions::default(),
                     None,
-                    false,
+                    "",
                 )
                 .await?;
                 let mut addr = endpoint.local_addr().ok();

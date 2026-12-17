@@ -236,14 +236,19 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
                     "username": "u", "password": PASSWORD,
                     "tls": {"enabled": True, "server_name": "local.test",
                             "certificate": cert_lines}}
-    elif proto == "snell":
+    elif proto in ("snell", "snell-raw"):
         # Rust snell inbound is unimplemented (platform item);
-        # rust_to_go only, see SKIP_DIRECTIONS.
+        # rust_to_go only, see SKIP_DIRECTIONS. v6 mode is a
+        # wire-format choice with no negotiation: both ends
+        # must match (official default is shaped; the earlier
+        # timeout was this matrix leaving inbound modeless).
+        mode = "unshaped" if proto == "snell" else "unsafe-raw"
         inbound = {"type": "snell", "tag": "in", **listen,
-                   "version": 6, "psk": "snell-psk-123456"}
+                   "version": 6, "psk": "snell-psk-123456",
+                   "mode": mode}
         outbound = {"type": "snell", "tag": "proxy", **server_addr,
                     "version": 6, "psk": "snell-psk-123456",
-                    "mode": "unshaped"}
+                    "mode": mode}
     else:
         raise ValueError(proto)
     server = {
@@ -351,18 +356,14 @@ PROTOCOLS = [
     "trojan", "vmess", "vless", "vless-vision",
     "vless-ws", "vmess-ws", "trojan-ws",
     "hysteria2", "hysteria2-salamander", "tuic", "anytls",
-    "socks", "http", "naive",
-    # "snell" is implemented for --only manual runs but not in
-    # the default matrix: rust snell v6 client (unshaped and
-    # unsafe-raw) times out against the official server
-    # (found 2026-12-17, recorded in INTEROP.md); adding it
-    # would keep CI red until the record layer is fixed.
+    "socks", "http", "naive", "snell", "snell-raw",
 ]
 
 # Directions that cannot pass by design (explicit, with reason;
 # never used to hide a failure that should pass).
 SKIP_DIRECTIONS = {
     ("snell", "go_to_rust"): "rust snell inbound server unimplemented (platform item)",
+    ("snell-raw", "go_to_rust"): "rust snell inbound server unimplemented (platform item)",
 }
 
 

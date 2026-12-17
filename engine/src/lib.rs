@@ -671,6 +671,19 @@ impl Engine {
         depth: usize,
         network: &str,
     ) -> Result<String, CoreError> {
+        self.resolve_group_network_key(tag, depth, network, None)
+    }
+
+    /// `key` = (source, destination host) for loadbalance
+    /// consistent-hashing/sticky-sessions (getKey /
+    /// getKeyWithSrcAndDst in protocol/group/loadbalance.go).
+    pub(crate) fn resolve_group_network_key(
+        &self,
+        tag: &str,
+        depth: usize,
+        network: &str,
+        key: Option<&(String, String)>,
+    ) -> Result<String, CoreError> {
         if depth > 16 {
             return Err(msg("outbound group nesting too deep (cycle?)"));
         }
@@ -695,18 +708,18 @@ impl Engine {
                     .filter(|m| members.contains(m))
                     .or_else(|| default.clone().filter(|d| members.contains(d)))
                     .unwrap_or_else(|| members[0].clone());
-                self.resolve_group_network(&picked, depth + 1, network)
+                self.resolve_group_network_key(&picked, depth + 1, network, key)
             }
             OutboundKind::UrlTest { .. } => {
                 record_group_chain(tag);
                 let members = self.group_members(tag);
                 let picked = self.urltest_pick_network(tag, &members, network);
-                self.resolve_group_network(&picked, depth + 1, network)
+                self.resolve_group_network_key(&picked, depth + 1, network, key)
             }
             OutboundKind::LoadBalance { .. } => {
                 let members = self.group_members(tag);
-                let picked = self.loadbalance_pick(tag, &members, network);
-                self.resolve_group_network(&picked, depth + 1, network)
+                let picked = self.loadbalance_pick(tag, &members, network, key);
+                self.resolve_group_network_key(&picked, depth + 1, network, key)
             }
             _ => Ok(tag.to_string()),
         }
@@ -1023,6 +1036,7 @@ impl Engine {
             Some(OutboundKind::Socks {
                 server,
                 server_port,
+                version,
                 username,
                 password,
                 detour,
@@ -1039,14 +1053,63 @@ impl Engine {
                         depth,
                     )
                     .await?;
-                proto::outbound::socks::socks5_client_handshake(
-                    &mut stream,
-                    username.as_deref(),
-                    password.as_deref(),
-                    &target.host,
-                    target.port,
-                )
-                .await?;
+                // protocol/socks/outbound.go: version 4 resolves
+                // the target locally, 4a sends the domain, 5 is
+                // SOCKS5. UDP is v5/UoT only (explicit below).
+                match version.as_str() {
+                    "4" => {
+                        let host = if target.host.parse::<std::net::Ipv4Addr>().is_ok() {
+                            target.host.clone()
+                        } else {
+                            let resolver = domain_resolver.as_ref().or(self
+                                .options
+                                .route
+                                .default_domain_resolver
+                                .as_ref());
+                            let ips = self
+                                .resolve_domain(
+                                    &target.host,
+                                    resolver.and_then(|r| r.server_tag()),
+                                    resolver.and_then(|r| r.strategy.as_deref()),
+                                    &target.inbound,
+                                    true,
+                                )
+                                .await?;
+                            ips.iter()
+                                .find(|ip| ip.is_ipv4())
+                                .map(|ip| ip.to_string())
+                                .ok_or_else(|| msg("socks4: no IPv4 address for target"))?
+                        };
+                        proto::outbound::socks::socks4_client_handshake(
+                            &mut stream,
+                            username.as_deref(),
+                            &host,
+                            target.port,
+                            false,
+                        )
+                        .await?;
+                    }
+                    "4a" => {
+                        proto::outbound::socks::socks4_client_handshake(
+                            &mut stream,
+                            username.as_deref(),
+                            &target.host,
+                            target.port,
+                            true,
+                        )
+                        .await?;
+                    }
+                    _ => {
+                        proto::outbound::socks::socks5_client_handshake(
+                            &mut stream,
+                            username.as_deref(),
+                            password.as_deref(),
+                            &target.host,
+                            target.port,
+                        )
+                        .await?;
+                    }
+                }
                 Ok(stream)
             }
             Some(OutboundKind::Shadowsocks {
@@ -1604,7 +1667,15 @@ impl Engine {
                 "only L3 traffic is supported by bridge (protocol/bridge/outbound.go; platform backend unimplemented)",
             )),
             Some(_) => {
-                let leaf = self.resolve_group(tag, 0)?;
+                let key = (
+                    target
+                        .meta
+                        .source_ip
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_default(),
+                    target.host.clone(),
+                );
+                let leaf = self.resolve_group_network_key(tag, 0, "tcp", Some(&key))?;
                 Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await
             }
             None => Err(msg(format!("unknown outbound: {tag}"))),
@@ -2307,12 +2378,18 @@ impl Engine {
             Some(OutboundKind::Socks {
                 server,
                 server_port,
+                version,
                 username,
                 password,
                 detour,
                 domain_resolver,
                 ..
             }) => {
+                if version != "5" {
+                    return Err(msg(format!(
+                        "socks outbound version {version}: UDP unsupported (SOCKS5/UoT only)"
+                    )));
+                }
                 // sing protocol/socks/client.go DialContext(udp):
                 // TCP control + UDP ASSOCIATE for the destination,
                 // then datagrams to the reply bind address
@@ -3192,7 +3269,8 @@ impl Engine {
                 "only L3 traffic is supported by bridge (protocol/bridge/outbound.go; platform backend unimplemented)",
             )),
             Some(_) => {
-                let leaf = self.resolve_group_network(tag, 0, "udp")?;
+                let key = (String::new(), dst.host.clone());
+                let leaf = self.resolve_group_network_key(tag, 0, "udp", Some(&key))?;
                 Box::pin(self.listen_packet_leaf(&leaf, dst, inbound, depth + 1)).await
             }
             None => Err(msg(format!("unknown outbound: {tag}"))),

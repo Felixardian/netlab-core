@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn server_transport(quic: &option::QuicOptions, bbr: bool) -> quinn::TransportConfig {
+fn server_transport(quic: &option::QuicOptions, congestion: &str) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
     t.datagram_receive_buffer_size(Some(65_536));
     t.datagram_send_buffer_size(65_536);
@@ -54,8 +54,14 @@ fn server_transport(quic: &option::QuicOptions, bbr: bool) -> quinn::TransportCo
             t.max_idle_timeout(Some(timeout));
         }
     }
-    if bbr {
-        t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    match congestion {
+        "bbr" => {
+            t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        }
+        "new_reno" => {
+            t.congestion_controller_factory(Arc::new(quinn::congestion::NewRenoConfig::default()));
+        }
+        _ => {}
     }
     t
 }
@@ -68,14 +74,14 @@ pub async fn quic_endpoint(
     default_alpn: &[&str],
     quic: &option::QuicOptions,
     obfs_password: Option<&str>,
-    bbr: bool,
+    congestion: &str,
 ) -> Result<quinn::Endpoint, CoreError> {
     let mut config = (*transport::tls::tls_server_config(tls, default_alpn)?).clone();
     config.max_early_data_size = u32::MAX;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(config))
         .map_err(|e| msg(format!("quic server tls: {e}")))?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server_config.transport_config(Arc::new(server_transport(quic, bbr)));
+    server_config.transport_config(Arc::new(server_transport(quic, congestion)));
     let runtime = quinn::default_runtime().ok_or_else(|| msg("quic: no async runtime"))?;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match obfs_password {
         Some(password) => Arc::new(transport::quic::SalamanderSocket {

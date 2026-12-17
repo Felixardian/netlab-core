@@ -180,3 +180,63 @@ async fn reject_rule_and_unimplemented_listed() {
     )
     .is_ok());
 }
+
+/// SOCKS4/4a outbound (protocol/socks/outbound.go Version4/4a):
+/// mock SOCKS4 server forwards to the echo target; 4a sends the
+/// domain after the userid with the 0.0.0.x marker.
+#[tokio::test]
+async fn socks4_and_4a_outbound() {
+    let echo = echo_server().await;
+    for version in ["4", "4a"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut head = [0u8; 8];
+                    if stream.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    assert_eq!(head[0], 0x04);
+                    assert_eq!(head[1], 0x01);
+                    // userid, NUL-terminated
+                    let mut byte = [0u8; 1];
+                    loop {
+                        if stream.read_exact(&mut byte).await.is_err() || byte[0] == 0 {
+                            break;
+                        }
+                    }
+                    if head[4..7] == [0, 0, 0] && head[7] != 0 {
+                        // 4a domain, NUL-terminated
+                        loop {
+                            if stream.read_exact(&mut byte).await.is_err() || byte[0] == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    let mut upstream = TcpStream::connect(echo).await.unwrap();
+                    let _ = stream.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).await;
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                });
+            }
+        });
+        let json = format!(
+            r#"{{"inbounds":[{{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}}],
+                "outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1",
+                  "server_port":{},"version":"{version}","username":"u"}}],
+                "route":{{"final":"proxy"}}}}"#,
+            socks_addr.port()
+        );
+        let (_engine, mixed) = engine_from(&json).await;
+        let got = socks5_echo(mixed, echo, b"socks4-hello").await;
+        assert_eq!(got, b"socks4-hello", "version {version}");
+    }
+    // Unknown version errors with the official wording shape.
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"socks","tag":"p","server":"127.0.0.1","server_port":1080,"version":"6"}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unknown version: 6"), "{err}");
+}

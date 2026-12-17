@@ -23,8 +23,12 @@
 //! LoadBalanceOutboundOptions, protocol/group/loadbalance.go:
 //! health-check url/interval/idle_timeout/ttl, round-robin over
 //! alive members, nextFallback rotation when none is alive;
-//! consistent-hashing/sticky-sessions error at config parse, they
-//! need the dial destination key).
+//! consistent-hashing (jumpHash over eTLD+1 key) and
+//! sticky-sessions (src+dst key, TTL LRU) implemented; hash is
+//! FNV-1a instead of Go maphash's per-process seed and eTLD+1
+//! uses a built-in second-level suffix list instead of the full
+//! public suffix list — bucket assignment differs from Go,
+//! semantics match).
 //!
 //! interrupt_exist_connections (selector.go SelectOutbound,
 //! urltest.go performUpdateCheck, common/interrupt): switching a
@@ -432,25 +436,100 @@ impl Engine {
         Ok(latencies.clone())
     }
 
-    /// strategyRoundRobin + nextFallback: scan from the round-robin
-    /// index for the first alive member supporting the network and
-    /// advance past it; when none is alive, rotate through the
-    /// network-filtered members (fallback index starts at 0 and
-    /// pre-increments, so the first fallback pick is index 1).
-    pub(crate) fn loadbalance_pick(&self, tag: &str, members: &[String], network: &str) -> String {
+    /// LoadBalanceGroup strategies (protocol/group/loadbalance.go):
+    /// round-robin scan + nextFallback; consistent-hashing
+    /// jumpHash(getKey) with 5 retries then full scan;
+    /// sticky-sessions src+dst key pinned in a TTL cache
+    /// (1000 entries), re-picked when the pinned member is gone
+    /// or not alive. `key` = (source, destination host).
+    pub(crate) fn loadbalance_pick(
+        &self,
+        tag: &str,
+        members: &[String],
+        network: &str,
+        key: Option<&(String, String)>,
+    ) -> String {
         let Some(state) = self.loadbalance.get(tag) else {
             return members[0].clone();
         };
         let latencies = state.latencies.lock().unwrap();
         let alive =
             |m: &String| latencies.contains_key(m) && self.member_supports_network(m, network);
-        if members.iter().any(&alive) {
-            let mut index = state.rr_index.lock().unwrap();
-            for offset in 0..members.len() {
-                let i = (*index + offset) % members.len();
-                if alive(&members[i]) {
-                    *index = (i + 1) % members.len();
-                    return members[i].clone();
+        let any_alive = members.iter().any(&alive);
+        if any_alive {
+            match state.strategy.as_str() {
+                "consistent-hashing" => {
+                    let dst = key.map(|k| k.1.as_str()).unwrap_or("");
+                    let mut hash = fnv1a64(&loadbalance_key(dst));
+                    for _ in 0..5 {
+                        let idx = jump_hash(hash, members.len() as i32) as usize;
+                        if alive(&members[idx]) {
+                            return members[idx].clone();
+                        }
+                        hash = hash.wrapping_add(1);
+                    }
+                    for member in members {
+                        if alive(member) {
+                            return member.clone();
+                        }
+                    }
+                }
+                "sticky-sessions" => {
+                    let (src, dst) = key
+                        .map(|k| (k.0.as_str(), k.1.as_str()))
+                        .unwrap_or(("", ""));
+                    let hash = fnv1a64(&format!("{src}{}", loadbalance_key(dst)));
+                    {
+                        let mut sticky = state.sticky.lock().unwrap();
+                        sticky.retain(|_, (_, at)| at.elapsed() < state.ttl);
+                        if let Some((pinned, at)) = sticky.get_mut(&hash) {
+                            if members.contains(pinned) && alive(pinned) {
+                                *at = Instant::now();
+                                return pinned.clone();
+                            }
+                        }
+                    }
+                    // strategyStickySessions selectIndex mixes in
+                    // time so a fresh pin is not deterministic.
+                    let seed = hash.wrapping_add(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0),
+                    );
+                    let mut picked = None;
+                    for _ in 0..5 {
+                        let idx = jump_hash(seed, members.len() as i32) as usize;
+                        if alive(&members[idx]) {
+                            picked = Some(members[idx].clone());
+                            break;
+                        }
+                    }
+                    let picked = picked
+                        .or_else(|| members.iter().find(|m| alive(m)).cloned())
+                        .unwrap_or_else(|| members[0].clone());
+                    let mut sticky = state.sticky.lock().unwrap();
+                    if sticky.len() >= 1000 {
+                        if let Some(oldest) = sticky
+                            .iter()
+                            .min_by_key(|(_, (_, at))| *at)
+                            .map(|(k, _)| *k)
+                        {
+                            sticky.remove(&oldest);
+                        }
+                    }
+                    sticky.insert(hash, (picked.clone(), Instant::now()));
+                    return picked;
+                }
+                _ => {
+                    let mut index = state.rr_index.lock().unwrap();
+                    for offset in 0..members.len() {
+                        let i = (*index + offset) % members.len();
+                        if alive(&members[i]) {
+                            *index = (i + 1) % members.len();
+                            return members[i].clone();
+                        }
+                    }
                 }
             }
         }
@@ -662,14 +741,60 @@ pub(crate) fn urltest_select(
 
 /// protocol/group/loadbalance.go group state: health-check history
 /// (alive = successful probe), round-robin index, fallback index.
+fn fnv1a64(data: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in data.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// jumpHash (protocol/group/loadbalance.go, Google jump
+/// consistent hash).
+fn jump_hash(mut key: u64, buckets: i32) -> i32 {
+    let (mut b, mut j) = (-1i64, 0i64);
+    while j < i64::from(buckets) {
+        b = j;
+        key = key.wrapping_mul(2862933555777941757).wrapping_add(1);
+        j = ((b + 1) as f64 * ((1i64 << 31) as f64 / ((key >> 33) + 1) as f64)) as i64;
+    }
+    b as i32
+}
+
+/// getKey: IP literal as-is, otherwise eTLD+1. Built-in
+/// second-level suffix list instead of the full public suffix
+/// list (deviation stated in the module doc).
+fn loadbalance_key(host: &str) -> String {
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_string();
+    }
+    const SECOND_LEVEL: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "or.jp",
+        "ne.jp", "com.cn", "net.cn", "org.cn", "gov.cn", "com.tw", "org.tw", "com.hk", "org.hk",
+        "co.kr", "or.kr", "com.br", "com.mx", "co.in", "com.sg", "com.my", "co.nz", "co.za",
+        "com.ar", "com.co", "com.pe", "com.ve", "com.tr", "com.pl", "com.ru", "com.ua",
+    ];
+    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
+    if labels.len() <= 2 {
+        return host.to_string();
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if SECOND_LEVEL.contains(&last_two.as_str()) {
+        labels[labels.len() - 3..].join(".")
+    } else {
+        last_two
+    }
+}
+
 pub struct LoadBalanceState {
     url: String,
     interval: Duration,
     idle_timeout: Duration,
-    /// ttl: sticky-sessions lifetime (default 10m); stored and
-    /// validated, sticky-sessions itself is unimplemented.
-    #[allow(dead_code)]
+    /// ttl: sticky-sessions lifetime (default 10m).
     ttl: Duration,
+    strategy: String,
+    sticky: Mutex<HashMap<u64, (String, Instant)>>,
     latencies: Mutex<HashMap<String, u16>>,
     last_active: Mutex<Instant>,
     checking: AtomicBool,
@@ -685,6 +810,7 @@ impl LoadBalanceState {
             interval,
             idle_timeout,
             ttl,
+            strategy,
             ..
         } = kind
         else {
@@ -706,6 +832,11 @@ impl LoadBalanceState {
             interval: dur(interval, 180),
             idle_timeout: dur(idle_timeout, 1800),
             ttl: dur(ttl, 600),
+            strategy: strategy
+                .clone()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "round-robin".into()),
+            sticky: Mutex::new(HashMap::new()),
             latencies: Mutex::new(HashMap::new()),
             last_active: Mutex::new(Instant::now()),
             checking: AtomicBool::new(false),

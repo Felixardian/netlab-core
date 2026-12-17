@@ -1,6 +1,44 @@
 use common::{msg, BoxStream, CoreError, UdpAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// SOCKS4/4a client handshake (sing protocol/socks/client.go
+/// Version4/Version4a). `remote_dns` (4a): a domain target is
+/// sent after the userid with the 0.0.0.x marker address;
+/// otherwise (4) the caller resolves first and `host` is IPv4.
+pub async fn socks4_client_handshake(
+    stream: &mut BoxStream,
+    username: Option<&str>,
+    host: &str,
+    port: u16,
+    remote_dns: bool,
+) -> Result<(), CoreError> {
+    let (ip, domain) = if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        (ip, None)
+    } else if remote_dns {
+        (std::net::Ipv4Addr::new(0, 0, 0, 1), Some(host))
+    } else {
+        return Err(msg(format!(
+            "socks4: target {host} is not IPv4 (version 4 resolves locally)"
+        )));
+    };
+    let mut req = vec![0x04, 0x01];
+    req.extend_from_slice(&port.to_be_bytes());
+    req.extend_from_slice(&ip.octets());
+    req.extend_from_slice(username.unwrap_or("").as_bytes());
+    req.push(0x00);
+    if let Some(domain) = domain {
+        req.extend_from_slice(domain.as_bytes());
+        req.push(0x00);
+    }
+    stream.write_all(&req).await?;
+    let mut resp = [0u8; 8];
+    stream.read_exact(&mut resp).await?;
+    if resp[1] != 90 {
+        return Err(msg(format!("socks4: connect reply {}", resp[1])));
+    }
+    Ok(())
+}
+
 /// SOCKS5 client handshake (RFC 1928/1929), as used by
 /// `protocol/socks/outbound.go`.
 pub async fn socks5_client_handshake(

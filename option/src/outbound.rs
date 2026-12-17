@@ -395,9 +395,9 @@ pub(crate) fn parse_outbound_tagged(
             }
             collect_unimpl(obj, "socks outbound", &extra)?;
             let version = get_str(obj, "version").unwrap_or_else(|| "5".into());
-            if version != "5" {
+            if !matches!(version.as_str(), "4" | "4a" | "5") {
                 return Err(invalid(format!(
-                    "socks outbound version {version} is unimplemented (only 5)"
+                    "socks outbound: unknown version: {version}"
                 )));
             }
             OutboundKind::Socks {
@@ -844,16 +844,11 @@ pub(crate) fn parse_outbound_tagged(
             if udp_over_stream && !udp_relay_mode.is_empty() {
                 return Err(invalid("udp_over_stream is conflict with udp_relay_mode"));
             }
-            // sing-quic tuic/client.go NewClient congestion switch;
-            // new_reno has no quinn equivalent (cubic/bbr only).
+            // sing-quic tuic/client.go NewClient congestion switch
+            // (cubic/new_reno/bbr; quinn congestion factories).
             let congestion_control = get_str(obj, "congestion_control").unwrap_or_default();
             match congestion_control.as_str() {
-                "" | "cubic" | "bbr" => {}
-                "new_reno" => {
-                    return Err(invalid(
-                        "tuic outbound: congestion_control new_reno unimplemented",
-                    ));
-                }
+                "" | "cubic" | "new_reno" | "bbr" => {}
                 other => {
                     return Err(invalid(format!(
                         "unknown congestion control algorithm: {other}"
@@ -1591,19 +1586,9 @@ pub(crate) fn parse_outbound_tagged(
             // SBR protocol/group/loadbalance.go NewLoadBalance:
             // strategy defaults to round-robin, unknown strategy is
             // "load-balance strategy not found: <strategy>".
-            // consistent-hashing / sticky-sessions need the dial
-            // destination key, which group resolution here does not
-            // carry yet, so they error explicitly instead of silently
-            // running round-robin (deviation, stated).
             let strategy = get_str(obj, "strategy").filter(|v| !v.is_empty());
             match strategy.as_deref() {
-                None | Some("round-robin") => {}
-                Some("consistent-hashing" | "sticky-sessions") => {
-                    return Err(invalid(format!(
-                        "loadbalance outbound: strategy {} unimplemented (round-robin only)",
-                        strategy.as_deref().unwrap_or_default()
-                    )));
-                }
+                None | Some("round-robin" | "consistent-hashing" | "sticky-sessions") => {}
                 Some(other) => {
                     return Err(invalid(format!("load-balance strategy not found: {other}")));
                 }

@@ -118,7 +118,7 @@ struct DialParams<'a> {
     hop_interval: Option<Duration>,
     /// Default ALPN when tls.alpn is empty (h3 / hysteria).
     default_alpn: Option<&'a str>,
-    bbr: bool,
+    congestion: &'a str,
     /// Brutal fixed rate in bits/sec; 0 = not brutal.
     brutal_bps: u64,
     /// Dialer detour tag: QUIC datagrams ride its UDP relay.
@@ -195,8 +195,18 @@ fn transport_config(p: &DialParams) -> Result<quinn::TransportConfig, CoreError>
         t.congestion_controller_factory(Arc::new(transport::brutal::BrutalConfig {
             bps: p.brutal_bps,
         }));
-    } else if p.bbr {
-        t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    } else {
+        match p.congestion {
+            "bbr" => {
+                t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+            }
+            "new_reno" => {
+                t.congestion_controller_factory(Arc::new(
+                    quinn::congestion::NewRenoConfig::default(),
+                ));
+            }
+            _ => {}
+        }
     }
     Ok(t)
 }
@@ -616,7 +626,7 @@ async fn hysteria2_conn(
         hop_interval: None,
         default_alpn: Some("h3"),
         // Official: BBR fallback when no brutal rate.
-        bbr: params.up_mbps == 0,
+        congestion: if params.up_mbps == 0 { "bbr" } else { "" },
         brutal_bps: if params.up_mbps > 0 {
             params.up_mbps as u64 * 1_000_000
         } else {
@@ -771,7 +781,7 @@ async fn tuic_conn(
         server_ports: &[],
         hop_interval: None,
         default_alpn: None,
-        bbr: params.congestion_control == "bbr",
+        congestion: params.congestion_control,
         brutal_bps: 0,
         detour: params.detour,
         hy2_defaults: false,
@@ -1535,7 +1545,7 @@ async fn hysteria1_conn(
         hop_interval: params.hop_interval,
         // sing-quic hysteria/protocol.go DefaultALPN.
         default_alpn: Some("hysteria"),
-        bbr: false,
+        congestion: "",
         // Hysteria v1 always runs Brutal at the send rate
         // (send_bps is bytes/sec in the v1 protocol).
         brutal_bps: params.send_bps.saturating_mul(8),
@@ -1728,7 +1738,7 @@ pub async fn naive_quic_dial(
             server_ports: &[],
             hop_interval: None,
             default_alpn: Some("h3"),
-            bbr: params.congestion_control == "bbr",
+            congestion: params.congestion_control,
             brutal_bps: 0,
             detour: params.detour,
             hy2_defaults: false,
@@ -1802,7 +1812,7 @@ pub async fn http3_open(
             server_ports: &[],
             hop_interval: None,
             default_alpn: Some("h3"),
-            bbr: false,
+            congestion: "",
             brutal_bps: 0,
             detour: params.detour,
             hy2_defaults: false,
