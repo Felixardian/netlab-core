@@ -858,7 +858,48 @@ pub fn tls_server_config(
             (_, "1.2") => vec![&rustls::version::TLS12],
             _ => vec![&rustls::version::TLS13, &rustls::version::TLS12],
         };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut provider = rustls::crypto::ring::default_provider();
+    if !tls.cipher_suites.is_empty() {
+        // Go cipher suite names -> rustls suites (TLS1.3 suites
+        // are not selectable in Go either; unknown names error).
+        let wanted: Vec<String> = tls
+            .cipher_suites
+            .iter()
+            .map(|name| name.to_ascii_uppercase())
+            .collect();
+        provider.cipher_suites.retain(|suite| {
+            let name = format!("{:?}", suite.suite()).to_ascii_uppercase();
+            wanted.iter().any(|w| name.contains(w) || w.contains(&name))
+        });
+        if provider.cipher_suites.is_empty() {
+            return Err(msg(format!(
+                "tls: no supported cipher_suites: {}",
+                tls.cipher_suites.join(",")
+            )));
+        }
+    }
+    if !tls.curve_preferences.is_empty() {
+        let wanted: Vec<String> = tls
+            .curve_preferences
+            .iter()
+            .map(|name| name.to_ascii_uppercase())
+            .collect();
+        provider.kx_groups.retain(|group| {
+            let name = format!("{:?}", group.name()).to_ascii_uppercase();
+            wanted.iter().any(|w| {
+                name.contains(w)
+                    || (w == "P256" && name.contains("SECP256R1"))
+                    || (w == "P384" && name.contains("SECP384R1"))
+            })
+        });
+        if provider.kx_groups.is_empty() {
+            return Err(msg(format!(
+                "tls: no supported curve_preferences: {}",
+                tls.curve_preferences.join(",")
+            )));
+        }
+    }
+    let provider = Arc::new(provider);
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&versions)
         .map_err(|e| msg(format!("tls: config: {e}")))?;
@@ -881,29 +922,52 @@ pub fn tls_server_config(
         }
         roots
     };
-    let builder = match tls.client_authentication.as_str() {
-        "" | "no" => builder.with_no_client_auth(),
-        "require-and-verify" => {
-            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
-                .build()
-                .map_err(|e| msg(format!("tls: client verifier: {e}")))?;
-            builder.with_client_cert_verifier(verifier)
+    let has_client_pins = !tls.client_certificate_sha256.is_empty()
+        || !tls.client_certificate_public_key_sha256.is_empty();
+    let builder = if has_client_pins {
+        builder.with_client_cert_verifier(Arc::new(ClientPinVerifier {
+            cert_pins: tls.client_certificate_sha256.clone(),
+            spki_pins: tls.client_certificate_public_key_sha256.clone(),
+            optional: tls.client_authentication != "require-and-verify",
+        }))
+    } else {
+        match tls.client_authentication.as_str() {
+            "" | "no" => builder.with_no_client_auth(),
+            "require-and-verify" => {
+                let verifier =
+                    rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
+                        .build()
+                        .map_err(|e| msg(format!("tls: client verifier: {e}")))?;
+                builder.with_client_cert_verifier(verifier)
+            }
+            "request" | "verify-if-given" | "require-any" => {
+                // rustls has no require-any (any cert, unverified);
+                // optional verification is the closest mapping and is
+                // stated as a deviation in the increment report.
+                let verifier =
+                    rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
+                        .allow_unauthenticated()
+                        .build()
+                        .map_err(|e| msg(format!("tls: client verifier: {e}")))?;
+                builder.with_client_cert_verifier(verifier)
+            }
+            other => return Err(msg(format!("tls: unknown client_authentication: {other}"))),
         }
-        "request" | "verify-if-given" | "require-any" => {
-            // rustls has no require-any (any cert, unverified);
-            // optional verification is the closest mapping and is
-            // stated as a deviation in the increment report.
-            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
-                .allow_unauthenticated()
-                .build()
-                .map_err(|e| msg(format!("tls: client verifier: {e}")))?;
-            builder.with_client_cert_verifier(verifier)
-        }
-        other => return Err(msg(format!("tls: unknown client_authentication: {other}"))),
     };
-    let mut config = builder
-        .with_single_cert(chain, key)
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
         .map_err(|e| msg(format!("tls: key pair: {e}")))?;
+    let certified = Arc::new(rustls::sign::CertifiedKey::new(chain, signing_key));
+    let mut config = builder.with_cert_resolver(Arc::new(SniCertResolver {
+        certified,
+        server_names: {
+            let mut names = tls.server_names.clone();
+            if let Some(name) = &tls.server_name {
+                names.push(name.clone());
+            }
+            names
+        },
+        reject_unknown_sni: tls.reject_unknown_sni,
+    }));
     config.alpn_protocols = if tls.alpn.is_empty() {
         default_alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
     } else {
@@ -954,4 +1018,169 @@ pub async fn tls_accept_alpn(
         .alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).into_owned());
     Ok((Box::pin(tls), alpn))
+}
+
+struct SniCertResolver {
+    certified: Arc<rustls::sign::CertifiedKey>,
+    server_names: Vec<String>,
+    reject_unknown_sni: bool,
+}
+
+impl std::fmt::Debug for SniCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SniCertResolver").finish()
+    }
+}
+
+impl rustls::server::ResolvesServerCert for SniCertResolver {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        if self.reject_unknown_sni && !self.server_names.is_empty() {
+            let sni = hello.server_name().unwrap_or_default();
+            if !self
+                .server_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(sni))
+            {
+                return None;
+            }
+        }
+        Some(self.certified.clone())
+    }
+}
+
+#[derive(Debug)]
+struct ClientPinVerifier {
+    cert_pins: Vec<String>,
+    spki_pins: Vec<String>,
+    optional: bool,
+}
+
+fn pin_matches(pins: &[String], digest: &[u8]) -> bool {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::new();
+    for chunk in digest.chunks(3) {
+        let mut value = 0u32;
+        for (i, byte) in chunk.iter().enumerate() {
+            value |= u32::from(*byte) << (16 - 8 * i);
+        }
+        for i in 0..4 {
+            if i <= chunk.len() {
+                encoded.push(TABLE[((value >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    pins.iter().any(|pin| {
+        pin.trim().eq_ignore_ascii_case(&encoded) || pin.trim().eq_ignore_ascii_case(&hex)
+    })
+}
+
+impl rustls::server::danger::ClientCertVerifier for ClientPinVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        !self.optional
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        use sha2::Digest as _;
+        let cert_digest = sha2::Sha256::digest(end_entity.as_ref());
+        if pin_matches(&self.cert_pins, &cert_digest) {
+            return Ok(rustls::server::danger::ClientCertVerified::assertion());
+        }
+        // SPKI pin: hash the subjectPublicKeyInfo element.
+        if let Some(spki) = extract_spki(end_entity.as_ref()) {
+            let spki_digest = sha2::Sha256::digest(spki);
+            if pin_matches(&self.spki_pins, &spki_digest) {
+                return Ok(rustls::server::danger::ClientCertVerified::assertion());
+            }
+        }
+        Err(rustls::Error::General(
+            "tls: client certificate pin mismatch".into(),
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Extract subjectPublicKeyInfo DER from a certificate (TBSCertificate
+/// field 6, or 7 with explicit version).
+fn extract_spki(cert: &[u8]) -> Option<&[u8]> {
+    fn read_tlv(data: &[u8], offset: usize) -> Option<(usize, usize, usize)> {
+        let tag = *data.get(offset)?;
+        let first_len = *data.get(offset + 1)?;
+        let (len, header) = if first_len & 0x80 == 0 {
+            (first_len as usize, 2)
+        } else {
+            let count = (first_len & 0x7f) as usize;
+            let mut len = 0usize;
+            for i in 0..count {
+                len = (len << 8) | *data.get(offset + 2 + i)? as usize;
+            }
+            (len, 2 + count)
+        };
+        let _ = tag;
+        Some((offset + header, len, offset + header + len))
+    }
+    let (cert_body, _, _) = read_tlv(cert, 0)?;
+    let (tbs_body, _, _) = read_tlv(cert, cert_body)?;
+    let mut offset = tbs_body;
+    // Optional [0] version.
+    if cert.get(offset) == Some(&0xa0) {
+        offset = read_tlv(cert, offset)?.2;
+    }
+    // serial, signature, issuer, validity, subject, spki
+    for _ in 0..5 {
+        offset = read_tlv(cert, offset)?.2;
+    }
+    let (_, _, end) = read_tlv(cert, offset)?;
+    cert.get(offset..end)
 }

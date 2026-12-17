@@ -34,9 +34,12 @@ CATEGORIES = [
 def tags_in(path):
     if not path.exists():
         return set()
-    text = path.read_text(errors="ignore")
+    text = "\n".join(
+        line for line in path.read_text(errors="ignore").splitlines()
+        if not line.lstrip().startswith("//")
+    )
     out = set()
-    for m in re.finditer(r'json:"([a-z0-9_]+)', text):
+    for m in re.finditer(r'json:"([A-Za-z0-9_]+)', text):
         out.add(m.group(1))
     return out
 

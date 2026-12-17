@@ -945,10 +945,55 @@ impl Engine {
             DnsServerKind::Endpoint {
                 type_name,
                 endpoint,
-            } => Err(msg(format!(
-                "dns {type_name} server: unimplemented (depends on endpoint {})",
-                endpoint.as_deref().unwrap_or("<unset>")
-            ))),
+                accept_default_resolvers,
+                ..
+            } => {
+                if *accept_default_resolvers {
+                    // accept_default_resolvers: fall back to the
+                    // host default resolvers (local transport).
+                    self.exchange_local(query, &[]).await
+                } else {
+                    Err(msg(format!(
+                        "dns {type_name} server: unimplemented (depends on endpoint {}; set accept_default_resolvers for host resolvers)",
+                        endpoint.as_deref().unwrap_or("<unset>")
+                    )))
+                }
+            }
+            DnsServerKind::Resolved {
+                service,
+                accept_default_resolvers,
+            } => {
+                // ResolvedDNSServerOptions: query the resolved
+                // service stub listener over UDP.
+                let listen = self
+                    .options
+                    .services
+                    .iter()
+                    .find(|s| &s.tag == service && s.service_type == "resolved")
+                    .and_then(|s| s.listen.as_ref());
+                match listen {
+                    Some(listen) => {
+                        let ip = listen
+                            .listen
+                            .as_deref()
+                            .and_then(|text| text.parse::<IpAddr>().ok())
+                            .unwrap_or(IpAddr::from([127, 0, 0, 53]));
+                        let addr = SocketAddr::new(
+                            ip,
+                            if listen.listen_port == 0 {
+                                53
+                            } else {
+                                listen.listen_port
+                            },
+                        );
+                        udp_exchange(addr, query, std::time::Duration::from_secs(10)).await
+                    }
+                    None if *accept_default_resolvers => self.exchange_local(query, &[]).await,
+                    None => Err(msg(format!(
+                        "dns resolved server: service {service} not found"
+                    ))),
+                }
+            }
             DnsServerKind::Hosts { path, predefined } => {
                 Ok(self.exchange_hosts(query, path, predefined))
             }

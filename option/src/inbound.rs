@@ -161,6 +161,25 @@ pub struct InboundTlsOptions {
     pub client_certificate: Vec<String>,
     pub client_certificate_path: Vec<String>,
     pub handshake_timeout: Option<String>,
+    pub server_names: Vec<String>,
+    pub reject_unknown_sni: bool,
+    pub cipher_suites: Vec<String>,
+    pub curve_preferences: Vec<String>,
+    pub client_certificate_sha256: Vec<String>,
+    pub client_certificate_public_key_sha256: Vec<String>,
+    pub reality: Option<InboundRealityOptions>,
+    pub ech_key: Vec<String>,
+    pub ech_key_path: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InboundRealityOptions {
+    pub enabled: bool,
+    pub handshake_server: String,
+    pub handshake_server_port: u16,
+    pub private_key: String,
+    pub short_id: Vec<String>,
+    pub max_time_difference: Option<String>,
 }
 
 pub(crate) fn parse_inbound_tls(
@@ -198,26 +217,20 @@ pub(crate) fn parse_inbound_tls(
             "acme",
             "ech",
             "reality",
+            "server_names",
+            "reject_unknown_sni",
         ],
         &format!("{what}.tls"),
     )?;
     let mut problems: Vec<String> = Vec::new();
-    for key in [
-        "cipher_suites",
-        "curve_preferences",
-        "client_certificate_sha256",
-        "client_certificate_public_key_sha256",
-    ] {
-        if !get_str_list(tls, key).is_empty() {
-            problems.push(key.into());
-        }
-    }
+    // cipher_suites/curve_preferences/client pins are enforced
+    // in transport::tls_server_config.
     for key in ["kernel_tx", "kernel_rx"] {
         if get_bool(tls, key) {
             problems.push(key.into());
         }
     }
-    for key in ["certificate_provider", "acme", "ech", "reality"] {
+    for key in ["certificate_provider", "acme"] {
         if tls.get(key).is_some_and(|v| !v.is_null()) {
             problems.push(key.into());
         }
@@ -252,6 +265,61 @@ pub(crate) fn parse_inbound_tls(
             )));
         }
     }
+    let reality = match tls.get("reality") {
+        Some(v) if !v.is_null() => {
+            let reality = obj_of(v, &format!("{what}.tls.reality"))?;
+            check_keys(
+                reality,
+                &[
+                    "enabled",
+                    "handshake",
+                    "private_key",
+                    "short_id",
+                    "max_time_difference",
+                ],
+                &format!("{what}.tls.reality"),
+            )?;
+            let handshake = reality
+                .get("handshake")
+                .and_then(|h| h.as_object())
+                .cloned()
+                .unwrap_or_default();
+            Some(InboundRealityOptions {
+                enabled: get_bool(reality, "enabled"),
+                handshake_server: get_str(&handshake, "server").unwrap_or_default(),
+                handshake_server_port: get_u16(&handshake, "server_port").unwrap_or(0),
+                private_key: get_str(reality, "private_key").unwrap_or_default(),
+                short_id: get_str_list(reality, "short_id"),
+                max_time_difference: get_str(reality, "max_time_difference"),
+            })
+        }
+        _ => None,
+    };
+    let (ech_key, ech_key_path) = match tls.get("ech") {
+        Some(v) if !v.is_null() => {
+            let ech = obj_of(v, &format!("{what}.tls.ech"))?;
+            check_keys(
+                ech,
+                &["enabled", "key", "key_path"],
+                &format!("{what}.tls.ech"),
+            )?;
+            if get_bool(ech, "enabled") {
+                return Err(invalid(format!(
+                    "{what}.tls: unimplemented fields: ech (server ECH)"
+                )));
+            }
+            (
+                get_str_list(ech, "key"),
+                get_str(ech, "key_path").unwrap_or_default(),
+            )
+        }
+        _ => (Vec::new(), String::new()),
+    };
+    if reality.as_ref().is_some_and(|r| r.enabled) {
+        return Err(invalid(format!(
+            "{what}.tls: unimplemented fields: reality (inbound reality server)"
+        )));
+    }
     Ok(Some(InboundTlsOptions {
         enabled: get_bool(tls, "enabled"),
         server_name: get_str(tls, "server_name").filter(|s| !s.is_empty()),
@@ -266,6 +334,18 @@ pub(crate) fn parse_inbound_tls(
         client_certificate: get_str_list(tls, "client_certificate"),
         client_certificate_path: get_str_list(tls, "client_certificate_path"),
         handshake_timeout,
+        server_names: get_str_list(tls, "server_names"),
+        reject_unknown_sni: get_bool(tls, "reject_unknown_sni"),
+        cipher_suites: get_str_list(tls, "cipher_suites"),
+        curve_preferences: get_str_list(tls, "curve_preferences"),
+        client_certificate_sha256: get_str_list(tls, "client_certificate_sha256"),
+        client_certificate_public_key_sha256: get_str_list(
+            tls,
+            "client_certificate_public_key_sha256",
+        ),
+        reality,
+        ech_key,
+        ech_key_path,
     }))
 }
 
@@ -955,8 +1035,10 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
             if get_bool(obj, "brutal_debug") {
                 return Err(invalid("hysteria2 inbound: brutal_debug unimplemented"));
             }
-            if obj.get("realm").is_some_and(|v| !v.is_null()) {
-                return Err(invalid("hysteria2 inbound: realm unimplemented"));
+            if parse_hy2_realm(obj, "hysteria2 inbound")?.is_some() {
+                return Err(invalid(
+                    "hysteria2 inbound: realm unimplemented (rendezvous registration)",
+                ));
             }
             let (mut obfs_type, mut obfs_password) = (String::new(), String::new());
             if let Some(obfs) = obj.get("obfs") {
@@ -1128,7 +1210,14 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
         "snell" => {
             check_keys(
                 obj,
-                &keys_with(&["version", "psk", "users", "obfs_mode", "obfs_host"]),
+                &keys_with(&[
+                    "version",
+                    "psk",
+                    "users",
+                    "obfs_mode",
+                    "obfs_host",
+                    "multi_user_authentication",
+                ]),
                 "snell inbound",
             )?;
             let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
@@ -1138,6 +1227,16 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 )));
             }
             let _ = parse_listen(obj, "snell inbound")?;
+            if let Some(mode) = get_str(obj, "multi_user_authentication") {
+                if !matches!(mode.as_str(), "userkey" | "psk") {
+                    return Err(invalid(format!(
+                        "snell: unknown multi_user_authentication: {mode}"
+                    )));
+                }
+                if obj.get("users").is_none() {
+                    return Err(invalid("snell: multi_user_authentication requires users"));
+                }
+            }
             InboundKind::Unimplemented {
                 type_name: ty.clone(),
                 reason: "snell inbound server unimplemented".into(),

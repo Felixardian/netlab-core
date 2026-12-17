@@ -447,6 +447,7 @@ struct Session {
     conn: quinn::Connection,
     stream_id: u64,
     send: Arc<Mutex<quinn::SendStream>>,
+    include_context_id: bool,
 }
 
 impl Session {
@@ -463,7 +464,9 @@ impl Session {
     fn send_packet(&self, packet: &[u8]) {
         let mut datagram = Vec::with_capacity(packet.len() + 2);
         put_varint(&mut datagram, self.stream_id / 4);
-        put_varint(&mut datagram, 0); // context ID 0 = IP packet
+        if self.include_context_id {
+            put_varint(&mut datagram, 0); // context ID 0 = IP packet
+        }
         datagram.extend_from_slice(packet);
         if self
             .conn
@@ -473,7 +476,9 @@ impl Session {
             // Datagram too large / unsupported: capsule fallback
             // (RFC 9297 §3.5, transport/masque/session.go).
             let mut payload = Vec::new();
-            put_varint(&mut payload, 0);
+            if self.include_context_id {
+                put_varint(&mut payload, 0);
+            }
             payload.extend_from_slice(packet);
             let frame = h3_frame(FRAME_DATA, &capsule(CAPSULE_DATAGRAM, &payload));
             let send = self.send.clone();
@@ -500,6 +505,8 @@ fn spawn_session_pumps(
     });
     // Inbound datagrams -> inner.
     let conn = session.conn.clone();
+    let session_capsule = session.clone();
+    let session = session.clone();
     let inner_datagram = inner_in.clone();
     tokio::spawn(async move {
         while let Ok(datagram) = conn.read_datagram().await {
@@ -507,13 +514,17 @@ fn spawn_session_pumps(
                 continue;
             };
             let rest = &datagram[used..];
-            let Some((context_id, used)) = get_varint(rest) else {
-                continue;
-            };
-            if context_id != 0 {
-                continue;
+            if session.include_context_id {
+                let Some((context_id, used)) = get_varint(rest) else {
+                    continue;
+                };
+                if context_id != 0 {
+                    continue;
+                }
+                let _ = inner_datagram.send(rest[used..].to_vec()).await;
+            } else {
+                let _ = inner_datagram.send(rest.to_vec()).await;
             }
-            let _ = inner_datagram.send(rest[used..].to_vec()).await;
         }
     });
     // Capsule stream.
@@ -539,10 +550,14 @@ fn spawn_session_pumps(
                 let payload = pending[used + used2..total].to_vec();
                 pending.drain(..total);
                 if capsule_type == CAPSULE_DATAGRAM {
-                    if let Some((context_id, used)) = get_varint(&payload) {
-                        if context_id == 0 {
-                            let _ = inner_in.send(payload[used..].to_vec()).await;
+                    if session_capsule.include_context_id {
+                        if let Some((context_id, used)) = get_varint(&payload) {
+                            if context_id == 0 {
+                                let _ = inner_in.send(payload[used..].to_vec()).await;
+                            }
                         }
+                    } else {
+                        let _ = inner_in.send(payload).await;
                     }
                 } else {
                     let _ = on_capsule.send((capsule_type, payload)).await;
@@ -566,6 +581,55 @@ pub async fn start_client(
             "masque-client endpoint {tag}: unimplemented fields: {}",
             problems.join(", ")
         )));
+    }
+    let mut options = options;
+    let warp_enabled = options.warp.as_ref().is_some_and(|w| w.enabled);
+    if warp_enabled {
+        // SBR warp{} shorthand = cf-connect-ip with Cloudflare
+        // headers, no capsule context ID, static addresses.
+        options.protocol = "cf-connect-ip".into();
+        options.capsule_include_context_id = Some(false);
+        if options.path.is_empty() {
+            options.path = "/".into();
+        }
+        for (name, value) in [
+            ("Host", "cloudflareaccess.com"),
+            ("Cf-Connect-Proto", "cf-connect-ip"),
+            ("Pq-Enabled", "false"),
+        ] {
+            if !options
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(name))
+            {
+                options.headers.push((name.into(), value.into()));
+            }
+        }
+        let warp = options.warp.clone().unwrap();
+        let mut tls = options.tls.clone().unwrap_or_default();
+        if tls.client_certificate.is_empty() && tls.client_key.is_empty() {
+            // Self-signed client certificate from the warp EC key
+            // (ui_warp.go enrollment shape).
+            let key_pair = rcgen::KeyPair::from_pem(&warp.private_key)
+                .map_err(|e| msg(format!("masque-client warp private_key: {e}")))?;
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
+                .map_err(|e| msg(format!("masque-client warp cert: {e}")))?;
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "warp");
+            let cert = params
+                .self_signed(&key_pair)
+                .map_err(|e| msg(format!("masque-client warp cert: {e}")))?;
+            tls.client_certificate = vec![cert.pem()];
+            tls.client_key = vec![warp.private_key.clone()];
+        }
+        if tls.server_name.is_none() {
+            tls.server_name = Some("consumer-masque.cloudflareclient.com".into());
+        }
+        options.tls = Some(tls);
+    }
+    if options.version == 2 {
+        return start_client_http2(engine, tag, options).await;
     }
     let resolver = options.common.domain_resolver.as_ref();
     let ips = engine
@@ -620,7 +684,14 @@ pub async fn start_client(
     let stream_id = send.id().index() * 4;
     let mut headers: Vec<(String, String)> = vec![
         (":method".into(), "CONNECT".into()),
-        (":protocol".into(), "connect-ip".into()),
+        (
+            ":protocol".into(),
+            if options.protocol.is_empty() {
+                "connect-ip".into()
+            } else {
+                options.protocol.clone()
+            },
+        ),
         (":scheme".into(), "https".into()),
         (
             ":authority".into(),
@@ -643,6 +714,7 @@ pub async fn start_client(
         conn: conn.clone(),
         stream_id,
         send: Arc::new(Mutex::new(send)),
+        include_context_id: options.capsule_include_context_id.unwrap_or(true),
     });
     session
         .send
@@ -670,7 +742,7 @@ pub async fn start_client(
     }
     // Request configured addresses (or let the server assign).
     let requested = parse_addresses(&options.address);
-    if !requested.is_empty() {
+    if !requested.is_empty() && options.address_mode != "static" && !warp_enabled {
         let addresses: Vec<(u64, IpAddr, u8)> = requested
             .iter()
             .enumerate()
@@ -899,6 +971,7 @@ async fn serve_connection(
         conn: conn.clone(),
         stream_id,
         send: Arc::new(Mutex::new(send)),
+        include_context_id: true,
     });
     let reject = |status: &str| {
         let session = session.clone();
@@ -1057,6 +1130,227 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
 
 pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     transport::tls::base64_decode(input)
+}
+
+/// HTTP/2 CONNECT-IP client (version 2; http2_connect_mode plain
+/// for cf-connect-ip, extended otherwise). Capsule protocol over
+/// the CONNECT stream DATA frames; datagrams as DATAGRAM capsules.
+async fn start_client_http2(
+    engine: Arc<dyn DialContext>,
+    tag: String,
+    options: MasqueClientOptions,
+) -> Result<Arc<StackHandle>, CoreError> {
+    let resolver = options.common.domain_resolver.as_ref();
+    let ips = engine
+        .resolve_domain(
+            &options.server,
+            resolver.and_then(|r| r.server_tag()),
+            resolver.and_then(|r| r.strategy.as_deref()),
+            &tag,
+            false,
+        )
+        .await?;
+    let ip = ips.first().copied().ok_or_else(|| {
+        msg(format!(
+            "masque-client endpoint {tag}: server did not resolve"
+        ))
+    })?;
+    let addr = SocketAddr::new(ip, options.server_port);
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|e| msg(format!("masque-client connect: {e}")))?;
+    let mut tls = options.tls.clone().unwrap_or_default();
+    tls.enabled = true;
+    if tls.alpn.is_empty() {
+        tls.alpn = vec!["h2".to_string()];
+    }
+    let tls_config = transport::tls::tls_client_config(&tls, &options.server, None)?;
+    let server_name = tls
+        .server_name
+        .clone()
+        .unwrap_or_else(|| options.server.clone());
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+    let name = rustls::pki_types::ServerName::try_from(server_name.as_str())
+        .map_err(|e| msg(format!("masque-client server_name: {e}")))?
+        .to_owned();
+    let tls_stream = connector
+        .connect(name, tcp)
+        .await
+        .map_err(|e| msg(format!("masque-client tls: {e}")))?;
+    let (mut send_request, connection) = h2::client::handshake(tls_stream)
+        .await
+        .map_err(|e| msg(format!("masque-client h2: {e}")))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let plain = options.http2_connect_mode == "plain"
+        || options.protocol == "cf-connect-ip"
+        || options.warp.as_ref().is_some_and(|w| w.enabled);
+    let mut request = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!(
+            "https://{}:{}{}",
+            options.server,
+            options.server_port,
+            expand_path(&options.path)
+        ));
+    if !plain {
+        request = request.header(
+            ":protocol",
+            if options.protocol.is_empty() {
+                "connect-ip"
+            } else {
+                &options.protocol
+            },
+        );
+    }
+    request = request.header("capsule-protocol", "?1");
+    for (name, value) in &options.headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    if !options.username.is_empty() || !options.password.is_empty() {
+        request = request.header(
+            "authorization",
+            format!(
+                "Basic {}",
+                base64_encode(format!("{}:{}", options.username, options.password).as_bytes())
+            ),
+        );
+    }
+    let request = request
+        .body(())
+        .map_err(|e| msg(format!("masque-client request: {e}")))?;
+    let (response, mut send_stream) = send_request
+        .send_request(request, false)
+        .map_err(|e| msg(format!("masque-client h2 send: {e}")))?;
+    let response = tokio::time::timeout(Duration::from_secs(15), response)
+        .await
+        .map_err(|_| msg("masque-client: response timeout"))?
+        .map_err(|e| msg(format!("masque-client h2 response: {e}")))?;
+    if response.status() != http::StatusCode::OK {
+        return Err(msg(format!(
+            "masque-client endpoint {tag}: unexpected status {}",
+            response.status()
+        )));
+    }
+    let mut recv_stream = response.into_body();
+    let include_context_id = options.capsule_include_context_id.unwrap_or(true);
+    let requested = parse_addresses(&options.address);
+    if !requested.is_empty() && options.address_mode != "static" {
+        let addresses: Vec<(u64, IpAddr, u8)> = requested
+            .iter()
+            .enumerate()
+            .map(|(i, (ip, bits))| (i as u64, *ip, *bits))
+            .collect();
+        send_stream
+            .send_data(
+                bytes::Bytes::from(address_capsule(CAPSULE_ADDRESS_REQUEST, &addresses)),
+                false,
+            )
+            .map_err(|e| msg(format!("masque-client capsule: {e}")))?;
+    }
+    let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (inner_buffer_tx, mut inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
+    // Outbound packets as DATAGRAM capsules.
+    tokio::spawn(async move {
+        while let Some(packet) = packet_out_rx.recv().await {
+            let mut payload = Vec::new();
+            if include_context_id {
+                put_varint(&mut payload, 0);
+            }
+            payload.extend_from_slice(&packet);
+            if send_stream
+                .send_data(
+                    bytes::Bytes::from(capsule(CAPSULE_DATAGRAM, &payload)),
+                    false,
+                )
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    // Inbound capsules; ADDRESS_ASSIGN fills addresses when needed.
+    let (assign_tx, mut assign_rx) = mpsc::channel::<Vec<(IpAddr, u8)>>(4);
+    tokio::spawn(async move {
+        let mut pending: Vec<u8> = Vec::new();
+        while let Some(chunk) = recv_stream.data().await {
+            let Ok(chunk) = chunk else { break };
+            let _ = recv_stream.flow_control().release_capacity(chunk.len());
+            pending.extend_from_slice(&chunk);
+            while let Some((capsule_type, used)) = get_varint(&pending) {
+                let Some((len, used2)) = get_varint(&pending[used..]) else {
+                    break;
+                };
+                let total = used + used2 + len as usize;
+                if pending.len() < total {
+                    break;
+                }
+                let payload = pending[used + used2..total].to_vec();
+                pending.drain(..total);
+                match capsule_type {
+                    CAPSULE_DATAGRAM => {
+                        if include_context_id {
+                            if let Some((context_id, used)) = get_varint(&payload) {
+                                if context_id == 0 {
+                                    let _ = inner_buffer_tx.send(payload[used..].to_vec()).await;
+                                }
+                            }
+                        } else {
+                            let _ = inner_buffer_tx.send(payload).await;
+                        }
+                    }
+                    CAPSULE_ADDRESS_ASSIGN => {
+                        if let Ok(assigned) = parse_address_capsule(&payload) {
+                            let _ = assign_tx
+                                .send(
+                                    assigned
+                                        .into_iter()
+                                        .map(|(_, ip, bits)| (ip, bits))
+                                        .collect(),
+                                )
+                                .await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+    let mut addresses = requested;
+    if addresses.is_empty() {
+        if let Ok(Some(assigned)) =
+            tokio::time::timeout(Duration::from_secs(5), assign_rx.recv()).await
+        {
+            addresses = assigned;
+        }
+    }
+    if addresses.is_empty() {
+        return Err(msg(format!(
+            "masque-client endpoint {tag}: no address assigned (configure address or server assignment)"
+        )));
+    }
+    let mtu = if options.common.mtu == 0 {
+        DEFAULT_MTU
+    } else {
+        options.common.mtu as usize
+    };
+    let (handle, inner_tx) = start_stack(
+        tag,
+        addresses,
+        mtu,
+        options.common.udp_timeout_duration(),
+        None,
+        packet_out_tx,
+    );
+    tokio::spawn(async move {
+        while let Some(packet) = inner_buffer_rx.recv().await {
+            if inner_tx.send(packet).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(handle)
 }
 
 #[cfg(test)]

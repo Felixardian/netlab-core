@@ -509,6 +509,20 @@ pub struct MasqueClientOptions {
     pub version: i64,
     pub address: Vec<String>,
     pub advertise_routes: Vec<String>,
+    pub disable_version_fallback: bool,
+    pub http2_connect_mode: String,
+    pub capsule_include_context_id: Option<bool>,
+    pub address_mode: String,
+    pub warp: Option<MasqueWarpOptions>,
+    pub tcp_congestion_control: String,
+    pub h3_congestion_control: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MasqueWarpOptions {
+    pub enabled: bool,
+    pub private_key: String,
+    pub peer_public_key: String,
 }
 
 /// `option/masque.go` MASQUEServerEndpointOptions.
@@ -589,6 +603,18 @@ pub struct OpenVpnServerOptions {
     pub auth: String,
     pub push_routes: Vec<String>,
     pub push_dns: Vec<String>,
+    pub push_dns_servers: Vec<OpenVpnPushDnsServer>,
+    pub push_search_domains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OpenVpnPushDnsServer {
+    pub priority: i64,
+    pub addresses: Vec<String>,
+    pub resolve_domains: Vec<String>,
+    pub dnssec: String,
+    pub transport: String,
+    pub sni: String,
 }
 
 /// `option/openconnect.go` OpenConnectEndpointOptions (subset).
@@ -618,6 +644,35 @@ pub struct OpenConnectOptions {
     pub tls_client_certificate_path: String,
     pub tls_client_key: Vec<String>,
     pub tls_client_key_path: String,
+    pub token_mode: String,
+    pub token_secret: String,
+    pub token_secret_path: String,
+    pub token_pin: String,
+    pub token_password: String,
+    pub token_device_id: String,
+    pub token_counter: u64,
+    pub mobile_platform_version: String,
+    pub mobile_device_type: String,
+    pub mobile_device_unique_id: String,
+    pub csd_wrapper_path: String,
+    pub hip_wrapper_path: String,
+    pub tncc_wrapper_path: String,
+    pub tncc_device_id: String,
+    pub tncc_user_agent: String,
+    pub tncc_machine_identification_enabled: bool,
+    pub tncc_certificates: Vec<String>,
+    pub fortinet_hostcheck: String,
+    pub fortinet_check_virtual_desktop: String,
+    pub form_entries: Vec<OpenConnectFormEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OpenConnectFormEntry {
+    pub form_id: String,
+    pub submission_key: String,
+    pub name: String,
+    pub value: String,
+    pub promote: bool,
 }
 
 /// `option/ikev2.go` IKEv2ClientEndpointOptions (subset).
@@ -686,6 +741,11 @@ pub struct TailscaleOptions {
     pub udp_timeout: Option<String>,
     pub taildrop_directory: String,
     pub on_demand: bool,
+    pub system_interface_gso: Option<bool>,
+    pub ssh_server_enabled: bool,
+    pub ssh_disable_pty: bool,
+    pub ssh_disable_sftp: bool,
+    pub ssh_disable_forwarding: bool,
 }
 
 fn vpn_problems(
@@ -885,7 +945,11 @@ pub(crate) fn parse_masque_client(
         "http2_connect_mode",
         "capsule_include_context_id",
         "address",
+        "address_mode",
         "advertise_routes",
+        "warp",
+        "tcp_congestion_control",
+        "h3_congestion_control",
         "network",
         // QUICOptions flattened (option/http.go).
         "initial_packet_size",
@@ -905,8 +969,6 @@ pub(crate) fn parse_masque_client(
         what,
         &allowed,
         &[
-            "disable_version_fallback",
-            "http2_connect_mode",
             "initial_packet_size",
             "disable_path_mtu_discovery",
             "idle_timeout",
@@ -944,17 +1006,83 @@ pub(crate) fn parse_masque_client(
             out.version
         ));
     }
-    if out.version == 1 || out.version == 2 {
+    if out.version == 1 {
         problems.push(format!(
-            "{what} endpoint: unimplemented field: version={} (only HTTP/3 CONNECT-IP)",
-            out.version
+            "{what} endpoint: unimplemented field: version=1 (HTTP/1.1 CONNECT-IP)"
         ));
     }
-    if !out.protocol.is_empty() && out.protocol != "connect-ip" {
+    if !out.protocol.is_empty() && !matches!(out.protocol.as_str(), "connect-ip" | "cf-connect-ip")
+    {
         problems.push(format!(
-            "{what} endpoint: unimplemented protocol: {} (only connect-ip)",
+            "{what} endpoint: unknown protocol: {}",
             out.protocol
         ));
+    }
+    out.disable_version_fallback = get_bool(obj, "disable_version_fallback");
+    out.http2_connect_mode = get_str(obj, "http2_connect_mode").unwrap_or_default();
+    if !matches!(out.http2_connect_mode.as_str(), "" | "extended" | "plain") {
+        problems.push(format!(
+            "{what} endpoint: unknown http2_connect_mode: {}",
+            out.http2_connect_mode
+        ));
+    }
+    out.capsule_include_context_id = obj
+        .get("capsule_include_context_id")
+        .and_then(Value::as_bool);
+    out.address_mode = get_str(obj, "address_mode").unwrap_or_default();
+    if !matches!(out.address_mode.as_str(), "" | "static" | "request") {
+        problems.push(format!("unknown address_mode: {}", out.address_mode));
+    }
+    if !out.address_mode.is_empty() && out.address.is_empty() {
+        problems.push("address_mode requires address".into());
+    }
+    out.tcp_congestion_control = get_str(obj, "tcp_congestion_control").unwrap_or_default();
+    if !matches!(
+        out.tcp_congestion_control.as_str(),
+        "" | "reno" | "cubic" | "bbr"
+    ) {
+        problems.push(format!(
+            "unknown tcp_congestion_control: {}",
+            out.tcp_congestion_control
+        ));
+    }
+    out.h3_congestion_control = get_str(obj, "h3_congestion_control").unwrap_or_default();
+    if let Some(warp) = obj.get("warp").and_then(Value::as_object) {
+        check_keys(
+            warp,
+            &["enabled", "private_key", "peer_public_key"],
+            "masque-client.warp",
+        )?;
+        let warp = MasqueWarpOptions {
+            enabled: get_bool(warp, "enabled"),
+            private_key: get_str(warp, "private_key").unwrap_or_default(),
+            peer_public_key: get_str(warp, "peer_public_key").unwrap_or_default(),
+        };
+        if warp.enabled {
+            let version = if out.version == 0 { 3 } else { out.version };
+            if version != 2 && version != 3 {
+                problems.push("warp only supports HTTP version 2 or 3".into());
+            }
+            if out.address.is_empty() {
+                problems.push("warp requires address".into());
+            }
+            if warp.private_key.trim().is_empty() {
+                problems.push("warp requires private_key".into());
+            }
+            if !out.protocol.is_empty() {
+                problems.push("warp does not support protocol".into());
+            }
+            if !out.http2_connect_mode.is_empty() {
+                problems.push("warp does not support http2_connect_mode".into());
+            }
+            if out.capsule_include_context_id.is_some() {
+                problems.push("warp does not support capsule_include_context_id".into());
+            }
+            if !out.address_mode.is_empty() {
+                problems.push("warp does not support address_mode".into());
+            }
+        }
+        out.warp = Some(warp);
     }
     match parse_headers(obj, what) {
         Ok(headers) => out.headers = headers,
@@ -1498,7 +1626,8 @@ pub(crate) fn parse_openvpn_server(
                     .contains(&key.as_str())
                     {
                         problems.push(format!("{what} endpoint: push: unknown field: {key}"));
-                    } else if !["routes", "dns"].contains(&key.as_str())
+                    } else if !["routes", "dns", "dns_servers", "search_domains"]
+                        .contains(&key.as_str())
                         && push.get(key).is_some_and(|v| {
                             !v.is_null()
                                 && v != &Value::Bool(false)
@@ -1510,6 +1639,38 @@ pub(crate) fn parse_openvpn_server(
                 }
                 out.push_routes = get_str_list(push, "routes");
                 out.push_dns = get_str_list(push, "dns");
+                out.push_search_domains = get_str_list(push, "search_domains");
+                if let Some(servers) = push.get("dns_servers").and_then(Value::as_array) {
+                    for server in servers {
+                        if let Some(server) = server.as_object() {
+                            check_keys(
+                                server,
+                                &[
+                                    "priority",
+                                    "addresses",
+                                    "resolve_domains",
+                                    "dnssec",
+                                    "transport",
+                                    "sni",
+                                ],
+                                "openvpn-server.push.dns_servers",
+                            )?;
+                            let entry = OpenVpnPushDnsServer {
+                                priority: server
+                                    .get("priority")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                                addresses: get_str_list(server, "addresses"),
+                                resolve_domains: get_str_list(server, "resolve_domains"),
+                                dnssec: get_str(server, "dnssec").unwrap_or_default(),
+                                transport: get_str(server, "transport").unwrap_or_default(),
+                                sni: get_str(server, "sni").unwrap_or_default(),
+                            };
+                            out.push_dns.extend(entry.addresses.iter().cloned());
+                            out.push_dns_servers.push(entry);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1603,12 +1764,6 @@ pub(crate) fn parse_openconnect(
         what,
         &allowed,
         &[
-            "token",
-            "mobile",
-            "csd",
-            "hip",
-            "tncc",
-            "fortinet_host_check",
             "dtls_local_port",
             "compression_mode",
             "http_keepalive_disabled",
@@ -1621,7 +1776,6 @@ pub(crate) fn parse_openconnect(
             "trojan_interval",
             "queue_length",
             "allow_insecure_crypto",
-            "form_entries",
         ],
     );
     let mut out = OpenConnectOptions {
@@ -1719,6 +1873,124 @@ pub(crate) fn parse_openconnect(
                     get_str(tls, "client_certificate_path").unwrap_or_default();
                 out.tls_client_key = get_str_list(tls, "client_key");
                 out.tls_client_key_path = get_str(tls, "client_key_path").unwrap_or_default();
+            }
+        }
+    }
+    // Nested token/mobile/csd/hip/tncc/fortinet/form_entries
+    // (option/openconnect.go).
+    if let Some(token) = obj.get("token").and_then(Value::as_object) {
+        check_keys(
+            token,
+            &[
+                "mode",
+                "secret",
+                "secret_path",
+                "pin",
+                "password",
+                "device_id",
+                "counter",
+            ],
+            "openconnect.token",
+        )?;
+        out.token_mode = get_str(token, "mode").unwrap_or_default();
+        if !matches!(
+            out.token_mode.as_str(),
+            "" | "totp" | "hotp" | "stoken" | "oidc"
+        ) {
+            problems.push(format!(
+                "openconnect token: unknown mode: {}",
+                out.token_mode
+            ));
+        }
+        out.token_secret = get_str(token, "secret").unwrap_or_default();
+        out.token_secret_path = get_str(token, "secret_path").unwrap_or_default();
+        out.token_pin = get_str(token, "pin").unwrap_or_default();
+        out.token_password = get_str(token, "password").unwrap_or_default();
+        out.token_device_id = get_str(token, "device_id").unwrap_or_default();
+        out.token_counter = token.get("counter").and_then(Value::as_u64).unwrap_or(0);
+    }
+    if let Some(mobile) = obj.get("mobile").and_then(Value::as_object) {
+        check_keys(
+            mobile,
+            &["platform_version", "device_type", "device_unique_id"],
+            "openconnect.mobile",
+        )?;
+        out.mobile_platform_version = get_str(mobile, "platform_version").unwrap_or_default();
+        out.mobile_device_type = get_str(mobile, "device_type").unwrap_or_default();
+        out.mobile_device_unique_id = get_str(mobile, "device_unique_id").unwrap_or_default();
+    }
+    if let Some(csd) = obj.get("csd").and_then(Value::as_object) {
+        check_keys(csd, &["wrapper_path"], "openconnect.csd")?;
+        out.csd_wrapper_path = get_str(csd, "wrapper_path").unwrap_or_default();
+    }
+    if let Some(hip) = obj.get("hip").and_then(Value::as_object) {
+        check_keys(hip, &["wrapper_path"], "openconnect.hip")?;
+        out.hip_wrapper_path = get_str(hip, "wrapper_path").unwrap_or_default();
+    }
+    if let Some(tncc) = obj.get("tncc").and_then(Value::as_object) {
+        check_keys(
+            tncc,
+            &[
+                "wrapper_path",
+                "device_id",
+                "user_agent",
+                "machine_identification_enabled",
+                "certificate_authority_path",
+                "client_certificate",
+                "client_certificate_path",
+                "client_key",
+                "client_key_path",
+                "client_key_password",
+                "mca_certificate",
+                "mca_certificate_path",
+                "mca_key",
+                "mca_key_path",
+                "mca_key_password",
+                "certificates",
+            ],
+            "openconnect.tncc",
+        )?;
+        out.tncc_wrapper_path = get_str(tncc, "wrapper_path").unwrap_or_default();
+        out.tncc_device_id = get_str(tncc, "device_id").unwrap_or_default();
+        out.tncc_user_agent = get_str(tncc, "user_agent").unwrap_or_default();
+        out.tncc_machine_identification_enabled = get_bool(tncc, "machine_identification_enabled");
+        if let Some(certs) = tncc.get("certificates").and_then(Value::as_array) {
+            for cert in certs {
+                if let Some(cert) = cert.as_object() {
+                    out.tncc_certificates.push(
+                        get_str(cert, "certificate_path")
+                            .or_else(|| get_str(cert, "certificate"))
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(host_check) = obj.get("fortinet_host_check").and_then(Value::as_object) {
+        check_keys(
+            host_check,
+            &["hostcheck", "check_virtual_desktop"],
+            "openconnect.fortinet_host_check",
+        )?;
+        out.fortinet_hostcheck = get_str(host_check, "hostcheck").unwrap_or_default();
+        out.fortinet_check_virtual_desktop =
+            get_str(host_check, "check_virtual_desktop").unwrap_or_default();
+    }
+    if let Some(entries) = obj.get("form_entries").and_then(Value::as_array) {
+        for entry in entries {
+            if let Some(entry) = entry.as_object() {
+                check_keys(
+                    entry,
+                    &["form_id", "submission_key", "name", "value", "promote"],
+                    "openconnect.form_entries",
+                )?;
+                out.form_entries.push(OpenConnectFormEntry {
+                    form_id: get_str(entry, "form_id").unwrap_or_default(),
+                    submission_key: get_str(entry, "submission_key").unwrap_or_default(),
+                    name: get_str(entry, "name").unwrap_or_default(),
+                    value: get_str(entry, "value").unwrap_or_default(),
+                    promote: get_bool(entry, "promote"),
+                });
             }
         }
     }
@@ -1943,6 +2215,7 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         "system_interface",
         "system_interface_name",
         "system_interface_mtu",
+        "system_interface_gso",
         "udp_timeout",
         "ssh_server",
         "taildrop_directory",
@@ -1976,6 +2249,27 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0);
     out.udp_timeout = vpn_duration(obj, &mut problems, what, "udp_timeout");
+    out.system_interface_gso = obj.get("system_interface_gso").and_then(Value::as_bool);
+    match obj.get("ssh_server") {
+        Some(Value::Bool(enabled)) => out.ssh_server_enabled = *enabled,
+        Some(Value::Object(ssh)) => {
+            check_keys(
+                ssh,
+                &[
+                    "enabled",
+                    "disable_pty",
+                    "disable_sftp",
+                    "disable_forwarding",
+                ],
+                "tailscale.ssh_server",
+            )?;
+            out.ssh_server_enabled = get_bool(ssh, "enabled");
+            out.ssh_disable_pty = get_bool(ssh, "disable_pty");
+            out.ssh_disable_sftp = get_bool(ssh, "disable_sftp");
+            out.ssh_disable_forwarding = get_bool(ssh, "disable_forwarding");
+        }
+        _ => {}
+    }
     out.domain_resolver = match opt_resolver(obj) {
         Ok(r) => r,
         Err(e) => {

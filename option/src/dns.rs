@@ -79,6 +79,14 @@ pub enum DnsServerKind {
     Endpoint {
         type_name: String,
         endpoint: Option<String>,
+        accept_default_resolvers: bool,
+        accept_search_domain: bool,
+    },
+    /// systemd-resolved service (option/resolved.go
+    /// ResolvedDNSServerOptions).
+    Resolved {
+        service: String,
+        accept_default_resolvers: bool,
     },
     Hosts {
         path: Vec<String>,
@@ -643,12 +651,31 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
         "tailscale" | "ikev2" | "openconnect" | "openvpn" => {
             check_keys(
                 obj,
-                &["type", "tag", "endpoint", "detour", "domain_resolver"],
+                &[
+                    "type",
+                    "tag",
+                    "endpoint",
+                    "accept_default_resolvers",
+                    "accept_search_domain",
+                ],
                 "endpoint dns server",
             )?;
             DnsServerKind::Endpoint {
                 type_name: ty.clone(),
                 endpoint: get_str(obj, "endpoint").filter(|s| !s.is_empty()),
+                accept_default_resolvers: get_bool(obj, "accept_default_resolvers"),
+                accept_search_domain: get_bool(obj, "accept_search_domain"),
+            }
+        }
+        "resolved" => {
+            check_keys(
+                obj,
+                &["type", "tag", "service", "accept_default_resolvers"],
+                "resolved dns server",
+            )?;
+            DnsServerKind::Resolved {
+                service: get_str(obj, "service").unwrap_or_default(),
+                accept_default_resolvers: get_bool(obj, "accept_default_resolvers"),
             }
         }
         "hosts" => {

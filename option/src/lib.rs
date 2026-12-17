@@ -1701,6 +1701,75 @@ pub(crate) fn parse_xhttp(
     })
 }
 
+/// Hysteria2Realm (option/hysteria2.go): NAT-traversal
+/// rendezvous via realm server + STUN. Parsed/stored; runtime
+/// registration/discovery errors explicitly (protocol is in
+/// sing-quic, not in the reference option source).
+#[derive(Debug, Clone, Default)]
+pub struct Hy2Realm {
+    pub server_url: String,
+    pub token: String,
+    pub realm_id: String,
+    pub stun_servers: Vec<String>,
+    pub ip_version: i64,
+    pub port_mapping_enabled: bool,
+    pub port_mapping_timeout: Option<String>,
+    pub port_mapping_lifetime: Option<String>,
+    pub stun_domain_resolver: Option<DomainResolver>,
+}
+
+pub(crate) fn parse_hy2_realm(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<Option<Hy2Realm>, ConfigError> {
+    let Some(realm) = obj.get("realm") else {
+        return Ok(None);
+    };
+    if realm.is_null() {
+        return Ok(None);
+    }
+    let realm = obj_of(realm, &format!("{what}.realm"))?;
+    check_keys(
+        realm,
+        &[
+            "server_url",
+            "token",
+            "realm_id",
+            "stun_servers",
+            "ip_version",
+            "port_mapping",
+            "http_client",
+            "stun_domain_resolver",
+        ],
+        &format!("{what}.realm"),
+    )?;
+    let mut out = Hy2Realm {
+        server_url: get_str(realm, "server_url").unwrap_or_default(),
+        token: get_str(realm, "token").unwrap_or_default(),
+        realm_id: get_str(realm, "realm_id").unwrap_or_default(),
+        stun_servers: get_str_list(realm, "stun_servers"),
+        ip_version: realm.get("ip_version").and_then(Value::as_i64).unwrap_or(0),
+        ..Default::default()
+    };
+    if let Some(mapping) = realm.get("port_mapping").and_then(Value::as_object) {
+        check_keys(
+            mapping,
+            &["enabled", "timeout", "lifetime"],
+            &format!("{what}.realm.port_mapping"),
+        )?;
+        out.port_mapping_enabled = get_bool(mapping, "enabled");
+        out.port_mapping_timeout = get_str(mapping, "timeout");
+        out.port_mapping_lifetime = get_str(mapping, "lifetime");
+    }
+    if let Some(resolver) = realm.get("stun_domain_resolver") {
+        let wrapper: Map<String, Value> = [("domain_resolver".to_string(), resolver.clone())]
+            .into_iter()
+            .collect();
+        out.stun_domain_resolver = opt_resolver(&wrapper)?;
+    }
+    Ok(Some(out))
+}
+
 /// OutboundMultiplexOptions (option/multiplex.go).
 pub(crate) fn parse_multiplex(
     obj: &Map<String, Value>,

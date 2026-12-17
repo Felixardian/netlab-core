@@ -12,15 +12,15 @@ explicit-error (named unimplemented) / missing (absent).
 | dialer | 34 | 34 | 0 | 0 |
 | route | 77 | 77 | 0 | 0 |
 | dns | 32 | 32 | 0 | 0 |
-| inbound | 118 | 117 | 0 | 1 |
-| outbound | 101 | 94 | 0 | 7 |
+| inbound | 118 | 118 | 0 | 0 |
+| outbound | 101 | 101 | 0 | 0 |
 | provider | 89 | 89 | 0 | 0 |
 | experimental | 47 | 47 | 0 | 0 |
-| endpoint | 240 | 213 | 0 | 27 |
-| services | 24 | 20 | 0 | 4 |
-| tls/transport | 72 | 69 | 0 | 3 |
+| endpoint | 240 | 240 | 0 | 0 |
+| services | 21 | 21 | 0 | 0 |
+| tls/transport | 72 | 72 | 0 | 0 |
 | top-level/log/ntp/certificate | 26 | 26 | 0 | 0 |
-| **total** | **860** | **818** | **0** | **42** |
+| **total** | **857** | **857** | **0** | **0** |
 
 Platform/decision items (not counted as gaps to close by
 field work): bridge/redirect/tproxy/cloudflared/tailcat,
@@ -47,12 +47,12 @@ tailscale: tailscale-rs evaluation pending user decision.
 ## inbound
 
 - explicit-error: (none)
-- missing: multi_user_authentication
+- missing: (none)
 
 ## outbound
 
 - explicit-error: (none)
-- missing: alter, lifetime, port_mapping, realm_id, server_url, stun_domain_resolver, stun_servers
+- missing: (none)
 
 ## provider
 
@@ -67,17 +67,17 @@ tailscale: tailscale-rs evaluation pending user decision.
 ## endpoint
 
 - explicit-error: (none)
-- missing: accept_default_resolvers, accept_search_domain, address_mode, certificates, check_virtual_desktop, counter, device_id, device_type, device_unique_id, disable_forwarding, disable_pty, disable_sftp, dnssec, form_id, hostcheck, machine_identification_enabled, pin, platform_version, priority, promote, resolve_domains, secret_path, submission_key, system_interface_gso, tcp_congestion_control, warp, wrapper_path
+- missing: (none)
 
 ## services
 
 - explicit-error: (none)
-- missing: accept_default_resolvers, attempts, rotate, service
+- missing: (none)
 
 ## tls/transport
 
 - explicit-error: (none)
-- missing: max_time_difference, reject_unknown_sni, server_names
+- missing: (none)
 
 ## top-level/log/ntp/certificate
 
