@@ -12,13 +12,14 @@
 //! encapsulation (non-ESP marker + NAT keepalive), DPD
 //! (INFORMATIONAL), Delete, anti-replay window, retransmission.
 //! Suite: ENCR_AES_GCM_16-256 + PRF_HMAC_SHA2_256, DH groups
-//! 31 (Curve25519) and 19 (P-256). `ike_proposals` /
+//! 31 (Curve25519), 19 (P-256), 14/15 (MODP-2048/3072,
+//! RFC 3526). `ike_proposals` /
 //! `esp_proposals` strongSwan strings are parsed; algorithms
 //! outside the subset error explicitly.
 //!
 //! Deviations: certificate/EAP authentication, post-quantum
 //! (ADDKE), IKE fragmentation, MOBIKE, transport mode, AH, ESN,
-//! CBC+HMAC suites and DH group 14 (MODP) are unimplemented and
+//! CBC+HMAC suites are unimplemented and
 //! error explicitly; Child/IKE rekey is not initiated (sessions
 //! run until DPD/delete; lifetimes are not enforced); ESP is
 //! always UDP-encapsulated (no raw IP proto 50).
@@ -69,6 +70,21 @@ const NOTIFY_NO_PROPOSAL: u16 = 14;
 
 const DH_CURVE25519: u16 = 31;
 const DH_P256: u16 = 19;
+const DH_MODP2048: u16 = 14;
+const DH_MODP3072: u16 = 15;
+
+// RFC 3526 MODP primes (generator 2).
+const MODP2048_PRIME: &str = "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aacaa68ffffffffffffffff";
+const MODP3072_PRIME: &str = "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a93ad2caffffffffffffffff";
+
+fn modp_prime(group: u16) -> Option<num_bigint::BigUint> {
+    let hex = match group {
+        DH_MODP2048 => MODP2048_PRIME,
+        DH_MODP3072 => MODP3072_PRIME,
+        _ => return None,
+    };
+    num_bigint::BigUint::parse_bytes(hex.as_bytes(), 16)
+}
 
 fn random_bytes(count: usize) -> Vec<u8> {
     let mut buf = vec![0u8; count];
@@ -136,6 +152,10 @@ struct DhKeypair {
 enum DhSecret {
     X25519(x25519_dalek::StaticSecret),
     P256(p256::SecretKey),
+    Modp {
+        group: u16,
+        exponent: num_bigint::BigUint,
+    },
 }
 
 fn dh_generate(group: u16) -> Result<DhKeypair, CoreError> {
@@ -158,6 +178,27 @@ fn dh_generate(group: u16) -> Result<DhKeypair, CoreError> {
             Ok(DhKeypair {
                 public,
                 secret: DhSecret::P256(secret),
+            })
+        }
+        DH_MODP2048 | DH_MODP3072 => {
+            let prime = modp_prime(group).unwrap();
+            let size = (prime.bits() as usize).div_ceil(8);
+            // 256-bit private exponent (RFC 7296 §2.4: at
+            // least half the key strength; 256 bits exceeds
+            // the ~112/128-bit MODP security level).
+            let mut exponent_bytes = random_bytes(32);
+            exponent_bytes[0] |= 0x80;
+            let exponent = num_bigint::BigUint::from_bytes_be(&exponent_bytes);
+            let public = num_bigint::BigUint::from(2u32).modpow(&exponent, &prime);
+            let mut public_bytes = public.to_bytes_be();
+            if public_bytes.len() < size {
+                let mut padded = vec![0u8; size - public_bytes.len()];
+                padded.append(&mut public_bytes);
+                public_bytes = padded;
+            }
+            Ok(DhKeypair {
+                public: public_bytes,
+                secret: DhSecret::Modp { group, exponent },
             })
         }
         other => Err(msg(format!("ikev2: DH group {other} unimplemented"))),
@@ -189,6 +230,25 @@ fn dh_shared(keypair: &DhKeypair, peer_public: &[u8]) -> Result<Vec<u8>, CoreErr
             // x coordinate only (32 bytes for P-256), unlike the
             // x||y form used for the KE public value.
             Ok(shared.raw_secret_bytes().as_slice().to_vec())
+        }
+        DhSecret::Modp { group, exponent } => {
+            let prime = modp_prime(*group).unwrap();
+            let size = (prime.bits() as usize).div_ceil(8);
+            if peer_public.len() != size {
+                return Err(msg("ikev2: invalid MODP public key length"));
+            }
+            let peer = num_bigint::BigUint::from_bytes_be(peer_public);
+            if peer < num_bigint::BigUint::from(2u32) || peer >= &prime - 1u32 {
+                return Err(msg("ikev2: MODP public key out of range"));
+            }
+            let shared = peer.modpow(exponent, &prime);
+            let mut shared_bytes = shared.to_bytes_be();
+            if shared_bytes.len() < size {
+                let mut padded = vec![0u8; size - shared_bytes.len()];
+                padded.append(&mut shared_bytes);
+                shared_bytes = padded;
+            }
+            Ok(shared_bytes)
         }
     }
 }
@@ -440,7 +500,7 @@ fn parse_sa(body: &[u8]) -> Result<Vec<Proposal>, CoreError> {
                     }
                 }
                 4 => {
-                    if t_id == DH_CURVE25519 || t_id == DH_P256 {
+                    if matches!(t_id, DH_CURVE25519 | DH_P256 | DH_MODP2048 | DH_MODP3072) {
                         if dh_group.is_none() {
                             dh_group = Some(t_id);
                         }
@@ -475,8 +535,8 @@ fn check_proposal_strings(values: &[String], what: &str) -> Result<(), CoreError
     for value in values {
         for token in value.split('-') {
             match token.to_ascii_lowercase().as_str() {
-                "aes256gcm16" | "prfsha256" | "sha256" | "curve25519" | "ecp256" | "none"
-                | "default" => {}
+                "aes256gcm16" | "prfsha256" | "sha256" | "curve25519" | "ecp256" | "modp2048"
+                | "modp3072" | "none" | "default" => {}
                 other => problems.push(format!("{what} algorithm {other}")),
             }
         }
@@ -485,7 +545,7 @@ fn check_proposal_strings(values: &[String], what: &str) -> Result<(), CoreError
         Ok(())
     } else {
         Err(msg(format!(
-            "ikev2: unimplemented {} (subset: aes256gcm16-prfsha256-curve25519/ecp256)",
+            "ikev2: unimplemented {} (subset: aes256gcm16-prfsha256-curve25519/ecp256/modp2048/modp3072)",
             problems.join(", ")
         )))
     }
@@ -1962,7 +2022,7 @@ mod tests {
 
     #[test]
     fn dh_shared_secret_agrees() {
-        for group in [DH_CURVE25519, DH_P256] {
+        for group in [DH_CURVE25519, DH_P256, DH_MODP2048, DH_MODP3072] {
             let a = dh_generate(group).unwrap();
             let b = dh_generate(group).unwrap();
             assert_eq!(

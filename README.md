@@ -149,7 +149,7 @@ trojan/anytls/naive/snell/hysteria/hysteria2/tuic/cns/direct.
 | masque-client / masque-server | done | CONNECT-IP over H3/H2/H1 (versions 3/2/1) |
 | openvpn-client / openvpn-server | done | static_key + TLS, tls-auth/tls-crypt/tls-crypt-v2; renegotiation/compression error |
 | openconnect | done | CSTP subset; DTLS not ported, token/CSD/HIP/SAML error |
-| ikev2-client / ikev2-server | done | PSK, AES-GCM-256, Curve25519/P-256 DH; cert/EAP/MOBIKE/fragmentation error |
+| ikev2-client / ikev2-server | done | PSK, AES-GCM-256, Curve25519/P-256/MODP2048/3072 DH; cert/EAP/MOBIKE/fragmentation error |
 | tailscale | decision | modeled; startup error (official embeds Go tsnet, no Rust equivalent) |
 
 ### Services

@@ -5087,6 +5087,7 @@ dependencies = [
  "h2",
  "http",
  "md-5",
+ "num-bigint 0.4.8",
  "p256 0.13.2",
  "quinn",
  "rcgen",
