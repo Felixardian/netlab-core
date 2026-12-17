@@ -713,6 +713,32 @@ impl Engine {
         etag: &str,
         client: &HttpClient,
     ) -> Result<HttpResponse, CoreError> {
+        self.http_request("GET", url, user_agent, etag, client, None)
+            .await
+    }
+
+    /// HTTP/1.1 POST JSON (derp verify_client_url admission
+    /// controller); no redirect following for non-GET.
+    pub(crate) async fn http_post_json(
+        self: &Arc<Self>,
+        url: &str,
+        client: &HttpClient,
+        body: &[u8],
+    ) -> Result<HttpResponse, CoreError> {
+        self.http_request("POST", url, None, "", client, Some(body))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn http_request(
+        self: &Arc<Self>,
+        method: &str,
+        url: &str,
+        user_agent: Option<&str>,
+        etag: &str,
+        client: &HttpClient,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, CoreError> {
         let mut current = url.to_string();
         for _ in 0..=10 {
             let (scheme, rest) = current
@@ -802,7 +828,7 @@ impl Engine {
                     format!("{host}:{port}")
                 }
             });
-            let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host_header}\r\n");
+            let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\n");
             // Client User-Agent wins over the provider user_agent
             // (http_client_provider_test.go default mode).
             let ua = header("user-agent")
@@ -833,10 +859,17 @@ impl Engine {
             if !etag.is_empty() {
                 request.push_str(&format!("If-None-Match: {etag}\r\n"));
             }
+            if let Some(body) = body {
+                request.push_str("Content-Type: application/json\r\n");
+                request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
             request.push_str("\r\n");
             stream.write_all(request.as_bytes()).await?;
+            if let Some(body) = body {
+                stream.write_all(body).await?;
+            }
             let response = read_http_response(&mut stream).await?;
-            if [301, 302, 303, 307, 308].contains(&response.status) {
+            if method == "GET" && [301, 302, 303, 307, 308].contains(&response.status) {
                 if let Some(location) = &response.location {
                     current = resolve_redirect(&current, location);
                     continue;

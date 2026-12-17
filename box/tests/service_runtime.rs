@@ -606,6 +606,85 @@ async fn derp_relay_between_clients() {
 }
 
 #[tokio::test]
+async fn derp_verify_client_url_admission() {
+    // Admission controller: allow only the first client's key.
+    let admission = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admission_addr = admission.local_addr().unwrap();
+    let allowed_key = {
+        let public =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([11u8; 32])).to_bytes();
+        format!(
+            "nodekey:{}",
+            public
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    };
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = admission.accept().await {
+            let allowed_key = allowed_key.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&chunk[..n]);
+                            if raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() > 100 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                assert!(text.starts_with("POST /admit "), "{text}");
+                let allow = text.contains(&allowed_key);
+                let body = format!("{{\"Allow\":{allow}}}");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let dir = temp_dir("derp-verify");
+    let config_path = dir.join("derp.json");
+    let config = format!(
+        r#"{{
+          "log": {{"disabled": true}},
+          "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "services": [
+            {{"type": "derp", "tag": "derp", "listen": "127.0.0.1", "listen_port": 0,
+              "config_path": {path:?}, "tls": {tls},
+              "verify_client_url": [{{"url": "http://{admission_addr}/admit"}}]}}
+          ]
+        }}"#,
+        path = config_path.to_string_lossy(),
+        tls = tls_inbound_json()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    let addr = engine.service_addr("derp").unwrap();
+    // Allowed client completes handshake.
+    let _alice = DerpMockClient::connect(addr, [11u8; 32]).await;
+    // Denied client: server closes before ServerInfo; the mock
+    // connect panics on EOF, so run it in a task and expect Err.
+    let denied = tokio::spawn(async move {
+        DerpMockClient::connect(addr, [22u8; 32]).await;
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(30), denied)
+            .await
+            .expect("denied connect hung")
+            .is_err(),
+        "denied client must not complete derp handshake"
+    );
+}
+
+#[tokio::test]
 async fn derp_requires_tls_and_config_path() {
     for (service, needle) in [
         (

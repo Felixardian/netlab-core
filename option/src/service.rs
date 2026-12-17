@@ -482,6 +482,14 @@ const LISTEN_KEYS: &[&str] = &[
 /// One `services[]` entry with typed fields per type. Runtimes
 /// live in engine::service_runtime; fields whose runtime subset
 /// cannot honor them fail startup listing all of them.
+/// option/tailscale.go DERPVerifyClientURLOptions: url +
+/// embedded HTTPClientOptions (http_client field).
+#[derive(Debug, Clone)]
+pub struct DerpVerifyClientUrl {
+    pub url: String,
+    pub http_client: Option<HttpClientRef>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Service {
     pub service_type: String,
@@ -504,7 +512,7 @@ pub struct Service {
     /// derp (`option/tailscale.go` DERPServiceOptions).
     pub config_path: Option<String>,
     pub verify_client_endpoint: Vec<String>,
-    pub verify_client_url: Vec<String>,
+    pub verify_client_url: Vec<DerpVerifyClientUrl>,
     pub verify_client_inbound: Vec<String>,
     pub verify_client_key: Vec<String>,
     pub home: Option<String>,
@@ -746,25 +754,36 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             service.verify_client_endpoint = get_str_list(obj, "verify_client_endpoint");
             service.verify_client_inbound = get_str_list(obj, "verify_client_inbound");
             service.verify_client_key = get_str_list(obj, "verify_client_key");
-            // verify_client_url entries are objects with url +
-            // http client options (option/tailscale.go); only the
-            // URL is modeled, client options error at startup.
+            // verify_client_url entries: string URL or object
+            // {url, http_client} (option/tailscale.go
+            // DERPVerifyClientURLOptions).
             for entry in match obj.get("verify_client_url") {
                 Some(Value::Array(a)) => a.clone(),
                 Some(v) => vec![v.clone()],
                 None => Vec::new(),
             } {
                 match &entry {
-                    Value::String(url) => service.verify_client_url.push(url.clone()),
+                    Value::String(url) => service.verify_client_url.push(DerpVerifyClientUrl {
+                        url: url.clone(),
+                        http_client: None,
+                    }),
                     Value::Object(o) => {
-                        let url = get_str(o, "url").unwrap_or_default();
-                        if o.len() > 1 {
-                            service
-                                .verify_client_url
-                                .push(format!("{url}\u{1}http_client"));
-                        } else {
-                            service.verify_client_url.push(url);
-                        }
+                        check_keys(
+                            o,
+                            &["url", "http_client"],
+                            "services[derp].verify_client_url",
+                        )?;
+                        let http_client = match o.get("http_client") {
+                            Some(v) => parse_http_client_ref(
+                                v,
+                                "services[derp].verify_client_url http_client",
+                            )?,
+                            None => None,
+                        };
+                        service.verify_client_url.push(DerpVerifyClientUrl {
+                            url: get_str(o, "url").unwrap_or_default(),
+                            http_client,
+                        });
                     }
                     _ => return Err(invalid("services[derp]: invalid verify_client_url")),
                 }

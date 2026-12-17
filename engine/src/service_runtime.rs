@@ -18,8 +18,9 @@
 //!   NotePreferred/WatchConns/ClosePeer/ForwardPacket with
 //!   mesh key), probe/bootstrap-dns/home/robots/generate_204,
 //!   STUN binding responder. Mesh dial-out (`mesh_with`) and
-//!   verify_client_endpoint/inbound/url are not ported and
-//!   fail startup listing them; verify_client_key is enforced.
+//!   verify_client_endpoint/inbound require tailscale/tailcat
+//!   and fail startup listing them; verify_client_key and
+//!   verify_client_url (admission POST) are enforced.
 //! - hysteria-realm (`protocol/hysteria2/realm_server.go`):
 //!   full HTTP API incl. SSE events and punch connect flow.
 //!   Served over HTTP/1.1 (official uses h2 when TLS is on).
@@ -1533,6 +1534,7 @@ struct DerpState {
     clients: Mutex<HashMap<[u8; 32], Arc<DerpClient>>>,
     watchers: Mutex<Vec<tokio::sync::mpsc::Sender<Vec<u8>>>>,
     verify_keys: Vec<[u8; 32]>,
+    verify_urls: Vec<(String, option::HttpClient)>,
     mesh_key: Option<String>,
     home: Option<String>,
 }
@@ -1686,6 +1688,7 @@ async fn derp_serve_client(
     mut stream: BoxStream,
     state: Arc<DerpState>,
     mut buffered: Vec<u8>,
+    source: SocketAddr,
 ) {
     // FrameServerKey: magic + server public key.
     let mut payload = DERP_MAGIC.to_vec();
@@ -1719,6 +1722,55 @@ async fn derp_serve_client(
     if !mesh && !state.verify_keys.is_empty() && !state.verify_keys.contains(&client_public) {
         engine.log(LogLevel::Warn, "derp: client key not in verify_client_key");
         return;
+    }
+    // Admission controller (derpserver verifyClient): POST
+    // {NodePublic, Source} to each verify_client_url, 5s
+    // timeout, expect 200 {Allow:true}. Mesh peers skip.
+    if !mesh {
+        for (url, client) in &state.verify_urls {
+            let body = serde_json::json!({
+                "NodePublic": format!("nodekey:{}", hex_encode(&client_public)),
+                "Source": source.ip().to_string(),
+            });
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                engine.http_post_json(url, client, body.to_string().as_bytes()),
+            )
+            .await;
+            let allowed = match response {
+                Ok(Ok(response)) if response.status == 200 => {
+                    serde_json::from_slice::<serde_json::Value>(
+                        &response.body[..response.body.len().min(4096)],
+                    )
+                    .map(|v| v["Allow"].as_bool().unwrap_or(false))
+                    .unwrap_or(false)
+                }
+                Ok(Ok(response)) => {
+                    engine.log(
+                        LogLevel::Warn,
+                        format!("derp: admission controller: {}", response.status),
+                    );
+                    false
+                }
+                Ok(Err(e)) => {
+                    engine.log(
+                        LogLevel::Warn,
+                        format!("derp: admission controller unreachable: {e}"),
+                    );
+                    false
+                }
+                Err(_) => {
+                    engine.log(
+                        LogLevel::Warn,
+                        "derp: admission controller timeout".to_string(),
+                    );
+                    false
+                }
+            };
+            if !allowed {
+                return;
+            }
+        }
     }
     // FrameServerInfo: nonce + naclbox(JSON ServerInfo).
     let server_info = serde_json::json!({ "version": DERP_PROTOCOL_VERSION });
@@ -1860,7 +1912,12 @@ async fn derp_serve_client(
     }
 }
 
-async fn handle_derp_http(engine: Arc<Engine>, mut stream: BoxStream, state: Arc<DerpState>) {
+async fn handle_derp_http(
+    engine: Arc<Engine>,
+    mut stream: BoxStream,
+    state: Arc<DerpState>,
+    source: SocketAddr,
+) {
     let Some((request, rest)) = read_http_request(&mut stream, 64 * 1024).await else {
         return;
     };
@@ -1977,7 +2034,7 @@ async fn handle_derp_http(engine: Arc<Engine>, mut stream: BoxStream, state: Arc
                 }
                 let _ = stream.flush().await;
             }
-            derp_serve_client(engine, stream, state, rest).await;
+            derp_serve_client(engine, stream, state, rest, source).await;
         }
         _ => {
             write_http_response(&mut stream, 404, "text/plain", b"404 page not found\n", &[]).await;
@@ -2073,12 +2130,20 @@ async fn start_derp(engine: &Arc<Engine>, service: &option::Service) -> Result<(
             .ok_or_else(|| msg(format!("invalid verify_client_key: {key}")))?;
         verify_keys.push(bytes.try_into().unwrap());
     }
+    let mut verify_urls = Vec::new();
+    for (index, verify) in service.verify_client_url.iter().enumerate() {
+        let client = engine
+            .resolve_http_client(&verify.http_client, None)
+            .map_err(|e| msg(format!("verify_client_url[{index}]: {e}")))?;
+        verify_urls.push((verify.url.clone(), client));
+    }
     let state = Arc::new(DerpState {
         private_key,
         public_key,
         clients: Mutex::new(HashMap::new()),
         watchers: Mutex::new(Vec::new()),
         verify_keys,
+        verify_urls,
         mesh_key,
         home: service.home.clone(),
     });
@@ -2104,10 +2169,10 @@ async fn start_derp(engine: &Arc<Engine>, service: &option::Service) -> Result<(
         engine,
         service,
         &["h2", "http/1.1"],
-        move |engine, stream, _| {
+        move |engine, stream, source| {
             let state = state.clone();
             async move {
-                handle_derp_http(engine, stream, state).await;
+                handle_derp_http(engine, stream, state, source).await;
             }
         },
     )
@@ -3424,9 +3489,6 @@ pub(crate) fn service_unimplemented(service: &option::Service) -> Vec<String> {
             }
             if !service.verify_client_inbound.is_empty() {
                 bad.push(format!("{label} verify_client_inbound unimplemented"));
-            }
-            if !service.verify_client_url.is_empty() {
-                bad.push(format!("{label} verify_client_url unimplemented"));
             }
         }
         "usbip-client" => {

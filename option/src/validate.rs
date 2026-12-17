@@ -388,6 +388,18 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             }
         }
     }
+    for service in &options.services {
+        for (index, verify) in service.verify_client_url.iter().enumerate() {
+            check_http_client_ref(
+                &verify.http_client,
+                &format!(
+                    "service {}[{}] verify_client_url[{index}] http_client",
+                    service.service_type, service.tag
+                ),
+                problems,
+            );
+        }
+    }
     for server in &options.dns.servers {
         match &server.kind {
             DnsServerKind::Group { servers } => {
