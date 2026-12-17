@@ -6,86 +6,98 @@ on:
 env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: always
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+# Structure borrowed in principle from clash-rs CI (reusable
+# rust-build workflow): a fast prepare/fmt job, sccache as
+# RUSTC_WRAPPER with a per-run cache key so the cache always
+# saves, mold linker, parallel jobs instead of one serial job.
 jobs:
-  test:
+  fmt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+  clippy:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-      - uses: actions/cache@v4
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            /home/runner/.cargo/registry
-            /home/runner/.cargo/git
-            /home/runner/work/sing-box-rust/sing-box-rust/target
-          key: cargo-ubuntu-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-ubuntu-
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -j2 -- -D warnings
-      - run: cargo test --workspace -j2
-      - name: Real UDP DNS test
-        env:
-          SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test dns -- --ignored udp_dns_real_loopback
-      - name: Real UDP QUIC (hysteria2/tuic) test
-        env:
-          SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test protocol4 -- --ignored
-      - name: Real UDP data plane (socks5 associate + tun NAT) test
-        env:
-          SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test udp -- --ignored
-      - name: Real UDP relay (vmess/trojan/anytls) test
-        env:
-          SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test protocol5 -- --ignored
-      - name: Real UDP wireguard endpoint test
-        env:
-          SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test wireguard -- --ignored
-      - name: Real UDP NTP sync test
-        env:
-          SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test services -- --ignored ntp_sync_real_udp
-      - name: Real UDP quic transport test
-        env:
-          SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test protocol6 -- --ignored
-      - name: Real UDP server inbound (hy2/tuic/naive-h3) + DoQ/DoH3 test
-        env:
-          SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test inbound -- --ignored
-      - name: Real UDP hysteria v1 / naive quic test
-        env:
-          SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test protocol7 -- --ignored
-      - name: Real UDP tail (tuic UoT / naive h3 UoT / http CONNECT-UDP) test
-        env:
-          SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test protocol8 -- --ignored
-      - name: Real UDP MitM h3/block_quic test
-        env:
-          SINGBOX_RUST_UDP_TESTS: "1"
-        run: cargo test -p sing-box-box --test mitm -- --ignored mitm_h3_and_block_quic_real_chain
-      - name: Real UDP endpoint (masque/openvpn/ikev2/openconnect) test
+          shared-key: clippy
+      - uses: rui314/setup-mold@v1
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: sccache cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/sccache
+          key: sccache-test-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            sccache-test-${{ hashFiles('Cargo.lock') }}-
+            sccache-test-
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: sccache
+      - name: Enable sccache + mold
+        run: |
+          mkdir -p /tmp/sccache
+          echo "SCCACHE_DIR=/tmp/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          sccache --start-server || true
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          cache-targets: false
+      - run: cargo test --workspace
+      - name: Real UDP tests
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: |
+          cargo test -p sing-box-box --test dns -- --ignored udp_dns_real_loopback
+          cargo test -p sing-box-box --test protocol4 -- --ignored
+          cargo test -p sing-box-box --test udp -- --ignored
+          cargo test -p sing-box-box --test protocol5 -- --ignored
+          cargo test -p sing-box-box --test wireguard -- --ignored
+          cargo test -p sing-box-box --test services -- --ignored ntp_sync_real_udp
+          cargo test -p sing-box-box --test protocol6 -- --ignored
+          cargo test -p sing-box-box --test inbound -- --ignored
+          cargo test -p sing-box-box --test protocol7 -- --ignored
+          cargo test -p sing-box-box --test protocol8 -- --ignored
+          cargo test -p sing-box-box --test mitm -- --ignored mitm_h3_and_block_quic_real_chain
           cargo test -p sing-box-box --test endpoint -- --ignored
           cargo test -p sing-box-box --test endpoint openconnect_cstp_real_chain_tcp_and_udp_echo
-      # Runner disk fills with the full test target dir; the JNI
-      # check rebuilds only ffi deps after a clean.
-      - run: cargo clean
+      - run: sccache --show-stats || true
+  jni-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: jni
       - name: JNI layer type-check (host, no NDK)
         env:
           RUSTFLAGS: "--cfg sbffi_jni_check"
-        run: cargo check -p sing-box-ffi -j2
+        run: cargo check -p sing-box-ffi
   android-check:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -97,16 +109,9 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: "ndk;26.3.11579264"
-      - uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            /home/runner/.cargo/registry
-            /home/runner/.cargo/git
-            /home/runner/work/sing-box-rust/sing-box-rust/target
-          key: cargo-android-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-android-
-      # ring's C code needs the NDK clang + bionic sysroot; check
-      # only (no linking), so no cargo-ndk needed.
+          shared-key: android
       - name: cargo check aarch64-linux-android (ffi + JNI)
         run: |
           NDK_BIN="$ANDROID_SDK_ROOT/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin"
