@@ -268,7 +268,7 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
                    "tls": tls_server(cert, key)}
         outbound = {"type": "anytls", "tag": "proxy", **server_addr,
                     "password": PASSWORD, "tls": tls_client()}
-    elif proto.startswith("ss-") or proto.startswith("ss2022-"):
+    elif (proto.startswith("ss-") and proto != "ss-uot") or proto.startswith("ss2022-"):
         method = {
             "ss-aes128": ("aes-128-gcm", PASSWORD),
             "ss-aes256": ("aes-256-gcm", PASSWORD),
@@ -332,15 +332,56 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
                     "username": "u", "password": PASSWORD,
                     "tls": {"enabled": True, "server_name": "local.test",
                             "certificate": cert_lines}}
-    elif proto == "vless-grpc":
+    elif proto in ("vless-grpc", "vmess-grpc", "trojan-grpc"):
         transport = {"type": "grpc", "service_name": "GunService"}
-        inbound = {"type": "vless", "tag": "in", **listen,
-                   "users": [{"name": "u", "uuid": UUID}],
-                   "tls": tls_server(cert, key, ["h2"]),
-                   "transport": transport}
-        outbound = {"type": "vless", "tag": "proxy", **server_addr,
-                    "uuid": UUID, "tls": tls_client(["h2"]),
-                    "transport": transport}
+        if proto == "trojan-grpc":
+            inbound = {"type": "trojan", "tag": "in", **listen,
+                       "users": [{"name": "u", "password": PASSWORD}],
+                       "tls": tls_server(cert, key, ["h2"]),
+                       "transport": transport}
+            outbound = {"type": "trojan", "tag": "proxy", **server_addr,
+                        "password": PASSWORD, "tls": tls_client(["h2"]),
+                        "transport": transport}
+        elif proto == "vmess-grpc":
+            inbound = {"type": "vmess", "tag": "in", **listen,
+                       "users": [{"name": "u", "uuid": UUID, "alterId": 0}],
+                       "tls": tls_server(cert, key, ["h2"]),
+                       "transport": transport}
+            outbound = {"type": "vmess", "tag": "proxy", **server_addr,
+                        "uuid": UUID, "security": "auto", "alter_id": 0,
+                        "tls": tls_client(["h2"]),
+                        "transport": transport}
+        else:
+            inbound = {"type": "vless", "tag": "in", **listen,
+                       "users": [{"name": "u", "uuid": UUID}],
+                       "tls": tls_server(cert, key, ["h2"]),
+                       "transport": transport}
+            outbound = {"type": "vless", "tag": "proxy", **server_addr,
+                        "uuid": UUID, "tls": tls_client(["h2"]),
+                        "transport": transport}
+    elif proto in ("vless-httpupgrade", "vmess-httpupgrade"):
+        transport = {"type": "httpupgrade", "path": "/upgrade"}
+        if proto == "vmess-httpupgrade":
+            inbound = {"type": "vmess", "tag": "in", **listen,
+                       "users": [{"name": "u", "uuid": UUID, "alterId": 0}],
+                       "transport": transport}
+            outbound = {"type": "vmess", "tag": "proxy", **server_addr,
+                        "uuid": UUID, "security": "auto", "alter_id": 0,
+                        "transport": transport}
+        else:
+            inbound = {"type": "vless", "tag": "in", **listen,
+                       "users": [{"name": "u", "uuid": UUID}],
+                       "transport": transport}
+            outbound = {"type": "vless", "tag": "proxy", **server_addr,
+                        "uuid": UUID, "transport": transport}
+    elif proto == "ss-uot":
+        # UDP-over-TCP v2 (sing shadowsocks uot): TCP echo plus
+        # SOCKS5 UDP roundtrip through the same outbound.
+        inbound = {"type": "shadowsocks", "tag": "in", **listen,
+                   "method": "aes-128-gcm", "password": PASSWORD}
+        outbound = {"type": "shadowsocks", "tag": "proxy", **server_addr,
+                    "method": "aes-128-gcm", "password": PASSWORD,
+                    "udp_over_tcp": {"enabled": True, "version": 2}}
     elif proto == "vless-http":
         transport = {"type": "http", "path": "/http"}
         inbound = {"type": "vless", "tag": "in", **listen,
@@ -627,7 +668,7 @@ def run_case(proto, direction, rust_bin, official_bin, out_dir, echo, timeout):
                                echo_host)
         if hashlib.sha256(got).digest() != hashlib.sha256(payload).digest():
             return "fail", "256KiB payload sha256 mismatch"
-        if proto.startswith("ss-mux-"):
+        if proto.startswith("ss-mux-") or proto == "ss-uot":
             # UDP-over-mux through the same session.
             udp_echo = UdpEchoServer()
             udp_echo.start()
@@ -660,7 +701,9 @@ PROTOCOLS = [
     "hysteria", "hysteria-xplus",
     "hysteria2", "hysteria2-salamander", "hysteria2-gecko", "tuic", "anytls",
     "socks", "http", "naive", "snell", "snell-raw",
-    "vless-grpc", "vless-http", "vless-quic", "shadowtls", "vless-reality", "wireguard",
+    "vless-grpc", "vmess-grpc", "trojan-grpc",
+    "vless-httpupgrade", "vmess-httpupgrade", "ss-uot",
+    "vless-http", "vless-quic", "shadowtls", "vless-reality", "wireguard",
     "ss-mux-h2mux", "ss-mux-smux", "ss-mux-yamux", "ss-mux-padding",
 ]
 
