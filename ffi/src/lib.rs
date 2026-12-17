@@ -272,10 +272,7 @@ fn install_crash_hook() {
                 .append(true)
                 .open("crash.log")
             {
-                let _ = writeln!(
-                    file,
-                    "panic at {location}: {message}\n{backtrace}\n---"
-                );
+                let _ = writeln!(file, "panic at {location}: {message}\n{backtrace}\n---");
             }
             previous(info);
         }));
