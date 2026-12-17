@@ -609,6 +609,38 @@ where
     G: FnOnce(BoxStream) -> Gut,
     Gut: std::future::Future<Output = Result<BoxStream, CoreError>>,
 {
+    // Multiplex inbound (common/mux/router.go): a connection to
+    // the mux destination on a multiplex-enabled inbound becomes
+    // a mux session; each stream routes normally.
+    if target.host == transport::mux::MUX_DESTINATION_HOST
+        && target.port == transport::mux::MUX_DESTINATION_PORT
+    {
+        if let Some(padding) = engine.mux_inbound_padding(&target.inbound) {
+            let stream = reply_ok(stream).await?;
+            let stream: BoxStream = Box::pin(prefixed(prefix, stream));
+            let inbound = target.inbound.clone();
+            let source = match (target.meta.source_ip, target.meta.source_port) {
+                (Some(ip), Some(port)) => SocketAddr::new(ip, port),
+                _ => "127.0.0.1:0".parse().unwrap(),
+            };
+            let auth_user = target.meta.auth_user.clone();
+            let handler_engine = engine.clone();
+            return transport::mux::serve_mux_session(
+                stream,
+                padding,
+                std::sync::Arc::new(move |request, stream| {
+                    let engine = handler_engine.clone();
+                    let inbound = inbound.clone();
+                    let auth_user = auth_user.clone();
+                    Box::pin(async move {
+                        handle_mux_stream(engine, inbound, source, auth_user, request, stream)
+                            .await;
+                    })
+                }),
+            )
+            .await;
+        }
+    }
     // Inbound detour injection is handled by the caller before
     // protocol parsing; here target.inbound is already final.
     if target.meta.sniffed_domain.is_none() {
@@ -729,6 +761,138 @@ where
     let mut stream = prefixed(prefix, stream);
     tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
     Ok(())
+}
+
+/// One mux stream (sing-mux server.go newSession): TCP streams
+/// relay routed with the status byte as protocol reply; UDP
+/// streams are length-prefixed packets (server_conn.go
+/// serverPacketConn / serverPacketAddrConn), status byte before
+/// the first reply packet.
+fn handle_mux_stream(
+    engine: Arc<dyn DialContext>,
+    inbound: String,
+    source: SocketAddr,
+    auth_user: Option<String>,
+    request: transport::mux::MuxStreamRequest,
+    stream: BoxStream,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(handle_mux_stream_inner(
+        engine, inbound, source, auth_user, request, stream,
+    ))
+}
+
+async fn handle_mux_stream_inner(
+    engine: Arc<dyn DialContext>,
+    inbound: String,
+    source: SocketAddr,
+    auth_user: Option<String>,
+    request: transport::mux::MuxStreamRequest,
+    stream: BoxStream,
+) {
+    if !request.udp {
+        let target = target_of(
+            &inbound,
+            request.host,
+            request.port,
+            "tcp",
+            Some(source),
+            auth_user,
+        );
+        let _ = relay_routed(engine, stream, target, Vec::new(), |mut s| async move {
+            s.write_all(&[0]).await?;
+            Ok(s)
+        })
+        .await;
+        return;
+    }
+    // UDP-over-mux.
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(256);
+    let sink = ReplySink::Channel(reply_tx);
+    let packet_addr = request.packet_addr;
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let writer = tokio::spawn(async move {
+        let mut status_written = false;
+        while let Some((src, payload)) = reply_rx.recv().await {
+            let mut frame = Vec::new();
+            if !status_written {
+                status_written = true;
+                frame.push(0);
+            }
+            if packet_addr {
+                frame.extend_from_slice(&common::socksaddr(&src.host, src.port));
+            }
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            frame.extend_from_slice(&payload);
+            if wr.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    loop {
+        let dst = if packet_addr {
+            // ReadAddrPort then length then payload.
+            let mut head = [0u8; 1];
+            if rd.read_exact(&mut head).await.is_err() {
+                break;
+            }
+            let host = match head[0] {
+                0x01 => {
+                    let mut ip = [0u8; 4];
+                    if rd.read_exact(&mut ip).await.is_err() {
+                        break;
+                    }
+                    std::net::Ipv4Addr::from(ip).to_string()
+                }
+                0x04 => {
+                    let mut ip = [0u8; 16];
+                    if rd.read_exact(&mut ip).await.is_err() {
+                        break;
+                    }
+                    std::net::Ipv6Addr::from(ip).to_string()
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    if rd.read_exact(&mut len).await.is_err() {
+                        break;
+                    }
+                    let mut name = vec![0u8; len[0] as usize];
+                    if rd.read_exact(&mut name).await.is_err() {
+                        break;
+                    }
+                    String::from_utf8_lossy(&name).into_owned()
+                }
+                _ => break,
+            };
+            let mut port = [0u8; 2];
+            if rd.read_exact(&mut port).await.is_err() {
+                break;
+            }
+            UdpAddr::new(host, u16::from_be_bytes(port))
+        } else {
+            UdpAddr::new(request.host.clone(), request.port)
+        };
+        let mut len_buf = [0u8; 2];
+        if rd.read_exact(&mut len_buf).await.is_err() {
+            break;
+        }
+        let len = u16::from_be_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; len];
+        if rd.read_exact(&mut payload).await.is_err() {
+            break;
+        }
+        let _ = forward_udp(
+            &engine,
+            &inbound,
+            source,
+            &dst,
+            &payload,
+            std::time::Duration::from_secs(300),
+            sink.clone(),
+        )
+        .await;
+    }
+    writer.abort();
 }
 
 /// UDP forward helper for server inbounds: one packet in,

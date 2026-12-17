@@ -20,6 +20,13 @@ pub type HandleTcpResult = Result<Option<(common::BoxStream, Vec<u8>)>, CoreErro
 
 pub trait DialContext: Send + Sync {
     fn options(&self) -> &Options;
+    /// Inbound multiplex padding requirement for `tag`
+    /// (common/mux/router.go): Some(padding) when the inbound
+    /// has multiplex enabled, None otherwise.
+    fn mux_inbound_padding(&self, tag: &str) -> Option<bool> {
+        let _ = tag;
+        None
+    }
     /// Data-plane log point (official log.ContextLogger): dial /
     /// DNS / packet failures must not be silently swallowed.
     fn log(&self, level: LogLevel, message: String) {

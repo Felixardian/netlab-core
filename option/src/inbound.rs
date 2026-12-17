@@ -426,9 +426,16 @@ fn parse_network_list(obj: &Map<String, Value>, what: &str) -> Result<Vec<String
     Ok(list)
 }
 
-/// Inbound multiplex (option/multiplex.go InboundMultiplexOptions):
-/// modeled; enabled errors explicitly (smux server not ported).
-fn check_multiplex(obj: &Map<String, Value>, what: &str) -> Result<(), ConfigError> {
+/// Inbound multiplex (option/multiplex.go
+/// InboundMultiplexOptions; common/mux/router.go). Brutal
+/// speeds validated with official wording; brutal itself is
+/// explicit-error (TCP Brutal congestion control not ported,
+/// same as the mux client).
+fn parse_inbound_multiplex(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<crate::InboundMultiplexOptions, ConfigError> {
+    let mut out = crate::InboundMultiplexOptions::default();
     if let Some(mux) = obj.get("multiplex") {
         let mux = obj_of(mux, &format!("{what}.multiplex"))?;
         check_keys(
@@ -436,11 +443,34 @@ fn check_multiplex(obj: &Map<String, Value>, what: &str) -> Result<(), ConfigErr
             &["enabled", "padding", "brutal"],
             &format!("{what}.multiplex"),
         )?;
-        if get_bool(mux, "enabled") {
-            return Err(invalid(format!("{what}: multiplex inbound unimplemented")));
+        out.enabled = get_bool(mux, "enabled");
+        out.padding = get_bool(mux, "padding");
+        if let Some(brutal) = mux.get("brutal") {
+            let brutal = obj_of(brutal, &format!("{what}.multiplex.brutal"))?;
+            check_keys(
+                brutal,
+                &["enabled", "up_mbps", "down_mbps"],
+                &format!("{what}.multiplex.brutal"),
+            )?;
+            out.brutal_enabled = get_bool(brutal, "enabled");
+            out.brutal_up_mbps = brutal.get("up_mbps").and_then(Value::as_i64).unwrap_or(0);
+            out.brutal_down_mbps = brutal.get("down_mbps").and_then(Value::as_i64).unwrap_or(0);
+            if out.brutal_enabled {
+                // sing-mux BrutalMinSpeedBPS = 1 Mbps in bps terms
+                // (common/mux/router.go validates MbpsToBps).
+                if out.brutal_up_mbps < 1 {
+                    return Err(invalid("brutal: invalid upload speed"));
+                }
+                if out.brutal_down_mbps < 1 {
+                    return Err(invalid("brutal: invalid download speed"));
+                }
+                return Err(invalid(
+                    "multiplex brutal: TCP Brutal congestion control unimplemented",
+                ));
+            }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// V2Ray transport on a server inbound (option/v2ray_transport.go):
@@ -505,18 +535,21 @@ pub enum InboundKind {
         /// ssm-api service (adapter.ManagedSSMServer).
         managed: bool,
         destinations: Vec<SsDestination>,
+        multiplex: crate::InboundMultiplexOptions,
     },
     Vless {
         listen: ListenOptions,
         users: Vec<NamedUser>,
         tls: Option<InboundTlsOptions>,
         transport: Option<Transport>,
+        multiplex: crate::InboundMultiplexOptions,
     },
     Vmess {
         listen: ListenOptions,
         users: Vec<NamedUser>,
         tls: Option<InboundTlsOptions>,
         transport: Option<Transport>,
+        multiplex: crate::InboundMultiplexOptions,
     },
     Trojan {
         listen: ListenOptions,
@@ -525,6 +558,7 @@ pub enum InboundKind {
         transport: Option<Transport>,
         fallback: Option<(String, u16)>,
         fallback_for_alpn: Vec<(String, String, u16)>,
+        multiplex: crate::InboundMultiplexOptions,
     },
     AnyTls {
         listen: ListenOptions,
@@ -851,7 +885,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 ]),
                 "shadowsocks inbound",
             )?;
-            check_multiplex(obj, "shadowsocks inbound")?;
+            let multiplex = parse_inbound_multiplex(obj, "shadowsocks inbound")?;
             let mut destinations = Vec::new();
             if let Some(list) = obj.get("destinations") {
                 let list = list
@@ -914,6 +948,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 users: parse_named_users(obj, "shadowsocks inbound", &["name", "password"])?,
                 managed: get_bool(obj, "managed"),
                 destinations,
+                multiplex,
             }
         }
         "vless" => {
@@ -922,7 +957,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 &keys_with(&["users", "tls", "multiplex", "transport"]),
                 "vless inbound",
             )?;
-            check_multiplex(obj, "vless inbound")?;
+            let multiplex = parse_inbound_multiplex(obj, "vless inbound")?;
             let users = parse_named_users(obj, "vless inbound", &["name", "uuid", "flow"])?;
             for user in &users {
                 if user.uuid.is_empty() {
@@ -940,6 +975,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 users,
                 tls: parse_inbound_tls(obj, "vless inbound")?,
                 transport: parse_inbound_transport(obj, "vless inbound")?,
+                multiplex,
             }
         }
         "vmess" => {
@@ -948,7 +984,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 &keys_with(&["users", "tls", "multiplex", "transport"]),
                 "vmess inbound",
             )?;
-            check_multiplex(obj, "vmess inbound")?;
+            let multiplex = parse_inbound_multiplex(obj, "vmess inbound")?;
             let users = parse_named_users(obj, "vmess inbound", &["name", "uuid", "alterId"])?;
             for user in &users {
                 if user.uuid.is_empty() {
@@ -960,6 +996,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 users,
                 tls: parse_inbound_tls(obj, "vmess inbound")?,
                 transport: parse_inbound_transport(obj, "vmess inbound")?,
+                multiplex,
             }
         }
         "trojan" => {
@@ -975,7 +1012,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 ]),
                 "trojan inbound",
             )?;
-            check_multiplex(obj, "trojan inbound")?;
+            let multiplex = parse_inbound_multiplex(obj, "trojan inbound")?;
             let fallback = match obj.get("fallback") {
                 Some(v) if !v.is_null() => Some(server_options_of(v, "trojan inbound fallback")?),
                 _ => None,
@@ -995,6 +1032,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 transport: parse_inbound_transport(obj, "trojan inbound")?,
                 fallback,
                 fallback_for_alpn,
+                multiplex,
             }
         }
         "anytls" => {

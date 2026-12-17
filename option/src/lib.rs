@@ -199,6 +199,16 @@ pub struct RealityOptions {
     pub short_id: String,
 }
 
+/// InboundMultiplexOptions (option/multiplex.go).
+#[derive(Debug, Clone, Default)]
+pub struct InboundMultiplexOptions {
+    pub enabled: bool,
+    pub padding: bool,
+    pub brutal_enabled: bool,
+    pub brutal_up_mbps: i64,
+    pub brutal_down_mbps: i64,
+}
+
 /// OutboundMultiplexOptions (option/multiplex.go).
 #[derive(Debug, Clone, Default)]
 pub struct MultiplexOptions {

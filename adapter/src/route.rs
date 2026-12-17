@@ -91,6 +91,7 @@ impl NatBehavior {
 }
 
 /// Where session replies go back to the client.
+#[derive(Clone)]
 pub enum ReplySink {
     Socks {
         socket: Arc<UdpSocket>,

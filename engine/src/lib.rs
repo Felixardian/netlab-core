@@ -3690,6 +3690,22 @@ impl DialContext for Engine {
     fn options(&self) -> &Options {
         &self.options
     }
+    fn mux_inbound_padding(&self, tag: &str) -> Option<bool> {
+        self.options
+            .inbounds
+            .iter()
+            .find(|i| i.tag == tag)
+            .and_then(|i| {
+                let mux = match &i.kind {
+                    option::InboundKind::Shadowsocks { multiplex, .. }
+                    | option::InboundKind::Vless { multiplex, .. }
+                    | option::InboundKind::Vmess { multiplex, .. }
+                    | option::InboundKind::Trojan { multiplex, .. } => multiplex,
+                    _ => return None,
+                };
+                mux.enabled.then_some(mux.padding)
+            })
+    }
     fn log(&self, level: common::LogLevel, message: String) {
         Engine::log(self, level, message);
     }

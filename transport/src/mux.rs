@@ -141,10 +141,47 @@ fn padding_wrap(stream: BoxStream) -> BoxStream {
 
 // ---- frame sessions (smux / yamux) ----
 
+/// yamux send window (hashicorp/yamux DefaultConfig
+/// MaxStreamWindowSize 256KiB): writers block until the peer
+/// grants window via type-1 frames.
+#[derive(Clone)]
+struct SendWindow {
+    inner: Arc<(Mutex<i64>, tokio::sync::Notify)>,
+}
+
+impl SendWindow {
+    fn new() -> Self {
+        // yamux: both sides assume initial 256KiB; SYN/ACK
+        // window updates carry only delta beyond it.
+        Self {
+            inner: Arc::new((Mutex::new(256 * 1024), tokio::sync::Notify::new())),
+        }
+    }
+    fn grant(&self, n: i64) {
+        *self.inner.0.lock().unwrap() += n;
+        self.inner.1.notify_waiters();
+    }
+    async fn take(&self, want: usize) -> usize {
+        loop {
+            {
+                let mut guard = self.inner.0.lock().unwrap();
+                if *guard > 0 {
+                    let take = want.min(*guard as usize);
+                    *guard -= take as i64;
+                    return take;
+                }
+            }
+            self.inner.1.notified().await;
+        }
+    }
+}
+
+type FrameStreams = HashMap<u32, (mpsc::UnboundedSender<Option<Vec<u8>>>, SendWindow)>;
+
 struct FrameSession {
     protocol: u8,
     writer: tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>,
-    streams: Mutex<HashMap<u32, mpsc::UnboundedSender<Option<Vec<u8>>>>>,
+    streams: Mutex<FrameStreams>,
     next_id: AtomicU32,
     closed: AtomicBool,
     active: AtomicUsize,
@@ -173,13 +210,14 @@ impl FrameSession {
                     break;
                 };
                 match kind {
-                    FrameKind::Data => {
+                    FrameKind::Data | FrameKind::DataFin => {
+                        let is_fin = matches!(kind, FrameKind::DataFin);
                         let sender = reader_session
                             .streams
                             .lock()
                             .unwrap()
                             .get(&stream_id)
-                            .cloned();
+                            .map(|(tx, _)| tx.clone());
                         if let Some(sender) = sender {
                             let payload_len = payload.len();
                             let _ = sender.send(Some(payload));
@@ -189,12 +227,28 @@ impl FrameSession {
                                     .write_yamux(1, 0, stream_id, payload_len as u32)
                                     .await;
                             }
+                            if is_fin {
+                                let _ = sender.send(None);
+                                reader_session.streams.lock().unwrap().remove(&stream_id);
+                            }
                         }
                     }
                     FrameKind::Fin => {
-                        let sender = reader_session.streams.lock().unwrap().remove(&stream_id);
+                        let sender = reader_session
+                            .streams
+                            .lock()
+                            .unwrap()
+                            .remove(&stream_id)
+                            .map(|(tx, _)| tx);
                         if let Some(sender) = sender {
                             let _ = sender.send(None);
+                        }
+                    }
+                    FrameKind::WindowUpdate(length) => {
+                        if let Some((_, window)) =
+                            reader_session.streams.lock().unwrap().get(&stream_id)
+                        {
+                            window.grant(length as i64);
                         }
                     }
                     FrameKind::Ping => {
@@ -215,7 +269,7 @@ impl FrameSession {
                 .drain()
                 .map(|(_, s)| s)
                 .collect();
-            for sender in senders {
+            for (sender, _) in senders {
                 let _ = sender.send(None);
             }
         });
@@ -248,7 +302,11 @@ impl FrameSession {
         }
         let stream_id = self.next_id.fetch_add(2, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
-        self.streams.lock().unwrap().insert(stream_id, tx);
+        let window = SendWindow::new();
+        self.streams
+            .lock()
+            .unwrap()
+            .insert(stream_id, (tx, window.clone()));
         self.active.fetch_add(1, Ordering::Relaxed);
         // SYN
         if self.protocol == PROTO_SMUX {
@@ -257,7 +315,7 @@ impl FrameSession {
             header.extend_from_slice(&stream_id.to_le_bytes());
             self.write_raw(&header).await?;
         } else {
-            self.write_yamux(0, 1, stream_id, 0).await?;
+            self.write_yamux(1, 1, stream_id, 0).await?;
         }
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
@@ -271,7 +329,10 @@ impl FrameSession {
                         let mut offset = 0;
                         let mut failed = false;
                         while offset < n {
-                            let take = (n - offset).min(16 * 1024);
+                            let mut take = (n - offset).min(16 * 1024);
+                            if session.protocol == PROTO_YAMUX {
+                                take = window.take(take).await;
+                            }
                             let payload = &buf[offset..offset + take];
                             let result = if session.protocol == PROTO_SMUX {
                                 let mut frame = vec![1u8, 2]; // cmdPSH
@@ -329,8 +390,10 @@ impl FrameSession {
 
 enum FrameKind {
     Data,
+    DataFin,
     Fin,
     Ping,
+    WindowUpdate(u32),
     Other,
 }
 
@@ -369,10 +432,17 @@ async fn read_yamux_frame(
         payload = vec![0u8; length];
         rd.read_exact(&mut payload).await?;
     }
-    let kind = if frame_type == 2 {
-        FrameKind::Ping
-    } else if frame_type == 0 && flags & 4 != 0 && payload.is_empty() {
+    let kind = if frame_type == 1 && flags & 12 != 0 {
+        // FIN/RST may ride a window-update frame.
         FrameKind::Fin
+    } else if frame_type == 1 {
+        FrameKind::WindowUpdate(length as u32)
+    } else if frame_type == 2 {
+        FrameKind::Ping
+    } else if frame_type == 0 && flags & 12 != 0 && payload.is_empty() {
+        FrameKind::Fin
+    } else if frame_type == 0 && flags & 12 != 0 {
+        FrameKind::DataFin
     } else if frame_type == 0 && !payload.is_empty() {
         FrameKind::Data
     } else {
@@ -605,4 +675,362 @@ impl MuxClient {
         }
         Err(msg("multiplex: failed to open stream"))
     }
+}
+
+// ---- mux server (sing-mux server.go / session.go) ----
+
+/// One accepted mux stream request (sing-mux protocol.go
+/// StreamRequest): flags bit0 = UDP, bit1 = packet-addr.
+pub struct MuxStreamRequest {
+    pub udp: bool,
+    pub packet_addr: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+async fn read_socksaddr(rd: &mut BoxStream) -> Result<(String, u16), CoreError> {
+    let mut head = [0u8; 1];
+    rd.read_exact(&mut head).await?;
+    let host = match head[0] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            rd.read_exact(&mut ip).await?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            rd.read_exact(&mut ip).await?;
+            std::net::Ipv6Addr::from(ip).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            rd.read_exact(&mut len).await?;
+            let mut name = vec![0u8; len[0] as usize];
+            rd.read_exact(&mut name).await?;
+            String::from_utf8_lossy(&name).into_owned()
+        }
+        other => return Err(msg(format!("mux: unknown address type {other}"))),
+    };
+    let mut port = [0u8; 2];
+    rd.read_exact(&mut port).await?;
+    Ok((host, u16::from_be_bytes(port)))
+}
+
+/// Serve one mux session over `stream` (already at the mux
+/// destination). `padding_required` is the inbound multiplex
+/// padding option: non-padded connections are rejected when set
+/// (sing-mux server.go). Each accepted stream is handed to
+/// `handler` with its stream request; the handler owns writing
+/// the status byte (server_conn.go: first write prepends
+/// statusSuccess, HandshakeFailure writes statusError+varbin).
+pub type MuxHandler = std::sync::Arc<
+    dyn Fn(MuxStreamRequest, BoxStream) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub async fn serve_mux_session(
+    mut stream: BoxStream,
+    padding_required: bool,
+    handler: MuxHandler,
+) -> Result<(), CoreError> {
+    // ReadRequest (protocol.go).
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).await?;
+    let (version, protocol) = (head[0], head[1]);
+    if version > 1 {
+        return Err(msg(format!("unsupported version: {version}")));
+    }
+    let mut padding = false;
+    if version == 1 {
+        let mut flag = [0u8; 1];
+        stream.read_exact(&mut flag).await?;
+        padding = flag[0] != 0;
+        if padding {
+            let mut len = [0u8; 2];
+            stream.read_exact(&mut len).await?;
+            let mut skip = vec![0u8; u16::from_be_bytes(len) as usize];
+            stream.read_exact(&mut skip).await?;
+        }
+    }
+    if padding {
+        stream = padding_wrap(stream);
+    } else if padding_required {
+        return Err(msg("non-padded connection rejected"));
+    }
+    match protocol {
+        PROTO_SMUX | PROTO_YAMUX => serve_frame_session(stream, protocol, handler).await,
+        PROTO_H2MUX => serve_h2_session(stream, handler).await,
+        other => Err(msg(format!("unexpected protocol {other}"))),
+    }
+}
+
+async fn dispatch_mux_stream(mut stream: BoxStream, handler: MuxHandler) {
+    let mut flags = [0u8; 2];
+    if stream.read_exact(&mut flags).await.is_err() {
+        return;
+    }
+    let flags = u16::from_be_bytes(flags);
+    let Ok((host, port)) = read_socksaddr(&mut stream).await else {
+        return;
+    };
+    let request = MuxStreamRequest {
+        udp: flags & 1 != 0,
+        packet_addr: flags & 2 != 0,
+        host,
+        port,
+    };
+    handler(request, stream).await;
+}
+
+async fn serve_frame_session(
+    stream: BoxStream,
+    protocol: u8,
+    handler: MuxHandler,
+) -> Result<(), CoreError> {
+    let (mut rd, wr) = tokio::io::split(stream);
+    let writer = Arc::new(tokio::sync::Mutex::new(wr));
+    let mut streams: FrameStreams = HashMap::new();
+    let mut acked: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    loop {
+        let frame = if protocol == PROTO_SMUX {
+            read_smux_frame(&mut rd).await
+        } else {
+            read_yamux_frame(&mut rd).await
+        };
+        let Ok((kind, stream_id, payload)) = frame else {
+            break;
+        };
+        // smux cmdSYN / yamux SYN flag surface as Other with the
+        // stream id; data/fin for unknown ids are dropped.
+        match kind {
+            FrameKind::Data | FrameKind::DataFin => {
+                let is_fin = matches!(kind, FrameKind::DataFin);
+                // yamux clients may piggyback data on the SYN
+                // frame: unknown id here is a new stream.
+                if !streams.contains_key(&stream_id) && stream_id != 0 {
+                    let sender = spawn_mux_server_stream(
+                        protocol,
+                        stream_id,
+                        &writer,
+                        &handler,
+                        &mut streams,
+                    );
+                    let _ = sender.send(Some(payload.clone()));
+                } else if let Some((sender, _)) = streams.get(&stream_id) {
+                    let _ = sender.send(Some(payload.clone()));
+                }
+                if protocol == PROTO_YAMUX && stream_id != 0 {
+                    // Window update; first one carries ACK (flag 2)
+                    // like hashicorp/yamux stream establishment.
+                    let (ack, grant) = if acked.insert(stream_id) {
+                        (2u16, payload.len() as u32)
+                    } else {
+                        (0, payload.len() as u32)
+                    };
+                    let mut header = vec![0u8, 1];
+                    header.extend_from_slice(&ack.to_be_bytes());
+                    header.extend_from_slice(&stream_id.to_be_bytes());
+                    header.extend_from_slice(&grant.to_be_bytes());
+                    let mut guard = writer.lock().await;
+                    let _ = guard.write_all(&header).await;
+                }
+                if is_fin {
+                    if let Some((sender, _)) = streams.remove(&stream_id) {
+                        let _ = sender.send(None);
+                    }
+                }
+            }
+            FrameKind::Fin => {
+                if let Some((sender, _)) = streams.remove(&stream_id) {
+                    let _ = sender.send(None);
+                }
+            }
+            FrameKind::WindowUpdate(length) => {
+                // yamux SYN is a window-update frame: unknown id
+                // creates the stream and ACKs with initial window.
+                if !streams.contains_key(&stream_id) && stream_id != 0 {
+                    spawn_mux_server_stream(protocol, stream_id, &writer, &handler, &mut streams);
+                    if let Some((_, window)) = streams.get(&stream_id) {
+                        window.grant(length as i64);
+                    }
+                    if acked.insert(stream_id) {
+                        let mut header = vec![0u8, 1];
+                        header.extend_from_slice(&2u16.to_be_bytes());
+                        header.extend_from_slice(&stream_id.to_be_bytes());
+                        header.extend_from_slice(&0u32.to_be_bytes());
+                        let mut guard = writer.lock().await;
+                        let _ = guard.write_all(&header).await;
+                    }
+                } else if let Some((_, window)) = streams.get(&stream_id) {
+                    window.grant(length as i64);
+                }
+            }
+            FrameKind::Ping => {
+                if protocol == PROTO_YAMUX {
+                    let mut header = vec![0u8, 2];
+                    header.extend_from_slice(&2u16.to_be_bytes());
+                    header.extend_from_slice(&0u32.to_be_bytes());
+                    header.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    let mut guard = writer.lock().await;
+                    let _ = guard.write_all(&header).await;
+                }
+            }
+            FrameKind::Other => {
+                if streams.contains_key(&stream_id) || stream_id == 0 {
+                    continue;
+                }
+                spawn_mux_server_stream(protocol, stream_id, &writer, &handler, &mut streams);
+                if protocol == PROTO_YAMUX && acked.insert(stream_id) {
+                    let mut header = vec![0u8, 1];
+                    header.extend_from_slice(&2u16.to_be_bytes());
+                    header.extend_from_slice(&stream_id.to_be_bytes());
+                    header.extend_from_slice(&0u32.to_be_bytes());
+                    let mut guard = writer.lock().await;
+                    let _ = guard.write_all(&header).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn spawn_mux_server_stream(
+    protocol: u8,
+    stream_id: u32,
+    writer: &Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxStream>>>,
+    handler: &MuxHandler,
+    streams: &mut FrameStreams,
+) -> mpsc::UnboundedSender<Option<Vec<u8>>> {
+    let writer = writer.clone();
+    let handler = handler.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+    let window = SendWindow::new();
+    streams.insert(stream_id, (tx, window.clone()));
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    let write_writer = writer.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut offset = 0;
+                    let mut failed = false;
+                    while offset < n {
+                        let mut take = (n - offset).min(16 * 1024);
+                        if protocol == PROTO_YAMUX {
+                            take = window.take(take).await;
+                        }
+                        let payload = &buf[offset..offset + take];
+                        let frame = if protocol == PROTO_SMUX {
+                            let mut frame = vec![1u8, 2];
+                            frame.extend_from_slice(&(take as u16).to_le_bytes());
+                            frame.extend_from_slice(&stream_id.to_le_bytes());
+                            frame.extend_from_slice(payload);
+                            frame
+                        } else {
+                            let mut frame = vec![0u8, 0];
+                            frame.extend_from_slice(&0u16.to_be_bytes());
+                            frame.extend_from_slice(&stream_id.to_be_bytes());
+                            frame.extend_from_slice(&(take as u32).to_be_bytes());
+                            frame.extend_from_slice(payload);
+                            frame
+                        };
+                        let mut guard = write_writer.lock().await;
+                        if guard.write_all(&frame).await.is_err() {
+                            failed = true;
+                            break;
+                        }
+                        offset += take;
+                    }
+                    if failed {
+                        break;
+                    }
+                }
+            }
+        }
+        let fin = if protocol == PROTO_SMUX {
+            let mut frame = vec![1u8, 1];
+            frame.extend_from_slice(&0u16.to_le_bytes());
+            frame.extend_from_slice(&stream_id.to_le_bytes());
+            frame
+        } else {
+            let mut frame = vec![0u8, 0];
+            frame.extend_from_slice(&4u16.to_be_bytes());
+            frame.extend_from_slice(&stream_id.to_be_bytes());
+            frame.extend_from_slice(&0u32.to_be_bytes());
+            frame
+        };
+        let mut guard = write_writer.lock().await;
+        let _ = guard.write_all(&fin).await;
+    });
+    tokio::spawn(async move {
+        while let Some(item) = rx.recv().await {
+            match item {
+                Some(data) => {
+                    if app_wr.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    let handler = handler.clone();
+    tokio::spawn(dispatch_mux_stream(Box::pin(app), handler));
+    streams.get(&stream_id).unwrap().0.clone()
+}
+
+async fn serve_h2_session(stream: BoxStream, handler: MuxHandler) -> Result<(), CoreError> {
+    let mut connection = h2::server::handshake(stream)
+        .await
+        .map_err(|e| msg(format!("h2mux server handshake: {e}")))?;
+    while let Some(request) = connection.accept().await {
+        let Ok((_request, mut respond)) = request else {
+            break;
+        };
+        let response = http::Response::builder()
+            .status(http::StatusCode::OK)
+            .body(())
+            .map_err(|e| msg(format!("h2mux: {e}")))?;
+        let Ok(send_stream) = respond.send_response(response, false) else {
+            continue;
+        };
+        let mut recv = _request.into_body();
+        let (app, bridge) = tokio::io::duplex(64 * 1024);
+        let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+        let mut send_stream = send_stream;
+        tokio::spawn(async move {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match app_rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if send_stream
+                            .send_data(bytes::Bytes::copy_from_slice(&buf[..n]), false)
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = send_stream.send_data(bytes::Bytes::new(), true);
+        });
+        tokio::spawn(async move {
+            while let Some(Ok(data)) = recv.data().await {
+                let _ = recv.flow_control().release_capacity(data.len());
+                if app_wr.write_all(&data).await.is_err() {
+                    break;
+                }
+            }
+            let _ = app_wr.shutdown().await;
+        });
+        let handler = handler.clone();
+        tokio::spawn(dispatch_mux_stream(Box::pin(app), handler));
+    }
+    Ok(())
 }

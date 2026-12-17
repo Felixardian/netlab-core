@@ -169,6 +169,23 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
         outbound = {"type": "shadowsocks", "tag": "proxy", **server_addr,
                     "method": "2022-blake3-aes-128-gcm",
                     "password": SS2022_PASSWORD}
+    elif proto.startswith("ss-mux-"):
+        # Multiplex (common/mux): outbound multiplex protocol /
+        # padding against inbound multiplex enabled.
+        variant = proto[len("ss-mux-"):]
+        mux_out = {"enabled": True}
+        mux_in = {"enabled": True}
+        if variant == "padding":
+            mux_out["padding"] = True
+            mux_in["padding"] = True
+        else:
+            mux_out["protocol"] = variant
+        inbound = {"type": "shadowsocks", "tag": "in", **listen,
+                   "method": "aes-128-gcm", "password": PASSWORD,
+                   "multiplex": mux_in}
+        outbound = {"type": "shadowsocks", "tag": "proxy", **server_addr,
+                    "method": "aes-128-gcm", "password": PASSWORD,
+                    "multiplex": mux_out}
     elif proto == "trojan":
         inbound = {"type": "trojan", "tag": "in", **listen,
                    "users": [{"name": "u", "password": PASSWORD}],
@@ -540,6 +557,7 @@ PROTOCOLS = [
     "hysteria2", "hysteria2-salamander", "hysteria2-gecko", "tuic", "anytls",
     "socks", "http", "naive", "snell", "snell-raw",
     "vless-grpc", "shadowtls", "vless-reality", "wireguard",
+    "ss-mux-h2mux", "ss-mux-smux", "ss-mux-yamux", "ss-mux-padding",
 ]
 
 # Directions that cannot pass by design (explicit, with reason;
