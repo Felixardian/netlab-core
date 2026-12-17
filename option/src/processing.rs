@@ -1600,6 +1600,12 @@ pub struct ModuleDescription {
     pub resources: HashMap<String, Map<String, Value>>,
     pub panels: Vec<Value>,
     pub lines: Map<String, Value>,
+    /// section.key -> display line text as written in the module
+    /// document (Go `display`, captured before resource/script
+    /// resolution rewrites entries).
+    pub display: HashMap<String, Vec<String>>,
+    /// Panel entries as written (Go lines["panel"] text).
+    pub panel_lines: Vec<String>,
 }
 
 fn module_keys(
@@ -1775,6 +1781,8 @@ pub fn read_module(source: &ModuleOptions) -> ModuleDescription {
             result.resources.clear();
             result.hosts.clear();
             result.panels.clear();
+            result.display.clear();
+            result.panel_lines.clear();
             result.has_scripts = false;
             result
         }
@@ -1896,6 +1904,12 @@ fn read_module_inner(
                 .as_array()
                 .ok_or_else(|| invalid(format!("{section}.{key} must be an array")))?;
             let mut entries = Vec::new();
+            if *section != "mitm" {
+                result.display.insert(
+                    format!("{section}.{key}"),
+                    items.iter().map(|item| item.to_string()).collect(),
+                );
+            }
             for (index, item) in items.iter().enumerate() {
                 if *section == "mitm" {
                     let host = item
@@ -2101,6 +2115,9 @@ fn read_panels(
         if update_interval > 0 {
             panel.insert("updateInterval".into(), Value::from(update_interval));
         }
+        result
+            .panel_lines
+            .push(Value::Object(entry.clone()).to_string());
         result.panels.push(Value::Object(panel));
     }
     Ok(())
@@ -2316,92 +2333,215 @@ pub fn needs_mitm_ca(content: &str) -> Result<bool, ConfigError> {
 }
 
 /// JSON description of one stored module
-/// (`ui_modules.go` DescribeProfileModule, lines subset).
+/// (`ui_modules.go` DescribeProfileModule): name/description/
+/// supported/error/lines/hasScripts/panels, with script task
+/// indices offset by the profile's own cron/event/generic tasks
+/// plus preceding enabled modules (`offsetTasks`), panel lines,
+/// and display text as written. A preceding enabled module that
+/// fails to parse fails the whole describe, as Go. Deviation:
+/// Go additionally decodes the contribution through the native
+/// option structs (`parseConfig` on the contribution); here
+/// contribution schema errors surface at expansion/config parse
+/// instead of in the description `error` field.
 pub fn describe_module(content: &str, id: &str) -> Result<Value, ConfigError> {
-    let root: Value = serde_json::from_str(content)?;
-    let modules = root
-        .get("experimental")
+    let stripped = crate::strip_json_comments(content);
+    let root: Value = serde_json::from_str(&stripped)?;
+    let experimental = root.get("experimental");
+    let base_scripts = experimental.and_then(|exp| exp.get("scripts"));
+    let mut offsets: HashMap<&str, i64> = ["cron", "event", "generic"]
+        .into_iter()
+        .map(|kind| {
+            (
+                kind,
+                base_scripts
+                    .and_then(|scripts| scripts.get(kind))
+                    .and_then(Value::as_array)
+                    .map_or(0, |tasks| tasks.len()) as i64,
+            )
+        })
+        .collect();
+    let modules = experimental
         .and_then(|exp| exp.get("modules"))
         .cloned()
         .unwrap_or(Value::Array(Vec::new()));
     for source in parse_modules(&modules)? {
-        if source.id.as_deref() == Some(id) {
-            let parsed = read_module(&source);
-            let mut lines = Map::new();
-            for (key, values) in &parsed.values {
-                let group = match key.as_str() {
-                    "route.rules" => "rule".to_string(),
-                    "route.rule_set" => "rule sets".to_string(),
-                    _ if key.starts_with("scripts.") => "script".to_string(),
-                    _ if key.starts_with("dns.") => key.replace('.', " "),
-                    _ => key
-                        .split_once('.')
-                        .map(|(_, rest)| rest.replace('_', " "))
-                        .unwrap_or_else(|| key.clone()),
-                };
-                let entries: Vec<Value> = values
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        let mut line = Map::new();
-                        line.insert("text".into(), Value::String(value.to_string()));
-                        if key.starts_with("scripts.") {
-                            line.insert(
-                                "kind".into(),
-                                Value::String(key.split_once('.').unwrap().1.to_string()),
-                            );
-                            line.insert("index".into(), Value::from(index));
-                            if value
-                                .get("disabled")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                            {
-                                line.insert("disabled".into(), Value::Bool(true));
-                            }
-                        } else {
-                            line.insert("index".into(), Value::from(0));
-                        }
-                        Value::Object(line)
-                    })
-                    .collect();
-                lines
-                    .entry(group)
-                    .or_insert_with(|| Value::Array(Vec::new()))
-                    .as_array_mut()
-                    .unwrap()
-                    .extend(entries);
-            }
-            if !parsed.hosts.is_empty() {
-                lines.insert(
-                    "mitm".into(),
-                    Value::Array(
-                        parsed
-                            .hosts
-                            .iter()
-                            .map(|host| {
-                                let mut line = Map::new();
-                                line.insert("text".into(), Value::String(host.clone()));
-                                line.insert("index".into(), Value::from(0));
-                                Value::Object(line)
-                            })
-                            .collect(),
-                    ),
-                );
-            }
-            let mut out = Map::new();
-            out.insert("name".into(), Value::String(parsed.name));
-            out.insert("description".into(), Value::String(parsed.description));
-            out.insert("supported".into(), Value::Bool(parsed.supported));
-            if !parsed.error.is_empty() {
-                out.insert("error".into(), Value::String(parsed.error));
-            }
-            out.insert("lines".into(), Value::Object(lines));
-            out.insert("hasScripts".into(), Value::Bool(parsed.has_scripts));
-            if !parsed.panels.is_empty() {
-                out.insert("panels".into(), Value::Array(parsed.panels));
-            }
-            return Ok(Value::Object(out));
+        let is_target = source.id.as_deref() == Some(id);
+        if !is_target && !source.enabled {
+            continue;
         }
+        let parsed = read_module(&source);
+        if !is_target {
+            if !parsed.error.is_empty() {
+                return Err(invalid(format!(
+                    "module {:?}: {}",
+                    source.id.clone().unwrap_or_default(),
+                    parsed.error
+                )));
+            }
+            for kind in ["cron", "event", "generic"] {
+                *offsets.get_mut(kind).unwrap() += parsed
+                    .values
+                    .get(&format!("scripts.{kind}"))
+                    .map_or(0, |tasks| tasks.len())
+                    as i64;
+            }
+            continue;
+        }
+        let mut lines = Map::new();
+        let push_line = |lines: &mut Map<String, Value>, group: &str, line: Map<String, Value>| {
+            lines
+                .entry(group.to_string())
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .unwrap()
+                .push(Value::Object(line));
+        };
+        // Go group order: dns, route, http_rewrite, scripts, mitm,
+        // panel (readPanels appends panel lines during read).
+        for section in ["dns", "route", "http_rewrite", "scripts"] {
+            for key in module_group_keys(section) {
+                let full = format!("{section}.{key}");
+                let Some(values) = parsed.values.get(&full) else {
+                    continue;
+                };
+                let group = match section {
+                    "dns" => format!("dns {key}"),
+                    "route" if *key == "rules" => "rule".to_string(),
+                    "route" => "rule sets".to_string(),
+                    "http_rewrite" => key.replace('_', " "),
+                    _ => "script".to_string(),
+                };
+                for (index, value) in values.iter().enumerate() {
+                    let mut line = Map::new();
+                    let display = parsed
+                        .display
+                        .get(&full)
+                        .and_then(|texts| texts.get(index))
+                        .cloned()
+                        .unwrap_or_else(|| value.to_string());
+                    line.insert("text".into(), Value::String(display));
+                    if section == "scripts" {
+                        line.insert("kind".into(), Value::String(key.to_string()));
+                        let offset = offsets.get(key).copied().unwrap_or(0);
+                        line.insert("index".into(), Value::from(index as i64 + offset));
+                        if value
+                            .get("disabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            line.insert("disabled".into(), Value::Bool(true));
+                        }
+                    } else {
+                        line.insert("index".into(), Value::from(0));
+                    }
+                    push_line(&mut lines, &group, line);
+                }
+            }
+        }
+        for host in &parsed.hosts {
+            let mut line = Map::new();
+            line.insert("text".into(), Value::String(host.clone()));
+            line.insert("index".into(), Value::from(0));
+            push_line(&mut lines, "mitm", line);
+        }
+        for text in &parsed.panel_lines {
+            let mut line = Map::new();
+            line.insert("text".into(), Value::String(text.clone()));
+            line.insert("index".into(), Value::from(0));
+            push_line(&mut lines, "panel", line);
+        }
+        let mut panels = parsed.panels.clone();
+        for panel in &mut panels {
+            if let Some(index) = panel.get("index").and_then(Value::as_i64) {
+                if index >= 0 {
+                    panel
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("index".into(), Value::from(index + offsets["generic"]));
+                }
+            }
+        }
+        let mut out = Map::new();
+        out.insert("name".into(), Value::String(parsed.name));
+        out.insert("description".into(), Value::String(parsed.description));
+        out.insert("supported".into(), Value::Bool(parsed.supported));
+        if !parsed.error.is_empty() {
+            out.insert("error".into(), Value::String(parsed.error));
+        }
+        out.insert("lines".into(), Value::Object(lines));
+        out.insert("hasScripts".into(), Value::Bool(parsed.has_scripts));
+        if !panels.is_empty() {
+            out.insert("panels".into(), Value::Array(panels));
+        }
+        return Ok(Value::Object(out));
     }
     Err(invalid("module not found"))
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+
+    fn module(id: &str, enabled: bool, content: &str) -> Value {
+        serde_json::json!({"id": id, "enabled": enabled, "content": content})
+    }
+
+    #[test]
+    fn describe_offsets_panels_and_preceding_errors() {
+        // ui_modules.go DescribeProfileModule + offsetTasks:
+        // base generic (1) + preceding enabled module generic (1)
+        // offset the target's generic script and panel indices.
+        let first = r#"{"format":"sbr-module","version":1,"name":"First","scripts":{"generic":[{"name":"a","source":"$done({})"}]}}"#;
+        let target = r#"{"format":"sbr-module","version":1,"name":"Target","description":"d","mitm":{"hosts":["Example.COM"]},"scripts":{"generic":[{"name":"panel-task","source":"$done({})"}],"cron":[{"name":"c","cron":"0 0 * * *","source":"$done({})"}]},"panels":[{"name":"p","title":"T","script":"panel-task"}]}"#;
+        let content = serde_json::json!({
+            "experimental": {
+                "scripts": {"generic": [{"name": "base", "source": "$done({})"}]},
+                "modules": [module("first", true, first), module("target", true, target)]
+            }
+        })
+        .to_string();
+        let described = describe_module(&content, "target").unwrap();
+        assert_eq!(described["name"], "Target");
+        assert_eq!(described["supported"], true);
+        assert_eq!(described["hasScripts"], true);
+        let script_lines = described["lines"]["script"].as_array().unwrap();
+        let generic = script_lines
+            .iter()
+            .find(|line| line["kind"] == "generic")
+            .unwrap();
+        assert_eq!(generic["index"], 2);
+        assert!(generic["text"].as_str().unwrap().contains("panel-task"));
+        assert!(!generic["text"]
+            .as_str()
+            .unwrap()
+            .contains("storage_namespace"));
+        assert_eq!(described["lines"]["mitm"][0]["text"], "example.com");
+        assert_eq!(described["lines"]["panel"].as_array().unwrap().len(), 1);
+        assert_eq!(described["panels"][0]["index"], 2);
+        assert_eq!(described["panels"][0]["moduleId"], "target");
+        // Panels of the whole profile carry the same offset.
+        let (_, panels) = expand_modules_with_panels(&content).unwrap();
+        assert_eq!(panels.len(), 1);
+        assert_eq!(panels[0]["index"], 2);
+        // Preceding enabled invalid module fails describe;
+        // disabled one is skipped.
+        let bad = r#"{"format":"nope","version":1}"#;
+        let content = serde_json::json!({
+            "experimental": {"modules": [module("bad", true, bad), module("target", true, target)]}
+        })
+        .to_string();
+        assert!(describe_module(&content, "target")
+            .unwrap_err()
+            .to_string()
+            .contains("module \"bad\""));
+        let content = serde_json::json!({
+            "experimental": {"modules": [module("bad", false, bad), module("target", false, target)]}
+        })
+        .to_string();
+        assert!(describe_module(&content, "target").is_ok());
+        assert!(describe_module(&content, "missing")
+            .unwrap_err()
+            .to_string()
+            .contains("module not found"));
+    }
 }

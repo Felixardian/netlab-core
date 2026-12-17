@@ -1,6 +1,8 @@
 //! SBR `ui_*` config-document transforms: batch 1 default config
 //! and node import/editing, batch 2 subscription source
-//! apply/retain and provider document editing.
+//! apply/retain and provider document editing, batch 3 LAN
+//! proxy toggle/listeners, retired-capture migration, profile
+//! file decode, WARP registration and the HTTP profile task.
 //!
 //! Reference (SBR branch `Felixardian/sing-box`,
 //! `experimental/libbox/`): `ui_nodes.go` (ordered document values,
@@ -35,6 +37,7 @@
 //! - JSON syntax error text is this reader's own (row/column
 //!   prefix follows `uiNodeSyntaxError`).
 
+mod batch3;
 mod clash;
 mod link;
 mod parse;
@@ -47,9 +50,16 @@ mod xhttp;
 mod tests;
 #[cfg(test)]
 mod tests_batch2;
+#[cfg(test)]
+mod tests_batch3;
 
 use std::collections::{HashMap, HashSet};
 
+pub use batch3::{
+    decode_profile_content, encode_profile_content, read_lan_proxy_listeners,
+    remove_retired_capture_options, set_lan_proxy_enabled, DirectHttpTransport, HttpRequest,
+    HttpResponse, HttpTask, HttpTransport, NetError, ProfileContent, WarpTask, WARP_API,
+};
 pub use parse::parse_nodes;
 pub use providers::{
     apply_provider_subscription, list_config_providers, remove_provider_subscription,

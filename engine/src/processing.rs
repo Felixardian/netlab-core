@@ -517,6 +517,7 @@ pub struct Processing {
     store_path: Mutex<Option<std::path::PathBuf>>,
     resources: Arc<ResourceStore>,
     notifications: Mutex<Vec<(String, String, String, String)>>,
+    script_notifier: Mutex<Option<ScriptNotifier>>,
     pub(crate) compile_error: Option<String>,
     tls_opened: AtomicI64,
     tls_failed: AtomicI64,
@@ -691,6 +692,7 @@ impl Processing {
             store_path: Mutex::new(None),
             resources: Arc::new(ResourceStore::default()),
             notifications: Mutex::new(Vec::new()),
+            script_notifier: Mutex::new(None),
             compile_error: if problems.is_empty() {
                 None
             } else {
@@ -768,6 +770,13 @@ impl Processing {
 
     pub fn take_notifications(&self) -> Vec<Notification> {
         std::mem::take(&mut *self.notifications.lock().unwrap())
+    }
+
+    /// `ui_processing.go` SetUIScriptNotificationHandler: script
+    /// `$notification.post()` calls are pushed to the host as they
+    /// happen (and still queued for `take_notifications`).
+    pub fn set_script_notifier(&self, notifier: Option<ScriptNotifier>) {
+        *self.script_notifier.lock().unwrap() = notifier;
     }
 
     /// `manager.go` Status / `ui_capture.go` ReadUICaptureStatus.
@@ -2497,6 +2506,7 @@ fn engine_network(engine: &Arc<crate::Engine>) -> serde_json::Value {
 
 /// (title, subtitle, body, open_url)
 pub type Notification = (String, String, String, String);
+pub type ScriptNotifier = Arc<dyn Fn(Notification) + Send + Sync>;
 pub type ScriptDial = Arc<dyn Fn(&str, u16) -> Result<StdTcpStream, CoreError> + Send + Sync>;
 
 struct ScriptHost {
@@ -2750,10 +2760,16 @@ impl Processing {
             note(&format!("{label}: {message}"));
             let _ = level;
         }
+        let posted: Vec<Notification> = notifications.lock().unwrap().iter().cloned().collect();
         self.notifications
             .lock()
             .unwrap()
-            .extend(notifications.lock().unwrap().iter().cloned());
+            .extend(posted.iter().cloned());
+        if let Some(notifier) = self.script_notifier.lock().unwrap().clone() {
+            for notification in &posted {
+                notifier(notification.clone());
+            }
+        }
         self.store_flush();
         result
     }

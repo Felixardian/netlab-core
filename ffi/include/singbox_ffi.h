@@ -17,6 +17,7 @@
 #ifndef SINGBOX_FFI_H
 #define SINGBOX_FFI_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -24,6 +25,8 @@ extern "C" {
 #endif
 
 typedef struct SbService SbService;
+typedef struct SbWarpTask SbWarpTask;
+typedef struct SbHttpTask SbHttpTask;
 
 typedef struct SbPlatformCallbacks {
     void *user_data;
@@ -112,6 +115,86 @@ int32_t sbffi_ui_remove_provider_subscription(const char *config,
                                               char **err_out);
 int32_t sbffi_ui_list_config_providers(const char *config, char **out,
                                        char **err_out);
+
+/* SBR ui_* batch 3: LAN proxy, retired-capture migration,
+ * profile file decode, WARP/HTTP tasks, module describe,
+ * capture status/CA, script notifications (libbox
+ * SetUILANProxyEnabled/ReadUILANProxyListeners,
+ * RemoveUIRetiredCaptureOptions, DecodeProfileContent,
+ * NewUIWARPRegistrationTask, NewUIHTTPTask,
+ * DescribeProfileModule(Panels), StopUICapture,
+ * ReadUICaptureStatus, GenerateUICaptureCA,
+ * SetUIScriptNotificationHandler). Task handles mirror the
+ * gomobile task objects: blocking call on the caller thread,
+ * close cancels from any thread, destroy frees. */
+int32_t sbffi_ui_set_lan_proxy_enabled(const char *config,
+                                       int32_t enabled,
+                                       int32_t initial_port, char **out,
+                                       char **err_out);
+int32_t sbffi_ui_read_lan_proxy_listeners(
+    const char *config, const char *interface_addresses_json,
+    char **out, char **err_out);
+int32_t sbffi_ui_remove_retired_capture_options(const char *config,
+                                                char **out,
+                                                char **err_out);
+/* Out JSON {name,type,config,remotePath,autoUpdate,
+ * autoUpdateInterval,lastUpdated}; type 0 local, 1 iCloud,
+ * 2 remote. */
+int32_t sbffi_ui_decode_profile_content(const uint8_t *data,
+                                        size_t data_len, char **out,
+                                        char **err_out);
+/* Direct (device-network) WARP task; host admits it only while
+ * the service is stopped. One-shot: register exactly once. */
+int32_t sbffi_ui_warp_task_create(SbWarpTask **out_task,
+                                  char **err_out);
+int32_t sbffi_ui_warp_task_register(SbWarpTask *task,
+                                    const char *name,
+                                    int32_t http_version, char **out,
+                                    char **err_out);
+int32_t sbffi_ui_warp_task_register_wireguard(SbWarpTask *task,
+                                              const char *name,
+                                              char **out,
+                                              char **err_out);
+void sbffi_ui_warp_task_close(SbWarpTask *task);
+void sbffi_ui_warp_task_destroy(SbWarpTask *task);
+int32_t sbffi_ui_http_task_create(SbHttpTask **out_task,
+                                  char **err_out);
+int32_t sbffi_ui_http_task_profile_get(SbHttpTask *task,
+                                       const char *url,
+                                       const char *user_agent,
+                                       char **out, char **err_out);
+void sbffi_ui_http_task_close(SbHttpTask *task);
+void sbffi_ui_http_task_destroy(SbHttpTask *task);
+int32_t sbffi_ui_describe_profile_module(const char *config,
+                                         const char *id, char **out,
+                                         char **err_out);
+int32_t sbffi_ui_describe_profile_module_panels(const char *config,
+                                                char **out,
+                                                char **err_out);
+int32_t sbffi_ui_stop_capture(void);
+/* service may be NULL (inactive status shape). */
+int32_t sbffi_ui_read_capture_status(SbService *service, char **out,
+                                     char **err_out);
+/* Sign a 32-byte SHA-256 digest; write ASN.1 DER signature into
+ * sig_buf (cap 80), set *sig_len; return 0 on success. */
+typedef int32_t (*SbCaptureSignFn)(void *user_data,
+                                   const uint8_t *digest,
+                                   size_t digest_len, uint8_t *sig_buf,
+                                   size_t sig_cap, size_t *sig_len);
+int32_t sbffi_ui_generate_capture_ca(const uint8_t *public_key_der,
+                                     size_t public_key_len,
+                                     SbCaptureSignFn sign,
+                                     void *user_data, char **out,
+                                     char **err_out);
+typedef void (*SbScriptNotificationFn)(void *user_data,
+                                       const char *title,
+                                       const char *subtitle,
+                                       const char *body,
+                                       const char *url);
+/* Process-global; NULL callback clears. service may be NULL. */
+int32_t sbffi_ui_set_script_notification_handler(
+    SbService *service, SbScriptNotificationFn callback,
+    void *user_data, char **err_out);
 
 SbService *sbffi_service_create(const char *config,
                                 const SbPlatformCallbacks *callbacks,

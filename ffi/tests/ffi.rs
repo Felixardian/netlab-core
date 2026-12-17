@@ -845,3 +845,126 @@ fn ffi_ui_subscription_and_provider_transforms() {
     assert_eq!(result.code, SBFFI_ERROR);
     assert_eq!(result.err.unwrap(), "a current configuration is required");
 }
+
+#[test]
+fn ui_batch3_document_and_task_surface() {
+    unsafe {
+        // LAN toggle + listeners.
+        let config = cstring(r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#);
+        let mut out: *mut c_char = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            sbffi_ui_set_lan_proxy_enabled(config.as_ptr(), 1, 2080, &mut out, &mut err),
+            SBFFI_OK
+        );
+        let created = take_string(out);
+        assert!(created.contains("\"sbr-lan\""), "{created}");
+        let created_c = cstring(&created);
+        let addresses = cstring(r#"[{"address":"192.168.1.2","interface":"wlan0"}]"#);
+        assert_eq!(
+            sbffi_ui_read_lan_proxy_listeners(
+                created_c.as_ptr(),
+                addresses.as_ptr(),
+                &mut out,
+                &mut err
+            ),
+            SBFFI_OK
+        );
+        let listeners = take_string(out);
+        assert!(listeners.contains("192.168.1.2:2080"), "{listeners}");
+        // Retired capture migration.
+        let retired = cstring(r#"{"experimental":{"http_debug":{"enabled":true}}}"#);
+        assert_eq!(
+            sbffi_ui_remove_retired_capture_options(retired.as_ptr(), &mut out, &mut err),
+            SBFFI_OK
+        );
+        assert!(!take_string(out).contains("http_debug"));
+        // Profile decode: invalid message errors, valid round-trips
+        // through the engine encoder shape (gzip profile file).
+        assert_eq!(
+            sbffi_ui_decode_profile_content([9u8, 1].as_ptr(), 2, &mut out, &mut err),
+            SBFFI_ERROR
+        );
+        assert!(take_string(err).contains("invalid message"));
+        // Capture status without a service + stop no-op.
+        assert_eq!(sbffi_ui_stop_capture(), SBFFI_OK);
+        assert_eq!(
+            sbffi_ui_read_capture_status(std::ptr::null_mut(), &mut out, &mut err),
+            SBFFI_OK
+        );
+        assert!(take_string(out).contains("\"mitmActive\":false"));
+        // WARP task handle: invalid name errors without network,
+        // reuse errors, close/destroy are safe.
+        let mut warp: *mut SbWarpTask = std::ptr::null_mut();
+        assert_eq!(sbffi_ui_warp_task_create(&mut warp, &mut err), SBFFI_OK);
+        let empty = cstring("  ");
+        assert_eq!(
+            sbffi_ui_warp_task_register_wireguard(warp, empty.as_ptr(), &mut out, &mut err),
+            SBFFI_ERROR
+        );
+        assert!(take_string(err).contains("invalid WARP node name"));
+        let name = cstring("WARP");
+        assert_eq!(
+            sbffi_ui_warp_task_register(warp, name.as_ptr(), 2, &mut out, &mut err),
+            SBFFI_ERROR
+        );
+        assert!(take_string(err).contains("already used"));
+        sbffi_ui_warp_task_close(warp);
+        sbffi_ui_warp_task_destroy(warp);
+        // HTTP task against a loopback server (real chain).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                assert!(request.contains("User-Agent: SFA test"), "{request}");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        let mut http: *mut SbHttpTask = std::ptr::null_mut();
+        assert_eq!(sbffi_ui_http_task_create(&mut http, &mut err), SBFFI_OK);
+        let url = cstring(&format!("http://{addr}/profile.json"));
+        let agent = cstring("SFA test");
+        assert_eq!(
+            sbffi_ui_http_task_profile_get(http, url.as_ptr(), agent.as_ptr(), &mut out, &mut err),
+            SBFFI_OK
+        );
+        assert_eq!(take_string(out), "{}");
+        sbffi_ui_http_task_close(http);
+        sbffi_ui_http_task_destroy(http);
+        // Describe aliases.
+        let module_config = cstring(
+            r#"{"experimental":{"modules":[{"id":"m1","enabled":true,"content":"{\"format\":\"sbr-module\",\"version\":1,\"name\":\"M\"}"}]}}"#,
+        );
+        let id = cstring("m1");
+        assert_eq!(
+            sbffi_ui_describe_profile_module(
+                module_config.as_ptr(),
+                id.as_ptr(),
+                &mut out,
+                &mut err
+            ),
+            SBFFI_OK
+        );
+        assert!(take_string(out).contains("\"name\":\"M\""));
+        assert_eq!(
+            sbffi_ui_describe_profile_module_panels(module_config.as_ptr(), &mut out, &mut err),
+            SBFFI_OK
+        );
+        assert_eq!(take_string(out), "[]");
+        // Script notification handler set/clear without service.
+        assert_eq!(
+            sbffi_ui_set_script_notification_handler(
+                std::ptr::null_mut(),
+                None,
+                std::ptr::null_mut(),
+                &mut err
+            ),
+            SBFFI_OK
+        );
+    }
+}

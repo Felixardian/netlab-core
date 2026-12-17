@@ -75,6 +75,43 @@
 //!     external fun nativeUiRemoveProviderSubscription(
 //!         config: String, tag: String): String
 //!     external fun nativeUiListConfigProviders(config: String): String
+//!     // SBR ui_* batch 3.
+//!     external fun nativeUiSetLanProxyEnabled(config: String,
+//!         enabled: Boolean, initialPort: Int): String
+//!     external fun nativeUiReadLanProxyListeners(config: String,
+//!         interfaceAddressesJson: String): String
+//!     external fun nativeUiRemoveRetiredCaptureOptions(
+//!         config: String): String
+//!     external fun nativeUiDecodeProfileContent(
+//!         data: ByteArray): String // ProfileContent JSON
+//!     external fun nativeUiWarpTaskCreate(): Long
+//!     external fun nativeUiWarpTaskRegister(task: Long,
+//!         name: String, httpVersion: Int): String
+//!     external fun nativeUiWarpTaskRegisterWireGuard(task: Long,
+//!         name: String): String
+//!     external fun nativeUiWarpTaskClose(task: Long)
+//!     external fun nativeUiWarpTaskDestroy(task: Long)
+//!     external fun nativeUiHttpTaskCreate(): Long
+//!     external fun nativeUiHttpTaskProfileGet(task: Long,
+//!         url: String, userAgent: String): String
+//!     external fun nativeUiHttpTaskClose(task: Long)
+//!     external fun nativeUiHttpTaskDestroy(task: Long)
+//!     external fun nativeUiDescribeProfileModule(config: String,
+//!         id: String): String
+//!     external fun nativeUiDescribeProfileModulePanels(
+//!         config: String): String
+//!     external fun nativeUiStopCapture()
+//!     external fun nativeUiReadCaptureStatus(handle: Long): String
+//!     external fun nativeUiGenerateCaptureCa(
+//!         publicKeyDer: ByteArray, signer: CaptureSigner): String
+//!     external fun nativeUiSetScriptNotificationHandler(
+//!         handle: Long, handler: ScriptNotificationHandler?)
+//! }
+//!
+//! interface CaptureSigner { fun sign(digest: ByteArray): ByteArray }
+//! interface ScriptNotificationHandler {
+//!     fun onScriptNotification(title: String, subtitle: String,
+//!         body: String, url: String)
 //! }
 //! ```
 //!
@@ -1063,4 +1100,457 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiListConfigPro
             sbffi_ui_list_config_providers(config, out, err)
         })
     })
+}
+
+// ---- SBR ui_* batch 3 ----
+
+fn java_bytes(env: &mut JNIEnv, array: &::jni::objects::JByteArray) -> Option<Vec<u8>> {
+    env.convert_byte_array(array).ok()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiSetLanProxyEnabled(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    enabled: jboolean,
+    initial_port: jint,
+) -> jstring {
+    let Some(config) = java_string(&mut env, &config) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| unsafe {
+            sbffi_ui_set_lan_proxy_enabled(config, i32::from(enabled != 0), initial_port, out, err)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiReadLanProxyListeners(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    interface_addresses: JString,
+) -> jstring {
+    let (Some(config), Some(addresses)) = (
+        java_string(&mut env, &config),
+        java_string(&mut env, &interface_addresses),
+    ) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| {
+            with_cstring(&addresses, |addresses| unsafe {
+                sbffi_ui_read_lan_proxy_listeners(config, addresses, out, err)
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveRetiredCaptureOptions(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+) -> jstring {
+    let Some(config) = java_string(&mut env, &config) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| unsafe {
+            sbffi_ui_remove_retired_capture_options(config, out, err)
+        })
+    })
+}
+
+/// Returns ProfileContent JSON.
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDecodeProfileContent(
+    mut env: JNIEnv,
+    _class: JClass,
+    data: ::jni::objects::JByteArray,
+) -> jstring {
+    let Some(data) = java_bytes(&mut env, &data) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| unsafe {
+        sbffi_ui_decode_profile_content(data.as_ptr(), data.len(), out, err)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskCreate(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jlong {
+    let mut task: *mut SbWarpTask = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let code = unsafe { sbffi_ui_warp_task_create(&mut task, &mut err) };
+    if code != SBFFI_OK {
+        throw(&mut env, &cstr(err));
+        unsafe { sbffi_free_string(err) };
+        return 0;
+    }
+    task as usize as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskRegister(
+    mut env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+    name: JString,
+    http_version: jint,
+) -> jstring {
+    let Some(name) = java_string(&mut env, &name) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&name, |name| unsafe {
+            sbffi_ui_warp_task_register(
+                task as usize as *mut SbWarpTask,
+                name,
+                http_version,
+                out,
+                err,
+            )
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskRegisterWireGuard(
+    mut env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+    name: JString,
+) -> jstring {
+    let Some(name) = java_string(&mut env, &name) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&name, |name| unsafe {
+            sbffi_ui_warp_task_register_wireguard(task as usize as *mut SbWarpTask, name, out, err)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskClose(
+    _env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+) {
+    unsafe { sbffi_ui_warp_task_close(task as usize as *mut SbWarpTask) };
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+) {
+    unsafe { sbffi_ui_warp_task_destroy(task as usize as *mut SbWarpTask) };
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskCreate(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jlong {
+    let mut task: *mut SbHttpTask = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let code = unsafe { sbffi_ui_http_task_create(&mut task, &mut err) };
+    if code != SBFFI_OK {
+        throw(&mut env, &cstr(err));
+        unsafe { sbffi_free_string(err) };
+        return 0;
+    }
+    task as usize as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskProfileGet(
+    mut env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+    url: JString,
+    user_agent: JString,
+) -> jstring {
+    let (Some(url), Some(user_agent)) = (
+        java_string(&mut env, &url),
+        java_string(&mut env, &user_agent),
+    ) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&url, |url| {
+            with_cstring(&user_agent, |user_agent| unsafe {
+                sbffi_ui_http_task_profile_get(
+                    task as usize as *mut SbHttpTask,
+                    url,
+                    user_agent,
+                    out,
+                    err,
+                )
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskClose(
+    _env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+) {
+    unsafe { sbffi_ui_http_task_close(task as usize as *mut SbHttpTask) };
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+) {
+    unsafe { sbffi_ui_http_task_destroy(task as usize as *mut SbHttpTask) };
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDescribeProfileModule(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    id: JString,
+) -> jstring {
+    let (Some(config), Some(id)) = (java_string(&mut env, &config), java_string(&mut env, &id))
+    else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| {
+            with_cstring(&id, |id| unsafe {
+                sbffi_ui_describe_profile_module(config, id, out, err)
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDescribeProfileModulePanels(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+) -> jstring {
+    let Some(config) = java_string(&mut env, &config) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| unsafe {
+            sbffi_ui_describe_profile_module_panels(config, out, err)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiStopCapture(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    sbffi_ui_stop_capture();
+}
+
+/// handle 0 = no service (inactive status shape).
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiReadCaptureStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    call_json(&mut env, |out, err| unsafe {
+        sbffi_ui_read_capture_status(service(handle), out, err)
+    })
+}
+
+unsafe extern "C" fn jni_capture_sign(
+    user_data: *mut c_void,
+    digest: *const u8,
+    digest_len: usize,
+    sig_buf: *mut u8,
+    sig_cap: usize,
+    sig_len: *mut usize,
+) -> i32 {
+    let Some(cb) = callbacks_from(user_data) else {
+        return 1;
+    };
+    // SAFETY: digest_len readable bytes per callback contract.
+    let digest = unsafe { std::slice::from_raw_parts(digest, digest_len) }.to_vec();
+    let signature = cb.with_env(|env, obj| {
+        let array = env.byte_array_from_slice(&digest).ok()?;
+        let value = env
+            .call_method(obj, "sign", "([B)[B", &[JValue::Object(&array)])
+            .ok()?;
+        let object = value.l().ok()?;
+        if object.is_null() {
+            return None;
+        }
+        env.convert_byte_array(&::jni::objects::JByteArray::from(object))
+            .ok()
+    });
+    match signature {
+        Some(signature) if !signature.is_empty() && signature.len() <= sig_cap => {
+            // SAFETY: sig_buf has sig_cap bytes per contract.
+            unsafe {
+                std::ptr::copy_nonoverlapping(signature.as_ptr(), sig_buf, signature.len());
+                *sig_len = signature.len();
+            }
+            0
+        }
+        _ => 1,
+    }
+}
+
+/// signer: object with `fun sign(digest: ByteArray): ByteArray`
+/// (libbox UICaptureSigner; Android Keystore NONEwithECDSA).
+/// Returns the CA certificate PEM.
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiGenerateCaptureCa(
+    mut env: JNIEnv,
+    _class: JClass,
+    public_key_der: ::jni::objects::JByteArray,
+    signer: JObject,
+) -> jstring {
+    let Some(der) = java_bytes(&mut env, &public_key_der) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    if signer.is_null() {
+        throw(&mut env, "null signer");
+        return std::ptr::null_mut();
+    }
+    let vm = match env.get_java_vm() {
+        Ok(vm) => vm,
+        Err(error) => {
+            throw(&mut env, &format!("get JavaVM: {error}"));
+            return std::ptr::null_mut();
+        }
+    };
+    let object = match env.new_global_ref(&signer) {
+        Ok(object) => object,
+        Err(error) => {
+            throw(&mut env, &format!("global ref signer: {error}"));
+            return std::ptr::null_mut();
+        }
+    };
+    let state = Box::into_raw(Box::new(JniCallbacks { vm, object }));
+    let result = call_json(&mut env, |out, err| unsafe {
+        sbffi_ui_generate_capture_ca(
+            der.as_ptr(),
+            der.len(),
+            Some(jni_capture_sign),
+            state as *mut c_void,
+            out,
+            err,
+        )
+    });
+    // SAFETY: signer state only used during the call above.
+    drop(unsafe { Box::from_raw(state) });
+    result
+}
+
+static JNI_SCRIPT_HANDLER: StdMutex<Option<usize>> = StdMutex::new(None);
+
+unsafe extern "C" fn jni_script_notification(
+    user_data: *mut c_void,
+    title: *const c_char,
+    subtitle: *const c_char,
+    body: *const c_char,
+    url: *const c_char,
+) {
+    if let Some(cb) = callbacks_from(user_data) {
+        let fields = [cstr(title), cstr(subtitle), cstr(body), cstr(url)];
+        cb.with_env(|env, obj| {
+            let strings: Vec<JString> = fields
+                .iter()
+                .map(|field| env.new_string(field))
+                .collect::<Result<_, _>>()
+                .ok()?;
+            env.call_method(
+                obj,
+                "onScriptNotification",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(&strings[0]),
+                    JValue::Object(&strings[1]),
+                    JValue::Object(&strings[2]),
+                    JValue::Object(&strings[3]),
+                ],
+            )
+            .ok()
+            .map(|_| ())
+        });
+    }
+}
+
+/// handler: object with `fun onScriptNotification(title: String,
+/// subtitle: String, body: String, url: String)`, or null to
+/// clear. handle 0 = no service yet (global registration).
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiSetScriptNotificationHandler(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    handler: JObject,
+) {
+    let mut registry = JNI_SCRIPT_HANDLER.lock().unwrap();
+    if let Some(previous) = registry.take() {
+        // SAFETY: previous handler state box, replaced now.
+        drop(unsafe { Box::from_raw(previous as *mut JniCallbacks) });
+    }
+    if handler.is_null() {
+        call_void(&mut env, |err| unsafe {
+            sbffi_ui_set_script_notification_handler(
+                service(handle),
+                None,
+                std::ptr::null_mut(),
+                err,
+            )
+        });
+        return;
+    }
+    let vm = match env.get_java_vm() {
+        Ok(vm) => vm,
+        Err(error) => {
+            throw(&mut env, &format!("get JavaVM: {error}"));
+            return;
+        }
+    };
+    let object = match env.new_global_ref(&handler) {
+        Ok(object) => object,
+        Err(error) => {
+            throw(&mut env, &format!("global ref handler: {error}"));
+            return;
+        }
+    };
+    let state = Box::into_raw(Box::new(JniCallbacks { vm, object }));
+    *registry = Some(state as usize);
+    drop(registry);
+    call_void(&mut env, |err| unsafe {
+        sbffi_ui_set_script_notification_handler(
+            service(handle),
+            Some(jni_script_notification),
+            state as *mut c_void,
+            err,
+        )
+    });
 }
