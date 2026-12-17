@@ -435,7 +435,9 @@ async fn unimplemented_services_listed_at_startup() {
     let err = engine.start_services().await.unwrap_err().to_string();
     for needle in [
         "service api[api] dashboard download",
-        "service derp[derp] mesh_with",
+        // derp mesh_with dial-out is implemented now; the derp
+        // service in this config still fails later on missing
+        // TLS/config_path, after the unimplemented listing.
         "service ccm[ccm] usages_path",
         "certificate_provider acme[acme]",
         // http_clients[hc] is implemented for downloads now;

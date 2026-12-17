@@ -159,7 +159,7 @@ trojan/anytls/naive/snell/hysteria/hysteria2/tuic/cns/direct.
 | api | done | gRPC-Web unary subset + dashboard static + CORS + Bearer; streaming/native gRPC/websocket not ported |
 | resolved | done | DNS listener UDP+TCP; D-Bus registration not ported |
 | ssm-api | done | user CRUD + traffic stats, cache_path persistence |
-| derp | done | frame relay, naclbox, verify_client_key/url admission, STUN; mesh_with dial-out and verify_client_endpoint/inbound error |
+| derp | done | frame relay, naclbox, verify_client_key/url admission, STUN, mesh_with dial-out; verify_client_endpoint/inbound error |
 | hysteria-realm | done | register/heartbeat/SSE/connect over HTTP/1.1 |
 | oom-killer | done | /proc pressure modes, closes tracked connections |
 | usbip-server / usbip-client | done | devlist/import wire protocol + sysfs; URB forwarding/VHCI not ported (import returns DeviceError) |
@@ -257,7 +257,7 @@ SBR integration step. "Type coverage complete" is not
   P-256/P-384 KEM + DNS-HTTPS query-only, OpenConnect DTLS,
   MASQUE HTTP/1.1+2, IKEv2 cert/EAP/rekey, OpenVPN
   tls-crypt-v2/renegotiation, api streaming/native gRPC, derp
-  mesh dial-out, usbip URB/VHCI, ccm/ocm usage + websocket,
+  usbip URB/VHCI, ccm/ocm usage + websocket,
   certificate providers, network_namespaces,
   v2ray_api, DNS dhcp/mdns/endpoint servers, processing zstd +
   Surge profile-line syntax, ffi stubs (see ffi/README.md).

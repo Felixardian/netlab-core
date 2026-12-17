@@ -696,6 +696,80 @@ async fn derp_verify_client_url_admission() {
 }
 
 #[tokio::test]
+async fn derp_mesh_dial_out_relay() {
+    // Two derp services meshed with each other; a client on A
+    // reaches a client on B through the mesh forwarder.
+    let mesh_psk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let port_a = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let port_b = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut engines = Vec::new();
+    for (name, port, peer_port) in [("a", port_a, port_b), ("b", port_b, port_a)] {
+        let dir = temp_dir(&format!("derp-mesh-{name}"));
+        let config_path = dir.join("derp.json");
+        let config = format!(
+            r#"{{
+              "log": {{"disabled": true}},
+              "outbounds": [{{"type": "direct", "tag": "direct"}}],
+              "services": [
+                {{"type": "derp", "tag": "derp", "listen": "127.0.0.1",
+                  "listen_port": {port},
+                  "config_path": {path:?}, "tls": {tls},
+                  "mesh_psk": "{mesh_psk}",
+                  "mesh_with": [{{"server": "127.0.0.1",
+                                  "server_port": {peer_port},
+                                  "tls": {{"enabled": true,
+                                           "server_name": "localhost",
+                                           "insecure": true}}}}]}}
+              ]
+            }}"#,
+            path = config_path.to_string_lossy(),
+            tls = tls_inbound_json()
+        );
+        let engine = Engine::new(option::parse(&config).unwrap());
+        engine.start_services().await.unwrap();
+        engines.push(engine);
+    }
+    let addr_a: SocketAddr = format!("127.0.0.1:{port_a}").parse().unwrap();
+    let addr_b: SocketAddr = format!("127.0.0.1:{port_b}").parse().unwrap();
+    let mut alice = DerpMockClient::connect(addr_a, [11u8; 32]).await;
+    let mut bob = DerpMockClient::connect(addr_b, [22u8; 32]).await;
+    // Mesh watch registration is async; retry the send until
+    // the forwarder is registered on A.
+    let mut payload = bob.public.to_vec();
+    payload.extend_from_slice(b"mesh-packet");
+    let mut received = None;
+    for _ in 0..20 {
+        DerpMockClient::write_frame(&mut alice.stream, 0x04, &payload).await;
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            DerpMockClient::read_frame(&mut bob.stream),
+        )
+        .await
+        {
+            Ok(frame) => {
+                received = Some(frame);
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    let (frame_type, payload) = received.expect("mesh packet never arrived");
+    assert_eq!(frame_type, 0x05);
+    assert_eq!(&payload[..32], &alice.public);
+    assert_eq!(&payload[32..], b"mesh-packet");
+}
+
+#[tokio::test]
 async fn derp_requires_tls_and_config_path() {
     for (service, needle) in [
         (

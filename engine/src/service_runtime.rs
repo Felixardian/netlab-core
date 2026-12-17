@@ -17,7 +17,8 @@
 //!   RecvPacket/PeerGone/PeerPresent/Ping/Pong/KeepAlive/
 //!   NotePreferred/WatchConns/ClosePeer/ForwardPacket with
 //!   mesh key), probe/bootstrap-dns/home/robots/generate_204,
-//!   STUN binding responder. Mesh dial-out (`mesh_with`) and
+//!   STUN binding responder, mesh dial-out (`mesh_with`:
+//!   WatchConns + packet forwarders, reconnect loop).
 //!   verify_client_endpoint/inbound require tailscale/tailcat
 //!   and fail startup listing them; verify_client_key and
 //!   verify_client_url (admission POST) are enforced.
@@ -1535,6 +1536,10 @@ struct DerpState {
     watchers: Mutex<Vec<tokio::sync::mpsc::Sender<Vec<u8>>>>,
     verify_keys: Vec<[u8; 32]>,
     verify_urls: Vec<(String, option::HttpClient)>,
+    /// Remote peer key -> (mesh connection id, frame sender)
+    /// (derpserver AddPacketForwarder).
+    #[allow(clippy::type_complexity)]
+    forwarders: Mutex<HashMap<[u8; 32], (u64, tokio::sync::mpsc::Sender<Vec<u8>>)>>,
     mesh_key: Option<String>,
     home: Option<String>,
 }
@@ -1857,9 +1862,29 @@ async fn derp_serve_client(
                             .try_send(derp_encode_frame(derp_frame::RECV_PACKET, &out));
                     }
                     None => {
-                        let mut out = dest.to_vec();
-                        out.push(0x01); // peerGoneReasonNotHere
-                        let _ = tx.try_send(derp_encode_frame(derp_frame::PEER_GONE, &out));
+                        // Mesh forwarder (derpserver
+                        // AddPacketForwarder): ForwardPacket
+                        // src+dst+packet to the mesh peer.
+                        let forwarder = state
+                            .forwarders
+                            .lock()
+                            .unwrap()
+                            .get(&dest)
+                            .map(|(_, tx)| tx.clone());
+                        match forwarder {
+                            Some(forwarder) => {
+                                let mut out = client_public.to_vec();
+                                out.extend_from_slice(&dest);
+                                out.extend_from_slice(&payload[32..]);
+                                let _ = forwarder
+                                    .try_send(derp_encode_frame(derp_frame::FORWARD_PACKET, &out));
+                            }
+                            None => {
+                                let mut out = dest.to_vec();
+                                out.push(0x01); // peerGoneReasonNotHere
+                                let _ = tx.try_send(derp_encode_frame(derp_frame::PEER_GONE, &out));
+                            }
+                        }
                     }
                 }
             }
@@ -2093,6 +2118,220 @@ pub(crate) fn stun_binding_response(packet: &[u8], source: SocketAddr) -> Option
     Some(out)
 }
 
+/// Mesh dial-out client (derphttp.Client with MeshKey +
+/// WatchConnectionChanges): connect, WatchConns, register a
+/// packet forwarder per remote peer, reconnect with backoff
+/// (RunWatchConnectionLoop).
+async fn derp_mesh_loop(engine: Arc<Engine>, state: Arc<DerpState>, mesh: option::DerpMeshWith) {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        match derp_mesh_session(&engine, &state, &mesh, id).await {
+            Ok(()) => backoff = Duration::from_secs(1),
+            Err(e) => {
+                engine.log(LogLevel::Warn, format!("derp mesh({}): {e}", mesh.server));
+            }
+        }
+        state
+            .forwarders
+            .lock()
+            .unwrap()
+            .retain(|_, (owner, _)| *owner != id);
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn derp_mesh_session(
+    engine: &Arc<Engine>,
+    state: &Arc<DerpState>,
+    mesh: &option::DerpMeshWith,
+    id: u64,
+) -> Result<(), CoreError> {
+    use adapter::DialContext;
+    let hostname = if mesh.host.is_empty() {
+        mesh.server.clone()
+    } else {
+        mesh.host.clone()
+    };
+    let tls_enabled = mesh.tls.as_ref().is_some_and(|t| t.enabled);
+    let port = if mesh.server_port != 0 {
+        mesh.server_port
+    } else if tls_enabled {
+        443
+    } else {
+        80
+    };
+    let ctx: Arc<dyn DialContext> = engine.clone();
+    let target = common::Target {
+        host: mesh.server.clone(),
+        port,
+        network: "tcp".into(),
+        inbound: String::new(),
+        meta: Default::default(),
+    };
+    let mut stream: BoxStream = if let Some(detour) = &mesh.detour {
+        ctx.dial_detour(Some(detour), &target).await?
+    } else {
+        let resolver = mesh.domain_resolver.as_ref();
+        let ips = ctx
+            .resolve_domain(
+                &mesh.server,
+                resolver.and_then(|r| r.server_tag()),
+                resolver.and_then(|r| r.strategy.as_deref()),
+                "",
+                true,
+            )
+            .await?;
+        let mut last_err = msg("derp mesh host did not resolve");
+        let mut connected = None;
+        for ip in ips {
+            match common::with_dialer_options(
+                mesh.dialer.clone(),
+                common::connect_tcp(SocketAddr::new(ip, port)),
+            )
+            .await
+            {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = e.into(),
+            }
+        }
+        Box::pin(connected.ok_or(last_err)?)
+    };
+    if tls_enabled {
+        let tls = mesh.tls.clone().unwrap_or_default();
+        stream = transport::tls::tls_wrap(stream, &tls, &hostname).await?;
+    }
+    let host_header = if (tls_enabled && port == 443) || (!tls_enabled && port == 80) {
+        hostname.clone()
+    } else if hostname.contains(':') && !hostname.starts_with('[') {
+        format!("[{hostname}]:{port}")
+    } else {
+        format!("{hostname}:{port}")
+    };
+    stream
+        .write_all(
+            format!(
+                "GET /derp HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    // Read 101 head; leftover bytes feed the frame reader.
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(msg("derp mesh: unexpected EOF in upgrade"));
+        }
+        head.extend_from_slice(&chunk[..n]);
+        if head.len() > 64 * 1024 {
+            return Err(msg("derp mesh: upgrade head too large"));
+        }
+    };
+    if !head.starts_with(b"HTTP/1.1 101") && !head.starts_with(b"HTTP/1.0 101") {
+        return Err(msg(format!(
+            "derp mesh: upgrade rejected: {}",
+            String::from_utf8_lossy(&head[..head.len().min(120)])
+        )));
+    }
+    let mut buffered = head[head_end..].to_vec();
+    // FrameServerKey.
+    let (frame_type, payload) = derp_read_frame(&mut stream, &mut buffered)
+        .await
+        .ok_or_else(|| msg("derp mesh: no server key"))?;
+    if frame_type != derp_frame::SERVER_KEY || payload.len() < 40 {
+        return Err(msg("derp mesh: bad server key frame"));
+    }
+    let server_public: [u8; 32] = payload[8..40].try_into().unwrap();
+    // FrameClientInfo with meshKey (derp.ClientInfo).
+    let info = serde_json::json!({
+        "version": DERP_PROTOCOL_VERSION,
+        "meshKey": state.mesh_key.clone().unwrap_or_default(),
+    });
+    let nonce = random_bytes::<24>();
+    let sealed = nacl_box_seal(
+        &server_public,
+        &state.private_key,
+        &nonce,
+        info.to_string().as_bytes(),
+    )
+    .ok_or_else(|| msg("derp mesh: seal client info"))?;
+    let mut payload = state.public_key.to_vec();
+    payload.extend_from_slice(&nonce);
+    payload.extend_from_slice(&sealed);
+    stream
+        .write_all(&derp_encode_frame(derp_frame::CLIENT_INFO, &payload))
+        .await?;
+    // FrameServerInfo.
+    let (frame_type, _) = derp_read_frame(&mut stream, &mut buffered)
+        .await
+        .ok_or_else(|| msg("derp mesh: no server info"))?;
+    if frame_type != derp_frame::SERVER_INFO {
+        return Err(msg("derp mesh: bad server info frame"));
+    }
+    stream
+        .write_all(&derp_encode_frame(derp_frame::WATCH_CONNS, &[]))
+        .await?;
+    stream.flush().await?;
+    engine.log(
+        LogLevel::Info,
+        format!("derp mesh({}) connected", mesh.server),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if write_half.write_all(&frame).await.is_err() {
+                break;
+            }
+            let _ = write_half.flush().await;
+        }
+    });
+    let result = async {
+        loop {
+            let Some((frame_type, payload)) = derp_read_frame(&mut read_half, &mut buffered).await
+            else {
+                return Err(msg("derp mesh: connection closed"));
+            };
+            match frame_type {
+                derp_frame::PEER_PRESENT if payload.len() >= 32 => {
+                    let key: [u8; 32] = payload[..32].try_into().unwrap();
+                    if key != state.public_key {
+                        state
+                            .forwarders
+                            .lock()
+                            .unwrap()
+                            .insert(key, (id, tx.clone()));
+                    }
+                }
+                derp_frame::PEER_GONE if payload.len() >= 32 => {
+                    let key: [u8; 32] = payload[..32].try_into().unwrap();
+                    let mut forwarders = state.forwarders.lock().unwrap();
+                    if forwarders.get(&key).is_some_and(|(owner, _)| *owner == id) {
+                        forwarders.remove(&key);
+                    }
+                }
+                derp_frame::PING => {
+                    let _ = tx.try_send(derp_encode_frame(derp_frame::PONG, &payload));
+                }
+                _ => {}
+            }
+        }
+    }
+    .await;
+    writer.abort();
+    result
+}
+
 async fn start_derp(engine: &Arc<Engine>, service: &option::Service) -> Result<(), CoreError> {
     // service/derp/service.go NewService validation.
     if !service.tls.as_ref().is_some_and(|tls| tls.enabled) {
@@ -2119,7 +2358,7 @@ async fn start_derp(engine: &Arc<Engine>, service: &option::Service) -> Result<(
             return Err(msg("key must contain exactly 64 hex digits"));
         }
     }
-    if service.mesh_with && mesh_key.is_none() {
+    if !service.mesh_with.is_empty() && mesh_key.is_none() {
         return Err(msg("missing mesh psk"));
     }
     let mut verify_keys = Vec::new();
@@ -2144,6 +2383,7 @@ async fn start_derp(engine: &Arc<Engine>, service: &option::Service) -> Result<(
         watchers: Mutex::new(Vec::new()),
         verify_keys,
         verify_urls,
+        forwarders: Mutex::new(HashMap::new()),
         mesh_key,
         home: service.home.clone(),
     });
@@ -2165,6 +2405,7 @@ async fn start_derp(engine: &Arc<Engine>, service: &option::Service) -> Result<(
             }
         });
     }
+    let mesh_state = state.clone();
     serve_tcp(
         engine,
         service,
@@ -2177,6 +2418,15 @@ async fn start_derp(engine: &Arc<Engine>, service: &option::Service) -> Result<(
         },
     )
     .await?;
+    // Mesh dial-out (service/derp/service.go startMeshWithHost,
+    // PostStart): one reconnecting mesh client per mesh_with.
+    for mesh in &service.mesh_with {
+        tokio::spawn(derp_mesh_loop(
+            engine.clone(),
+            mesh_state.clone(),
+            mesh.clone(),
+        ));
+    }
     Ok(())
 }
 
@@ -3481,9 +3731,6 @@ pub(crate) fn service_unimplemented(service: &option::Service) -> Vec<String> {
             }
         }
         "derp" => {
-            if service.mesh_with {
-                bad.push(format!("{label} mesh_with dial-out unimplemented"));
-            }
             if !service.verify_client_endpoint.is_empty() {
                 bad.push(format!("{label} verify_client_endpoint unimplemented"));
             }

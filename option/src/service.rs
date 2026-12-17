@@ -484,6 +484,19 @@ const LISTEN_KEYS: &[&str] = &[
 /// cannot honor them fail startup listing all of them.
 /// option/tailscale.go DERPVerifyClientURLOptions: url +
 /// embedded HTTPClientOptions (http_client field).
+/// option/tailscale.go DERPMeshOptions: server options + host
+/// + tls + dialer options.
+#[derive(Debug, Clone, Default)]
+pub struct DerpMeshWith {
+    pub server: String,
+    pub server_port: u16,
+    pub host: String,
+    pub tls: Option<TlsOptions>,
+    pub detour: Option<String>,
+    pub domain_resolver: Option<DomainResolver>,
+    pub dialer: common::DialerOptions,
+}
+
 #[derive(Debug, Clone)]
 pub struct DerpVerifyClientUrl {
     pub url: String,
@@ -516,7 +529,7 @@ pub struct Service {
     pub verify_client_inbound: Vec<String>,
     pub verify_client_key: Vec<String>,
     pub home: Option<String>,
-    pub mesh_with: bool,
+    pub mesh_with: Vec<DerpMeshWith>,
     pub mesh_psk: Option<String>,
     pub mesh_psk_file: Option<String>,
     pub stun_listen: Option<ListenOptions>,
@@ -789,9 +802,26 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                 }
             }
             service.home = get_str(obj, "home").filter(|s| !s.is_empty());
-            service.mesh_with = obj
-                .get("mesh_with")
-                .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()));
+            for entry in match obj.get("mesh_with") {
+                Some(Value::Array(a)) => a.clone(),
+                Some(v) => vec![v.clone()],
+                None => Vec::new(),
+            } {
+                let entry = obj_of(&entry, "services[derp].mesh_with")?;
+                let mut allowed: Vec<&str> = vec!["server", "server_port", "host", "tls"];
+                allowed.extend_from_slice(DIALER_KEYS);
+                check_keys(entry, &allowed, "services[derp].mesh_with")?;
+                let dialer = parse_dialer_options(entry, "services[derp].mesh_with")?;
+                service.mesh_with.push(DerpMeshWith {
+                    server: get_str(entry, "server").unwrap_or_default(),
+                    server_port: get_u16(entry, "server_port").unwrap_or(0),
+                    host: get_str(entry, "host").unwrap_or_default(),
+                    tls: parse_tls(entry, "services[derp].mesh_with")?,
+                    detour: get_str(entry, "detour").filter(|d| !d.is_empty()),
+                    domain_resolver: opt_resolver(entry)?,
+                    dialer,
+                });
+            }
             service.mesh_psk = get_str(obj, "mesh_psk").filter(|s| !s.is_empty());
             service.mesh_psk_file = get_str(obj, "mesh_psk_file").filter(|s| !s.is_empty());
             if let Some(stun) = obj.get("stun") {
