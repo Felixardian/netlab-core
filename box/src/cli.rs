@@ -283,8 +283,17 @@ fn run_generation(options: option::Options) -> Result<RunSignal, String> {
         .map_err(|e| e.to_string())?;
     let result = runtime.block_on(async move {
         let engine = engine::Engine::new(options);
+        // Desktop Linux: built-in TUN platform (/dev/net/tun +
+        // iproute2 auto_route); other platforms need a host
+        // open_tun callback and error explicitly without one.
+        #[cfg(target_os = "linux")]
+        let platform = engine::linux_tun::LinuxTunPlatform;
+        #[cfg(target_os = "linux")]
+        let platform_ref: Option<&dyn adapter::TunPlatform> = Some(&platform);
+        #[cfg(not(target_os = "linux"))]
+        let platform_ref: Option<&dyn adapter::TunPlatform> = None;
         engine
-            .start_with_platform(None)
+            .start_with_platform(platform_ref)
             .await
             .map_err(|e| format!("start service: {e}"))?;
         Ok::<_, String>(wait_signal(&engine).await)

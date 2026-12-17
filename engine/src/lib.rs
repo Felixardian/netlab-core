@@ -24,6 +24,8 @@ pub mod dns;
 pub mod geo;
 pub mod host;
 pub mod inbounds;
+#[cfg(target_os = "linux")]
+pub mod linux_tun;
 pub mod processing;
 pub mod provider;
 pub mod route;
