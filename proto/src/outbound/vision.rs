@@ -229,6 +229,12 @@ fn wrap_vless(
                         if app_wr.write_all(&chunk[..n]).await.is_err() {
                             break;
                         }
+                        // Still ack: after padding-end the TLS
+                        // bridge keeps record-at-a-time handover
+                        // (only direct switches it to raw copy).
+                        if let Some(splice) = &splice {
+                            splice.ack(n as u64);
+                        }
                     }
                 }
                 continue;

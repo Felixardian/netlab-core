@@ -1314,7 +1314,10 @@ impl Engine {
                     && transport.is_none()
                     && encryption.as_deref().is_none_or(|e| e.is_empty()))
                 .then(common::VisionSplice::new);
-                let dial = async {
+                // Boxed: the splice-scoped future otherwise
+                // inflates dial_leaf_inner's state machine and
+                // detour chains overflow the stack.
+                let dial = Box::pin(async {
                     let stream = self
                         .dial_transport_stream(
                             &server,
@@ -1333,7 +1336,7 @@ impl Engine {
                             None => stream,
                         };
                     protocol::vless_dial(stream, &uuid, flow.as_deref(), target).await
-                };
+                });
                 match splice {
                     Some(splice) => common::with_vision_splice(splice, dial).await,
                     None => dial.await,
