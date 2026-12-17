@@ -483,8 +483,8 @@ fn parse_inbound_multiplex(
 }
 
 /// V2Ray transport on a server inbound (option/v2ray_transport.go):
-/// modeled via the shared parser; ws/httpupgrade/grpc/http
-/// servers are implemented, quic/xhttp error explicitly.
+/// modeled via the shared parser; ws/httpupgrade/grpc/http/quic
+/// servers are implemented, xhttp errors explicitly.
 fn parse_inbound_transport(
     obj: &Map<String, Value>,
     what: &str,
@@ -497,9 +497,10 @@ fn parse_inbound_transport(
                 Some(Transport::WebSocket { .. })
                 | Some(Transport::HttpUpgrade { .. })
                 | Some(Transport::Grpc { .. })
-                | Some(Transport::Http { .. }) => Ok(transport),
+                | Some(Transport::Http { .. })
+                | Some(Transport::Quic) => Ok(transport),
                 Some(other) => Err(invalid(format!(
-                    "{what}: inbound transport {} unimplemented (ws/httpupgrade/grpc/http only)",
+                    "{what}: inbound transport {} unimplemented (ws/httpupgrade/grpc/http/quic only)",
                     other.type_name()
                 ))),
                 None => Ok(None),

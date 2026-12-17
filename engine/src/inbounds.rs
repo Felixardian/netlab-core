@@ -362,6 +362,89 @@ impl Engine {
                 }
                 Ok(addr)
             }
+            InboundKind::Vless {
+                tls,
+                transport: Some(option::Transport::Quic),
+                ..
+            }
+            | InboundKind::Vmess {
+                tls,
+                transport: Some(option::Transport::Quic),
+                ..
+            }
+            | InboundKind::Trojan {
+                tls,
+                transport: Some(option::Transport::Quic),
+                ..
+            } => {
+                // transport/v2rayquic server: UDP listener, TLS
+                // (ALPN h3) is the QUIC crypto layer, each bi
+                // stream is a proxy connection. Re-enter
+                // dispatch_conn with tls/transport cleared so
+                // detour injection and protocol handling reuse
+                // the TCP path.
+                let tls = tls
+                    .as_ref()
+                    .filter(|t| t.enabled)
+                    .ok_or_else(|| msg("quic transport inbound: tls.enabled is required"))?;
+                let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
+                    .parse()
+                    .map_err(|_| msg("quic transport inbound: bad listen address"))?;
+                let endpoint = quic_server::quic_endpoint(
+                    bind,
+                    tls,
+                    &["h3"],
+                    &option::QuicOptions::default(),
+                    None,
+                    None,
+                    "",
+                    None,
+                )
+                .await?;
+                let addr = endpoint.local_addr().ok();
+                let local = addr.unwrap_or(bind);
+                let mut synthetic = inbound.clone();
+                match &mut synthetic.kind {
+                    InboundKind::Vless {
+                        listen,
+                        tls,
+                        transport,
+                        ..
+                    }
+                    | InboundKind::Vmess {
+                        listen,
+                        tls,
+                        transport,
+                        ..
+                    }
+                    | InboundKind::Trojan {
+                        listen,
+                        tls,
+                        transport,
+                        ..
+                    } => {
+                        listen.proxy_protocol = false;
+                        *tls = None;
+                        *transport = None;
+                    }
+                    _ => unreachable!(),
+                }
+                let engine = self.clone();
+                let handler: quic_server::QuicStreamHandler = Arc::new(move |stream, source| {
+                    let engine = engine.clone();
+                    let synthetic = synthetic.clone();
+                    Box::pin(async move {
+                        if let Err(e) = engine
+                            .dispatch_conn(synthetic, stream, source, local, Vec::new())
+                            .await
+                        {
+                            eprintln!("quic transport inbound dispatch error: {e}");
+                        }
+                    })
+                });
+                tokio::spawn(quic_server::serve_v2ray_quic(endpoint, handler));
+                Ok(addr)
+            }
             _ => Ok(Some(self.start_tcp_inbound(inbound).await?)),
         }
     }

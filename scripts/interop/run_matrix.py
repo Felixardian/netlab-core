@@ -177,7 +177,7 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
     """Return (server_config, client_config, udp_server)."""
     listen = {"listen": "127.0.0.1", "listen_port": server_port}
     server_addr = {"server": "127.0.0.1", "server_port": server_port}
-    udp = proto in ("hysteria", "hysteria-xplus", "hysteria2", "tuic", "hysteria2-salamander", "hysteria2-gecko")
+    udp = proto in ("hysteria", "hysteria-xplus", "hysteria2", "tuic", "hysteria2-salamander", "hysteria2-gecko", "vless-quic")
     if proto == "ss2022":
         inbound = {"type": "shadowsocks", "tag": "in", **listen,
                    "method": "2022-blake3-aes-128-gcm",
@@ -338,6 +338,15 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
                    "transport": transport}
         outbound = {"type": "vless", "tag": "proxy", **server_addr,
                     "uuid": UUID, "tls": tls_client(["h2"]),
+                    "transport": transport}
+    elif proto == "vless-quic":
+        transport = {"type": "quic"}
+        inbound = {"type": "vless", "tag": "in", **listen,
+                   "users": [{"name": "u", "uuid": UUID}],
+                   "tls": tls_server(cert, key, ["h3"]),
+                   "transport": transport}
+        outbound = {"type": "vless", "tag": "proxy", **server_addr,
+                    "uuid": UUID, "tls": tls_client(["h3"]),
                     "transport": transport}
     elif proto == "shadowtls":
         # ss2022 inner protocol via detour (official
@@ -635,7 +644,7 @@ PROTOCOLS = [
     "hysteria", "hysteria-xplus",
     "hysteria2", "hysteria2-salamander", "hysteria2-gecko", "tuic", "anytls",
     "socks", "http", "naive", "snell", "snell-raw",
-    "vless-grpc", "vless-http", "shadowtls", "vless-reality", "wireguard",
+    "vless-grpc", "vless-http", "vless-quic", "shadowtls", "vless-reality", "wireguard",
     "ss-mux-h2mux", "ss-mux-smux", "ss-mux-yamux", "ss-mux-padding",
 ]
 

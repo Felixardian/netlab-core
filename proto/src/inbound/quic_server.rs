@@ -1821,3 +1821,36 @@ mod qpack_tests {
         );
     }
 }
+
+/// transport/v2rayquic server: QUIC connection (ALPN h3),
+/// each bidirectional stream is one proxy connection handed
+/// to `handler` with the peer address (official
+/// transport/v2rayquic server.go: AcceptStream loop).
+pub type QuicStreamHandler = Arc<
+    dyn Fn(BoxStream, SocketAddr) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub async fn serve_v2ray_quic(endpoint: quinn::Endpoint, handler: QuicStreamHandler) {
+    while let Some(incoming) = endpoint.accept().await {
+        let handler = handler.clone();
+        tokio::spawn(async move {
+            let Ok(connection) = incoming.await else {
+                return;
+            };
+            let source = connection.remote_address();
+            loop {
+                match connection.accept_bi().await {
+                    Ok((send, recv)) => {
+                        let handler = handler.clone();
+                        tokio::spawn(async move {
+                            handler(quic_stream(send, recv), source).await;
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+}
