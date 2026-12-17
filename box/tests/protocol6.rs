@@ -2295,7 +2295,11 @@ async fn vision_padding_echo() {
                             out.extend_from_slice(&uuid);
                             first_block = false;
                         }
-                        out.push(2u8); // padding-end
+                        // Vision commands: 0 continue, 1 padding-end,
+                        // 2 padding-direct. Echo with continue: the
+                        // client pads every block (never sends end), so
+                        // the mock must keep padding too.
+                        out.push(0u8); // continue
                         out.extend_from_slice(&(content_len as u16).to_be_bytes());
                         out.extend_from_slice(&10u16.to_be_bytes());
                         out.extend_from_slice(&content);
@@ -2303,7 +2307,7 @@ async fn vision_padding_echo() {
                         if s.write_all(&out).await.is_err() {
                             break;
                         }
-                        if command == 2 {
+                        if command == 1 {
                             within_padding = false;
                         }
                     } else {
