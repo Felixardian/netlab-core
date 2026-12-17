@@ -256,7 +256,7 @@ SBR integration step. "Type coverage complete" is not
 - Corners: snell v6 shaped profile, multiplex brutal, ECH
   DNS-HTTPS query-only, OpenConnect DTLS,
   IKEv2 cert/EAP/rekey, OpenVPN
-  renegotiation, api streaming/native gRPC,
+  renegotiation, api streaming,
   usbip URB/VHCI, ccm/ocm usage + websocket,
   certificate providers, network_namespaces,
   DNS dhcp/mdns/endpoint servers, processing

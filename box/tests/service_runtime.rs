@@ -1388,3 +1388,49 @@ async fn v2ray_api_stats_grpc() {
     let trailers = body.trailers().await.unwrap().unwrap();
     assert_eq!(trailers.get("grpc-status").unwrap(), "0");
 }
+
+#[tokio::test]
+async fn api_native_grpc_h2() {
+    let config = r#"{
+      "log": {"disabled": true},
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "services": [
+        {"type": "api", "tag": "api", "listen": "127.0.0.1", "listen_port": 0,
+         "secret": "s3cret"}
+      ]
+    }"#;
+    let engine = Engine::new(option::parse(config).unwrap());
+    engine.start_services().await.unwrap();
+    let addr = engine.service_addr("api").unwrap();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (mut send_request, connection) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("http://localhost/daemon.StartedService/GetVersion")
+        .header("content-type", "application/grpc")
+        .header("authorization", "Bearer s3cret")
+        .body(())
+        .unwrap();
+    let (response, mut send_stream) = send_request.send_request(request, false).unwrap();
+    send_stream
+        .send_data(bytes::Bytes::from(vec![0u8, 0, 0, 0, 0]), true)
+        .unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body();
+    let mut raw = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        let _ = body.flow_control().release_capacity(chunk.len());
+        raw.extend_from_slice(&chunk);
+    }
+    assert!(
+        String::from_utf8_lossy(&raw).contains(env!("CARGO_PKG_VERSION")),
+        "{raw:?}"
+    );
+    let trailers = body.trailers().await.unwrap().unwrap();
+    assert_eq!(trailers.get("grpc-status").unwrap(), "0");
+}

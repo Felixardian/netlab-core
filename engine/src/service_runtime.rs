@@ -2,10 +2,10 @@
 //!
 //! Implemented subsets, each against the official source:
 //! - api (`service/api`, `daemon/started_service.proto`):
-//!   gRPC-Web (HTTP/1.1) + dashboard static files + CORS +
-//!   Bearer secret; unary methods implemented, streaming
-//!   methods return gRPC Unimplemented. Native gRPC over h2
-//!   and the websocket bridge are not ported.
+//!   gRPC-Web (HTTP/1.1) + native gRPC over h2 (h2c preface
+//!   mux) + dashboard static files + CORS + Bearer secret;
+//!   unary methods implemented, streaming methods return
+//!   gRPC Unimplemented. Websocket bridge not ported.
 //! - resolved (`service/resolved`): DNS listener (UDP+TCP,
 //!   default 127.0.0.53:53) forwarding into the DNS router.
 //!   The D-Bus `org.freedesktop.resolve1` registration is a
@@ -3146,6 +3146,160 @@ fn start_dashboard(engine: &Arc<Engine>, service: &option::Service) {
     });
 }
 
+/// Stream with a peeked prefix replayed before the inner
+/// stream (h2c preface detection for native gRPC).
+struct PrefixStream {
+    prefix: std::io::Cursor<Vec<u8>>,
+    inner: BoxStream,
+}
+
+impl tokio::io::AsyncRead for PrefixStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.prefix.position() < self.prefix.get_ref().len() as u64 {
+            let position = self.prefix.position();
+            let remaining = &self.prefix.get_ref()[position as usize..];
+            let n = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            self.prefix.set_position(position + n as u64);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PrefixStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Native gRPC over HTTP/2 (h2c or TLS h2 ALPN): same
+/// StartedService dispatch as gRPC-Web, grpc-status trailers.
+async fn handle_api_h2(engine: Arc<Engine>, stream: PrefixStream, service: Arc<option::Service>) {
+    let Ok(mut connection) = h2::server::handshake(stream).await else {
+        return;
+    };
+    while let Some(request) = connection.accept().await {
+        let Ok((request, mut respond)) = request else {
+            break;
+        };
+        let path = request.uri().path().to_string();
+        let authorized = match &service.secret {
+            None => true,
+            Some(secret) => {
+                request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(&format!("Bearer {secret}"))
+            }
+        };
+        let mut body = request.into_body();
+        let mut raw = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let Ok(chunk) = chunk else { break };
+            let _ = body.flow_control().release_capacity(chunk.len());
+            raw.extend_from_slice(&chunk);
+        }
+        let payload = grpc_web_unframe(&raw).unwrap_or_default();
+        let method = path.rsplit('/').next().unwrap_or_default();
+        let (status, message, response) = if !authorized {
+            (
+                GRPC_UNAUTHENTICATED,
+                "invalid authorization".to_string(),
+                Vec::new(),
+            )
+        } else if path.contains("grpc.health.v1.Health") && method == "Check" {
+            let mut out = Vec::new();
+            proto_wire::int32(&mut out, 1, 1);
+            (GRPC_OK, String::new(), out)
+        } else if path.contains("daemon.StartedService") {
+            api_dispatch(&engine, method, &payload).await
+        } else {
+            (
+                GRPC_UNIMPLEMENTED,
+                format!("unknown service {path}"),
+                Vec::new(),
+            )
+        };
+        let http_response = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let Ok(mut send) = respond.send_response(http_response, false) else {
+            continue;
+        };
+        if status == GRPC_OK {
+            let _ = send.send_data(bytes::Bytes::from(grpc_web_frame(&response, false)), false);
+        }
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", status.to_string().parse().unwrap());
+        if !message.is_empty() {
+            if let Ok(value) = message.parse() {
+                trailers.insert("grpc-message", value);
+            }
+        }
+        let _ = send.send_trailers(trailers);
+    }
+}
+
+/// Peek the h2c client preface; native gRPC clients send
+/// "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", browsers/dashboard use
+/// HTTP/1.1 on the same port (service/api server.go muxes
+/// h2c + HTTP/1.1 similarly).
+async fn handle_api_mux(engine: Arc<Engine>, mut stream: BoxStream, service: Arc<option::Service>) {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let mut prefix = Vec::new();
+    let mut chunk = [0u8; 24];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => prefix.extend_from_slice(&chunk[..n]),
+        }
+        if prefix.len() >= PREFACE.len() || !PREFACE.starts_with(&prefix) {
+            break;
+        }
+    }
+    if prefix.starts_with(PREFACE) {
+        handle_api_h2(
+            engine,
+            PrefixStream {
+                prefix: std::io::Cursor::new(prefix),
+                inner: stream,
+            },
+            service,
+        )
+        .await;
+    } else {
+        let stream: BoxStream = Box::pin(PrefixStream {
+            prefix: std::io::Cursor::new(prefix),
+            inner: stream,
+        });
+        handle_api(engine, stream, service).await;
+    }
+}
+
 async fn start_api(engine: &Arc<Engine>, service: &option::Service) -> Result<(), CoreError> {
     start_dashboard(engine, service);
     let service = Arc::new(service.clone());
@@ -3157,7 +3311,7 @@ async fn start_api(engine: &Arc<Engine>, service: &option::Service) -> Result<()
         move |engine, stream, _| {
             let service = service_for_handler.clone();
             async move {
-                handle_api(engine, stream, service).await;
+                handle_api_mux(engine, stream, service).await;
             }
         },
     )
