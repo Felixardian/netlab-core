@@ -830,6 +830,30 @@ pub(crate) fn parse_outbound_tagged(
                     }
                 }
             }
+            // sing-quic hysteria2 hop.go: hop_interval /
+            // hop_interval_max must parse and be positive, and max
+            // must not be below interval. Reject here instead of
+            // silently falling back to the 30s default at dial.
+            let hop_interval = get_str(obj, "hop_interval");
+            let hop_interval_max = get_str(obj, "hop_interval_max");
+            let hop = match &hop_interval {
+                Some(v) => Some(parse_duration(v).filter(|d| !d.is_zero()).ok_or_else(|| {
+                    invalid(format!("hysteria2 outbound: invalid hop_interval: {v}"))
+                })?),
+                None => None,
+            };
+            if let Some(v) = &hop_interval_max {
+                let max = parse_duration(v).filter(|d| !d.is_zero()).ok_or_else(|| {
+                    invalid(format!("hysteria2 outbound: invalid hop_interval_max: {v}"))
+                })?;
+                if let Some(hop) = hop {
+                    if max < hop {
+                        return Err(invalid(
+                            "hysteria2 outbound: hop_interval_max must not be less than hop_interval",
+                        ));
+                    }
+                }
+            }
             collect_unimpl(obj, "hysteria2 outbound", &extra)?;
             let up_mbps = obj.get("up_mbps").and_then(Value::as_i64).unwrap_or(0);
             let down_mbps = obj.get("down_mbps").and_then(Value::as_i64).unwrap_or(0);
@@ -879,8 +903,8 @@ pub(crate) fn parse_outbound_tagged(
                 obfs_min_packet_size,
                 obfs_max_packet_size,
                 server_ports: get_str_list(obj, "server_ports"),
-                hop_interval: get_str(obj, "hop_interval"),
-                hop_interval_max: get_str(obj, "hop_interval_max"),
+                hop_interval,
+                hop_interval_max,
             }
         }
         "tuic" => {
@@ -1365,7 +1389,7 @@ pub(crate) fn parse_outbound_tagged(
             collect_unimpl(obj, "hysteria outbound", &[])?;
 
             if let Some(hop) = get_str(obj, "hop_interval") {
-                if parse_duration(&hop).is_none() {
+                if parse_duration(&hop).is_none_or(|d| d.is_zero()) {
                     return Err(invalid(format!(
                         "hysteria outbound: invalid hop_interval: {hop}"
                     )));

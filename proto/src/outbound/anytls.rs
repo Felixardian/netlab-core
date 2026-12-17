@@ -13,15 +13,23 @@
 //! (commands, protocol version 2).
 //!
 //! Deviations (explicit): idle cleanup is lazy (on dial/release)
-//! instead of a background timer; stream-open watchdog (3s, from
-//! second stream) not implemented; UDP/UoT not implemented (no UDP
+//! instead of a background timer; UDP/UoT not implemented (no UDP
 //! data plane in this core yet).
+//!
+//! Session liveness (principle as in meow-rs / clash-rs anytls
+//! clients, implemented independently): close() tears down the
+//! underlying connection (reader task aborted, writer shut down),
+//! a stream-open watchdog (3s, from the second stream on a
+//! session, as sing-anytls session.go) kills a session whose SYN
+//! is never SYNACKed, and an idle session is heartbeat-probed
+//! (CMD_HEART_REQ) so a silently dead session is closed instead
+//! of being reused from the idle pool.
 
 use common::socksaddr;
 use common::{msg, BoxStream, CoreError, Target};
 use sha2::Digest;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -198,15 +206,20 @@ impl AnyTlsClient {
             }
         }
         while let Some((_, session)) = idle.pop() {
-            if !session.is_closed() {
-                return Some(session);
+            if session.is_dead() {
+                // Closed, or heartbeat overdue: tear the
+                // underlying connection down and never reuse.
+                session.close();
+                continue;
             }
+            return Some(session);
         }
         None
     }
 
     fn release(&self, session: Arc<Session>) {
-        if session.is_closed() {
+        if session.is_dead() {
+            session.close();
             return;
         }
         let mut idle = self.idle.lock().unwrap();
@@ -225,7 +238,7 @@ impl AnyTlsClient {
         pending.extend_from_slice(settings.as_bytes());
         let (rd, wr) = tokio::io::split(stream);
         let session = Arc::new(Session {
-            writer: AsyncMutex::new(wr),
+            writer: Arc::new(AsyncMutex::new(Some(wr))),
             streams: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(0),
             closed: AtomicBool::new(false),
@@ -234,11 +247,22 @@ impl AnyTlsClient {
             send_padding: AtomicBool::new(true),
             padding: self.padding.clone(),
             client: self.clone(),
+            reader_task: Mutex::new(None),
+            last_recv: Mutex::new(Instant::now()),
+            heart_pending_since: Mutex::new(None),
+            syn_watchdog_ms: AtomicU64::new(3_000),
+            heart_interval_ms: AtomicU64::new(self.params.idle_check_interval.as_millis() as u64),
+            heart_deadline_ms: AtomicU64::new(5_000),
         });
         let reader_session = session.clone();
-        tokio::spawn(async move {
+        let reader_task = tokio::spawn(async move {
             let _ = reader_session.read_loop(rd).await;
             reader_session.close();
+        });
+        *session.reader_task.lock().unwrap() = Some(reader_task);
+        let heart_session = session.clone();
+        tokio::spawn(async move {
+            heart_session.heartbeat_loop().await;
         });
         session
     }
@@ -276,9 +300,17 @@ fn frame_header(cmd: u8, stream_id: u32, len: usize) -> Vec<u8> {
     out
 }
 
+struct StreamEntry {
+    tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
+    /// Set when the peer SYNACKs this stream (success or error).
+    synacked: Arc<AtomicBool>,
+}
+
 pub struct Session {
-    writer: AsyncMutex<tokio::io::WriteHalf<BoxStream>>,
-    streams: Mutex<HashMap<u32, mpsc::UnboundedSender<Option<Vec<u8>>>>>,
+    /// Arc+Option so close() can take and shut down the write
+    /// half from a spawned task even while a write holds the lock.
+    writer: Arc<AsyncMutex<Option<tokio::io::WriteHalf<BoxStream>>>>,
+    streams: Mutex<HashMap<u32, StreamEntry>>,
     next_id: AtomicU32,
     closed: AtomicBool,
     pending: Mutex<Option<Vec<u8>>>,
@@ -286,27 +318,72 @@ pub struct Session {
     send_padding: AtomicBool,
     padding: Arc<Mutex<PaddingFactory>>,
     client: Arc<AnyTlsClient>,
+    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    last_recv: Mutex<Instant>,
+    /// When an unanswered heartbeat request was sent (idle only).
+    heart_pending_since: Mutex<Option<Instant>>,
+    syn_watchdog_ms: AtomicU64,
+    heart_interval_ms: AtomicU64,
+    heart_deadline_ms: AtomicU64,
 }
 
 impl Session {
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
+    /// Closed, or an idle heartbeat went unanswered past its
+    /// deadline (silently dead peer: NAT timeout, server restart
+    /// without FIN). Such a session must not be reused.
+    fn is_dead(&self) -> bool {
+        if self.is_closed() {
+            return true;
+        }
+        match *self.heart_pending_since.lock().unwrap() {
+            Some(since) => {
+                since.elapsed()
+                    > Duration::from_millis(self.heart_deadline_ms.load(Ordering::SeqCst))
+                    && *self.last_recv.lock().unwrap() <= since
+            }
+            None => false,
+        }
+    }
     fn has_streams(&self) -> bool {
         !self.streams.lock().unwrap().is_empty()
     }
+    /// Close the session AND the underlying connection: end all
+    /// streams, abort the reader task (dropping the read half)
+    /// and shut down the write half. Previously close() only set
+    /// a flag, leaking the socket and leaving the reader blocked
+    /// on a silent peer forever.
     fn close(&self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
         let streams: Vec<_> = self.streams.lock().unwrap().drain().collect();
-        for (_, tx) in streams {
-            let _ = tx.send(None);
+        for (_, entry) in streams {
+            let _ = entry.tx.send(None);
         }
-        // Writer shutdown wakes the reader via peer close in practice;
-        // dropping is handled when tasks end.
-        // Best-effort: writer task ends when the peer closes; the
-        // reader loop error path also lands here.
+        if let Some(task) = self.reader_task.lock().unwrap().take() {
+            task.abort();
+        }
+        // Shutdown needs &mut + await, and the writer lock may
+        // be held by the caller (write error path), so hand it
+        // to a task; it proceeds once the lock is released.
+        let writer = self.writer.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(_) => {
+                tokio::spawn(async move {
+                    if let Some(mut wr) = writer.lock().await.take() {
+                        let _ = wr.shutdown().await;
+                    }
+                });
+            }
+            Err(_) => {
+                if let Ok(mut writer) = writer.try_lock() {
+                    drop(writer.take());
+                }
+            }
+        }
     }
 
     async fn write_packet_locked(
@@ -373,6 +450,9 @@ impl Session {
 
     async fn write_locked_data(&self, data: Vec<u8>) -> Result<(), CoreError> {
         let mut writer = self.writer.lock().await;
+        let Some(writer) = writer.as_mut() else {
+            return Err(msg("anytls: session closed"));
+        };
         let pending = self.pending.lock().unwrap().take();
         let combined = match pending {
             Some(mut p) => {
@@ -381,7 +461,7 @@ impl Session {
             }
             None => data,
         };
-        let result = self.write_packet_locked(&mut writer, &combined).await;
+        let result = self.write_packet_locked(writer, &combined).await;
         if result.is_err() {
             self.close();
         }
@@ -406,7 +486,14 @@ impl Session {
         }
         let stream_id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
-        self.streams.lock().unwrap().insert(stream_id, tx);
+        let synacked = Arc::new(AtomicBool::new(false));
+        self.streams.lock().unwrap().insert(
+            stream_id,
+            StreamEntry {
+                tx,
+                synacked: synacked.clone(),
+            },
+        );
         // stream.go writeRequestLocked: SYN + PSH(socksaddr).
         let addr = socksaddr(&target.host, target.port);
         let mut request = frame_header(CMD_SYN, stream_id, 0);
@@ -415,6 +502,24 @@ impl Session {
         if let Err(e) = self.write_locked_data(request).await {
             self.streams.lock().unwrap().remove(&stream_id);
             return Err(e);
+        }
+        // SYN watchdog (sing-anytls session.go, from the second
+        // stream on a session): a reused idle session may be
+        // silently dead, so if this SYN is not SYNACKed in time
+        // the whole session is torn down instead of blackholing
+        // the stream. A stream that already finished (removed)
+        // does not condemn the session.
+        if stream_id > 1 {
+            let session = self.clone();
+            let watchdog = Duration::from_millis(self.syn_watchdog_ms.load(Ordering::SeqCst));
+            tokio::spawn(async move {
+                tokio::time::sleep(watchdog).await;
+                if !synacked.load(Ordering::SeqCst)
+                    && session.streams.lock().unwrap().contains_key(&stream_id)
+                {
+                    session.close();
+                }
+            });
         }
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
@@ -473,28 +578,41 @@ impl Session {
             if length > 0 {
                 rd.read_exact(&mut payload).await?;
             }
+            // Any inbound frame proves the peer is alive.
+            *self.last_recv.lock().unwrap() = Instant::now();
             match cmd {
                 CMD_PSH => {
                     if length == 0 {
                         continue;
                     }
-                    let tx = self.streams.lock().unwrap().get(&stream_id).cloned();
+                    let tx = self
+                        .streams
+                        .lock()
+                        .unwrap()
+                        .get(&stream_id)
+                        .map(|entry| entry.tx.clone());
                     if let Some(tx) = tx {
                         let _ = tx.send(Some(payload));
                     }
                 }
                 CMD_FIN => {
-                    if let Some(tx) = self.streams.lock().unwrap().remove(&stream_id) {
-                        let _ = tx.send(None);
+                    if let Some(entry) = self.streams.lock().unwrap().remove(&stream_id) {
+                        let _ = entry.tx.send(None);
                     }
                     self.client.release(self.clone());
                 }
                 CMD_SYNACK => {
+                    if let Some(entry) = self.streams.lock().unwrap().get(&stream_id) {
+                        entry.synacked.store(true, Ordering::SeqCst);
+                    }
                     if length > 0 {
-                        if let Some(tx) = self.streams.lock().unwrap().remove(&stream_id) {
-                            let _ = tx.send(None);
+                        if let Some(entry) = self.streams.lock().unwrap().remove(&stream_id) {
+                            let _ = entry.tx.send(None);
                         }
                     }
+                }
+                CMD_HEART_RESP => {
+                    *self.heart_pending_since.lock().unwrap() = None;
                 }
                 CMD_ALERT => {
                     return Err(msg(format!(
@@ -513,5 +631,188 @@ impl Session {
                 _ => {} // waste/settings/server-settings/unknown: discard
             }
         }
+    }
+
+    /// Idle-session heartbeat: while the session has no streams,
+    /// probe with CMD_HEART_REQ every heart_interval; if nothing
+    /// at all arrives within heart_deadline the peer is silently
+    /// dead and the session is closed so it is never reused.
+    /// Sessions with active streams are left alone (their traffic
+    /// proves liveness, and a server that does not answer client
+    /// heartbeats must not get a healthy busy session killed; an
+    /// idle one is simply redialed next time).
+    async fn heartbeat_loop(self: Arc<Self>) {
+        let mut last_probe = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if self.is_closed() {
+                return;
+            }
+            if self.has_streams() {
+                *self.heart_pending_since.lock().unwrap() = None;
+                last_probe = Instant::now();
+                continue;
+            }
+            if self.is_dead() {
+                self.close();
+                return;
+            }
+            let interval =
+                Duration::from_millis(self.heart_interval_ms.load(Ordering::SeqCst).max(1));
+            if last_probe.elapsed() >= interval
+                && self.heart_pending_since.lock().unwrap().is_none()
+            {
+                last_probe = Instant::now();
+                *self.heart_pending_since.lock().unwrap() = Some(Instant::now());
+                if self.write_frame(CMD_HEART_REQ, 0, &[]).await.is_err() {
+                    self.close();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client() -> Arc<AnyTlsClient> {
+        Arc::new(AnyTlsClient::new(AnyTlsParams {
+            password: "pw".into(),
+            client_metadata: "test".into(),
+            idle_check_interval: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(30),
+            min_idle_session: 0,
+        }))
+    }
+
+    fn target() -> Target {
+        Target {
+            host: "example.com".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: "in".into(),
+            meta: Default::default(),
+        }
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..100 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("condition not met within 5s");
+    }
+
+    #[tokio::test]
+    async fn close_closes_underlying_connection() {
+        let client = client();
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        let _stream = session.open_stream(&target()).await.unwrap();
+        session.close();
+        // Peer must observe EOF once buffered bytes drain: the
+        // write half is shut down, not merely flagged closed.
+        let mut buf = [0u8; 4096];
+        let eof = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match server_side.read(&mut buf).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(eof);
+        assert!(session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn syn_watchdog_kills_unacked_session() {
+        let client = client();
+        let (client_side, _server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        session.syn_watchdog_ms.store(100, Ordering::SeqCst);
+        let _first = session.open_stream(&target()).await.unwrap();
+        let mut second = session.open_stream(&target()).await.unwrap();
+        // Server never SYNACKs: watchdog tears the session down
+        // and the stream ends instead of blackholing.
+        wait_until(|| session.is_closed()).await;
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), second.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn synack_satisfies_watchdog() {
+        let client = client();
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        session.syn_watchdog_ms.store(100, Ordering::SeqCst);
+        let _first = session.open_stream(&target()).await.unwrap();
+        let _second = session.open_stream(&target()).await.unwrap();
+        server_side
+            .write_all(&frame_header(CMD_SYNACK, 2, 0))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!session.is_closed());
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_dead_idle_session_not_reused() {
+        let client = client();
+        let (client_side, _server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        session.heart_interval_ms.store(100, Ordering::SeqCst);
+        session.heart_deadline_ms.store(200, Ordering::SeqCst);
+        client.release(session.clone());
+        // Silent peer: probe goes unanswered, session is closed
+        // and take_idle never hands it out again.
+        wait_until(|| session.is_closed()).await;
+        assert!(client.take_idle().is_none());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_answered_idle_session_reused() {
+        let client = client();
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        session.heart_interval_ms.store(100, Ordering::SeqCst);
+        session.heart_deadline_ms.store(500, Ordering::SeqCst);
+        // Peer answers heartbeats (and drains probe bytes).
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                tokio::select! {
+                    read = server_side.read(&mut buf) => {
+                        if !matches!(read, Ok(n) if n > 0) { return; }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if server_side
+                            .write_all(&frame_header(CMD_HEART_RESP, 0, 0))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        client.release(session.clone());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!session.is_dead());
+        let reused = client.take_idle().expect("live idle session reused");
+        assert!(Arc::ptr_eq(&reused, &session));
+        session.close();
     }
 }

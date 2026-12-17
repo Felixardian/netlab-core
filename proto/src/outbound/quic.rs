@@ -359,15 +359,15 @@ async fn make_endpoint(
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if p.server_ports.is_empty() {
         socket
     } else {
-        Arc::new(transport::quic::HopSocket {
-            inner: socket,
-            ports: p.server_ports.to_vec(),
+        Arc::new(transport::quic::HopSocket::new(
+            socket,
+            p.server_ports.to_vec(),
+            p.server_port,
             // sing-quic hysteria/hop.go defaultHopInterval 30s.
-            interval: p.hop_interval.unwrap_or(Duration::from_secs(30)),
-            interval_max: p.hop_interval_max,
-            started: std::time::Instant::now(),
-            offset: (random_port_offset()) % p.server_ports.len(),
-        })
+            p.hop_interval.unwrap_or(Duration::from_secs(30)),
+            p.hop_interval_max,
+            (random_port_offset()) % p.server_ports.len(),
+        ))
     };
     Ok(quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),

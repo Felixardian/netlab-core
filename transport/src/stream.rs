@@ -11,8 +11,10 @@
 //! Deviations (explicit): each dial opens a fresh HTTP/2 or QUIC
 //! connection (official grpc/http/quic transports pool one
 //! connection per outbound and multiplex streams over it);
-//! grpc keepalive ping is approximated with h2 PING frames;
-//! ws ping frames are not answered with pong.
+//! grpc keepalive ping is approximated with h2 PING frames.
+//! WebSocket ping frames are answered with pong (RFC 6455
+//! §5.5.2, as gorilla/websocket does for official/meow-rs/
+//! clash-rs clients) and inbound frame length is capped.
 
 use crate::tls::tls_wrap;
 use common::{msg, BoxStream, CoreError};
@@ -164,19 +166,48 @@ async fn ws_handshake(
     Ok((stream, leftover))
 }
 
-/// Frame pumps for an established websocket.
-fn ws_bridge(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
-    let (app, bridge) = tokio::io::duplex(64 * 1024);
-    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+/// Inbound WebSocket frame payload cap. Without it a peer can
+/// declare a gigantic frame length and the pending buffer grows
+/// without bound waiting for a payload that never completes.
+/// 4 MiB is far above the frame sizes v2ray-style servers emit
+/// (typically <= 64 KiB) while bounding per-connection memory.
+const MAX_WS_FRAME: usize = 4 * 1024 * 1024;
+
+/// Frame pumps for an established websocket. The reader queues
+/// control replies (pong for ping, close echo) to the writer
+/// task over a channel so all writes to the socket stay in one
+/// task and cannot interleave mid-frame.
+fn ws_pump(
+    stream: BoxStream,
+    leftover: Vec<u8>,
+    mut app_rd: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    mut app_wr: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) {
     let (mut rd, mut wr) = tokio::io::split(stream);
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(64);
     tokio::spawn(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            match app_rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if write_ws_frame(&mut wr, &buf[..n]).await.is_err() {
-                        break;
+            tokio::select! {
+                biased;
+                ctrl = ctrl_rx.recv() => {
+                    match ctrl {
+                        Some((opcode, payload)) => {
+                            if write_ws_frame(&mut wr, opcode, &payload).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                read = app_rd.read(&mut buf) => {
+                    match read {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if write_ws_frame(&mut wr, 0x2, &buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -188,8 +219,12 @@ fn ws_bridge(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
         let mut chunk = [0u8; 16 * 1024];
         'outer: loop {
             let frame = loop {
-                if let Some(f) = try_parse_frame(&mut pending) {
-                    break f;
+                match try_parse_frame(&mut pending) {
+                    Ok(Some(f)) => break f,
+                    // Oversized / malformed frame: fail the
+                    // connection instead of buffering forever.
+                    Err(()) => break 'outer,
+                    Ok(None) => {}
                 }
                 match rd.read(&mut chunk).await {
                     Ok(0) | Err(_) => break 'outer,
@@ -203,12 +238,35 @@ fn ws_bridge(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
                         break;
                     }
                 }
-                0x8 => break,
-                _ => {}
+                // Ping: reply pong with identical payload
+                // (RFC 6455 §5.5.2). Servers that heartbeat with
+                // ping drop clients that never pong.
+                0x9 => {
+                    // Bounded queue: a ping flood drops pongs
+                    // instead of growing memory; a dead writer
+                    // ends the connection.
+                    match ctrl_tx.try_send((0xA, payload)) {
+                        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+                // Close: echo close, then end the read side.
+                0x8 => {
+                    let _ = ctrl_tx.try_send((0x8, payload));
+                    break;
+                }
+                _ => {} // pong and reserved: ignore
             }
         }
         let _ = app_wr.shutdown().await;
     });
+}
+
+/// Frame pumps for an established websocket.
+fn ws_bridge(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (app_rd, app_wr) = tokio::io::split(bridge);
+    ws_pump(stream, leftover, app_rd, app_wr);
     Box::pin(app)
 }
 
@@ -247,7 +305,7 @@ pub async fn ws_wrap(
         return Ok(ws_bridge(stream, leftover));
     }
     let (app, bridge) = tokio::io::duplex(64 * 1024);
-    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    let (mut app_rd, app_wr) = tokio::io::split(bridge);
     tokio::spawn(async move {
         // Collect early data from the first write.
         let mut first: Vec<u8> = Vec::new();
@@ -262,57 +320,18 @@ pub async fn ws_wrap(
         else {
             return;
         };
-        let (mut rd, mut wr) = tokio::io::split(stream);
-        // app -> ws frames (masked, binary)
-        tokio::spawn(async move {
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                match app_rd.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if write_ws_frame(&mut wr, &buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = wr.shutdown().await;
-        });
-        // ws frames -> app
-        let mut pending = leftover;
-        let mut chunk = [0u8; 16 * 1024];
-        'outer: loop {
-            let frame = loop {
-                if let Some(f) = try_parse_frame(&mut pending) {
-                    break f;
-                }
-                match rd.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break 'outer,
-                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
-                }
-            };
-            let (opcode, payload) = frame;
-            match opcode {
-                0x0..=0x2 => {
-                    if app_wr.write_all(&payload).await.is_err() {
-                        break;
-                    }
-                }
-                0x8 => break,
-                _ => {} // ping/pong: official replies pong; omitted
-            }
-        }
-        let _ = app_wr.shutdown().await;
+        ws_pump(stream, leftover, app_rd, app_wr);
     });
     Ok(Box::pin(app))
 }
 
 async fn write_ws_frame(
     wr: &mut tokio::io::WriteHalf<BoxStream>,
+    opcode: u8,
     payload: &[u8],
 ) -> std::io::Result<()> {
     let mask = random_bytes(4);
-    let mut frame = vec![0x82u8];
+    let mut frame = vec![0x80 | (opcode & 0x0F)];
     let n = payload.len();
     if n < 126 {
         frame.push(0x80 | n as u8);
@@ -328,30 +347,48 @@ async fn write_ws_frame(
     wr.write_all(&frame).await
 }
 
-fn try_parse_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+/// Parse one frame from `buf`. Ok(None) = need more bytes;
+/// Err(()) = malformed/oversized, connection must be dropped.
+/// Control frames (opcode >= 0x8) must be unfragmented and
+/// <= 125 bytes (RFC 6455 §5.5); data frames are capped at
+/// MAX_WS_FRAME so the pending buffer stays bounded.
+fn try_parse_frame(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
     if buf.len() < 2 {
-        return None;
+        return Ok(None);
     }
+    let fin = buf[0] & 0x80 != 0;
     let opcode = buf[0] & 0x0F;
     let masked = buf[1] & 0x80 != 0;
     let mut len = (buf[1] & 0x7F) as usize;
     let mut pos = 2;
     if len == 126 {
         if buf.len() < pos + 2 {
-            return None;
+            return Ok(None);
         }
         len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
         pos += 2;
     } else if len == 127 {
         if buf.len() < pos + 8 {
-            return None;
+            return Ok(None);
         }
-        len = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
+        let len64 = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap());
+        // Reject before the cast / pos+len can overflow and
+        // before buffering toward an absurd declared length.
+        if len64 > MAX_WS_FRAME as u64 {
+            return Err(());
+        }
+        len = len64 as usize;
         pos += 8;
+    }
+    if len > MAX_WS_FRAME {
+        return Err(());
+    }
+    if opcode >= 0x8 && (!fin || len > 125) {
+        return Err(());
     }
     let mask = if masked {
         if buf.len() < pos + 4 {
-            return None;
+            return Ok(None);
         }
         let m: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
         pos += 4;
@@ -360,7 +397,7 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
         None
     };
     if buf.len() < pos + len {
-        return None;
+        return Ok(None);
     }
     let mut payload: Vec<u8> = buf.drain(..pos + len).skip(pos).collect();
     if let Some(mask) = mask {
@@ -368,7 +405,7 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
             *b ^= mask[i % 4];
         }
     }
-    Some((opcode, payload))
+    Ok(Some((opcode, payload)))
 }
 
 /// transport/v2rayhttpupgrade client.
@@ -1036,7 +1073,8 @@ pub async fn wrap_tls_transport(
 
 #[cfg(test)]
 mod upgrade_request_tests {
-    use super::upgrade_request;
+    use super::{try_parse_frame, upgrade_request, ws_bridge, MAX_WS_FRAME};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn host_header_replaces_dial_host() {
@@ -1048,5 +1086,77 @@ mod upgrade_request_tests {
         assert_eq!(req.matches("Host:").count(), 1);
         assert!(req.contains("Host: cdn.example.com\r\n"));
         assert!(req.contains("X-Test: 1\r\n"));
+    }
+
+    #[test]
+    fn ws_frame_length_capped() {
+        // Declared length above the cap is rejected from the
+        // header alone, without buffering the payload.
+        let mut buf = vec![0x82u8, 127];
+        buf.extend_from_slice(&((MAX_WS_FRAME as u64 + 1).to_be_bytes()));
+        assert!(try_parse_frame(&mut buf).is_err());
+        let mut buf = vec![0x82u8, 127];
+        buf.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(try_parse_frame(&mut buf).is_err());
+        // Fragmented / oversized control frames are malformed.
+        assert!(try_parse_frame(&mut vec![0x09, 0]).is_err());
+        assert!(try_parse_frame(&mut vec![0x89, 126, 0, 126]).is_err());
+        // A normal ping parses.
+        let mut buf = vec![0x89u8, 2, b'h', b'i'];
+        assert_eq!(
+            try_parse_frame(&mut buf).unwrap(),
+            Some((0x9, b"hi".to_vec()))
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_ping_answered_with_pong() {
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let mut app = ws_bridge(Box::pin(client_side), Vec::new());
+        // Server sends ping "hi" + binary "yo" (unmasked).
+        server_side
+            .write_all(&[0x89, 2, b'h', b'i', 0x82, 2, b'y', b'o'])
+            .await
+            .unwrap();
+        // App receives only the data payload.
+        let mut data = [0u8; 2];
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.read_exact(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data, b"yo");
+        // Server receives a masked pong echoing "hi".
+        let mut frame = [0u8; 8];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server_side.read_exact(&mut frame),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame[0], 0x8A);
+        assert_eq!(frame[1], 0x80 | 2);
+        let mask = &frame[2..6];
+        let payload: Vec<u8> = frame[6..8]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect();
+        assert_eq!(payload, b"hi");
+    }
+
+    #[tokio::test]
+    async fn ws_oversized_frame_closes_connection() {
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let mut app = ws_bridge(Box::pin(client_side), Vec::new());
+        let mut header = vec![0x82u8, 127];
+        header.extend_from_slice(&((MAX_WS_FRAME as u64 + 1).to_be_bytes()));
+        server_side.write_all(&header).await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), app.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0, "oversized frame must end the app stream");
     }
 }

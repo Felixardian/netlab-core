@@ -563,23 +563,61 @@ impl quinn::AsyncUdpSocket for XPlusSocket {
 // hop_interval (default 30s upstream when unset... see
 // hysteria2 hop defaults; v1 hop.go uses the same interval
 // handling). Implemented as a socket wrapper rewriting the
-// destination port; replies from any hop port are accepted and
-// presented as from the current port so quinn path validation
-// sees a stable peer.
+// destination port.
+//
+// Source normalization (principle as in meow-rs / clash-rs
+// hysteria2 port hopping, implemented independently): replies
+// arrive from whichever hop port the server answered on, but
+// are presented to quinn as from the canonical address it
+// dialed (server IP + server_port, fixed for the life of the
+// connection). Rewriting to the *current* hop port instead
+// would change the peer address at every hop and force quinn
+// path validation (PATH_CHALLENGE) each time; the canonical
+// address never changes, so no revalidation is triggered.
 
 #[derive(Debug)]
 pub struct HopSocket {
     pub inner: Arc<dyn quinn::AsyncUdpSocket>,
     pub ports: Vec<u16>,
+    /// Port quinn dialed (server_port); replies from any hop
+    /// port are rewritten to this port.
+    pub canonical_port: u16,
     pub interval: std::time::Duration,
     /// sing-quic hysteria/hop.go hop_interval_max: each hop
     /// waits a random interval in [interval, interval_max].
     pub interval_max: Option<std::time::Duration>,
     pub started: std::time::Instant,
     pub offset: usize,
+    /// Sorted copy of `ports` for O(log n) source checks; a hop
+    /// range can name thousands of ports and poll_recv runs per
+    /// datagram.
+    ports_sorted: Vec<u16>,
 }
 
 impl HopSocket {
+    pub fn new(
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+        ports: Vec<u16>,
+        canonical_port: u16,
+        interval: std::time::Duration,
+        interval_max: Option<std::time::Duration>,
+        offset: usize,
+    ) -> Self {
+        let mut ports_sorted = ports.clone();
+        ports_sorted.sort_unstable();
+        ports_sorted.dedup();
+        Self {
+            inner,
+            ports,
+            canonical_port,
+            interval,
+            interval_max,
+            started: std::time::Instant::now(),
+            offset,
+            ports_sorted,
+        }
+    }
+
     fn current_port(&self) -> u16 {
         if self.ports.is_empty() {
             return 0;
@@ -642,12 +680,122 @@ impl quinn::AsyncUdpSocket for HopSocket {
         let result = self.inner.poll_recv(cx, bufs, meta);
         if let Poll::Ready(Ok(count)) = &result {
             for meta in meta.iter_mut().take(*count) {
-                meta.addr.set_port(self.current_port());
+                // Only hop-port replies are normalized; anything
+                // else keeps its real source so genuine peer
+                // migration / stray packets stay visible to quinn.
+                if meta.addr.port() == self.canonical_port
+                    || self.ports_sorted.binary_search(&meta.addr.port()).is_ok()
+                {
+                    meta.addr.set_port(self.canonical_port);
+                }
             }
         }
         result
     }
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.inner.local_addr()
+    }
+}
+
+#[cfg(test)]
+mod hop_tests {
+    use super::HopSocket;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    /// Inner socket that always "receives" one datagram from a
+    /// fixed source port.
+    #[derive(Debug)]
+    struct FakeInner(std::sync::Mutex<u16>);
+
+    impl quinn::AsyncUdpSocket for FakeInner {
+        fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+            #[derive(Debug)]
+            struct Poller;
+            impl quinn::UdpPoller for Poller {
+                fn poll_writable(
+                    self: std::pin::Pin<&mut Self>,
+                    _cx: &mut Context,
+                ) -> Poll<std::io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+            }
+            Box::pin(Poller)
+        }
+        fn try_send(&self, _transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn poll_recv(
+            &self,
+            _cx: &mut Context,
+            bufs: &mut [std::io::IoSliceMut<'_>],
+            meta: &mut [quinn::udp::RecvMeta],
+        ) -> Poll<std::io::Result<usize>> {
+            bufs[0][0] = 1;
+            meta[0] = quinn::udp::RecvMeta {
+                addr: std::net::SocketAddr::from(([127, 0, 0, 1], *self.0.lock().unwrap())),
+                len: 1,
+                stride: 1,
+                ecn: None,
+                dst_ip: None,
+            };
+            Poll::Ready(Ok(1))
+        }
+        fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+            Ok(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        }
+    }
+
+    fn recv_port(socket: &HopSocket) -> u16 {
+        let waker = futures_task_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut buf = [0u8; 64];
+        let mut bufs = [std::io::IoSliceMut::new(&mut buf)];
+        let mut meta = [quinn::udp::RecvMeta {
+            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            len: 0,
+            stride: 0,
+            ecn: None,
+            dst_ip: None,
+        }];
+        match quinn::AsyncUdpSocket::poll_recv(socket, &mut cx, &mut bufs, &mut meta) {
+            Poll::Ready(Ok(1)) => meta[0].addr.port(),
+            other => panic!("unexpected poll_recv: {other:?}"),
+        }
+    }
+
+    fn futures_task_waker() -> std::task::Waker {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Noop(AtomicUsize);
+        impl std::task::Wake for Noop {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Arc::new(Noop(AtomicUsize::new(0))).into()
+    }
+
+    #[test]
+    fn hop_replies_normalized_to_canonical_port() {
+        let inner = Arc::new(FakeInner(std::sync::Mutex::new(20001)));
+        let socket = HopSocket::new(
+            inner.clone(),
+            vec![20000, 20001, 20002],
+            443,
+            // Tiny interval: the current hop port cycles quickly,
+            // but the presented source must stay canonical.
+            std::time::Duration::from_millis(1),
+            None,
+            0,
+        );
+        for source in [20000u16, 20001, 20002, 443] {
+            *inner.0.lock().unwrap() = source;
+            assert_eq!(recv_port(&socket), 443, "source {source}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert_eq!(recv_port(&socket), 443, "source {source} after hop");
+        }
+        // Non-hop sources are left alone.
+        *inner.0.lock().unwrap() = 9999;
+        assert_eq!(recv_port(&socket), 9999);
     }
 }

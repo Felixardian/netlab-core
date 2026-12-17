@@ -2152,30 +2152,44 @@ pub fn parse_signed_duration(s: &str) -> Option<std::time::Duration> {
 
 /// Detour field of a leaf outbound, if it has one.
 pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
+    // Go time.ParseDuration semantics (badoption.Duration): a bare
+    // "0" is valid, every other component needs a unit, and the
+    // result must fit. Never panics: negative, non-finite and
+    // overflowing inputs return None instead of reaching
+    // Duration::from_secs_f64 / `+=`, which panic on those.
     let mut rest = s.trim();
     if rest.is_empty() {
         return None;
     }
+    if rest == "0" {
+        return Some(std::time::Duration::ZERO);
+    }
     let mut total = std::time::Duration::ZERO;
     while !rest.is_empty() {
         let split = rest
-            .find(|c: char| c.is_ascii_alphabetic())
+            .find(|c: char| c.is_ascii_alphabetic() || c == 'µ' || c == 'μ')
             .unwrap_or(rest.len());
         let (num, tail) = rest.split_at(split);
         let value: f64 = num.parse().ok()?;
-        let (unit, next) = ["ms", "us", "µs", "ns", "s", "m", "h"]
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        let (unit, next) = ["ms", "us", "µs", "μs", "ns", "s", "m", "h"]
             .iter()
             .find_map(|u| tail.strip_prefix(u).map(|n| (*u, n)))?;
         let secs = match unit {
             "ns" => value / 1e9,
-            "us" | "µs" => value / 1e6,
+            "us" | "µs" | "μs" => value / 1e6,
             "ms" => value / 1e3,
             "s" => value,
             "m" => value * 60.0,
             "h" => value * 3600.0,
-            _ => unreachable!(),
+            _ => return None,
         };
-        total += std::time::Duration::from_secs_f64(secs);
+        if !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
+        total = total.checked_add(std::time::Duration::try_from_secs_f64(secs).ok()?)?;
         rest = next;
     }
     Some(total)
@@ -2203,6 +2217,60 @@ pub fn parse_cidr(s: &str) -> Option<(u128, u32, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_duration_never_panics() {
+        use std::time::Duration;
+        assert_eq!(parse_duration("0"), Some(Duration::ZERO));
+        assert_eq!(parse_duration("1m30s"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_duration("1.5s"), Some(Duration::from_millis(1500)));
+        // Negative / overflowing / non-finite used to panic inside
+        // Duration::from_secs_f64 or the `+=`.
+        for bad in [
+            "-5s",
+            "1h-30m",
+            "999999999999999999h",
+            "1e999h",
+            "18446744073709551615h",
+            "5",
+            "",
+            "s",
+            "5x",
+            "5ss",
+        ] {
+            assert_eq!(parse_duration(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn hop_interval_validated() {
+        // hysteria2 hop_interval/hop_interval_max were parsed but
+        // never validated: an illegal value silently fell back to
+        // the 30s default at dial time.
+        for (hop, max) in [
+            (r#""hop_interval":"bogus","#, ""),
+            (r#""hop_interval":"0s","#, ""),
+            (r#""hop_interval":"-5s","#, ""),
+            ("", r#""hop_interval_max":"bogus","#),
+            (r#""hop_interval":"30s","#, r#""hop_interval_max":"10s","#),
+        ] {
+            let config = format!(
+                r#"{{"outbounds":[{{"type":"hysteria2","tag":"a","server":"127.0.0.1",
+                   "server_port":443,"server_ports":["2000:3000"],{hop}{max}
+                   "tls":{{"enabled":true}}}}]}}"#
+            );
+            assert!(parse(&config).is_err(), "{config}");
+        }
+        // hysteria (v1) zero hop interval is rejected too.
+        let err = parse(
+            r#"{"outbounds":[{"type":"hysteria","tag":"a","server":"127.0.0.1",
+               "server_port":443,"server_ports":["2000:3000"],"hop_interval":"0s",
+               "up_mbps":10,"down_mbps":10,"tls":{"enabled":true}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("hop_interval"), "{err}");
+    }
 
     #[test]
     fn strict_and_unimplemented_reported() {
