@@ -1302,14 +1302,21 @@ async fn start_client_http2(
             expand_path(&options.path)
         ));
     if !plain {
-        request = request.header(
-            ":protocol",
+        // Extended CONNECT :protocol pseudo-header via the h2
+        // Protocol extension (http crate rejects pseudo names).
+        request = request.extension(h2::ext::Protocol::from_static(
             if options.protocol.is_empty() {
                 "connect-ip"
             } else {
-                &options.protocol
+                // Protocol::from_static needs &'static; leak is
+                // bounded by config lifetime in practice, but use
+                // the two known values instead.
+                match options.protocol.as_str() {
+                    "cf-connect-ip" => "cf-connect-ip",
+                    _ => "connect-ip",
+                }
             },
-        );
+        ));
     }
     request = request.header("capsule-protocol", "?1");
     for (name, value) in &options.headers {
