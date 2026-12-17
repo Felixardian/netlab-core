@@ -591,7 +591,7 @@ mod tests {
         );
         assert_eq!(
             shared,
-            hex("6c0d26aeab536609a572b07695d933b589dcf363ff9d93c93adea537aeabb8cb8")
+            hex("c0d26aeab536609a572b07695d933b589dcf363ff9d93c93adea537aeabb8cb8")
         );
         let context = key_schedule(KEM_P256, KDF_SHA256, 0x0001, &shared, &info);
         assert_eq!(context.key, hex("868c066ef58aae6dc589b6cfdd18f97e"));
