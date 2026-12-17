@@ -5,7 +5,7 @@
 args=""
 for a in "$@"; do
   case "$a" in
-    --target=*) ;;
+    --target=*|-Wl,--fix-cortex-a53-843419) ;;
     *) args="$args
 $a" ;;
   esac
