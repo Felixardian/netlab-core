@@ -552,7 +552,7 @@ where
         return xhttp_wrap(stream, options, fallback_host).await;
     }
     let host = pick_host(options, fallback_host);
-    let session = session_id(&options);
+    let session = session_id(options);
     let options = options.clone();
 
     // Download: GET <path>/<session>

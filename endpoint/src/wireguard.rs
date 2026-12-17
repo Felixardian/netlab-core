@@ -62,6 +62,8 @@ use transport::stack::QueueDevice;
 const DEFAULT_MTU: u32 = 1408; // transport/wireguard/endpoint.go
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+type UdpNatMap = HashMap<(IpAddr, u16), mpsc::Sender<(UdpAddr, Vec<u8>)>>;
+
 fn key32(s: &str) -> Option<[u8; 32]> {
     option::base64_decode_strict(s)?.try_into().ok()
 }
@@ -613,7 +615,7 @@ async fn run_stack(
     let (flow_tx, mut flow_rx) = mpsc::channel::<FlowMsg>(1024);
     // Server UDP NAT reply channels keyed by client (ip, port).
     let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<((IpAddr, u16), UdpAddr, Vec<u8>)>(1024);
-    let mut udp_nat: HashMap<(IpAddr, u16), mpsc::Sender<(UdpAddr, Vec<u8>)>> = HashMap::new();
+    let mut udp_nat: UdpNatMap = HashMap::new();
     let udp_nat_max = options.udp_nat_max;
     let started = Instant::now();
     let mut next_port: u16 = 49152;
@@ -917,7 +919,7 @@ fn handle_inner(
     flows: &mut HashMap<SocketHandle, TcpFlow>,
     flow_tx: &mpsc::Sender<FlowMsg>,
     udp_regs: &mut HashMap<u16, UdpReg>,
-    udp_nat: &mut HashMap<(IpAddr, u16), mpsc::Sender<(UdpAddr, Vec<u8>)>>,
+    udp_nat: &mut UdpNatMap,
     udp_reply_tx: &mpsc::Sender<((IpAddr, u16), UdpAddr, Vec<u8>)>,
     packet: Vec<u8>,
 ) {
