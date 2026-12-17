@@ -585,8 +585,6 @@ PROTOCOLS = [
 SKIP_DIRECTIONS = {
     ("vless-reality", "go_to_rust"):
         "rust inbound reality server unimplemented (PARITY item)",
-    ("wireguard", "go_to_rust"):
-        "rust wg endpoint does not route unsolicited inbound flows",
 }
 
 

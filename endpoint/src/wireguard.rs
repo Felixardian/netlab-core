@@ -24,12 +24,15 @@
 //! Explicit deviations / unimplemented (error, never silent):
 //! - `system: true` (OS interface), interface `name`, and
 //!   `on_demand: true` are unimplemented and error at start.
-//! - Unsolicited inbound flows from peers are not routed into the
-//!   engine (official `JudgeFlow`/`NewConnectionEx` handler path);
-//!   only replies to outbound TCP/UDP are delivered. Inbound UDP
-//!   to a registered local port is delivered (endpoint-independent
-//!   filtering); `udp_mapping`/`udp_filtering` other than
-//!   endpoint-independent error at start.
+//! - Unsolicited inbound flows from peers are routed into the
+//!   engine (official `JudgeFlow`/`NewConnectionEx` handler path,
+//!   protocol/wireguard/endpoint.go): TCP accepted on any inner
+//!   destination and dialed through route rules with the endpoint
+//!   tag as inbound (own tunnel address rewritten to loopback,
+//!   adapter.JudgeHostFlow), UDP forwarded through the engine NAT.
+//!   Inbound UDP to a registered local port is delivered first
+//!   (endpoint-independent filtering); `udp_mapping`/
+//!   `udp_filtering` other than endpoint-independent error.
 //! - ICMP dialing is not exposed by the engine (official endpoint
 //!   also serves icmp); ICMP packets from peers go to the stack.
 //! - Peer endpoint roaming: the last authenticated source address
@@ -37,11 +40,11 @@
 //!   start (official re-resolves on bind update).
 //! - `workers` is accepted and ignored (parallelism hint only).
 
-use adapter::{channel_pair, DialContext, PacketConn};
+use adapter::{channel_pair, DialContext, NatBehavior, PacketConn, ReplySink};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use common::UdpAddr;
-use common::{msg, BoxStream, CoreError};
+use common::{msg, BoxStream, CoreError, Target};
 use option::WireGuardOptions;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
@@ -369,6 +372,7 @@ pub async fn start_endpoint(
             .build()
             .expect("wireguard runtime");
         runtime.block_on(run_stack(
+            engine,
             stack_tag,
             options,
             peers,
@@ -549,6 +553,7 @@ impl Stack {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_stack(
+    engine: Arc<dyn DialContext>,
     tag: String,
     options: WireGuardOptions,
     peers: Vec<Peer>,
@@ -586,6 +591,7 @@ async fn run_stack(
             }
         }
     }
+    iface.set_any_ip(true);
     iface.update_ip_addrs(|addrs| {
         for cidr in cidrs {
             let _ = addrs.push(cidr);
@@ -605,6 +611,10 @@ async fn run_stack(
     let mut flows: HashMap<SocketHandle, TcpFlow> = HashMap::new();
     let mut udp_regs: HashMap<u16, UdpReg> = HashMap::new();
     let (flow_tx, mut flow_rx) = mpsc::channel::<FlowMsg>(1024);
+    // Server UDP NAT reply channels keyed by client (ip, port).
+    let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<((IpAddr, u16), UdpAddr, Vec<u8>)>(1024);
+    let mut udp_nat: HashMap<(IpAddr, u16), mpsc::Sender<(UdpAddr, Vec<u8>)>> = HashMap::new();
+    let udp_nat_max = options.udp_nat_max;
     let started = Instant::now();
     let mut next_port: u16 = 49152;
     let mut alloc_port = || {
@@ -706,6 +716,7 @@ async fn run_stack(
         }
         // UDP registration expiry (udp_timeout) and closed channels.
         udp_regs.retain(|_, reg| !reg.tx.is_closed() && reg.last_seen.elapsed() < udp_timeout);
+        udp_nat.retain(|_, tx| !tx.is_closed());
 
         iface.poll(now, &mut device, &mut sockets);
         while let Some(packet) = device.tx.pop_front() {
@@ -789,7 +800,11 @@ async fn run_stack(
                     Cmd::Datagram { peer, src, data } => {
                         let inner = stack.decapsulate(peer, src, data).await;
                         for packet in inner {
-                            handle_inner(&mut device, &mut udp_regs, packet);
+                            handle_inner(
+                                &engine, &tag, &addresses, udp_timeout, udp_nat_max,
+                                &mut device, &mut sockets, &mut flows, &flow_tx,
+                                &mut udp_regs, &mut udp_nat, &udp_reply_tx, packet,
+                            );
                         }
                     }
                 }
@@ -821,9 +836,25 @@ async fn run_stack(
                         let inner = stack.decapsulate(index, Some(src), data.clone()).await;
                         if !inner.is_empty() {
                             for packet in inner {
-                                handle_inner(&mut device, &mut udp_regs, packet);
+                                handle_inner(
+                                    &engine, &tag, &addresses, udp_timeout, udp_nat_max,
+                                    &mut device, &mut sockets, &mut flows, &flow_tx,
+                                    &mut udp_regs, &mut udp_nat, &udp_reply_tx, packet,
+                                );
                             }
                             break;
+                        }
+                    }
+                }
+            }
+            reply = udp_reply_rx.recv() => {
+                if let Some(((client_ip, client_port), source, payload)) = reply {
+                    if let Ok(src_ip) = source.host.parse::<IpAddr>() {
+                        let packet = common::build_udp_packet(
+                            src_ip, source.port, client_ip, client_port, &payload,
+                        );
+                        if !packet.is_empty() {
+                            stack.encapsulate(&packet).await;
                         }
                     }
                 }
@@ -869,21 +900,160 @@ async fn run_stack(
 }
 
 /// Inner packet from a peer: UDP to a registered local port is
-/// delivered to that packet connection; everything else (TCP
-/// replies, ICMP) goes to the smoltcp stack.
-fn handle_inner(device: &mut QueueDevice, udp_regs: &mut HashMap<u16, UdpReg>, packet: Vec<u8>) {
+/// delivered to that packet connection; unsolicited UDP is
+/// forwarded through the engine NAT and unsolicited TCP SYN is
+/// accepted and dialed through route rules (official
+/// JudgeFlow/NewConnectionEx); everything else (TCP replies,
+/// ICMP) goes to the smoltcp stack.
+#[allow(clippy::too_many_arguments)]
+fn handle_inner(
+    engine: &Arc<dyn DialContext>,
+    tag: &str,
+    addresses: &[IpAddr],
+    udp_timeout: Duration,
+    udp_nat_max: u32,
+    device: &mut QueueDevice,
+    sockets: &mut SocketSet,
+    flows: &mut HashMap<SocketHandle, TcpFlow>,
+    flow_tx: &mpsc::Sender<FlowMsg>,
+    udp_regs: &mut HashMap<u16, UdpReg>,
+    udp_nat: &mut HashMap<(IpAddr, u16), mpsc::Sender<(UdpAddr, Vec<u8>)>>,
+    udp_reply_tx: &mpsc::Sender<((IpAddr, u16), UdpAddr, Vec<u8>)>,
+    packet: Vec<u8>,
+) {
     if let Some(parsed) = transport::stack::parse_ip(&packet) {
         let payload = &packet[parsed.payload_offset.min(packet.len())..];
         if parsed.protocol == 17 && payload.len() >= 8 {
+            let src_port = u16::from_be_bytes([payload[0], payload[1]]);
             let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
             if let Some(reg) = udp_regs.get_mut(&dst_port) {
                 reg.last_seen = Instant::now();
-                let src_port = u16::from_be_bytes([payload[0], payload[1]]);
                 let _ = reg.tx.try_send((
                     UdpAddr::new(parsed.src.to_string(), src_port),
                     payload[8..].to_vec(),
                 ));
                 return;
+            }
+            // Unsolicited UDP: engine NAT forwarding. Own tunnel
+            // address rewritten to loopback (JudgeHostFlow).
+            let client = (parsed.src, src_port);
+            let reply_tx = udp_nat.entry(client).or_insert_with(|| {
+                let (tx, mut rx) = mpsc::channel::<(UdpAddr, Vec<u8>)>(1024);
+                let udp_reply_tx = udp_reply_tx.clone();
+                tokio::spawn(async move {
+                    while let Some((source, payload)) = rx.recv().await {
+                        if udp_reply_tx.send((client, source, payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                tx
+            });
+            let dst_host = if addresses.contains(&parsed.dst) {
+                if parsed.dst.is_ipv6() {
+                    "::1".to_string()
+                } else {
+                    "127.0.0.1".to_string()
+                }
+            } else {
+                parsed.dst.to_string()
+            };
+            let engine = engine.clone();
+            let inbound = tag.to_string();
+            let dst = UdpAddr::new(dst_host, dst_port);
+            let payload = payload[8..].to_vec();
+            let sink = ReplySink::Channel(reply_tx.clone());
+            tokio::spawn(async move {
+                let _ = engine
+                    .udp_forward(
+                        &inbound,
+                        client,
+                        &dst,
+                        &payload,
+                        udp_timeout,
+                        NatBehavior::EndpointIndependent,
+                        NatBehavior::EndpointIndependent,
+                        udp_nat_max,
+                        sink,
+                    )
+                    .await;
+            });
+            return;
+        }
+        if parsed.protocol == 6 && payload.len() >= 20 {
+            let flags = payload[13];
+            if flags & 0x02 != 0 && flags & 0x10 == 0 {
+                let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+                let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+                let known = flows.keys().any(|handle| {
+                    let socket = sockets.get::<tcp::Socket>(*handle);
+                    socket.remote_endpoint()
+                        == Some(IpEndpoint::new(IpAddress::from(parsed.src), src_port))
+                        && socket.local_endpoint().map(|e| e.port) == Some(dst_port)
+                });
+                if !known {
+                    let mut socket = tcp::Socket::new(
+                        tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                        tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                    );
+                    let listen = IpListenEndpoint {
+                        addr: Some(IpAddress::from(parsed.dst)),
+                        port: dst_port,
+                    };
+                    if socket.listen(listen).is_ok() {
+                        let handle = sockets.add(socket);
+                        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+                        flows.insert(
+                            handle,
+                            TcpFlow {
+                                to_bridge,
+                                inbound: VecDeque::new(),
+                                bridge_eof: false,
+                                notified_eof: false,
+                                pending: None,
+                                deadline: Instant::now() + CONNECT_TIMEOUT,
+                            },
+                        );
+                        let stream = bridge_stream(handle, from_stack, flow_tx.clone());
+                        let engine = engine.clone();
+                        let dst_host = if addresses.contains(&parsed.dst) {
+                            if parsed.dst.is_ipv6() {
+                                "::1".to_string()
+                            } else {
+                                "127.0.0.1".to_string()
+                            }
+                        } else {
+                            parsed.dst.to_string()
+                        };
+                        let target = Target {
+                            host: dst_host,
+                            port: dst_port,
+                            network: "tcp".into(),
+                            inbound: tag.to_string(),
+                            meta: common::TargetMeta {
+                                source_ip: Some(parsed.src),
+                                source_port: Some(src_port),
+                                ..Default::default()
+                            },
+                        };
+                        tokio::spawn(async move {
+                            if let Ok(upstream) = engine.dial(&target).await {
+                                let (mut a_read, mut a_write) = tokio::io::split(stream);
+                                let (mut b_read, mut b_write) = tokio::io::split(upstream);
+                                let _ = tokio::join!(
+                                    async {
+                                        let _ = tokio::io::copy(&mut a_read, &mut b_write).await;
+                                        let _ = b_write.shutdown().await;
+                                    },
+                                    async {
+                                        let _ = tokio::io::copy(&mut b_read, &mut a_write).await;
+                                        let _ = a_write.shutdown().await;
+                                    },
+                                );
+                            }
+                        });
+                    }
+                }
             }
         }
     }
