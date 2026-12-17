@@ -142,8 +142,9 @@ pub(crate) fn parse_listen(
 }
 
 /// `option/tls.go` InboundTLSOptions (runtime-supported subset;
-/// ech/reality/acme/certificate_provider/kernel_tx/rx and custom
-/// cipher/curve lists error explicitly when set).
+/// acme/certificate_provider/kernel_tx/rx error explicitly when
+/// set; ech (server ECH decryption) and reality are implemented
+/// in the transport layer).
 #[derive(Debug, Clone, Default)]
 pub struct InboundTlsOptions {
     pub enabled: bool,
@@ -168,6 +169,7 @@ pub struct InboundTlsOptions {
     pub client_certificate_sha256: Vec<String>,
     pub client_certificate_public_key_sha256: Vec<String>,
     pub reality: Option<InboundRealityOptions>,
+    pub ech_enabled: bool,
     pub ech_key: Vec<String>,
     pub ech_key_path: String,
 }
@@ -295,7 +297,10 @@ pub(crate) fn parse_inbound_tls(
         }
         _ => None,
     };
-    let (ech_key, ech_key_path) = match tls.get("ech") {
+    // InboundECHOptions (option/tls.go): enabled + key/key_path
+    // ("ECH KEYS" PEM, common/tls/ech.go parseECHServerConfig;
+    // missing keys error there, mirrored in transport).
+    let (ech_enabled, ech_key, ech_key_path) = match tls.get("ech") {
         Some(v) if !v.is_null() => {
             let ech = obj_of(v, &format!("{what}.tls.ech"))?;
             check_keys(
@@ -303,17 +308,13 @@ pub(crate) fn parse_inbound_tls(
                 &["enabled", "key", "key_path"],
                 &format!("{what}.tls.ech"),
             )?;
-            if get_bool(ech, "enabled") {
-                return Err(invalid(format!(
-                    "{what}.tls: unimplemented fields: ech (server ECH)"
-                )));
-            }
             (
+                get_bool(ech, "enabled"),
                 get_str_list(ech, "key"),
                 get_str(ech, "key_path").unwrap_or_default(),
             )
         }
-        _ => (Vec::new(), String::new()),
+        _ => (false, Vec::new(), String::new()),
     };
     // REALITY server implemented in transport::tls13
     // (reality_accept); official rejects cert/acme/client-auth
@@ -353,6 +354,7 @@ pub(crate) fn parse_inbound_tls(
             "client_certificate_public_key_sha256",
         ),
         reality,
+        ech_enabled,
         ech_key,
         ech_key_path,
     }))

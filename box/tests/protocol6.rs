@@ -973,6 +973,114 @@ async fn ech_client_hello_wire_format() {
     assert!(parsed.is_err());
 }
 
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = ((chunk[0] as u32) << 16)
+            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[allow(deprecated)]
+#[tokio::test]
+async fn ech_server_decrypts_inner_hello() {
+    // Server ECH (common/tls/ech.go): inbound vless+tls with
+    // ech keys; client offers ECH (inner SNI localhost, outer
+    // public_name example.com). Also: a plain TLS client to
+    // the same inbound still works (outer hello replayed into
+    // rustls).
+    let echo = echo_server().await;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem().replace('\n', "\\n");
+    let key_pem = cert.key_pair.serialize_pem().replace('\n', "\\n");
+    // X25519 ECH keypair + config (ech_shared.go
+    // ECHKeygenDefault shape: id 0, kem 0x0020, suites
+    // kdf-sha256 x aes128/aes256/chacha).
+    let mut ech_secret = [0u8; 32];
+    getrandom::fill(&mut ech_secret).unwrap();
+    let ech_private = x25519_dalek::StaticSecret::from(ech_secret);
+    let ech_public = x25519_dalek::PublicKey::from(&ech_private);
+    let mut contents = vec![0u8];
+    contents.extend_from_slice(&0x0020u16.to_be_bytes());
+    contents.extend_from_slice(&32u16.to_be_bytes());
+    contents.extend_from_slice(ech_public.as_bytes());
+    contents.extend_from_slice(&12u16.to_be_bytes());
+    for aead in [1u16, 2, 3] {
+        contents.extend_from_slice(&1u16.to_be_bytes());
+        contents.extend_from_slice(&aead.to_be_bytes());
+    }
+    contents.push(0); // max_name_length
+    contents.push(11);
+    contents.extend_from_slice(b"example.com");
+    contents.extend_from_slice(&0u16.to_be_bytes());
+    let mut ech_config = vec![0xfe, 0x0d];
+    ech_config.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+    ech_config.extend_from_slice(&contents);
+    let mut config_list = (ech_config.len() as u16).to_be_bytes().to_vec();
+    config_list.extend_from_slice(&ech_config);
+    let config_pem = format!(
+        "-----BEGIN ECH CONFIGS-----\\n{}\\n-----END ECH CONFIGS-----",
+        b64_encode(&config_list)
+    );
+    let mut key_bytes = (32u16).to_be_bytes().to_vec();
+    key_bytes.extend_from_slice(&ech_secret);
+    key_bytes.extend_from_slice(&(ech_config.len() as u16).to_be_bytes());
+    key_bytes.extend_from_slice(&ech_config);
+    let ech_key_pem = format!(
+        "-----BEGIN ECH KEYS-----\\n{}\\n-----END ECH KEYS-----",
+        b64_encode(&key_bytes)
+    );
+    let server_config = format!(
+        r#"{{"inbounds":[{{"type":"vless","tag":"in","listen":"127.0.0.1","listen_port":0,
+            "users":[{{"name":"u","uuid":"{UUID}"}}],
+            "tls":{{"enabled":true,"server_name":"localhost",
+                    "certificate":["{cert_pem}"],"key":["{key_pem}"],
+                    "ech":{{"enabled":true,"key":["{ech_key_pem}"]}}}}}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"final":"direct"}}}}"#
+    );
+    let server_engine = Engine::new(option::parse(&server_config).unwrap());
+    let server = server_engine.start_inbounds().await.unwrap()["in"].port();
+    // ECH client.
+    let mixed = run_config(format!(
+        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server},"uuid":"{UUID}",
+            "tls":{{"enabled":true,"server_name":"localhost","insecure":true,
+                    "ech":{{"enabled":true,"config":["{config_pem}"]}}}}}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_echo(mixed, echo, b"ech server hello").await,
+        b"ech server hello",
+        "ECH accepted path"
+    );
+    // Plain TLS client (no ECH offer) to the same inbound.
+    let mixed = run_config(format!(
+        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server},"uuid":"{UUID}",
+            "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_echo(mixed, echo, b"plain tls fallback").await,
+        b"plain tls fallback",
+        "no-ECH replay path"
+    );
+    drop(server_engine);
+}
+
 #[tokio::test]
 async fn tls_fields_implemented_and_unimplemented_listed() {
     let echo = echo_server().await;
@@ -1119,6 +1227,9 @@ async fn read_http_head(s: &mut TcpStream) -> (String, Vec<u8>) {
     let mut chunk = [0u8; 4096];
     loop {
         let n = s.read(&mut chunk).await.unwrap();
+        if n == 0 && buf.is_empty() {
+            return (String::new(), Vec::new());
+        }
         assert!(n > 0, "eof in http head");
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1530,206 +1641,230 @@ async fn write_chunked(s: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
 /// (GET down + POST up), packet-up (GET down + sequenced POSTs,
 /// reordered by seq). Session/seq from path suffix.
 async fn xhttp_server(seen: Arc<tokio::sync::Mutex<Vec<String>>>) -> u16 {
+    let sessions: XhttpSessions = Arc::new(tokio::sync::Mutex::new(Default::default()));
+    xhttp_server_shared(seen, sessions).await
+}
+
+/// Same server with a caller-shared session registry, for
+/// download_settings (GET and POST legs land on different
+/// listeners of one logical server).
+async fn xhttp_server_shared(
+    seen: Arc<tokio::sync::Mutex<Vec<String>>>,
+    sessions: XhttpSessions,
+) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let sessions: XhttpSessions = Arc::new(tokio::sync::Mutex::new(Default::default()));
     tokio::spawn(async move {
         while let Ok((mut s, _)) = listener.accept().await {
             let seen = seen.clone();
             let sessions = sessions.clone();
             tokio::spawn(async move {
-                let (head, leftover) = read_http_head(&mut s).await;
-                let first = head.lines().next().unwrap_or("").to_string();
-                let mut parts = first.split_whitespace();
-                let method = parts.next().unwrap_or("").to_string();
-                let path = parts.next().unwrap_or("").to_string();
-                let referer = header_value(&head, "referer").unwrap_or("").to_string();
-                seen.lock().await.push(format!(
-                    "{method} {path} referer_padding={}",
-                    referer.matches('X').count()
-                ));
-                let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-                // /xh/<session>[/<seq>]
-                let session = segments.get(1).unwrap_or(&"").to_string();
-                let seq: Option<u64> = segments.get(2).and_then(|v| v.parse().ok());
-                let content_length: Option<usize> =
-                    header_value(&head, "content-length").and_then(|v| v.parse().ok());
-                if method == "GET" {
-                    // Download stream: register session, stream chunks.
-                    let (down_tx, mut down_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-                    let (up_tx, mut up_rx) =
-                        tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
-                    sessions
-                        .lock()
-                        .await
-                        .insert(session.clone(), (down_tx, up_tx));
-                    // Vless serve over duplex fed by ordered uploads.
-                    let (app, bridge) = tokio::io::duplex(64 * 1024);
-                    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-                    tokio::spawn(async move {
-                        let mut next_seq = 0u64;
-                        let mut buffered: std::collections::HashMap<u64, Vec<u8>> =
-                            Default::default();
-                        while let Some((seq, data)) = up_rx.recv().await {
-                            if seq == u64::MAX {
-                                // stream-up marker: in-order chunk
-                                if app_wr.write_all(&data).await.is_err() {
-                                    return;
+                // Loop for HTTP/1.1 keep-alive reuse of
+                // packet-up POST connections (xmux pool);
+                // other request kinds break after handling.
+                loop {
+                    let (head, leftover) = read_http_head(&mut s).await;
+                    if head.is_empty() {
+                        break;
+                    }
+                    let first = head.lines().next().unwrap_or("").to_string();
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let referer = header_value(&head, "referer").unwrap_or("").to_string();
+                    seen.lock().await.push(format!(
+                        "{method} {path} referer_padding={}",
+                        referer.matches('X').count()
+                    ));
+                    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+                    // /xh/<session>[/<seq>]
+                    let session = segments.get(1).unwrap_or(&"").to_string();
+                    let seq: Option<u64> = segments.get(2).and_then(|v| v.parse().ok());
+                    let content_length: Option<usize> =
+                        header_value(&head, "content-length").and_then(|v| v.parse().ok());
+                    if method == "GET" {
+                        // Download stream: register session, stream chunks.
+                        let (down_tx, mut down_rx) =
+                            tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                        let (up_tx, mut up_rx) =
+                            tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+                        sessions
+                            .lock()
+                            .await
+                            .insert(session.clone(), (down_tx, up_tx));
+                        // Vless serve over duplex fed by ordered uploads.
+                        let (app, bridge) = tokio::io::duplex(64 * 1024);
+                        let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+                        tokio::spawn(async move {
+                            let mut next_seq = 0u64;
+                            let mut buffered: std::collections::HashMap<u64, Vec<u8>> =
+                                Default::default();
+                            while let Some((seq, data)) = up_rx.recv().await {
+                                if seq == u64::MAX {
+                                    // stream-up marker: in-order chunk
+                                    if app_wr.write_all(&data).await.is_err() {
+                                        return;
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            buffered.insert(seq, data);
-                            while let Some(data) = buffered.remove(&next_seq) {
-                                if app_wr.write_all(&data).await.is_err() {
-                                    return;
+                                buffered.insert(seq, data);
+                                while let Some(data) = buffered.remove(&next_seq) {
+                                    if app_wr.write_all(&data).await.is_err() {
+                                        return;
+                                    }
+                                    next_seq += 1;
                                 }
-                                next_seq += 1;
                             }
-                        }
-                    });
-                    let down_tx2 = sessions.lock().await.get(&session).unwrap().0.clone();
-                    tokio::spawn(async move {
-                        let mut buf = [0u8; 8192];
-                        loop {
-                            match app_rd.read(&mut buf).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    if down_tx2.send(buf[..n].to_vec()).is_err() {
-                                        break;
+                        });
+                        let down_tx2 = sessions.lock().await.get(&session).unwrap().0.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 8192];
+                            loop {
+                                match app_rd.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if down_tx2.send(buf[..n].to_vec()).is_err() {
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                        }
-                    });
-                    tokio::spawn(async move {
-                        let mut app = app;
-                        vless_serve_echo(&mut app).await;
-                        echo_loop(&mut app).await;
-                    });
-                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        });
+                        tokio::spawn(async move {
+                            let mut app = app;
+                            vless_serve_echo(&mut app).await;
+                            echo_loop(&mut app).await;
+                        });
+                        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
                         .await
                         .unwrap();
-                    while let Some(data) = down_rx.recv().await {
-                        if write_chunked(&mut s, &data).await.is_err() {
-                            break;
+                        while let Some(data) = down_rx.recv().await {
+                            if write_chunked(&mut s, &data).await.is_err() {
+                                break;
+                            }
                         }
-                    }
-                } else if seq.is_some() {
-                    // packet-up POST with content-length body.
-                    let len = content_length.unwrap_or(0);
-                    let mut body = leftover;
-                    while body.len() < len {
+                    } else if seq.is_some() {
+                        // packet-up POST with content-length body.
+                        let len = content_length.unwrap_or(0);
+                        let mut body = leftover;
+                        while body.len() < len {
+                            let mut chunk = [0u8; 8192];
+                            match s.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        body.truncate(len);
+                        if let Some((_, up_tx)) = sessions.lock().await.get(&session) {
+                            let _ = up_tx.send((seq.unwrap(), body));
+                        }
+                        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .unwrap();
+                        // Keep-alive: serve the next POST on this
+                        // connection (xmux reuse).
+                        continue;
+                    } else if sessions.lock().await.contains_key(&session) {
+                        // stream-up upload POST (chunked).
+                        let up_tx = sessions.lock().await.get(&session).unwrap().1.clone();
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                        tokio::spawn(async move {
+                            while let Some(data) = rx.recv().await {
+                                let _ = up_tx.send((u64::MAX, data));
+                            }
+                        });
+                        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .unwrap();
+                        read_chunked_body(&mut s, leftover, tx).await;
+                    } else {
+                        // stream-one: single POST, chunked both ways.
+                        let (app, bridge) = tokio::io::duplex(64 * 1024);
+                        let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                        tokio::spawn(async move {
+                            while let Some(data) = rx.recv().await {
+                                if app_wr.write_all(&data).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                        tokio::spawn(async move {
+                            let mut app = app;
+                            vless_serve_echo(&mut app).await;
+                            echo_loop(&mut app).await;
+                        });
+                        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        .await
+                        .unwrap();
+                        let (mut rd, mut wr) = tokio::io::split(s);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 8192];
+                            loop {
+                                match app_rd.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        let mut out = format!("{:x}\r\n", n).into_bytes();
+                                        out.extend_from_slice(&buf[..n]);
+                                        out.extend_from_slice(b"\r\n");
+                                        if wr.write_all(&out).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        // read chunked upload from rd
+                        let mut pending = leftover;
                         let mut chunk = [0u8; 8192];
-                        match s.read(&mut chunk).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => body.extend_from_slice(&chunk[..n]),
-                        }
-                    }
-                    body.truncate(len);
-                    if let Some((_, up_tx)) = sessions.lock().await.get(&session) {
-                        let _ = up_tx.send((seq.unwrap(), body));
-                    }
-                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                        .await
-                        .unwrap();
-                } else if sessions.lock().await.contains_key(&session) {
-                    // stream-up upload POST (chunked).
-                    let up_tx = sessions.lock().await.get(&session).unwrap().1.clone();
-                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-                    tokio::spawn(async move {
-                        while let Some(data) = rx.recv().await {
-                            let _ = up_tx.send((u64::MAX, data));
-                        }
-                    });
-                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                        .await
-                        .unwrap();
-                    read_chunked_body(&mut s, leftover, tx).await;
-                } else {
-                    // stream-one: single POST, chunked both ways.
-                    let (app, bridge) = tokio::io::duplex(64 * 1024);
-                    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-                    tokio::spawn(async move {
-                        while let Some(data) = rx.recv().await {
-                            if app_wr.write_all(&data).await.is_err() {
-                                return;
-                            }
-                        }
-                    });
-                    tokio::spawn(async move {
-                        let mut app = app;
-                        vless_serve_echo(&mut app).await;
-                        echo_loop(&mut app).await;
-                    });
-                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
-                        .await
-                        .unwrap();
-                    let (mut rd, mut wr) = tokio::io::split(s);
-                    tokio::spawn(async move {
-                        let mut buf = [0u8; 8192];
-                        loop {
-                            match app_rd.read(&mut buf).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    let mut out = format!("{:x}\r\n", n).into_bytes();
-                                    out.extend_from_slice(&buf[..n]);
-                                    out.extend_from_slice(b"\r\n");
-                                    if wr.write_all(&out).await.is_err() {
-                                        break;
+                        'outer: loop {
+                            let size = loop {
+                                if let Some(pos) = pending.windows(2).position(|w| w == b"\r\n") {
+                                    let line =
+                                        String::from_utf8_lossy(&pending[..pos]).into_owned();
+                                    pending.drain(..pos + 2);
+                                    match usize::from_str_radix(line.trim(), 16) {
+                                        Ok(size) => break size,
+                                        Err(_) => break 'outer,
                                     }
                                 }
-                            }
-                        }
-                    });
-                    // read chunked upload from rd
-                    let mut pending = leftover;
-                    let mut chunk = [0u8; 8192];
-                    'outer: loop {
-                        let size = loop {
-                            if let Some(pos) = pending.windows(2).position(|w| w == b"\r\n") {
-                                let line = String::from_utf8_lossy(&pending[..pos]).into_owned();
-                                pending.drain(..pos + 2);
-                                match usize::from_str_radix(line.trim(), 16) {
-                                    Ok(size) => break size,
-                                    Err(_) => break 'outer,
-                                }
-                            }
-                            match rd.read(&mut chunk).await {
-                                Ok(0) | Err(_) => break 'outer,
-                                Ok(n) => pending.extend_from_slice(&chunk[..n]),
-                            }
-                        };
-                        if size == 0 {
-                            break;
-                        }
-                        let mut remaining = size;
-                        while remaining > 0 {
-                            if pending.is_empty() {
                                 match rd.read(&mut chunk).await {
                                     Ok(0) | Err(_) => break 'outer,
                                     Ok(n) => pending.extend_from_slice(&chunk[..n]),
                                 }
+                            };
+                            if size == 0 {
+                                break;
                             }
-                            let take = remaining.min(pending.len());
-                            let data: Vec<u8> = pending.drain(..take).collect();
-                            if tx.send(data).is_err() {
-                                break 'outer;
-                            }
-                            remaining -= take;
-                        }
-                        let mut crlf = 0;
-                        while crlf < 2 {
-                            if pending.is_empty() {
-                                match rd.read(&mut chunk).await {
-                                    Ok(0) | Err(_) => break 'outer,
-                                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                            let mut remaining = size;
+                            while remaining > 0 {
+                                if pending.is_empty() {
+                                    match rd.read(&mut chunk).await {
+                                        Ok(0) | Err(_) => break 'outer,
+                                        Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                                    }
                                 }
+                                let take = remaining.min(pending.len());
+                                let data: Vec<u8> = pending.drain(..take).collect();
+                                if tx.send(data).is_err() {
+                                    break 'outer;
+                                }
+                                remaining -= take;
                             }
-                            pending.drain(..1);
-                            crlf += 1;
+                            let mut crlf = 0;
+                            while crlf < 2 {
+                                if pending.is_empty() {
+                                    match rd.read(&mut chunk).await {
+                                        Ok(0) | Err(_) => break 'outer,
+                                        Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                                    }
+                                }
+                                pending.drain(..1);
+                                crlf += 1;
+                            }
                         }
                     }
+                    break;
                 }
             });
         }
@@ -1761,18 +1896,88 @@ async fn xhttp_modes_echo() {
             .any(|s| s.contains("referer_padding=") && !s.ends_with("=0")),
         "x_padding missing: {seen:?}"
     );
-    // Unsupported xhttp fields listed at config time.
-    let err = option::parse(
-        r#"{"outbounds":[{"type":"vless","tag":"a","server":"x","server_port":443,"uuid":"u",
-           "transport":{"type":"xhttp","mode":"packet-up","xmux":{"max_concurrency":1},
-                        "download_settings":{"server":"y"}}}]}"#,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        err.contains("xmux") && err.contains("download_settings"),
-        "{err}"
+    // xmux packet-up: small chunks force many POSTs over the
+    // pooled keep-alive connections, rotating every 2 requests
+    // (h_max_request_times); quic fields parse/validate (they
+    // only take effect on the h3 path).
+    let mixed = run_config(format!(
+        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server},"uuid":"{UUID}",
+            "transport":{{"type":"xhttp","host":["example.com"],"path":"/xh","mode":"packet-up",
+                "uplink_chunk_size":4,"sc_min_posts_interval_ms":1,
+                "xmux":{{"max_connections":2,"h_max_request_times":"2-2",
+                         "h_max_reusable_secs":"1800-3000","h_keep_alive_period":45}},
+                "quic_congestion":"bbr"}}}}"#
+    ))
+    .await;
+    let payload = b"xmux pooled packet-up payload, several posts";
+    assert_eq!(
+        socks5_echo(mixed, echo, payload).await,
+        payload,
+        "xmux packet-up"
     );
+    // download_settings: GET stream-down lands on the download
+    // listener, POSTs stay on the upload listener (shared
+    // session registry = one logical server).
+    let sessions: XhttpSessions = Arc::new(tokio::sync::Mutex::new(Default::default()));
+    let up_seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let down_seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let up_server = xhttp_server_shared(up_seen.clone(), sessions.clone()).await;
+    let down_server = xhttp_server_shared(down_seen.clone(), sessions).await;
+    let mixed = run_config(format!(
+        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{up_server},"uuid":"{UUID}",
+            "transport":{{"type":"xhttp","host":["example.com"],"path":"/xh","mode":"packet-up",
+                "download_settings":{{"server":"127.0.0.1","server_port":{down_server},
+                    "host":["example.com"],"path":"/xh","mode":"packet-up"}}}}}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_echo(mixed, echo, b"download settings split").await,
+        b"download settings split",
+        "download_settings"
+    );
+    assert!(
+        down_seen.lock().await.iter().any(|s| s.starts_with("GET ")),
+        "download GET must hit download listener: {:?}",
+        down_seen.lock().await
+    );
+    assert!(
+        up_seen.lock().await.iter().any(|s| s.starts_with("POST ")),
+        "upload POST must hit upload listener: {:?}",
+        up_seen.lock().await
+    );
+    // Validation mirrors transport/v2rayxhttp/config.go +
+    // xhttp.go: xmux mutual exclusion, quic congestion rules,
+    // nested download_settings, stream-one + download_settings.
+    for (transport, needle) in [
+        (
+            r#"{"type":"xhttp","xmux":{"max_connections":1,"max_concurrency":1}}"#,
+            "cannot be specified together",
+        ),
+        (
+            r#"{"type":"xhttp","quic_congestion":"force-brutal","quic_up":1000}"#,
+            "quic_up >= 65536",
+        ),
+        (
+            r#"{"type":"xhttp","quic_congestion":"cubic"}"#,
+            "unknown quic_congestion",
+        ),
+        (
+            r#"{"type":"xhttp","mode":"stream-one","download_settings":{"server":"y"}}"#,
+            "can not use download_settings in stream-one mode",
+        ),
+        (
+            r#"{"type":"xhttp","download_settings":{"download_settings":{"server":"y"}}}"#,
+            "nested download_settings",
+        ),
+    ] {
+        let err = option::parse(&format!(
+            r#"{{"outbounds":[{{"type":"vless","tag":"a","server":"x","server_port":443,"uuid":"u",
+               "transport":{transport}}}]}}"#
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(needle), "{needle}: {err}");
+    }
 }
 
 /// QUIC transport needs real UDP: CI-gated like other UDP tests.

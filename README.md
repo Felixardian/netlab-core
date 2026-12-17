@@ -130,12 +130,17 @@ route-options override are implemented.
 | loadbalance (SBR) | done | health checks + round-robin/consistent-hashing/sticky-sessions (FNV-1a hash + built-in suffix table deviations) |
 | cns (SBR) | done | tcp+udp |
 
-Transports ws (early data)/httpupgrade/grpc/http/quic/xhttp,
+Transports ws (early data)/httpupgrade/grpc/http/quic/xhttp
+(HTTP/1.1; xmux pooled packet-up, download_settings split
+download leg, quic_congestion/quic_up validated — h2/h3 data
+plane explicit-error),
 multiplex smux/yamux/h2mux client+server with padding and
 UDP-over-mux (**multiplex brutal errors at dial**), REALITY
 client+server (dest mirror/splice), X25519MLKEM768 key share, uTLS ClientHello shapes, ECH
 handshake (HPKE DHKEM-X25519 suites; P-256/P-384 KEM and
-DNS-HTTPS query-only configs error), TLS pinning/custom
+DNS-HTTPS query-only configs error; server ECH decryption
+on TCP inbounds, QUIC/masque server ECH and retry_configs
+explicit-error), TLS pinning/custom
 roots/client cert/fragment, and QUIC detour (hy2/tuic/hysteria/
 naive-quic/http3/quic transport over the detour UDP relay) are
 implemented. UDP relay covers socks/shadowsocks/vless/vmess/
@@ -253,8 +258,9 @@ SBR integration step. "Type coverage complete" is not
 - Decisions: bridge (L3 backend), tailscale (user decision
   2026-12-17: not for now, explicit error).
 - Platform inbounds: cloudflared, tailcat, ebpf.
-- Corners: snell v6 shaped profile, multiplex brutal, ECH
-  DNS-HTTPS query-only, OpenConnect DTLS,
+- Corners: snell v6 shaped profile, multiplex brutal,
+  xhttp h2/h3 data plane, server ECH over QUIC/retry_configs,
+  ECH DNS-HTTPS query-only, OpenConnect DTLS,
   IKEv2 cert/EAP/rekey, OpenVPN
   renegotiation, api endpoint-status subscribes with a
   configured endpoint + bidi/test streams,

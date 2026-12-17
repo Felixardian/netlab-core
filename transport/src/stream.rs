@@ -820,6 +820,16 @@ pub async fn wrap_tls_transport(
     transport: Option<&Transport>,
     server: &str,
 ) -> Result<BoxStream, CoreError> {
+    // xhttp with ALPN exactly ["h3"] selects XHTTP/3 in
+    // official (transport/v2rayxhttp/client.go
+    // decideHTTPVersion); our xhttp is HTTP/1.1.
+    if let (Some(t), Some(Transport::XHttp(_))) = (tls, transport) {
+        if t.enabled && t.alpn.len() == 1 && t.alpn[0] == "h3" {
+            return Err(msg(
+                "xhttp: h3 (QUIC) transport unimplemented; quic_congestion/quic_up parsed and validated but need the h3 data plane",
+            ));
+        }
+    }
     // Default ALPN per transport (official NewClient calls).
     let mut tls_owned: Option<TlsOptions> = None;
     if let (Some(t), Some(tr)) = (tls, transport) {

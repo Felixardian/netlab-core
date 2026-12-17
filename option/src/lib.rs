@@ -270,8 +270,7 @@ pub enum Transport {
     XHttp(Box<XHttpOptions>),
 }
 
-/// SBR V2RayXHTTPOptions subset carried through; fields outside the
-/// implemented subset are rejected at parse time listing all of them.
+/// SBR V2RayXHTTPOptions (option/v2rayxhttp.go), all fields.
 #[derive(Debug, Clone, Default)]
 pub struct XHttpOptions {
     pub host: Vec<String>,
@@ -302,6 +301,55 @@ pub struct XHttpOptions {
     pub sc_max_each_post_bytes: (i64, i64),
     pub sc_min_posts_interval_ms: (i64, i64),
     pub user_agent: String,
+    pub xmux: Option<XHttpXmuxOptions>,
+    pub download_settings: Option<Box<XHttpDownloadOptions>>,
+    /// XHTTP/3 QUIC congestion: "" / "bbr" / "reno" /
+    /// "force-brutal" (option/v2rayxhttp.go QuicCongestion).
+    pub quic_congestion: String,
+    /// force-brutal send bandwidth, bytes/s (>= 65536).
+    pub quic_up: u64,
+}
+
+impl XHttpOptions {
+    /// download_settings present and not disabled
+    /// (V2RayXHTTPDownloadOptions.IsEnabled).
+    pub fn download_enabled(&self) -> bool {
+        self.download_settings
+            .as_ref()
+            .is_some_and(|d| d.enabled != Some(false))
+    }
+}
+
+/// V2RayXHTTPXmuxOptions (option/v2rayxhttp.go). All-zero means
+/// Xray defaults (transport/v2rayxhttp/config.go): max_connections
+/// 3, h_max_request_times 600-900, h_max_reusable_secs 1800-3000.
+#[derive(Debug, Clone, Default)]
+pub struct XHttpXmuxOptions {
+    pub max_concurrency: (i64, i64),
+    pub max_connections: (i64, i64),
+    pub c_max_reuse_times: (i64, i64),
+    pub h_max_request_times: (i64, i64),
+    pub h_max_reusable_secs: (i64, i64),
+    /// Seconds; 0 = default (H2 45 / H3 10), negative = off.
+    pub h_keep_alive_period: i64,
+}
+
+/// V2RayXHTTPDownloadOptions (option/v2rayxhttp.go): the download
+/// (GET stream-down) leg dials its own server/tls/dialer with its
+/// own nested XHTTP parameters (not inherited from the upload
+/// config); empty server/server_port reuse the upload address, an
+/// all-empty dialer reuses the upload dialer
+/// (transport/v2rayxhttp/xhttp.go newDownloadEndpoint).
+#[derive(Debug, Clone, Default)]
+pub struct XHttpDownloadOptions {
+    pub enabled: Option<bool>,
+    pub server: String,
+    pub server_port: u16,
+    pub tls: Option<TlsOptions>,
+    pub detour: Option<String>,
+    pub domain_resolver: Option<DomainResolver>,
+    pub dialer: common::DialerOptions,
+    pub options: XHttpOptions,
 }
 
 impl Transport {
@@ -1611,68 +1659,77 @@ pub(crate) fn parse_transport(
     }
 }
 
-/// SBR option/v2rayxhttp.go V2RayXHTTPOptions. Implemented subset:
-/// host/path/mode/headers, x_padding_bytes (header placement),
-/// uplink_http_method, session/seq placement path|header|cookie with
-/// keys, uplink_data_placement body|header|cookie, uplink_chunk_size,
-/// no_grpc_header/no_sse_header, sc_max_each_post_bytes,
-/// sc_min_posts_interval_ms, user_agent. Everything else set to a
-/// non-zero value is collected and reported once.
+/// XHTTP field names (SBR option/v2rayxhttp.go
+/// V2RayXHTTPOptions), shared by the transport object and the
+/// nested download_settings object.
+const XHTTP_KEYS: &[&str] = &[
+    "host",
+    "path",
+    "mode",
+    "headers",
+    "x_padding_bytes",
+    "x_padding_obfs_mode",
+    "x_padding_key",
+    "x_padding_header",
+    "x_padding_placement",
+    "x_padding_method",
+    "uplink_http_method",
+    "session_placement",
+    "session_key",
+    "session_id_table",
+    "session_id_length",
+    "seq_placement",
+    "seq_key",
+    "uplink_data_placement",
+    "uplink_data_key",
+    "uplink_chunk_size",
+    "no_grpc_header",
+    "no_sse_header",
+    "sc_max_each_post_bytes",
+    "sc_min_posts_interval_ms",
+    "sc_max_buffered_posts",
+    "sc_stream_up_server_secs",
+    "server_max_header_bytes",
+    "xmux",
+    "download_settings",
+    "user_agent",
+    "quic_congestion",
+    "quic_up",
+];
+
+/// SBR option/v2rayxhttp.go V2RayXHTTPOptions; validation mirrors
+/// transport/v2rayxhttp/config.go newConfig (mode, padding,
+/// placements, xmux mutual exclusion, quic congestion) and
+/// xhttp.go newDownloadEndpoint (no download_settings in
+/// stream-one mode, no nesting).
 pub(crate) fn parse_xhttp(
     tr: &Map<String, Value>,
     what: &str,
 ) -> Result<XHttpOptions, ConfigError> {
-    check_keys(
-        tr,
-        &[
-            "type",
-            "host",
-            "path",
-            "mode",
-            "headers",
-            "x_padding_bytes",
-            "uplink_http_method",
-            "session_placement",
-            "session_key",
-            "seq_placement",
-            "seq_key",
-            "uplink_data_placement",
-            "uplink_data_key",
-            "uplink_chunk_size",
-            "no_grpc_header",
-            "no_sse_header",
-            "sc_max_each_post_bytes",
-            "sc_min_posts_interval_ms",
-            "xmux",
-            "download_settings",
-            "user_agent",
-            "quic_congestion",
-            "quic_up",
-        ],
-        "xhttp transport",
-    )?;
-    let mut bad: Vec<&str> = Vec::new();
-    for k in ["xmux", "download_settings", "quic_congestion", "quic_up"] {
-        if tr.get(k).is_some_and(|v| {
-            !v.is_null()
-                && v != &Value::Bool(false)
-                && v != &Value::String(String::new())
-                && v.as_i64() != Some(0)
-        }) {
-            bad.push(k);
-        }
-    }
-    if !bad.is_empty() {
-        return Err(invalid(format!(
-            "{what} xhttp transport: unimplemented fields: {}",
-            bad.join(", ")
-        )));
-    }
+    let mut allowed: Vec<&str> = vec!["type"];
+    allowed.extend_from_slice(XHTTP_KEYS);
+    check_keys(tr, &allowed, "xhttp transport")?;
+    parse_xhttp_fields(tr, what, true)
+}
+
+fn parse_xhttp_fields(
+    tr: &Map<String, Value>,
+    what: &str,
+    allow_download: bool,
+) -> Result<XHttpOptions, ConfigError> {
     let mode = get_str(tr, "mode").unwrap_or_default();
     if !["", "auto", "packet-up", "stream-up", "stream-one"].contains(&mode.as_str()) {
-        return Err(invalid(format!(
-            "{what} xhttp transport: unknown mode: {mode}"
-        )));
+        return Err(invalid(format!("xhttp: unsupported mode: {mode}")));
+    }
+    if parse_transport_headers(tr, "xhttp headers")?
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("host"))
+    {
+        return Err(invalid("xhttp: headers can't contain host"));
+    }
+    let padding_bytes = parse_xhttp_range(tr, "x_padding_bytes")?;
+    if padding_bytes != (0, 0) && (padding_bytes.0 <= 0 || padding_bytes.1 <= 0) {
+        return Err(invalid("xhttp: x_padding_bytes cannot be disabled"));
     }
     // transport/v2rayxhttp/config.go validation.
     let padding_placement = get_str(tr, "x_padding_placement").unwrap_or_default();
@@ -1687,6 +1744,38 @@ pub(crate) fn parse_xhttp(
             "xhttp: unsupported padding method: {padding_method}"
         )));
     }
+    let uplink_data_placement = get_str(tr, "uplink_data_placement").unwrap_or_default();
+    match uplink_data_placement.as_str() {
+        "" | "auto" | "body" => {}
+        "cookie" | "header" => {
+            if mode != "packet-up" {
+                return Err(invalid(format!(
+                    "xhttp: uplink_data_placement can be {uplink_data_placement} only in packet-up mode"
+                )));
+            }
+        }
+        other => {
+            return Err(invalid(format!(
+                "xhttp: unsupported uplink data placement: {other}"
+            )))
+        }
+    }
+    let uplink_http_method = get_str(tr, "uplink_http_method")
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if uplink_http_method == "GET" && mode != "packet-up" {
+        return Err(invalid(
+            "xhttp: uplink_http_method can be GET only in packet-up mode",
+        ));
+    }
+    for (key, label) in [("session_placement", "session"), ("seq_placement", "seq")] {
+        let placement = get_str(tr, key).unwrap_or_default();
+        if !["", "path", "cookie", "header", "query"].contains(&placement.as_str()) {
+            return Err(invalid(format!(
+                "xhttp: unsupported {label} placement: {placement}"
+            )));
+        }
+    }
     if tr
         .get("server_max_header_bytes")
         .and_then(Value::as_i64)
@@ -1697,12 +1786,85 @@ pub(crate) fn parse_xhttp(
             "xhttp: invalid negative value of server_max_header_bytes",
         ));
     }
+    let sc_max_each_post_bytes = parse_xhttp_range(tr, "sc_max_each_post_bytes")?;
+    if sc_max_each_post_bytes.1 != 0 && sc_max_each_post_bytes.0 <= 0 {
+        return Err(invalid(
+            "xhttp: sc_max_each_post_bytes should be bigger than 0",
+        ));
+    }
+    // xmux (config.go): max_connections and max_concurrency are
+    // mutually exclusive.
+    let xmux = match tr.get("xmux") {
+        Some(v) if !v.is_null() => {
+            let xmux = obj_of(v, "xhttp xmux")?;
+            check_keys(
+                xmux,
+                &[
+                    "max_concurrency",
+                    "max_connections",
+                    "c_max_reuse_times",
+                    "h_max_request_times",
+                    "h_max_reusable_secs",
+                    "h_keep_alive_period",
+                ],
+                "xhttp xmux",
+            )?;
+            let parsed = XHttpXmuxOptions {
+                max_concurrency: parse_xhttp_range(xmux, "max_concurrency")?,
+                max_connections: parse_xhttp_range(xmux, "max_connections")?,
+                c_max_reuse_times: parse_xhttp_range(xmux, "c_max_reuse_times")?,
+                h_max_request_times: parse_xhttp_range(xmux, "h_max_request_times")?,
+                h_max_reusable_secs: parse_xhttp_range(xmux, "h_max_reusable_secs")?,
+                h_keep_alive_period: xmux
+                    .get("h_keep_alive_period")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            };
+            if parsed.max_connections.1 > 0 && parsed.max_concurrency.1 > 0 {
+                return Err(invalid(
+                    "xhttp: xmux max_connections cannot be specified together with max_concurrency",
+                ));
+            }
+            Some(parsed)
+        }
+        _ => None,
+    };
+    // quic_congestion/quic_up (config.go).
+    let quic_congestion = get_str(tr, "quic_congestion").unwrap_or_default();
+    let quic_up = tr.get("quic_up").and_then(Value::as_u64).unwrap_or(0);
+    match quic_congestion.as_str() {
+        "" | "bbr" | "reno" => {}
+        "force-brutal" => {
+            if quic_up < 65536 {
+                return Err(invalid(
+                    "xhttp: quic_congestion=force-brutal requires quic_up >= 65536 bytes/s",
+                ));
+            }
+        }
+        other => return Err(invalid(format!("xhttp: unknown quic_congestion: {other}"))),
+    }
+    // download_settings (xhttp.go newDownloadEndpoint).
+    let download_settings = match tr.get("download_settings") {
+        Some(v) if !v.is_null() => {
+            if !allow_download {
+                return Err(invalid("xhttp: nested download_settings is not allowed"));
+            }
+            let download = parse_xhttp_download(v, what)?;
+            if download.enabled != Some(false) && mode == "stream-one" {
+                return Err(invalid(
+                    "xhttp: can not use download_settings in stream-one mode",
+                ));
+            }
+            Some(Box::new(download))
+        }
+        _ => None,
+    };
     Ok(XHttpOptions {
         host: get_str_list(tr, "host"),
         path: get_str(tr, "path").unwrap_or_default(),
         mode,
         headers: parse_transport_headers(tr, "xhttp headers")?,
-        x_padding_bytes: parse_xhttp_range(tr, "x_padding_bytes")?,
+        x_padding_bytes: padding_bytes,
         x_padding_obfs_mode: get_bool(tr, "x_padding_obfs_mode"),
         x_padding_key: get_str(tr, "x_padding_key").unwrap_or_default(),
         x_padding_header: get_str(tr, "x_padding_header").unwrap_or_default(),
@@ -1719,19 +1881,58 @@ pub(crate) fn parse_xhttp(
             .get("server_max_header_bytes")
             .and_then(Value::as_i64)
             .unwrap_or(0),
-        uplink_http_method: get_str(tr, "uplink_http_method").unwrap_or_default(),
+        uplink_http_method,
         session_placement: get_str(tr, "session_placement").unwrap_or_default(),
         session_key: get_str(tr, "session_key").unwrap_or_default(),
         seq_placement: get_str(tr, "seq_placement").unwrap_or_default(),
         seq_key: get_str(tr, "seq_key").unwrap_or_default(),
-        uplink_data_placement: get_str(tr, "uplink_data_placement").unwrap_or_default(),
+        uplink_data_placement,
         uplink_data_key: get_str(tr, "uplink_data_key").unwrap_or_default(),
         uplink_chunk_size: parse_xhttp_range(tr, "uplink_chunk_size")?,
         no_grpc_header: get_bool(tr, "no_grpc_header"),
         no_sse_header: get_bool(tr, "no_sse_header"),
-        sc_max_each_post_bytes: parse_xhttp_range(tr, "sc_max_each_post_bytes")?,
+        sc_max_each_post_bytes,
         sc_min_posts_interval_ms: parse_xhttp_range(tr, "sc_min_posts_interval_ms")?,
         user_agent: get_str(tr, "user_agent").unwrap_or_default(),
+        xmux,
+        download_settings,
+        quic_congestion,
+        quic_up,
+    })
+}
+
+/// V2RayXHTTPDownloadOptions: enabled + ServerOptions +
+/// OutboundTLSOptionsContainer + DialerOptions + nested
+/// V2RayXHTTPOptions in one object (option/v2rayxhttp.go).
+fn parse_xhttp_download(value: &Value, what: &str) -> Result<XHttpDownloadOptions, ConfigError> {
+    let obj = obj_of(value, "xhttp download_settings")?;
+    let mut allowed: Vec<&str> = vec!["enabled", "server", "server_port", "tls"];
+    allowed.extend_from_slice(DIALER_KEYS);
+    allowed.extend_from_slice(XHTTP_KEYS);
+    check_keys(obj, &allowed, "xhttp download_settings")?;
+    collect_unimpl(obj, "xhttp download_settings", &[])?;
+    Ok(XHttpDownloadOptions {
+        enabled: obj.get("enabled").and_then(Value::as_bool),
+        server: get_str(obj, "server").unwrap_or_default(),
+        server_port: get_u16(obj, "server_port").unwrap_or(0),
+        tls: parse_tls(obj, &format!("{what} xhttp download_settings"))?,
+        detour: get_str(obj, "detour").filter(|s| !s.is_empty()),
+        domain_resolver: match obj.get("domain_resolver") {
+            Some(v) if !v.is_null() => Some(parse_domain_resolver(v)?),
+            _ => get_str(obj, "domain_strategy")
+                .filter(|s| !s.is_empty())
+                .map(|strategy| DomainResolver {
+                    server: None,
+                    strategy: Some(strategy),
+                    disable_cache: false,
+                    rewrite_ttl: None,
+                    timeout: None,
+                    disable_optimistic_cache: false,
+                    client_subnet: None,
+                }),
+        },
+        dialer: parse_dialer_options(obj, "xhttp download_settings")?,
+        options: parse_xhttp_fields(obj, what, false)?,
     })
 }
 

@@ -6,6 +6,7 @@
 //! helpers, userspace IP stack device.
 
 pub mod brutal;
+pub mod ech_server;
 pub mod hpke;
 pub mod mux;
 pub mod quic;

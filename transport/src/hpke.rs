@@ -525,6 +525,35 @@ impl Hpke for HpkeImpl {
     }
 }
 
+/// HPKE base-mode open for the ECH server path
+/// (draft-ietf-tls-esni-18 §7.1): recipient side of `seal`.
+#[allow(clippy::too_many_arguments)]
+pub fn hpke_open(
+    kem_id: u16,
+    kdf_id: u16,
+    aead_id: u16,
+    enc: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+    secret_key: &[u8],
+) -> Result<Vec<u8>, common::CoreError> {
+    let suite = HpkeImpl {
+        kem_id,
+        kdf_id,
+        aead_id,
+    };
+    suite
+        .open(
+            &EncapsulatedSecret(enc.to_vec()),
+            info,
+            aad,
+            ciphertext,
+            &HpkePrivateKey::from(secret_key.to_vec()),
+        )
+        .map_err(|e| common::msg(format!("hpke open: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

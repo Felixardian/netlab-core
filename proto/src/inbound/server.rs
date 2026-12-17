@@ -1210,12 +1210,16 @@ pub async fn accept_tls(
     }
     match tls {
         Some(tls) if tls.enabled => {
-            let config = transport::tls::tls_server_config(tls, default_alpn)?;
             let timeout = tls
                 .handshake_timeout
                 .as_deref()
                 .and_then(option::parse_duration);
-            transport::tls::tls_accept(stream, config, timeout).await
+            // tls_accept_options also handles server ECH
+            // (tls.ech.enabled, transport::ech_server).
+            let (stream, _alpn) =
+                transport::ech_server::tls_accept_options(stream, tls, default_alpn, timeout)
+                    .await?;
+            Ok(stream)
         }
         _ => Err(msg(format!(
             "{what}: tls.enabled is required (official inbound requires TLS)"
@@ -1235,12 +1239,11 @@ pub async fn accept_tls_alpn(
     }
     match tls {
         Some(tls) if tls.enabled => {
-            let config = transport::tls::tls_server_config(tls, default_alpn)?;
             let timeout = tls
                 .handshake_timeout
                 .as_deref()
                 .and_then(option::parse_duration);
-            transport::tls::tls_accept_alpn(stream, config, timeout).await
+            transport::ech_server::tls_accept_options(stream, tls, default_alpn, timeout).await
         }
         _ => Err(msg(format!(
             "{what}: tls.enabled is required (official inbound requires TLS)"
@@ -1259,12 +1262,14 @@ pub async fn accept_tls_optional(
     }
     match tls {
         Some(tls) if tls.enabled => {
-            let config = transport::tls::tls_server_config(tls, default_alpn)?;
             let timeout = tls
                 .handshake_timeout
                 .as_deref()
                 .and_then(option::parse_duration);
-            transport::tls::tls_accept(stream, config, timeout).await
+            let (stream, _alpn) =
+                transport::ech_server::tls_accept_options(stream, tls, default_alpn, timeout)
+                    .await?;
+            Ok(stream)
         }
         _ => Ok(stream),
     }

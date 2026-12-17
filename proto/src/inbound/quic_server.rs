@@ -129,6 +129,15 @@ pub fn quic_server_config(
     quic: &option::QuicOptions,
     congestion: &str,
 ) -> Result<quinn::ServerConfig, CoreError> {
+    if tls.ech_enabled {
+        // Official serves ECH over QUIC via Go crypto/tls
+        // (common/tls/ech_quic.go); quinn/rustls has no server
+        // ECH, so error instead of silently ignoring it. TCP
+        // inbounds support server ECH (transport::ech_server).
+        return Err(msg(
+            "tls ech: server ECH over QUIC unimplemented (TCP inbounds supported)",
+        ));
+    }
     let mut config = (*transport::tls::tls_server_config(tls, default_alpn)?).clone();
     config.max_early_data_size = u32::MAX;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(config))

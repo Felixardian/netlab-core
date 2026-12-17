@@ -23,9 +23,13 @@ explicit-error (named unimplemented) / missing (absent).
 | **total** | **857** | **857** | **0** | **0** |
 
 Conditional/runtime items still explicit-error (field script
-counts them implemented because the fields parse): server
-ECH, ACME/certificate providers, snell v6 shaped + tls obfs server,
-xhttp xmux/download_settings/quic client fields, bbr_profile conservative/aggressive, multiplex brutal,
+counts them implemented because the fields parse):
+ACME/certificate providers, snell v6 shaped + tls obfs server,
+xhttp h2/h3 data plane (xmux/download_settings implemented on
+HTTP/1.1; quic_congestion/quic_up parse+validate, h3 ALPN
+errors explicitly), server ECH over QUIC + retry_configs
+(TCP inbound server ECH implemented), bbr_profile
+conservative/aggressive, multiplex brutal,
 set_system_proxy, bridge L3 backend, provider endpoints.
 Platform/decision items: cloudflared/tailcat/dns dhcp/mdns
 explicit errors; ebpf not doing (user decision); tailscale

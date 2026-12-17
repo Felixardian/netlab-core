@@ -882,6 +882,11 @@ pub async fn start_server(
         .tls
         .clone()
         .ok_or_else(|| msg(format!("masque-server endpoint {tag}: missing tls")))?;
+    if tls.ech_enabled {
+        return Err(msg(
+            "tls ech: server ECH in masque-server endpoint unimplemented (TCP inbounds supported)",
+        ));
+    }
     let versions = if options.versions.is_empty() {
         vec![3]
     } else {

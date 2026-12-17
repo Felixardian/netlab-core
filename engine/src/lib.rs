@@ -2128,48 +2128,128 @@ impl Engine {
             Some(option::Transport::XHttp(options))
                 if !matches!(options.mode.as_str(), "stream-one") =>
             {
+                // client.go decideHTTPVersion: ALPN exactly
+                // ["h3"] selects XHTTP/3 (QUIC, quic_congestion/
+                // quic_up apply there); our xhttp is HTTP/1.1, so
+                // error explicitly instead of speaking HTTP/1.1
+                // over a h3-negotiated connection.
+                let h3_only = |tls: Option<&option::TlsOptions>| {
+                    tls.is_some_and(|t| t.enabled && t.alpn.len() == 1 && t.alpn[0] == "h3")
+                };
+                if h3_only(tls) {
+                    return Err(msg(
+                        "xhttp: h3 (QUIC) transport unimplemented; quic_congestion/quic_up parsed and validated but need the h3 data plane",
+                    ));
+                }
                 let reality = tls
                     .and_then(|t| t.reality.as_ref())
                     .is_some_and(|r| r.enabled);
-                let engine = self.clone();
-                let server_owned = server.to_string();
-                let detour_owned = detour.map(str::to_string);
-                let resolver_owned = domain_resolver.cloned();
-                let tls_owned = tls.cloned();
-                let target_owned = target.clone();
-                transport::xhttp::xhttp_dial(options, server, reality, move || {
-                    let engine = engine.clone();
-                    let server_owned = server_owned.clone();
-                    let detour_owned = detour_owned.clone();
-                    let resolver_owned = resolver_owned.clone();
-                    let tls_owned = tls_owned.clone();
-                    let target_owned = target_owned.clone();
-                    async move {
-                        let stream = engine
-                            .connect_server(
-                                &server_owned,
-                                server_port,
-                                detour_owned.as_deref(),
-                                resolver_owned.as_ref(),
-                                &target_owned,
-                                depth,
-                            )
-                            .await?;
-                        // xhttp here is HTTP/1.1: default ALPN like
-                        // wrap_tls_transport.
-                        let mut tls_owned = tls_owned;
-                        if let Some(t) = tls_owned.as_mut() {
-                            if t.enabled && t.alpn.is_empty() {
-                                t.alpn = vec!["http/1.1".to_string()];
+                // One redial closure per leg (upload, and the
+                // download_settings endpoint when enabled):
+                // connect_server + tls_wrap with HTTP/1.1 ALPN
+                // default, like wrap_tls_transport. A non-empty
+                // download dialer replaces the upload dialer
+                // wholesale (xhttp.go newDownloadEndpoint
+                // reflect-IsZero check); download TLS is its
+                // own (absent/disabled = plaintext download leg
+                // even when upload uses TLS).
+                let make_dial =
+                    |leg_server: String,
+                     leg_port: u16,
+                     leg_detour: Option<String>,
+                     leg_resolver: Option<option::DomainResolver>,
+                     leg_tls: Option<option::TlsOptions>,
+                     leg_dialer: common::DialerOptions| {
+                        let engine = self.clone();
+                        let target_owned = target.clone();
+                        move || {
+                            let engine = engine.clone();
+                            let leg_server = leg_server.clone();
+                            let leg_detour = leg_detour.clone();
+                            let leg_resolver = leg_resolver.clone();
+                            let leg_tls = leg_tls.clone();
+                            let leg_dialer = leg_dialer.clone();
+                            let target_owned = target_owned.clone();
+                            async move {
+                                common::with_dialer_options(leg_dialer, async move {
+                                    let stream = engine
+                                        .connect_server(
+                                            &leg_server,
+                                            leg_port,
+                                            leg_detour.as_deref(),
+                                            leg_resolver.as_ref(),
+                                            &target_owned,
+                                            depth,
+                                        )
+                                        .await?;
+                                    let mut leg_tls = leg_tls;
+                                    if let Some(t) = leg_tls.as_mut() {
+                                        if t.enabled && t.alpn.is_empty() {
+                                            t.alpn = vec!["http/1.1".to_string()];
+                                        }
+                                    }
+                                    match leg_tls.as_ref().filter(|t| t.enabled) {
+                                        Some(t) => {
+                                            transport::tls::tls_wrap(stream, t, &leg_server).await
+                                        }
+                                        None => Ok(stream),
+                                    }
+                                })
+                                .await
                             }
                         }
-                        match tls_owned.as_ref().filter(|t| t.enabled) {
-                            Some(t) => transport::tls::tls_wrap(stream, t, &server_owned).await,
-                            None => Ok(stream),
+                    };
+                let upload_dial = make_dial(
+                    server.to_string(),
+                    server_port,
+                    detour.map(str::to_string),
+                    domain_resolver.cloned(),
+                    tls.cloned(),
+                    common::DialerOptions::default(),
+                );
+                let download_dial = match options
+                    .download_settings
+                    .as_ref()
+                    .filter(|d| d.enabled != Some(false))
+                {
+                    Some(download) => {
+                        if h3_only(download.tls.as_ref()) {
+                            return Err(msg(
+                                "xhttp: download_settings h3 (QUIC) transport unimplemented",
+                            ));
                         }
+                        let dialer_empty = download.detour.is_none()
+                            && download.domain_resolver.is_none()
+                            && download.dialer.is_empty();
+                        Some(make_dial(
+                            if download.server.is_empty() {
+                                server.to_string()
+                            } else {
+                                download.server.clone()
+                            },
+                            if download.server_port == 0 {
+                                server_port
+                            } else {
+                                download.server_port
+                            },
+                            if dialer_empty {
+                                detour.map(str::to_string)
+                            } else {
+                                download.detour.clone()
+                            },
+                            if dialer_empty {
+                                domain_resolver.cloned()
+                            } else {
+                                download.domain_resolver.clone()
+                            },
+                            download.tls.clone(),
+                            download.dialer.clone(),
+                        ))
                     }
-                })
-                .await
+                    None => None,
+                };
+                transport::xhttp::xhttp_dial(options, server, reality, upload_dial, download_dial)
+                    .await
             }
             _ => {
                 let stream = self

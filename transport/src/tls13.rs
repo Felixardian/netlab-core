@@ -77,7 +77,7 @@ impl Suite {
             _ => 32,
         }
     }
-    fn key_len(&self) -> usize {
+    pub(crate) fn key_len(&self) -> usize {
         match self {
             Self::Aes128Sha256 => 16,
             _ => 32,
@@ -997,7 +997,7 @@ const HRR_RANDOM: [u8; 32] = [
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
 
-async fn read_record(stream: &mut BoxStream) -> Result<(u8, Vec<u8>), CoreError> {
+pub(crate) async fn read_record(stream: &mut BoxStream) -> Result<(u8, Vec<u8>), CoreError> {
     let mut header = [0u8; 5];
     stream
         .read_exact(&mut header)
@@ -1015,7 +1015,7 @@ async fn read_record(stream: &mut BoxStream) -> Result<(u8, Vec<u8>), CoreError>
     Ok((header[0], payload))
 }
 
-fn record_header(content_type: u8, len: usize) -> [u8; 5] {
+pub(crate) fn record_header(content_type: u8, len: usize) -> [u8; 5] {
     let mut header = [content_type, 0x03, 0x03, 0, 0];
     header[3..5].copy_from_slice(&(len as u16).to_be_bytes());
     header
@@ -1397,7 +1397,7 @@ pub async fn dial_tls13(
     ))
 }
 
-fn strip_inner(plain: &[u8]) -> Result<(&[u8], u8), CoreError> {
+pub(crate) fn strip_inner(plain: &[u8]) -> Result<(&[u8], u8), CoreError> {
     let mut end = plain.len();
     while end > 0 && plain[end - 1] == 0 {
         end -= 1;
@@ -1549,7 +1549,7 @@ fn ecdsa_raw_to_der(raw: &[u8]) -> Vec<u8> {
 }
 
 /// Application-data record layer over a duplex bridge.
-fn app_bridge(
+pub(crate) fn app_bridge(
     stream: BoxStream,
     suite: Suite,
     client: (Vec<u8>, Vec<u8>),

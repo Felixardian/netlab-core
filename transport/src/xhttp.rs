@@ -20,13 +20,30 @@
 //! Download: Content-Type text/event-stream unless no_sse_header,
 //! upload application/grpc unless no_grpc_header.
 //!
-//! Deviations (explicit): HTTP/1.1 only (official SBR uses h2/h3
-//! when ALPN negotiates them; xmux pooling, download_settings
-//! and QUIC congestion fields are rejected at config parse;
-//! sc_max_buffered_posts/sc_stream_up_server_secs/
-//! server_max_header_bytes are server-side knobs accepted here);
-//! user_agent browser header sets are reduced to a
-//! User-Agent header only.
+//! xmux (transport/v2rayxhttp/mux.go): packet-up POSTs run over
+//! a pool of reusable HTTP/1.1 connections bounded by
+//! max_connections (default 3) or max_concurrency, rotating by
+//! h_max_request_times / h_max_reusable_secs, idle-closed after
+//! h_keep_alive_period. download_settings
+//! (xhttp.go newDownloadEndpoint): the GET stream-down leg dials
+//! its own server/tls/dialer with its own nested XHTTP
+//! parameters; upload stays on the outer config.
+//! quic_congestion/quic_up are parsed and validated
+//! (config.go); they only take effect on the h3 path.
+//!
+//! Deviations (explicit): HTTP/1.1 only (official SBR uses h2
+//! by default and h3 when ALPN is exactly ["h3"]; here h3 ALPN
+//! errors explicitly instead of silently speaking HTTP/1.1, so
+//! quic_congestion/quic_up have no data-plane effect yet);
+//! the xmux pool is scoped to one logical connection (official
+//! pools per outbound endpoint across logical connections) and
+//! HTTP/1.1 carries one POST per connection, so
+//! max_concurrency bounds parallel POSTs rather than streams
+//! per connection; c_max_reuse_times is therefore satisfied by
+//! construction; sc_max_buffered_posts/
+//! sc_stream_up_server_secs/server_max_header_bytes are
+//! server-side knobs accepted here; user_agent browser header
+//! sets are reduced to a User-Agent header only.
 
 use common::{msg, BoxStream, CoreError};
 use option::XHttpOptions;
@@ -521,26 +538,135 @@ pub async fn xhttp_wrap(
     Ok(Box::pin(app))
 }
 
-/// stream-up / packet-up / auto with a redial closure producing a
-/// fresh tls-wrapped stream per HTTP request.
-pub async fn xhttp_dial<F, Fut>(
+/// Resolved xmux limits (transport/v2rayxhttp/config.go +
+/// mux.go): an absent or all-zero xmux gets the Xray defaults
+/// max_connections=3, h_max_request_times=600-900,
+/// h_max_reusable_secs=1800-3000.
+struct XmuxLimits {
+    /// Parallel packet-up POSTs / pooled connections.
+    parallel: usize,
+    h_max_request_times: (i64, i64),
+    h_max_reusable_secs: (i64, i64),
+    /// Idle pooled-connection lifetime; None = keep-alive off.
+    idle_timeout: Option<std::time::Duration>,
+}
+
+fn xmux_limits(options: &XHttpOptions) -> XmuxLimits {
+    let xmux = options.xmux.clone().unwrap_or_default();
+    let all_zero = xmux.max_concurrency == (0, 0)
+        && xmux.max_connections == (0, 0)
+        && xmux.c_max_reuse_times == (0, 0)
+        && xmux.h_max_request_times == (0, 0)
+        && xmux.h_max_reusable_secs == (0, 0)
+        && xmux.h_keep_alive_period == 0;
+    let (max_connections, h_max_request_times, h_max_reusable_secs) = if all_zero {
+        ((3, 3), (600, 900), (1800, 3000))
+    } else {
+        (
+            xmux.max_connections,
+            xmux.h_max_request_times,
+            xmux.h_max_reusable_secs,
+        )
+    };
+    // mux.go getXmuxClient: max_connections caps the pool;
+    // max_concurrency caps streams per connection (HTTP/1.1
+    // here: parallel POSTs, pool grows to match). Unbounded
+    // (both zero in a partial xmux) falls back to the default
+    // pool size so POSTs stay bounded.
+    let parallel = if max_connections.1 > 0 {
+        rand_range(max_connections, (0, 0))
+    } else if xmux.max_concurrency.1 > 0 {
+        rand_range(xmux.max_concurrency, (0, 0))
+    } else {
+        3
+    }
+    .clamp(1, 64) as usize;
+    let idle_timeout = match xmux.h_keep_alive_period {
+        // 0 = default (H2 45s in mux.go terms; applied here as
+        // the HTTP/1.1 idle timeout), negative = off.
+        0 => Some(std::time::Duration::from_secs(45)),
+        secs if secs > 0 => Some(std::time::Duration::from_secs(secs as u64)),
+        _ => None,
+    };
+    XmuxLimits {
+        parallel,
+        h_max_request_times,
+        h_max_reusable_secs,
+        idle_timeout,
+    }
+}
+
+/// One pooled HTTP/1.1 connection for packet-up POSTs
+/// (mux.go xmuxClient: leftRequests + unreusableAt).
+struct PooledConn {
+    stream: BoxStream,
+    left_requests: i64,
+    unreusable_at: Option<std::time::Instant>,
+    last_used: std::time::Instant,
+}
+
+impl PooledConn {
+    fn reusable(&self, idle_timeout: Option<std::time::Duration>) -> bool {
+        if self.left_requests <= 0 {
+            return false;
+        }
+        if self
+            .unreusable_at
+            .is_some_and(|at| std::time::Instant::now() > at)
+        {
+            return false;
+        }
+        if let Some(timeout) = idle_timeout {
+            if self.last_used.elapsed() > timeout {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// stream-up / packet-up / auto with redial closures producing a
+/// fresh tls-wrapped stream per HTTP request. `download_dial`
+/// is the download_settings endpoint (its own server/tls/
+/// dialer, built by the engine); when present the GET
+/// stream-down leg uses it with the nested download XHTTP
+/// parameters, exactly like xhttp.go DialContext.
+#[allow(clippy::too_many_arguments)]
+pub async fn xhttp_dial<F, Fut, G, Gut>(
     options: &XHttpOptions,
     fallback_host: &str,
     reality: bool,
     mut dial: F,
+    download_dial: Option<G>,
 ) -> Result<BoxStream, CoreError>
 where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = Result<BoxStream, CoreError>>,
+    G: FnMut() -> Gut + Send + 'static,
+    Gut: Future<Output = Result<BoxStream, CoreError>>,
 {
+    let download = options
+        .download_settings
+        .as_ref()
+        .filter(|d| d.enabled != Some(false));
+    if download.is_some() && download_dial.is_none() {
+        return Err(msg(
+            "xhttp: download_settings requires the engine download dial path",
+        ));
+    }
     let mode = if options.mode.is_empty() {
         "auto"
     } else {
         options.mode.as_str()
     };
+    // xhttp.go DialContext mode resolution.
     let mode = if mode == "auto" {
         if reality {
-            "stream-one"
+            if download.is_some() {
+                "stream-up"
+            } else {
+                "stream-one"
+            }
         } else {
             "packet-up"
         }
@@ -548,6 +674,11 @@ where
         mode
     };
     if mode == "stream-one" {
+        if download.is_some() {
+            return Err(msg(
+                "xhttp: can not use download_settings in stream-one mode",
+            ));
+        }
         let stream = dial().await?;
         return xhttp_wrap(stream, options, fallback_host).await;
     }
@@ -555,21 +686,40 @@ where
     let session = session_id(options);
     let options = options.clone();
 
-    // Download: GET <path>/<session>
-    let mut download = dial().await?;
+    // Download: GET <path>/<session>, on the download endpoint
+    // with its nested parameters when download_settings is set
+    // (session id still comes from the upload config).
+    let (download_options, download_host) = match &download {
+        Some(download) => {
+            let fallback = if download.server.is_empty() {
+                fallback_host
+            } else {
+                download.server.as_str()
+            };
+            (
+                download.options.clone(),
+                pick_host(&download.options, fallback),
+            )
+        }
+        None => (options.clone(), host.clone()),
+    };
+    let mut download_stream = match download_dial {
+        Some(mut download_dial) => download_dial().await?,
+        None => dial().await?,
+    };
     let req = build_request(
-        &options,
+        &download_options,
         "GET",
-        &host,
+        &download_host,
         Some(&session),
         None,
         None,
         false,
         None,
-        &download_accept(&options),
+        &download_accept(&download_options),
     )?;
-    download.write_all(req.as_bytes()).await?;
-    let (status, headers, leftover) = read_response_head(&mut download).await?;
+    download_stream.write_all(req.as_bytes()).await?;
+    let (status, headers, leftover) = read_response_head(&mut download_stream).await?;
     if !(200..300).contains(&status) {
         return Err(msg(format!(
             "xhttp transport: download unexpected status {status}"
@@ -580,7 +730,7 @@ where
     let (mut app_rd, app_wr) = tokio::io::split(bridge);
     let chunked_headers = headers.clone();
     tokio::spawn(async move {
-        pump_download(download, &chunked_headers, leftover, app_wr).await;
+        pump_download(download_stream, &chunked_headers, leftover, app_wr).await;
     });
 
     let method = if options.uplink_http_method.is_empty() {
@@ -618,96 +768,223 @@ where
             let _ = upload.shutdown().await;
         });
     } else {
-        // packet-up: sequenced POSTs, each a fresh connection here
-        // (official reuses via xmux/http keepalive; deviation).
+        // packet-up: sequenced POSTs over the xmux pool
+        // (mux.go): up to `parallel` POSTs in flight on
+        // reusable connections, rotating by request count and
+        // age. The dial future is not necessarily Send (engine
+        // dial recursion), so run the upload loop on its own
+        // current-thread runtime with a LocalSet.
         let max_post =
             rand_range(options.sc_max_each_post_bytes, (1_000_000, 1_000_000)).max(1024) as usize;
         let chunk_size = rand_range(options.uplink_chunk_size, (0, 0));
         let min_interval_ms = rand_range(options.sc_min_posts_interval_ms, (30, 30)).max(0) as u64;
         let data_placement = options.uplink_data_placement.clone();
         let data_key = if options.uplink_data_key.is_empty() {
-            "x_data".to_string()
+            // config.go defaultMetaKey for uplink data.
+            match data_placement.as_str() {
+                "cookie" => "x_data".to_string(),
+                _ => "X-Data".to_string(),
+            }
         } else {
             options.uplink_data_key.clone()
         };
-        // Packet-up redials per POST; the dial future is not
-        // necessarily Send (engine dial recursion), so run the
-        // upload loop on its own current-thread runtime.
+        let limits = xmux_limits(&options);
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("xhttp packet-up runtime");
-            runtime.block_on(async move {
+            let local = tokio::task::LocalSet::new();
+            local.block_on(&runtime, async move {
+                let dial = std::rc::Rc::new(std::cell::RefCell::new(dial));
+                let pool: std::rc::Rc<std::cell::RefCell<Vec<PooledConn>>> =
+                    std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.parallel));
+                let failed = std::rc::Rc::new(std::cell::Cell::new(false));
                 let mut seq: u64 = 0;
                 let mut buf = vec![0u8; max_post.min(64 * 1024)];
-                loop {
+                let mut last_post: Option<std::time::Instant> = None;
+                'read: loop {
                     let n = match app_rd.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => n,
                     };
                     let mut offset = 0;
                     while offset < n {
+                        if failed.get() {
+                            break 'read;
+                        }
                         let take = if chunk_size > 0 {
                             (chunk_size as usize).min(n - offset)
                         } else {
                             n - offset
                         };
-                        let payload = &buf[offset..offset + take];
+                        let payload = buf[offset..offset + take].to_vec();
                         offset += take;
-                        let Ok(mut conn) = dial().await else {
-                            return;
-                        };
-                        let (extra, body): (Vec<(String, String)>, Vec<u8>) = match data_placement
-                            .as_str()
-                        {
-                            "" | "body" | "auto" => (Vec::new(), payload.to_vec()),
-                            "header" => (
-                                vec![(data_key.clone(), crate::stream::base64_url_encode(payload))],
-                                Vec::new(),
-                            ),
-                            "cookie" => (
-                                vec![(
-                                    "Cookie".to_string(),
-                                    format!(
-                                        "{data_key}={}",
-                                        crate::stream::base64_url_encode(payload)
-                                    ),
-                                )],
-                                Vec::new(),
-                            ),
-                            _ => return,
-                        };
-                        let Ok(req) = build_request(
-                            &options,
-                            &method,
-                            &host,
-                            Some(&session),
-                            Some(seq),
-                            upload_content_type(&options),
-                            false,
-                            Some(body.len()),
-                            &extra,
-                        ) else {
-                            return;
-                        };
-                        seq += 1;
-                        if conn.write_all(req.as_bytes()).await.is_err()
-                            || conn.write_all(&body).await.is_err()
-                        {
-                            return;
-                        }
-                        // Drain the POST response head, then close.
-                        let _ = read_response_head(&mut conn).await;
-                        let _ = conn.shutdown().await;
+                        // sc_min_posts_interval_ms pacing between
+                        // POST starts (xhttp.go runPacketUp).
                         if min_interval_ms > 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                min_interval_ms.min(30),
-                            ))
-                            .await;
+                            if let Some(last) = last_post {
+                                let wait = std::time::Duration::from_millis(min_interval_ms)
+                                    .saturating_sub(last.elapsed());
+                                if !wait.is_zero() {
+                                    tokio::time::sleep(wait).await;
+                                }
+                            }
                         }
+                        last_post = Some(std::time::Instant::now());
+                        let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                            break 'read;
+                        };
+                        let this_seq = seq;
+                        seq += 1;
+                        let dial = dial.clone();
+                        let pool = pool.clone();
+                        let failed = failed.clone();
+                        let options = options.clone();
+                        let host = host.clone();
+                        let session = session.clone();
+                        let method = method.clone();
+                        let data_placement = data_placement.clone();
+                        let data_key = data_key.clone();
+                        let h_max_request_times = limits.h_max_request_times;
+                        let h_max_reusable_secs = limits.h_max_reusable_secs;
+                        let idle_timeout = limits.idle_timeout;
+                        tokio::task::spawn_local(async move {
+                            let _permit = permit;
+                            // Checkout a reusable pooled
+                            // connection (mux.go getXmuxClient
+                            // pruning), else dial fresh.
+                            let pooled = {
+                                let mut pool = pool.borrow_mut();
+                                pool.retain(|conn| conn.reusable(idle_timeout));
+                                pool.pop()
+                            };
+                            let mut conn = match pooled {
+                                Some(conn) => conn,
+                                None => {
+                                    let dial_future = {
+                                        let mut dial = dial.borrow_mut();
+                                        dial()
+                                    };
+                                    let stream = dial_future.await;
+                                    let Ok(stream) = stream else {
+                                        failed.set(true);
+                                        return;
+                                    };
+                                    let left_requests = rand_range(h_max_request_times, (0, 0));
+                                    let reusable_secs = rand_range(h_max_reusable_secs, (0, 0));
+                                    PooledConn {
+                                        stream,
+                                        left_requests: if left_requests > 0 {
+                                            left_requests
+                                        } else {
+                                            i64::MAX
+                                        },
+                                        unreusable_at: (reusable_secs > 0).then(|| {
+                                            std::time::Instant::now()
+                                                + std::time::Duration::from_secs(
+                                                    reusable_secs as u64,
+                                                )
+                                        }),
+                                        last_used: std::time::Instant::now(),
+                                    }
+                                }
+                            };
+                            let (extra, body): (Vec<(String, String)>, Vec<u8>) =
+                                match data_placement.as_str() {
+                                    "" | "body" | "auto" => (Vec::new(), payload),
+                                    "header" => (
+                                        vec![(
+                                            data_key.clone(),
+                                            crate::stream::base64_url_encode(&payload),
+                                        )],
+                                        Vec::new(),
+                                    ),
+                                    "cookie" => (
+                                        vec![(
+                                            "Cookie".to_string(),
+                                            format!(
+                                                "{data_key}={}",
+                                                crate::stream::base64_url_encode(&payload)
+                                            ),
+                                        )],
+                                        Vec::new(),
+                                    ),
+                                    _ => {
+                                        failed.set(true);
+                                        return;
+                                    }
+                                };
+                            let Ok(req) = build_request(
+                                &options,
+                                &method,
+                                &host,
+                                Some(&session),
+                                Some(this_seq),
+                                upload_content_type(&options),
+                                false,
+                                Some(body.len()),
+                                &extra,
+                            ) else {
+                                failed.set(true);
+                                return;
+                            };
+                            conn.left_requests -= 1;
+                            if conn.stream.write_all(req.as_bytes()).await.is_err()
+                                || conn.stream.write_all(&body).await.is_err()
+                            {
+                                failed.set(true);
+                                return;
+                            }
+                            // Drain the POST response; keep the
+                            // connection for reuse unless the
+                            // server asked to close it.
+                            match read_response_head(&mut conn.stream).await {
+                                Ok((status, headers, leftover)) => {
+                                    if !(200..300).contains(&status) {
+                                        failed.set(true);
+                                        return;
+                                    }
+                                    let close = headers.iter().any(|(k, v)| {
+                                        k == "connection"
+                                            && v.to_ascii_lowercase().contains("close")
+                                    });
+                                    // Drain a content-length body
+                                    // before reuse.
+                                    let mut remaining = headers
+                                        .iter()
+                                        .find(|(k, _)| k == "content-length")
+                                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                                        .unwrap_or(0)
+                                        .saturating_sub(leftover.len());
+                                    let mut drain = [0u8; 4096];
+                                    while remaining > 0 {
+                                        match conn.stream.read(&mut drain).await {
+                                            Ok(0) | Err(_) => {
+                                                remaining = usize::MAX;
+                                                break;
+                                            }
+                                            Ok(n) => {
+                                                remaining = remaining.saturating_sub(n);
+                                            }
+                                        }
+                                    }
+                                    if !close && remaining == 0 && conn.reusable(idle_timeout) {
+                                        conn.last_used = std::time::Instant::now();
+                                        pool.borrow_mut().push(conn);
+                                    }
+                                }
+                                Err(_) => {
+                                    failed.set(true);
+                                }
+                            }
+                        });
                     }
                 }
+                // Let in-flight POSTs finish before dropping the
+                // pool (their data is already sequenced).
+                let _ = semaphore.acquire_many(limits.parallel as u32).await;
             });
         });
     }
@@ -768,7 +1045,15 @@ fn query_get(query: &str, name: &str) -> Option<String> {
 
 async fn read_request_head(
     stream: &mut BoxStream,
+    server_max_header_bytes: i64,
 ) -> Result<(String, String, Vec<(String, String)>, Vec<u8>), CoreError> {
+    // config.go: 0 = defaultServerMaxHeaderBytes (8192,
+    // const.go); Go http.Server MaxHeaderBytes semantics.
+    let max_head = if server_max_header_bytes > 0 {
+        server_max_header_bytes as usize
+    } else {
+        8192
+    };
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -792,7 +1077,7 @@ async fn read_request_head(
                 .collect();
             return Ok((method, target, headers, buf[pos + 4..].to_vec()));
         }
-        if buf.len() > 256 * 1024 {
+        if buf.len() > max_head {
             return Err(msg("xhttp server: request head too large"));
         }
     }
@@ -891,7 +1176,12 @@ pub async fn xhttp_serve(
     options: &XHttpOptions,
     handler: crate::stream::H2StreamHandler,
 ) -> Result<(), CoreError> {
-    let (method, target, headers, leftover) = read_request_head(&mut stream).await?;
+    // server.go NewServer: download_settings is client-only.
+    if options.download_settings.is_some() {
+        return Err(msg("xhttp: download_settings is a client-only option"));
+    }
+    let (method, target, headers, leftover) =
+        read_request_head(&mut stream, options.server_max_header_bytes).await?;
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target.clone(), String::new()),
