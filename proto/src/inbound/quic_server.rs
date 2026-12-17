@@ -1777,6 +1777,34 @@ fn huffman_decode(data: &[u8]) -> Result<String, CoreError> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// transport/v2rayquic server: QUIC connection (ALPN h3),
+/// each bidirectional stream is one proxy connection handed
+/// to `handler` with the peer address (official
+/// transport/v2rayquic server.go: AcceptStream loop).
+pub type QuicStreamHandler = Arc<
+    dyn Fn(BoxStream, SocketAddr) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub async fn serve_v2ray_quic(endpoint: quinn::Endpoint, handler: QuicStreamHandler) {
+    while let Some(incoming) = endpoint.accept().await {
+        let handler = handler.clone();
+        tokio::spawn(async move {
+            let Ok(connection) = incoming.await else {
+                return;
+            };
+            let source = connection.remote_address();
+            while let Ok((send, recv)) = connection.accept_bi().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    handler(quic_stream(send, recv), source).await;
+                });
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod qpack_tests {
     use super::qpack_decode;
@@ -1819,38 +1847,5 @@ mod qpack_tests {
                 ("content-length".to_string(), "0".to_string()),
             ]
         );
-    }
-}
-
-/// transport/v2rayquic server: QUIC connection (ALPN h3),
-/// each bidirectional stream is one proxy connection handed
-/// to `handler` with the peer address (official
-/// transport/v2rayquic server.go: AcceptStream loop).
-pub type QuicStreamHandler = Arc<
-    dyn Fn(BoxStream, SocketAddr) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-        + Send
-        + Sync,
->;
-
-pub async fn serve_v2ray_quic(endpoint: quinn::Endpoint, handler: QuicStreamHandler) {
-    while let Some(incoming) = endpoint.accept().await {
-        let handler = handler.clone();
-        tokio::spawn(async move {
-            let Ok(connection) = incoming.await else {
-                return;
-            };
-            let source = connection.remote_address();
-            loop {
-                match connection.accept_bi().await {
-                    Ok((send, recv)) => {
-                        let handler = handler.clone();
-                        tokio::spawn(async move {
-                            handler(quic_stream(send, recv), source).await;
-                        });
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
     }
 }
