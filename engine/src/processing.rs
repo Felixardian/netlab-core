@@ -23,7 +23,7 @@
 //!   header rewrite, body rewrite, response scripts),
 //!   `rewrite_config.go`, `rewrite_match.go`, `rewrite_body.go`,
 //!   `rewrite_json.go` (jq body rewrite via pure-Rust jaq),
-//!   `content_encoding.go` (gzip/deflate/brotli decode; zstd not
+//!   `content_encoding.go` (gzip/deflate/brotli/zstd decode;
 //!   ported), `processing_resources.go` (file/URL resources,
 //!   remote script_path, disk cache + update intervals),
 //!   `grpc_body.go` (gRPC unary script mode).
@@ -61,7 +61,7 @@
 //! pumped through TCP stream scripts) are ported.
 //! Deviations / not yet ported (explicit, listed at startup when
 //! configured):
-//! zstd content-encoding, Surge profile-line rule syntax,
+//! Surge profile-line rule syntax,
 //! script
 //! timeout abandons the thread after the deadline (boa
 //! loop-iteration limit bounds runaway loops; goja interrupts).
@@ -1355,7 +1355,7 @@ fn http_exchange_once(
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     if !has("accept-encoding") {
-        request.push_str("Accept-Encoding: gzip, deflate, br\r\n");
+        request.push_str("Accept-Encoding: gzip, deflate, br, zstd\r\n");
     }
     if let Some(jar) = cookies {
         if !has("cookie") {
@@ -1502,8 +1502,13 @@ fn decode_one_encoding(body: &[u8], encoding: &str, cap: usize) -> Result<Vec<u8
                 .or_else(|_| read_capped(&mut flate2::read::DeflateDecoder::new(body), cap))
         }
         "br" => read_capped(&mut brotli::Decompressor::new(body, 4096), cap),
+        "zstd" => {
+            let mut decoder = zstd::stream::read::Decoder::new(body)
+                .map_err(|e| msg(format!("content-encoding decode: {e}")))?;
+            read_capped(&mut decoder, cap)
+        }
         other => Err(msg(format!(
-            "content-encoding {other:?} unimplemented (gzip/deflate/br only; zstd not ported)"
+            "content-encoding {other:?} unimplemented (gzip/deflate/br/zstd only)"
         ))),
     }
 }
@@ -2209,9 +2214,9 @@ fn exceeds_limit(len: usize, limit: i64) -> bool {
 }
 
 fn decode_body(message: &mut HttpMessage) {
-    // content_encoding.go: gzip/deflate/br bodies are decoded
+    // content_encoding.go: gzip/deflate/br/zstd bodies are decoded
     // for processing and re-emitted uncompressed with framing
-    // fixed. Unknown encodings (zstd) or decode failures keep
+    // fixed. Unknown encodings or decode failures keep
     // the original body and header untouched.
     let encodings: Vec<String> = message
         .headers
@@ -6089,5 +6094,29 @@ impl Processing {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod content_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn zstd_decode() {
+        // Frame produced by `zstd -c` for the plaintext below.
+        let frame: Vec<u8> = (0
+            .."28b52ffd0458c500009068656c6c6f207a73746420776f726c642c2001000a9961836a434c".len())
+            .step_by(2)
+            .map(|i| {
+                u8::from_str_radix(
+                    &"28b52ffd0458c500009068656c6c6f207a73746420776f726c642c2001000a9961836a434c"
+                        [i..i + 2],
+                    16,
+                )
+                .unwrap()
+            })
+            .collect();
+        let decoded = decode_one_encoding(&frame, "zstd", 1 << 20).unwrap();
+        assert_eq!(decoded, b"hello zstd world, hello zstd world");
     }
 }
