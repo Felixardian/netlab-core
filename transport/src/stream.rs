@@ -92,6 +92,126 @@ fn prepend_stream(leftover: Vec<u8>, stream: BoxStream) -> BoxStream {
     Box::pin(app)
 }
 
+/// HTTP upgrade request head. A `Host` entry in transport headers
+/// replaces the dial host (official v2raywebsocket sets req.Host
+/// from headers); emitting both makes Host-routed servers hang or
+/// reject. Same for httpupgrade.
+fn upgrade_request(
+    path: &str,
+    host: &str,
+    headers: &[(String, String)],
+    extra: &[(String, String)],
+) -> String {
+    let effective_host = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or(host);
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {effective_host}\r\n");
+    for (k, v) in extra {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("host") {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    req.push_str("\r\n");
+    req
+}
+
+async fn ws_handshake(
+    mut stream: BoxStream,
+    path: &str,
+    headers: &[(String, String)],
+    host: &str,
+    early_header: &str,
+    first: &[u8],
+) -> Result<(BoxStream, Vec<u8>), CoreError> {
+    let key = base64_encode(&random_bytes(16));
+    // Header order and User-Agent as Go http.Request.Write emits
+    // them (official v2raywebsocket); some ws servers gate on UA.
+    let mut extra = vec![
+        ("Upgrade".to_string(), "websocket".to_string()),
+        ("Connection".to_string(), "Upgrade".to_string()),
+        ("Sec-WebSocket-Version".to_string(), "13".to_string()),
+        ("Sec-WebSocket-Key".to_string(), key),
+    ];
+    if !first.is_empty() {
+        extra.push((early_header.to_string(), base64_url_encode(first)));
+    }
+    let mut headers = headers.to_vec();
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+    {
+        headers.push(("User-Agent".to_string(), "Go-http-client/1.1".to_string()));
+    }
+    let req = upgrade_request(path, host, &headers, &extra);
+    let handshake = async {
+        stream.write_all(req.as_bytes()).await?;
+        read_http_head(&mut stream).await
+    };
+    let (head, leftover) = tokio::time::timeout(std::time::Duration::from_secs(15), handshake)
+        .await
+        .map_err(|_| msg("websocket: handshake timeout"))??;
+    if !head.starts_with("HTTP/1.1 101") {
+        return Err(msg(format!(
+            "websocket: unexpected status: {}",
+            head.lines().next().unwrap_or("")
+        )));
+    }
+    Ok((stream, leftover))
+}
+
+/// Frame pumps for an established websocket.
+fn ws_bridge(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if write_ws_frame(&mut wr, &buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let mut pending = leftover;
+        let mut chunk = [0u8; 16 * 1024];
+        'outer: loop {
+            let frame = loop {
+                if let Some(f) = try_parse_frame(&mut pending) {
+                    break f;
+                }
+                match rd.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break 'outer,
+                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                }
+            };
+            let (opcode, payload) = frame;
+            match opcode {
+                0x0..=0x2 => {
+                    if app_wr.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+                0x8 => break,
+                _ => {}
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    Box::pin(app)
+}
+
 /// transport/v2raywebsocket client: HTTP upgrade + masked binary
 /// frames. max_early_data: the first write (up to the limit) is
 /// sent base64url in the early-data header (default
@@ -111,8 +231,6 @@ pub async fn ws_wrap(
     } else {
         format!("/{path}")
     };
-    let (app, bridge) = tokio::io::duplex(64 * 1024);
-    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let headers = headers.to_vec();
     let host = host.to_string();
     let early_header = if early_data_header_name.is_empty() {
@@ -120,42 +238,30 @@ pub async fn ws_wrap(
     } else {
         early_data_header_name.to_string()
     };
+    // Without early data the upgrade handshake completes before
+    // returning, so failures surface as dial errors (official
+    // v2raywebsocket DialContext) instead of a silent hang.
+    if max_early_data == 0 {
+        let (stream, leftover) =
+            ws_handshake(stream, &path, &headers, &host, &early_header, &[]).await?;
+        return Ok(ws_bridge(stream, leftover));
+    }
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     tokio::spawn(async move {
-        let mut stream = stream;
         // Collect early data from the first write.
         let mut first: Vec<u8> = Vec::new();
-        if max_early_data > 0 {
-            let mut buf = vec![0u8; max_early_data as usize];
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(std::time::Duration::from_millis(200), app_rd.read(&mut buf))
-                    .await
-            {
-                first = buf[..n].to_vec()
-            }
+        let mut buf = vec![0u8; max_early_data as usize];
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), app_rd.read(&mut buf)).await
+        {
+            first = buf[..n].to_vec()
         }
-        let key = base64_encode(&random_bytes(16));
-        let mut req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
-        );
-        if !first.is_empty() {
-            req.push_str(&format!(
-                "{early_header}: {}\r\n",
-                base64_url_encode(&first)
-            ));
-        }
-        for (k, v) in &headers {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-        req.push_str("\r\n");
-        if stream.write_all(req.as_bytes()).await.is_err() {
-            return;
-        }
-        let Ok((head, leftover)) = read_http_head(&mut stream).await else {
+        let Ok((stream, leftover)) =
+            ws_handshake(stream, &path, &headers, &host, &early_header, &first).await
+        else {
             return;
         };
-        if !head.starts_with("HTTP/1.1 101") {
-            return;
-        }
         let (mut rd, mut wr) = tokio::io::split(stream);
         // app -> ws frames (masked, binary)
         tokio::spawn(async move {
@@ -281,13 +387,15 @@ pub async fn httpupgrade_wrap(
     } else {
         format!("/{path}")
     };
-    let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+    let req = upgrade_request(
+        &path,
+        host,
+        headers,
+        &[
+            ("Connection".to_string(), "Upgrade".to_string()),
+            ("Upgrade".to_string(), "websocket".to_string()),
+        ],
     );
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
     let (head, leftover) = read_http_head(&mut stream).await?;
     let lower = head.to_ascii_lowercase();
@@ -924,4 +1032,21 @@ pub async fn wrap_tls_transport(
         };
     }
     Ok(stream)
+}
+
+#[cfg(test)]
+mod upgrade_request_tests {
+    use super::upgrade_request;
+
+    #[test]
+    fn host_header_replaces_dial_host() {
+        let headers = vec![
+            ("Host".to_string(), "cdn.example.com".to_string()),
+            ("X-Test".to_string(), "1".to_string()),
+        ];
+        let req = upgrade_request("/", "203.0.113.1", &headers, &[]);
+        assert_eq!(req.matches("Host:").count(), 1);
+        assert!(req.contains("Host: cdn.example.com\r\n"));
+        assert!(req.contains("X-Test: 1\r\n"));
+    }
 }

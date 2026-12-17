@@ -10,10 +10,9 @@ use option::{OutboundKind, Rule, RuleAction};
 
 impl Engine {
     pub(crate) fn route(&self, target: &Target) -> Result<RouteDecision, CoreError> {
-        Ok(self
-            .route_plan(target, 0, false)?
+        self.route_plan(target, 0, false)?
             .decision
-            .expect("terminal plan"))
+            .ok_or_else(|| msg("route: no terminal decision"))
     }
 
     /// Walk rules from `from_index`. Sniff/route-options are
@@ -182,13 +181,38 @@ impl Engine {
         target: &mut Target,
     ) -> Result<RoutePlan, CoreError> {
         let mut from = 0usize;
+        let mut override_address: Option<String> = None;
+        let mut override_port = 0u16;
         loop {
-            let plan = self.route_plan(target, from, true)?;
+            let mut plan = self.route_plan(target, from, true)?;
+            if plan.override_address.is_some() {
+                override_address = plan.override_address.clone();
+            }
+            if plan.override_port != 0 {
+                override_port = plan.override_port;
+            }
             if let Some(req) = &plan.resolve {
                 let req = req.clone();
                 self.apply_resolve(target, &req).await?;
                 from = req.rule_index + 1;
                 continue;
+            }
+            if let Some(sniff) = &plan.sniff {
+                // No stream to sniff on this path (UDP associate /
+                // packet dial, or TCP dial after inbound sniffing):
+                // skip the sniff action and keep matching instead
+                // of returning a non-terminal plan to callers.
+                from = sniff.rule_index + 1;
+                continue;
+            }
+            if plan.decision.is_none() {
+                return Err(msg("route: no terminal decision"));
+            }
+            if plan.override_address.is_none() {
+                plan.override_address = override_address;
+            }
+            if plan.override_port == 0 {
+                plan.override_port = override_port;
             }
             return Ok(plan);
         }
@@ -249,6 +273,35 @@ impl Engine {
 mod tests {
     use crate::Engine;
     use option::RejectMethod;
+    use std::sync::Arc;
+
+    #[test]
+    fn route_async_sniff_rule_udp_no_panic() {
+        // UDP associate with a leading sniff rule used to return a
+        // non-terminal plan and panic on expect("terminal plan").
+        let engine = Arc::new(Engine::new(
+            option::parse(
+                r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+                    "route":{"rules":[{"action":"sniff"}],"final":"direct"}}"#,
+            )
+            .unwrap(),
+        ));
+        let mut target = common::Target {
+            host: "8.8.8.8".into(),
+            port: 53,
+            network: "udp".into(),
+            inbound: "mixed_in".into(),
+            meta: Default::default(),
+        };
+        let plan = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(engine.route_async(&mut target))
+            .unwrap();
+        assert!(matches!(
+            plan.decision,
+            Some(adapter::RouteDecision::Outbound(ref tag)) if tag == "direct"
+        ));
+    }
 
     #[test]
     fn reject_flood_overwrites_to_drop_after_50() {

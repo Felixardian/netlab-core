@@ -586,11 +586,43 @@ fn ext(out: &mut Vec<u8>, ext_type: u16, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+/// One GREASE seed set per ClientHello (uTLS/BoringSSL
+/// ssl_grease_* indexes): supported_groups and key_share MUST
+/// carry the same group value, otherwise strict servers reject
+/// the hello with illegal_parameter (RFC 8446 4.2.8: key_share
+/// groups must appear in supported_groups, GREASE included).
+#[derive(Clone, Copy)]
+struct Grease {
+    cipher: u16,
+    group: u16,
+    extension1: u16,
+    extension2: u16,
+    version: u16,
+}
+
+impl Grease {
+    fn new() -> Self {
+        let extension1 = grease_value();
+        let mut extension2 = grease_value();
+        while extension2 == extension1 {
+            extension2 = grease_value();
+        }
+        Self {
+            cipher: grease_value(),
+            group: grease_value(),
+            extension1,
+            extension2,
+            version: grease_value(),
+        }
+    }
+}
+
 struct HelloContext<'a> {
     server_name: Option<String>,
     alpn: Vec<String>,
     shape: &'a Shape,
     shares: &'a [KeyShare],
+    grease: Grease,
 }
 
 fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
@@ -610,7 +642,7 @@ fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
         10 => {
             let mut list = Vec::new();
             if shape.grease {
-                list.extend_from_slice(&grease_value().to_be_bytes());
+                list.extend_from_slice(&ctx.grease.group.to_be_bytes());
             }
             for g in &shape.groups {
                 list.extend_from_slice(&g.to_be_bytes());
@@ -661,7 +693,7 @@ fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
         43 => {
             let mut data = vec![0u8]; // length filled below
             if shape.grease {
-                data.extend_from_slice(&grease_value().to_be_bytes());
+                data.extend_from_slice(&ctx.grease.version.to_be_bytes());
             }
             data.extend_from_slice(&[0x03, 0x04, 0x03, 0x03]);
             data[0] = (data.len() - 1) as u8;
@@ -671,7 +703,7 @@ fn build_extension(ext_type: u16, ctx: &HelloContext) -> Option<Vec<u8>> {
         51 => {
             let mut list = Vec::new();
             if shape.grease {
-                list.extend_from_slice(&grease_value().to_be_bytes());
+                list.extend_from_slice(&ctx.grease.group.to_be_bytes());
                 list.extend_from_slice(&1u16.to_be_bytes());
                 list.push(0);
             }
@@ -750,19 +782,20 @@ fn build_client_hello_hrr(
     } else {
         tls.alpn.clone()
     };
+    let grease = Grease::new();
     let ctx = HelloContext {
         server_name,
         alpn,
         shape,
         shares,
+        grease,
     };
     let mut extensions = Vec::new();
     // First/last GREASE extensions must differ: a duplicate
     // extension type is a fatal alert (uTLS picks distinct
     // values too).
-    let grease_first = grease_value();
     if shape.grease {
-        ext(&mut extensions, grease_first, &[]);
+        ext(&mut extensions, grease.extension1, &[]);
     }
     for ext_type in &shape.extensions {
         if let Some(data) = build_extension(*ext_type, &ctx) {
@@ -782,11 +815,7 @@ fn build_client_hello_hrr(
         ext(&mut extensions, 21, &vec![0u8; pad]);
     }
     if shape.grease && shape.grease_last {
-        let mut grease_last = grease_value();
-        while grease_last == grease_first {
-            grease_last = grease_value();
-        }
-        ext(&mut extensions, grease_last, &[0]);
+        ext(&mut extensions, grease.extension2, &[0]);
     }
 
     let mut body = Vec::new();
@@ -796,7 +825,7 @@ fn build_client_hello_hrr(
     body.extend_from_slice(session_id);
     let mut ciphers = Vec::new();
     if shape.grease {
-        ciphers.extend_from_slice(&grease_value().to_be_bytes());
+        ciphers.extend_from_slice(&grease.cipher.to_be_bytes());
     }
     for c in &shape.ciphers {
         ciphers.extend_from_slice(&c.to_be_bytes());
@@ -1045,6 +1074,17 @@ pub(crate) fn record_header(content_type: u8, len: usize) -> [u8; 5] {
     header
 }
 
+fn alert_error(stage: &str, payload: &[u8]) -> CoreError {
+    if payload.len() >= 2 {
+        msg(format!(
+            "tls13: server alert {stage}: level={} description={}",
+            payload[0], payload[1]
+        ))
+    } else {
+        msg(format!("tls13: server alert {stage}"))
+    }
+}
+
 /// uTLS / REALITY dial over an already-connected stream.
 /// `roots_der`: custom roots from certificate/certificate_path.
 /// `client_cert`: (chain DER, PKCS#8 key DER) if configured.
@@ -1107,22 +1147,21 @@ pub async fn dial_tls13(
             *b = 0;
         }
         let mut plain = [0u8; 16];
-        // Client version in the session ID: current Xray REALITY
-        // servers default minClientVer to 26.3.27 and silently
-        // fall back to the dest site for older versions
-        // (sing-box writes 1.8.1 and is rejected the same way).
-        plain[0] = 26;
-        plain[1] = 3;
-        plain[2] = 27;
+        // Client version in the session ID, as official
+        // reality_client.go writes it. Xray servers do not
+        // enforce a minimum by default.
+        plain[0] = 1;
+        plain[1] = 8;
+        plain[2] = 2;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as u32)
             .unwrap_or(0);
         plain[4..8].copy_from_slice(&now.to_be_bytes());
         plain[8..8 + short_id.len()].copy_from_slice(&short_id);
-        // First share carrying an X25519 secret, in ClientHello
-        // order (MLKEM hybrid half before the plain share): the
-        // order the REALITY server tries them in.
+        // XTLS REALITY server prefers the plain X25519 share for
+        // auth (MLKEM hybrid half is the fallback), matching
+        // sing-box/Xray clients (KeyShareKeys.Ecdhe first).
         let secret = shares
             .iter()
             .find(|s| s.group == 29)
@@ -1162,7 +1201,7 @@ pub async fn dial_tls13(
         let (content_type, payload) = read_record(&mut stream).await?;
         let parsed = match content_type {
             HANDSHAKE => parse_server_hello(&payload)?,
-            ALERT => return Err(msg("tls13: server alert during handshake")),
+            ALERT => return Err(alert_error("before ServerHello", &payload)),
             CHANGE_CIPHER_SPEC => continue,
             _ => return Err(msg("tls13: unexpected record before ServerHello")),
         };
@@ -1240,7 +1279,7 @@ pub async fn dial_tls13(
         let (content_type, payload) = read_record(&mut stream).await?;
         match content_type {
             CHANGE_CIPHER_SPEC => continue,
-            ALERT => return Err(msg("tls13: server alert during handshake")),
+            ALERT => return Err(alert_error("in server flight", &payload)),
             APPLICATION_DATA => {}
             _ => return Err(msg("tls13: unexpected record in server flight")),
         }
@@ -1249,7 +1288,7 @@ pub async fn dial_tls13(
         seq += 1;
         let (content, inner_type) = strip_inner(&plain)?;
         if inner_type == ALERT {
-            return Err(msg("tls13: server alert during handshake"));
+            return Err(alert_error("in server flight (encrypted)", content));
         }
         if inner_type != HANDSHAKE {
             return Err(msg("tls13: unexpected inner content type"));
@@ -2209,4 +2248,57 @@ pub async fn reality_accept(
         (app_client_key, app_client_iv),
         Vec::new(),
     ))
+}
+
+#[cfg(test)]
+mod grease_tests {
+    use super::*;
+
+    fn ext_data<'a>(hello: &'a [u8], want: u16) -> Option<&'a [u8]> {
+        // hello: type(1) len(3) version(2) random(32) sid(1+32)
+        // ciphers(2+n) compression(1+n) extensions(2+n)
+        let mut pos = 4 + 2 + 32;
+        pos += 1 + hello[pos] as usize;
+        let cipher_len = u16::from_be_bytes([hello[pos], hello[pos + 1]]) as usize;
+        pos += 2 + cipher_len;
+        pos += 1 + hello[pos] as usize;
+        let ext_len = u16::from_be_bytes([hello[pos], hello[pos + 1]]) as usize;
+        pos += 2;
+        let end = pos + ext_len;
+        while pos + 4 <= end {
+            let ty = u16::from_be_bytes([hello[pos], hello[pos + 1]]);
+            let len = u16::from_be_bytes([hello[pos + 2], hello[pos + 3]]) as usize;
+            if ty == want {
+                return Some(&hello[pos + 4..pos + 4 + len]);
+            }
+            pos += 4 + len;
+        }
+        None
+    }
+
+    #[test]
+    fn grease_group_matches_supported_groups_and_key_share() {
+        for fingerprint in ["chrome", "safari", "firefox", "ios", "edge"] {
+            let shape = shape_for(fingerprint);
+            if !shape.grease {
+                continue;
+            }
+            let shares: Vec<KeyShare> = shape
+                .key_shares
+                .iter()
+                .map(|g| gen_key_share(*g).unwrap())
+                .collect();
+            let tls = TlsOptions::default();
+            for _ in 0..8 {
+                let (hello, _) =
+                    build_client_hello(&tls, "example.com", &shape, &shares, &[0u8; 32]);
+                let groups = ext_data(&hello, 10).expect("supported_groups");
+                let group_grease = u16::from_be_bytes([groups[2], groups[3]]);
+                let key_share = ext_data(&hello, 51).expect("key_share");
+                let share_grease = u16::from_be_bytes([key_share[2], key_share[3]]);
+                assert_eq!(group_grease, share_grease, "fingerprint {fingerprint}");
+                assert_eq!(group_grease & 0x0f0f, 0x0a0a);
+            }
+        }
+    }
 }

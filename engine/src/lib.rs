@@ -889,7 +889,10 @@ impl Engine {
         let plan = self.route_async(&mut owned_target).await?;
         plan.apply_override(&mut owned_target);
         let target = &owned_target;
-        match plan.decision.expect("terminal plan") {
+        match plan
+            .decision
+            .ok_or_else(|| msg("route: no terminal decision"))?
+        {
             RouteDecision::Outbound(leaf) => {
                 let stream = self.dial_leaf(&leaf, target, 0).await.map_err(|error| {
                     self.log(
@@ -1891,6 +1894,7 @@ impl Engine {
             headers,
             version,
             disable_version_fallback,
+            del_host,
             quic: quic_options,
             tls,
             detour,
@@ -1911,6 +1915,7 @@ impl Engine {
             headers: headers.clone(),
             version: *version,
             disable_version_fallback: *disable_version_fallback,
+            del_host: *del_host,
             authority,
             tls_enabled: tls.as_ref().is_some_and(|t| t.enabled),
             quic: quic_options.clone(),
@@ -2368,7 +2373,10 @@ impl Engine {
         udp_target.network = "udp".into();
         let plan = self.route_async(&mut udp_target).await?;
         plan.apply_override(&mut udp_target);
-        match plan.decision.expect("terminal plan") {
+        match plan
+            .decision
+            .ok_or_else(|| msg("route: no terminal decision"))?
+        {
             RouteDecision::Outbound(leaf) => {
                 let dst = UdpAddr::new(udp_target.host.clone(), udp_target.port);
                 let conn = self
@@ -4187,21 +4195,27 @@ impl Engine {
     }
 }
 
-/// sing-quic hysteria ParsePorts: "20000-30000" ranges and
-/// single ports (option/hysteria.go server_ports).
+/// sing-quic hysteria ParsePorts: "20000:30000" ranges (official
+/// server_ports format, option/hysteria.go); "-" ranges and single
+/// ports are also accepted for compatibility. An empty bound means
+/// the full range edge, matching ParsePorts.
 pub(crate) fn expand_server_ports(server_ports: &[String]) -> Result<Vec<u16>, CoreError> {
     let mut ports = Vec::new();
     for entry in server_ports {
         let entry = entry.trim();
-        if let Some((start, end)) = entry.split_once('-') {
-            let start: u16 = start
-                .trim()
-                .parse()
-                .map_err(|_| msg(format!("invalid server_ports: {entry}")))?;
-            let end: u16 = end
-                .trim()
-                .parse()
-                .map_err(|_| msg(format!("invalid server_ports: {entry}")))?;
+        if let Some((start, end)) = entry.split_once(':').or_else(|| entry.split_once('-')) {
+            let parse_bound = |bound: &str, default: u16| -> Result<u16, CoreError> {
+                let bound = bound.trim();
+                if bound.is_empty() {
+                    Ok(default)
+                } else {
+                    bound
+                        .parse()
+                        .map_err(|_| msg(format!("invalid server_ports: {entry}")))
+                }
+            };
+            let start = parse_bound(start, 1)?;
+            let end = parse_bound(end, u16::MAX)?;
             if end < start {
                 return Err(msg(format!("invalid server_ports range: {entry}")));
             }
@@ -4284,7 +4298,22 @@ pub(crate) fn neighbor_lookup(
 
 #[cfg(test)]
 mod neighbor_tests {
-    use super::neighbor_lookup;
+    use super::{expand_server_ports, neighbor_lookup};
+
+    #[test]
+    fn server_ports_colon_range() {
+        // Official format (option/hysteria.go): "60000:65530".
+        let ports = expand_server_ports(&["60000:65530".to_string()]).unwrap();
+        assert_eq!(ports.len(), 5531);
+        assert_eq!(ports[0], 60000);
+        assert_eq!(*ports.last().unwrap(), 65530);
+        assert_eq!(
+            expand_server_ports(&["2000-2002".to_string(), "443".to_string()]).unwrap(),
+            vec![2000, 2001, 2002, 443]
+        );
+        assert!(expand_server_ports(&["abc:def".to_string()]).is_err());
+        assert!(expand_server_ports(&["3000:2000".to_string()]).is_err());
+    }
     use std::net::IpAddr;
 
     #[test]

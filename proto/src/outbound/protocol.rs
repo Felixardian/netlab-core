@@ -169,6 +169,7 @@ pub struct HttpParams<'a> {
     pub password: &'a str,
     pub path: &'a str,
     pub headers: &'a [(String, String)],
+    pub del_host: bool,
 }
 
 /// HTTP/1 CONNECT (transport/http/client.go connect).
@@ -187,22 +188,20 @@ pub async fn http_connect_dial(
         .iter()
         .find(|(k, v)| k.eq_ignore_ascii_case("host") && !v.is_empty())
         .map(|(_, v)| v.clone());
-    let mut request_target = destination.clone();
-    if !params.path.is_empty() {
-        if params.path.starts_with('/') {
-            request_target.push_str(params.path);
-        } else {
-            request_target.push('/');
-            request_target.push_str(params.path);
-        }
-    }
+    // Path is a verbatim suffix on the CONNECT request line
+    // (e.g. "@gw.example.com" camouflage suffix, SBR extension
+    // usage); no slash is inserted.
+    let request_target = format!("{destination}{}", params.path);
     let mut request = format!("CONNECT {request_target} HTTP/1.1\r\n");
     // Go http.Request.Write emits Host first; a configured Host
-    // header replaces the destination authority.
-    request.push_str(&format!(
-        "Host: {}\r\n",
-        host_header.as_deref().unwrap_or(&destination)
-    ));
+    // header replaces the destination authority. del_host (SBR
+    // extension) omits the Host header entirely.
+    if !params.del_host {
+        request.push_str(&format!(
+            "Host: {}\r\n",
+            host_header.as_deref().unwrap_or(&destination)
+        ));
+    }
     request.push_str("Proxy-Connection: Keep-Alive\r\n");
     if !params.username.is_empty() {
         let credentials = format!("{}:{}", params.username, params.password);
@@ -324,6 +323,7 @@ pub struct HttpClientParams {
     pub headers: Vec<(String, String)>,
     pub version: i64,
     pub disable_version_fallback: bool,
+    pub del_host: bool,
     /// Proxy server authority (for extended CONNECT URI).
     pub authority: String,
     pub tls_enabled: bool,
@@ -759,6 +759,7 @@ impl HttpClient {
         kind: &HttpOpenKind,
     ) -> Result<BoxStream, CoreError> {
         let params = HttpParams {
+            del_host: self.params.del_host,
             username: &self.params.username,
             password: &self.params.password,
             path: &self.params.path,

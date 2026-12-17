@@ -203,6 +203,10 @@ pub enum OutboundKind {
         headers: Vec<(String, String)>,
         version: i64,
         disable_version_fallback: bool,
+        /// SBR extension (not in official sing-box): delete the
+        /// Host header from the HTTP/1 CONNECT request; combined
+        /// with a path suffix on the CONNECT request line.
+        del_host: bool,
         quic: QuicOptions,
         tls: Option<TlsOptions>,
         detour: Option<String>,
@@ -1011,6 +1015,7 @@ pub(crate) fn parse_outbound_tagged(
                 "password",
                 "path",
                 "headers",
+                "del_host",
                 "version",
                 "disable_version_fallback",
                 "h3_congestion_control",
@@ -1041,7 +1046,8 @@ pub(crate) fn parse_outbound_tagged(
             let host_header = headers
                 .iter()
                 .any(|(k, v)| k.eq_ignore_ascii_case("host") && !v.is_empty());
-            if host_header && !path.is_empty() {
+            let del_host = get_bool(obj, "del_host");
+            if host_header && !path.is_empty() && !del_host {
                 return Err(invalid(
                     "Host header and path are not allowed at the same time",
                 ));
@@ -1104,6 +1110,7 @@ pub(crate) fn parse_outbound_tagged(
                 headers,
                 version,
                 disable_version_fallback,
+                del_host,
                 quic: parse_quic(obj, "http outbound")?,
                 tls,
                 detour: get_str(obj, "detour"),
