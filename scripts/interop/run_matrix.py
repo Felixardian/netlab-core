@@ -68,6 +68,22 @@ class TcpEchoServer(threading.Thread):
                 conn.sendall(data)
 
 
+class UdpEchoServer(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+
+    def run(self):
+        while True:
+            try:
+                data, addr = self.sock.recvfrom(65536)
+            except OSError:
+                return
+            self.sock.sendto(data, addr)
+
+
 class TlsHandshakeServer(threading.Thread):
     """Real TLS endpoint for shadowtls/reality handshake
     forwarding (official servers steal/forward the handshake
@@ -469,6 +485,39 @@ def socks5_roundtrip(client_port, echo_port, payload, timeout,
         return received
 
 
+def socks5_udp_roundtrip(client_port, echo_port, payload, timeout):
+    with socket.create_connection(("127.0.0.1", client_port),
+                                  timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(b"\x05\x01\x00")
+        if sock.recv(2) != b"\x05\x00":
+            raise IOError("socks greeting")
+        # UDP ASSOCIATE 0.0.0.0:0
+        sock.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+        reply = b""
+        while len(reply) < 10:
+            chunk = sock.recv(10 - len(reply))
+            if not chunk:
+                raise IOError("socks udp reply closed")
+            reply += chunk
+        if reply[1] != 0:
+            raise IOError(f"socks udp associate reply code {reply[1]}")
+        bind_ip = socket.inet_ntoa(reply[4:8])
+        bind_port = int.from_bytes(reply[8:10], "big")
+        if bind_ip == "0.0.0.0":
+            bind_ip = "127.0.0.1"
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.settimeout(timeout)
+        packet = (b"\x00\x00\x00\x01" + socket.inet_aton("127.0.0.1")
+                  + echo_port.to_bytes(2, "big") + payload)
+        udp.sendto(packet, (bind_ip, bind_port))
+        data, _ = udp.recvfrom(65536)
+        udp.close()
+        if len(data) < 10 or data[3] != 1:
+            raise IOError(f"socks udp reply header {data[:10]!r}")
+        return data[10:]
+
+
 def check_connections_drained(clash_port, timeout=6.0):
     """Poll clash_api /connections until empty; return a
     description of leaked connections or None."""
@@ -551,6 +600,14 @@ def run_case(proto, direction, rust_bin, official_bin, out_dir, echo, timeout):
                                echo_host)
         if hashlib.sha256(got).digest() != hashlib.sha256(payload).digest():
             return "fail", "256KiB payload sha256 mismatch"
+        if proto.startswith("ss-mux-"):
+            # UDP-over-mux through the same session.
+            udp_echo = UdpEchoServer()
+            udp_echo.start()
+            got = socks5_udp_roundtrip(client_port, udp_echo.port,
+                                       b"mux-udp-ping", timeout)
+            if got != b"mux-udp-ping":
+                return "fail", "mux udp payload mismatch"
         leak = check_connections_drained(clash_port)
         if leak:
             return "fail", f"connection leak: {leak}"

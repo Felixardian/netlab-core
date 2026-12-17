@@ -2436,6 +2436,45 @@ impl Engine {
         if depth > 16 {
             return Err(msg("detour chain too deep (cycle?)"));
         }
+        // Multiplex UDP (common/mux client ListenPacket):
+        // UDP-over-mux stream through the same outbound.
+        let multiplex = match self.kind_clone(tag) {
+            Some(OutboundKind::Shadowsocks { multiplex, .. })
+            | Some(OutboundKind::Vless { multiplex, .. })
+            | Some(OutboundKind::Vmess { multiplex, .. })
+            | Some(OutboundKind::Trojan { multiplex, .. }) => multiplex,
+            _ => None,
+        };
+        if let Some(multiplex) = multiplex.filter(|m| m.enabled) {
+            let client = {
+                let mut clients = self.mux_clients.lock().unwrap();
+                clients
+                    .entry(tag.to_string())
+                    .or_insert_with(|| Arc::new(transport::mux::MuxClient::new(multiplex.clone())))
+                    .clone()
+            };
+            let engine = self.clone();
+            let tag_owned = tag.to_string();
+            let inbound_owned = inbound.to_string();
+            return client
+                .listen_packet(dst, move || {
+                    let engine = engine.clone();
+                    let tag_owned = tag_owned.clone();
+                    let inbound = inbound_owned.clone();
+                    async move {
+                        let mut mux_target = Target {
+                            host: transport::mux::MUX_DESTINATION_HOST.to_string(),
+                            port: transport::mux::MUX_DESTINATION_PORT,
+                            network: "tcp".into(),
+                            inbound,
+                            meta: Default::default(),
+                        };
+                        mux_target.meta.protocol = Some("mux-session".to_string());
+                        Box::pin(engine.dial_leaf(&tag_owned, &mux_target, depth + 1)).await
+                    }
+                })
+                .await;
+        }
         // udp_over_tcp (sing common/uot Client): socks/shadowsocks
         // UDP rides a TCP stream dialed to the magic destination
         // through the same outbound.

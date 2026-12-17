@@ -18,10 +18,11 @@
 //! at max_streams or below min_streams and max_connections allows;
 //! default min_streams=8 when both limits are zero).
 //!
+//! UDP-over-mux: stream request flags udp|packet-addr, packets
+//! [socksaddr][len u16][payload] both ways after the status byte
+//! (sing-mux client.go ListenPacket / server_conn.go).
 //! Deviation (explicit): brutal (TCP Brutal congestion control +
-//! speed exchange stream) is not ported and errors at dial time;
-//! UDP-over-mux packet connections are not wired in the engine
-//! yet (TCP streams only).
+//! speed exchange stream) is not ported and errors at dial time.
 
 use common::{msg, BoxStream, CoreError, Target};
 use option::MultiplexOptions;
@@ -579,8 +580,107 @@ impl MuxClient {
     pub async fn dial<F, Fut>(
         &self,
         target: &Target,
-        mut dial_underlying: F,
+        dial_underlying: F,
     ) -> Result<BoxStream, CoreError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<BoxStream, CoreError>>,
+    {
+        let mut stream = self.open_stream(dial_underlying).await?;
+        stream.write_all(&encode_stream_request(target)).await?;
+        // Read stream response lazily in bridge: first byte
+        // status, error message varbin on failure.
+        let (app, bridge) = tokio::io::duplex(64 * 1024);
+        let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut app_rd, &mut wr).await;
+            let _ = wr.shutdown().await;
+        });
+        tokio::spawn(async move {
+            let mut status = [0u8; 1];
+            if rd.read_exact(&mut status).await.is_err() {
+                let _ = app_wr.shutdown().await;
+                return;
+            }
+            if status[0] != 0 {
+                let mut len_buf = [0u8; 2];
+                if rd.read_exact(&mut len_buf).await.is_ok() {
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let mut message = vec![0u8; len];
+                    let _ = rd.read_exact(&mut message).await;
+                }
+                let _ = app_wr.shutdown().await;
+                return;
+            }
+            let _ = tokio::io::copy(&mut rd, &mut app_wr).await;
+            let _ = app_wr.shutdown().await;
+        });
+        Ok(Box::pin(app))
+    }
+
+    /// UDP-over-mux packet connection to `dst` (packet-addr
+    /// framing, so send_to destinations may vary).
+    pub async fn listen_packet<F, Fut>(
+        &self,
+        dst: &common::UdpAddr,
+        dial_underlying: F,
+    ) -> Result<adapter::PacketConn, CoreError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<BoxStream, CoreError>>,
+    {
+        let mut stream = self.open_stream(dial_underlying).await?;
+        // StreamRequest flags: udp (1) | packet-addr (2).
+        let mut request = Vec::new();
+        request.extend_from_slice(&3u16.to_be_bytes());
+        request.extend_from_slice(&common::socksaddr(&dst.host, dst.port));
+        stream.write_all(&request).await?;
+        let (conn, inject_tx, mut out_rx) = adapter::channel_pair();
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        tokio::spawn(async move {
+            while let Some((dst, payload)) = out_rx.recv().await {
+                let mut frame = common::socksaddr(&dst.host, dst.port);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&payload);
+                if wr.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+            let _ = wr.shutdown().await;
+        });
+        tokio::spawn(async move {
+            // Status byte precedes the first reply packet.
+            let mut status = [0u8; 1];
+            if rd.read_exact(&mut status).await.is_err() || status[0] != 0 {
+                return;
+            }
+            loop {
+                let Ok((host, port)) = read_socksaddr_stream(&mut rd).await else {
+                    return;
+                };
+                let mut len_buf = [0u8; 2];
+                if rd.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = u16::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if rd.read_exact(&mut payload).await.is_err() {
+                    return;
+                }
+                if inject_tx
+                    .send((common::UdpAddr::new(host, port), payload))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Ok(conn)
+    }
+
+    async fn open_stream<F, Fut>(&self, mut dial_underlying: F) -> Result<BoxStream, CoreError>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<BoxStream, CoreError>>,
@@ -637,44 +737,42 @@ impl MuxClient {
                 }
             };
             match session.open().await {
-                Ok(mut stream) => {
-                    stream.write_all(&encode_stream_request(target)).await?;
-                    // Read stream response lazily in bridge: first
-                    // byte status, error message varbin on failure.
-                    let (app, bridge) = tokio::io::duplex(64 * 1024);
-                    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-                    let (mut rd, mut wr) = tokio::io::split(stream);
-                    tokio::spawn(async move {
-                        let _ = tokio::io::copy(&mut app_rd, &mut wr).await;
-                        let _ = wr.shutdown().await;
-                    });
-                    tokio::spawn(async move {
-                        let mut status = [0u8; 1];
-                        if rd.read_exact(&mut status).await.is_err() {
-                            let _ = app_wr.shutdown().await;
-                            return;
-                        }
-                        if status[0] != 0 {
-                            // Drain varbin message, then close.
-                            let mut len_buf = [0u8; 2];
-                            if rd.read_exact(&mut len_buf).await.is_ok() {
-                                let len = u16::from_be_bytes(len_buf) as usize;
-                                let mut message = vec![0u8; len];
-                                let _ = rd.read_exact(&mut message).await;
-                            }
-                            let _ = app_wr.shutdown().await;
-                            return;
-                        }
-                        let _ = tokio::io::copy(&mut rd, &mut app_wr).await;
-                        let _ = app_wr.shutdown().await;
-                    });
-                    return Ok(Box::pin(app));
-                }
+                Ok(stream) => return Ok(stream),
                 Err(_) => continue,
             }
         }
         Err(msg("multiplex: failed to open stream"))
     }
+}
+
+async fn read_socksaddr_stream(
+    rd: &mut tokio::io::ReadHalf<BoxStream>,
+) -> Result<(String, u16), CoreError> {
+    let mut head = [0u8; 1];
+    rd.read_exact(&mut head).await?;
+    let host = match head[0] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            rd.read_exact(&mut ip).await?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            rd.read_exact(&mut ip).await?;
+            std::net::Ipv6Addr::from(ip).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            rd.read_exact(&mut len).await?;
+            let mut name = vec![0u8; len[0] as usize];
+            rd.read_exact(&mut name).await?;
+            String::from_utf8_lossy(&name).into_owned()
+        }
+        other => return Err(msg(format!("mux: unknown address type {other}"))),
+    };
+    let mut port = [0u8; 2];
+    rd.read_exact(&mut port).await?;
+    Ok((host, u16::from_be_bytes(port)))
 }
 
 // ---- mux server (sing-mux server.go / session.go) ----
