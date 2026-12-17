@@ -1687,7 +1687,7 @@ impl Engine {
                     // "no addresses", hiding bootstrap failures).
                     self.log(
                         common::LogLevel::Warn,
-                        &format!(
+                        format!(
                             "dns: lookup {domain} type {} via {} failed: {e}",
                             if qtype == TYPE_A { "A" } else { "AAAA" },
                             server.unwrap_or("<routing>")
