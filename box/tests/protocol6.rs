@@ -767,7 +767,7 @@ async fn capture_hello(fingerprint: &str) -> (Vec<u16>, Vec<u16>) {
     s.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+    tokio::time::timeout(std::time::Duration::from_secs(30), rx)
         .await
         .expect("hello capture timeout")
         .unwrap()

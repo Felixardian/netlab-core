@@ -167,8 +167,8 @@ async fn reject_rule_and_unimplemented_listed() {
         err.contains("unimplemented outbound type: nosuchtype"),
         "{err}"
     );
-    // socks inbound is implemented now; redirect is modeled but
-    // its runtime errors explicitly at startup.
+    // socks inbound is implemented now; redirect/tproxy are
+    // implemented on Linux/Android (SO_ORIGINAL_DST).
     assert!(option::parse(
         r#"{"inbounds":[{"type":"socks","tag":"socks-in","listen_port":0}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#

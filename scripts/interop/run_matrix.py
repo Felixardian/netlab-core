@@ -125,13 +125,24 @@ class TlsHandshakeServer(threading.Thread):
 TLS_HANDSHAKE_PORT = None
 
 
-def wait_port(port, timeout=10.0, udp=False):
+def wait_port(port, timeout=10.0, udp=False, log_path=None, proc=None):
     """TCP: probe-connect (note: this can pollute handshake-style
-    inbounds such as shadowtls; this matrix has none). UDP: sleep
-    only, no probe; failures surface in the client log."""
+    inbounds such as shadowtls; this matrix has none). UDP: no
+    probe possible; poll the process log for the started line
+    (both binaries log it only after binding) instead of a fixed
+    sleep, which raced slow starts."""
     if udp:
-        time.sleep(0.6)
-        return True
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if proc is not None and proc.poll() is not None:
+                return False
+            try:
+                if b"sing-box started" in log_path.read_bytes():
+                    return True
+            except OSError:
+                pass
+            time.sleep(0.05)
+        return False
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
@@ -594,7 +605,9 @@ def run_case(proto, direction, rust_bin, official_bin, out_dir, echo, timeout):
             procs.append(proc)
             port = server_port if name == "server" else client_port
             no_probe = udp or proto in ("shadowtls", "vless-reality")
-            if not wait_port(port, udp=(no_probe and name == "server")):
+            if not wait_port(port, udp=(no_probe and name == "server"),
+                             log_path=case_dir / f"{name}.log",
+                             proc=proc):
                 return "fail", f"{name} did not listen on {port}"
             if proc.poll() is not None:
                 return "fail", f"{name} exited early rc={proc.returncode}"

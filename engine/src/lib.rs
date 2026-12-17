@@ -3542,6 +3542,10 @@ impl Engine {
             }
         }
         let addrs = self.start_all_inbounds().await?;
+        // Official box.go logs started only after every stage
+        // (services/endpoints/inbounds) is bound; readiness
+        // probes key on this line.
+        self.log(common::LogLevel::Info, "sing-box started");
         Ok((addrs, tun_handles))
     }
 }

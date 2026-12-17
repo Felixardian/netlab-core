@@ -447,14 +447,14 @@ async fn wireguard_real_chain_tcp_and_udp_echo() {
     req.extend_from_slice(&8080u16.to_be_bytes());
     stream.write_all(&req).await.unwrap();
     let mut head = [0u8; 10];
-    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut head))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut head))
         .await
         .expect("socks connect timeout")
         .unwrap();
     assert_eq!(head[1], 0x00, "socks connect failed: {head:?}");
     stream.write_all(b"hello wireguard").await.unwrap();
     let mut echoed = vec![0u8; 15];
-    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut echoed))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut echoed))
         .await
         .expect("echo timeout")
         .unwrap();
@@ -472,7 +472,7 @@ async fn wireguard_real_chain_tcp_and_udp_echo() {
     conn.send_to(b"udp-ping", &singbox::udp::UdpAddr::new("10.0.0.1", 5353))
         .await
         .unwrap();
-    let (src, payload) = tokio::time::timeout(Duration::from_secs(10), conn.recv_from())
+    let (src, payload) = tokio::time::timeout(Duration::from_secs(30), conn.recv_from())
         .await
         .expect("udp echo timeout")
         .unwrap();

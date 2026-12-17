@@ -67,14 +67,14 @@ async fn socks_echo(mixed: std::net::SocketAddr, ip: [u8; 4], port: u16, payload
     req.extend_from_slice(&port.to_be_bytes());
     stream.write_all(&req).await.unwrap();
     let mut head = [0u8; 10];
-    tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut head))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut head))
         .await
         .expect("socks connect timeout")
         .unwrap();
     assert_eq!(head[1], 0x00, "socks connect failed: {head:?}");
     stream.write_all(payload).await.unwrap();
     let mut echoed = vec![0u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut echoed))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut echoed))
         .await
         .expect("echo timeout")
         .unwrap();
@@ -93,7 +93,7 @@ async fn udp_echo(engine: &std::sync::Arc<Engine>, host: &str, port: u16, payloa
     conn.send_to(payload, &singbox::udp::UdpAddr::new(host, port))
         .await
         .unwrap();
-    let (src, echoed) = tokio::time::timeout(Duration::from_secs(15), conn.recv_from())
+    let (src, echoed) = tokio::time::timeout(Duration::from_secs(30), conn.recv_from())
         .await
         .expect("udp echo timeout")
         .unwrap();

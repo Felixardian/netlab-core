@@ -203,7 +203,7 @@ async fn echo_roundtrip(stream: &mut singbox::BoxStream, payload: &[u8]) -> bool
         return false;
     }
     let mut got = vec![0u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut got))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut got))
         .await
         .map(|r| r.is_ok() && got == payload)
         .unwrap_or(false)

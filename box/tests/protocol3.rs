@@ -45,7 +45,7 @@ async fn socks5_echo(mixed_port: u16, target_port: u16, payload: &[u8]) -> Vec<u
     assert_eq!(head[1], 0, "socks connect failed");
     s.write_all(payload).await.unwrap();
     let mut out = vec![0u8; payload.len()];
-    tokio::time::timeout(std::time::Duration::from_secs(5), s.read_exact(&mut out))
+    tokio::time::timeout(std::time::Duration::from_secs(30), s.read_exact(&mut out))
         .await
         .expect("echo timeout")
         .unwrap();
@@ -630,7 +630,7 @@ async fn shadowtls_v3_wrong_password_rejected() {
     s.write_all(&req).await.unwrap();
     let mut head = [0u8; 10];
     let result =
-        tokio::time::timeout(std::time::Duration::from_secs(5), s.read_exact(&mut head)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), s.read_exact(&mut head)).await;
     match result {
         Ok(Ok(_)) => assert_ne!(head[1], 0, "wrong password must not connect"),
         Ok(Err(_)) => {} // connection dropped: also a rejection

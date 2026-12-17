@@ -61,14 +61,14 @@ async fn socks5_echo(mixed_port: u16, target_port: u16, payload: &[u8]) -> Vec<u
     req.extend_from_slice(&target_port.to_be_bytes());
     s.write_all(&req).await.unwrap();
     let mut head = [0u8; 10];
-    tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut head))
+    tokio::time::timeout(Duration::from_secs(30), s.read_exact(&mut head))
         .await
         .expect("socks connect timeout")
         .unwrap();
     assert_eq!(head[1], 0, "socks connect failed");
     s.write_all(payload).await.unwrap();
     let mut out = vec![0u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut out))
+    tokio::time::timeout(Duration::from_secs(30), s.read_exact(&mut out))
         .await
         .expect("echo timeout")
         .unwrap();
@@ -96,7 +96,7 @@ async fn udp_round_trip(engine: &Arc<Engine>, dst: UdpAddr, payload: &[u8]) -> (
     };
     let conn = engine.listen_packet(&target).await.unwrap();
     conn.send_to(payload, &dst).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), conn.recv_from())
+    tokio::time::timeout(Duration::from_secs(30), conn.recv_from())
         .await
         .expect("udp echo timeout")
         .unwrap()

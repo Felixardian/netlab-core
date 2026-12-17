@@ -881,11 +881,20 @@ async fn hysteria1_server(obfs: Option<&'static str>) -> u16 {
                             while matches!(recv.read(&mut buf).await, Ok(Some(_))) {}
                             return;
                         }
-                        // TCP echo.
+                        // TCP echo. Official serverConn prepends
+                        // ServerResponse (ok + msg) lazily on first
+                        // write; client strips it before payload.
                         let mut buf = [0u8; 4096];
+                        let mut responded = false;
                         loop {
                             match recv.read(&mut buf).await {
                                 Ok(Some(n)) => {
+                                    if !responded {
+                                        responded = true;
+                                        if send.write_all(&[1, 0, 0]).await.is_err() {
+                                            return;
+                                        }
+                                    }
                                     if send.write_all(&buf[..n]).await.is_err() {
                                         return;
                                     }

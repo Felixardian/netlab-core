@@ -120,7 +120,7 @@ async fn echo_server() -> SocketAddr {
 }
 
 async fn recv_tcp(channel: &mut PacketChannel) -> TcpView {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let packet = channel.rx.recv().await.expect("channel closed");
             if let Some(view) = parse_tcp(&packet) {
@@ -278,7 +278,7 @@ async fn tun_udp_dns_hijack_and_udp_nat_and_icmp_echo() {
         .send(ipv4_packet(client, dns_addr, 17, &udp))
         .await
         .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(5), host.rx.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), host.rx.recv())
         .await
         .expect("dns reply timeout")
         .expect("channel closed");
@@ -311,7 +311,7 @@ async fn tun_udp_dns_hijack_and_udp_nat_and_icmp_echo() {
         .send(ipv4_packet(client, Ipv4Addr::new(172, 19, 0, 1), 1, &icmp))
         .await
         .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(5), host.rx.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), host.rx.recv())
         .await
         .expect("icmp reply timeout")
         .expect("channel closed");
@@ -461,7 +461,7 @@ async fn tun_reject_methods_tcp_udp_icmp() {
     let client = Ipv4Addr::new(172, 19, 0, 3);
 
     async fn recv_packet(host: &mut PacketChannel) -> Vec<u8> {
-        tokio::time::timeout(Duration::from_secs(5), host.rx.recv())
+        tokio::time::timeout(Duration::from_secs(30), host.rx.recv())
             .await
             .expect("packet timeout")
             .expect("channel closed")

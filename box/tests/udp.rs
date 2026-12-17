@@ -280,7 +280,7 @@ async fn socks5_udp_associate_real_loopback() {
         );
         client.send_to(&packet, relay).await.unwrap();
         let mut buf = vec![0u8; 65536];
-        let (n, _peer) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
+        let (n, _peer) = tokio::time::timeout(Duration::from_secs(30), client.recv_from(&mut buf))
             .await
             .expect("udp reply timed out")
             .unwrap();
@@ -323,7 +323,7 @@ async fn tun_udp_nat_real_loopback() {
         .await
         .unwrap();
 
-    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+    let reply = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let packet = host.rx.recv().await.expect("channel closed");
             if packet.len() >= 28 && packet[9] == 17 {

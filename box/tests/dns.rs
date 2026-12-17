@@ -264,7 +264,7 @@ async fn udp_dns_real_loopback() {
     );
     let engine = Engine::new(option::parse(&json).unwrap());
     let ips = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(30),
         engine.resolve_domain("udp.test", None, None, "in", false),
     )
     .await

@@ -596,7 +596,6 @@ impl Engine {
                 "Profile MITM, HTTP rewrite and script settings applied",
             );
         }
-        self.log(LogLevel::Info, "sing-box started");
         Ok(())
     }
 

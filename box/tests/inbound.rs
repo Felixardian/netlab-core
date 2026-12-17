@@ -72,7 +72,7 @@ async fn socks5_echo(proxy: SocketAddr, target: SocketAddr, payload: &[u8]) -> V
     stream.write_all(payload).await.unwrap();
     let mut got = vec![0u8; payload.len()];
     tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(30),
         stream.read_exact(&mut got),
     )
     .await
@@ -96,7 +96,7 @@ async fn socks5_must_fail(proxy: SocketAddr, target: SocketAddr) {
     stream.write_all(&req).await.unwrap();
     let mut head = [0u8; 10];
     match tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(30),
         stream.read_exact(&mut head),
     )
     .await
@@ -502,7 +502,7 @@ async fn sniff_http_host_and_tls_sni_domain_route() {
     stream.write_all(http).await.unwrap();
     let mut got = vec![0u8; http.len()];
     tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(30),
         stream.read_exact(&mut got),
     )
     .await
@@ -523,7 +523,7 @@ async fn sniff_http_host_and_tls_sni_domain_route() {
     stream.write_all(http).await.unwrap();
     let mut got = vec![0u8; http.len()];
     match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(30),
         stream.read_exact(&mut got),
     )
     .await

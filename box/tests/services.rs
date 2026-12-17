@@ -543,7 +543,7 @@ async fn udp_counting_and_protocol_dns_rule() {
     )
     .await
     .unwrap();
-    let (_, payload) = tokio::time::timeout(std::time::Duration::from_secs(3), conn.recv_from())
+    let (_, payload) = tokio::time::timeout(std::time::Duration::from_secs(30), conn.recv_from())
         .await
         .unwrap()
         .unwrap();

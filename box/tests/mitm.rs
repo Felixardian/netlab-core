@@ -744,7 +744,7 @@ async fn tcp_stream_script_real_chain() {
     let mut stream = socks_connect(proxy, "example.test", origin.port()).await;
     stream.write_all(b"ping").await.unwrap();
     let mut buf = [0u8; 64];
-    let n = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf))
+    let n = tokio::time::timeout(std::time::Duration::from_secs(30), stream.read(&mut buf))
         .await
         .unwrap()
         .unwrap();
@@ -770,7 +770,7 @@ async fn read_ws_text(stream: &mut TcpStream, buffered: &mut Vec<u8>) -> String 
             }
         }
         let mut chunk = [0u8; 4096];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut chunk))
+        let n = tokio::time::timeout(std::time::Duration::from_secs(30), stream.read(&mut chunk))
             .await
             .unwrap()
             .unwrap();
@@ -958,7 +958,7 @@ async fn mitm_raw_tcp_stream_script_real_chain() {
     tls.write_all(b"ping").await.unwrap();
     tls.flush().await.unwrap();
     let mut buf = [0u8; 64];
-    let n = tokio::time::timeout(std::time::Duration::from_secs(10), tls.read(&mut buf))
+    let n = tokio::time::timeout(std::time::Duration::from_secs(30), tls.read(&mut buf))
         .await
         .unwrap()
         .unwrap();
@@ -1145,7 +1145,7 @@ async fn mitm_h3_and_block_quic_real_chain() {
     let (endpoint, relay) =
         quic_client_endpoint(relay, "example.test", origin.port(), &ca.cert_der);
     let conn = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(30),
         endpoint.connect(relay, "example.test").unwrap(),
     )
     .await

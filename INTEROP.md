@@ -17,13 +17,15 @@ nginx:stable, plus locally built openvpn/openconnect images.
 ## Current Rust interop coverage
 
 - Python binary matrix (`scripts/interop/run_matrix.py`,
-  workflow job `matrix`): 27 protocols x 2 directions
-  (ss2022, ss-aes128, ss-aes256, ss-chacha, ss2022-aes256,
-  ss2022-chacha, trojan, vmess, vless, vless-vision, vless-ws,
-  vmess-ws, trojan-ws, hysteria2, hysteria2-salamander,
+  workflow job `matrix`): 35 protocols x 2 directions = 70
+  cases, no skips (ss2022, ss-aes128, ss-aes256, ss-chacha,
+  ss2022-aes256, ss2022-chacha, trojan, vmess, vless,
+  vless-vision, vless-ws, vmess-ws, trojan-ws, hysteria,
+  hysteria-xplus, hysteria2, hysteria2-salamander,
   hysteria2-gecko, tuic, anytls, socks, http, naive, snell,
-  snell-raw, vless-grpc, shadowtls, vless-reality,
-  wireguard), TCP small +
+  snell-raw, vless-grpc, vless-http, vless-quic, shadowtls,
+  vless-reality, wireguard, ss-mux-h2mux, ss-mux-smux,
+  ss-mux-yamux, ss-mux-padding), TCP small +
   256 KiB SHA256 via
   SOCKS5. New cases verified locally against the official
   binary 2026-12-17 (TCP ones; UDP salamander relies on CI,

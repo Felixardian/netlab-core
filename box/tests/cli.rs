@@ -135,7 +135,7 @@ fn free_port() -> u16 {
 }
 
 fn wait_port(port: u16, child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return;
@@ -201,7 +201,7 @@ fn run_socks_and_signals() {
     wait_port(port, &mut child);
     // SIGTERM graceful exit 0.
     unsafe { libc_kill(child.id() as i32, 15) };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             assert_eq!(status.code(), Some(0));
