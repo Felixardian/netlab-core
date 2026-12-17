@@ -53,7 +53,7 @@ jobs:
             sccache-test-
       - uses: taiki-e/install-action@v2
         with:
-          tool: sccache
+          tool: sccache,nextest
       - name: Enable sccache + mold
         run: |
           mkdir -p /tmp/sccache
@@ -66,24 +66,24 @@ jobs:
         with:
           shared-key: test
           cache-targets: false
-      - run: cargo test --workspace
+      - run: cargo nextest run --workspace --profile ci
       - name: Real UDP tests
         env:
           SINGBOX_RUST_UDP_TESTS: "1"
         run: |
-          cargo test -p sing-box-box --test dns -- --ignored udp_dns_real_loopback
-          cargo test -p sing-box-box --test protocol4 -- --ignored
-          cargo test -p sing-box-box --test udp -- --ignored
-          cargo test -p sing-box-box --test protocol5 -- --ignored
-          cargo test -p sing-box-box --test wireguard -- --ignored
-          cargo test -p sing-box-box --test services -- --ignored ntp_sync_real_udp
-          cargo test -p sing-box-box --test protocol6 -- --ignored
-          cargo test -p sing-box-box --test inbound -- --ignored
-          cargo test -p sing-box-box --test protocol7 -- --ignored
-          cargo test -p sing-box-box --test protocol8 -- --ignored
-          cargo test -p sing-box-box --test mitm -- --ignored mitm_h3_and_block_quic_real_chain
-          cargo test -p sing-box-box --test endpoint -- --ignored
-          cargo test -p sing-box-box --test endpoint openconnect_cstp_real_chain_tcp_and_udp_echo
+          cargo nextest run -p sing-box-box --test dns --profile ci --run-ignored only -E "test(udp_dns_real_loopback)"
+          cargo nextest run -p sing-box-box --test protocol4 --profile ci --run-ignored only
+          cargo nextest run -p sing-box-box --test udp --profile ci --run-ignored only
+          cargo nextest run -p sing-box-box --test protocol5 --profile ci --run-ignored only
+          cargo nextest run -p sing-box-box --test wireguard --profile ci --run-ignored only
+          cargo nextest run -p sing-box-box --test services --profile ci --run-ignored only -E "test(ntp_sync_real_udp)"
+          cargo nextest run -p sing-box-box --test protocol6 --profile ci --run-ignored only
+          cargo nextest run -p sing-box-box --test inbound --profile ci --run-ignored only
+          cargo nextest run -p sing-box-box --test protocol7 --profile ci --run-ignored only
+          cargo nextest run -p sing-box-box --test protocol8 --profile ci --run-ignored only
+          cargo nextest run -p sing-box-box --test mitm --profile ci --run-ignored only -E "test(mitm_h3_and_block_quic_real_chain)"
+          cargo nextest run -p sing-box-box --test endpoint --profile ci --run-ignored only
+          cargo nextest run -p sing-box-box --test endpoint --profile ci -E "test(openconnect_cstp_real_chain_tcp_and_udp_echo)"
       - run: sccache --show-stats || true
   jni-check:
     runs-on: ubuntu-latest

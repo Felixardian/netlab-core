@@ -38,6 +38,15 @@ async fn echo_server() -> u16 {
 }
 
 async fn socks5_connect(mixed_port: u16, target_port: u16) -> TcpStream {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        socks5_connect_inner(mixed_port, target_port),
+    )
+    .await
+    .expect("socks5 connect timeout")
+}
+
+async fn socks5_connect_inner(mixed_port: u16, target_port: u16) -> TcpStream {
     let mut s = TcpStream::connect(("127.0.0.1", mixed_port)).await.unwrap();
     s.write_all(&[5, 1, 0]).await.unwrap();
     let mut r = [0u8; 2];
@@ -1890,12 +1899,17 @@ async fn xhttp_modes_echo() {
             "{mode}"
         );
     }
-    let seen = seen.lock().await;
-    assert!(
-        seen.iter()
-            .any(|s| s.contains("referer_padding=") && !s.ends_with("=0")),
-        "x_padding missing: {seen:?}"
-    );
+    {
+        // Scope the guard: the mock server pushes into `seen`
+        // per request, holding it across the xmux echo below
+        // deadlocks the GET handler (the CI hang).
+        let seen = seen.lock().await;
+        assert!(
+            seen.iter()
+                .any(|s| s.contains("referer_padding=") && !s.ends_with("=0")),
+            "x_padding missing: {seen:?}"
+        );
+    }
     // xmux packet-up: small chunks force many POSTs over the
     // pooled keep-alive connections, rotating every 2 requests
     // (h_max_request_times); quic fields parse/validate (they

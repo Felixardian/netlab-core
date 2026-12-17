@@ -25,14 +25,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # sccache + rust-cache structure after clash-rs CI:
+      # per-run sccache key so the cache always saves.
       - uses: actions/cache@v4
         with:
-          path: |
-            /home/runner/.cargo/registry
-            /home/runner/.cargo/git
-            target
-          key: build-binary-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: build-binary-${{ matrix.target }}-
+          path: /tmp/sccache
+          key: sccache-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            sccache-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-
+            sccache-${{ matrix.target }}-
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: sccache
+      - name: Enable sccache
+        run: |
+          mkdir -p /tmp/sccache
+          echo "SCCACHE_DIR=/tmp/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          sccache --start-server || true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-binary-${{ matrix.target }}
+          cache-targets: false
       - name: Install musl cross toolchain
         run: |
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then

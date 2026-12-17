@@ -1,0 +1,5 @@
+# Per-test timeouts (clash-rs style nextest profile): a hung
+# test fails fast instead of eating the whole job timeout.
+[profile.ci]
+slow-timeout = { period = "60s", terminate-after = 2 }
+fail-fast = false
