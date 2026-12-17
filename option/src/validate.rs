@@ -300,6 +300,54 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     if let Some(final_tag) = &options.dns.final_server {
         check_dns_ref(final_tag, "dns final", problems);
     }
+    // HTTP client reference integrity (option/http.go +
+    // httpclient manager: a missing tag never falls back).
+    let http_client_tags: HashSet<&str> = options
+        .http_clients
+        .iter()
+        .map(|c| c.tag.as_str())
+        .collect();
+    let check_http_client = |client: &HttpClient, what: &str, problems: &mut Vec<String>| {
+        if let Some(detour) = &client.detour {
+            check_ref(detour, &format!("{what} detour"), problems);
+        }
+        if let Some(tag) = client.domain_resolver.as_ref().and_then(|r| r.server_tag()) {
+            check_dns_ref(tag, &format!("{what} domain_resolver"), problems);
+        }
+    };
+    for client in &options.http_clients {
+        check_http_client(client, &format!("http_clients[{}]", client.tag), problems);
+    }
+    if let Some(tag) = &options.route.default_http_client {
+        if !http_client_tags.contains(tag.as_str()) {
+            problems.push(format!("http_client not found: {tag}"));
+        }
+    }
+    let check_http_client_ref =
+        |reference: &Option<HttpClientRef>, what: &str, problems: &mut Vec<String>| match reference
+        {
+            Some(HttpClientRef::Tag(tag)) => {
+                if !http_client_tags.contains(tag.as_str()) {
+                    problems.push(format!("http_client not found: {tag}"));
+                }
+            }
+            Some(HttpClientRef::Inline(client)) => check_http_client(client, what, problems),
+            None => {}
+        };
+    for provider in &options.providers {
+        if let ProviderKind::Remote { http_client, .. } = &provider.kind {
+            check_http_client_ref(
+                http_client,
+                &format!("provider[{}] http_client", provider.tag),
+                problems,
+            );
+        }
+    }
+    for set in &options.route.rule_sets {
+        if let RuleSetKind::Remote { http_client, .. } = &set.kind {
+            check_http_client_ref(http_client, "rule_set http_client", problems);
+        }
+    }
     for server in &options.dns.servers {
         match &server.kind {
             DnsServerKind::Group { servers } => {
@@ -319,8 +367,8 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                 if let Some(d) = &r.detour {
                     check_ref(d, "dns server detour", problems);
                 }
-                if let Some(resolver) = &r.domain_resolver {
-                    check_dns_ref(&resolver.server, "dns server domain_resolver", problems);
+                if let Some(tag) = r.domain_resolver.as_ref().and_then(|r| r.server_tag()) {
+                    check_dns_ref(tag, "dns server domain_resolver", problems);
                 }
             }
             DnsServerKind::Local {
@@ -382,8 +430,8 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     }
     let check_resolver =
         |resolver: &Option<DomainResolver>, what: &str, problems: &mut Vec<String>| {
-            if let Some(r) = resolver {
-                check_dns_ref(&r.server, what, problems);
+            if let Some(tag) = resolver.as_ref().and_then(|r| r.server_tag()) {
+                check_dns_ref(tag, what, problems);
             }
         };
     check_resolver(
@@ -397,6 +445,19 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             "domain_resolver",
             problems,
         );
+    }
+    for service in &options.services {
+        check_resolver(
+            &service.domain_resolver,
+            &format!(
+                "service {}[{}] domain_resolver",
+                service.service_type, service.tag
+            ),
+            problems,
+        );
+    }
+    if let Some(tag) = options.ntp.domain_resolver.as_deref() {
+        check_dns_ref(tag, "ntp domain_resolver", problems);
     }
     for outbound in &options.outbounds {
         match &outbound.kind {

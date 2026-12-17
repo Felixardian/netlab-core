@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, UdpSocket};
 
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
@@ -2914,12 +2914,39 @@ async fn start_usbip_client(
     };
     let port = service.server_port.unwrap_or(3240);
     let server = server.clone();
+    let resolver = service.domain_resolver.clone();
     let matches = service.usbip_devices.clone();
     let engine = engine.clone();
     tokio::spawn(async move {
         // Deviation: VHCI attach is not ported; the client
-        // connects, lists devices and logs matches.
-        match TcpStream::connect((server.as_str(), port)).await {
+        // connects, lists devices and logs matches. The server
+        // domain resolves through domain_resolver/domain_strategy
+        // (dialer semantics), falling back to route default
+        // resolver server for a strategy-only resolver.
+        let connect_result = async {
+            let default_resolver = engine.options.route.default_domain_resolver.as_ref();
+            let server_tag = resolver
+                .as_ref()
+                .and_then(|r| r.server_tag())
+                .or_else(|| default_resolver.and_then(|r| r.server_tag()));
+            let strategy = resolver
+                .as_ref()
+                .and_then(|r| r.strategy.as_deref())
+                .or_else(|| default_resolver.and_then(|r| r.strategy.as_deref()));
+            let ips = engine
+                .resolve_domain(&server, server_tag, strategy, "", true)
+                .await?;
+            let mut last_err = msg("usbip-client: server did not resolve");
+            for ip in ips {
+                match common::connect_tcp(SocketAddr::new(ip, port)).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => last_err = e.into(),
+                }
+            }
+            Err(last_err)
+        }
+        .await;
+        match connect_result {
             Ok(mut stream) => {
                 let request = usbip_header(USBIP_OP_REQ_DEVLIST, 0);
                 if stream.write_all(&request).await.is_err() {

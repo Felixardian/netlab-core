@@ -3567,6 +3567,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "serde_yaml",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "sing-box-adapter",
  "sing-box-common",
@@ -3603,6 +3604,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
+ "sing-box-common",
  "thiserror 2.0.21",
 ]
 

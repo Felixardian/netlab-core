@@ -762,7 +762,7 @@ impl PacketConnKind {
                     .engine
                     .resolve_domain(
                         &dst.host,
-                        resolver.map(|r| r.server.as_str()),
+                        resolver.and_then(|r| r.server_tag()),
                         resolver.and_then(|r| r.strategy.as_deref()),
                         &direct.inbound,
                         false,

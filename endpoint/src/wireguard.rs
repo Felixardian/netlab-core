@@ -263,7 +263,7 @@ pub async fn start_endpoint(
             let ips = engine
                 .resolve_domain(
                     &peer.address,
-                    resolver.map(|r| r.server.as_str()),
+                    resolver.and_then(|r| r.server_tag()),
                     resolver.and_then(|r| r.strategy.as_deref()),
                     &tag,
                     false,

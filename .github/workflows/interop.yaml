@@ -1,0 +1,84 @@
+name: Interop
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "proto/**"
+      - "transport/**"
+      - "endpoint/**"
+      - "engine/**"
+      - "option/**"
+      - "scripts/interop/**"
+      - ".github/workflows/interop.yaml"
+env:
+  OFFICIAL_SINGBOX_VERSION: "1.15.0-beta.1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/.cargo/registry
+            /home/runner/.cargo/git
+            /home/runner/work/sing-box-rust/sing-box-rust/target
+          key: cargo-interop-matrix-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-interop-matrix-
+      - name: Build sing-box-rust
+        run: cargo build -p sing-box-box --bin sing-box --release -j2
+      - name: Download official sing-box
+        run: |
+          version="$OFFICIAL_SINGBOX_VERSION"
+          archive="sing-box-${version}-linux-amd64.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/SagerNet/sing-box/releases/download/v${version}/${archive}"
+          tar -xzf "$archive"
+          official_bin="$(find . -maxdepth 2 -type f -name sing-box -path "*sing-box-${version}*" | head -n 1)"
+          test -n "$official_bin"
+          echo "OFFICIAL_BIN=$PWD/$official_bin" >> "$GITHUB_ENV"
+          "$official_bin" version
+      - name: Run interop matrix
+        run: |
+          python3 scripts/interop/run_matrix.py \
+            --rust-bin "$PWD/target/release/sing-box" \
+            --official-bin "$OFFICIAL_BIN" \
+            --out-dir "$PWD/interop-logs"
+      - name: Upload interop logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: interop-logs
+          path: interop-logs
+          retention-days: 14
+  docker-peers:
+    # Docker peer tests are heavier; schedule/dispatch only,
+    # push paths trigger the matrix job above.
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SINGBOX_RUST_INTEROP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/.cargo/registry
+            /home/runner/.cargo/git
+            /home/runner/work/sing-box-rust/sing-box-rust/target
+          key: cargo-interop-docker-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-interop-docker-
+      - name: Pull peer images
+        run: |
+          docker pull "ghcr.io/sagernet/sing-box:v${OFFICIAL_SINGBOX_VERSION}"
+          docker pull ghcr.io/shadowsocks/ssserver-rust:latest
+      - name: Run docker peer interop tests
+        run: cargo test -p sing-box-box --test interop -j2 -- --ignored --nocapture --test-threads=1

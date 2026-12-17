@@ -357,6 +357,87 @@ fn next_address_in_prefix(prefix: &str) -> Option<IpAddr> {
     }
 }
 
+/// SERVFAIL response for a hijacked DNS query whose exchange
+/// failed or timed out (sing-tun flow_dns.go answers with the
+/// router error as SERVFAIL instead of dropping silently).
+pub fn dns_servfail(query: &[u8]) -> Vec<u8> {
+    if query.len() < 12 {
+        return Vec::new();
+    }
+    let mut resp = query[..12].to_vec();
+    // QR=1, opcode/RD preserved, RA=1, rcode=SERVFAIL(2).
+    resp[2] |= 0x80;
+    resp[3] = (resp[3] & 0x70) | 0x80 | 2;
+    // Keep question count, drop answer/authority/additional.
+    resp[6..12].copy_from_slice(&[0, 0, 0, 0, 0, 0]);
+    // Append the question section when it parses cleanly.
+    let qd = u16::from_be_bytes([query[4], query[5]]) as usize;
+    let mut pos = 12usize;
+    let mut ok = qd > 0 && qd <= 16;
+    for _ in 0..qd {
+        loop {
+            if pos >= query.len() {
+                ok = false;
+                break;
+            }
+            let len = query[pos] as usize;
+            pos += 1;
+            if len == 0 {
+                break;
+            }
+            if len > 63 || pos + len > query.len() {
+                ok = false;
+                break;
+            }
+            pos += len;
+        }
+        if !ok || pos + 4 > query.len() {
+            ok = false;
+            break;
+        }
+        pos += 4;
+    }
+    if ok {
+        resp.extend_from_slice(&query[12..pos]);
+    } else {
+        resp[4] = 0;
+        resp[5] = 0;
+    }
+    resp
+}
+
+/// Whether a UDP payload looks like a DNS query (common/sniff
+/// dns packet sniffer shape): header + one question name.
+fn looks_like_dns_query(payload: &[u8]) -> bool {
+    if payload.len() < 17 {
+        return false;
+    }
+    // QR=0 query, qdcount 1..=16.
+    if payload[2] & 0x80 != 0 {
+        return false;
+    }
+    let qd = u16::from_be_bytes([payload[4], payload[5]]);
+    if qd == 0 || qd > 16 {
+        return false;
+    }
+    let mut pos = 12usize;
+    loop {
+        if pos >= payload.len() {
+            return false;
+        }
+        let len = payload[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if len > 63 || pos + len > payload.len() {
+            return false;
+        }
+        pos += len;
+    }
+    pos + 4 <= payload.len()
+}
+
 enum FlowMsg {
     Data(SocketHandle, Vec<u8>),
     /// Upstream EOF: half-close towards the client (FIN).
@@ -393,6 +474,10 @@ async fn bridge_flow(
         meta: common::TargetMeta {
             source_ip: Some(src.0),
             source_port: Some(src.1),
+            // protocol/tun/inbound.go JudgeFlow: TCP to a DNS
+            // hijack address / port 53 is marked ProtocolDNS so
+            // protocol:dns rules match without stream sniffing.
+            protocol: (hijack_dns || dst.1 == 53).then(|| "dns".to_string()),
             ..Default::default()
         },
     };
@@ -408,9 +493,15 @@ async fn bridge_flow(
             let engine2 = engine.clone();
             let tag2 = tag.clone();
             tokio::spawn(async move {
-                let _ = engine2
+                if let Err(error) = engine2
                     .handle_hijack_dns(Box::pin(server_side), &tag2)
-                    .await;
+                    .await
+                {
+                    engine2.log(
+                        common::LogLevel::Warn,
+                        format!("tun[{tag2}] hijack-dns tcp failed: {error}"),
+                    );
+                }
             });
             Box::pin(client_side)
         } else if engine.processing_wants(&target) {
@@ -421,23 +512,57 @@ async fn bridge_flow(
             let engine2 = engine.clone();
             let target2 = target.clone();
             tokio::spawn(async move {
-                if let Ok(Some((mut stream, prefix))) = engine2
+                match engine2
                     .handle_tcp(Box::pin(server_side), &target2, Vec::new())
                     .await
                 {
-                    if let Ok(mut upstream) = engine2.dial(&target2).await {
-                        if !prefix.is_empty() {
-                            let _ = upstream.write_all(&prefix).await;
+                    Ok(Some((mut stream, prefix))) => match engine2.dial(&target2).await {
+                        Ok(mut upstream) => {
+                            if !prefix.is_empty() {
+                                let _ = upstream.write_all(&prefix).await;
+                            }
+                            if let Err(error) =
+                                tokio::io::copy_bidirectional(&mut stream, &mut upstream).await
+                            {
+                                engine2.log(
+                                    common::LogLevel::Debug,
+                                    format!(
+                                        "tun[{}] tcp {}:{} relay ended: {error}",
+                                        target2.inbound, target2.host, target2.port
+                                    ),
+                                );
+                            }
                         }
-                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
-                    }
+                        Err(error) => engine2.log(
+                            common::LogLevel::Warn,
+                            format!(
+                                "tun[{}] tcp dial {}:{} failed: {error}",
+                                target2.inbound, target2.host, target2.port
+                            ),
+                        ),
+                    },
+                    Ok(None) => {}
+                    Err(error) => engine2.log(
+                        common::LogLevel::Warn,
+                        format!(
+                            "tun[{}] tcp processing {}:{} failed: {error}",
+                            target2.inbound, target2.host, target2.port
+                        ),
+                    ),
                 }
             });
             Box::pin(client_side)
         } else {
             match engine.dial(&target).await {
                 Ok(stream) => stream,
-                Err(_) => {
+                Err(error) => {
+                    engine.log(
+                        common::LogLevel::Warn,
+                        format!(
+                            "tun[{tag}] tcp dial {}:{} failed: {error}",
+                            target.host, target.port
+                        ),
+                    );
                     let _ = to_stack.send(FlowMsg::Abort(handle)).await;
                     return;
                 }
@@ -770,6 +895,14 @@ async fn handle_packet(
                 meta: common::TargetMeta {
                     source_ip: Some(parsed.src),
                     source_port: Some(src_port),
+                    // JudgeFlow ProtocolDNS marking: hijack
+                    // address, port 53, or a sniffed DNS payload
+                    // makes protocol:dns rules match on TUN UDP
+                    // (no stream sniffing exists for packets).
+                    protocol: (hijack_addrs.contains(&parsed.dst)
+                        || dst_port == 53
+                        || looks_like_dns_query(dns_payload))
+                    .then(|| "dns".to_string()),
                     ..Default::default()
                 },
             };
@@ -794,12 +927,45 @@ async fn handle_packet(
             if hijack {
                 // NewDNSPacket -> router.HijackDNSPacket; reply is a
                 // synthesized UDP packet (sing-tun flow_dns.go).
+                // Spawned with a timeout: an inline await here
+                // stalls the whole smoltcp stack loop while DNS
+                // resolves; failure/timeout answers SERVFAIL.
                 stats.udp_dns_hijacked.fetch_add(1, Ordering::Relaxed);
-                if let Ok(resp) = engine.dns_exchange_raw(dns_payload, tag).await {
-                    let reply = build_udp_packet(parsed.dst, dst_port, parsed.src, src_port, &resp);
-                    stats.packets_out.fetch_add(1, Ordering::Relaxed);
-                    let _ = host_tx.try_send(reply);
-                }
+                let engine = engine.clone();
+                let tag = tag.to_string();
+                let host_tx = host_tx.clone();
+                let stats = stats.clone();
+                let query = dns_payload.to_vec();
+                let (dst_ip, src_ip) = (parsed.dst, parsed.src);
+                tokio::spawn(async move {
+                    let resp = match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        engine.dns_exchange_raw(&query, &tag),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) => resp,
+                        Ok(Err(error)) => {
+                            engine.log(
+                                common::LogLevel::Warn,
+                                format!("tun[{tag}] dns hijack exchange failed: {error}"),
+                            );
+                            dns_servfail(&query)
+                        }
+                        Err(_) => {
+                            engine.log(
+                                common::LogLevel::Warn,
+                                format!("tun[{tag}] dns hijack exchange timeout"),
+                            );
+                            dns_servfail(&query)
+                        }
+                    };
+                    if !resp.is_empty() {
+                        let reply = build_udp_packet(dst_ip, dst_port, src_ip, src_port, &resp);
+                        stats.packets_out.fetch_add(1, Ordering::Relaxed);
+                        let _ = host_tx.try_send(reply);
+                    }
+                });
             } else {
                 // NAT through the engine UDP session table
                 // (sing-tun udp_nat.go + routePacketConnection).
@@ -835,7 +1001,14 @@ async fn handle_packet(
                         Ok(()) => {
                             stats.udp_forwarded.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(_) => {
+                        Err(error) => {
+                            engine.log(
+                                common::LogLevel::Warn,
+                                format!(
+                                    "tun[{tag}] udp forward {}:{} failed: {error}",
+                                    dst.host, dst.port
+                                ),
+                            );
                             stats.udp_rejected.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -943,4 +1116,39 @@ async fn start_tun_inner(
         run_stack(engine, tag, options, channel, task_stats, task_stop).await;
     });
     Ok(TunHandle { stats, stop, task })
+}
+
+#[cfg(test)]
+mod dns_hijack_tests {
+    use super::{dns_servfail, looks_like_dns_query};
+
+    fn query() -> Vec<u8> {
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        q.extend_from_slice(&[7]);
+        q.extend_from_slice(b"example");
+        q.extend_from_slice(&[3]);
+        q.extend_from_slice(b"com");
+        q.extend_from_slice(&[0, 0, 1, 0, 1]);
+        q
+    }
+
+    #[test]
+    fn servfail_preserves_id_and_question() {
+        let resp = dns_servfail(&query());
+        assert_eq!(&resp[..2], &[0x12, 0x34]);
+        assert_eq!(resp[2] & 0x80, 0x80, "QR set");
+        assert_eq!(resp[3] & 0x0f, 2, "SERVFAIL");
+        assert_eq!(&resp[4..6], &[0, 1], "qdcount kept");
+        assert_eq!(&resp[12..], &query()[12..], "question kept");
+        assert!(dns_servfail(&[0u8; 4]).is_empty());
+    }
+
+    #[test]
+    fn dns_payload_sniff_marker() {
+        assert!(looks_like_dns_query(&query()));
+        assert!(!looks_like_dns_query(b"hello world, not dns"));
+        let mut response = query();
+        response[2] |= 0x80;
+        assert!(!looks_like_dns_query(&response));
+    }
 }

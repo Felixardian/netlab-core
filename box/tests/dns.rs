@@ -313,3 +313,49 @@ async fn dns_reject_methods_drop_and_rcode() {
         .unwrap();
     assert_eq!(resp.rcode(), 5);
 }
+
+#[tokio::test]
+async fn domain_strategy_ordering_and_filtering() {
+    // constant/dns.go DomainStrategy via resolve_domain: prefer_*
+    // orders families, *_only filters, dns.strategy is fallback.
+    let json = r#"{
+      "dns": {
+        "servers": [{"type":"hosts","tag":"hosts",
+                     "predefined":{"dual.test":["192.0.2.1","2001:db8::1","192.0.2.2","2001:db8::2"]}}],
+        "final": "hosts",
+        "strategy": "prefer_ipv6"
+      },
+      "outbounds": [{"type":"direct","tag":"direct","domain_strategy":"ipv4_only"}],
+      "route": {"default_domain_resolver":"hosts","final":"direct"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let v4: Vec<IpAddr> = vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];
+    let v6: Vec<IpAddr> = vec![
+        "2001:db8::1".parse().unwrap(),
+        "2001:db8::2".parse().unwrap(),
+    ];
+    // dns.strategy fallback.
+    assert_eq!(
+        engine
+            .resolve_domain("dual.test", Some("hosts"), None, "in", true)
+            .await
+            .unwrap(),
+        [v6.clone(), v4.clone()].concat()
+    );
+    for (strategy, want) in [
+        ("prefer_ipv4", [v4.clone(), v6.clone()].concat()),
+        ("prefer_ipv6", [v6.clone(), v4.clone()].concat()),
+        ("ipv4_only", v4.clone()),
+        ("ipv6_only", v6.clone()),
+        ("as_is", [v4.clone(), v6.clone()].concat()),
+    ] {
+        assert_eq!(
+            engine
+                .resolve_domain("dual.test", Some("hosts"), Some(strategy), "in", true)
+                .await
+                .unwrap(),
+            want,
+            "{strategy}"
+        );
+    }
+}

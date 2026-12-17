@@ -43,9 +43,9 @@
 
 use crate::inbound::{parse_inbound_tls, parse_listen};
 use crate::{
-    check_keys, get_bool, get_str, get_str_list, get_u16, invalid, obj_of, parse_duration,
-    parse_headers, parse_memory_bytes, ConfigError, InboundTlsOptions, ListenOptions,
-    DIALER_UNIMPL,
+    check_keys, get_bool, get_str, get_str_list, get_u16, invalid, obj_of, opt_resolver,
+    parse_dialer_options, parse_duration, parse_headers, parse_memory_bytes, parse_tls,
+    ConfigError, DomainResolver, InboundTlsOptions, ListenOptions, TlsOptions, DIALER_UNIMPL,
 };
 use serde_json::{Map, Value};
 
@@ -91,8 +91,9 @@ pub struct NtpOptions {
     pub server_port: Option<u16>,
     pub detour: Option<String>,
     pub domain_resolver: Option<String>,
-    /// Dialer fields we cannot honor yet (bind_interface, netns, ...).
-    pub unimplemented_dialer: Vec<String>,
+    /// Legacy dialer domain_strategy / domain_resolver.strategy.
+    pub domain_strategy: Option<String>,
+    pub dialer: common::DialerOptions,
 }
 
 const DIALER_KEYS: &[&str] = &[
@@ -118,6 +119,8 @@ const DIALER_KEYS: &[&str] = &[
     "fallback_network_type",
     "fallback_delay",
     "domain_strategy",
+    "tcp_keep_alive_count",
+    "udp_gso",
 ];
 
 fn unimplemented_dialer(obj: &Map<String, Value>) -> Vec<String> {
@@ -165,7 +168,8 @@ pub(crate) fn parse_ntp(v: &Value) -> Result<NtpOptions, ConfigError> {
         server_port: get_u16(obj, "server_port"),
         detour: get_str(obj, "detour"),
         domain_resolver: domain_resolver_tag(obj),
-        unimplemented_dialer: unimplemented_dialer(obj),
+        domain_strategy: opt_resolver(obj)?.and_then(|r| r.strategy),
+        dialer: parse_dialer_options(obj, "ntp")?,
     })
 }
 
@@ -268,16 +272,63 @@ pub(crate) fn parse_certificate_provider(
     })
 }
 
-/// One `http_clients[]` entry (`option/http.go` HTTPClient).
-#[derive(Debug, Clone)]
+/// One `http_clients[]` entry (`option/http.go` HTTPClient:
+/// tag/engine/version/disable_version_fallback/headers +
+/// HTTP2/QUIC tuning + outbound TLS + DialerOptions).
+///
+/// Runtime (engine provider/rule-set downloads): headers, detour,
+/// domain_resolver/domain_strategy and tls are honored over
+/// HTTP/1.1. Deviations (explicit at use, never silent): engine
+/// "apple" (platform URLSession) and version 2/3 with
+/// disable_version_fallback are unimplemented — without the
+/// disable flag, version 0/2/3 fall back to HTTP/1.1 as Go's
+/// version fallback would; HTTP2/QUIC tuning fields and
+/// unimplemented dialer fields error listing all of them.
+#[derive(Debug, Clone, Default)]
 pub struct HttpClient {
     pub tag: String,
     pub engine: Option<String>,
     pub version: i64,
+    pub disable_version_fallback: bool,
+    pub headers: Vec<(String, String)>,
+    pub tls: Option<TlsOptions>,
+    pub detour: Option<String>,
+    pub domain_resolver: Option<DomainResolver>,
+    pub dialer: common::DialerOptions,
+    /// Fields set in config that the download runtime cannot
+    /// honor (HTTP2/QUIC tuning, dialer socket options, ...).
+    pub unimplemented: Vec<String>,
 }
 
-pub(crate) fn parse_http_client(v: &Value) -> Result<HttpClient, ConfigError> {
-    let obj = obj_of(v, "http_clients[]")?;
+impl HttpClient {
+    /// Problems that make this client unusable for a download,
+    /// listed all at once (empty = usable).
+    pub fn unimplemented_problems(&self) -> Vec<String> {
+        let mut problems = self.unimplemented.clone();
+        if self.engine.as_deref() == Some("apple") {
+            problems.push("engine(apple)".to_string());
+        }
+        if self.version >= 2 && self.disable_version_fallback {
+            problems.push(format!("version({})", self.version));
+        }
+        problems
+    }
+}
+
+/// `option/http.go` HTTPClientOptions reference: a string is a
+/// tag into top-level `http_clients`, an object is an inline
+/// client definition (its `tag` field is discarded upstream).
+#[derive(Debug, Clone)]
+pub enum HttpClientRef {
+    Tag(String),
+    Inline(Box<HttpClient>),
+}
+
+fn parse_http_client_object(
+    obj: &Map<String, Value>,
+    what: &str,
+    require_tag: bool,
+) -> Result<HttpClient, ConfigError> {
     let mut allowed: Vec<&str> = vec![
         "tag",
         "engine",
@@ -294,18 +345,16 @@ pub(crate) fn parse_http_client(v: &Value) -> Result<HttpClient, ConfigError> {
         "tls",
     ];
     allowed.extend_from_slice(DIALER_KEYS);
-    check_keys(obj, &allowed, "http_clients[]")?;
+    check_keys(obj, &allowed, what)?;
     let tag = get_str(obj, "tag").unwrap_or_default();
-    if tag.is_empty() {
+    if require_tag && tag.is_empty() {
         // option/options.go checkHTTPClients.
         return Err(invalid("missing http client tag"));
     }
     let engine = get_str(obj, "engine").filter(|s| !s.is_empty());
     if let Some(engine) = &engine {
         if !["go", "apple"].contains(&engine.as_str()) {
-            return Err(invalid(format!(
-                "http_clients[{tag}]: unknown engine: {engine}"
-            )));
+            return Err(invalid(format!("{what}: unknown engine: {engine}")));
         }
     }
     let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
@@ -313,11 +362,68 @@ pub(crate) fn parse_http_client(v: &Value) -> Result<HttpClient, ConfigError> {
         // option/http.go unmarshalHTTPVersionOptions.
         return Err(invalid(format!("unknown HTTP version: {version}")));
     }
+    // option/http.go: version 1 takes no HTTP2/QUIC fields,
+    // version 0/2 no QUIC-only fields. Setting them is an
+    // upstream unknown-field error; here they are recorded as
+    // unimplemented (the download runtime is HTTP/1.1).
+    let unimplemented: Vec<String> = [
+        "idle_timeout",
+        "keep_alive_period",
+        "stream_receive_window",
+        "connection_receive_window",
+        "max_concurrent_streams",
+        "initial_packet_size",
+        "disable_path_mtu_discovery",
+    ]
+    .into_iter()
+    .filter(|k| {
+        obj.get(*k).is_some_and(|v| {
+            !v.is_null()
+                && v != &Value::Bool(false)
+                && v != &Value::from(0)
+                && v != &Value::String(String::new())
+        })
+    })
+    .map(str::to_string)
+    .collect();
     Ok(HttpClient {
-        tag,
+        tag: if require_tag { tag } else { String::new() },
         engine,
         version,
+        disable_version_fallback: get_bool(obj, "disable_version_fallback"),
+        headers: parse_headers(obj, what)?,
+        tls: parse_tls(obj, what)?,
+        detour: get_str(obj, "detour").filter(|s| !s.is_empty()),
+        domain_resolver: opt_resolver(obj)?,
+        dialer: parse_dialer_options(obj, what)?,
+        unimplemented,
     })
+}
+
+pub(crate) fn parse_http_client(v: &Value) -> Result<HttpClient, ConfigError> {
+    let obj = obj_of(v, "http_clients[]")?;
+    parse_http_client_object(obj, "http_clients[]", true)
+}
+
+/// Parse an `http_client` field (provider/rule-set/dashboard):
+/// string tag or inline object. Empty string / empty object is
+/// the empty client upstream (`HTTPClientOptions.IsEmpty`), i.e.
+/// no explicit client — the route default applies.
+pub(crate) fn parse_http_client_ref(
+    v: &Value,
+    what: &str,
+) -> Result<Option<HttpClientRef>, ConfigError> {
+    match v {
+        Value::String(tag) if tag.is_empty() => Ok(None),
+        Value::String(tag) => Ok(Some(HttpClientRef::Tag(tag.clone()))),
+        Value::Object(obj) if obj.is_empty() => Ok(None),
+        Value::Object(obj) => Ok(Some(HttpClientRef::Inline(Box::new(
+            parse_http_client_object(obj, what, false)?,
+        )))),
+        _ => Err(invalid(format!(
+            "{what}: http_client must be a string tag or an object"
+        ))),
+    }
 }
 
 /// One `network_namespaces[]` entry (`option/netns.go`).
@@ -420,6 +526,8 @@ pub struct Service {
     pub server: Option<String>,
     pub server_port: Option<u16>,
     pub detour: Option<String>,
+    /// usbip-client dialer domain_resolver/domain_strategy.
+    pub domain_resolver: Option<DomainResolver>,
     pub unimplemented_dialer: Vec<String>,
     /// ccm/ocm (SBR `option/ccm.go`, `option/ocm.go`).
     pub credential_path: Option<String>,
@@ -756,6 +864,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             service.server_port = get_u16(obj, "server_port");
             service.usbip_devices = parse_usbip_devices(obj)?;
             service.detour = get_str(obj, "detour").filter(|s| !s.is_empty());
+            service.domain_resolver = opt_resolver(obj)?;
             service.unimplemented_dialer = unimplemented_dialer(obj);
         }
         "ccm" | "ocm" => {

@@ -5,7 +5,7 @@
 //! the trait, which breaks the engine<->proto cycle.
 
 use crate::route::{NatBehavior, ReplySink, RouteDecision, RoutePlan};
-use common::{BoxStream, CoreError, Target, UdpAddr};
+use common::{BoxStream, CoreError, LogLevel, Target, UdpAddr};
 use option::Options;
 use std::future::Future;
 use std::net::IpAddr;
@@ -20,6 +20,11 @@ pub type HandleTcpResult = Result<Option<(common::BoxStream, Vec<u8>)>, CoreErro
 
 pub trait DialContext: Send + Sync {
     fn options(&self) -> &Options;
+    /// Data-plane log point (official log.ContextLogger): dial /
+    /// DNS / packet failures must not be silently swallowed.
+    fn log(&self, level: LogLevel, message: String) {
+        let _ = (level, message);
+    }
     fn resolve_domain<'a>(
         &'a self,
         host: &'a str,

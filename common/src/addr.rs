@@ -51,7 +51,7 @@ pub struct TargetMeta {
     /// Inbound domain_resolver (server tag, strategy): resolve
     /// the destination domain at the inbound before routing
     /// (option/inbound.go DomainResolver).
-    pub domain_resolver: Option<(String, Option<String>)>,
+    pub domain_resolver: Option<(Option<String>, Option<String>)>,
     /// IPs from a DNS evaluate response, for response-based
     /// ip_cidr/ip_is_private matching (dns/router.go).
     pub response_ips: Vec<IpAddr>,

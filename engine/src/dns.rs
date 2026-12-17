@@ -832,7 +832,11 @@ impl Engine {
         match kind {
             DnsServerKind::Udp(remote) => {
                 let addr = self.remote_addr(remote, 53, ctx).await?;
-                let resp = udp_exchange(addr, query, timeout).await?;
+                let resp = common::with_dialer_options(
+                    remote.dialer.clone(),
+                    udp_exchange(addr, query, timeout),
+                )
+                .await?;
                 if resp.flags & 0x0200 != 0 {
                     // TC bit: retry over TCP (dns/transport/udp.go
                     // truncation handling).
@@ -957,10 +961,14 @@ impl Engine {
         let resolver = remote
             .domain_resolver
             .as_ref()
-            .map(|r| r.server.as_str())
+            .and_then(|r| r.server_tag())
             .or(ctx.server);
+        let strategy = remote
+            .domain_resolver
+            .as_ref()
+            .and_then(|r| r.strategy.as_deref());
         let ips = self
-            .resolve_domain(&remote.server, resolver, None, ctx.inbound, true)
+            .resolve_domain(&remote.server, resolver, strategy, ctx.inbound, true)
             .await?;
         ips.first()
             .map(|ip| SocketAddr::new(*ip, port))
@@ -991,9 +999,12 @@ impl Engine {
             return Box::pin(self.dial_leaf(&leaf, &target, 0)).await;
         }
         let addr = self.remote_addr(remote, default_port, ctx).await?;
-        let stream = tokio::time::timeout(self.dns_timeout(), common::connect_tcp(addr))
-            .await
-            .map_err(|_| msg("dns: connect timeout"))??;
+        let stream = tokio::time::timeout(
+            self.dns_timeout(),
+            common::with_dialer_options(remote.dialer.clone(), common::connect_tcp(addr)),
+        )
+        .await
+        .map_err(|_| msg("dns: connect timeout"))??;
         Ok(Box::pin(stream))
     }
 
@@ -1265,11 +1276,117 @@ impl Engine {
         Ok(conn)
     }
 
+    async fn exchange_local_platform(
+        &self,
+        query: &Message,
+        transport: &common::LocalDnsTransport,
+    ) -> Result<Message, CoreError> {
+        let timeout = self.dns_timeout();
+        if transport.raw {
+            let exchange = transport.exchange.clone().ok_or_else(|| {
+                msg("dns local server: LocalDNSTransport raw=true but no exchange callback")
+            })?;
+            let wire = query.encode();
+            let result = tokio::time::timeout(
+                timeout,
+                tokio::task::spawn_blocking(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| exchange(&wire)))
+                        .unwrap_or_else(|_| Err("LocalDNSTransport exchange panicked".to_string()))
+                }),
+            )
+            .await;
+            let bytes = match result {
+                Ok(Ok(Ok(bytes))) => bytes,
+                Ok(Ok(Err(e))) => {
+                    self.log(
+                        common::LogLevel::Warn,
+                        format!("dns local transport exchange failed: {e}"),
+                    );
+                    return Err(msg(format!("local dns: {e}")));
+                }
+                Ok(Err(e)) => return Err(msg(format!("local dns: exchange task failed: {e}"))),
+                Err(_) => {
+                    self.log(
+                        common::LogLevel::Warn,
+                        "dns local transport exchange timeout",
+                    );
+                    return Err(msg("local dns: exchange timeout"));
+                }
+            };
+            return Message::decode(&bytes)
+                .map_err(|e| msg(format!("local dns: parse response: {e}")));
+        }
+        let question = &query.questions[0];
+        let network = match question.qtype {
+            TYPE_A => "ip4",
+            TYPE_AAAA => "ip6",
+            // libbox dns.go platformTransport non-raw branch.
+            _ => {
+                return Err(msg(
+                    "only IP queries are supported by current version of Android",
+                ))
+            }
+        };
+        let lookup = transport.lookup.clone().ok_or_else(|| {
+            msg("dns local server: LocalDNSTransport raw=false but no lookup callback")
+        })?;
+        let domain = question.name.clone();
+        let result = tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lookup(network, &domain)))
+                    .unwrap_or_else(|_| Err("LocalDNSTransport lookup panicked".to_string()))
+            }),
+        )
+        .await;
+        let addrs = match result {
+            Ok(Ok(Ok(addrs))) => addrs,
+            Ok(Ok(Err(e))) => {
+                self.log(
+                    common::LogLevel::Warn,
+                    format!("dns local transport lookup failed: {e}"),
+                );
+                return Err(msg(format!("local dns: {e}")));
+            }
+            Ok(Err(e)) => return Err(msg(format!("local dns: lookup task failed: {e}"))),
+            Err(_) => {
+                self.log(common::LogLevel::Warn, "dns local transport lookup timeout");
+                return Err(msg("local dns: lookup timeout"));
+            }
+        };
+        let mut resp = query.response_to(0);
+        for ip in addrs {
+            match (question.qtype, ip) {
+                (TYPE_A, IpAddr::V4(v4)) => resp.answers.push(Record::a(&question.name, 600, v4)),
+                (TYPE_AAAA, IpAddr::V6(v6)) => {
+                    resp.answers.push(Record::aaaa(&question.name, 600, v6))
+                }
+                _ => {}
+            }
+        }
+        Ok(resp)
+    }
+
     async fn exchange_local(
         &self,
         query: &Message,
         neighbor_domain: &[String],
     ) -> Result<Message, CoreError> {
+        // libbox platformTransport.Exchange: host
+        // LocalDNSTransport wins over the system resolver; on
+        // Android the system resolver would loop into the TUN.
+        let transport = self.local_dns_transport.lock().unwrap().clone();
+        if let Some(transport) = transport {
+            return self.exchange_local_platform(query, &transport).await;
+        }
+        if self
+            .require_local_dns_transport
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let error = "dns local server: host did not register a LocalDNSTransport callback (libbox PlatformInterface.LocalDNSTransport); refusing system resolver to avoid TUN self-loop";
+            self.log(common::LogLevel::Error, error);
+            return Err(msg(error));
+        }
         let question = &query.questions[0];
         let mut resp = query.response_to(0);
         if question.qtype != TYPE_A && question.qtype != TYPE_AAAA {

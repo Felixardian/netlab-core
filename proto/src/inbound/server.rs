@@ -621,7 +621,7 @@ where
             let ips = engine
                 .resolve_domain(
                     &target.host,
-                    Some(&server),
+                    server.as_deref(),
                     strategy.as_deref(),
                     &target.inbound,
                     true,

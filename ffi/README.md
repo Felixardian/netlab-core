@@ -75,9 +75,7 @@ yet and must not be assumed:
   error), USB/IP status, OpenConnect/OpenVPN/IKEv2 status+auth
   subscriptions (the endpoint types themselves are implemented
   in the kernel; only the libbox status surface is missing).
-- `PlatformInterface` remainder: `LocalDNSTransport` (local DNS
-  server uses the system resolver path, not a host transport),
-  default-interface monitor start/stop + `RegisterMyInterface`
+- `PlatformInterface` remainder: default-interface monitor start/stop + `RegisterMyInterface`
   (host pushes via `sbffi_update_default_interface` /
   `sbffi_refresh_platform_state` instead), neighbor monitor
   (`NeighborEntry` subscription), shell sessions / SFTP / system
@@ -88,14 +86,18 @@ yet and must not be assumed:
   HTTP client factory (`NewHTTPClient`), `Pause`/`Wake`/
   `RecordScreenState`/`ResetNetwork`/`NeedWIFIState`/
   `NeedFindProcess` (host drives refresh explicitly).
-- SBR `ui_*.go` config-editing transforms beyond batch 2:
-  LAN/WARP document editing, capture migration
-  (`ui_capture_migration.go`), module document editing
-  (`ui_modules.go` editing side), DNS lookup / endpoint probe
-  helpers. Batch 1 (default config, ParseUINodes,
-  Add/Set/Remove/PreserveUIConfigNodes) and batch 2
+- SBR `ui_*.go` runtime diagnostics not yet exposed:
+  ListUIProviders/UpdateUIProvider Go-shaped JSON,
+  NewUIRuleSetUpdateTask, running-service WARP task,
+  QueryUIDNS/ListUIDNSTransports/ClearUIDNSCache,
+  ProbeUIEndpoint, TestUIRouteMatch (paused for kernel parity
+  work; draft in stash). Batch 1 (default config, ParseUINodes,
+  Add/Set/Remove/PreserveUIConfigNodes), batch 2
   (Apply/RetainUISubscriptionNodes, provider document editing)
-  are ported; see `engine/src/ui_nodes/`. Module/MitM *runtime* is ported:
+  and batch 3a (LAN toggle/listeners, capture migration,
+  profile decode, WARP/HTTP tasks, module describe/panels,
+  capture CA signer, script notification handler) are ported;
+  see `engine/src/ui_nodes/`. Module/MitM *runtime* is ported:
   `sbffi_mitm_generate_ca` (cert PEM/DER + key PEM; SBR keeps the
   key in Android Keystore via a signer — the kernel exposes the
   same external-signer hook in Rust, the C surface takes cert+key
@@ -112,8 +114,7 @@ yet and must not be assumed:
   local-node marker comment is preserved, as upstream does.
 - ui_* node validation runs through this kernel's option parser:
   fields this kernel does not implement yet (Shadowsocks
-  `plugin`/`udp_over_tcp`, dialer `tcp_fast_open`/`tcp_multi_path`/
-  `udp_fragment`, xhttp `xmux`/`download_settings` and other
+  `plugin`/`udp_over_tcp`, xhttp `xmux`/`download_settings` and other
   unimplemented xhttp settings) refuse the node with an explicit
   unimplemented reason where the Go core keeps it. The default
   config template is byte-identical to Go and passes this
@@ -156,3 +157,20 @@ Host CI also type-checks the JNI layer without an NDK via
 `RUSTFLAGS="--cfg sbffi_jni_check" cargo check -p sing-box-ffi`.
 Producing the shipped `.so` (cargo-ndk / Gradle externalNativeBuild)
 is client-side integration, not done here.
+
+- ABI version 2: `SbPlatformCallbacks` gained LocalDNSTransport
+  callbacks (`local_dns_raw`/`local_dns_exchange`/
+  `local_dns_lookup`, libbox `LocalDNSTransport` semantics:
+  raw DNS message exchange, or A/AAAA lookup with network
+  "ip4"/"ip6" and newline-separated addresses). On Android a
+  `local` DNS server without the callback errors explicitly
+  instead of self-looping through the TUN. JNI callback
+  exceptions are logged (stderr) and treated as failure, never
+  silently cleared.
+- TUN options JSON synthesizes `dns_address` (tun address + 1
+  per family when hijack mode applies, libbox
+  `GetDNSServerAddress`); the host must pass it to
+  `VpnService.Builder.addDnsServer`.
+- `get_interfaces` JSON entries may carry `name` + `type`
+  (string wifi/cellular/ethernet/other or int 0-3); they feed
+  dialer `network_type`/`fallback_network_type` selection.

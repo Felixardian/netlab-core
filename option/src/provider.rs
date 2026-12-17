@@ -25,6 +25,9 @@ pub enum ProviderKind {
         health_check: HealthCheck,
         overrides: ProviderOverrides,
         download_detour: Option<String>,
+        /// option/provider.go ProviderRemoteOptions.HTTPClient:
+        /// tag reference or inline client; None = route default.
+        http_client: Option<HttpClientRef>,
     },
     Inline {
         outbounds: Vec<Outbound>,
@@ -51,6 +54,11 @@ pub struct HealthCheck {
 pub struct ProviderOverrides {
     pub dialer_detour: Option<String>,
     pub dialer_domain_resolver: Option<DomainResolver>,
+    /// override_dialer.domain_strategy (deprecated, migrated to
+    /// domain resolver strategy on each node).
+    pub dialer_domain_strategy: Option<String>,
+    pub dialer_options: common::DialerOptions,
+    pub dialer_keys: Vec<String>,
     pub tls_enabled: Option<bool>,
     pub tls_disable_sni: Option<bool>,
     pub tls_server_name: Option<String>,
@@ -167,6 +175,8 @@ pub(crate) fn parse_provider_overrides(
                 "inet4_bind_address",
                 "inet6_bind_address",
                 "protect_path",
+                "bind_address_no_port",
+                "netns",
                 "routing_mark",
                 "reuse_addr",
                 "connect_timeout",
@@ -191,11 +201,10 @@ pub(crate) fn parse_provider_overrides(
         if let Some(r) = d.get("domain_resolver") {
             overrides.dialer_domain_resolver = Some(parse_domain_resolver(r)?);
         }
-        for (k, v) in d {
-            if !["detour", "domain_resolver"].contains(&k.as_str()) && nonempty(v) {
-                bad.push(format!("override_dialer.{k}"));
-            }
-        }
+        overrides.dialer_domain_strategy = legacy_domain_strategy(d)?;
+        overrides.dialer_options = parse_dialer_options(d, "override_dialer")?;
+        overrides.dialer_keys = d.keys().cloned().collect();
+        let _ = nonempty;
     }
     if let Some(t) = obj.get("override_tls") {
         let t = obj_of(t, "override_tls")?;
@@ -422,10 +431,11 @@ pub(crate) fn parse_provider(v: &Value, index: usize) -> Result<Provider, Config
             }
             let user_agent = get_str(obj, "user_agent").filter(|u| !u.is_empty());
             let download_detour = get_str(obj, "download_detour").filter(|d| !d.is_empty());
-            let http_client_nonempty = obj.get("http_client").is_some_and(|v| {
-                v.as_str().is_some_and(|s| !s.is_empty())
-                    || v.as_object().is_some_and(|o| !o.is_empty())
-            });
+            let http_client = match obj.get("http_client") {
+                Some(v) => parse_http_client_ref(v, "remote provider http_client")?,
+                None => None,
+            };
+            let http_client_nonempty = http_client.is_some();
             if user_agent.is_some() && http_client_nonempty {
                 return Err(invalid(
                     "user_agent conflicts with http_client: configure User-Agent via http_client.headers instead",
@@ -434,11 +444,6 @@ pub(crate) fn parse_provider(v: &Value, index: usize) -> Result<Provider, Config
             if http_client_nonempty && download_detour.is_some() {
                 return Err(invalid(
                     "http_client conflicts with deprecated download_detour field",
-                ));
-            }
-            if http_client_nonempty {
-                return Err(invalid(
-                    "remote provider: http_client unimplemented (use download_detour)",
                 ));
             }
             let update_interval = get_str(obj, "update_interval").filter(|v| !v.is_empty());
@@ -470,6 +475,7 @@ pub(crate) fn parse_provider(v: &Value, index: usize) -> Result<Provider, Config
                 health_check: parse_health_check(obj, "remote provider")?,
                 overrides: parse_provider_overrides(obj, "remote provider")?,
                 download_detour,
+                http_client,
             }
         }
         "inline" => {
@@ -557,12 +563,107 @@ pub(crate) fn set_outbound_detour(kind: &mut OutboundKind, value: Option<String>
 /// overrideTLSOption (supported subset): internal detours are prefixed
 /// with `<provider>/`, external detours are cleared, override detour
 /// only fills an empty one.
+/// Mutable domain_resolver slot of a dialer outbound, if it has
+/// one (groups/block/pass/bridge do not).
+pub fn outbound_domain_resolver_mut(
+    kind: &mut OutboundKind,
+) -> Option<&mut Option<DomainResolver>> {
+    match kind {
+        OutboundKind::Direct {
+            domain_resolver, ..
+        }
+        | OutboundKind::Socks {
+            domain_resolver, ..
+        }
+        | OutboundKind::Shadowsocks {
+            domain_resolver, ..
+        }
+        | OutboundKind::Vless {
+            domain_resolver, ..
+        }
+        | OutboundKind::Vmess {
+            domain_resolver, ..
+        }
+        | OutboundKind::Trojan {
+            domain_resolver, ..
+        }
+        | OutboundKind::AnyTls {
+            domain_resolver, ..
+        }
+        | OutboundKind::ShadowTls {
+            domain_resolver, ..
+        }
+        | OutboundKind::Hysteria2 {
+            domain_resolver, ..
+        }
+        | OutboundKind::Tuic {
+            domain_resolver, ..
+        }
+        | OutboundKind::Ssh {
+            domain_resolver, ..
+        }
+        | OutboundKind::Http {
+            domain_resolver, ..
+        }
+        | OutboundKind::Naive {
+            domain_resolver, ..
+        }
+        | OutboundKind::Snell {
+            domain_resolver, ..
+        }
+        | OutboundKind::Hysteria {
+            domain_resolver, ..
+        }
+        | OutboundKind::Cns {
+            domain_resolver, ..
+        }
+        | OutboundKind::Tor {
+            domain_resolver, ..
+        } => Some(domain_resolver),
+        _ => None,
+    }
+}
+
 pub fn apply_provider_overrides(
     outbound: &mut Outbound,
     provider_tag: &str,
     node_tags: &[String],
     overrides: &ProviderOverrides,
 ) {
+    // override_dialer socket fields: pointer semantics, only
+    // keys present in the override object replace node values.
+    {
+        let o = &overrides.dialer_options;
+        let d = &mut outbound.dialer;
+        for key in &overrides.dialer_keys {
+            match key.as_str() {
+                "bind_interface" => d.bind_interface = o.bind_interface.clone(),
+                "inet4_bind_address" => d.inet4_bind_address = o.inet4_bind_address,
+                "inet6_bind_address" => d.inet6_bind_address = o.inet6_bind_address,
+                "bind_address_no_port" => d.bind_address_no_port = o.bind_address_no_port,
+                "protect_path" => d.protect_path = o.protect_path.clone(),
+                "routing_mark" => d.routing_mark = o.routing_mark,
+                "reuse_addr" => d.reuse_addr = o.reuse_addr,
+                "netns" => d.netns_tag = o.netns_tag.clone(),
+                "connect_timeout" => d.connect_timeout = o.connect_timeout,
+                "tcp_fast_open" => d.tcp_fast_open = o.tcp_fast_open,
+                "tcp_multi_path" => d.tcp_multi_path = o.tcp_multi_path,
+                "disable_tcp_keep_alive" => d.disable_tcp_keep_alive = o.disable_tcp_keep_alive,
+                "tcp_keep_alive" => d.tcp_keep_alive = o.tcp_keep_alive,
+                "tcp_keep_alive_interval" => d.tcp_keep_alive_interval = o.tcp_keep_alive_interval,
+                "tcp_keep_alive_count" => d.tcp_keep_alive_count = o.tcp_keep_alive_count,
+                "udp_gso" => d.udp_gso = o.udp_gso,
+                "udp_fragment" => d.udp_fragment = o.udp_fragment,
+                "network_strategy" => d.network_strategy = o.network_strategy.clone(),
+                "network_type" => d.network_type = o.network_type.clone(),
+                "fallback_network_type" => {
+                    d.fallback_network_type = o.fallback_network_type.clone()
+                }
+                "fallback_delay" => d.fallback_delay = o.fallback_delay,
+                _ => {}
+            }
+        }
+    }
     if let Some(detour) = outbound_detour(&outbound.kind).map(str::to_string) {
         if node_tags.contains(&detour) {
             set_outbound_detour(&mut outbound.kind, Some(format!("{provider_tag}/{detour}")));
@@ -632,6 +733,29 @@ pub fn apply_provider_overrides(
                 domain_resolver, ..
             } => *domain_resolver = Some(resolver.clone()),
             _ => {}
+        }
+    }
+    if overrides.dialer_domain_resolver.is_none() {
+        if let Some(strategy) = &overrides.dialer_domain_strategy {
+            // override_dialer.domain_strategy overrides each
+            // node's resolution family (creating a strategy-only
+            // resolver when the node has none).
+            if let Some(slot) = outbound_domain_resolver_mut(&mut outbound.kind) {
+                match slot {
+                    Some(resolver) => resolver.strategy = Some(strategy.clone()),
+                    None => {
+                        *slot = Some(DomainResolver {
+                            server: None,
+                            strategy: Some(strategy.clone()),
+                            disable_cache: false,
+                            rewrite_ttl: None,
+                            timeout: None,
+                            disable_optimistic_cache: false,
+                            client_subnet: None,
+                        });
+                    }
+                }
+            }
         }
     }
     // provider/parser/parser.go overrideOutbounds applies
@@ -2147,6 +2271,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     multiplex: None,
                 },
                 network: Vec::new(),
+                dialer: Default::default(),
             })
         }
         "trojan" => {
@@ -2164,6 +2289,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     multiplex: None,
                 },
                 network: Vec::new(),
+                dialer: Default::default(),
             })
         }
         "vless" => {
@@ -2190,6 +2316,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     multiplex: None,
                 },
                 network: Vec::new(),
+                dialer: Default::default(),
             })
         }
         "vmess" => {
@@ -2255,6 +2382,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     multiplex: None,
                 },
                 network: Vec::new(),
+                dialer: Default::default(),
             })
         }
         "hysteria2" | "hy2" => {
@@ -2285,6 +2413,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     domain_resolver: None,
                 },
                 network: Vec::new(),
+                dialer: Default::default(),
             })
         }
         "tuic" => {
@@ -2336,6 +2465,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     domain_resolver: None,
                 },
                 network: Vec::new(),
+                dialer: Default::default(),
             })
         }
         "anytls" => {
@@ -2362,6 +2492,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     domain_resolver: None,
                 },
                 network: Vec::new(),
+                dialer: Default::default(),
             })
         }
 
@@ -2425,6 +2556,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     domain_resolver: None,
                 },
                 network: Vec::new(),
+                dialer: Default::default(),
             })
         }
         // SBR experimental/libbox/ui_nodes_scheme.go
@@ -2486,6 +2618,7 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     domain_resolver: None,
                 },
                 network: Vec::new(),
+                dialer: Default::default(),
             })
         }
         other => Err(invalid(format!("unsupported scheme: {other}"))),

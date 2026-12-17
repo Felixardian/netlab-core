@@ -97,11 +97,17 @@ pub struct RemoteDns {
     pub domain_resolver: Option<DomainResolver>,
     pub tls_server_name: Option<String>,
     pub tls_insecure: bool,
+    pub dialer: common::DialerOptions,
 }
 
 #[derive(Debug, Clone)]
 pub struct DomainResolver {
-    pub server: String,
+    /// DNS server tag; `None` when only a strategy was given
+    /// (legacy dialer `domain_strategy`, option/outbound.go:
+    /// deprecated, migrated to domain resolver) — resolution then
+    /// uses `route.default_domain_resolver`'s server, else the
+    /// DNS final/rules.
+    pub server: Option<String>,
     pub strategy: Option<String>,
     pub disable_cache: bool,
     pub rewrite_ttl: Option<u32>,
@@ -175,7 +181,7 @@ pub(crate) fn parse_domain_resolver(v: &Value) -> Result<DomainResolver, ConfigE
     // option/outbound.go DomainResolveOptions: string or object form.
     if let Some(s) = v.as_str() {
         return Ok(DomainResolver {
-            server: s.to_string(),
+            server: (!s.is_empty()).then(|| s.to_string()),
             strategy: None,
             disable_cache: false,
             rewrite_ttl: None,
@@ -206,7 +212,11 @@ pub(crate) fn parse_domain_resolver(v: &Value) -> Result<DomainResolver, ConfigE
         }
     }
     Ok(DomainResolver {
-        server: get_str(obj, "server").ok_or_else(|| invalid("domain_resolver missing server"))?,
+        server: Some(
+            get_str(obj, "server")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid("empty domain_resolver.server"))?,
+        ),
         strategy: check_strategy(get_str(obj, "strategy"))?,
         disable_cache: get_bool(obj, "disable_cache"),
         rewrite_ttl: obj
@@ -220,19 +230,65 @@ pub(crate) fn parse_domain_resolver(v: &Value) -> Result<DomainResolver, ConfigE
 }
 
 pub(crate) fn check_strategy(s: Option<String>) -> Result<Option<String>, ConfigError> {
-    // option/types.go DomainStrategy names.
+    // option/types.go DomainStrategy names; "" and "as_is" are
+    // DomainStrategyAsIS (no preference).
     match s.as_deref() {
-        None | Some("" | "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only") => Ok(s),
+        None | Some("" | "as_is") => Ok(None),
+        Some("prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only") => Ok(s),
         Some(other) => Err(invalid(format!("unknown domain strategy: {other}"))),
     }
+}
+
+/// Legacy dialer `domain_strategy` (option/outbound.go
+/// AbstractDialerOptions, deprecated in 1.12: migrated to domain
+/// resolver). Validated against the DomainStrategy enum even when
+/// a domain_resolver is present.
+pub(crate) fn legacy_domain_strategy(
+    obj: &Map<String, Value>,
+) -> Result<Option<String>, ConfigError> {
+    check_strategy(get_str(obj, "domain_strategy"))
 }
 
 pub(crate) fn opt_resolver(
     obj: &Map<String, Value>,
 ) -> Result<Option<DomainResolver>, ConfigError> {
-    match obj.get("domain_resolver") {
-        Some(v) => Ok(Some(parse_domain_resolver(v)?)),
-        None => Ok(None),
+    // option/outbound.go: `domain_strategy` is the deprecated
+    // predecessor of `domain_resolver.strategy`. Migration: the
+    // strategy fills a resolver without one (server stays unset,
+    // so the default resolver / DNS final still picks the
+    // server); an explicit domain_resolver.strategy wins over
+    // the legacy field.
+    let legacy = legacy_domain_strategy(obj)?;
+    let mut resolver = match obj.get("domain_resolver") {
+        Some(v) => Some(parse_domain_resolver(v)?),
+        None => None,
+    };
+    if let Some(strategy) = legacy {
+        match &mut resolver {
+            Some(resolver) => {
+                if resolver.strategy.is_none() {
+                    resolver.strategy = Some(strategy);
+                }
+            }
+            None => {
+                resolver = Some(DomainResolver {
+                    server: None,
+                    strategy: Some(strategy),
+                    disable_cache: false,
+                    rewrite_ttl: None,
+                    timeout: None,
+                    disable_optimistic_cache: false,
+                    client_subnet: None,
+                });
+            }
+        }
+    }
+    Ok(resolver)
+}
+
+impl DomainResolver {
+    pub fn server_tag(&self) -> Option<&str> {
+        self.server.as_deref().filter(|s| !s.is_empty())
     }
 }
 
@@ -355,6 +411,7 @@ pub(crate) fn parse_remote_dns(
         tls_server_name = get_str(tls, "server_name");
         tls_insecure = get_bool(tls, "insecure");
     }
+    collect_unimpl(obj, what, &[])?;
     Ok(RemoteDns {
         server: get_str(obj, "server").ok_or_else(|| invalid(format!("{what} missing server")))?,
         server_port: get_u16(obj, "server_port"),
@@ -362,6 +419,7 @@ pub(crate) fn parse_remote_dns(
         domain_resolver: opt_resolver(obj)?,
         tls_server_name,
         tls_insecure,
+        dialer: parse_dialer_options(obj, what)?,
     })
 }
 
@@ -369,15 +427,20 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
     let obj = obj_of(v, "dns server")?;
     let ty = get_str(obj, "type").unwrap_or_default();
     let tag = tag_of(obj, index);
-    let remote_keys = [
+    // Remote DNS servers embed DialerOptions (option/dns.go);
+    // detour/domain_resolver/domain_strategy are honored, the
+    // rest error explicitly when set (collect_unimpl).
+    let mut remote_keys = vec![
         "type",
         "tag",
         "server",
         "server_port",
         "detour",
         "domain_resolver",
+        "domain_strategy",
         "tls",
     ];
+    remote_keys.extend(DIALER_UNIMPL);
     let kind = match ty.as_str() {
         "" | "legacy" => {
             return Err(invalid(
@@ -501,7 +564,14 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
                 ],
                 "local dns server",
             )?;
-            collect_unimpl(obj, "local dns server", &[])?;
+            // Local server has no server address to resolve, so a
+            // legacy domain_strategy cannot be honored here.
+            let local_extra: &[&str] = if legacy_domain_strategy(obj)?.is_some() {
+                &["domain_strategy"]
+            } else {
+                &[]
+            };
+            collect_unimpl(obj, "local dns server", local_extra)?;
             DnsServerKind::Local {
                 detour: get_str(obj, "detour"),
                 prefer_go: get_bool(obj, "prefer_go"),

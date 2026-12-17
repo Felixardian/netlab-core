@@ -28,14 +28,14 @@
 //!   periodic re-save; buffer_size is rejected as unimplemented).
 //! - store_rdrc is honored as store_dns (upstream deprecated it
 //!   in favor of store_dns); rdrc_timeout is not applied.
-//! - Clash API: no websocket upgrade for /traffic and /logs
-//!   (plain HTTP streaming, same JSON lines; /traffic emits an
-//!   immediate first sample, /logs replays the ring buffer);
-//!   /providers/*, /script, /profile, /cache, /dns and Meta API
-//!   extensions are not ported and return 404; rule payloads are
+//! - Clash API: websocket upgrade for /traffic, /logs,
+//!   /connections and /memory (panels connect over ws with
+//!   ?token= auth), plain HTTP streaming otherwise; /providers
+//!   and /group subsets for panels; /script, /profile, /cache,
+//!   /dns extensions are not ported and return 404; rule payloads are
 //!   a compact condition summary, not upstream rule String();
 //!   connection objects carry the fields we track (no process
-//!   info); UDP sessions are not connection-tracked.
+//!   info); UDP sessions are connection-tracked like TCP.
 //! - External UI download is not ported: a download URL with a
 //!   missing UI directory is a startup error; an existing
 //!   directory is served statically at /ui/ without auth
@@ -343,6 +343,60 @@ impl Drop for CountingStream {
     }
 }
 
+/// Counting wrapper for UDP packet connections: upload =
+/// payload sent to the outbound, download = payload received
+/// (trafficcontrol tracker for packet connections).
+struct CountingPacket {
+    inner: adapter::PacketConn,
+    upload: Arc<AtomicU64>,
+    download: Arc<AtomicU64>,
+    total_up: Arc<AtomicU64>,
+    total_down: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
+    on_drop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Drop for CountingPacket {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.lock().unwrap().take() {
+            on_drop();
+        }
+    }
+}
+
+impl adapter::PacketConnection for CountingPacket {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a common::UdpAddr,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(msg("connection closed via clash_api"));
+            }
+            self.inner.send_to(payload, dst).await?;
+            let n = payload.len() as u64;
+            self.upload.fetch_add(n, Ordering::Relaxed);
+            self.total_up.fetch_add(n, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+    fn recv_from<'a>(
+        &'a self,
+    ) -> adapter::BoxFuture<'a, Result<(common::UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move {
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(msg("connection closed via clash_api"));
+            }
+            let (source, payload) = self.inner.recv_from().await?;
+            let n = payload.len() as u64;
+            self.download.fetch_add(n, Ordering::Relaxed);
+            self.total_down.fetch_add(n, Ordering::Relaxed);
+            Ok((source, payload))
+        })
+    }
+}
+
 impl Engine {
     pub fn logger(&self) -> &Arc<Logger> {
         &self.logger
@@ -423,9 +477,10 @@ impl Engine {
                 provider.provider_type, provider.tag
             ));
         }
-        for client in &options.http_clients {
-            bad.push(format!("http_client[{}] unimplemented", client.tag));
-        }
+        // http_clients are usable for provider/rule-set
+        // downloads; unusable fields error at use listing them
+        // (resolve_http_client), and an unused client never
+        // blocks startup (upstream lazy manager).
         for ns in &options.network_namespaces {
             bad.push(format!(
                 "network_namespace {}[{}] unimplemented",
@@ -446,12 +501,6 @@ impl Engine {
             }
             if options.ntp.detour.is_some() {
                 bad.push("ntp.detour unimplemented (direct UDP only)".into());
-            }
-            if !options.ntp.unimplemented_dialer.is_empty() {
-                bad.push(format!(
-                    "ntp dialer fields unimplemented: {}",
-                    options.ntp.unimplemented_dialer.join(", ")
-                ));
             }
             if options.ntp.server.is_none() {
                 bad.push("ntp.server is required when ntp.enabled".into());
@@ -686,6 +735,58 @@ impl Engine {
         })
     }
 
+    /// Wrap a routed UDP packet connection with traffic
+    /// counting + connection tracking (status/connections
+    /// totals include UDP, like upstream trafficcontrol).
+    pub(crate) fn track_packet_connection(
+        self: &Arc<Self>,
+        conn: adapter::PacketConn,
+        target: &Target,
+        leaf: &str,
+    ) -> adapter::PacketConn {
+        let id = format!(
+            "{:016x}",
+            self.connection_seq.fetch_add(1, Ordering::Relaxed) + 1
+        );
+        let info = Arc::new(ConnectionInfo {
+            id: id.clone(),
+            inbound: target.inbound.clone(),
+            network: "udp".into(),
+            host: target.host.clone(),
+            destination_port: target.port,
+            source: target
+                .meta
+                .source_ip
+                .map(|ip| match target.meta.source_port {
+                    Some(port) => format!("{ip}:{port}"),
+                    None => ip.to_string(),
+                }),
+            outbound: leaf.to_string(),
+            start_unix: unix_now(),
+            upload: Arc::new(AtomicU64::new(0)),
+            download: Arc::new(AtomicU64::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        self.connections
+            .lock()
+            .unwrap()
+            .insert(id.clone(), info.clone());
+        let weak = Arc::downgrade(self);
+        Arc::new(CountingPacket {
+            inner: conn,
+            upload: info.upload.clone(),
+            download: info.download.clone(),
+            total_up: self.traffic_up.clone(),
+            total_down: self.traffic_down.clone(),
+            closed: info.closed.clone(),
+            on_drop: Mutex::new(Some(Box::new(move || {
+                if let Some(engine) = weak.upgrade() {
+                    engine.connections.lock().unwrap().remove(&id);
+                }
+            }))),
+        })
+    }
+
     fn start_ntp(self: &Arc<Self>) {
         let interval = self
             .options
@@ -742,16 +843,19 @@ impl Engine {
             .resolve_domain(
                 server,
                 self.options.ntp.domain_resolver.as_deref(),
-                None,
+                self.options.ntp.domain_strategy.as_deref(),
                 "",
                 true,
             )
             .await?;
         let ip = *ips.first().ok_or_else(|| msg("ntp: no server address"))?;
-        let socket = common::bind_udp(
-            if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }
-                .parse()
-                .unwrap(),
+        let socket = common::with_dialer_options(
+            self.options.ntp.dialer.clone(),
+            common::bind_udp(
+                if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }
+                    .parse()
+                    .unwrap(),
+            ),
         )
         .await?;
         socket.connect((ip, port)).await?;
@@ -940,7 +1044,56 @@ fn status_text(status: u16) -> &'static str {
     }
 }
 
+fn websocket_accept_key(key: &str) -> String {
+    use sha1::Digest as _;
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(key.trim().as_bytes());
+    hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    crate::service_runtime::base64_encode(&hasher.finalize())
+}
+
+fn websocket_frame(payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x81u8];
+    match payload.len() {
+        len if len < 126 => frame.push(len as u8),
+        len if len <= 0xffff => {
+            frame.push(126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        len => {
+            frame.push(127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+    }
+    frame.extend_from_slice(payload);
+    frame
+}
+
 impl Engine {
+    async fn websocket_upgrade(
+        &self,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        request: &Request,
+    ) -> bool {
+        let is_upgrade = request
+            .headers
+            .get("upgrade")
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        if !is_upgrade {
+            return false;
+        }
+        let Some(key) = request.headers.get("sec-websocket-key") else {
+            return false;
+        };
+        let head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{}\r\n",
+            websocket_accept_key(key),
+            self.cors_headers(api)
+        );
+        stream.write_all(head.as_bytes()).await.is_ok() && stream.flush().await.is_ok()
+    }
+
     async fn start_clash_api(self: &Arc<Self>) -> Result<(), CoreError> {
         let api = self
             .options
@@ -1145,7 +1298,8 @@ impl Engine {
                         "mode-list": self.mode_list,
                         "log-level": level.name(),
                         "ipv6": false,
-                        "tun": null,
+                        "authentication": [],
+                        "tun": {"enable": self.options.inbounds.iter().any(|i| matches!(i.kind, option::InboundKind::Tun(_)))},
                     }),
                 )
                 .await;
@@ -1179,8 +1333,53 @@ impl Engine {
                 self.respond_json(&mut stream, api, 200, value).await;
             }
             ("GET", "/connections") => {
-                let value = self.connections_json();
+                if self.websocket_upgrade(&mut stream, api, &request).await {
+                    loop {
+                        let frame = websocket_frame(
+                            serde_json::to_string(&self.connections_json())
+                                .unwrap_or_default()
+                                .as_bytes(),
+                        );
+                        if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                } else {
+                    let value = self.connections_json();
+                    self.respond_json(&mut stream, api, 200, value).await;
+                }
+            }
+            ("GET", "/memory") => {
+                if self.websocket_upgrade(&mut stream, api, &request).await {
+                    loop {
+                        let frame = websocket_frame(br#"{"inuse":0,"oslimit":0}"#);
+                        if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                } else {
+                    self.respond_json(&mut stream, api, 200, json!({"inuse": 0, "oslimit": 0}))
+                        .await;
+                }
+            }
+            ("GET", "/providers/proxies") => {
+                let value = self.providers_json();
                 self.respond_json(&mut stream, api, 200, value).await;
+            }
+            ("GET", "/group") => {
+                let groups: Vec<Value> = self
+                    .options
+                    .outbounds
+                    .iter()
+                    .filter(|o| !self.group_members(&o.tag).is_empty())
+                    .filter_map(|o| self.proxy_info_json(&o.tag))
+                    .collect();
+                self.respond_json(&mut stream, api, 200, json!({"groups": groups}))
+                    .await;
             }
             ("DELETE", "/connections") => {
                 for info in self.connections.lock().unwrap().values() {
@@ -1190,13 +1389,28 @@ impl Engine {
                     .await;
             }
             ("GET", "/traffic") => {
-                self.stream_traffic(&mut stream, api).await;
+                self.stream_traffic(&mut stream, api, &request).await;
             }
             ("GET", "/logs") => {
                 self.stream_logs(&mut stream, api, &request).await;
             }
             _ => {
-                if let Some(rest) = path.strip_prefix("/proxies/") {
+                if let Some(rest) = path.strip_prefix("/providers/proxies/") {
+                    self.handle_provider(&mut stream, api, &request, rest).await;
+                } else if let Some(rest) = path.strip_prefix("/group/") {
+                    // /group/{name} and /group/{name}/delay (panels).
+                    let name = rest.split('/').next().unwrap_or_default();
+                    if self.outbound_type_name(name).is_none() {
+                        self.respond_error(&mut stream, api, 404, "Resource not found")
+                            .await;
+                    } else if rest.ends_with("/delay") {
+                        self.handle_proxy(&mut stream, api, &request, &format!("{name}/delay"))
+                            .await;
+                    } else {
+                        let info = self.proxy_info_json(name).unwrap_or(Value::Null);
+                        self.respond_json(&mut stream, api, 200, info).await;
+                    }
+                } else if let Some(rest) = path.strip_prefix("/proxies/") {
                     self.handle_proxy(&mut stream, api, &request, rest).await;
                 } else if let Some(id) = path.strip_prefix("/connections/") {
                     if request.method == "DELETE" {
@@ -1268,6 +1482,8 @@ impl Engine {
             "name": tag,
             "udp": self.member_supports_network(tag, "udp"),
             "history": [],
+            "alive": true,
+            "extra": {},
         });
         let members = self.group_members(tag);
         if !members.is_empty() {
@@ -1332,6 +1548,8 @@ impl Engine {
                 "name": "GLOBAL",
                 "udp": true,
                 "history": [],
+                "alive": true,
+                "extra": {},
                 "all": global_all,
                 "now": default_tag,
             }),
@@ -1452,7 +1670,7 @@ impl Engine {
                     option::RuleAction::Reject { .. } => "reject".into(),
                     option::RuleAction::HijackDns => "hijack-dns".into(),
                 };
-                json!({"type": type_name, "payload": payload, "proxy": proxy})
+                json!({"type": type_name, "payload": payload, "proxy": proxy, "size": -1})
             })
             .collect();
         json!({"rules": rules})
@@ -1472,14 +1690,26 @@ impl Engine {
                     "metadata": {
                         "network": info.network,
                         "type": info.inbound,
-                        "sourceIP": info.source.clone().unwrap_or_default(),
+                        "sourceIP": info.source.as_deref().and_then(|s| s.rsplit_once(':').map(|(ip, _)| ip.to_string())).unwrap_or_default(),
+                        "sourcePort": info.source.as_deref().and_then(|s| s.rsplit_once(':').map(|(_, port)| port.to_string())).unwrap_or_default(),
                         "destinationIP": if info.host.parse::<std::net::IpAddr>().is_ok() { info.host.clone() } else { String::new() },
                         "destinationPort": info.destination_port.to_string(),
+                        "inboundIP": "",
+                        "inboundPort": "",
+                        "inboundName": info.inbound,
+                        "inboundUser": "",
                         "host": info.host,
+                        "dnsMode": "normal",
+                        "uid": 0,
+                        "process": "",
+                        "processPath": "",
+                        "remoteDestination": "",
+                        "dscp": 0,
+                        "sniffHost": "",
                     },
                     "upload": info.upload.load(Ordering::Relaxed),
                     "download": info.download.load(Ordering::Relaxed),
-                    "start": info.start_unix,
+                    "start": jiff::Timestamp::from_second(info.start_unix as i64).map(|t| t.to_string()).unwrap_or_default(),
                     "chains": [info.outbound],
                     "rule": "",
                     "rulePayload": "",
@@ -1494,28 +1724,111 @@ impl Engine {
         })
     }
 
-    async fn stream_traffic(&self, stream: &mut TcpStream, api: &option::ClashApiOptions) {
-        // server.go traffic(): one {"up":n,"down":n} line per
-        // second with per-second deltas. Deviation: first sample
-        // is immediate and there is no websocket upgrade.
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{}\r\n",
-            self.cors_headers(api)
-        );
-        if stream.write_all(head.as_bytes()).await.is_err() {
+    fn providers_json(&self) -> Value {
+        // providers.go getProviders shape (panel subset).
+        let mut providers = Map::new();
+        for provider in &self.options.providers {
+            let (vehicle, updated_at) = match &provider.kind {
+                option::ProviderKind::Remote { .. } => ("HTTP", 0u64),
+                option::ProviderKind::Local { .. } => ("File", 0),
+                option::ProviderKind::Inline { .. } => ("Compatible", 0),
+            };
+            let members = self.group_members(&provider.tag);
+            let proxies: Vec<Value> = members
+                .iter()
+                .filter_map(|tag| self.proxy_info_json(tag))
+                .collect();
+            providers.insert(
+                provider.tag.clone(),
+                json!({
+                    "name": provider.tag,
+                    "type": "Proxy",
+                    "vehicleType": vehicle,
+                    "updatedAt": jiff::Timestamp::from_second(updated_at as i64).map(|t| t.to_string()).unwrap_or_default(),
+                    "proxies": proxies,
+                    "testUrl": "",
+                    "expectedStatus": "",
+                }),
+            );
+        }
+        json!({"providers": providers})
+    }
+
+    async fn handle_provider(
+        self: &Arc<Self>,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        request: &Request,
+        rest: &str,
+    ) {
+        let (name, sub) = match rest.split_once('/') {
+            Some((name, sub)) => (name, Some(sub)),
+            None => (rest, None),
+        };
+        let exists = self.options.providers.iter().any(|p| p.tag == name);
+        if !exists {
+            self.respond_error(stream, api, 404, "Resource not found")
+                .await;
             return;
+        }
+        match (request.method.as_str(), sub) {
+            ("GET", None) => {
+                let value = self
+                    .providers_json()
+                    .get("providers")
+                    .and_then(|p| p.get(name))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                self.respond_json(stream, api, 200, value).await;
+            }
+            ("PUT", None) => match self.refresh_provider(name).await {
+                Ok(()) => self.respond(stream, api, 204, "text/plain", b"", "").await,
+                Err(e) => self.respond_error(stream, api, 503, &e.to_string()).await,
+            },
+            ("GET", Some("healthcheck")) => {
+                self.respond(stream, api, 204, "text/plain", b"", "").await;
+            }
+            _ => {
+                self.respond_error(stream, api, 404, "Resource not found")
+                    .await;
+            }
+        }
+    }
+
+    async fn stream_traffic(
+        &self,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        request: &Request,
+    ) {
+        // server.go traffic(): one {"up":n,"down":n} per second
+        // with per-second deltas, websocket when upgraded.
+        let websocket = self.websocket_upgrade(stream, api, request).await;
+        if !websocket {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{}\r\n",
+                self.cors_headers(api)
+            );
+            if stream.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
         }
         let (mut last_up, mut last_down) = self.traffic_totals();
         loop {
             let (up, down) = self.traffic_totals();
             let line = format!(
-                "{{\"up\":{},\"down\":{}}}\n",
+                "{{\"up\":{},\"down\":{}}}",
                 up.saturating_sub(last_up),
                 down.saturating_sub(last_down)
             );
             last_up = up;
             last_down = down;
-            if stream.write_all(line.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+            let payload = if websocket {
+                websocket_frame(line.as_bytes())
+            } else {
+                format!("{line}\n").into_bytes()
+            };
+            if stream.write_all(&payload).await.is_err() || stream.flush().await.is_err() {
                 return;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1539,12 +1852,15 @@ impl Engine {
             self.respond_error(stream, api, 400, "Body invalid").await;
             return;
         };
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{}\r\n",
-            self.cors_headers(api)
-        );
-        if stream.write_all(head.as_bytes()).await.is_err() {
-            return;
+        let websocket = self.websocket_upgrade(stream, api, request).await;
+        if !websocket {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n{}\r\n",
+                self.cors_headers(api)
+            );
+            if stream.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
         }
         // Deviation: replay the ring buffer, then follow.
         let mut sent = 0usize;
@@ -1554,11 +1870,14 @@ impl Engine {
                 sent = 0;
             }
             for entry in &entries[sent..] {
-                let line = format!(
-                    "{}\n",
-                    json!({"type": entry.level.name(), "payload": entry.message})
-                );
-                if stream.write_all(line.as_bytes()).await.is_err() {
+                let line =
+                    json!({"type": entry.level.name(), "payload": entry.message}).to_string();
+                let payload = if websocket {
+                    websocket_frame(line.as_bytes())
+                } else {
+                    format!("{line}\n").into_bytes()
+                };
+                if stream.write_all(&payload).await.is_err() {
                     return;
                 }
             }

@@ -19,6 +19,11 @@
 //!         typeId: Int, title: String, body: String,
 //!         openUrl: String): Boolean
 //!     fun clearDnsCache()
+//!     // LocalDNSTransport (libbox): null raw = unavailable;
+//!     // lookup returns newline-separated addresses.
+//!     fun localDnsRaw(): Boolean?
+//!     fun localDnsExchange(query: ByteArray): ByteArray?
+//!     fun localDnsLookup(network: String, domain: String): String?
 //!     fun onLog(level: Int, message: String)
 //!     fun onClashMode(mode: String)
 //!     fun onSelect(group: String, member: String)
@@ -140,10 +145,39 @@ fn registry() -> &'static StdMutex<HashMap<i64, usize>> {
 
 impl JniCallbacks {
     fn with_env<R>(&self, body: impl FnOnce(&mut JNIEnv, &JObject) -> Option<R>) -> Option<R> {
-        let mut env = self.vm.attach_current_thread().ok()?;
+        let mut env = match self.vm.attach_current_thread() {
+            Ok(env) => env,
+            Err(error) => {
+                eprintln!("sing-box jni: attach_current_thread failed: {error}");
+                return None;
+            }
+        };
         let result = body(&mut env, self.object.as_obj());
         if env.exception_check().unwrap_or(false) {
+            // Never silently clear: log the exception (class +
+            // message via Throwable.toString) and report failure
+            // to the caller as None.
+            let description = env
+                .exception_occurred()
+                .ok()
+                .and_then(|throwable| {
+                    let _ = env.exception_clear();
+                    env.call_method(&throwable, "toString", "()Ljava/lang/String;", &[])
+                        .ok()
+                        .and_then(|value| value.l().ok())
+                        .and_then(|object| {
+                            if object.is_null() {
+                                None
+                            } else {
+                                env.get_string(&JString::from(object))
+                                    .ok()
+                                    .map(|text| String::from(text))
+                            }
+                        })
+                })
+                .unwrap_or_else(|| "unknown Java exception".to_string());
             let _ = env.exception_clear();
+            eprintln!("sing-box jni: platform callback threw: {description}");
             return None;
         }
         result
@@ -450,6 +484,106 @@ unsafe extern "C" fn jni_on_select(
     }
 }
 
+unsafe extern "C" fn jni_local_dns_raw(user_data: *mut c_void) -> i32 {
+    let Some(cb) = callbacks_from(user_data) else {
+        return -1;
+    };
+    let raw = cb.with_env(|env, obj| {
+        let value = env
+            .call_method(obj, "localDnsRaw", "()Ljava/lang/Boolean;", &[])
+            .ok()?;
+        let object = value.l().ok()?;
+        if object.is_null() {
+            return Some(-1);
+        }
+        env.call_method(&object, "booleanValue", "()Z", &[])
+            .ok()
+            .and_then(|value| value.z().ok())
+            .map(|raw| if raw { 1 } else { 0 })
+    });
+    raw.unwrap_or(-1)
+}
+
+unsafe extern "C" fn jni_local_dns_exchange(
+    user_data: *mut c_void,
+    query: *const u8,
+    query_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    let Some(cb) = callbacks_from(user_data) else {
+        return 1;
+    };
+    if query.is_null() || out_len.is_null() {
+        return 1;
+    }
+    // SAFETY: caller buffer contract.
+    let query = unsafe { std::slice::from_raw_parts(query, query_len) }.to_vec();
+    let response = cb.with_env(|env, obj| {
+        let array = env.byte_array_from_slice(&query).ok()?;
+        let value = env
+            .call_method(obj, "localDnsExchange", "([B)[B", &[JValue::Object(&array)])
+            .ok()?;
+        let object = value.l().ok()?;
+        if object.is_null() {
+            return None;
+        }
+        env.convert_byte_array(&::jni::objects::JByteArray::from(object))
+            .ok()
+    });
+    let Some(response) = response else {
+        return 1;
+    };
+    // SAFETY: caller out pointer.
+    unsafe { *out_len = response.len() };
+    if response.len() > out_cap {
+        return 2;
+    }
+    if out_buf.is_null() {
+        return 1;
+    }
+    // SAFETY: caller buffer of out_cap bytes.
+    unsafe { std::ptr::copy_nonoverlapping(response.as_ptr(), out_buf, response.len()) };
+    0
+}
+
+unsafe extern "C" fn jni_local_dns_lookup(
+    user_data: *mut c_void,
+    network: *const c_char,
+    domain: *const c_char,
+    buf: *mut c_char,
+    cap: i32,
+) -> i32 {
+    let Some(cb) = callbacks_from(user_data) else {
+        return -1;
+    };
+    let network = cstr(network);
+    let domain = cstr(domain);
+    let text = cb.with_env(|env, obj| {
+        let network = env.new_string(&network).ok()?;
+        let domain = env.new_string(&domain).ok()?;
+        let value = env
+            .call_method(
+                obj,
+                "localDnsLookup",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&network), JValue::Object(&domain)],
+            )
+            .ok()?;
+        let object = value.l().ok()?;
+        if object.is_null() {
+            return None;
+        }
+        let text: String = env.get_string(&JString::from(object)).ok()?.into();
+        Some(text)
+    });
+    match text {
+        Some(text) => write_buffer(&text, buf, cap),
+        None => -1,
+    }
+}
+
 fn throw(env: &mut JNIEnv, message: &str) {
     let _ = env.throw_new("java/lang/IllegalStateException", message);
 }
@@ -584,6 +718,9 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeCreate(
             on_log: Some(jni_on_log),
             on_clash_mode: Some(jni_on_clash_mode),
             on_select: Some(jni_on_select),
+            local_dns_raw: Some(jni_local_dns_raw),
+            local_dns_exchange: Some(jni_local_dns_exchange),
+            local_dns_lookup: Some(jni_local_dns_lookup),
         };
         (platform, state as usize)
     };

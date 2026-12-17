@@ -41,9 +41,9 @@
 use crate::Engine;
 use common::{msg, split_host_port, CoreError, Target};
 use option::{
-    apply_provider_overrides, parse_duration, parse_signed_duration, parse_subscription_detailed,
-    rewrite_inline_detour, GroupProviders, HealthCheck, Outbound, OutboundKind, ProviderKind,
-    TlsOptions,
+    apply_provider_overrides, outbound_domain_resolver_mut, parse_duration, parse_signed_duration,
+    parse_subscription_detailed, rewrite_inline_detour, GroupProviders, HealthCheck, HttpClient,
+    HttpClientRef, Outbound, OutboundKind, ProviderKind, TlsOptions,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -272,6 +272,23 @@ impl Engine {
             .collect();
         for node in &mut nodes {
             apply_provider_overrides(node, provider_tag, &node_tags, overrides);
+            // Subscription nodes are parsed after option::parse,
+            // so fill a strategy-only resolver's server from
+            // route.default_domain_resolver here, matching the
+            // top-level fill in option::parse.
+            if let Some(default_server) = self
+                .options
+                .route
+                .default_domain_resolver
+                .as_ref()
+                .and_then(|r| r.server.as_deref())
+            {
+                if let Some(Some(resolver)) = outbound_domain_resolver_mut(&mut node.kind) {
+                    if resolver.server.is_none() {
+                        resolver.server = Some(default_server.to_string());
+                    }
+                }
+            }
         }
         self.apply_provider_nodes(provider_tag, nodes)
     }
@@ -528,6 +545,7 @@ impl Engine {
             include,
             overrides,
             download_detour,
+            http_client,
             ..
         }) = self.provider_kind(tag)
         else {
@@ -549,6 +567,7 @@ impl Engine {
                 include.as_deref(),
                 &overrides,
                 download_detour.as_deref(),
+                &http_client,
             )
             .await;
         self.providers_updating.lock().unwrap().remove(tag);
@@ -566,6 +585,7 @@ impl Engine {
         include: Option<&str>,
         overrides: &option::ProviderOverrides,
         download_detour: Option<&str>,
+        http_client: &Option<HttpClientRef>,
     ) -> Result<(), CoreError> {
         let etag = self
             .providers_state
@@ -574,9 +594,8 @@ impl Engine {
             .get(tag)
             .map(|s| s.etag.clone())
             .unwrap_or_default();
-        let response = self
-            .http_get(url, user_agent, &etag, download_detour)
-            .await?;
+        let client = self.resolve_http_client(http_client, download_detour)?;
+        let response = self.http_get(url, user_agent, &etag, &client).await?;
         if response.status == 304 {
             let mut states = self.providers_state.lock().unwrap();
             let state = states.entry(tag.to_string()).or_default();
@@ -627,14 +646,72 @@ impl Engine {
         Ok(())
     }
 
-    /// Minimal HTTP/1.1 GET with redirects (Go http.Client semantics:
-    /// follow up to 10), via download_detour when configured.
+    /// Resolve the HTTP client for a download (option/http.go
+    /// HTTPClientOptions + route.default_http_client): explicit
+    /// reference/inline wins, then legacy download_detour, then
+    /// the route default client, else an implicit direct client.
+    /// A missing tag never falls back (http_client_test.go
+    /// TestInvalidDefaultHTTPClientNeverFallsBack). Deviation:
+    /// the implicit client dials directly; upstream's implicit
+    /// default uses the default outbound (deprecated
+    /// OptionImplicitDefaultHTTPClient).
+    pub(crate) fn resolve_http_client(
+        &self,
+        reference: &Option<HttpClientRef>,
+        download_detour: Option<&str>,
+    ) -> Result<HttpClient, CoreError> {
+        let client = match reference {
+            Some(HttpClientRef::Tag(tag)) => self
+                .options
+                .http_clients
+                .iter()
+                .find(|c| &c.tag == tag)
+                .cloned()
+                .ok_or_else(|| msg(format!("http_client not found: {tag}")))?,
+            Some(HttpClientRef::Inline(client)) => (**client).clone(),
+            None => {
+                if let Some(detour) = download_detour {
+                    HttpClient {
+                        detour: Some(detour.to_string()),
+                        ..Default::default()
+                    }
+                } else if let Some(tag) = &self.options.route.default_http_client {
+                    self.options
+                        .http_clients
+                        .iter()
+                        .find(|c| &c.tag == tag)
+                        .cloned()
+                        .ok_or_else(|| msg(format!("http_client not found: {tag}")))?
+                } else {
+                    HttpClient::default()
+                }
+            }
+        };
+        let problems = client.unimplemented_problems();
+        if !problems.is_empty() {
+            return Err(msg(format!(
+                "http_client{}: unimplemented fields: {}",
+                if client.tag.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}]", client.tag)
+                },
+                problems.join(", ")
+            )));
+        }
+        Ok(client)
+    }
+
+    /// HTTP/1.1 GET with redirects (Go http.Client semantics:
+    /// follow up to 10) through the resolved http_client:
+    /// detour outbound, domain_resolver/domain_strategy for the
+    /// URL host, headers, and TLS options are honored.
     pub(crate) async fn http_get(
         self: &Arc<Self>,
         url: &str,
         user_agent: Option<&str>,
         etag: &str,
-        download_detour: Option<&str>,
+        client: &HttpClient,
     ) -> Result<HttpResponse, CoreError> {
         let mut current = url.to_string();
         for _ in 0..=10 {
@@ -650,6 +727,11 @@ impl Engine {
                 Some(i) => (&rest[..i], &rest[i..]),
                 None => (rest, "/"),
             };
+            // URL userinfo -> Basic auth (Go http.Client).
+            let (authority, basic_auth) = match authority.rsplit_once('@') {
+                Some((userinfo, host_port)) => (host_port, Some(userinfo.to_string())),
+                None => (authority, None),
+            };
             let (host, port) = split_host_port(authority, default_port);
             let target = Target {
                 host: host.clone(),
@@ -658,15 +740,30 @@ impl Engine {
                 inbound: String::new(),
                 meta: Default::default(),
             };
-            let mut stream: crate::BoxStream = if let Some(detour) = download_detour {
+            let mut stream: crate::BoxStream = if let Some(detour) = &client.detour {
                 let leaf = self.resolve_group(detour, 0)?;
                 self.dial_leaf(&leaf, &target, 0).await?
             } else {
-                let ips = self.resolve_domain(&host, None, None, "", true).await?;
+                let resolver = client.domain_resolver.as_ref();
+                let default_resolver = self.options.route.default_domain_resolver.as_ref();
+                let server = resolver
+                    .and_then(|r| r.server_tag())
+                    .or_else(|| default_resolver.and_then(|r| r.server_tag()));
+                let strategy = resolver
+                    .and_then(|r| r.strategy.as_deref())
+                    .or_else(|| default_resolver.and_then(|r| r.strategy.as_deref()));
+                let ips = self
+                    .resolve_domain(&host, server, strategy, "", true)
+                    .await?;
                 let mut last_err = msg("provider host did not resolve");
                 let mut connected = None;
                 for ip in ips {
-                    match common::connect_tcp(std::net::SocketAddr::new(ip, port)).await {
+                    match common::with_dialer_options(
+                        client.dialer.clone(),
+                        common::connect_tcp(std::net::SocketAddr::new(ip, port)),
+                    )
+                    .await
+                    {
                         Ok(s) => {
                             connected = Some(s);
                             break;
@@ -677,22 +774,62 @@ impl Engine {
                 Box::pin(connected.ok_or(last_err)?)
             };
             if scheme == "https" {
-                let tls = TlsOptions {
-                    enabled: true,
-                    alpn: vec!["http/1.1".into()],
-                    ..Default::default()
-                };
+                let mut tls =
+                    client
+                        .tls
+                        .clone()
+                        .filter(|t| t.enabled)
+                        .unwrap_or_else(|| TlsOptions {
+                            enabled: true,
+                            ..Default::default()
+                        });
+                if tls.alpn.is_empty() {
+                    tls.alpn = vec!["http/1.1".into()];
+                }
                 stream = transport::tls::tls_wrap(stream, &tls, &host).await?;
             }
-            let host_header = if port == default_port {
-                host.clone()
-            } else {
-                format!("{host}:{port}")
+            let header = |name: &str| {
+                client
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
             };
-            let mut request = format!(
-                "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-                user_agent.unwrap_or("sing-box")
-            );
+            let host_header = header("host").unwrap_or_else(|| {
+                if port == default_port {
+                    host.clone()
+                } else {
+                    format!("{host}:{port}")
+                }
+            });
+            let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host_header}\r\n");
+            // Client User-Agent wins over the provider user_agent
+            // (http_client_provider_test.go default mode).
+            let ua = header("user-agent")
+                .or_else(|| user_agent.map(str::to_string))
+                .unwrap_or_else(|| "sing-box".to_string());
+            request.push_str(&format!("User-Agent: {ua}\r\n"));
+            if header("accept-encoding").is_none() {
+                request.push_str("Accept-Encoding: gzip\r\n");
+            }
+            if let Some(userinfo) = &basic_auth {
+                if header("authorization").is_none() {
+                    request.push_str(&format!(
+                        "Authorization: Basic {}\r\n",
+                        base64_encode(userinfo.as_bytes())
+                    ));
+                }
+            }
+            for (name, value) in &client.headers {
+                if name.eq_ignore_ascii_case("host")
+                    || name.eq_ignore_ascii_case("user-agent")
+                    || name.eq_ignore_ascii_case("connection")
+                {
+                    continue;
+                }
+                request.push_str(&format!("{name}: {value}\r\n"));
+            }
+            request.push_str("Connection: close\r\n");
             if !etag.is_empty() {
                 request.push_str(&format!("If-None-Match: {etag}\r\n"));
             }
@@ -751,6 +888,7 @@ async fn read_http_response(stream: &mut crate::BoxStream) -> Result<HttpRespons
     let mut subscription = None;
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut content_encoding = String::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -762,6 +900,7 @@ async fn read_http_response(stream: &mut crate::BoxStream) -> Result<HttpRespons
             "subscription-userinfo" => subscription = parse_subscription_info(value),
             "content-length" => content_length = value.parse().ok(),
             "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+            "content-encoding" => content_encoding = value.to_ascii_lowercase(),
             _ => {}
         }
     }
@@ -796,6 +935,35 @@ async fn read_http_response(stream: &mut crate::BoxStream) -> Result<HttpRespons
             body.extend_from_slice(&chunk[..n]);
         }
     }
+    // Go http.Transport transparent gzip/deflate decoding.
+    let body = match content_encoding.trim() {
+        "" | "identity" => body,
+        "gzip" | "x-gzip" => {
+            use std::io::Read as _;
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(&body[..])
+                .read_to_end(&mut decoded)
+                .map_err(|e| msg(format!("provider download: gzip decode: {e}")))?;
+            decoded
+        }
+        "deflate" => {
+            use std::io::Read as _;
+            let mut decoded = Vec::new();
+            flate2::read::ZlibDecoder::new(&body[..])
+                .read_to_end(&mut decoded)
+                .or_else(|_| {
+                    decoded.clear();
+                    flate2::read::DeflateDecoder::new(&body[..]).read_to_end(&mut decoded)
+                })
+                .map_err(|e| msg(format!("provider download: deflate decode: {e}")))?;
+            decoded
+        }
+        other => {
+            return Err(msg(format!(
+                "provider download: content-encoding {other} unimplemented"
+            )))
+        }
+    };
     Ok(HttpResponse {
         status,
         reason,
@@ -904,4 +1072,29 @@ fn health_interval(health_check: &HealthCheck) -> Duration {
         .filter(|d| !d.is_zero())
         .unwrap_or(Duration::from_secs(600));
     interval.max(Duration::from_secs(60))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }

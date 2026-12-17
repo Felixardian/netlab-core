@@ -2,15 +2,21 @@
 //! `option/rule.go` Rule/DefaultRule/LogicalRule,
 //! `option/rule_action.go`).
 //!
-//! Deviations (explicit): geoip/geosite legacy fields, find_neighbor,
-//! dhcp_lease_files, override_android_vpn,
-//! default_interface/mark/network_strategy/network_type/http_client
-//! are accepted only when absent/false/empty; setting them errors
-//! listing all (platform interface layer not wired for those).
-//! auto_detect_interface is implemented: egress sockets go through
-//! the host platform control (libbox AutoDetectInterfaceControl /
-//! default-interface binding, see common::platform). find_process is
-//! accepted: process conditions match host-injected metadata only.
+//! Field coverage (option/route.go RouteOptions, all fields):
+//! rules/rule_set/final/find_process/auto_detect_interface/
+//! default_interface/default_mark/default_domain_resolver/
+//! default_http_client/find_neighbor/dhcp_lease_files are
+//! implemented (egress control in common::platform, neighbor
+//! lookup in engine). Deviations (explicit, setting them errors
+//! listing all): geoip/geosite legacy downloads,
+//! override_android_vpn (host VpnService builder concern),
+//! default_network_strategy/default_network_type/
+//! default_fallback_network_type/default_fallback_delay
+//! (interface-type selection needs a host interface inventory
+//! by type, which the platform callbacks do not provide), and
+//! default_domain_match_strategy beyond as_is (sniff-host domain
+//! matching). find_process: process/package/user conditions are
+//! filled by the host find_connection_owner callback.
 
 use crate::*;
 use serde_json::Value;
@@ -25,6 +31,25 @@ pub struct Route {
     /// option/route.go AutoDetectInterface: egress dials bind to /
     /// are protected on the host default interface.
     pub auto_detect_interface: bool,
+    /// DefaultInterface: egress sockets bind to this interface
+    /// (SO_BINDTODEVICE on Linux/Android).
+    pub default_interface: Option<String>,
+    /// DefaultMark (FwMark): SO_MARK on egress sockets
+    /// (Linux/Android).
+    pub default_mark: u32,
+    /// DefaultHTTPClient: tag of the http_clients entry used by
+    /// remote providers/rule-sets without their own http_client.
+    pub default_http_client: Option<String>,
+    /// FindNeighbor: resolve source MAC/hostname from the
+    /// neighbor table / DHCP leases for source_mac_address /
+    /// source_hostname conditions.
+    pub find_neighbor: bool,
+    pub dhcp_lease_files: Vec<String>,
+    pub default_network_strategy: Option<String>,
+    pub default_network_type: Vec<String>,
+    pub default_fallback_network_type: Vec<String>,
+    pub default_fallback_delay: Option<std::time::Duration>,
+    pub default_domain_match_strategy: Option<String>,
 }
 
 /// Reject action method (constant/rule.go
@@ -134,41 +159,100 @@ pub(crate) fn parse_route(v: &Value) -> Result<Route, ConfigError> {
             "default_fallback_network_type",
             "default_fallback_delay",
             "default_http_client",
+            "default_domain_match_strategy",
         ],
         "route",
     )?;
-    let unimplemented: Vec<&str> = [
-        "geoip",
-        "geosite",
-        "find_neighbor",
-        "dhcp_lease_files",
-        "override_android_vpn",
-        "default_interface",
-        "default_mark",
-        "default_network_strategy",
-        "default_network_type",
-        "default_fallback_network_type",
-        "default_fallback_delay",
-        "default_http_client",
-    ]
-    .into_iter()
-    .filter(|k| match obj.get(*k) {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Null) | None => false,
-        Some(_) => true,
-    })
-    .collect();
+    let mut unimplemented: Vec<String> = Vec::new();
+    for key in ["geoip", "geosite", "override_android_vpn"] {
+        let set = match obj.get(key) {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(Value::Object(o)) => !o.is_empty(),
+            Some(Value::Null) | None => false,
+            Some(_) => true,
+        };
+        if set {
+            unimplemented.push(key.to_string());
+        }
+    }
+    // Network strategy/type selection (constant/network.go):
+    // "default" strategy with no type restriction is the no-op
+    // default; anything else needs interface-type inventory.
+    let default_network_strategy =
+        get_str(obj, "default_network_strategy").filter(|v| !v.is_empty());
+    if let Some(strategy) = &default_network_strategy {
+        if !matches!(strategy.as_str(), "default" | "fallback" | "hybrid") {
+            return Err(invalid(format!("unknown network strategy: {strategy}")));
+        }
+    }
+    let default_network_type = get_str_list(obj, "default_network_type");
+    let default_fallback_network_type = get_str_list(obj, "default_fallback_network_type");
+    for value in default_network_type
+        .iter()
+        .chain(default_fallback_network_type.iter())
+    {
+        if !["wifi", "cellular", "ethernet", "other"].contains(&value.as_str()) {
+            return Err(invalid(format!("unknown interface type: {value}")));
+        }
+    }
+    let default_fallback_delay =
+        match get_str(obj, "default_fallback_delay").filter(|v| !v.is_empty()) {
+            Some(delay) => Some(parse_duration(&delay).ok_or_else(|| {
+                invalid(format!("route: invalid default_fallback_delay: {delay}"))
+            })?),
+            None => None,
+        };
+    match get_str(obj, "default_domain_match_strategy").as_deref() {
+        None | Some("" | "as_is") => {}
+        Some("prefer_fqdn" | "prefer_sniffhost" | "fqdn_only" | "sniffhost_only") => {
+            unimplemented.push("default_domain_match_strategy".to_string())
+        }
+        Some(other) => {
+            return Err(invalid(format!("unknown domain match strategy: {other}")));
+        }
+    }
     if !unimplemented.is_empty() {
         return Err(invalid(format!(
             "route: unimplemented fields: {}",
             unimplemented.join(", ")
         )));
     }
+    // option/tun.go FwMark: number or base-0 string ("0x...").
+    let default_mark = match obj.get("default_mark") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| invalid("route: invalid default_mark"))?,
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            let parsed = if let Some(hex) = text.strip_prefix("0x") {
+                u32::from_str_radix(hex, 16)
+            } else if let Some(oct) = text.strip_prefix('0').filter(|rest| !rest.is_empty()) {
+                u32::from_str_radix(oct, 8)
+            } else {
+                text.parse::<u32>()
+            };
+            parsed.map_err(|_| invalid(format!("route: invalid default_mark: {text}")))?
+        }
+        Some(_) => return Err(invalid("route: invalid default_mark")),
+    };
     let mut route = Route {
         final_outbound: get_str(obj, "final"),
         find_process: get_bool(obj, "find_process"),
         auto_detect_interface: get_bool(obj, "auto_detect_interface"),
+        default_interface: get_str(obj, "default_interface").filter(|s| !s.is_empty()),
+        default_mark,
+        default_http_client: get_str(obj, "default_http_client").filter(|s| !s.is_empty()),
+        find_neighbor: get_bool(obj, "find_neighbor"),
+        dhcp_lease_files: get_str_list(obj, "dhcp_lease_files"),
+        default_network_strategy,
+        default_network_type,
+        default_fallback_network_type,
+        default_fallback_delay,
+        default_domain_match_strategy: get_str(obj, "default_domain_match_strategy")
+            .filter(|v| !v.is_empty() && v != "as_is"),
         default_domain_resolver: match obj.get("default_domain_resolver") {
             Some(v) => Some(parse_domain_resolver(v)?),
             None => None,

@@ -929,7 +929,11 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     let mut allowed: Vec<&str> = vec!["server", "server_port"];
                     allowed.extend_from_slice(DIALER_KEYS);
                     check_keys(hs, &allowed, "shadowtls inbound handshake")?;
-                    collect_unimpl(hs, "shadowtls inbound handshake", &[])?;
+                    collect_unimpl(
+                        hs,
+                        "shadowtls inbound handshake",
+                        &["detour", "domain_resolver", "domain_strategy"],
+                    )?;
                     Some((
                         get_str(hs, "server")
                             .ok_or_else(|| invalid("shadowtls inbound handshake missing server"))?,
@@ -946,7 +950,11 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     let mut allowed: Vec<&str> = vec!["server", "server_port"];
                     allowed.extend_from_slice(DIALER_KEYS);
                     check_keys(hs, &allowed, "shadowtls inbound handshake")?;
-                    collect_unimpl(hs, "shadowtls inbound handshake", &[])?;
+                    collect_unimpl(
+                        hs,
+                        "shadowtls inbound handshake",
+                        &["detour", "domain_resolver", "domain_strategy"],
+                    )?;
                     handshake_for_server_name.push((
                         name.clone(),
                         get_str(hs, "server")

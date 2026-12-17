@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Bidirectional interop matrix: sing-box-rust vs official sing-box.
+
+For each protocol, two directions:
+  rust_to_go: Rust client outbound -> official server inbound
+  go_to_rust: official client outbound -> Rust server inbound
+Traffic goes SOCKS5 (client mixed inbound) -> protocol -> direct
+-> local TCP echo. Payload check: small packet + 256 KiB random
+payload SHA256 round-trip.
+
+Usage:
+  run_matrix.py --rust-bin PATH --official-bin PATH --out-dir DIR
+                [--only proto,...] [--timeout SECONDS]
+Exit code is non-zero when any expected-pass case fails.
+Skips are only for protocols not in this round's matrix design;
+failures are never converted to skips.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
+PASSWORD = "interop-password"
+# ss2022 2022-blake3-aes-128-gcm needs a 16-byte base64 key.
+SS2022_PASSWORD = base64.b64encode(b"0123456789abcdef").decode()
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class TcpEchoServer(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._echo, args=(conn,), daemon=True).start()
+
+    @staticmethod
+    def _echo(conn):
+        with conn:
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    return
+                conn.sendall(data)
+
+
+def wait_port(port, timeout=10.0, udp=False):
+    """TCP: probe-connect (note: this can pollute handshake-style
+    inbounds such as shadowtls; this matrix has none). UDP: sleep
+    only, no probe; failures surface in the client log."""
+    if udp:
+        time.sleep(0.6)
+        return True
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def make_cert(out_dir):
+    cert = out_dir / "cert.pem"
+    key = out_dir / "key.pem"
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", str(key), "-out", str(cert),
+            "-days", "2", "-nodes", "-subj", "/CN=local.test",
+            "-addext", "subjectAltName=DNS:local.test",
+        ],
+        check=True, capture_output=True,
+    )
+    return str(cert), str(key)
+
+
+def tls_server(cert, key, alpn=None):
+    tls = {"enabled": True, "certificate_path": cert, "key_path": key}
+    if alpn:
+        tls["alpn"] = alpn
+    return tls
+
+
+def tls_client(alpn=None):
+    tls = {"enabled": True, "server_name": "local.test", "insecure": True}
+    if alpn:
+        tls["alpn"] = alpn
+    return tls
+
+
+def build_pair_configs(proto, server_port, client_port, cert, key):
+    """Return (server_config, client_config, udp_server)."""
+    listen = {"listen": "127.0.0.1", "listen_port": server_port}
+    server_addr = {"server": "127.0.0.1", "server_port": server_port}
+    udp = proto in ("hysteria2", "tuic")
+    if proto == "ss2022":
+        inbound = {"type": "shadowsocks", "tag": "in", **listen,
+                   "method": "2022-blake3-aes-128-gcm",
+                   "password": SS2022_PASSWORD}
+        outbound = {"type": "shadowsocks", "tag": "proxy", **server_addr,
+                    "method": "2022-blake3-aes-128-gcm",
+                    "password": SS2022_PASSWORD}
+    elif proto == "trojan":
+        inbound = {"type": "trojan", "tag": "in", **listen,
+                   "users": [{"name": "u", "password": PASSWORD}],
+                   "tls": tls_server(cert, key)}
+        outbound = {"type": "trojan", "tag": "proxy", **server_addr,
+                    "password": PASSWORD, "tls": tls_client()}
+    elif proto == "vmess":
+        inbound = {"type": "vmess", "tag": "in", **listen,
+                   "users": [{"name": "u", "uuid": UUID, "alterId": 0}]}
+        outbound = {"type": "vmess", "tag": "proxy", **server_addr,
+                    "uuid": UUID, "security": "auto", "alter_id": 0}
+    elif proto == "vless":
+        inbound = {"type": "vless", "tag": "in", **listen,
+                   "users": [{"name": "u", "uuid": UUID}]}
+        outbound = {"type": "vless", "tag": "proxy", **server_addr,
+                    "uuid": UUID}
+    elif proto == "vless-vision":
+        inbound = {"type": "vless", "tag": "in", **listen,
+                   "users": [{"name": "u", "uuid": UUID,
+                              "flow": "xtls-rprx-vision"}],
+                   "tls": tls_server(cert, key)}
+        outbound = {"type": "vless", "tag": "proxy", **server_addr,
+                    "uuid": UUID, "flow": "xtls-rprx-vision",
+                    "tls": tls_client()}
+    elif proto == "hysteria2":
+        inbound = {"type": "hysteria2", "tag": "in", **listen,
+                   "users": [{"name": "u", "password": PASSWORD}],
+                   "tls": tls_server(cert, key, ["h3"])}
+        outbound = {"type": "hysteria2", "tag": "proxy", **server_addr,
+                    "password": PASSWORD, "tls": tls_client(["h3"])}
+    elif proto == "tuic":
+        inbound = {"type": "tuic", "tag": "in", **listen,
+                   "users": [{"name": "u", "uuid": UUID, "password": PASSWORD}],
+                   "congestion_control": "bbr",
+                   "tls": tls_server(cert, key, ["h3"])}
+        outbound = {"type": "tuic", "tag": "proxy", **server_addr,
+                    "uuid": UUID, "password": PASSWORD,
+                    "congestion_control": "bbr",
+                    "tls": tls_client(["h3"])}
+    elif proto == "anytls":
+        inbound = {"type": "anytls", "tag": "in", **listen,
+                   "users": [{"name": "u", "password": PASSWORD}],
+                   "tls": tls_server(cert, key)}
+        outbound = {"type": "anytls", "tag": "proxy", **server_addr,
+                    "password": PASSWORD, "tls": tls_client()}
+    else:
+        raise ValueError(proto)
+    server = {
+        "log": {"level": "info"},
+        "inbounds": [inbound],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"final": "direct"},
+    }
+    client = {
+        "log": {"level": "info"},
+        "inbounds": [{"type": "mixed", "tag": "mixed-in",
+                      "listen": "127.0.0.1", "listen_port": client_port}],
+        "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
+        "route": {"final": "proxy"},
+    }
+    return server, client, udp
+
+
+def socks5_roundtrip(client_port, echo_port, payload, timeout):
+    with socket.create_connection(("127.0.0.1", client_port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(b"\x05\x01\x00")
+        greeting = sock.recv(2)
+        if greeting != b"\x05\x00":
+            raise IOError(f"socks greeting {greeting!r}")
+        request = b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") \
+            + echo_port.to_bytes(2, "big")
+        sock.sendall(request)
+        reply = b""
+        while len(reply) < 10:
+            chunk = sock.recv(10 - len(reply))
+            if not chunk:
+                raise IOError("socks reply closed")
+            reply += chunk
+        if reply[1] != 0:
+            raise IOError(f"socks connect reply code {reply[1]}")
+        sock.sendall(payload)
+        received = b""
+        while len(received) < len(payload):
+            chunk = sock.recv(min(65536, len(payload) - len(received)))
+            if not chunk:
+                raise IOError(
+                    f"echo closed at {len(received)}/{len(payload)} bytes")
+            received += chunk
+        return received
+
+
+def run_case(proto, direction, rust_bin, official_bin, out_dir, echo, timeout):
+    case_dir = out_dir / f"{proto}__{direction}"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    cert, key = make_cert(case_dir)
+    server_port, client_port = free_port(), free_port()
+    server_cfg, client_cfg, udp = build_pair_configs(
+        proto, server_port, client_port, cert, key)
+    (case_dir / "server.json").write_text(json.dumps(server_cfg, indent=2))
+    (case_dir / "client.json").write_text(json.dumps(client_cfg, indent=2))
+    if direction == "rust_to_go":
+        server_bin, client_bin = official_bin, rust_bin
+    else:
+        server_bin, client_bin = rust_bin, official_bin
+    procs = []
+    try:
+        for name, binary, cfg in (
+            ("server", server_bin, "server.json"),
+            ("client", client_bin, "client.json"),
+        ):
+            log = open(case_dir / f"{name}.log", "wb")
+            proc = subprocess.Popen(
+                [binary, "run", "-c", str(case_dir / cfg)],
+                stdout=log, stderr=subprocess.STDOUT,
+            )
+            procs.append(proc)
+            port = server_port if name == "server" else client_port
+            if not wait_port(port, udp=(udp and name == "server")):
+                return "fail", f"{name} did not listen on {port}"
+            if proc.poll() is not None:
+                return "fail", f"{name} exited early rc={proc.returncode}"
+        small = b"interop-ping"
+        got = socks5_roundtrip(client_port, echo.port, small, timeout)
+        if got != small:
+            return "fail", "small payload mismatch"
+        payload = secrets.token_bytes(256 * 1024)
+        got = socks5_roundtrip(client_port, echo.port, payload, timeout)
+        if hashlib.sha256(got).digest() != hashlib.sha256(payload).digest():
+            return "fail", "256KiB payload sha256 mismatch"
+        return "pass", ""
+    except Exception as error:  # noqa: BLE001 - reported in summary
+        return "fail", f"{type(error).__name__}: {error}"
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+
+PROTOCOLS = [
+    "ss2022", "trojan", "vmess", "vless", "vless-vision",
+    "hysteria2", "tuic", "anytls",
+]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rust-bin", required=True)
+    parser.add_argument("--official-bin", required=True)
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--only", default="")
+    parser.add_argument("--timeout", type=float, default=20.0)
+    args = parser.parse_args()
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    protocols = PROTOCOLS
+    if args.only:
+        protocols = [p.strip() for p in args.only.split(",") if p.strip()]
+    echo = TcpEchoServer()
+    echo.start()
+    results = []
+    for proto in protocols:
+        for direction in ("rust_to_go", "go_to_rust"):
+            status, reason = run_case(
+                proto, direction, args.rust_bin, args.official_bin,
+                out_dir, echo, args.timeout)
+            results.append((proto, direction, status, reason))
+            print(f"{proto:14s} {direction:12s} {status:5s} {reason}",
+                  flush=True)
+    failed = [r for r in results if r[2] == "fail"]
+    summary = {
+        "results": [
+            {"protocol": p, "direction": d, "status": s, "reason": r}
+            for p, d, s, r in results
+        ],
+        "passed": sum(1 for r in results if r[2] == "pass"),
+        "failed": len(failed),
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"passed {summary['passed']}/{len(results)}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

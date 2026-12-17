@@ -594,7 +594,7 @@ pub enum RuleSetKind {
         path: Option<String>,
         initial_path: Option<String>,
         download_detour: Option<String>,
-        http_client: bool,
+        http_client: Option<HttpClientRef>,
         update_interval: Option<std::time::Duration>,
         format: String,
     },
@@ -690,9 +690,12 @@ pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
                     }
                 }
             }
-            let download_detour = get_str(obj, "download_detour");
-            let http_client = obj.contains_key("http_client");
-            if http_client && download_detour.is_some() {
+            let download_detour = get_str(obj, "download_detour").filter(|s| !s.is_empty());
+            let http_client = match obj.get("http_client") {
+                Some(v) => parse_http_client_ref(v, "remote rule_set http_client")?,
+                None => None,
+            };
+            if http_client.is_some() && download_detour.is_some() {
                 // route/rule/rule_set_remote.go httpClient().
                 return Err(invalid(
                     "http_client is conflict with deprecated download_detour field",

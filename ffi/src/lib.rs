@@ -70,7 +70,7 @@ pub const SBFFI_ERROR: i32 = 1;
 pub const SBFFI_INVALID: i32 = 2;
 
 /// ABI version of the `sbffi_*` surface; bump on breaking change.
-pub const SBFFI_ABI_VERSION: u32 = 1;
+pub const SBFFI_ABI_VERSION: u32 = 2;
 
 type ProtectFn = unsafe extern "C" fn(user_data: *mut c_void, fd: i32) -> i32;
 type OpenTunFn = unsafe extern "C" fn(
@@ -113,6 +113,32 @@ type LogFn = unsafe extern "C" fn(user_data: *mut c_void, level: i32, message: *
 type StringFn = unsafe extern "C" fn(user_data: *mut c_void, value: *const c_char);
 type SelectFn =
     unsafe extern "C" fn(user_data: *mut c_void, group: *const c_char, member: *const c_char);
+/// libbox LocalDNSTransport.Raw: 1 raw, 0 lookup, negative =
+/// unavailable.
+type LocalDnsRawFn = unsafe extern "C" fn(user_data: *mut c_void) -> i32;
+/// libbox LocalDNSTransport.Exchange: raw wire query in, raw
+/// wire response into out_buf. Return 0 and set *out_len on
+/// success; return 2 and set *out_len to the needed capacity
+/// when out_buf is too small (kernel retries once); any other
+/// non-zero is failure.
+type LocalDnsExchangeFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    query: *const u8,
+    query_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32;
+/// libbox LocalDNSTransport.Lookup: network "ip4"/"ip6", domain;
+/// snprintf-style buffer of newline-separated addresses
+/// (ExchangeContext.Success shape).
+type LocalDnsLookupFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    network: *const c_char,
+    domain: *const c_char,
+    buf: *mut c_char,
+    cap: i32,
+) -> i32;
 
 /// Host platform callbacks (libbox `PlatformInterface` +
 /// `CommandClientHandler` push events). Any field may be NULL;
@@ -154,6 +180,13 @@ pub struct SbPlatformCallbacks {
     pub on_clash_mode: Option<StringFn>,
     /// Selector changed (narrowed `WriteGroups` push).
     pub on_select: Option<SelectFn>,
+    /// `LocalDNSTransport` (ABI 2): platform local DNS so a
+    /// `local` DNS server does not loop into the TUN on Android.
+    /// All three may be NULL on desktop (system resolver); on
+    /// Android a local server without them fails explicitly.
+    pub local_dns_raw: Option<LocalDnsRawFn>,
+    pub local_dns_exchange: Option<LocalDnsExchangeFn>,
+    pub local_dns_lookup: Option<LocalDnsLookupFn>,
 }
 
 impl Default for SbPlatformCallbacks {
@@ -171,6 +204,9 @@ impl Default for SbPlatformCallbacks {
             on_log: None,
             on_clash_mode: None,
             on_select: None,
+            local_dns_raw: None,
+            local_dns_exchange: None,
+            local_dns_lookup: None,
         }
     }
 }
@@ -277,6 +313,63 @@ struct CallbackTunPlatform {
     callbacks: SbPlatformCallbacks,
 }
 
+/// Effective TUN DNS server addresses (libbox
+/// TunOptions.GetDNSServerAddress -> sing-tun
+/// Options.DNSServerAddress): explicit dns_address, else the
+/// hijack address synthesized as tun address + 1 per family
+/// (Inet4DNSAddress/Inet6DNSAddress). Empty when dns_mode is
+/// disabled.
+fn effective_dns_address(options: &TunOptions) -> Vec<String> {
+    let dns_mode = if options.dns_mode.is_empty() {
+        if options.auto_route {
+            "hijack"
+        } else {
+            "disabled"
+        }
+    } else {
+        options.dns_mode.as_str()
+    };
+    if dns_mode == "disabled" {
+        return Vec::new();
+    }
+    if !options.dns_address.is_empty() {
+        return options.dns_address.clone();
+    }
+    let mut out = Vec::new();
+    for want_v6 in [false, true] {
+        if let Some(prefix) = options.address.iter().find(|p| p.contains(':') == want_v6) {
+            if let Some(next) = next_address_in_prefix(prefix) {
+                out.push(next.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn next_address_in_prefix(prefix: &str) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let (addr, bits) = prefix.split_once('/')?;
+    let bits: u32 = bits.parse().ok()?;
+    match addr.parse::<IpAddr>().ok()? {
+        IpAddr::V4(v4) => {
+            if bits >= 32 {
+                return None;
+            }
+            let next = u32::from(v4).checked_add(1)?;
+            let mask = u32::MAX << (32 - bits);
+            (next & mask == u32::from(v4) & mask).then(|| IpAddr::V4(Ipv4Addr::from(next)))
+        }
+        IpAddr::V6(v6) => {
+            if bits >= 128 {
+                return None;
+            }
+            let next = u128::from(v6).checked_add(1)?;
+            let mask = u128::MAX << (128 - bits);
+            (next & mask == u128::from(v6) & mask).then(|| IpAddr::V6(Ipv6Addr::from(next)))
+        }
+    }
+}
+
 fn tun_options_json(tag: &str, options: &TunOptions) -> Value {
     // libbox tun.go TunOptions mapping + full raw fields. Address /
     // route lists stay CIDR strings; the host splits prefix/mask
@@ -308,7 +401,7 @@ fn tun_options_json(tag: &str, options: &TunOptions) -> Value {
         "effective_mtu": effective_mtu,
         "address": options.address,
         "dns_mode": dns_mode,
-        "dns_address": options.dns_address,
+        "dns_address": effective_dns_address(options),
         "auto_route": options.auto_route,
         "strict_route": options.strict_route,
         "route_address": options.route_address,
@@ -383,6 +476,7 @@ impl ServiceInner {
                 .map_err(|e| e.to_string())?;
         }
         self.install_hooks(&engine);
+        self.install_local_dns(&engine);
         engine
             .processing
             .set_script_notifier(script_notifier_from_static());
@@ -471,6 +565,86 @@ impl ServiceInner {
         }
     }
 
+    fn install_local_dns(&self, engine: &Arc<Engine>) {
+        let callbacks = self.callbacks;
+        engine.set_require_local_dns_transport(cfg!(target_os = "android"));
+        let Some(raw_fn) = callbacks.local_dns_raw else {
+            engine.set_local_dns_transport(None);
+            return;
+        };
+        // SAFETY: host callback contract.
+        let raw_code = unsafe { raw_fn(callbacks.user_data) };
+        if raw_code < 0 {
+            engine.set_local_dns_transport(None);
+            return;
+        }
+        let user_data = callbacks.user_data as usize;
+        let exchange = callbacks.local_dns_exchange.map(|exchange_fn| {
+            Arc::new(move |query: &[u8]| -> Result<Vec<u8>, String> {
+                let mut cap = 4096usize;
+                for _ in 0..2 {
+                    let mut buf = vec![0u8; cap];
+                    let mut out_len = 0usize;
+                    // SAFETY: host callback contract; buffers live
+                    // for the call.
+                    let code = unsafe {
+                        exchange_fn(
+                            user_data as *mut c_void,
+                            query.as_ptr(),
+                            query.len(),
+                            buf.as_mut_ptr(),
+                            buf.len(),
+                            &mut out_len,
+                        )
+                    };
+                    match code {
+                        0 => {
+                            if out_len > buf.len() {
+                                return Err(
+                                    "LocalDNSTransport exchange returned oversized length".into()
+                                );
+                            }
+                            buf.truncate(out_len);
+                            return Ok(buf);
+                        }
+                        2 if out_len > cap && out_len <= 65535 => cap = out_len,
+                        _ => {
+                            return Err(format!("LocalDNSTransport exchange failed (code {code})"))
+                        }
+                    }
+                }
+                Err("LocalDNSTransport exchange buffer size keeps growing".into())
+            }) as common::LocalDnsExchangeFn
+        });
+        let lookup = callbacks.local_dns_lookup.map(|lookup_fn| {
+            Arc::new(
+                move |network: &str, domain: &str| -> Result<Vec<std::net::IpAddr>, String> {
+                    let network_c =
+                        CString::new(network).map_err(|_| "invalid network".to_string())?;
+                    let domain_c =
+                        CString::new(domain).map_err(|_| "invalid domain".to_string())?;
+                    let text = call_buffer_callback(user_data as *mut c_void, |user, buf, cap| {
+                        // SAFETY: host callback contract.
+                        unsafe { lookup_fn(user, network_c.as_ptr(), domain_c.as_ptr(), buf, cap) }
+                    })?
+                    .unwrap_or_default();
+                    let mut addrs = Vec::new();
+                    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        addrs.push(line.parse::<std::net::IpAddr>().map_err(|_| {
+                            format!("LocalDNSTransport lookup returned invalid address: {line}")
+                        })?);
+                    }
+                    Ok(addrs)
+                },
+            ) as common::LocalDnsLookupFn
+        });
+        engine.set_local_dns_transport(Some(common::LocalDnsTransport {
+            raw: raw_code != 0,
+            exchange,
+            lookup,
+        }));
+    }
+
     fn install_protector(&self) {
         match self.callbacks.protect_socket {
             Some(protect) => {
@@ -520,6 +694,8 @@ impl ServiceInner {
             Err(error) => {
                 common::set_socket_protector(None);
                 common::set_auto_detect_interface(false);
+                common::set_bind_interface(None);
+                common::set_default_mark(0);
                 runtime.shutdown_timeout(Duration::from_secs(3));
                 // A failed start leaves a half-started engine;
                 // drop it so the next start is clean (libbox
@@ -546,6 +722,8 @@ impl ServiceInner {
         }
         common::set_socket_protector(None);
         common::set_auto_detect_interface(false);
+        common::set_bind_interface(None);
+        common::set_default_mark(0);
         common::set_default_interface(common::DefaultInterface::default());
         self.listen_addrs.clear();
         self.started_at = None;
@@ -608,6 +786,29 @@ impl ServiceInner {
                     }
                     if !addresses.is_empty() {
                         env.interface_addresses = addresses;
+                    }
+                    let host_interfaces: Vec<common::HostInterface> = interfaces
+                        .iter()
+                        .filter_map(|interface| {
+                            let name = interface["name"].as_str()?.to_string();
+                            let interface_type = match &interface["type"] {
+                                Value::String(text) => text.clone(),
+                                Value::Number(n) => match n.as_i64() {
+                                    Some(0) => "wifi".into(),
+                                    Some(1) => "cellular".into(),
+                                    Some(2) => "ethernet".into(),
+                                    _ => "other".into(),
+                                },
+                                _ => "other".into(),
+                            };
+                            Some(common::HostInterface {
+                                name,
+                                interface_type,
+                            })
+                        })
+                        .collect();
+                    if !host_interfaces.is_empty() {
+                        common::set_host_interfaces(host_interfaces);
                     }
                 }
             }
@@ -2733,4 +2934,38 @@ pub unsafe extern "C" fn sbffi_unimplemented(
         SBFFI_ERROR,
         format!("libbox feature not implemented in sing-box-rust ffi: {feature}"),
     )
+}
+
+#[cfg(test)]
+mod tun_dns_tests {
+    use super::*;
+
+    fn tun(address: &[&str], dns_mode: &str, dns_address: &[&str], auto_route: bool) -> TunOptions {
+        TunOptions {
+            address: address.iter().map(|s| s.to_string()).collect(),
+            dns_mode: dns_mode.to_string(),
+            dns_address: dns_address.iter().map(|s| s.to_string()).collect(),
+            auto_route,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dns_address_synthesized_from_tun_address() {
+        // libbox GetDNSServerAddress: hijack address = tun + 1.
+        let options = tun(&["172.19.0.1/30", "fdfe:dcba:9876::1/126"], "", &[], true);
+        assert_eq!(
+            effective_dns_address(&options),
+            ["172.19.0.2", "fdfe:dcba:9876::2"]
+        );
+        let json = tun_options_json("tun-in", &options);
+        assert_eq!(json["dns_address"][0], "172.19.0.2");
+        // Explicit dns_address wins; disabled mode is empty.
+        let options = tun(&["172.19.0.1/30"], "hijack", &["8.8.8.8"], true);
+        assert_eq!(effective_dns_address(&options), ["8.8.8.8"]);
+        let options = tun(&["172.19.0.1/30"], "disabled", &[], true);
+        assert!(effective_dns_address(&options).is_empty());
+        let options = tun(&["172.19.0.1/30"], "", &[], false);
+        assert!(effective_dns_address(&options).is_empty());
+    }
 }

@@ -1946,7 +1946,7 @@ pub async fn start_client(
         let ips = engine
             .resolve_domain(
                 &options.server,
-                resolver.map(|r| r.server.as_str()),
+                resolver.and_then(|r| r.server_tag()),
                 resolver.and_then(|r| r.strategy.as_deref()),
                 &tag,
                 false,

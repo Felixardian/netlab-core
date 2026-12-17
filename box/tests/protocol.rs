@@ -363,9 +363,8 @@ async fn trojan_tls_echo() {
 
 #[test]
 fn unimplemented_fields_listed() {
-    // utls/reality/grpc/multiplex are implemented since the
-    // transport/TLS long-tail batch; plugin/bind_interface remain
-    // explicit errors, listed together.
+    // utls/reality/grpc/multiplex and dialer bind_interface are
+    // implemented; shadowsocks plugin remains an explicit error.
     let err = option::parse(
         r#"{"outbounds":[
           {"type":"shadowsocks","tag":"b","server":"x","server_port":8388,
@@ -375,10 +374,7 @@ fn unimplemented_fields_listed() {
     )
     .unwrap_err()
     .to_string();
-    assert!(
-        err.contains("plugin") && err.contains("bind_interface"),
-        "{err}"
-    );
+    assert!(err.contains("plugin"), "{err}");
     // Implemented surface parses: reality+utls+grpc+multiplex.
     option::parse(
         r#"{"outbounds":[

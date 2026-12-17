@@ -231,7 +231,7 @@ async fn connect(
     let ips = engine
         .resolve_domain(
             p.server,
-            resolver.map(|r| r.server.as_str()),
+            resolver.and_then(|r| r.server_tag()),
             resolver.and_then(|r| r.strategy.as_deref()),
             inbound,
             true,

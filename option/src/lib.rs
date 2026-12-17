@@ -321,6 +321,8 @@ pub(crate) const DIALER_KEYS: &[&str] = &[
     "fallback_network_type",
     "fallback_delay",
     "domain_strategy",
+    "tcp_keep_alive_count",
+    "udp_gso",
 ];
 
 /// The core JSON decoder (sing/common/json) accepts comments and
@@ -593,6 +595,132 @@ pub fn parse(input: &str) -> Result<Options, ConfigError> {
         }
     }
     options.experimental.modules = stored_modules;
+    // Legacy domain_strategy synthesizes a strategy-only
+    // resolver (server unset). Fill the server from
+    // route.default_domain_resolver so the strategy combines
+    // with the default server instead of replacing it
+    // (option/outbound.go migration semantics).
+    if let Some(default_server) = options
+        .route
+        .default_domain_resolver
+        .as_ref()
+        .and_then(|r| r.server.clone())
+    {
+        fn fill(resolver: &mut Option<DomainResolver>, server: &str) {
+            if let Some(resolver) = resolver {
+                if resolver.server.is_none() {
+                    resolver.server = Some(server.to_string());
+                }
+            }
+        }
+        for outbound in &mut options.outbounds {
+            if let Some(slot) = outbound_domain_resolver_mut(&mut outbound.kind) {
+                fill(slot, &default_server);
+            }
+        }
+        for endpoint in &mut options.endpoints {
+            if let Some(slot) = endpoint.domain_resolver_mut() {
+                fill(slot, &default_server);
+            }
+        }
+        for server in &mut options.dns.servers {
+            let remote = match &mut server.kind {
+                DnsServerKind::Udp(r)
+                | DnsServerKind::Tcp(r)
+                | DnsServerKind::Tls(r)
+                | DnsServerKind::Quic(r)
+                | DnsServerKind::Https { remote: r, .. }
+                | DnsServerKind::H3 { remote: r, .. } => Some(r),
+                _ => None,
+            };
+            if let Some(remote) = remote {
+                fill(&mut remote.domain_resolver, &default_server);
+            }
+        }
+        for client in &mut options.http_clients {
+            fill(&mut client.domain_resolver, &default_server);
+        }
+        for provider in &mut options.providers {
+            match &mut provider.kind {
+                ProviderKind::Remote { http_client, .. } => {
+                    if let Some(HttpClientRef::Inline(client)) = http_client {
+                        fill(&mut client.domain_resolver, &default_server);
+                    }
+                }
+                ProviderKind::Inline { outbounds, .. } => {
+                    for outbound in outbounds {
+                        if let Some(slot) = outbound_domain_resolver_mut(&mut outbound.kind) {
+                            fill(slot, &default_server);
+                        }
+                    }
+                }
+                ProviderKind::Local { .. } => {}
+            }
+        }
+        for set in &mut options.route.rule_sets {
+            if let RuleSetKind::Remote {
+                http_client: Some(HttpClientRef::Inline(client)),
+                ..
+            } = &mut set.kind
+            {
+                fill(&mut client.domain_resolver, &default_server);
+            }
+        }
+    }
+    {
+        let namespaces = options.network_namespaces.clone();
+        let mut resolve = |dialer: &mut common::DialerOptions| {
+            if let Err(e) = resolve_dialer_netns(dialer, &namespaces) {
+                problems.push(e.to_string());
+            }
+        };
+        for outbound in &mut options.outbounds {
+            resolve(&mut outbound.dialer);
+        }
+        for endpoint in &mut options.endpoints {
+            resolve(&mut endpoint.dialer);
+        }
+        for client in &mut options.http_clients {
+            resolve(&mut client.dialer);
+        }
+        resolve(&mut options.ntp.dialer);
+        for server in &mut options.dns.servers {
+            let remote = match &mut server.kind {
+                DnsServerKind::Udp(r)
+                | DnsServerKind::Tcp(r)
+                | DnsServerKind::Tls(r)
+                | DnsServerKind::Quic(r)
+                | DnsServerKind::Https { remote: r, .. }
+                | DnsServerKind::H3 { remote: r, .. } => Some(r),
+                _ => None,
+            };
+            if let Some(remote) = remote {
+                resolve(&mut remote.dialer);
+            }
+        }
+        for provider in &mut options.providers {
+            match &mut provider.kind {
+                ProviderKind::Remote {
+                    http_client,
+                    overrides,
+                    ..
+                } => {
+                    resolve(&mut overrides.dialer_options);
+                    if let Some(HttpClientRef::Inline(client)) = http_client {
+                        resolve(&mut client.dialer);
+                    }
+                }
+                ProviderKind::Local { overrides, .. } => {
+                    resolve(&mut overrides.dialer_options);
+                }
+                ProviderKind::Inline { outbounds, .. } => {
+                    for outbound in outbounds {
+                        resolve(&mut outbound.dialer);
+                    }
+                }
+            }
+        }
+    }
     validate(&options, &mut problems);
     if problems.is_empty() {
         Ok(options)
@@ -867,8 +995,16 @@ pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// DialerOptions fields (option/outbound.go) not yet ported.
-pub(crate) const DIALER_UNIMPL: &[&str] = &[
+/// DialerOptions fields (option/outbound.go
+/// AbstractDialerOptions) are all implemented (common::platform
+/// DialerOptions); this list stays empty so collect_unimpl only
+/// reports caller-supplied extra labels.
+pub(crate) const DIALER_UNIMPL: &[&str] = &[];
+
+/// Extra allowed keys for objects embedding DialerOptions beyond
+/// detour/domain_resolver: the unimplemented set (recognized so
+/// it can error by name) plus legacy domain_strategy.
+pub(crate) const DIALER_EXTRA_KEYS: &[&str] = &[
     "bind_interface",
     "inet4_bind_address",
     "inet6_bind_address",
@@ -883,6 +1019,8 @@ pub(crate) const DIALER_UNIMPL: &[&str] = &[
     "disable_tcp_keep_alive",
     "tcp_keep_alive",
     "tcp_keep_alive_interval",
+    "tcp_keep_alive_count",
+    "udp_gso",
     "udp_fragment",
     "network_strategy",
     "network_type",
@@ -916,6 +1054,132 @@ pub(crate) fn collect_unimpl(
             bad.join(", ")
         )))
     }
+}
+
+/// Parse AbstractDialerOptions socket fields from an object
+/// embedding DialerOptions (option/outbound.go). `detour` and
+/// `domain_resolver`/`domain_strategy` are modeled separately by
+/// callers. Invalid values error explicitly.
+pub fn parse_dialer_options(
+    obj: &Map<String, Value>,
+    what: &str,
+) -> Result<common::DialerOptions, ConfigError> {
+    let mut out = common::DialerOptions {
+        bind_interface: get_str(obj, "bind_interface").filter(|v| !v.is_empty()),
+        ..Default::default()
+    };
+    for (key, slot, v6) in [
+        ("inet4_bind_address", &mut out.inet4_bind_address, false),
+        ("inet6_bind_address", &mut out.inet6_bind_address, true),
+    ] {
+        if let Some(text) = get_str(obj, key).filter(|v| !v.is_empty()) {
+            let ip: std::net::IpAddr = text
+                .parse()
+                .map_err(|_| invalid(format!("{what}: invalid {key}: {text}")))?;
+            if ip.is_ipv6() != v6 {
+                return Err(invalid(format!("{what}: invalid {key}: {text}")));
+            }
+            *slot = Some(ip);
+        }
+    }
+    out.bind_address_no_port = get_bool(obj, "bind_address_no_port");
+    out.protect_path = get_str(obj, "protect_path").filter(|v| !v.is_empty());
+    if let Some(mark) = obj.get("routing_mark") {
+        out.routing_mark = match mark {
+            Value::Number(n) => n.as_u64().unwrap_or(0) as u32,
+            Value::String(text) => parse_fwmark(text)
+                .ok_or_else(|| invalid(format!("{what}: invalid routing_mark: {text}")))?,
+            _ => return Err(invalid(format!("{what}: invalid routing_mark"))),
+        };
+    }
+    out.reuse_addr = get_bool(obj, "reuse_addr");
+    out.netns_tag = get_str(obj, "netns").filter(|v| !v.is_empty());
+    for (key, slot) in [
+        ("connect_timeout", &mut out.connect_timeout),
+        ("tcp_keep_alive", &mut out.tcp_keep_alive),
+        ("tcp_keep_alive_interval", &mut out.tcp_keep_alive_interval),
+        ("fallback_delay", &mut out.fallback_delay),
+    ] {
+        if let Some(text) = get_str(obj, key).filter(|v| !v.is_empty()) {
+            *slot = Some(
+                parse_duration(&text)
+                    .ok_or_else(|| invalid(format!("{what}: invalid {key}: {text}")))?,
+            );
+        }
+    }
+    out.tcp_fast_open = get_bool(obj, "tcp_fast_open");
+    out.tcp_multi_path = get_bool(obj, "tcp_multi_path");
+    out.disable_tcp_keep_alive = get_bool(obj, "disable_tcp_keep_alive");
+    if let Some(count) = obj.get("tcp_keep_alive_count").and_then(Value::as_i64) {
+        out.tcp_keep_alive_count = Some(count as i32);
+    }
+    out.udp_gso = obj.get("udp_gso").and_then(Value::as_bool);
+    out.udp_fragment = obj.get("udp_fragment").and_then(Value::as_bool);
+    if let Some(strategy) = get_str(obj, "network_strategy").filter(|v| !v.is_empty()) {
+        match strategy.as_str() {
+            "default" | "fallback" | "hybrid" => out.network_strategy = Some(strategy),
+            other => {
+                return Err(invalid(format!(
+                    "{what}: unknown network strategy: {other}"
+                )))
+            }
+        }
+    }
+    for (key, slot) in [
+        ("network_type", &mut out.network_type),
+        ("fallback_network_type", &mut out.fallback_network_type),
+    ] {
+        *slot = get_str_list(obj, key);
+        for value in slot.iter() {
+            if !matches!(value.as_str(), "wifi" | "cellular" | "ethernet" | "other") {
+                return Err(invalid(format!("{what}: unknown interface type: {value}")));
+            }
+        }
+    }
+    // common/dialer/default.go conflict rule.
+    if (out.bind_interface.is_some()
+        || out.inet4_bind_address.is_some()
+        || out.inet6_bind_address.is_some()
+        || out.tcp_fast_open)
+        && (out.network_strategy.is_some()
+            || (!out.network_type.is_empty()
+                && out.fallback_network_type.is_empty()
+                && out.fallback_delay.is_none()))
+    {
+        return Err(invalid(format!(
+            "{what}: `network_strategy` is conflict with `bind_interface`, `inet4_bind_address`, `inet6_bind_address` and `tcp_fast_open`"
+        )));
+    }
+    Ok(out)
+}
+
+/// FwMark: number or base-0 string (option/types.go).
+pub(crate) fn parse_fwmark(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else if text.len() > 1 && text.starts_with('0') {
+        u32::from_str_radix(text, 8).ok()
+    } else {
+        text.parse().ok()
+    }
+}
+
+/// Resolve a dialer netns tag against network_namespaces[]
+/// (option/netns.go): default -> path, unshare -> pid_file.
+pub fn resolve_dialer_netns(
+    dialer: &mut common::DialerOptions,
+    namespaces: &[NetworkNamespace],
+) -> Result<(), ConfigError> {
+    if let Some(tag) = dialer.netns_tag.clone() {
+        let namespace = namespaces
+            .iter()
+            .find(|n| n.tag == tag)
+            .ok_or_else(|| invalid(format!("network namespace not found: {tag}")))?;
+        dialer.netns_path = namespace.path.clone();
+        dialer.netns_pid_file = namespace.pid_file.clone();
+    }
+    Ok(())
 }
 
 pub(crate) fn server_of(
@@ -1816,5 +2080,162 @@ mod tests {
         // Absent/false auto_detect_interface stays off.
         let options = parse(r#"{"outbounds":[{"type":"direct","tag":"d"}]}"#).unwrap();
         assert!(!options.route.auto_detect_interface);
+    }
+
+    #[test]
+    fn real_config_domain_strategy_http_client_and_route_fields() {
+        // Real-device import shape: vmess domain_strategy,
+        // remote provider http_client (tag + inline), top-level
+        // http_clients, route default_http_client /
+        // auto_detect_interface / default_interface/default_mark.
+        let options = parse(
+            r#"{
+              "dns":{"servers":[
+                {"type":"hosts","tag":"hosts","predefined":{"example.com":["127.0.0.1","::1"]}},
+                {"type":"udp","tag":"remote","server":"example.com","domain_strategy":"prefer_ipv6"}
+              ],"final":"hosts"},
+              "http_clients":[
+                {"tag":"chosen","headers":{"User-Agent":"client-agent","X-Test":"yes"}},
+                {"tag":"inline-default","domain_strategy":"ipv4_only"}
+              ],
+              "outbounds":[
+                {"type":"direct","tag":"direct","direct_domain_strategy":"prefer_ipv6"},
+                {"type":"vmess","tag":"vmess","server":"example.com","server_port":443,
+                 "uuid":"00000000-0000-0000-0000-000000000001","security":"auto",
+                 "domain_strategy":"prefer_ipv6"},
+                {"type":"vmess","tag":"vmess2","server":"example.com","server_port":443,
+                 "uuid":"00000000-0000-0000-0000-000000000001","security":"auto",
+                 "domain_resolver":"hosts","domain_strategy":"ipv4_only"},
+                {"type":"vmess","tag":"vmess3","server":"example.com","server_port":443,
+                 "uuid":"00000000-0000-0000-0000-000000000001","security":"auto",
+                 "domain_resolver":{"server":"hosts","strategy":"ipv6_only"},
+                 "domain_strategy":"ipv4_only"}
+              ],
+              "providers":[
+                {"type":"remote","tag":"p1","url":"https://example.com/sub",
+                 "http_client":"chosen","update_interval":"-1s",
+                 "override_dialer":{"domain_strategy":"prefer_ipv6"}},
+                {"type":"remote","tag":"p2","url":"https://example.com/sub2",
+                 "http_client":{"domain_resolver":"hosts","headers":{"User-Agent":"inline-agent"}},
+                 "update_interval":"-1s"}
+              ],
+              "route":{
+                "auto_detect_interface":true,
+                "default_interface":"wlan0",
+                "default_mark":"0x1234",
+                "default_domain_resolver":"hosts",
+                "default_http_client":"chosen",
+                "find_process":true,
+                "find_neighbor":true,
+                "dhcp_lease_files":["/tmp/dnsmasq.leases"],
+                "default_domain_match_strategy":"as_is",
+                "rule_set":[{"type":"remote","tag":"rs","url":"https://example.com/rs.srs",
+                             "http_client":"chosen"}],
+                "final":"direct"
+              }
+            }"#,
+        )
+        .unwrap();
+        assert!(options.route.auto_detect_interface);
+        assert_eq!(options.route.default_interface.as_deref(), Some("wlan0"));
+        assert_eq!(options.route.default_mark, 0x1234);
+        assert_eq!(options.route.default_http_client.as_deref(), Some("chosen"));
+        assert!(options.route.find_neighbor);
+        let resolver_of = |tag: &str| {
+            let outbound = options.outbounds.iter().find(|o| o.tag == tag).unwrap();
+            match &outbound.kind {
+                OutboundKind::Direct {
+                    domain_resolver, ..
+                }
+                | OutboundKind::Vmess {
+                    domain_resolver, ..
+                } => domain_resolver.clone(),
+                other => panic!("unexpected outbound {other:?}"),
+            }
+            .unwrap()
+        };
+        // Legacy strategy combines with route default server.
+        let r = resolver_of("vmess");
+        assert_eq!(r.server.as_deref(), Some("hosts"));
+        assert_eq!(r.strategy.as_deref(), Some("prefer_ipv6"));
+        // String resolver + legacy strategy.
+        let r = resolver_of("vmess2");
+        assert_eq!(r.server.as_deref(), Some("hosts"));
+        assert_eq!(r.strategy.as_deref(), Some("ipv4_only"));
+        // Explicit resolver strategy wins over legacy field.
+        assert_eq!(resolver_of("vmess3").strategy.as_deref(), Some("ipv6_only"));
+        assert_eq!(
+            resolver_of("direct").strategy.as_deref(),
+            Some("prefer_ipv6")
+        );
+        match &options.providers[0].kind {
+            ProviderKind::Remote {
+                http_client,
+                overrides,
+                ..
+            } => {
+                assert!(matches!(http_client, Some(HttpClientRef::Tag(t)) if t == "chosen"));
+                assert_eq!(
+                    overrides.dialer_domain_strategy.as_deref(),
+                    Some("prefer_ipv6")
+                );
+            }
+            other => panic!("unexpected provider {other:?}"),
+        }
+        match &options.providers[1].kind {
+            ProviderKind::Remote { http_client, .. } => match http_client {
+                Some(HttpClientRef::Inline(client)) => {
+                    assert_eq!(
+                        client.domain_resolver.as_ref().and_then(|r| r.server_tag()),
+                        Some("hosts")
+                    );
+                    assert!(client
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k == "User-Agent" && v == "inline-agent"));
+                }
+                other => panic!("unexpected http_client {other:?}"),
+            },
+            other => panic!("unexpected provider {other:?}"),
+        }
+        for (config, want) in [
+            (
+                r#"{"outbounds":[{"type":"vmess","tag":"v","server":"example.com","server_port":443,
+                    "uuid":"00000000-0000-0000-0000-000000000001","domain_strategy":"bogus"}]}"#,
+                "unknown domain strategy: bogus",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "providers":[{"type":"remote","tag":"p","url":"https://example.com",
+                    "user_agent":"x","http_client":"chosen"}],
+                    "http_clients":[{"tag":"chosen"}]}"#,
+                "user_agent conflicts with http_client",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "providers":[{"type":"remote","tag":"p","url":"https://example.com",
+                    "download_detour":"direct","http_client":"chosen"}],
+                    "http_clients":[{"tag":"chosen"}]}"#,
+                "http_client conflicts with deprecated download_detour",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "route":{"default_http_client":"missing","final":"d"}}"#,
+                "http_client not found: missing",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "route":{"default_network_strategy":"bogus","final":"d"}}"#,
+                "unknown network strategy: bogus",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "route":{"default_domain_match_strategy":"prefer_fqdn","final":"d"}}"#,
+                "default_domain_match_strategy",
+            ),
+        ] {
+            let err = parse(config).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}, want {want}");
+        }
     }
 }

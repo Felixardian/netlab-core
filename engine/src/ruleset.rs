@@ -252,11 +252,7 @@ impl Engine {
         else {
             return Err(msg(format!("rule-set {tag} is not remote")));
         };
-        if http_client {
-            return Err(msg(
-                "rule-set http_client is unimplemented; use download_detour",
-            ));
-        }
+        let client = self.resolve_http_client(&http_client, download_detour.as_deref())?;
         let url = url.replace("{tag}", tag);
         let etag = self
             .rule_sets_state
@@ -265,9 +261,7 @@ impl Engine {
             .get(tag)
             .map(|s| s.etag.clone())
             .unwrap_or_default();
-        let response = self
-            .http_get(&url, None, &etag, download_detour.as_deref())
-            .await?;
+        let response = self.http_get(&url, None, &etag, &client).await?;
         if response.status == 304 {
             return Ok(());
         }

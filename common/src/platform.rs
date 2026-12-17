@@ -30,9 +30,10 @@
 //! desktop builds watch the OS default route themselves).
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Host callback: protect one egress socket fd. `Err` aborts the dial
 /// (official: `AutoDetectInterfaceControl` error fails the dial).
@@ -73,6 +74,70 @@ pub fn auto_detect_interface() -> bool {
 pub struct DefaultInterface {
     pub name: String,
     pub index: i32,
+}
+
+fn bind_interface_slot() -> &'static Mutex<Option<String>> {
+    static SLOT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// `route.default_interface`: bind every egress socket to this
+/// interface (option/route.go DefaultInterface).
+pub fn set_bind_interface(name: Option<String>) {
+    *bind_interface_slot().lock().unwrap() = name.filter(|n| !n.is_empty());
+}
+
+pub fn bind_interface() -> Option<String> {
+    bind_interface_slot().lock().unwrap().clone()
+}
+
+fn default_mark_slot() -> &'static std::sync::atomic::AtomicU32 {
+    static SLOT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    &SLOT
+}
+
+/// `route.default_mark`: SO_MARK on every egress socket
+/// (option/route.go DefaultMark, Linux/Android).
+pub fn set_default_mark(mark: u32) {
+    default_mark_slot().store(mark, Ordering::Relaxed);
+}
+
+pub fn default_mark() -> u32 {
+    default_mark_slot().load(Ordering::Relaxed)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_socket_mark(fd: i32, mark: u32) -> io::Result<()> {
+    if fd < 0 || mark == 0 {
+        return Ok(());
+    }
+    // SAFETY: fd is a live socket owned by the caller.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            &mark as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn set_socket_mark(_fd: i32, mark: u32) -> io::Result<()> {
+    if mark == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "route.default_mark (SO_MARK) is only supported on Linux/Android",
+        ))
+    }
 }
 
 fn default_interface_slot() -> &'static Mutex<DefaultInterface> {
@@ -124,17 +189,323 @@ fn bind_to_interface(_fd: i32, _name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Apply auto-detect egress control to `fd`: no-op unless
-/// `route.auto_detect_interface` is on; then the host protector
-/// when registered, else default-interface binding. An error
+/// DialerOptions socket-level fields (option/outbound.go
+/// AbstractDialerOptions), threaded to egress socket creation via
+/// a task-local set by the engine per outbound leaf. Wire behavior
+/// mirrors common/dialer/default.go: bind interface/address,
+/// routing mark, reuse addr, protect_path, netns, connect timeout
+/// (default 5s, constant/timeout.go), TCP keepalive (default idle
+/// 5m / interval 75s), fast open, multipath, UDP fragment.
+/// `udp_gso` is a batching optimization upstream (same datagrams
+/// on the wire); single-datagram writes here are wire-identical,
+/// so the flag is accepted with no socket change.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DialerOptions {
+    pub bind_interface: Option<String>,
+    pub inet4_bind_address: Option<IpAddr>,
+    pub inet6_bind_address: Option<IpAddr>,
+    pub bind_address_no_port: bool,
+    pub protect_path: Option<String>,
+    pub routing_mark: u32,
+    pub reuse_addr: bool,
+    pub netns_path: Option<String>,
+    pub netns_tag: Option<String>,
+    pub netns_pid_file: Option<String>,
+    pub connect_timeout: Option<Duration>,
+    pub tcp_fast_open: bool,
+    pub tcp_multi_path: bool,
+    pub disable_tcp_keep_alive: bool,
+    pub tcp_keep_alive: Option<Duration>,
+    pub tcp_keep_alive_interval: Option<Duration>,
+    pub tcp_keep_alive_count: Option<i32>,
+    pub udp_gso: Option<bool>,
+    pub udp_fragment: Option<bool>,
+    pub network_strategy: Option<String>,
+    pub network_type: Vec<String>,
+    pub fallback_network_type: Vec<String>,
+    pub fallback_delay: Option<Duration>,
+}
+
+impl DialerOptions {
+    pub fn is_empty(&self) -> bool {
+        *self == DialerOptions::default()
+    }
+    pub fn effective_netns_path(&self) -> Option<String> {
+        if let Some(path) = &self.netns_path {
+            return Some(path.clone());
+        }
+        if let Some(pid_file) = &self.netns_pid_file {
+            if let Ok(text) = std::fs::read_to_string(pid_file) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return Some(format!("/proc/{pid}/ns/net"));
+                }
+            }
+        }
+        None
+    }
+    fn bind_address(&self, addr: SocketAddr) -> Option<SocketAddr> {
+        let ip = if addr.is_ipv6() {
+            self.inet6_bind_address
+        } else {
+            self.inet4_bind_address
+        }?;
+        Some(SocketAddr::new(ip, 0))
+    }
+}
+
+tokio::task_local! {
+    static CURRENT_DIALER: DialerOptions;
+}
+
+/// Run `future` with `options` as the egress dialer options.
+pub async fn with_dialer_options<F: std::future::Future>(
+    options: DialerOptions,
+    future: F,
+) -> F::Output {
+    if options.is_empty() {
+        future.await
+    } else {
+        CURRENT_DIALER.scope(options, future).await
+    }
+}
+
+pub fn current_dialer_options() -> DialerOptions {
+    CURRENT_DIALER.try_with(|o| o.clone()).unwrap_or_default()
+}
+
+/// Host network interface for network_type selection
+/// (libbox UpdateDefaultInterface / getInterfaces).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostInterface {
+    pub name: String,
+    pub interface_type: String,
+}
+
+fn host_interfaces_slot() -> &'static Mutex<Vec<HostInterface>> {
+    static SLOT: OnceLock<Mutex<Vec<HostInterface>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn set_host_interfaces(interfaces: Vec<HostInterface>) {
+    *host_interfaces_slot().lock().unwrap() = interfaces;
+}
+
+pub fn host_interfaces() -> Vec<HostInterface> {
+    host_interfaces_slot().lock().unwrap().clone()
+}
+
+fn interface_for_type(interface_type: &str) -> Option<String> {
+    host_interfaces()
+        .into_iter()
+        .find(|i| i.interface_type == interface_type && !i.name.is_empty())
+        .map(|i| i.name)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn setsockopt_i32(fd: i32, level: i32, name: i32, value: i32) -> io::Result<()> {
+    if fd < 0 {
+        return Ok(());
+    }
+    // SAFETY: fd is a live socket owned by the caller.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            &value as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn setsockopt_i32(_fd: i32, _level: i32, _name: i32, _value: i32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "dialer socket option is only supported on Linux/Android",
+    ))
+}
+
+/// Apply dialer socket options to an egress fd before connect.
+fn apply_dialer_options(fd: i32, options: &DialerOptions, tcp: bool) -> io::Result<()> {
+    if options.routing_mark != 0 {
+        set_socket_mark(fd, options.routing_mark)?;
+    }
+    if let Some(name) = &options.bind_interface {
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = name;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "`bind_interface` is only supported on Linux/Android",
+            ));
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        bind_to_interface(fd, name)?;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if options.reuse_addr {
+            setsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+        }
+        if options.bind_address_no_port {
+            setsockopt_i32(fd, libc::IPPROTO_IP, libc::IP_BIND_ADDRESS_NO_PORT, 1)?;
+        }
+        if tcp {
+            if options.disable_tcp_keep_alive {
+                setsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 0)?;
+            } else {
+                setsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
+                let idle = options
+                    .tcp_keep_alive
+                    .unwrap_or(Duration::from_secs(300))
+                    .as_secs()
+                    .max(1) as i32;
+                let interval = options
+                    .tcp_keep_alive_interval
+                    .unwrap_or(Duration::from_secs(75))
+                    .as_secs()
+                    .max(1) as i32;
+                setsockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, idle)?;
+                setsockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, interval)?;
+                if let Some(count) = options.tcp_keep_alive_count {
+                    setsockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, count.max(0))?;
+                }
+            }
+            if options.tcp_fast_open {
+                // TCP_FASTOPEN_CONNECT: connect() sends SYN+data
+                // when data is available; harmless before connect.
+                setsockopt_i32(fd, libc::IPPROTO_TCP, 30, 1)?;
+            }
+        } else if let Some(fragment) = options.udp_fragment {
+            // EnableUDPFragment / DisableUDPFragment (control):
+            // IP_MTU_DISCOVER DONT allows fragmentation, DO sets DF.
+            let value = if fragment { 2 } else { 0 };
+            let _ = setsockopt_i32(fd, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, value);
+            let _ = setsockopt_i32(fd, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, value);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        if options.bind_address_no_port {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "`bind_address_no_port` is only supported on Linux",
+            ));
+        }
+        if options.tcp_fast_open || options.tcp_multi_path {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "tcp_fast_open/tcp_multi_path are only supported on Linux/Android",
+            ));
+        }
+        let _ = tcp;
+    }
+    if let Some(path) = &options.protect_path {
+        protect_path_send(fd, path)?;
+    }
+    Ok(())
+}
+
+/// protect_path: send the socket fd over a unix stream socket to
+/// the host protect server (SCM_RIGHTS), wait for its ack byte.
+#[cfg(unix)]
+fn protect_path_send(fd: i32, path: &str) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    let stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut iov = libc::iovec {
+        iov_base: [0u8; 1].as_mut_ptr() as *mut libc::c_void,
+        iov_len: 1,
+    };
+    let mut cmsg = [0u8; 64];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) } as _;
+    // SAFETY: cmsg buffer sized by CMSG_SPACE for one fd.
+    unsafe {
+        let header = libc::CMSG_FIRSTHDR(&msg);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as _;
+        std::ptr::copy_nonoverlapping(&fd, libc::CMSG_DATA(header) as *mut i32, 1);
+        if libc::sendmsg(stream.as_raw_fd(), &msg, 0) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let mut ack = [0u8; 1];
+    use std::io::Read;
+    let mut stream = stream;
+    stream.read_exact(&mut ack)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn protect_path_send(_fd: i32, _path: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "`protect_path` is only supported on Unix",
+    ))
+}
+
+/// Create a socket inside the named network namespace, restoring
+/// the current namespace afterwards (Linux setns).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn in_netns<T>(path: &str, create: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    use std::os::fd::AsRawFd;
+    let current = std::fs::File::open("/proc/self/ns/net")?;
+    let target = std::fs::File::open(path)?;
+    // SAFETY: both fds are namespace handles.
+    if unsafe { libc::setns(target.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = create();
+    // SAFETY: restore original namespace on this thread.
+    let restore = unsafe { libc::setns(current.as_raw_fd(), libc::CLONE_NEWNET) };
+    if restore != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    result
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn in_netns<T>(_path: &str, _create: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "`netns` is only supported on Linux/Android",
+    ))
+}
+
+/// Apply egress control to `fd`: route.default_mark (SO_MARK),
+/// route.default_interface binding, and auto-detect control
+/// (host protector when registered, else default-interface
+/// binding) when `route.auto_detect_interface` is on. An error
 /// aborts the dial, as upstream.
 pub fn protect_fd(fd: i32) -> io::Result<()> {
+    set_socket_mark(fd, default_mark())?;
+    if let Some(name) = bind_interface() {
+        bind_to_interface(fd, &name)?;
+    }
     if !auto_detect_interface() {
         return Ok(());
     }
     match socket_protector() {
         Some(protector) => protector(fd),
-        None => bind_to_interface(fd, &default_interface().name),
+        None => {
+            if bind_interface().is_some() {
+                Ok(())
+            } else {
+                bind_to_interface(fd, &default_interface().name)
+            }
+        }
     }
 }
 
@@ -151,20 +522,293 @@ fn raw_fd<T>(_socket: &T) -> i32 {
     -1
 }
 
-/// TCP connect with pre-connect fd protection.
+/// TCP connect with pre-connect fd protection and the current
+/// dialer options (bind/mark/keepalive/timeout/network type).
 pub async fn connect_tcp(addr: SocketAddr) -> io::Result<tokio::net::TcpStream> {
-    let socket = if addr.is_ipv6() {
-        tokio::net::TcpSocket::new_v6()?
-    } else {
-        tokio::net::TcpSocket::new_v4()?
-    };
-    protect_fd(raw_fd(&socket))?;
-    socket.connect(addr).await
+    let options = current_dialer_options();
+    if !options.network_type.is_empty() || !options.fallback_network_type.is_empty() {
+        return connect_tcp_network_types(addr, &options).await;
+    }
+    connect_tcp_with(addr, &options).await
 }
 
-/// UDP bind with fd protection before any send/connect.
+async fn connect_tcp_network_types(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::TcpStream> {
+    let strategy = options.network_strategy.as_deref().unwrap_or("default");
+    let primary: Vec<String> = options
+        .network_type
+        .iter()
+        .filter_map(|t| interface_for_type(t))
+        .collect();
+    let fallback: Vec<String> = options
+        .fallback_network_type
+        .iter()
+        .filter_map(|t| interface_for_type(t))
+        .collect();
+    if primary.is_empty() && fallback.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "no host interface of network_type {:?} / fallback {:?} (host must push interfaces)",
+                options.network_type, options.fallback_network_type
+            ),
+        ));
+    }
+    let attempt = |interface: String| {
+        let mut opts = options.clone();
+        opts.bind_interface = Some(interface);
+        opts.network_type.clear();
+        opts.fallback_network_type.clear();
+        async move { connect_tcp_with(addr, &opts).await }
+    };
+    match strategy {
+        "hybrid" if !primary.is_empty() && !fallback.is_empty() => {
+            tokio::select! {
+                result = attempt(primary[0].clone()) => result,
+                result = attempt(fallback[0].clone()) => result,
+            }
+        }
+        "fallback" if !primary.is_empty() && !fallback.is_empty() => {
+            let delay = options.fallback_delay.unwrap_or(Duration::from_secs(1));
+            tokio::select! {
+                result = attempt(primary[0].clone()) => {
+                    match result {
+                        Ok(stream) => Ok(stream),
+                        Err(_) => attempt(fallback[0].clone()).await,
+                    }
+                }
+                _ = tokio::time::sleep(delay) => {
+                    tokio::select! {
+                        result = attempt(primary[0].clone()) => result,
+                        result = attempt(fallback[0].clone()) => result,
+                    }
+                }
+            }
+        }
+        _ => {
+            let mut last_err = None;
+            for interface in primary.iter().chain(fallback.iter()) {
+                match attempt(interface.clone()).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "no network interface available")
+            }))
+        }
+    }
+}
+
+async fn connect_tcp_with(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::TcpStream> {
+    let timeout = options.connect_timeout.unwrap_or(Duration::from_secs(5));
+    let connect = async {
+        if options.tcp_multi_path {
+            return connect_mptcp(addr, options).await;
+        }
+        let make_socket = || {
+            if addr.is_ipv6() {
+                tokio::net::TcpSocket::new_v6()
+            } else {
+                tokio::net::TcpSocket::new_v4()
+            }
+        };
+        let socket = match &options.effective_netns_path() {
+            Some(path) => in_netns(path, make_socket)?,
+            None => make_socket()?,
+        };
+        if let Some(bind) = options.bind_address(addr) {
+            socket.bind(bind)?;
+        }
+        apply_dialer_options(raw_fd(&socket), options, true)?;
+        protect_fd(raw_fd(&socket))?;
+        socket.connect(addr).await
+    };
+    match tokio::time::timeout(timeout, connect).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("connect {addr} timeout"),
+        )),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn connect_mptcp(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::TcpStream> {
+    // IPPROTO_MPTCP (262): create the socket manually, connect
+    // non-blocking, hand to tokio.
+    let make = || -> io::Result<std::net::TcpStream> {
+        let domain = if addr.is_ipv6() {
+            libc::AF_INET6
+        } else {
+            libc::AF_INET
+        };
+        // SAFETY: plain socket creation.
+        let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 262) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        use std::os::fd::FromRawFd;
+        // SAFETY: fd just created and owned here.
+        Ok(unsafe { std::net::TcpStream::from_raw_fd(fd) })
+    };
+    let stream = match &options.effective_netns_path() {
+        Some(path) => in_netns(path, make)?,
+        None => make()?,
+    };
+    use std::os::fd::AsRawFd;
+    apply_dialer_options(stream.as_raw_fd(), options, true)?;
+    protect_fd(stream.as_raw_fd())?;
+    stream.set_nonblocking(true)?;
+    let connect_result = {
+        let (storage, len) = match addr {
+            SocketAddr::V4(v4) => {
+                let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                sin.sin_family = libc::AF_INET as libc::sa_family_t;
+                sin.sin_port = v4.port().to_be();
+                sin.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+                let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        &sin as *const libc::sockaddr_in as *const u8,
+                        &mut storage as *mut libc::sockaddr_storage as *mut u8,
+                        std::mem::size_of::<libc::sockaddr_in>(),
+                    );
+                }
+                (
+                    storage,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+            SocketAddr::V6(v6) => {
+                let mut sin: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                sin.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sin.sin6_port = v6.port().to_be();
+                sin.sin6_addr.s6_addr = v6.ip().octets();
+                sin.sin6_scope_id = v6.scope_id();
+                let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        &sin as *const libc::sockaddr_in6 as *const u8,
+                        &mut storage as *mut libc::sockaddr_storage as *mut u8,
+                        std::mem::size_of::<libc::sockaddr_in6>(),
+                    );
+                }
+                (
+                    storage,
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        };
+        // SAFETY: storage holds a valid sockaddr of length len.
+        let rc = unsafe {
+            libc::connect(
+                stream.as_raw_fd(),
+                &storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+                len,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    match connect_result {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            let fd = stream.as_raw_fd();
+            tokio::task::spawn_blocking(move || {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: poll on owned fd; stream kept alive by caller scope below.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
+                if rc <= 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "mptcp connect timeout",
+                    ));
+                }
+                let mut err: i32 = 0;
+                let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+                // SAFETY: getsockopt SO_ERROR into local.
+                unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        &mut err as *mut i32 as *mut libc::c_void,
+                        &mut len,
+                    );
+                }
+                if err == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::from_raw_os_error(err))
+                }
+            })
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))??;
+        }
+        Err(e) => return Err(e),
+    }
+    tokio::net::TcpStream::from_std(stream)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+async fn connect_mptcp(
+    _addr: SocketAddr,
+    _options: &DialerOptions,
+) -> io::Result<tokio::net::TcpStream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "`tcp_multi_path` is only supported on Linux/Android",
+    ))
+}
+
+/// UDP bind with fd protection before any send/connect, honoring
+/// the current dialer options (bind address/interface/mark/netns).
 pub async fn bind_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
-    let socket = tokio::net::UdpSocket::bind(addr).await?;
+    let options = current_dialer_options();
+    let bind_addr = options.bind_address(addr).unwrap_or(addr);
+    let make = || std::net::UdpSocket::bind(bind_addr);
+    let std_socket = match &options.effective_netns_path() {
+        Some(path) => in_netns(path, make)?,
+        None => make()?,
+    };
+    std_socket.set_nonblocking(true)?;
+    let socket = tokio::net::UdpSocket::from_std(std_socket)?;
+    let mut effective = options.clone();
+    if effective.bind_interface.is_none() {
+        if let Some(interface) = options
+            .network_type
+            .iter()
+            .chain(options.fallback_network_type.iter())
+            .find_map(|t| interface_for_type(t))
+        {
+            effective.bind_interface = Some(interface);
+        } else if !options.network_type.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "no host interface of network_type {:?} (host must push interfaces)",
+                    options.network_type
+                ),
+            ));
+        }
+    }
+    apply_dialer_options(raw_fd(&socket), &effective, false)?;
     protect_fd(raw_fd(&socket))?;
     Ok(socket)
 }

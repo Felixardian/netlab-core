@@ -62,6 +62,22 @@ typedef struct SbPlatformCallbacks {
     void (*on_log)(void *user_data, int32_t level, const char *message);
     void (*on_clash_mode)(void *user_data, const char *mode);
     void (*on_select)(void *user_data, const char *group, const char *member);
+    /* LocalDNSTransport (ABI 2, libbox dns.go): raw returns
+       1 raw / 0 lookup / negative unavailable. Exchange: raw
+       wire query in, response into out_buf; return 0 + *out_len,
+       or 2 + needed *out_len when too small (kernel retries
+       once), other non-zero = failure. Lookup: network
+       "ip4"/"ip6", snprintf-style newline-separated addresses.
+       On Android a local DNS server without these fails
+       explicitly instead of looping into the TUN. */
+    int32_t (*local_dns_raw)(void *user_data);
+    int32_t (*local_dns_exchange)(void *user_data,
+                                  const uint8_t *query,
+                                  size_t query_len, uint8_t *out_buf,
+                                  size_t out_cap, size_t *out_len);
+    int32_t (*local_dns_lookup)(void *user_data, const char *network,
+                                const char *domain, char *buf,
+                                int32_t cap);
 } SbPlatformCallbacks;
 
 const char *sbffi_version(void);

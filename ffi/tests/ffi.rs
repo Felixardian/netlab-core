@@ -101,6 +101,7 @@ struct MockHost {
     owner_calls: AtomicI32,
     tun_options: Mutex<Option<String>>,
     tun_peer: Mutex<Option<std::os::unix::net::UnixDatagram>>,
+    local_dns_calls: Mutex<Vec<(String, String)>>,
 }
 
 unsafe fn mock_from(user_data: *mut c_void) -> &'static MockHost {
@@ -203,6 +204,31 @@ unsafe extern "C" fn mock_on_select(
     ));
 }
 
+unsafe extern "C" fn mock_local_dns_raw(_user_data: *mut c_void) -> i32 {
+    0 // lookup mode
+}
+
+unsafe extern "C" fn mock_local_dns_lookup(
+    user_data: *mut c_void,
+    network: *const c_char,
+    domain: *const c_char,
+    buf: *mut c_char,
+    cap: i32,
+) -> i32 {
+    let network = CStr::from_ptr(network).to_string_lossy().to_string();
+    let domain = CStr::from_ptr(domain).to_string_lossy().to_string();
+    mock_from(user_data)
+        .local_dns_calls
+        .lock()
+        .unwrap()
+        .push((network.clone(), domain.clone()));
+    if domain.trim_end_matches('.') == "echo.test" && network == "ip4" {
+        write_mock_buffer("127.0.0.1\n", buf, cap)
+    } else {
+        write_mock_buffer("", buf, cap)
+    }
+}
+
 fn write_mock_buffer(text: &str, buf: *mut c_char, cap: i32) -> i32 {
     let needed = text.len() as i32 + 1;
     if cap >= needed {
@@ -228,6 +254,9 @@ fn mock_callbacks(host: &Arc<MockHost>) -> SbPlatformCallbacks {
         on_log: Some(mock_on_log),
         on_clash_mode: Some(mock_on_clash_mode),
         on_select: Some(mock_on_select),
+        local_dns_raw: Some(mock_local_dns_raw),
+        local_dns_exchange: None,
+        local_dns_lookup: Some(mock_local_dns_lookup),
     }
 }
 
@@ -542,6 +571,9 @@ fn ffi_tun_open_tun_fd_real_chain() {
     assert_eq!(options["include_package"][0], "com.example.app");
     assert_eq!(options["address"][0], "172.19.0.1/24");
     assert_eq!(options["effective_mtu"], 1500);
+    // dns_address synthesized as tun address + 1 (libbox
+    // GetDNSServerAddress), not an empty list.
+    assert_eq!(options["dns_address"][0], "172.19.0.2");
 
     let peer = host.tun_peer.lock().unwrap().take().unwrap();
     let client = Ipv4Addr::new(172, 19, 0, 3);
@@ -611,7 +643,7 @@ fn ffi_unimplemented_is_explicit() {
     let result = call_void(|err| unsafe { sbffi_unimplemented(feature.as_ptr(), err) });
     assert_eq!(result.code, SBFFI_ERROR);
     assert!(result.err.unwrap().contains("not implemented"));
-    assert_eq!(sbffi_abi_version(), 1);
+    assert_eq!(sbffi_abi_version(), 2);
     let version = unsafe { CStr::from_ptr(sbffi_version()) }
         .to_string_lossy()
         .to_string();
@@ -967,4 +999,58 @@ fn ui_batch3_document_and_task_surface() {
             SBFFI_OK
         );
     }
+}
+
+#[test]
+fn ffi_local_dns_transport_lookup_round_trip() {
+    let _serial = SERIAL.lock().unwrap();
+    let echo = echo_server();
+    let host = Arc::new(MockHost::default());
+    let callbacks = mock_callbacks(&host);
+    let config = r#"{
+      "dns": {"servers": [{"type": "local", "tag": "local"}], "final": "local"},
+      "inbounds": [{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {"final": "direct", "default_domain_resolver": "local"}
+    }"#;
+    let config_c = cstring(config);
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let service = unsafe { sbffi_service_create(config_c.as_ptr(), &callbacks, &mut err) };
+    assert!(!service.is_null());
+    let result = call_void(|err| unsafe { sbffi_service_start(service, err) });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let status = call_json(|out, err| unsafe { sbffi_status(service, out, err) });
+    let status: serde_json::Value = serde_json::from_str(&status.out.unwrap()).unwrap();
+    let proxy: SocketAddr = status["listen"]["in"].as_str().unwrap().parse().unwrap();
+    // SOCKS5 CONNECT by domain: direct outbound resolves
+    // echo.test through the local DNS server, which must call
+    // the host LocalDNSTransport lookup (not the system resolver).
+    let mut stream = TcpStream::connect_timeout(&proxy, Duration::from_secs(5)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).unwrap();
+    assert_eq!(resp, [0x05, 0x00]);
+    let host_name = b"echo.test";
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, host_name.len() as u8];
+    req.extend_from_slice(host_name);
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    stream.write_all(&req).unwrap();
+    let mut head = [0u8; 10];
+    stream.read_exact(&mut head).unwrap();
+    assert_eq!(head[1], 0x00, "domain dial via local dns failed: {head:?}");
+    stream.write_all(b"local-dns").unwrap();
+    let mut got = [0u8; 9];
+    stream.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"local-dns");
+    assert!(
+        host.local_dns_calls.lock().unwrap().iter().any(
+            |(network, domain)| network == "ip4" && domain.trim_end_matches('.') == "echo.test"
+        ),
+        "LocalDNSTransport lookup must be called: {:?}",
+        host.local_dns_calls.lock().unwrap()
+    );
+    unsafe { sbffi_service_destroy(service) };
 }

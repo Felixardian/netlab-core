@@ -8,6 +8,8 @@ pub struct Outbound {
     /// DialerOptions.network restriction (option/outbound.go);
     /// empty = all networks the outbound supports.
     pub network: Vec<String>,
+    /// AbstractDialerOptions socket fields.
+    pub dialer: common::DialerOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -311,19 +313,39 @@ pub(crate) fn parse_outbound_tagged(
     };
     let kind = match ty.as_str() {
         "direct" => {
-            check_keys(
-                obj,
-                &[
-                    "type",
-                    "tag",
-                    "detour",
-                    "domain_resolver",
-                    "network",
-                    "override_address",
-                    "override_port",
-                ],
-                "direct outbound",
-            )?;
+            // option/direct.go DirectOutboundOptions: DialerOptions
+            // + direct_domain_strategy + proxy_protocol.
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "domain_resolver",
+                "direct_domain_strategy",
+                "proxy_protocol",
+                "network",
+                "override_address",
+                "override_port",
+            ];
+            keys.extend(DIALER_EXTRA_KEYS);
+            check_keys(obj, &keys, "direct outbound")?;
+            let mut extra = Vec::new();
+            if obj
+                .get("proxy_protocol")
+                .and_then(Value::as_i64)
+                .is_some_and(|v| v != 0)
+            {
+                extra.push("proxy_protocol");
+            }
+            collect_unimpl(obj, "direct outbound", &extra)?;
+            // direct_domain_strategy selects the family for the
+            // request domain, like domain_strategy for the server
+            // domain (option/direct.go); merge it the same way.
+            let mut direct_obj = obj.clone();
+            if let Some(strategy) = get_str(obj, "direct_domain_strategy") {
+                direct_obj
+                    .entry("domain_strategy".to_string())
+                    .or_insert(Value::String(strategy));
+            }
             // option/direct.go: deprecated override fields are rejected.
             if obj.contains_key("override_address") || obj.contains_key("override_port") {
                 return Err(invalid(
@@ -332,7 +354,7 @@ pub(crate) fn parse_outbound_tagged(
             }
             OutboundKind::Direct {
                 detour: get_str(obj, "detour"),
-                domain_resolver: opt_resolver(obj)?,
+                domain_resolver: opt_resolver(&direct_obj)?,
             }
         }
         "block" => {
@@ -344,22 +366,30 @@ pub(crate) fn parse_outbound_tagged(
             OutboundKind::Pass
         }
         "socks" => {
-            check_keys(
-                obj,
-                &[
-                    "type",
-                    "tag",
-                    "detour",
-                    "server",
-                    "server_port",
-                    "version",
-                    "username",
-                    "password",
-                    "network",
-                    "domain_resolver",
-                ],
-                "socks outbound",
-            )?;
+            // option/simple.go SOCKSOutboundOptions.
+            let mut keys = vec![
+                "type",
+                "tag",
+                "detour",
+                "server",
+                "server_port",
+                "version",
+                "username",
+                "password",
+                "network",
+                "domain_resolver",
+                "udp_over_tcp",
+                "inner_domain_resolver",
+            ];
+            keys.extend(DIALER_EXTRA_KEYS);
+            check_keys(obj, &keys, "socks outbound")?;
+            let mut extra = Vec::new();
+            if obj.get("udp_over_tcp").is_some_and(|v| {
+                v == &Value::Bool(true) || v.get("enabled").and_then(Value::as_bool) == Some(true)
+            }) {
+                extra.push("udp_over_tcp");
+            }
+            collect_unimpl(obj, "socks outbound", &extra)?;
             let version = get_str(obj, "version").unwrap_or_else(|| "5".into());
             if version != "5" {
                 return Err(invalid(format!(
@@ -394,7 +424,7 @@ pub(crate) fn parse_outbound_tagged(
                 "udp_over_tcp",
                 "multiplex",
             ];
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "shadowsocks outbound")?;
             let mut extra = Vec::new();
             if get_str(obj, "plugin").is_some_and(|p| !p.is_empty()) {
@@ -439,7 +469,7 @@ pub(crate) fn parse_outbound_tagged(
                 "transport",
                 "packet_encoding",
             ];
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "vless outbound")?;
             collect_unimpl(obj, "vless outbound", &[])?;
             // protocol/vless/outbound.go packet_encoding switch:
@@ -495,7 +525,7 @@ pub(crate) fn parse_outbound_tagged(
                 "multiplex",
                 "transport",
             ];
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "vmess outbound")?;
             collect_unimpl(obj, "vmess outbound", &[])?;
             // option/vmess.go security enum; sing-vmess client.go NewClient
@@ -559,7 +589,7 @@ pub(crate) fn parse_outbound_tagged(
                 "multiplex",
                 "transport",
             ];
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "trojan outbound")?;
             collect_unimpl(obj, "trojan outbound", &[])?;
             let (server, server_port) = server_of(obj, "trojan outbound")?;
@@ -589,10 +619,11 @@ pub(crate) fn parse_outbound_tagged(
                 "idle_session_timeout",
                 "min_idle_session",
                 "client_metadata",
+                "disable_reuse",
                 "network",
                 "tls",
             ];
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "anytls outbound")?;
             // protocol/anytls/outbound.go NewOutbound.
             if get_bool(obj, "tcp_fast_open") {
@@ -600,7 +631,12 @@ pub(crate) fn parse_outbound_tagged(
                     "tcp_fast_open is not supported with anytls outbound",
                 ));
             }
-            collect_unimpl(obj, "anytls outbound", &[])?;
+            let anytls_extra: &[&str] = if get_bool(obj, "disable_reuse") {
+                &["disable_reuse"]
+            } else {
+                &[]
+            };
+            collect_unimpl(obj, "anytls outbound", anytls_extra)?;
             for field in ["idle_session_check_interval", "idle_session_timeout"] {
                 if let Some(v) = get_str(obj, field) {
                     if parse_duration(&v).is_none() {
@@ -642,7 +678,7 @@ pub(crate) fn parse_outbound_tagged(
                 "network",
                 "tls",
             ];
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "shadowtls outbound")?;
             collect_unimpl(obj, "shadowtls outbound", &[])?;
             // protocol/shadowtls/outbound.go: version 0 defaults to 1;
@@ -696,7 +732,7 @@ pub(crate) fn parse_outbound_tagged(
                 "realm",
             ];
             keys.extend(QUIC_KEYS);
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "hysteria2 outbound")?;
             // protocol/hysteria2/outbound.go NewOutbound: obfs password
             // required, unknown obfs type rejected. Gecko/realm/port
@@ -783,8 +819,9 @@ pub(crate) fn parse_outbound_tagged(
                 "tls",
             ];
             keys.extend(QUIC_KEYS);
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "tuic outbound")?;
+            collect_unimpl(obj, "tuic outbound", &[])?;
 
             // protocol/tuic/outbound.go NewOutbound.
             let uuid = get_str(obj, "uuid").unwrap_or_default();
@@ -862,7 +899,7 @@ pub(crate) fn parse_outbound_tagged(
                 "kex_algorithm",
                 "network",
             ];
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "ssh outbound")?;
             collect_unimpl(obj, "ssh outbound", &[])?;
             // protocol/ssh/outbound.go NewOutbound: server_port 0 -> 22,
@@ -902,11 +939,13 @@ pub(crate) fn parse_outbound_tagged(
                 "headers",
                 "version",
                 "disable_version_fallback",
+                "h3_congestion_control",
+                "udp_fast_open",
                 "tls",
                 "network",
             ];
             keys.extend(QUIC_KEYS);
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "http outbound")?;
             // transport/http/client.go ResolveVersion: version 0
             // with path or Host header resolves to 1, else 2.
@@ -969,7 +1008,18 @@ pub(crate) fn parse_outbound_tagged(
                     bad.join(", ")
                 )));
             }
-            collect_unimpl(obj, "http outbound", &[])?;
+            let mut http_extra = Vec::new();
+            if get_bool(obj, "udp_fast_open") {
+                http_extra.push("udp_fast_open");
+            }
+            match get_str(obj, "h3_congestion_control").as_deref() {
+                None | Some("" | "cubic" | "bbr") => {}
+                Some("new_reno") => http_extra.push("h3_congestion_control(new_reno)"),
+                Some(other) => {
+                    return Err(invalid(format!("unknown h3_congestion_control: {other}")));
+                }
+            }
+            collect_unimpl(obj, "http outbound", &http_extra)?;
             let (server, server_port) = server_of(obj, "http outbound")?;
             OutboundKind::Http {
                 server,
@@ -1007,7 +1057,7 @@ pub(crate) fn parse_outbound_tagged(
                 "tls",
                 "network",
             ];
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "naive outbound")?;
             collect_unimpl(obj, "naive outbound", &[])?;
             // protocol/naive/outbound.go NewOutbound TLS restrictions
@@ -1126,7 +1176,7 @@ pub(crate) fn parse_outbound_tagged(
                 "mode",
                 "quic_proxy_mode",
             ];
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "snell outbound")?;
             collect_unimpl(obj, "snell outbound", &[])?;
             // SBR protocol/snell/outbound.go NewOutbound validation
@@ -1229,8 +1279,9 @@ pub(crate) fn parse_outbound_tagged(
                 "tls",
             ];
             keys.extend(QUIC_KEYS);
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "hysteria outbound")?;
+            collect_unimpl(obj, "hysteria outbound", &[])?;
 
             if let Some(hop) = get_str(obj, "hop_interval") {
                 if parse_duration(&hop).is_none() {
@@ -1345,7 +1396,7 @@ pub(crate) fn parse_outbound_tagged(
                 "network",
                 "headers",
             ];
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "cns outbound")?;
             collect_unimpl(obj, "cns outbound", &[])?;
             let (server, server_port) = server_of(obj, "cns outbound")?;
@@ -1375,7 +1426,7 @@ pub(crate) fn parse_outbound_tagged(
                 "torrc",
                 "network",
             ];
-            keys.extend(DIALER_UNIMPL);
+            keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "tor outbound")?;
             collect_unimpl(obj, "tor outbound", &[])?;
             let torrc = match obj.get("torrc") {
@@ -1596,5 +1647,11 @@ pub(crate) fn parse_outbound_tagged(
             return Err(invalid(format!("unknown network: {n}")));
         }
     }
-    Ok(Outbound { tag, kind, network })
+    let dialer = parse_dialer_options(obj, &format!("{ty} outbound"))?;
+    Ok(Outbound {
+        tag,
+        kind,
+        network,
+        dialer,
+    })
 }

@@ -3,6 +3,7 @@
 
 pub mod addr;
 pub mod error;
+pub mod local_dns;
 pub mod log;
 pub mod platform;
 pub mod stream;
@@ -13,10 +14,13 @@ pub use addr::{
     TargetMeta, UdpAddr,
 };
 pub use error::{msg, CoreError};
+pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
 pub use log::{Level as LogLevel, LogEntry, LogSink, Logger};
 pub use platform::{
-    auto_detect_interface, bind_udp, connect_tcp, default_interface, protect_fd, protect_std_udp,
-    set_auto_detect_interface, set_default_interface, set_socket_protector, socket_protector,
-    ConnectionOwner, DefaultInterface, SocketProtector,
+    auto_detect_interface, bind_interface, bind_udp, connect_tcp, current_dialer_options,
+    default_interface, default_mark, host_interfaces, protect_fd, protect_std_udp,
+    set_auto_detect_interface, set_bind_interface, set_default_interface, set_default_mark,
+    set_host_interfaces, set_socket_protector, socket_protector, with_dialer_options,
+    ConnectionOwner, DefaultInterface, DialerOptions, HostInterface, SocketProtector,
 };
 pub use stream::{BoxStream, Io};

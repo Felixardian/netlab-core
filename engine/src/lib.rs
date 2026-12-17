@@ -100,6 +100,13 @@ pub struct Engine {
     pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
     pub(crate) owner_finder: Mutex<Option<host::OwnerFinder>>,
     pub(crate) owner_cache: Mutex<HashMap<host::OwnerCacheKey, Option<common::ConnectionOwner>>>,
+    /// libbox LocalDNSTransport host callback (Android local DNS
+    /// must not loop into the TUN through the system resolver).
+    pub(crate) local_dns_transport: Mutex<Option<common::LocalDnsTransport>>,
+    /// Host requires the platform local DNS transport (ffi sets
+    /// this on Android); a local server without the callback
+    /// then fails explicitly instead of self-looping.
+    pub(crate) require_local_dns_transport: AtomicBool,
     pub processing: Arc<processing::Processing>,
     pub(crate) service_addrs: Mutex<HashMap<String, SocketAddr>>,
     pub(crate) ssm_states: Mutex<HashMap<String, Arc<service_runtime::SsmState>>>,
@@ -321,6 +328,8 @@ impl Engine {
             select_hook: Mutex::new(None),
             owner_finder: Mutex::new(None),
             owner_cache: Mutex::new(HashMap::new()),
+            local_dns_transport: Mutex::new(None),
+            require_local_dns_transport: AtomicBool::new(false),
             processing,
             service_addrs: Mutex::new(HashMap::new()),
             ssm_states: Mutex::new(HashMap::new()),
@@ -334,6 +343,21 @@ impl Engine {
         engine.load_inline_providers();
         engine.load_inline_rule_sets();
         engine
+    }
+
+    /// Install the host LocalDNSTransport (libbox
+    /// PlatformInterface.LocalDNSTransport).
+    pub fn set_local_dns_transport(&self, transport: Option<common::LocalDnsTransport>) {
+        *self.local_dns_transport.lock().unwrap() = transport;
+    }
+
+    pub fn set_require_local_dns_transport(&self, require: bool) {
+        self.require_local_dns_transport
+            .store(require, Ordering::Relaxed);
+    }
+
+    pub fn has_local_dns_transport(&self) -> bool {
+        self.local_dns_transport.lock().unwrap().is_some()
     }
 
     /// experimental/clashmode/mode_list.go CalculateModeList +
@@ -458,6 +482,24 @@ impl Engine {
         // manager; it exists when clash_api is configured.
         if target.meta.clash_mode.is_none() && self.options.experimental.clash_api.is_some() {
             target.meta.clash_mode = Some(self.clash_mode());
+        }
+        // route.find_neighbor / dhcp_lease_files: fill source
+        // MAC/hostname from the neighbor table and DHCP leases
+        // (route/neighbor*.go upstream; here /proc/net/arp +
+        // dnsmasq/ISC lease files).
+        if (self.options.route.find_neighbor || !self.options.route.dhcp_lease_files.is_empty())
+            && (target.meta.source_mac_address.is_none() || target.meta.source_hostname.is_none())
+        {
+            if let Some(source_ip) = target.meta.source_ip {
+                let (mac, hostname) =
+                    neighbor_lookup(source_ip, &self.options.route.dhcp_lease_files);
+                if target.meta.source_mac_address.is_none() {
+                    target.meta.source_mac_address = mac;
+                }
+                if target.meta.source_hostname.is_none() {
+                    target.meta.source_hostname = hostname;
+                }
+            }
         }
         // PlatformInterface.FindConnectionOwner: fill process /
         // package / user when the inbound did not carry them
@@ -667,6 +709,39 @@ impl Engine {
         None
     }
 
+    /// AbstractDialerOptions for a leaf tag, with route
+    /// default_network_* filling unset network selection
+    /// (common/dialer/default.go DefaultOptions).
+    pub(crate) fn dialer_for(&self, tag: &str) -> common::DialerOptions {
+        let mut dialer =
+            if let Some(outbound) = self.options.outbounds.iter().find(|o| o.tag == tag) {
+                outbound.dialer.clone()
+            } else if let Some(outbound) = self.dynamic.lock().unwrap().get(tag) {
+                outbound.dialer.clone()
+            } else if let Some(endpoint) = self.options.endpoints.iter().find(|e| e.tag == tag) {
+                endpoint.dialer.clone()
+            } else {
+                common::DialerOptions::default()
+            };
+        if dialer.netns_path.is_none() && dialer.netns_pid_file.is_none() {
+            let _ = option::resolve_dialer_netns(&mut dialer, &self.options.network_namespaces);
+        }
+        let route = &self.options.route;
+        if dialer.network_strategy.is_none() {
+            dialer.network_strategy = route.default_network_strategy.clone();
+        }
+        if dialer.network_type.is_empty() {
+            dialer.network_type = route.default_network_type.clone();
+        }
+        if dialer.fallback_network_type.is_empty() {
+            dialer.fallback_network_type = route.default_fallback_network_type.clone();
+        }
+        if dialer.fallback_delay.is_none() {
+            dialer.fallback_delay = route.default_fallback_delay;
+        }
+        dialer
+    }
+
     /// DialerOptions.network restriction for a leaf tag (empty =
     /// unrestricted).
     pub(crate) fn outbound_network(&self, tag: &str) -> Vec<String> {
@@ -762,10 +837,28 @@ impl Engine {
         };
         match self.route(target)? {
             RouteDecision::Outbound(leaf) => {
-                let stream = self.dial_leaf(&leaf, target, 0).await?;
+                let stream = self.dial_leaf(&leaf, target, 0).await.map_err(|error| {
+                    self.log(
+                        common::LogLevel::Warn,
+                        format!(
+                            "dial {}:{} via {leaf} failed: {error}",
+                            target.host, target.port
+                        ),
+                    );
+                    error
+                })?;
                 Ok(self.track_connection(stream, target, &leaf))
             }
-            RouteDecision::Reject { .. } => Err(msg("rejected by route rule")),
+            RouteDecision::Reject { .. } => {
+                self.log(
+                    common::LogLevel::Info,
+                    format!(
+                        "connection to {}:{} rejected by route rule",
+                        target.host, target.port
+                    ),
+                );
+                Err(msg("rejected by route rule"))
+            }
             RouteDecision::HijackDns => Err(msg("hijack-dns handled at inbound")),
         }
     }
@@ -780,11 +873,23 @@ impl Engine {
         // groups it resolves so a selection switch interrupts it
         // even without interrupt_exist_connections.
         if GROUP_CHAIN.try_with(|_| ()).is_ok() {
-            return self.dial_leaf_inner(tag, target, depth).await;
+            let dialer = self.dialer_for(tag);
+            return common::with_dialer_options(
+                dialer,
+                Box::pin(self.dial_leaf_inner(tag, target, depth)),
+            )
+            .await;
         }
         let chain = Arc::new(Mutex::new((Vec::new(), false)));
+        let dialer = self.dialer_for(tag);
         let stream = GROUP_CHAIN
-            .scope(chain.clone(), self.dial_leaf_inner(tag, target, depth))
+            .scope(
+                chain.clone(),
+                common::with_dialer_options(
+                    dialer,
+                    Box::pin(self.dial_leaf_inner(tag, target, depth)),
+                ),
+            )
             .await?;
         let groups = chain.lock().unwrap().0.clone();
         Ok(self.wrap_group_stream(stream, &groups, false))
@@ -879,7 +984,7 @@ impl Engine {
                 let ips = self
                     .resolve_domain(
                         &target.host,
-                        resolver.map(|r| r.server.as_str()),
+                        resolver.and_then(|r| r.server_tag()),
                         resolver.and_then(|r| r.strategy.as_deref()),
                         &target.inbound,
                         true,
@@ -1731,7 +1836,7 @@ impl Engine {
                 let ips = self
                     .resolve_domain(
                         server,
-                        resolver.map(|r| r.server.as_str()),
+                        resolver.and_then(|r| r.server_tag()),
                         resolver.and_then(|r| r.strategy.as_deref()),
                         &target.inbound,
                         true,
@@ -1845,7 +1950,7 @@ impl Engine {
         let ips = self
             .resolve_domain(
                 server,
-                resolver.map(|r| r.server.as_str()),
+                resolver.and_then(|r| r.server_tag()),
                 resolver.and_then(|r| r.strategy.as_deref()),
                 &target.inbound,
                 true,
@@ -1901,10 +2006,31 @@ impl Engine {
         match self.route(&udp_target)? {
             RouteDecision::Outbound(leaf) => {
                 let dst = UdpAddr::new(udp_target.host.clone(), udp_target.port);
-                self.listen_packet_leaf(&leaf, &dst, &udp_target.inbound, 0)
+                let conn = self
+                    .listen_packet_leaf(&leaf, &dst, &udp_target.inbound, 0)
                     .await
+                    .map_err(|error| {
+                        self.log(
+                            common::LogLevel::Warn,
+                            format!(
+                                "udp listen {}:{} via {leaf} failed: {error}",
+                                udp_target.host, udp_target.port
+                            ),
+                        );
+                        error
+                    })?;
+                Ok(self.track_packet_connection(conn, &udp_target, &leaf))
             }
-            RouteDecision::Reject { .. } => Err(msg("rejected by route rule")),
+            RouteDecision::Reject { .. } => {
+                self.log(
+                    common::LogLevel::Info,
+                    format!(
+                        "udp connection to {}:{} rejected by route rule",
+                        udp_target.host, udp_target.port
+                    ),
+                );
+                Err(msg("rejected by route rule"))
+            }
             RouteDecision::HijackDns => Err(msg("hijack-dns handled at inbound")),
         }
     }
@@ -1965,7 +2091,12 @@ impl Engine {
                         port: dst_owned.port,
                         network: "udp".into(),
                         inbound: inbound_owned,
-                        meta: Default::default(),
+                        meta: common::TargetMeta {
+                            source_ip: Some(src.0),
+                            source_port: Some(src.1),
+                            protocol: (dst_owned.port == 53).then(|| "dns".to_string()),
+                            ..Default::default()
+                        },
                     };
                     engine.listen_packet(&target).await
                 },
@@ -2010,7 +2141,7 @@ impl Engine {
             let ips = engine
                 .resolve_domain(
                     &server,
-                    resolver.map(|r| r.server.as_str()),
+                    resolver.and_then(|r| r.server_tag()),
                     resolver.and_then(|r| r.strategy.as_deref()),
                     &inbound,
                     false,
@@ -2043,15 +2174,22 @@ impl Engine {
         depth: usize,
     ) -> Result<PacketConn, CoreError> {
         if GROUP_CHAIN.try_with(|_| ()).is_ok() {
-            return self
-                .listen_packet_leaf_inner(tag, dst, inbound, depth)
-                .await;
+            let dialer = self.dialer_for(tag);
+            return common::with_dialer_options(
+                dialer,
+                Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
+            )
+            .await;
         }
         let chain = Arc::new(Mutex::new((Vec::new(), false)));
+        let dialer = self.dialer_for(tag);
         let conn = GROUP_CHAIN
             .scope(
                 chain.clone(),
-                self.listen_packet_leaf_inner(tag, dst, inbound, depth),
+                common::with_dialer_options(
+                    dialer,
+                    Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
+                ),
             )
             .await?;
         let groups = chain.lock().unwrap().0.clone();
@@ -2103,7 +2241,7 @@ impl Engine {
                 let ips = self
                     .resolve_domain(
                         &dst.host,
-                        resolver.map(|r| r.server.as_str()),
+                        resolver.and_then(|r| r.server_tag()),
                         resolver.and_then(|r| r.strategy.as_deref()),
                         inbound,
                         false,
@@ -2951,7 +3089,7 @@ impl Engine {
                     let ips = self
                         .resolve_domain(
                             &dst.host,
-                            resolver.map(|r| r.server.as_str()),
+                            resolver.and_then(|r| r.server_tag()),
                             resolver.and_then(|r| r.strategy.as_deref()),
                             inbound,
                             false,
@@ -3040,6 +3178,8 @@ impl Engine {
         // binding, common::platform). Set before any service or
         // provider dial.
         common::set_auto_detect_interface(self.options.route.auto_detect_interface);
+        common::set_bind_interface(self.options.route.default_interface.clone());
+        common::set_default_mark(self.options.route.default_mark);
         self.start_services().await?;
         self.start_rule_sets().await?;
         self.start_providers().await?;
@@ -3254,6 +3394,9 @@ impl DialContext for Engine {
     fn options(&self) -> &Options {
         &self.options
     }
+    fn log(&self, level: common::LogLevel, message: String) {
+        Engine::log(self, level, message);
+    }
     fn resolve_domain<'a>(
         &'a self,
         host: &'a str,
@@ -3310,7 +3453,7 @@ impl DialContext for Engine {
                     let ips = engine
                         .resolve_domain(
                             &target.host,
-                            resolver.map(|r| r.server.as_str()),
+                            resolver.and_then(|r| r.server_tag()),
                             resolver.and_then(|r| r.strategy.as_deref()),
                             &target.inbound,
                             true,
@@ -3580,4 +3723,104 @@ pub(crate) fn expand_server_ports(server_ports: &[String]) -> Result<Vec<u16>, C
         }
     }
     Ok(ports)
+}
+
+/// Neighbor lookup for route.find_neighbor: MAC from the kernel
+/// ARP table (`/proc/net/arp`, Linux/Android), MAC/hostname from
+/// DHCP lease files (dnsmasq `timestamp mac ip hostname id` and
+/// ISC dhcpd.leases `lease ip { hardware ethernet mac;
+/// client-hostname "name"; }`).
+pub(crate) fn neighbor_lookup(
+    source_ip: IpAddr,
+    dhcp_lease_files: &[String],
+) -> (Option<String>, Option<String>) {
+    let mut mac = None;
+    let mut hostname = None;
+    if let Ok(arp) = std::fs::read_to_string("/proc/net/arp") {
+        for line in arp.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 4 && fields[0] == source_ip.to_string() {
+                let candidate = fields[3].to_ascii_lowercase();
+                if candidate != "00:00:00:00:00:00" {
+                    mac = Some(candidate);
+                }
+            }
+        }
+    }
+    for path in dhcp_lease_files {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        // dnsmasq lease lines.
+        for line in content.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 4 && fields[2] == source_ip.to_string() {
+                if mac.is_none() {
+                    mac = Some(fields[1].to_ascii_lowercase());
+                }
+                if fields[3] != "*" {
+                    hostname = Some(fields[3].to_string());
+                }
+            }
+        }
+        // ISC dhcpd.leases blocks; last block for the IP wins.
+        let mut current_ip: Option<String> = None;
+        for line in content.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("lease ") {
+                current_ip = rest
+                    .trim_end_matches('{')
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_string);
+            } else if current_ip.as_deref() == Some(source_ip.to_string().as_str()) {
+                if let Some(rest) = line.strip_prefix("hardware ethernet ") {
+                    mac = Some(rest.trim_end_matches(';').trim().to_ascii_lowercase());
+                } else if let Some(rest) = line.strip_prefix("client-hostname ") {
+                    hostname = Some(
+                        rest.trim_end_matches(';')
+                            .trim()
+                            .trim_matches('"')
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    (mac, hostname.filter(|h| !h.is_empty()))
+}
+
+#[cfg(test)]
+mod neighbor_tests {
+    use super::neighbor_lookup;
+    use std::net::IpAddr;
+
+    #[test]
+    fn dhcp_lease_files_dnsmasq_and_isc() {
+        let dir = std::env::temp_dir().join(format!("sb-neighbor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dnsmasq = dir.join("dnsmasq.leases");
+        std::fs::write(
+            &dnsmasq,
+            "1893456000 AA:BB:CC:DD:EE:FF 192.168.1.50 phone-1 01:aa\n\
+             1893456000 11:22:33:44:55:66 192.168.1.51 * *\n",
+        )
+        .unwrap();
+        let ip: IpAddr = "192.168.1.50".parse().unwrap();
+        let (mac, hostname) = neighbor_lookup(ip, &[dnsmasq.to_string_lossy().into_owned()]);
+        assert_eq!(mac.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(hostname.as_deref(), Some("phone-1"));
+
+        let isc = dir.join("dhcpd.leases");
+        std::fs::write(
+            &isc,
+            "lease 192.168.1.60 {\n  hardware ethernet 00:11:22:33:44:55;\n  client-hostname \"laptop\";\n}\n",
+        )
+        .unwrap();
+        let ip: IpAddr = "192.168.1.60".parse().unwrap();
+        let (mac, hostname) = neighbor_lookup(ip, &[isc.to_string_lossy().into_owned()]);
+        assert_eq!(mac.as_deref(), Some("00:11:22:33:44:55"));
+        assert_eq!(hostname.as_deref(), Some("laptop"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

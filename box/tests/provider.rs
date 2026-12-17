@@ -667,3 +667,89 @@ fn override_tls_utls_reality_ech_merge() {
         other => panic!("{other:?}"),
     }
 }
+
+#[tokio::test]
+async fn remote_provider_http_client_default_reference_and_inline() {
+    // http_client_provider_test.go: route default client headers
+    // win over provider user_agent; tag reference and inline
+    // client (with domain_resolver) are honored for downloads.
+    let upstream = upstream_socks().await;
+    let body = format!(
+        r#"{{"outbounds":[{{"type":"socks","tag":"node","server":"127.0.0.1","server_port":{}}}]}}"#,
+        upstream.port()
+    );
+    let state = Arc::new(Mutex::new(RemoteState {
+        body,
+        etag: "v1".into(),
+        status: 200,
+        ..Default::default()
+    }));
+    let server = remote_server(state.clone()).await;
+
+    // Default mode: no provider http_client, route default wins.
+    let json = format!(
+        r#"{{
+          "dns": {{"servers":[{{"type":"hosts","tag":"hosts","predefined":{{"sub.test":["127.0.0.1"]}}}}],"final":"hosts"}},
+          "http_clients":[
+            {{"tag":"first","headers":{{"User-Agent":"wrong-agent"}}}},
+            {{"tag":"chosen","headers":{{"User-Agent":"client-agent"}}}}
+          ],
+          "outbounds":[{{"type":"direct","tag":"direct"}}],
+          "providers":[{{"type":"remote","tag":"p","url":"http://sub.test:{}/sub",
+                         "user_agent":"provider-agent","update_interval":"-1s"}}],
+          "route":{{"default_http_client":"chosen","default_domain_resolver":"hosts","final":"direct"}}
+        }}"#,
+        server.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+    assert_eq!(state.lock().unwrap().seen_user_agent, "client-agent");
+
+    // Reference mode.
+    state.lock().unwrap().seen_user_agent.clear();
+    let json = format!(
+        r#"{{
+          "http_clients":[{{"tag":"chosen","headers":{{"User-Agent":"client-agent"}}}}],
+          "outbounds":[{{"type":"direct","tag":"direct"}}],
+          "providers":[{{"type":"remote","tag":"p","url":"http://{server}/sub",
+                         "http_client":"chosen","update_interval":"-1s"}}],
+          "route":{{"final":"direct"}}
+        }}"#
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+    assert_eq!(state.lock().unwrap().seen_user_agent, "client-agent");
+
+    // Inline mode with domain_resolver for the URL host.
+    state.lock().unwrap().seen_user_agent.clear();
+    let json = format!(
+        r#"{{
+          "dns": {{"servers":[{{"type":"hosts","tag":"hosts","predefined":{{"sub.test":["127.0.0.1"]}}}}],"final":"hosts"}},
+          "outbounds":[{{"type":"direct","tag":"direct"}}],
+          "providers":[{{"type":"remote","tag":"p","url":"http://sub.test:{}/sub",
+                         "http_client":{{"domain_resolver":"hosts","headers":{{"User-Agent":"client-agent"}}}},
+                         "update_interval":"-1s"}}],
+          "route":{{"final":"direct"}}
+        }}"#,
+        server.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+    assert_eq!(state.lock().unwrap().seen_user_agent, "client-agent");
+
+    // Inline detour actually used: detour to block fails download,
+    // detour to direct succeeds.
+    let json = format!(
+        r#"{{
+          "outbounds":[{{"type":"direct","tag":"direct"}},{{"type":"block","tag":"block"}}],
+          "providers":[{{"type":"remote","tag":"p","url":"http://{server}/sub",
+                         "http_client":{{"detour":"block"}},"update_interval":"-1s"}}],
+          "route":{{"final":"direct"}}
+        }}"#
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    assert!(engine.start_inbounds().await.is_err() || engine.provider_nodes("p").is_empty());
+}

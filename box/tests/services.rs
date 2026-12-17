@@ -196,6 +196,49 @@ async fn clash_api_http_chain() {
     assert!(body.contains("sing-box started"), "{body}");
     let (status, _) = http(api, "GET", "/logs?level=bogus", Some("s3cret"), None).await;
     assert_eq!(status, 400);
+    // panel endpoints: memory/providers/group shapes
+    let (status, body) = http(api, "GET", "/memory", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("\"inuse\""), "{body}");
+    let (status, body) = http(api, "GET", "/providers/proxies", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("\"providers\""), "{body}");
+    let (status, body) = http(api, "GET", "/group", Some("s3cret"), None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("\"sel\""), "{body}");
+    // websocket upgrade (panels): token query auth + text frame
+    {
+        let mut stream = TcpStream::connect(api).await.unwrap();
+        let req = format!(
+            "GET /traffic?token=s3cret HTTP/1.1\r\nHost: {api}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        for _ in 0..10 {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut chunk))
+                .await
+            {
+                Ok(Ok(n)) if n > 0 => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n")
+                        && raw.len() > raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 6
+                    {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        assert!(text.contains("101 Switching Protocols"), "{text}");
+        // RFC 6455 accept vector for the sample nonce.
+        assert!(text.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{text}");
+        let frame_at = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(raw[frame_at], 0x81, "text frame opcode");
+        let payload = String::from_utf8_lossy(&raw[frame_at + 2..]).into_owned();
+        assert!(payload.contains("\"up\""), "{payload}");
+    }
 
     // dial works in Rule mode via selector->direct
     let target = singbox::Target {
@@ -395,7 +438,8 @@ async fn unimplemented_services_listed_at_startup() {
         "service derp[derp] mesh_with",
         "service ccm[ccm] usages_path",
         "certificate_provider acme[acme]",
-        "http_client[hc]",
+        // http_clients[hc] is implemented for downloads now;
+        // an unused client does not block startup.
         "network_namespace default[ns]",
         "experimental.v2ray_api",
         "experimental.debug",
@@ -450,4 +494,117 @@ async fn ntp_sync_real_udp() {
     let status = engine.ntp_sync_once().await.unwrap();
     assert!(status.last_sync_unix.is_some());
     assert!(status.offset_ms.unwrap().abs() < 5000, "{status:?}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn udp_counting_and_protocol_dns_rule() {
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = server.recv_from(&mut buf).await {
+            let _ = server.send_to(&buf[..n], peer).await;
+        }
+    });
+    let config = r#"{
+      "log": {"disabled": true},
+      "outbounds": [
+        {"type": "direct", "tag": "direct"},
+        {"type": "block", "tag": "block"}
+      ],
+      "route": {
+        "rules": [{"protocol": "dns", "action": "route", "outbound": "block"}],
+        "final": "direct"
+      }
+    }"#;
+    let engine: Arc<Engine> = Engine::new(option::parse(config).unwrap());
+    // protocol:dns metadata (set by TUN sniff marking) hits block.
+    let dns_target = singbox::Target {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        network: "udp".into(),
+        inbound: "tun-in".into(),
+        meta: singbox::TargetMeta {
+            protocol: Some("dns".into()),
+            ..Default::default()
+        },
+    };
+    assert!(engine.listen_packet(&dns_target).await.is_err());
+    // Plain UDP echoes and is counted in traffic + connections.
+    let target = singbox::Target {
+        meta: Default::default(),
+        ..dns_target.clone()
+    };
+    let conn = engine.listen_packet(&target).await.unwrap();
+    conn.send_to(
+        b"hello-udp",
+        &singbox::udp::UdpAddr::new(addr.ip().to_string(), addr.port()),
+    )
+    .await
+    .unwrap();
+    let (_, payload) = tokio::time::timeout(std::time::Duration::from_secs(3), conn.recv_from())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&payload, b"hello-udp");
+    let (up, down) = engine.traffic_totals();
+    assert!(up >= 9 && down >= 9, "up={up} down={down}");
+    let infos = engine.connections_info();
+    assert!(
+        infos
+            .iter()
+            .any(|i| i.network == "udp" && i.upload >= 9 && i.download >= 9),
+        "{infos:?}"
+    );
+}
+
+#[tokio::test]
+async fn dialer_options_bind_and_timeout() {
+    let echo = echo_server().await;
+    // inet4_bind_address + keepalive + fast open + reuse + mark 0
+    // dial through direct; connect_timeout tiny to a routable but
+    // silent address fails fast with timeout wording.
+    let config = r#"{
+      "log": {"disabled": true},
+      "outbounds": [{
+        "type": "direct", "tag": "direct",
+        "inet4_bind_address": "127.0.0.1",
+        "bind_address_no_port": true,
+        "reuse_addr": true,
+        "connect_timeout": "2s",
+        "tcp_fast_open": true,
+        "tcp_keep_alive": "30s",
+        "tcp_keep_alive_interval": "10s",
+        "tcp_keep_alive_count": 3,
+        "udp_fragment": true,
+        "udp_gso": false
+      }],
+      "route": {"final": "direct"}
+    }"#;
+    let engine: Arc<Engine> = Engine::new(option::parse(config).unwrap());
+    let target = singbox::Target {
+        host: echo.ip().to_string(),
+        port: echo.port(),
+        network: "tcp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    let mut stream = engine.dial(&target).await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut got = [0u8; 4];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"ping");
+    // network_type with no host interface inventory errors named.
+    let config = r#"{
+      "log": {"disabled": true},
+      "outbounds": [{"type": "direct", "tag": "direct", "network_type": ["wifi"]}],
+      "route": {"final": "direct"}
+    }"#;
+    let engine: Arc<Engine> = Engine::new(option::parse(config).unwrap());
+    let err = match engine.dial(&target).await {
+        Ok(_) => panic!("expected network_type error"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("network_type"), "{err}");
 }

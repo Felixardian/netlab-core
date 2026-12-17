@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 pub struct Endpoint {
     pub tag: String,
     pub kind: EndpointKind,
+    pub dialer: common::DialerOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +57,18 @@ impl Endpoint {
             _ => None,
         }
     }
+
+    pub fn domain_resolver_mut(&mut self) -> Option<&mut Option<DomainResolver>> {
+        match &mut self.kind {
+            EndpointKind::WireGuard(o) => Some(&mut o.domain_resolver),
+            EndpointKind::MasqueClient(o) => Some(&mut o.common.domain_resolver),
+            EndpointKind::OpenVpnClient(o) => Some(&mut o.common.domain_resolver),
+            EndpointKind::OpenConnect(o) => Some(&mut o.common.domain_resolver),
+            EndpointKind::IkeV2Client(o) => Some(&mut o.common.domain_resolver),
+            EndpointKind::Tailscale(o) => Some(&mut o.domain_resolver),
+            _ => None,
+        }
+    }
 }
 
 /// `option/wireguard.go` WireGuardEndpointOptions (+ DialerOptions).
@@ -99,45 +112,57 @@ pub(crate) fn parse_endpoint(v: &Value, index: usize) -> Result<Endpoint, Config
     let obj = obj_of(v, "endpoint")?;
     let ty = get_str(obj, "type").ok_or_else(|| invalid("endpoint missing type"))?;
     let tag = tag_of(obj, index);
-    match ty.as_str() {
+    let dialer = parse_dialer_options(obj, &format!("{ty} endpoint"))?;
+    let mut endpoint = match ty.as_str() {
         "wireguard" => Ok(Endpoint {
             tag,
             kind: EndpointKind::WireGuard(Box::new(parse_wireguard(obj)?)),
+            dialer: Default::default(),
         }),
         "masque-client" => Ok(Endpoint {
             tag,
             kind: EndpointKind::MasqueClient(Box::new(parse_masque_client(obj)?)),
+            dialer: Default::default(),
         }),
         "masque-server" => Ok(Endpoint {
             tag,
             kind: EndpointKind::MasqueServer(Box::new(parse_masque_server(obj)?)),
+            dialer: Default::default(),
         }),
         "openvpn-client" => Ok(Endpoint {
             tag,
             kind: EndpointKind::OpenVpnClient(Box::new(parse_openvpn_client(obj)?)),
+            dialer: Default::default(),
         }),
         "openvpn-server" => Ok(Endpoint {
             tag,
             kind: EndpointKind::OpenVpnServer(Box::new(parse_openvpn_server(obj)?)),
+            dialer: Default::default(),
         }),
         "openconnect" => Ok(Endpoint {
             tag,
             kind: EndpointKind::OpenConnect(Box::new(parse_openconnect(obj)?)),
+            dialer: Default::default(),
         }),
         "ikev2-client" => Ok(Endpoint {
             tag,
             kind: EndpointKind::IkeV2Client(Box::new(parse_ikev2_client(obj)?)),
+            dialer: Default::default(),
         }),
         "ikev2-server" => Ok(Endpoint {
             tag,
             kind: EndpointKind::IkeV2Server(Box::new(parse_ikev2_server(obj)?)),
+            dialer: Default::default(),
         }),
         "tailscale" => Ok(Endpoint {
             tag,
             kind: EndpointKind::Tailscale(Box::new(parse_tailscale(obj)?)),
+            dialer: Default::default(),
         }),
         other => Err(invalid(format!("unknown endpoint type: {other}"))),
-    }
+    }?;
+    endpoint.dialer = dialer;
+    Ok(endpoint)
 }
 
 /// option/wireguard.go + protocol/wireguard/endpoint.go +
@@ -164,7 +189,7 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
         "domain_resolver",
         "network",
     ];
-    keys.extend(DIALER_UNIMPL);
+    keys.extend(DIALER_EXTRA_KEYS);
     let mut problems: Vec<String> = Vec::new();
     for key in obj.keys() {
         if !keys.contains(&key.as_str()) {
@@ -874,7 +899,7 @@ pub(crate) fn parse_masque_client(
         "max_concurrent_unidirectional_streams",
     ];
     allowed.extend(VPN_COMMON_KEYS);
-    allowed.extend(DIALER_UNIMPL);
+    allowed.extend(DIALER_EXTRA_KEYS);
     let mut problems = vpn_problems(
         obj,
         what,
@@ -1261,7 +1286,7 @@ pub(crate) fn parse_openvpn_client(
         "explicit_exit_notify",
     ];
     allowed.extend(VPN_COMMON_KEYS);
-    allowed.extend(DIALER_UNIMPL);
+    allowed.extend(DIALER_EXTRA_KEYS);
     let mut problems = vpn_problems(
         obj,
         what,
@@ -1572,7 +1597,7 @@ pub(crate) fn parse_openconnect(
         "form_entries",
     ];
     allowed.extend(VPN_COMMON_KEYS);
-    allowed.extend(DIALER_UNIMPL);
+    allowed.extend(DIALER_EXTRA_KEYS);
     let mut problems = vpn_problems(
         obj,
         what,
@@ -1744,7 +1769,7 @@ pub(crate) fn parse_ikev2_client(
         "eap_tls",
     ];
     allowed.extend(VPN_COMMON_KEYS);
-    allowed.extend(DIALER_UNIMPL);
+    allowed.extend(DIALER_EXTRA_KEYS);
     let mut problems = vpn_problems(
         obj,
         what,
@@ -1923,7 +1948,7 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         "taildrop_directory",
         "on_demand",
     ];
-    allowed.extend(DIALER_UNIMPL);
+    allowed.extend(DIALER_EXTRA_KEYS);
     let mut problems = vpn_problems(obj, what, &allowed, &[]);
     let mut out = TailscaleOptions {
         detour: get_str(obj, "detour").filter(|d| !d.is_empty()),
