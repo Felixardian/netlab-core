@@ -5220,6 +5220,7 @@ dependencies = [
  "getrandom 0.3.4",
  "h2",
  "http",
+ "ml-kem",
  "quinn",
  "quinn-proto",
  "ring",

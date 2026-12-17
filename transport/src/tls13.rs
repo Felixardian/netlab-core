@@ -14,8 +14,10 @@
 //! padding. Deviations (explicit, not equivalent to utls):
 //! - TLS 1.3 only; a TLS 1.2-only server is rejected (utls parrots
 //!   also offer TLS 1.2). HelloRetryRequest for groups other than
-//!   x25519/secp256r1 is rejected; no X25519MLKEM768 key share
-//!   (chrome_pq* therefore only approximates the group list).
+//!   x25519/secp256r1/X25519MLKEM768 is rejected. Chrome shapes
+//!   send a real X25519MLKEM768 key share (draft-ietf-tls-
+//!   ecdhe-mlkem: ek||x25519pk, ct||x25519pk, ss=mlkem||x25519),
+//!   which current XTLS REALITY servers require before X25519.
 //! - No PSK/session resumption (chrome_psk* shapes omit the PSK
 //!   extension), no ECH extension, no delegated credentials /
 //!   record-size-limit handling beyond advertising, extension
@@ -267,11 +269,10 @@ struct Shape {
 }
 
 fn chrome_shape(pq: bool) -> Shape {
-    let mut groups = vec![];
-    if pq {
-        groups.push(4588); // X25519MLKEM768 (advertised, no share: deviation)
-    }
-    groups.extend([29, 23, 24]);
+    let _ = pq;
+    // Modern Chrome (and current REALITY servers) require the
+    // X25519MLKEM768 share first.
+    let groups = vec![4588, 29, 23, 24];
     Shape {
         ciphers: vec![
             0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
@@ -300,7 +301,7 @@ fn chrome_shape(pq: bool) -> Shape {
         ],
         grease: true,
         default_alpn: vec!["h2".into(), "http/1.1".into()],
-        key_shares: vec![29, 23],
+        key_shares: vec![4588, 29],
     }
 }
 
@@ -423,6 +424,10 @@ enum SharePrivate {
     X25519(x25519_dalek::StaticSecret),
     P256(ring::agreement::EphemeralPrivateKey),
     P384(ring::agreement::EphemeralPrivateKey),
+    X25519MlKem768 {
+        dk: ml_kem::DecapsulationKey768,
+        x25519: x25519_dalek::StaticSecret,
+    },
 }
 
 struct KeyShare {
@@ -476,6 +481,24 @@ fn gen_key_share(group: u16) -> Result<KeyShare, CoreError> {
                 public,
             })
         }
+        4588 => {
+            // draft-ietf-tls-ecdhe-mlkem X25519MLKEM768 client
+            // share: ML-KEM-768 encapsulation key || X25519 pk.
+            let mut seed = [0u8; 64];
+            seed.copy_from_slice(&rand_bytes(64));
+            let dk = ml_kem::DecapsulationKey768::from_seed(ml_kem::Seed::from(seed));
+            use ml_kem::KeyExport as _;
+            let mut public = dk.encapsulation_key().to_bytes().to_vec();
+            let mut secret = [0u8; 32];
+            secret.copy_from_slice(&rand_bytes(32));
+            let x25519 = x25519_dalek::StaticSecret::from(secret);
+            public.extend_from_slice(x25519_dalek::PublicKey::from(&x25519).as_bytes());
+            Ok(KeyShare {
+                group,
+                private: SharePrivate::X25519MlKem768 { dk, x25519 },
+                public,
+            })
+        }
         other => Err(msg(format!("tls13: unsupported key share group {other}"))),
     }
 }
@@ -505,6 +528,24 @@ impl KeyShare {
                 |secret| secret.to_vec(),
             )
             .map_err(|_| msg("tls13: key agreement failed")),
+            SharePrivate::X25519MlKem768 { dk, x25519 } => {
+                // Server share: ML-KEM ciphertext (1088) ||
+                // X25519 pk (32); shared = mlkem ss || x25519 ss.
+                use ml_kem::Decapsulate as _;
+                if peer_public.len() != 1088 + 32 {
+                    return Err(msg("tls13: bad X25519MLKEM768 key share"));
+                }
+                let ct = ml_kem::ml_kem_768::Ciphertext::try_from(&peer_public[..1088])
+                    .map_err(|_| msg("tls13: bad ML-KEM ciphertext"))?;
+                let mut shared = dk.decapsulate(&ct).to_vec();
+                let peer: [u8; 32] = peer_public[1088..].try_into().unwrap();
+                let x_shared = x25519.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+                if x_shared.as_bytes() == &[0u8; 32] {
+                    return Err(msg("tls13: key agreement failed"));
+                }
+                shared.extend_from_slice(x_shared.as_bytes());
+                Ok(shared)
+            }
         }
     }
     fn x25519_secret(&self) -> Option<&x25519_dalek::StaticSecret> {
@@ -995,11 +1036,21 @@ pub async fn dial_tls13(
         .as_ref()
         .map(|u| u.fingerprint.as_str())
         .unwrap_or("");
-    let shape = shape_for(fingerprint);
+    let mut shape = shape_for(fingerprint);
     let reality = tls.reality.as_ref().filter(|r| r.enabled);
+    if reality.is_some() && !shape.groups.contains(&4588) {
+        shape.groups.insert(0, 4588);
+    }
     let mut share_groups = shape.key_shares.clone();
-    if reality.is_some() && !share_groups.contains(&29) {
-        share_groups.insert(0, 29);
+    if reality.is_some() {
+        // Current XTLS REALITY servers reject hellos without an
+        // X25519MLKEM768 share before X25519 (XTLS/REALITY tls.go).
+        if !share_groups.contains(&29) {
+            share_groups.insert(0, 29);
+        }
+        if !share_groups.contains(&4588) {
+            share_groups.insert(0, 4588);
+        }
     }
     let mut shares: Vec<KeyShare> = Vec::new();
     for group in &share_groups {
@@ -1092,7 +1143,7 @@ pub async fn dial_tls13(
             // REALITY auth is bound to the first ClientHello bytes.
             return Err(msg("reality: HelloRetryRequest unsupported"));
         }
-        if ![29u16, 23, 24].contains(&group) {
+        if ![4588u16, 29, 23, 24].contains(&group) {
             return Err(msg(format!(
                 "tls13: HelloRetryRequest selected unsupported group {group}"
             )));
