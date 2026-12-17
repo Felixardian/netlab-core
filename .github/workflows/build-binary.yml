@@ -14,8 +14,8 @@ jobs:
         include:
           - target: aarch64-unknown-linux-musl
             artifact: sing-box-linux-arm64
-            cc: aarch64-linux-musl-gcc
-            cxx: aarch64-linux-musl-g++
+            cc: /tmp/zig-cc
+            cxx: /tmp/zig-cxx
           - target: x86_64-unknown-linux-musl
             artifact: sing-box-linux-x86_64
             cc: musl-gcc
@@ -36,9 +36,13 @@ jobs:
       - name: Install musl cross toolchain
         run: |
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-            for i in 1 2 3; do curl -fL --retry 3 -o /tmp/musl-cross.tgz https://musl.cc/aarch64-linux-musl-cross.tgz && tar tzf /tmp/musl-cross.tgz >/dev/null && break || sleep 5; done
-            tar xzf /tmp/musl-cross.tgz -C /tmp
-            echo "/tmp/aarch64-linux-musl-cross/bin" >> "$GITHUB_PATH"
+            # musl.cc downloads are unreliable; zig cc bundles the
+            # musl libc headers and cross-links aarch64-musl.
+            curl -fL --retry 3 -o /tmp/zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+            tar xJf /tmp/zig.tar.xz -C /tmp
+            printf '#!/bin/sh\nexec /tmp/zig-linux-x86_64-0.13.0/zig cc -target aarch64-linux-musl "$@"\n' > /tmp/zig-cc
+            printf '#!/bin/sh\nexec /tmp/zig-linux-x86_64-0.13.0/zig c++ -target aarch64-linux-musl "$@"\n' > /tmp/zig-cxx
+            chmod +x /tmp/zig-cc /tmp/zig-cxx
           else
             sudo apt-get update && sudo apt-get install -y musl-tools
           fi
@@ -55,7 +59,7 @@ jobs:
         run: |
           cp target/${{ matrix.target }}/release/sing-box ${{ matrix.artifact }}
           ${{ matrix.cc }} -dumpmachine || true
-          strip ${{ matrix.artifact }} 2>/dev/null || aarch64-linux-musl-strip ${{ matrix.artifact }} 2>/dev/null || true
+          strip ${{ matrix.artifact }} 2>/dev/null || /tmp/zig-linux-x86_64-0.13.0/zig objcopy --strip-all ${{ matrix.artifact }} 2>/dev/null || true
           file ${{ matrix.artifact }}; sha256sum ${{ matrix.artifact }}; ls -la ${{ matrix.artifact }}
       - uses: actions/upload-artifact@v4
         with:
