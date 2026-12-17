@@ -31,4 +31,5 @@ http = { workspace = true }
 bytes = { workspace = true }
 serde_json = { workspace = true }
 x25519-dalek = { workspace = true }
+p256 = { workspace = true }
 ml-kem = { workspace = true }
