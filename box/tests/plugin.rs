@@ -240,7 +240,7 @@ async fn v2ray_plugin_server(ss_port: u16) -> u16 {
                     .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n")
                     .await
                     .unwrap();
-                let mut upstream = TcpStream::connect(("127.0.0.1", ss_port)).await.unwrap();
+                let upstream = TcpStream::connect(("127.0.0.1", ss_port)).await.unwrap();
                 let (mut cr, mut cw) = client.into_split();
                 let (mut ur, mut uw) = upstream.into_split();
                 // ws frames -> mux unwrap -> upstream
@@ -286,8 +286,7 @@ async fn v2ray_plugin_server(ss_port: u16) -> u16 {
                             if pending.len() < 6 {
                                 break;
                             }
-                            let meta_len =
-                                u16::from_be_bytes([pending[0], pending[1]]) as usize;
+                            let meta_len = u16::from_be_bytes([pending[0], pending[1]]) as usize;
                             let status = pending[4];
                             let option = pending[5];
                             if pending.len() < 2 + meta_len {
@@ -308,11 +307,7 @@ async fn v2ray_plugin_server(ss_port: u16) -> u16 {
                                 if pending.len() < offset + plen {
                                     break;
                                 }
-                                if uw
-                                    .write_all(&pending[offset..offset + plen])
-                                    .await
-                                    .is_err()
-                                {
+                                if uw.write_all(&pending[offset..offset + plen]).await.is_err() {
                                     return;
                                 }
                                 offset += plen;

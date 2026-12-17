@@ -85,7 +85,7 @@ implementing crate; the summary below must not run ahead of code.
 | anytls | done | padding scheme, UoT |
 | shadowtls | done | v1/v2/v3 server, detour injection |
 | naive | done | h2 + h3 |
-| hysteria2 | done | h3 auth, masquerade (string), salamander, udp; realm/gecko/brutal_debug error |
+| hysteria2 | done | h3 auth, masquerade (string), salamander/gecko, udp; realm registration error, brutal_debug no-op |
 | tuic | done | exporter-token auth, udp datagram + uni-stream |
 | tun | done | host packet channel + smoltcp stack, DNS hijack, MitM flows; platform fields host-owned via ffi open_tun, kernel-unimplemented fields error listing all |
 | redirect | done | SO_ORIGINAL_DST (Linux/Android; other platforms explicit error) |
@@ -108,7 +108,7 @@ route-options override are implemented.
 | block | done | |
 | socks | done | 4/4a/5 + UDP |
 | http | done | v1/v2/v3 CONNECT + CONNECT-UDP capsule |
-| shadowsocks | done | classic + 2022-blake3, tcp+udp |
+| shadowsocks | done | classic AEAD + legacy stream (aes-ctr/cfb, rc4-md5, chacha20-ietf, xchacha20) + 2022-blake3, tcp+udp, SIP003 plugin, UoT, EIH relay |
 | vless | done | vision padding, encryption mlkem768x25519plus (SBR), udp modes |
 | vmess | done | security enum, legacy, udp modes |
 | trojan | done | tcp+udp |
@@ -117,22 +117,23 @@ route-options override are implemented.
 | naive | done | h2/h3 CONNECT, padding, UoT incl. QUIC; no cronet fingerprint |
 | snell | done | v1-v6 legacy/v4/v5 records, v6 unshaped + unsafe-raw, obfs, reuse, QUIC-proxy UDP; **v6 default shaped profile errors** |
 | hysteria | done | v1 XPlus obfs, port hopping, Brutal CC |
-| hysteria2 | done | salamander obfs (gecko errors), Brutal CC when up_mbps>0, server_ports hopping (hop_interval/realm error) |
-| tuic | done | udp_over_stream UoT, cubic/bbr (new_reno errors) |
+| hysteria2 | done | salamander/gecko obfs, Brutal CC when up_mbps>0, server_ports hopping + hop_interval_max; realm client error, bbr_profile conservative/aggressive error |
+| tuic | done | udp_over_stream UoT, cubic/bbr/new_reno |
 | ssh | done | russh, password/key, host-key pinning |
 | selector | done | persistence via cache_file, interrupt_exist_connections |
 | urltest | done | health checks, tolerance, all-fail first-member fallback, SBR fallback select |
-| tor | decision | modeled; dial errors (official embeds tor process) |
+| tor | done | embedded Arti (arti-client 0.49); executable_path/detour/domain_resolver error; CI tor-bootstrap verified |
 | bridge | decision | modeled; dial errors "only L3 traffic is supported by bridge" |
 | shadowsocksr | error | rejected with official removal message |
 | dns | error | legacy type, unknown-type error |
 | pass (SBR) | done | |
-| loadbalance (SBR) | done | health checks + alive round-robin; consistent-hashing/sticky-sessions error |
+| loadbalance (SBR) | done | health checks + round-robin/consistent-hashing/sticky-sessions (FNV-1a hash + built-in suffix table deviations) |
 | cns (SBR) | done | tcp+udp |
 
 Transports ws (early data)/httpupgrade/grpc/http/quic/xhttp,
-multiplex smux/yamux/h2mux with padding (**multiplex brutal
-errors at dial**), REALITY client, uTLS ClientHello shapes, ECH
+multiplex smux/yamux/h2mux client+server with padding and
+UDP-over-mux (**multiplex brutal errors at dial**), REALITY
+client+server (dest mirror/splice), X25519MLKEM768 key share, uTLS ClientHello shapes, ECH
 handshake (HPKE DHKEM-X25519 suites; P-256/P-384 KEM and
 DNS-HTTPS query-only configs error), TLS pinning/custom
 roots/client cert/fragment, and QUIC detour (hy2/tuic/hysteria/
@@ -249,8 +250,8 @@ SBR integration step. "Type coverage complete" is not
 
 ## Explicit remaining list
 
-- Decisions: tor (embedded process), bridge (L3 backend),
-  tailscale (external implementation).
+- Decisions: bridge (L3 backend), tailscale (user decision
+  2026-12-17: not for now, explicit error).
 - Platform inbounds: cloudflared, tailcat, ebpf.
 - Corners: snell v6 shaped profile, multiplex brutal, ECH
   P-256/P-384 KEM + DNS-HTTPS query-only, OpenConnect DTLS,

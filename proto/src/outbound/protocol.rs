@@ -32,9 +32,11 @@
 //! extended identity headers, fixed+variable request header, response
 //! header validation) over `shadowaead` chunk framing.
 //!
-//! Deviations (explicit): shadowsocks stream-cipher methods, plugin,
-//! udp_over_tcp are unimplemented and error out (config layer or
-//! dial time), never silently faked. Vision padding: see vision.rs
+//! Shadowsocks legacy stream ciphers: sagernet/sing-shadowsocks
+//! `shadowstream` (EVP_BytesToKey master key, IV prefix, continuous
+//! stream cipher over socksaddr+payload; UDP IV per packet).
+//! Deviations (explicit): plugin/udp_over_tcp layering lives in
+//! engine/transport. Vision padding: see vision.rs
 //! (no direct splice). SS2022 app-data chunk size is 0x3FFF (official
 //! writer allows up to MaxPacketSize); wire format identical.
 
@@ -1131,6 +1133,360 @@ fn nonce(counter: u64, len: usize) -> Vec<u8> {
     n
 }
 
+// ---- Shadowsocks legacy stream ciphers (shadowstream) ----
+
+/// (key_len, iv_len) for legacy stream methods
+/// (option/shadowsocks.go outbound enum; inbound enum excludes
+/// them officially).
+fn ss_stream_params(method: &str) -> Option<(usize, usize)> {
+    match method {
+        "aes-128-ctr" | "aes-128-cfb" => Some((16, 16)),
+        "aes-192-ctr" | "aes-192-cfb" => Some((24, 16)),
+        "aes-256-ctr" | "aes-256-cfb" => Some((32, 16)),
+        "rc4-md5" => Some((16, 16)),
+        "chacha20-ietf" => Some((32, 12)),
+        "xchacha20" => Some((32, 24)),
+        _ => None,
+    }
+}
+
+enum AesBlock {
+    A128(aes::Aes128),
+    A192(aes::Aes192),
+    A256(aes::Aes256),
+}
+
+impl AesBlock {
+    fn new(key: &[u8]) -> Self {
+        use aes::cipher::KeyInit as _;
+        match key.len() {
+            16 => Self::A128(aes::Aes128::new(key.into())),
+            24 => Self::A192(aes::Aes192::new(key.into())),
+            _ => Self::A256(aes::Aes256::new(key.into())),
+        }
+    }
+    fn encrypt(&self, block: &mut [u8; 16]) {
+        use aes::cipher::BlockEncrypt as _;
+        match self {
+            Self::A128(c) => c.encrypt_block(block.into()),
+            Self::A192(c) => c.encrypt_block(block.into()),
+            Self::A256(c) => c.encrypt_block(block.into()),
+        }
+    }
+}
+
+fn chacha_block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
+    fn qr(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        state[a] = state[a].wrapping_add(state[b]);
+        state[d] = (state[d] ^ state[a]).rotate_left(16);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] = (state[b] ^ state[c]).rotate_left(12);
+        state[a] = state[a].wrapping_add(state[b]);
+        state[d] = (state[d] ^ state[a]).rotate_left(8);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] = (state[b] ^ state[c]).rotate_left(7);
+    }
+    let mut state = [0u32; 16];
+    state[0..4].copy_from_slice(&[0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
+    for i in 0..8 {
+        state[4 + i] = u32::from_le_bytes(key[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    state[12] = counter;
+    for i in 0..3 {
+        state[13 + i] = u32::from_le_bytes(nonce[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    let initial = state;
+    for _ in 0..10 {
+        qr(&mut state, 0, 4, 8, 12);
+        qr(&mut state, 1, 5, 9, 13);
+        qr(&mut state, 2, 6, 10, 14);
+        qr(&mut state, 3, 7, 11, 15);
+        qr(&mut state, 0, 5, 10, 15);
+        qr(&mut state, 1, 6, 11, 12);
+        qr(&mut state, 2, 7, 8, 13);
+        qr(&mut state, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&state[i].wrapping_add(initial[i]).to_le_bytes());
+    }
+    out
+}
+
+fn hchacha20(key: &[u8; 32], nonce16: &[u8]) -> [u8; 32] {
+    fn qr(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        state[a] = state[a].wrapping_add(state[b]);
+        state[d] = (state[d] ^ state[a]).rotate_left(16);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] = (state[b] ^ state[c]).rotate_left(12);
+        state[a] = state[a].wrapping_add(state[b]);
+        state[d] = (state[d] ^ state[a]).rotate_left(8);
+        state[c] = state[c].wrapping_add(state[d]);
+        state[b] = (state[b] ^ state[c]).rotate_left(7);
+    }
+    let mut state = [0u32; 16];
+    state[0..4].copy_from_slice(&[0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
+    for i in 0..8 {
+        state[4 + i] = u32::from_le_bytes(key[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    for i in 0..4 {
+        state[12 + i] = u32::from_le_bytes(nonce16[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    for _ in 0..10 {
+        qr(&mut state, 0, 4, 8, 12);
+        qr(&mut state, 1, 5, 9, 13);
+        qr(&mut state, 2, 6, 10, 14);
+        qr(&mut state, 3, 7, 11, 15);
+        qr(&mut state, 0, 5, 10, 15);
+        qr(&mut state, 1, 6, 11, 12);
+        qr(&mut state, 2, 7, 8, 13);
+        qr(&mut state, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 32];
+    for (j, i) in [0usize, 1, 2, 3, 12, 13, 14, 15].into_iter().enumerate() {
+        out[j * 4..j * 4 + 4].copy_from_slice(&state[i].to_le_bytes());
+    }
+    out
+}
+
+/// Continuous legacy stream cipher state. `encrypt` selects the
+/// CFB feedback direction (other modes are symmetric).
+enum StreamCipher {
+    AesCtr {
+        cipher: AesBlock,
+        counter: [u8; 16],
+        keystream: [u8; 16],
+        pos: usize,
+    },
+    AesCfb {
+        cipher: AesBlock,
+        feedback: [u8; 16],
+        keystream: [u8; 16],
+        pos: usize,
+        encrypt: bool,
+    },
+    ChaCha {
+        key: [u8; 32],
+        nonce: [u8; 12],
+        counter: u32,
+        keystream: [u8; 64],
+        pos: usize,
+    },
+    Rc4 {
+        state: [u8; 256],
+        i: usize,
+        j: usize,
+    },
+}
+
+impl StreamCipher {
+    fn new(method: &str, master: &[u8], iv: &[u8], encrypt: bool) -> Self {
+        match method {
+            "aes-128-ctr" | "aes-192-ctr" | "aes-256-ctr" => {
+                let cipher = AesBlock::new(master);
+                let mut counter = [0u8; 16];
+                counter.copy_from_slice(iv);
+                let mut keystream = counter;
+                cipher.encrypt(&mut keystream);
+                Self::AesCtr {
+                    cipher,
+                    counter,
+                    keystream,
+                    pos: 0,
+                }
+            }
+            "aes-128-cfb" | "aes-192-cfb" | "aes-256-cfb" => {
+                let cipher = AesBlock::new(master);
+                let mut feedback = [0u8; 16];
+                feedback.copy_from_slice(iv);
+                let mut keystream = feedback;
+                cipher.encrypt(&mut keystream);
+                Self::AesCfb {
+                    cipher,
+                    feedback,
+                    keystream,
+                    pos: 0,
+                    encrypt,
+                }
+            }
+            "chacha20-ietf" => {
+                let key: [u8; 32] = master.try_into().unwrap();
+                let nonce: [u8; 12] = iv.try_into().unwrap();
+                Self::ChaCha {
+                    keystream: chacha_block(&key, &nonce, 0),
+                    key,
+                    nonce,
+                    counter: 0,
+                    pos: 0,
+                }
+            }
+            "xchacha20" => {
+                let key32: [u8; 32] = master.try_into().unwrap();
+                let subkey = hchacha20(&key32, &iv[..16]);
+                let mut nonce = [0u8; 12];
+                nonce[4..].copy_from_slice(&iv[16..24]);
+                Self::ChaCha {
+                    keystream: chacha_block(&subkey, &nonce, 0),
+                    key: subkey,
+                    nonce,
+                    counter: 0,
+                    pos: 0,
+                }
+            }
+            _ => {
+                // rc4-md5: RC4 key = MD5(master || iv)
+                // (shadowstream rc4md5.go).
+                use md5::Digest;
+                let mut h = md5::Md5::new();
+                h.update(master);
+                h.update(iv);
+                let rc4_key = h.finalize();
+                let mut state = [0u8; 256];
+                for (i, b) in state.iter_mut().enumerate() {
+                    *b = i as u8;
+                }
+                let mut j = 0usize;
+                for i in 0..256 {
+                    j = (j + state[i] as usize + rc4_key[i % 16] as usize) % 256;
+                    state.swap(i, j);
+                }
+                Self::Rc4 { state, i: 0, j: 0 }
+            }
+        }
+    }
+
+    fn apply(&mut self, data: &mut [u8]) {
+        match self {
+            Self::AesCtr {
+                cipher,
+                counter,
+                keystream,
+                pos,
+            } => {
+                for byte in data.iter_mut() {
+                    *byte ^= keystream[*pos];
+                    *pos += 1;
+                    if *pos == 16 {
+                        *pos = 0;
+                        for k in (0..16).rev() {
+                            counter[k] = counter[k].wrapping_add(1);
+                            if counter[k] != 0 {
+                                break;
+                            }
+                        }
+                        *keystream = *counter;
+                        cipher.encrypt(keystream);
+                    }
+                }
+            }
+            Self::AesCfb {
+                cipher,
+                feedback,
+                keystream,
+                pos,
+                encrypt,
+            } => {
+                for byte in data.iter_mut() {
+                    let input = *byte;
+                    *byte ^= keystream[*pos];
+                    feedback[*pos] = if *encrypt { *byte } else { input };
+                    *pos += 1;
+                    if *pos == 16 {
+                        *pos = 0;
+                        *keystream = *feedback;
+                        cipher.encrypt(keystream);
+                    }
+                }
+            }
+            Self::ChaCha {
+                key,
+                nonce,
+                counter,
+                keystream,
+                pos,
+            } => {
+                for byte in data.iter_mut() {
+                    *byte ^= keystream[*pos];
+                    *pos += 1;
+                    if *pos == 64 {
+                        *pos = 0;
+                        *counter = counter.wrapping_add(1);
+                        *keystream = chacha_block(key, nonce, *counter);
+                    }
+                }
+            }
+            Self::Rc4 { state, i, j } => {
+                for byte in data.iter_mut() {
+                    *i = (*i + 1) % 256;
+                    *j = (*j + state[*i] as usize) % 256;
+                    state.swap(*i, *j);
+                    let k = state[(state[*i] as usize + state[*j] as usize) % 256];
+                    *byte ^= k;
+                }
+            }
+        }
+    }
+}
+
+async fn shadowsocks_stream_dial(
+    mut stream: BoxStream,
+    method: &str,
+    password: &str,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    let (key_len, iv_len) = ss_stream_params(method).unwrap();
+    let master = evp_bytes_to_key(password, key_len);
+    let iv = random_bytes(iv_len);
+    let mut enc = StreamCipher::new(method, &master, &iv, true);
+    let mut first = socksaddr(&target.host, target.port);
+    enc.apply(&mut first);
+    let mut head = iv;
+    head.extend_from_slice(&first);
+    stream.write_all(&head).await?;
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut chunk = buf[..n].to_vec();
+                    enc.apply(&mut chunk);
+                    if wr.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    let method = method.to_string();
+    tokio::spawn(async move {
+        let mut server_iv = vec![0u8; iv_len];
+        if rd.read_exact(&mut server_iv).await.is_err() {
+            return;
+        }
+        let mut dec = StreamCipher::new(&method, &master, &server_iv, false);
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut chunk = buf[..n].to_vec();
+                    dec.apply(&mut chunk);
+                    if app_wr.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = app_wr.shutdown().await;
+    });
+    Ok(Box::pin(app))
+}
+
 pub async fn shadowsocks_dial(
     mut stream: BoxStream,
     method: &str,
@@ -1145,10 +1501,11 @@ pub async fn shadowsocks_dial(
     if method.starts_with("2022-blake3-") {
         return shadowsocks2022_dial(stream, method, password, target).await;
     }
+    if ss_stream_params(method).is_some() {
+        return shadowsocks_stream_dial(stream, method, password, target).await;
+    }
     let Some(key_len) = ss_key_len(method) else {
-        return Err(msg(format!(
-            "shadowsocks method {method} unimplemented (AEAD classic + 2022-blake3 + none only; stream ciphers pending)"
-        )));
+        return Err(msg(format!("shadowsocks method {method} unimplemented")));
     };
     let master = evp_bytes_to_key(password, key_len);
     let salt = random_bytes(key_len);
@@ -1527,7 +1884,7 @@ async fn shadowsocks2022_dial(
 // ---- Shadowsocks classic UDP (shadowaead clientPacketConn) ----
 
 pub fn ss_udp_supported(method: &str) -> bool {
-    ss_key_len(method).is_some()
+    ss_key_len(method).is_some() || ss_stream_params(method).is_some()
 }
 
 /// Per-packet salt + AEAD(socksaddr || payload) with zero nonce.
@@ -1537,6 +1894,17 @@ pub fn ss_udp_encode(
     dst: &common::UdpAddr,
     payload: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
+    if let Some((key_len, iv_len)) = ss_stream_params(method) {
+        let master = evp_bytes_to_key(password, key_len);
+        let iv = random_bytes(iv_len);
+        let mut cipher = StreamCipher::new(method, &master, &iv, true);
+        let mut plain = socksaddr(&dst.host, dst.port);
+        plain.extend_from_slice(payload);
+        cipher.apply(&mut plain);
+        let mut out = iv;
+        out.extend_from_slice(&plain);
+        return Ok(out);
+    }
     let key_len = ss_key_len(method)
         .ok_or_else(|| msg(format!("shadowsocks method {method} unimplemented")))?;
     let master = evp_bytes_to_key(password, key_len);
@@ -1554,6 +1922,17 @@ pub fn ss_udp_decode(
     password: &str,
     packet: &[u8],
 ) -> Result<(common::UdpAddr, Vec<u8>), CoreError> {
+    if let Some((key_len, iv_len)) = ss_stream_params(method) {
+        if packet.len() < iv_len {
+            return Err(msg("shadowsocks udp: packet too short"));
+        }
+        let master = evp_bytes_to_key(password, key_len);
+        let mut cipher = StreamCipher::new(method, &master, &packet[..iv_len], false);
+        let mut plain = packet[iv_len..].to_vec();
+        cipher.apply(&mut plain);
+        let (dst, used) = common::parse_socksaddr(&plain)?;
+        return Ok((dst, plain[used..].to_vec()));
+    }
     let key_len = ss_key_len(method)
         .ok_or_else(|| msg(format!("shadowsocks method {method} unimplemented")))?;
     if packet.len() < key_len {
@@ -1872,4 +2251,113 @@ async fn shadowsocks2022_accept(
         let _ = wr.shutdown().await;
     });
     Ok((Box::pin(app), dst, index))
+}
+
+#[cfg(test)]
+mod ss_stream_tests {
+    use super::*;
+
+    fn hex(data: &[u8]) -> String {
+        data.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn aes_ctr_known_vector() {
+        // NIST SP 800-38A F.5.1 CTR-AES128.
+        let key: Vec<u8> = (0..16)
+            .map(|i| {
+                [
+                    0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09,
+                    0xcf, 0x4f, 0x3c,
+                ][i]
+            })
+            .collect();
+        let iv = [
+            0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd,
+            0xfe, 0xff,
+        ];
+        let mut cipher = StreamCipher::new("aes-128-ctr", &key, &iv, true);
+        let mut data = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a,
+        ];
+        cipher.apply(&mut data);
+        assert_eq!(hex(&data), "874d6191b620e3261bef6864990db6ce");
+    }
+
+    #[test]
+    fn aes_cfb_known_vector() {
+        // NIST SP 800-38A F.3.13 CFB128-AES128.
+        let key = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let iv = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let mut cipher = StreamCipher::new("aes-128-cfb", &key, &iv, true);
+        let mut data = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a, 0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac,
+            0x45, 0xaf, 0x8e, 0x51,
+        ];
+        cipher.apply(&mut data);
+        assert_eq!(
+            hex(&data),
+            "3b3fd92eb72dad20333449f8e83cfb4ac8a64537a0b3a93fcde3cdad9f1ce58b"
+        );
+    }
+
+    #[test]
+    fn chacha20_known_vector() {
+        // RFC 8439 A.1 vector #1 keystream (counter 0).
+        let key = [0u8; 32];
+        let nonce = [0u8; 12];
+        let block = chacha_block(&key, &nonce, 0);
+        assert_eq!(hex(&block[..16]), "76b8e0ada0f13d90405d6ae55386bd28");
+    }
+
+    #[test]
+    fn rc4_known_vector() {
+        // RFC 6229: key 010203040506, first keystream bytes.
+        // Via rc4-md5 construction is keyed differently, so test
+        // the raw state machine by seeding through apply on a
+        // manually built cipher.
+        let key = [1u8, 2, 3, 4, 5, 6];
+        let mut state = [0u8; 256];
+        for (i, b) in state.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let mut j = 0usize;
+        for i in 0..256 {
+            j = (j + state[i] as usize + key[i % key.len()] as usize) % 256;
+            state.swap(i, j);
+        }
+        let mut cipher = StreamCipher::Rc4 { state, i: 0, j: 0 };
+        let mut data = [0u8; 16];
+        cipher.apply(&mut data);
+        assert_eq!(hex(&data), "86b962087a5f11c57fc0174c5c84d88a");
+    }
+
+    #[test]
+    fn stream_udp_roundtrip_all_methods() {
+        for method in [
+            "aes-128-ctr",
+            "aes-192-cfb",
+            "aes-256-ctr",
+            "rc4-md5",
+            "chacha20-ietf",
+            "xchacha20",
+        ] {
+            let dst = common::UdpAddr {
+                host: "127.0.0.1".into(),
+                port: 53,
+            };
+            let packet = ss_udp_encode(method, "pw", &dst, b"hello").unwrap();
+            let (got_dst, payload) = ss_udp_decode(method, "pw", &packet).unwrap();
+            assert_eq!(got_dst.port, 53, "{method}");
+            assert_eq!(payload, b"hello", "{method}");
+        }
+    }
 }

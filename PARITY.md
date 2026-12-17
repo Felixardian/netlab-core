@@ -22,20 +22,21 @@ explicit-error (named unimplemented) / missing (absent).
 | top-level/log/ntp/certificate | 26 | 26 | 0 | 0 |
 | **total** | **857** | **857** | **0** | **0** |
 
-Platform/decision items (not counted as gaps to close by
-field work): bridge/redirect/tproxy/cloudflared/tailcat,
-hysteria-v1 server, dns dhcp/mdns — explicit
-errors. ebpf: not doing (user decision, SBR extension,
-explicit error). tor: embedded Arti backend (arti-client 0.49, rustls +
-static-sqlite); executable_path/extra_args/detour/
-domain_resolver and torrc keys other than DataDirectory are
-explicit errors; UDP unsupported as official. Real Tor
-network bootstrap not verified in CI (no network egress to
-relays assumed); Android aarch64 via android-check.
-tailscale: tailscale-rs evaluated parent-side (Android
-unsupported upstream, exit_node/subnet/accept_routes
-missing, unaudited) — not integrated, awaiting user
-decision on experimental subset vs wait.
+Conditional/runtime items still explicit-error (field script
+counts them implemented because the fields parse): server
+ECH, ACME/certificate providers, hy2 realm client + inbound
+realm registration, snell v6 shaped + tls obfs server,
+inbound quic/xhttp transports, xhttp xmux/download_settings/
+quic, bbr_profile conservative/aggressive, multiplex brutal,
+set_system_proxy, bridge L3 backend, provider endpoints.
+Platform/decision items: cloudflared/tailcat/dns dhcp/mdns
+explicit errors; ebpf not doing (user decision); tailscale
+not for now (user decision 2026-12-17, tailscale-rs Android
+unsupported/unaudited). Done since first inventory:
+redirect/tproxy, hysteria-v1 + snell servers, inbound
+REALITY server, tor via embedded Arti with CI tor-bootstrap
+verified (dispatch run), ss legacy stream ciphers + plugin,
+mux UDP-over-mux.
 
 ## dialer
 

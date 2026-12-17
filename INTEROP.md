@@ -37,9 +37,13 @@ nginx:stable, plus locally built openvpn/openconnect images.
   sandbox proxy intercepts google, so this case is
   CI-verified only). wireguard rust_to_go likewise
   CI-verified only (sandbox blocks official sendmmsg).
-  Explicit skips: vless-reality/vless-grpc/wireguard
-  go_to_rust (rust server sides unimplemented, see
-  SKIP_DIRECTIONS reasons).
+  No explicit direction skips remain: vless-grpc/http,
+  wireguard and vless-reality go_to_rust run against the Rust
+  servers (reality dest google.com:443, CI-verified only).
+  Matrix also covers hysteria/hysteria-xplus, vless-http and
+  ss-mux-{smux,yamux,h2mux,padding} incl. UDP-over-mux
+  roundtrip; client mixed inbound sets udp_timeout 2s so UDP
+  NAT sessions drain for the leak check.
 - Docker peers (`box/tests/interop.rs`, workflow job
   `docker-peers`, `#[ignore]` + `SINGBOX_RUST_INTEROP=1`):
   ss2022 outbound vs ssserver-rust, ss2022 inbound vs official
@@ -96,33 +100,33 @@ nginx:stable, plus locally built openvpn/openconnect images.
 | naive_test.go | 3 | naive docker peer | matrix vs official binary instead |
 | openconnect_test.go | 1 | openconnect endpoint | not covered |
 | openvpn_test.go | 11 | openvpn endpoint | not covered |
-| reality_test.go | 1 | reality | not covered (client implemented, server explicit error) |
-| shadowsocks_legacy_test.go | 1 | ss legacy stream | not covered |
+| reality_test.go | 1 | reality | matrix vless-reality both directions (CI dest) + xray docker peer |
+| shadowsocks_legacy_test.go | 1 | ss legacy stream | client stream ciphers implemented (known-vector unit tests); official inbound rejects legacy methods, no matrix case |
 | shadowsocks_test.go | 5 | ss classic/2022/EIH/mux/UoT | matrix ss aes128/aes256/chacha + 2022 aes128/aes256/chacha; EIH/mux/UoT not covered |
-| shadowtls_test.go | 7 | shadowtls | not covered |
+| shadowtls_test.go | 7 | shadowtls | matrix shadowtls both directions |
 | socks_test.go | 2 | socks | covered (matrix both directions) |
-| ss_plugin_test.go | 1 | ss plugin | not covered (explicit error) |
+| ss_plugin_test.go | 1 | ss plugin | obfs http/tls + v2ray ws/mux e2e vs fake plugin servers (box/tests/plugin.rs) |
 | tailcat_test.go | 1 | tailcat | platform item |
 | tfo_test.go | 1 | tcp fast open | partial (dialer option) |
 | tls_test.go | 1 | tls | partial (self e2e) |
 | trojan_test.go | 3 | trojan | matrix trojan + trojan-ws |
 | tuic_test.go | 3 | tuic | matrix tuic |
 | v2ray_api_test.go | 1 | v2ray api | partial (services) |
-| v2ray_grpc_test.go | 3 | grpc transport | not covered |
+| v2ray_grpc_test.go | 3 | grpc transport | matrix vless-grpc both directions |
 | v2ray_httpupgrade_test.go | 1 | httpupgrade | not covered |
 | v2ray_transport_test.go | 3 | transports | partial (ws matrix) |
 | v2ray_ws_test.go | 1 | ws transport | matrix vless-ws/vmess-ws/trojan-ws |
 | vmess_test.go | 2 | vmess | matrix vmess + vmess-ws |
-| wireguard_test.go | 1 | wireguard endpoint | not covered |
+| wireguard_test.go | 1 | wireguard endpoint | matrix wireguard both directions |
 | wrapper_test.go | 1 | wrapper | not covered |
 
 ## Gaps (next batches, in priority order)
 
-1. shadowtls, wireguard endpoint, vless reality/grpc,
-   vmess grpc/httpupgrade, hy2 port hopping, ss EIH/mux/UoT.
-2. Docker peers per official list (v2ray-core/xray/trojan/
-   hysteria/tuic/shadow-tls/naive images, tags to verify).
+1. vmess grpc/httpupgrade matrix cases, hy2 port hopping
+   matrix case, ss EIH/UoT matrix cases.
+2. Docker peers: xray trojan/vless-reality and official
+   hysteria2 added; remaining official images (v2ray-core,
+   tuic, shadow-tls, naive, ss legacy) tags to verify.
 3. UDP large-payload suite, QUIC suite equivalents.
-4. goleak equivalent: no direct equivalent; connection/task
-   leak check via connections snapshot returning to empty
-   after suite (not yet implemented, stated gap).
+4. goleak equivalent: clash_api /connections drain check
+   after each matrix case (implemented).

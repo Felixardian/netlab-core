@@ -249,9 +249,7 @@ impl SsUdpCodec {
                 password: password.to_string(),
             });
         }
-        Err(msg(format!(
-            "shadowsocks method {method} unimplemented (AEAD classic + 2022-blake3 + none only; stream ciphers pending)"
-        )))
+        Err(msg(format!("shadowsocks method {method} unimplemented")))
     }
 
     pub fn encode(&self, dst: &UdpAddr, payload: &[u8]) -> Result<Vec<u8>, CoreError> {
