@@ -50,4 +50,5 @@ brotli = { version = "9", default-features = false, features = ["std"] }
 jaq-core = "3"
 jaq-std = "3"
 jaq-json = { version = "2", features = ["sync"] }
+x509-parser = "0.16"
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always", "tz-fat"] }

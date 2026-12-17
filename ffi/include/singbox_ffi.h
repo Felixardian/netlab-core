@@ -27,6 +27,7 @@ extern "C" {
 typedef struct SbService SbService;
 typedef struct SbWarpTask SbWarpTask;
 typedef struct SbHttpTask SbHttpTask;
+typedef struct SbRuleSetUpdateTask SbRuleSetUpdateTask;
 
 typedef struct SbPlatformCallbacks {
     void *user_data;
@@ -211,6 +212,51 @@ typedef void (*SbScriptNotificationFn)(void *user_data,
 int32_t sbffi_ui_set_script_notification_handler(
     SbService *service, SbScriptNotificationFn callback,
     void *user_data, char **err_out);
+
+/* SBR ui_* runtime diagnostics on the running service
+ * (CommandServer ListUIProviders/UpdateUIProvider/
+ * NewUIRuleSetUpdateTask/NewUIWARPRegistrationTask,
+ * ListUIDNSTransports/ClearUIDNSCache/QueryUIDNS,
+ * TestUIRouteMatch, ProbeUIEndpoint). All require a running
+ * service; stopped service errors "local service is not
+ * running". Request/response JSON shapes mirror the Go
+ * structs; see ffi/README.md for deviations. */
+int32_t sbffi_service_ui_list_providers(SbService *service,
+                                        char **out, char **err_out);
+int32_t sbffi_service_ui_update_provider(SbService *service,
+                                         const char *tag,
+                                         char **err_out);
+/* One-shot task: run blocks until done, close cancels,
+ * join waits, destroy frees (join first). */
+int32_t sbffi_service_ui_rule_set_update_task_create(
+    SbService *service, const char *tag,
+    SbRuleSetUpdateTask **out_task, char **err_out);
+int32_t sbffi_ui_rule_set_update_task_run(
+    SbRuleSetUpdateTask *task, char **err_out);
+void sbffi_ui_rule_set_update_task_close(SbRuleSetUpdateTask *task);
+void sbffi_ui_rule_set_update_task_join(SbRuleSetUpdateTask *task);
+void sbffi_ui_rule_set_update_task_destroy(SbRuleSetUpdateTask *task);
+/* Routed WARP task: registration traffic goes through the
+ * running service; no direct fallback. Register via the
+ * sbffi_ui_warp_task_* calls above. */
+int32_t sbffi_service_ui_warp_task_create(SbService *service,
+                                          SbWarpTask **out_task,
+                                          char **err_out);
+int32_t sbffi_service_ui_list_dns_transports(SbService *service,
+                                             char **out,
+                                             char **err_out);
+int32_t sbffi_service_ui_clear_dns_cache(SbService *service,
+                                         char **err_out);
+int32_t sbffi_service_ui_query_dns(SbService *service,
+                                   const char *request, char **out,
+                                   char **err_out);
+int32_t sbffi_service_ui_test_route_match(SbService *service,
+                                          const char *request,
+                                          char **out,
+                                          char **err_out);
+int32_t sbffi_service_ui_probe_endpoint(SbService *service,
+                                        const char *request,
+                                        char **out, char **err_out);
 
 SbService *sbffi_service_create(const char *config,
                                 const SbPlatformCallbacks *callbacks,

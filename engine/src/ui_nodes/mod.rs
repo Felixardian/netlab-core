@@ -56,9 +56,11 @@ mod tests_batch3;
 use std::collections::{HashMap, HashSet};
 
 pub use batch3::{
-    decode_profile_content, encode_profile_content, read_lan_proxy_listeners,
-    remove_retired_capture_options, set_lan_proxy_enabled, DirectHttpTransport, HttpRequest,
-    HttpResponse, HttpTask, HttpTransport, NetError, ProfileContent, WarpTask, WARP_API,
+    decode_profile_content, encode_profile_content, parse_target_url_pub, parse_url_pub,
+    parsed_url_for, read_http_response_pub, read_lan_proxy_listeners,
+    remove_retired_capture_options, request_bytes_pub, set_lan_proxy_enabled, DirectHttpTransport,
+    HttpRequest, HttpResponse, HttpTask, HttpTransport, NetError, ProfileContent, WarpTask,
+    WARP_API,
 };
 pub use parse::parse_nodes;
 pub use providers::{

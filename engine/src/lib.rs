@@ -33,6 +33,7 @@ pub mod services;
 pub mod srs;
 pub mod udp;
 pub mod ui_nodes;
+pub mod ui_runtime;
 pub mod urltest;
 
 pub use adapter::RouteDecision;

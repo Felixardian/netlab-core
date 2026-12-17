@@ -1054,3 +1054,104 @@ fn ffi_local_dns_transport_lookup_round_trip() {
     );
     unsafe { sbffi_service_destroy(service) };
 }
+
+#[test]
+fn ui_runtime_service_surface() {
+    let _serial = SERIAL.lock().unwrap();
+    let echo = echo_server();
+    let host = Arc::new(MockHost::default());
+    let callbacks = mock_callbacks(&host);
+    let config = cstring(
+        r#"{
+          "dns": {"servers": [
+            {"type": "hosts", "tag": "hosts", "predefined": {"example.com": ["192.0.2.1"]}},
+            {"type": "local", "tag": "local"}
+          ], "final": "hosts"},
+          "outbounds": [{"type": "direct", "tag": "direct"}],
+          "route": {"rules": [
+            {"domain_suffix": ["example.com"], "action": "route", "outbound": "direct"}
+          ], "final": "direct"}
+        }"#,
+    );
+    unsafe {
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let mut out: *mut c_char = std::ptr::null_mut();
+        let service = sbffi_service_create(config.as_ptr(), &callbacks, &mut err);
+        assert!(!service.is_null(), "create failed");
+        // Stopped service: explicit Go-shaped error, no crash.
+        assert_eq!(
+            sbffi_service_ui_list_providers(service, &mut out, &mut err),
+            SBFFI_ERROR
+        );
+        assert_eq!(take_string(err), "local service is not running");
+        assert_eq!(sbffi_service_start(service, &mut err), SBFFI_OK);
+        // Providers Go shape (empty list here).
+        assert_eq!(
+            sbffi_service_ui_list_providers(service, &mut out, &mut err),
+            SBFFI_OK
+        );
+        assert!(take_string(out).contains("\"providers\""));
+        let tag = cstring("nope");
+        assert_eq!(
+            sbffi_service_ui_update_provider(service, tag.as_ptr(), &mut err),
+            SBFFI_ERROR
+        );
+        assert_eq!(take_string(err), "provider not found: nope");
+        // Rule-set task for a missing rule set errors at create.
+        let mut task: *mut SbRuleSetUpdateTask = std::ptr::null_mut();
+        assert_eq!(
+            sbffi_service_ui_rule_set_update_task_create(
+                service,
+                tag.as_ptr(),
+                &mut task,
+                &mut err
+            ),
+            SBFFI_ERROR
+        );
+        assert!(take_string(err).contains("rule set"));
+        // DNS transports / query / clear.
+        assert_eq!(
+            sbffi_service_ui_list_dns_transports(service, &mut out, &mut err),
+            SBFFI_OK
+        );
+        assert!(take_string(out).contains("\"tag\":\"hosts\""));
+        let request = cstring(r#"{"domain":"example.com","recordType":"A"}"#);
+        assert_eq!(
+            sbffi_service_ui_query_dns(service, request.as_ptr(), &mut out, &mut err),
+            SBFFI_OK
+        );
+        assert!(take_string(out).contains("192.0.2.1"));
+        assert_eq!(
+            sbffi_service_ui_clear_dns_cache(service, &mut err),
+            SBFFI_OK
+        );
+        // Route match + endpoint probe (TCP loopback).
+        let request = cstring(r#"{"target":"https://www.example.com/"}"#);
+        assert_eq!(
+            sbffi_service_ui_test_route_match(service, request.as_ptr(), &mut out, &mut err),
+            SBFFI_OK
+        );
+        let matched = take_string(out);
+        assert!(matched.contains("\"matchedIndex\":0"), "{matched}");
+        let request = cstring(&format!(
+            r#"{{"target":"127.0.0.1:{}","mode":"tcp"}}"#,
+            echo.port()
+        ));
+        assert_eq!(
+            sbffi_service_ui_probe_endpoint(service, request.as_ptr(), &mut out, &mut err),
+            SBFFI_OK
+        );
+        assert!(take_string(out).contains("\"success\":true"));
+        // Routed WARP task create/close/destroy (no registration,
+        // so no network).
+        let mut warp: *mut SbWarpTask = std::ptr::null_mut();
+        assert_eq!(
+            sbffi_service_ui_warp_task_create(service, &mut warp, &mut err),
+            SBFFI_OK
+        );
+        sbffi_ui_warp_task_close(warp);
+        sbffi_ui_warp_task_destroy(warp);
+        assert_eq!(sbffi_service_stop(service, &mut err), SBFFI_OK);
+        sbffi_service_destroy(service);
+    }
+}

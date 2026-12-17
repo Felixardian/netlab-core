@@ -102,6 +102,28 @@ pub enum DnsServerKind {
     },
 }
 
+impl DnsServerKind {
+    /// Official type name (`constant/dns.go`).
+    pub fn type_name(&self) -> &str {
+        match self {
+            DnsServerKind::Udp(_) => "udp",
+            DnsServerKind::Tcp(_) => "tcp",
+            DnsServerKind::Tls(_) => "tls",
+            DnsServerKind::Https { .. } => "https",
+            DnsServerKind::Quic(_) => "quic",
+            DnsServerKind::H3 { .. } => "h3",
+            DnsServerKind::Local { .. } => "local",
+            DnsServerKind::Dhcp { .. } => "dhcp",
+            DnsServerKind::Mdns { .. } => "mdns",
+            DnsServerKind::Endpoint { type_name, .. } => type_name,
+            DnsServerKind::Hosts { .. } => "hosts",
+            DnsServerKind::FakeIp { .. } => "fakeip",
+            DnsServerKind::Group { .. } => "group",
+            DnsServerKind::Resolved { .. } => "resolved",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteDns {
     pub server: String,

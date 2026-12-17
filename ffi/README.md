@@ -41,6 +41,8 @@ newer than the SBR base; SBR-only surface is marked below.
 | SBR `ui_nodes*.go` default config + node import/edit (batch 1) | `sbffi_ui_default_config`, `sbffi_ui_parse_nodes`, `sbffi_ui_add_config_nodes`, `sbffi_ui_set_config_node`, `sbffi_ui_remove_config_nodes`, `sbffi_ui_preserve_config_nodes` |
 | SBR `ui_nodes_subscription.go` + `ui_providers.go` document editing (batch 2) | `sbffi_ui_apply_subscription_nodes` (JSON `{config,tags,added,skipped,warnings}`), `sbffi_ui_retain_subscription_nodes`, `sbffi_ui_apply_provider_subscription`, `sbffi_ui_remove_provider_subscription`, `sbffi_ui_list_config_providers` |
 | SBR `ui_rule_set.go` runtime state | `sbffi_rule_sets`, `sbffi_refresh_rule_set` |
+| SBR `ui_lan.go`/`ui_capture_migration.go`/`ui_profile.go`/`ui_warp.go`/`ui_http.go`/`ui_modules.go`/`ui_processing.go` (batch 3a) | `sbffi_ui_set_lan_proxy_enabled`, `sbffi_ui_read_lan_proxy_listeners`, `sbffi_ui_remove_retired_capture_options`, `sbffi_ui_decode_profile_content`, `sbffi_ui_warp_task_*`, `sbffi_ui_http_task_*`, `sbffi_ui_describe_profile_module(_panels)`, `sbffi_ui_stop_capture`, `sbffi_ui_read_capture_status`, `sbffi_ui_generate_capture_ca`, `sbffi_ui_set_script_notification_handler` |
+| SBR `ui_providers.go`/`ui_rule_set.go`/`ui_warp.go`/`ui_dns_lookup.go`/`ui_endpoint_probe.go` runtime diagnostics (batch 3b) | `sbffi_service_ui_list_providers` (Go shape), `sbffi_service_ui_update_provider`, `sbffi_service_ui_rule_set_update_task_create` + `sbffi_ui_rule_set_update_task_run/close/join/destroy`, `sbffi_service_ui_warp_task_create` (routed, no direct fallback), `sbffi_service_ui_list_dns_transports`, `sbffi_service_ui_clear_dns_cache`, `sbffi_service_ui_query_dns`, `sbffi_service_ui_test_route_match`, `sbffi_service_ui_probe_endpoint` |
 
 Tun platform fields: host-owned fields (`auto_route`,
 `strict_route`, `route_address`, `route_exclude_address`,
@@ -86,18 +88,9 @@ yet and must not be assumed:
   HTTP client factory (`NewHTTPClient`), `Pause`/`Wake`/
   `RecordScreenState`/`ResetNetwork`/`NeedWIFIState`/
   `NeedFindProcess` (host drives refresh explicitly).
-- SBR `ui_*.go` runtime diagnostics not yet exposed:
-  ListUIProviders/UpdateUIProvider Go-shaped JSON,
-  NewUIRuleSetUpdateTask, running-service WARP task,
-  QueryUIDNS/ListUIDNSTransports/ClearUIDNSCache,
-  ProbeUIEndpoint, TestUIRouteMatch (paused for kernel parity
-  work; draft in stash). Batch 1 (default config, ParseUINodes,
-  Add/Set/Remove/PreserveUIConfigNodes), batch 2
-  (Apply/RetainUISubscriptionNodes, provider document editing)
-  and batch 3a (LAN toggle/listeners, capture migration,
-  profile decode, WARP/HTTP tasks, module describe/panels,
-  capture CA signer, script notification handler) are ported;
-  see `engine/src/ui_nodes/`. Module/MitM *runtime* is ported:
+- SBR `ui_*.go` batches 1, 2, 3a and 3b (runtime diagnostics)
+  are ported; see `engine/src/ui_nodes/` and
+  `engine/src/ui_runtime.rs`. Module/MitM *runtime* is ported:
   `sbffi_mitm_generate_ca` (cert PEM/DER + key PEM; SBR keeps the
   key in Android Keystore via a signer — the kernel exposes the
   same external-signer hook in Rust, the C surface takes cert+key
@@ -143,6 +136,13 @@ yet and must not be assumed:
 - Stop destroys engine+runtime; restart rebuilds from config
   (selector state only via `cache_file`), matching
   `CloseService`/`StartOrReloadService` instance semantics.
+- ui_* runtime diagnostics deviations: route-match `rule`/
+  `action` strings are this kernel's rendering, not Go
+  `rule.String()`; DNS `raw` is a local miekg/dns-style
+  rendering (HTTPS/SVCB rdata as hex); routed WARP checks
+  cancellation before the blocking registration and keeps the
+  engine it started with across a service reload (Go cancels
+  on instance change).
 - JNI callback interface is defined by this crate
   (`com.sbr.box.core.PlatformCallbacks`, see `src/jni.rs`); the
   SBR client implements it in Kotlin. This increment does not

@@ -694,7 +694,7 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<HttpResponse, NetError>;
 }
 
-pub(crate) struct ParsedUrl {
+pub struct ParsedUrl {
     pub scheme: String,
     pub host: String,
     pub port: u16,
@@ -1765,4 +1765,65 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// (host, port, scheme, path_query) for runtime diagnostics.
+pub fn parse_url_pub(url: &str) -> Option<(String, u16, String, String)> {
+    parse_url(url).map(|parsed| (parsed.host, parsed.port, parsed.scheme, parsed.path_query))
+}
+
+/// Target URL for ui route-match/probe (ui_route_match.go /
+/// ui_endpoint_probe.go accept ws/wss/dns/tls/tcp schemes too).
+pub fn parse_target_url_pub(url: &str) -> Option<(String, u16, String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" | "ws" => 80,
+        "https" | "wss" | "tls" => 443,
+        "dns" => 53,
+        "tcp" => 0,
+        _ => return None,
+    };
+    let (authority, path_query) = match rest.find(['/', '?', '#']) {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    };
+    let (host, port) = if let Some(stripped) = host_port.strip_prefix('[') {
+        let (host, tail) = stripped.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .map(|text| text.parse::<u16>().ok())
+            .unwrap_or(Some(default_port))?;
+        (host.to_string(), port)
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((host, port_text)) if !port_text.is_empty() => {
+                (host.to_string(), port_text.parse::<u16>().ok()?)
+            }
+            _ => (host_port.to_string(), default_port),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port, scheme, path_query.to_string()))
+}
+
+pub fn parsed_url_for(url: &str) -> Option<ParsedUrl> {
+    parse_url(url)
+}
+
+pub fn request_bytes_pub(request: &HttpRequest, parsed: &ParsedUrl) -> Vec<u8> {
+    request_bytes(request, parsed)
+}
+
+pub fn read_http_response_pub<R: Read>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<HttpResponse, NetError> {
+    read_http_response(reader, limit)
 }
