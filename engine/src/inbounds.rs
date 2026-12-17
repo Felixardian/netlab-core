@@ -65,6 +65,47 @@ impl Engine {
             .ok_or_else(|| msg(format!("inbound {} has no listen options", inbound.tag)))?;
         let udp_timeout = listen.udp_timeout_duration();
         match &inbound.kind {
+            InboundKind::Hysteria {
+                obfs,
+                users,
+                send_bps,
+                receive_bps,
+                tls,
+                quic,
+                ..
+            } => {
+                let tls = tls
+                    .as_ref()
+                    .filter(|t| t.enabled)
+                    .ok_or_else(|| msg("hysteria inbound: tls.enabled is required"))?;
+                let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
+                    .parse()
+                    .map_err(|_| msg("hysteria inbound: bad listen address"))?;
+                let endpoint = quic_server::quic_endpoint(
+                    bind,
+                    tls,
+                    &["hysteria"],
+                    quic,
+                    None,
+                    (!obfs.is_empty()).then_some(obfs.as_str()),
+                    "",
+                    None,
+                )
+                .await?;
+                let addr = endpoint.local_addr().ok();
+                tokio::spawn(quic_server::serve_hysteria1(
+                    self.clone() as Arc<dyn DialContext>,
+                    endpoint,
+                    inbound.tag.clone(),
+                    quic_server::Hy1ServerParams {
+                        users: users.clone(),
+                        send_bps: *send_bps,
+                        receive_bps: *receive_bps,
+                        udp_timeout,
+                    },
+                ));
+                Ok(addr)
+            }
             InboundKind::Hysteria2 {
                 obfs_type,
                 obfs_min_packet_size,
@@ -105,6 +146,7 @@ impl Engine {
                     &["h3"],
                     quic,
                     obfs,
+                    None,
                     if bbr_profile.is_empty() { "" } else { "bbr" },
                     gecko,
                 )
@@ -141,6 +183,7 @@ impl Engine {
                     tls,
                     &["h3"],
                     quic,
+                    None,
                     None,
                     congestion_control,
                     None,
@@ -181,6 +224,7 @@ impl Engine {
                         &["h3"],
                         &option::QuicOptions::default(),
                         None,
+                        None,
                         quic_congestion_control,
                         None,
                     )
@@ -216,6 +260,7 @@ impl Engine {
                     tls,
                     &["h3"],
                     &option::QuicOptions::default(),
+                    None,
                     None,
                     "",
                     None,
@@ -837,7 +882,9 @@ impl Engine {
                 InboundKind::Redirect { .. } | InboundKind::TProxy { .. } => {
                     server::handle_direct_at(engine, stream, &tag, source, local, None, 0).await
                 }
-                InboundKind::Hysteria2 { .. } | InboundKind::Tuic { .. } => Err(msg(format!(
+                InboundKind::Hysteria { .. }
+                | InboundKind::Hysteria2 { .. }
+                | InboundKind::Tuic { .. } => Err(msg(format!(
                     "inbound {} is QUIC-only and cannot accept TCP detour injection",
                     inbound.tag
                 ))),

@@ -576,6 +576,17 @@ pub enum InboundKind {
         strict_mode: bool,
         wildcard_sni: String,
     },
+    /// option/hysteria.go HysteriaInboundOptions; rates resolved
+    /// to bytes/s (up/up_mbps, down/down_mbps).
+    Hysteria {
+        listen: ListenOptions,
+        send_bps: u64,
+        receive_bps: u64,
+        obfs: String,
+        users: Vec<NamedUser>,
+        tls: Option<InboundTlsOptions>,
+        quic: QuicOptions,
+    },
     Hysteria2 {
         listen: ListenOptions,
         up_mbps: i64,
@@ -655,6 +666,7 @@ impl InboundKind {
             InboundKind::Trojan { .. } => "trojan",
             InboundKind::AnyTls { .. } => "anytls",
             InboundKind::ShadowTls { .. } => "shadowtls",
+            InboundKind::Hysteria { .. } => "hysteria",
             InboundKind::Hysteria2 { .. } => "hysteria2",
             InboundKind::Tuic { .. } => "tuic",
             InboundKind::Naive { .. } => "naive",
@@ -677,6 +689,7 @@ impl InboundKind {
             | InboundKind::Trojan { listen, .. }
             | InboundKind::AnyTls { listen, .. }
             | InboundKind::ShadowTls { listen, .. }
+            | InboundKind::Hysteria { listen, .. }
             | InboundKind::Hysteria2 { listen, .. }
             | InboundKind::Tuic { listen, .. }
             | InboundKind::Naive { listen, .. }
@@ -1316,11 +1329,85 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
             ]);
             allowed.extend_from_slice(QUIC_KEYS);
             check_keys(obj, &allowed, "hysteria inbound")?;
-            let _ = parse_listen(obj, "hysteria inbound")?;
-            let _ = parse_inbound_tls(obj, "hysteria inbound")?;
-            InboundKind::Unimplemented {
-                type_name: ty.clone(),
-                reason: "hysteria (v1) inbound server unimplemented".into(),
+            // protocol/hysteria/inbound.go: up/down win over
+            // up_mbps/down_mbps; user auth_str wins over auth
+            // (base64 []byte); missing speeds error in
+            // sing-quic hysteria.NewService.
+            let rate = |field: &str, mbps_field: &str| -> Result<u64, ConfigError> {
+                if let Some(v) = obj.get(field) {
+                    return crate::parse_network_bytes(v)
+                        .ok_or_else(|| invalid(format!("hysteria inbound: invalid {field}")));
+                }
+                let mbps = obj.get(mbps_field).and_then(Value::as_i64).unwrap_or(0);
+                if mbps < 0 {
+                    return Err(invalid(format!(
+                        "hysteria inbound: {mbps_field} must not be negative"
+                    )));
+                }
+                Ok(mbps as u64 * 125_000)
+            };
+            let send_bps = rate("up", "up_mbps")?;
+            let receive_bps = rate("down", "down_mbps")?;
+            if send_bps == 0 {
+                return Err(invalid("missing upload speed configuration"));
+            }
+            if receive_bps == 0 {
+                return Err(invalid("missing download speed configuration"));
+            }
+            let mut users = Vec::new();
+            if let Some(list) = obj.get("users") {
+                let list = list
+                    .as_array()
+                    .ok_or_else(|| invalid("hysteria inbound users must be an array"))?;
+                for user in list {
+                    let user = obj_of(user, "hysteria inbound user")?;
+                    check_keys(user, &["name", "auth", "auth_str"], "hysteria inbound user")?;
+                    let password = match get_str(user, "auth_str").filter(|a| !a.is_empty()) {
+                        Some(a) => a,
+                        None => match get_str(user, "auth") {
+                            Some(encoded) => crate::base64_decode_flexible(&encoded)
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                .ok_or_else(|| invalid("hysteria inbound: invalid auth base64"))?,
+                            None => String::new(),
+                        },
+                    };
+                    users.push(NamedUser {
+                        name: get_str(user, "name").unwrap_or_default(),
+                        password,
+                        ..Default::default()
+                    });
+                }
+            }
+            let mut quic = parse_quic(obj, "hysteria inbound")?;
+            if quic.connection_receive_window.is_none() {
+                quic.connection_receive_window = obj
+                    .get("recv_window_conn")
+                    .and_then(Value::as_u64)
+                    .filter(|v| *v > 0);
+            }
+            if quic.stream_receive_window.is_none() {
+                quic.stream_receive_window = obj
+                    .get("recv_window_client")
+                    .and_then(Value::as_u64)
+                    .filter(|v| *v > 0);
+            }
+            if quic.max_concurrent_streams == 0 {
+                quic.max_concurrent_streams = obj
+                    .get("max_conn_client")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+            }
+            if !quic.disable_path_mtu_discovery {
+                quic.disable_path_mtu_discovery = get_bool(obj, "disable_mtu_discovery");
+            }
+            InboundKind::Hysteria {
+                listen: parse_listen(obj, "hysteria inbound")?,
+                send_bps,
+                receive_bps,
+                obfs: get_str(obj, "obfs").unwrap_or_default(),
+                users,
+                tls: parse_inbound_tls(obj, "hysteria inbound")?,
+                quic,
             }
         }
         "snell" => {

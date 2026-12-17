@@ -92,7 +92,7 @@ implementing crate; the summary below must not run ahead of code.
 | tproxy | done | IP_TRANSPARENT TCP + UDP origdst/write-back (Linux/Android, needs CAP_NET_ADMIN) |
 | cloudflared | error | modeled, startup error |
 | tailcat | error | modeled, startup error |
-| hysteria | error | v1 server not ported (client done) |
+| hysteria | done | v1 server: control-stream auth, TCP, UDP sessions, XPlus obfs; Brutal CC not ported (rates exchanged only) |
 | snell | done | v5 (obfs none/http; tls obfs errors) + v6 unshaped/unsafe-raw server, multi-user userkey, UDP, reuse; shaped errors |
 | ebpf (SBR) | error | modeled, startup error |
 
@@ -251,8 +251,7 @@ SBR integration step. "Type coverage complete" is not
 
 - Decisions: tor (embedded process), bridge (L3 backend),
   tailscale (external implementation).
-- Platform inbounds: cloudflared, tailcat,
-  ebpf, hysteria-v1 server.
+- Platform inbounds: cloudflared, tailcat, ebpf.
 - Corners: snell v6 shaped profile, multiplex brutal, ECH
   P-256/P-384 KEM + DNS-HTTPS query-only, OpenConnect DTLS,
   MASQUE HTTP/1.1+2, IKEv2 cert/EAP/rekey, OpenVPN

@@ -85,7 +85,7 @@ nginx:stable, plus locally built openvpn/openconnect images.
 | http_test.go | 1 | http | covered (matrix both directions) |
 | http_udp_test.go | 6 | http udp | not covered |
 | hysteria2_test.go | 4 | hy2 self/in/out, salamander, port hopping | matrix hy2 + salamander; port hopping not covered |
-| hysteria_test.go | 3 | hy1 | not covered (server platform item) |
+| hysteria_test.go | 3 | hy1 | matrix hysteria + hysteria-xplus (both directions) |
 | ikev2_test.go | 7 | ikev2 endpoint | not covered |
 | inbound_detour_test.go | 1 | inbound detour | partial (self e2e) |
 | ktls_test.go | 3 | kTLS | not covered (explicit error) |

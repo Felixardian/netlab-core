@@ -454,7 +454,10 @@ fn padding_string(min: usize, max: usize) -> String {
 pub struct QuicStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
-    hy2_response: Option<Vec<u8>>,
+    /// Pending protocol response header: (is_hysteria1, buf).
+    /// hy2 TCP response / hy1 ServerResponse are stripped on
+    /// first read (sing-quic clientConn.Read).
+    response: Option<(bool, Vec<u8>)>,
 }
 
 impl QuicStream {
@@ -462,11 +465,19 @@ impl QuicStream {
         Self::new(send, recv, false)
     }
 
+    pub fn new_hy1(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
+        Self {
+            send,
+            recv,
+            response: Some((true, Vec::new())),
+        }
+    }
+
     fn new(send: quinn::SendStream, recv: quinn::RecvStream, hy2_response: bool) -> Self {
         Self {
             send,
             recv,
-            hy2_response: hy2_response.then(Vec::new),
+            response: hy2_response.then(|| (false, Vec::new())),
         }
     }
 }
@@ -506,15 +517,39 @@ fn parse_hy2_response(buf: &[u8]) -> Result<Option<usize>, String> {
     Ok(Some(total))
 }
 
+/// Parse hy1 ServerResponse (sing-quic hysteria/protocol.go):
+/// [ok u8][sessionID u32][msgLen u16][msg].
+fn parse_hy1_response(buf: &[u8]) -> Result<Option<usize>, String> {
+    if buf.len() < 7 {
+        return Ok(None);
+    }
+    let ok = buf[0] == 1;
+    let msg_len = u16::from_be_bytes([buf[5], buf[6]]) as usize;
+    if buf.len() < 7 + msg_len {
+        return Ok(None);
+    }
+    if !ok {
+        return Err(format!(
+            "remote error: {}",
+            String::from_utf8_lossy(&buf[7..7 + msg_len])
+        ));
+    }
+    Ok(Some(7 + msg_len))
+}
+
 impl AsyncRead for QuicStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if let Some(mut pending) = self.hy2_response.take() {
-            // Drain buffered post-header bytes first.
-            match parse_hy2_response(&pending) {
+        if let Some((is_hy1, mut pending)) = self.response.take() {
+            let parsed = if is_hy1 {
+                parse_hy1_response(&pending)
+            } else {
+                parse_hy2_response(&pending)
+            };
+            match parsed {
                 Ok(Some(consumed)) => {
                     let rest: Vec<u8> = pending.drain(consumed..).collect();
                     if !rest.is_empty() {
@@ -523,9 +558,13 @@ impl AsyncRead for QuicStream {
                         if n < rest.len() {
                             // Keep the remainder behind a valid empty
                             // response prefix so it drains next read.
-                            let mut again = vec![0u8, 0, 0];
+                            let mut again = if is_hy1 {
+                                vec![1u8, 0, 0, 0, 0, 0, 0]
+                            } else {
+                                vec![0u8, 0, 0]
+                            };
                             again.extend_from_slice(&rest[n..]);
-                            self.hy2_response = Some(again);
+                            self.response = Some((is_hy1, again));
                         }
                         return Poll::Ready(Ok(()));
                     }
@@ -539,18 +578,18 @@ impl AsyncRead for QuicStream {
                             if filled.is_empty() {
                                 return Poll::Ready(Err(std::io::Error::new(
                                     std::io::ErrorKind::UnexpectedEof,
-                                    "hysteria2: stream closed before TCP response",
+                                    "quic stream closed before TCP response",
                                 )));
                             }
                             pending.extend_from_slice(filled);
-                            self.hy2_response = Some(pending);
+                            self.response = Some((is_hy1, pending));
                             return self.poll_read(cx, buf);
                         }
                         Poll::Ready(Err(e)) => {
                             return Poll::Ready(Err(std::io::Error::other(e.to_string())));
                         }
                         Poll::Pending => {
-                            self.hy2_response = Some(pending);
+                            self.response = Some((is_hy1, pending));
                             return Poll::Pending;
                         }
                     }
@@ -1645,7 +1684,7 @@ pub async fn hysteria1_dial(
     send.write_all(&hy1_client_request(false, &target.host, target.port))
         .await
         .map_err(|e| msg(format!("hysteria write request: {e}")))?;
-    Ok(Box::pin(QuicStream::new(send, recv, false)))
+    Ok(Box::pin(QuicStream::new_hy1(send, recv)))
 }
 
 pub async fn hysteria1_listen_packet(

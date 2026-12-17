@@ -161,7 +161,7 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
     """Return (server_config, client_config, udp_server)."""
     listen = {"listen": "127.0.0.1", "listen_port": server_port}
     server_addr = {"server": "127.0.0.1", "server_port": server_port}
-    udp = proto in ("hysteria2", "tuic", "hysteria2-salamander", "hysteria2-gecko")
+    udp = proto in ("hysteria", "hysteria-xplus", "hysteria2", "tuic", "hysteria2-salamander", "hysteria2-gecko")
     if proto == "ss2022":
         inbound = {"type": "shadowsocks", "tag": "in", **listen,
                    "method": "2022-blake3-aes-128-gcm",
@@ -210,6 +210,16 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
         outbound = {"type": "vless", "tag": "proxy", **server_addr,
                     "uuid": UUID, "flow": "xtls-rprx-vision",
                     "tls": tls_client()}
+    elif proto in ("hysteria", "hysteria-xplus"):
+        obfs = PASSWORD if proto == "hysteria-xplus" else ""
+        inbound = {"type": "hysteria", "tag": "in", **listen,
+                   "up_mbps": 100, "down_mbps": 100, "obfs": obfs,
+                   "users": [{"name": "u", "auth_str": PASSWORD}],
+                   "tls": tls_server(cert, key, ["hysteria"])}
+        outbound = {"type": "hysteria", "tag": "proxy", **server_addr,
+                    "up_mbps": 100, "down_mbps": 100, "obfs": obfs,
+                    "auth_str": PASSWORD,
+                    "tls": tls_client(["hysteria"])}
     elif proto == "hysteria2":
         inbound = {"type": "hysteria2", "tag": "in", **listen,
                    "users": [{"name": "u", "password": PASSWORD}],
@@ -554,6 +564,7 @@ PROTOCOLS = [
     "ss2022-aes256", "ss2022-chacha",
     "trojan", "vmess", "vless", "vless-vision",
     "vless-ws", "vmess-ws", "trojan-ws",
+    "hysteria", "hysteria-xplus",
     "hysteria2", "hysteria2-salamander", "hysteria2-gecko", "tuic", "anytls",
     "socks", "http", "naive", "snell", "snell-raw",
     "vless-grpc", "shadowtls", "vless-reality", "wireguard",
