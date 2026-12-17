@@ -146,7 +146,7 @@ trojan/anytls/naive/snell/hysteria/hysteria2/tuic/cns/direct.
 | type | status | notes |
 | --- | --- | --- |
 | wireguard | done | multi-peer, allowed_ips routing, detour; system interface/on_demand error |
-| masque-client / masque-server | done | CONNECT-IP over H3; HTTP/1.1+2 variants error |
+| masque-client / masque-server | done | CONNECT-IP over H3/H2/H1 (versions 3/2/1) |
 | openvpn-client / openvpn-server | done | static_key + TLS, tls-auth/tls-crypt/tls-crypt-v2; renegotiation/compression error |
 | openconnect | done | CSTP subset; DTLS not ported, token/CSD/HIP/SAML error |
 | ikev2-client / ikev2-server | done | PSK, AES-GCM-256, Curve25519/P-256 DH; cert/EAP/MOBIKE/fragmentation error |

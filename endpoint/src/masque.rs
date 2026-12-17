@@ -21,8 +21,9 @@
 //! references are rejected explicitly (capacity 0 advertised,
 //! so peers must not use them).
 //!
-//! Deviations: HTTP/1.1 and HTTP/2 versions (option version 1/2)
-//! error at parse; no connection pooling/reconnect (official
+//! HTTP/1.1 (version 1, CONNECT upgrade) and HTTP/2 (version 2,
+//! extended CONNECT) run capsule protocol over TCP; version 3
+//! is HTTP/3 above. Deviations: no connection pooling/reconnect (official
 //! transport/masque pool.go reconnects); ICMP error synthesis for
 //! unroutable packets (transport/masque/icmp.go) not implemented
 //! (packets dropped); address assignment is first-fit from the
@@ -478,7 +479,8 @@ fn transport_config() -> quinn::TransportConfig {
 /// Shared session pump: inner packets <-> QUIC datagrams +
 /// capsule stream. `assigned` is filled by ADDRESS_ASSIGN on the
 /// client before the stack starts.
-type SessionRegistry = Arc<Mutex<Vec<(Vec<IpAddr>, Arc<Session>)>>>;
+type PacketSender = Arc<dyn Fn(&[u8]) + Send + Sync>;
+type SessionRegistry = Arc<Mutex<Vec<(Vec<IpAddr>, PacketSender)>>>;
 
 struct Session {
     conn: quinn::Connection,
@@ -667,6 +669,9 @@ pub async fn start_client(
     }
     if options.version == 2 {
         return start_client_http2(engine, tag, options).await;
+    }
+    if options.version == 1 {
+        return start_client_http1(engine, tag, options).await;
     }
     let resolver = options.common.domain_resolver.as_ref();
     let ips = engine
@@ -877,20 +882,46 @@ pub async fn start_server(
         .tls
         .clone()
         .ok_or_else(|| msg(format!("masque-server endpoint {tag}: missing tls")))?;
-    let tls_config = transport::tls::tls_server_config(&tls, &["h3"])?;
-    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
-        quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
-            .map_err(|e| msg(format!("masque-server tls: {e}")))?,
-    ));
-    server_config.transport_config(Arc::new(transport_config()));
+    let versions = if options.versions.is_empty() {
+        vec![3]
+    } else {
+        options.versions.clone()
+    };
     let (bind_host, bind_port) = options.listen.udp_bind();
     let bind: SocketAddr = format!("{bind_host}:{bind_port}").parse().map_err(|_| {
         msg(format!(
             "masque-server endpoint {tag}: invalid listen address"
         ))
     })?;
-    let endpoint = quinn::Endpoint::server(server_config, bind)
-        .map_err(|e| msg(format!("masque-server listen: {e}")))?;
+    let quic_endpoint = if versions.contains(&3) {
+        let tls_config = transport::tls::tls_server_config(&tls, &["h3"])?;
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
+                .map_err(|e| msg(format!("masque-server tls: {e}")))?,
+        ));
+        server_config.transport_config(Arc::new(transport_config()));
+        Some(
+            quinn::Endpoint::server(server_config, bind)
+                .map_err(|e| msg(format!("masque-server listen: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let tcp_listener = if versions.contains(&1) || versions.contains(&2) {
+        let (tcp_host, tcp_port) = options.listen.tcp_bind();
+        let tcp_bind: SocketAddr = format!("{tcp_host}:{tcp_port}").parse().map_err(|_| {
+            msg(format!(
+                "masque-server endpoint {tag}: invalid listen address"
+            ))
+        })?;
+        Some(
+            tokio::net::TcpListener::bind(tcp_bind)
+                .await
+                .map_err(|e| msg(format!("masque-server tcp listen: {e}")))?,
+        )
+    } else {
+        None
+    };
     let addresses = parse_addresses(&options.address);
     if addresses.is_empty() {
         return Err(msg(format!(
@@ -928,35 +959,70 @@ pub async fn start_server(
                 continue;
             };
             let sessions = sessions_out.lock().await;
-            for (client_ips, session) in sessions.iter() {
+            for (client_ips, sender) in sessions.iter() {
                 if client_ips.contains(&parsed.dst) {
-                    session.send_packet(&packet);
+                    sender(&packet);
                     break;
                 }
             }
         }
     });
     let assigned: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
-    tokio::spawn(async move {
-        while let Some(incoming) = endpoint.accept().await {
-            let engine = engine.clone();
-            let tag = tag.clone();
-            let options = options.clone();
-            let addresses = addresses.clone();
-            let inner_tx = inner_tx.clone();
-            let sessions = sessions.clone();
-            let assigned = assigned.clone();
-            tokio::spawn(async move {
-                if let Err(e) = serve_connection(
-                    engine, &tag, &options, &addresses, incoming, inner_tx, sessions, assigned,
-                )
-                .await
-                {
-                    let _ = e;
-                }
-            });
+    if let Some(listener) = tcp_listener {
+        let mut alpn: Vec<&str> = Vec::new();
+        if versions.contains(&2) {
+            alpn.push("h2");
         }
-    });
+        if versions.contains(&1) {
+            alpn.push("http/1.1");
+        }
+        let tcp_tls_config = transport::tls::tls_server_config(&tls, &alpn)?;
+        let tag_tcp = tag.clone();
+        let options_tcp = options.clone();
+        let addresses_tcp = addresses.clone();
+        let inner_tcp = inner_tx.clone();
+        let sessions_tcp = sessions.clone();
+        let assigned_tcp = assigned.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let tag = tag_tcp.clone();
+                let options = options_tcp.clone();
+                let addresses = addresses_tcp.clone();
+                let tls_config = tcp_tls_config.clone();
+                let inner_tx = inner_tcp.clone();
+                let sessions = sessions_tcp.clone();
+                let assigned = assigned_tcp.clone();
+                tokio::spawn(async move {
+                    let _ = serve_tcp_connection(
+                        tag, options, addresses, tls_config, tcp, inner_tx, sessions, assigned,
+                    )
+                    .await;
+                });
+            }
+        });
+    }
+    if let Some(endpoint) = quic_endpoint {
+        tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let engine = engine.clone();
+                let tag = tag.clone();
+                let options = options.clone();
+                let addresses = addresses.clone();
+                let inner_tx = inner_tx.clone();
+                let sessions = sessions.clone();
+                let assigned = assigned.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = serve_connection(
+                        engine, &tag, &options, &addresses, incoming, inner_tx, sessions, assigned,
+                    )
+                    .await
+                    {
+                        let _ = e;
+                    }
+                });
+            }
+        });
+    }
     Ok(handle)
 }
 
@@ -1089,10 +1155,14 @@ async fn serve_connection(
         session.write_capsules(&route_capsule(&routes)).await?;
     }
     let client_ips: Vec<IpAddr> = client_addresses.iter().map(|(_, ip, _)| *ip).collect();
+    let sender: PacketSender = {
+        let session = session.clone();
+        Arc::new(move |packet: &[u8]| session.send_packet(packet))
+    };
     sessions
         .lock()
         .await
-        .push((client_ips.clone(), session.clone()));
+        .push((client_ips.clone(), sender.clone()));
     let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
     drop(packet_out_tx);
     let (capsule_tx, mut capsule_rx) = mpsc::channel::<(u64, Vec<u8>)>(64);
@@ -1125,7 +1195,7 @@ async fn serve_connection(
     sessions
         .lock()
         .await
-        .retain(|(_, s)| !Arc::ptr_eq(s, &session));
+        .retain(|(_, s)| !Arc::ptr_eq(s, &sender));
     let mut assigned = assigned.lock().await;
     for ip in &client_ips {
         assigned.remove(ip);
@@ -1351,6 +1421,534 @@ async fn start_client_http2(
                     }
                     _ => {}
                 }
+            }
+        }
+    });
+    let mut addresses = requested;
+    if addresses.is_empty() {
+        if let Ok(Some(assigned)) =
+            tokio::time::timeout(Duration::from_secs(5), assign_rx.recv()).await
+        {
+            addresses = assigned;
+        }
+    }
+    if addresses.is_empty() {
+        return Err(msg(format!(
+            "masque-client endpoint {tag}: no address assigned (configure address or server assignment)"
+        )));
+    }
+    let mtu = if options.common.mtu == 0 {
+        DEFAULT_MTU
+    } else {
+        options.common.mtu as usize
+    };
+    let (handle, inner_tx) = start_stack(
+        tag,
+        addresses,
+        mtu,
+        options.common.udp_timeout_duration(),
+        None,
+        packet_out_tx,
+    );
+    tokio::spawn(async move {
+        while let Some(packet) = inner_buffer_rx.recv().await {
+            if inner_tx.send(packet).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(handle)
+}
+
+// ---- HTTP/1.1 + HTTP/2 server, HTTP/1.1 client ----
+
+fn capsule_datagram(packet: &[u8], include_context_id: bool) -> Vec<u8> {
+    let mut payload = Vec::new();
+    if include_context_id {
+        put_varint(&mut payload, 0);
+    }
+    payload.extend_from_slice(packet);
+    capsule(CAPSULE_DATAGRAM, &payload)
+}
+
+/// Drain complete capsules from `pending`.
+fn drain_capsules(pending: &mut Vec<u8>) -> Vec<(u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    while let Some((capsule_type, used)) = get_varint(pending) {
+        let Some((len, used2)) = get_varint(&pending[used..]) else {
+            break;
+        };
+        let total = used + used2 + len as usize;
+        if pending.len() < total {
+            break;
+        }
+        out.push((capsule_type, pending[used + used2..total].to_vec()));
+        pending.drain(..total);
+    }
+    out
+}
+
+async fn assign_client_addresses(
+    addresses: &[(IpAddr, u8)],
+    assigned: &Arc<Mutex<HashSet<IpAddr>>>,
+) -> Vec<(u64, IpAddr, u8)> {
+    let mut client_addresses = Vec::new();
+    let mut assigned = assigned.lock().await;
+    for (index, (gateway, bits)) in addresses.iter().enumerate() {
+        let mut candidate = next_ip(*gateway);
+        while assigned.contains(&candidate) || addresses.iter().any(|(ip, _)| *ip == candidate) {
+            candidate = next_ip(candidate);
+        }
+        assigned.insert(candidate);
+        client_addresses.push((index as u64, candidate, *bits));
+    }
+    client_addresses
+}
+
+fn check_basic_auth(options: &MasqueServerOptions, auth: &str) -> bool {
+    if options.users.is_empty() {
+        return true;
+    }
+    auth.strip_prefix("Basic ")
+        .and_then(base64_decode)
+        .and_then(|decoded| String::from_utf8(decoded).ok())
+        .is_some_and(|credentials| {
+            options
+                .users
+                .iter()
+                .any(|user| credentials == format!("{}:{}", user.username, user.password))
+        })
+}
+
+/// Register a TCP (h1/h2) session and pump inbound capsules
+/// until `inbound` closes. `capsule_out` carries raw capsule
+/// bytes to the writer task.
+#[allow(clippy::too_many_arguments)]
+async fn serve_tcp_session(
+    options: &MasqueServerOptions,
+    addresses: &[(IpAddr, u8)],
+    inner_tx: mpsc::Sender<Vec<u8>>,
+    sessions: SessionRegistry,
+    assigned: Arc<Mutex<HashSet<IpAddr>>>,
+    capsule_out: mpsc::Sender<Vec<u8>>,
+    mut inbound: mpsc::Receiver<Vec<u8>>,
+) {
+    let client_addresses = assign_client_addresses(addresses, &assigned).await;
+    let _ = capsule_out
+        .send(address_capsule(CAPSULE_ADDRESS_ASSIGN, &client_addresses))
+        .await;
+    if !options.advertise_routes.is_empty() {
+        let routes: Vec<(IpAddr, IpAddr, u8)> = parse_addresses(&options.advertise_routes)
+            .iter()
+            .map(|(ip, bits)| {
+                let (start, end) = prefix_range(*ip, *bits);
+                (start, end, 0)
+            })
+            .collect();
+        let _ = capsule_out.send(route_capsule(&routes)).await;
+    }
+    let client_ips: Vec<IpAddr> = client_addresses.iter().map(|(_, ip, _)| *ip).collect();
+    let sender: PacketSender = {
+        let capsule_out = capsule_out.clone();
+        Arc::new(move |packet: &[u8]| {
+            let _ = capsule_out.try_send(capsule_datagram(packet, true));
+        })
+    };
+    sessions
+        .lock()
+        .await
+        .push((client_ips.clone(), sender.clone()));
+    let mut pending: Vec<u8> = Vec::new();
+    while let Some(chunk) = inbound.recv().await {
+        pending.extend_from_slice(&chunk);
+        for (capsule_type, payload) in drain_capsules(&mut pending) {
+            match capsule_type {
+                CAPSULE_DATAGRAM => {
+                    if let Some((context_id, used)) = get_varint(&payload) {
+                        if context_id == 0 {
+                            let _ = inner_tx.send(payload[used..].to_vec()).await;
+                        }
+                    }
+                }
+                CAPSULE_ADDRESS_REQUEST => {
+                    if let Ok(requested) = parse_address_capsule(&payload) {
+                        let reply: Vec<(u64, IpAddr, u8)> = requested
+                            .iter()
+                            .filter_map(|(request_id, ip, _)| {
+                                client_addresses
+                                    .iter()
+                                    .find(|(_, assigned_ip, _)| assigned_ip == ip)
+                                    .map(|(_, assigned_ip, bits)| {
+                                        (*request_id, *assigned_ip, *bits)
+                                    })
+                            })
+                            .collect();
+                        if !reply.is_empty() {
+                            let _ = capsule_out
+                                .send(address_capsule(CAPSULE_ADDRESS_ASSIGN, &reply))
+                                .await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    sessions
+        .lock()
+        .await
+        .retain(|(_, s)| !Arc::ptr_eq(s, &sender));
+    let mut assigned = assigned.lock().await;
+    for ip in &client_ips {
+        assigned.remove(ip);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_tcp_connection(
+    tag: String,
+    options: MasqueServerOptions,
+    addresses: Vec<(IpAddr, u8)>,
+    tls_config: Arc<rustls::ServerConfig>,
+    tcp: tokio::net::TcpStream,
+    inner_tx: mpsc::Sender<Vec<u8>>,
+    sessions: SessionRegistry,
+    assigned: Arc<Mutex<HashSet<IpAddr>>>,
+) -> Result<(), CoreError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
+    let mut tls_stream = acceptor
+        .accept(tcp)
+        .await
+        .map_err(|e| msg(format!("masque-server tls: {e}")))?;
+    let alpn = tls_stream
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .map(|p| p.to_vec())
+        .unwrap_or_default();
+    if alpn == b"h2" {
+        let mut connection = h2::server::handshake(tls_stream)
+            .await
+            .map_err(|e| msg(format!("masque-server h2: {e}")))?;
+        while let Some(request) = connection.accept().await {
+            let (request, mut respond) =
+                request.map_err(|e| msg(format!("masque-server h2 accept: {e}")))?;
+            let protocol_ok = request
+                .extensions()
+                .get::<h2::ext::Protocol>()
+                .is_none_or(|p| p.as_str() == "connect-ip");
+            let auth = request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            if request.method() != http::Method::CONNECT || !protocol_ok {
+                let response = http::Response::builder().status(405).body(()).unwrap();
+                let _ = respond.send_response(response, true);
+                continue;
+            }
+            if !check_basic_auth(&options, &auth) {
+                let response = http::Response::builder().status(401).body(()).unwrap();
+                let _ = respond.send_response(response, true);
+                continue;
+            }
+            let response = http::Response::builder()
+                .status(200)
+                .header("capsule-protocol", "?1")
+                .body(())
+                .unwrap();
+            let mut send_stream = respond
+                .send_response(response, false)
+                .map_err(|e| msg(format!("masque-server h2 response: {e}")))?;
+            let mut body = request.into_body();
+            let (capsule_out_tx, mut capsule_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+            tokio::spawn(async move {
+                while let Some(data) = capsule_out_rx.recv().await {
+                    if send_stream
+                        .send_data(bytes::Bytes::from(data), false)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(1024);
+            tokio::spawn(async move {
+                while let Some(chunk) = body.data().await {
+                    let Ok(chunk) = chunk else { break };
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                    if inbound_tx.send(chunk.to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            serve_tcp_session(
+                &options,
+                &addresses,
+                inner_tx.clone(),
+                sessions.clone(),
+                assigned.clone(),
+                capsule_out_tx,
+                inbound_rx,
+            )
+            .await;
+        }
+        return Ok(());
+    }
+    // HTTP/1.1 upgrade (RFC 9484 §3.3 style): CONNECT with
+    // Upgrade: connect-ip, answer 101, then capsule stream.
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        let n = tls_stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| msg(format!("masque-server read: {e}")))?;
+        if n == 0 {
+            return Err(msg(format!("masque-server {tag}: empty request")));
+        }
+        head.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if head.len() > 64 * 1024 {
+            return Err(msg(format!("masque-server {tag}: request head too large")));
+        }
+    };
+    let head_text = String::from_utf8_lossy(&head[..head_end]).into_owned();
+    let mut lines = head_text.lines();
+    let request_line = lines.next().unwrap_or_default().to_string();
+    let mut auth = String::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("authorization") {
+                auth = value.trim().to_string();
+            }
+        }
+    }
+    if !request_line.starts_with("CONNECT ") {
+        let _ = tls_stream
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Err(msg(format!("masque-server {tag}: not a CONNECT request")));
+    }
+    if !check_basic_auth(&options, &auth) {
+        let _ = tls_stream
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Err(msg(format!("masque-server {tag}: unauthorized")));
+    }
+    tls_stream
+        .write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\n\r\n",
+        )
+        .await
+        .map_err(|e| msg(format!("masque-server write: {e}")))?;
+    let leftover = head[head_end..].to_vec();
+    let (mut read_half, mut write_half) = tokio::io::split(tls_stream);
+    let (capsule_out_tx, mut capsule_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    tokio::spawn(async move {
+        while let Some(data) = capsule_out_rx.recv().await {
+            if write_half.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+    });
+    let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(1024);
+    tokio::spawn(async move {
+        if !leftover.is_empty() && inbound_tx.send(leftover).await.is_err() {
+            return;
+        }
+        let mut buf = vec![0u8; 16384];
+        loop {
+            match read_half.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if inbound_tx.send(buf[..n].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    serve_tcp_session(
+        &options,
+        &addresses,
+        inner_tx,
+        sessions,
+        assigned,
+        capsule_out_tx,
+        inbound_rx,
+    )
+    .await;
+    Ok(())
+}
+
+/// HTTP/1.1 CONNECT-IP client (version 1): CONNECT upgrade,
+/// capsule protocol over the raw stream.
+async fn start_client_http1(
+    engine: Arc<dyn DialContext>,
+    tag: String,
+    options: MasqueClientOptions,
+) -> Result<Arc<StackHandle>, CoreError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let resolver = options.common.domain_resolver.as_ref();
+    let ips = engine
+        .resolve_domain(
+            &options.server,
+            resolver.and_then(|r| r.server_tag()),
+            resolver.and_then(|r| r.strategy.as_deref()),
+            &tag,
+            false,
+        )
+        .await?;
+    let ip = ips.first().copied().ok_or_else(|| {
+        msg(format!(
+            "masque-client endpoint {tag}: server did not resolve"
+        ))
+    })?;
+    let addr = SocketAddr::new(ip, options.server_port);
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|e| msg(format!("masque-client connect: {e}")))?;
+    let mut tls = options.tls.clone().unwrap_or_default();
+    tls.enabled = true;
+    if tls.alpn.is_empty() {
+        tls.alpn = vec!["http/1.1".to_string()];
+    }
+    let tls_config = transport::tls::tls_client_config(&tls, &options.server, None)?;
+    let server_name = tls
+        .server_name
+        .clone()
+        .unwrap_or_else(|| options.server.clone());
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+    let name = rustls::pki_types::ServerName::try_from(server_name.as_str())
+        .map_err(|e| msg(format!("masque-client server_name: {e}")))?
+        .to_owned();
+    let mut tls_stream = connector
+        .connect(name, tcp)
+        .await
+        .map_err(|e| msg(format!("masque-client tls: {e}")))?;
+    let protocol = if options.protocol.is_empty() {
+        "connect-ip"
+    } else {
+        &options.protocol
+    };
+    let mut request = format!(
+        "CONNECT {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: Upgrade\r\nUpgrade: {protocol}\r\nCapsule-Protocol: ?1\r\n",
+        expand_path(&options.path),
+        options.server,
+        options.server_port
+    );
+    if !options.username.is_empty() || !options.password.is_empty() {
+        request.push_str(&format!(
+            "Authorization: Basic {}\r\n",
+            base64_encode(format!("{}:{}", options.username, options.password).as_bytes())
+        ));
+    }
+    for (name, value) in &options.headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    tls_stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| msg(format!("masque-client write request: {e}")))?;
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let n = tls_stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(msg("masque-client: empty response"));
+            }
+            head.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok::<usize, CoreError>(pos + 4);
+            }
+            if head.len() > 64 * 1024 {
+                return Err(msg("masque-client: response head too large"));
+            }
+        }
+    })
+    .await
+    .map_err(|_| msg("masque-client: response timeout"))??;
+    let status_line = String::from_utf8_lossy(&head[..head_end])
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    if !status_line.contains(" 101") && !status_line.contains(" 200") {
+        return Err(msg(format!(
+            "masque-client endpoint {tag}: unexpected status: {status_line}"
+        )));
+    }
+    let leftover = head[head_end..].to_vec();
+    let include_context_id = options.capsule_include_context_id.unwrap_or(true);
+    let requested = parse_addresses(&options.address);
+    let (mut read_half, mut write_half) = tokio::io::split(tls_stream);
+    if !requested.is_empty() && options.address_mode != "static" {
+        let addresses: Vec<(u64, IpAddr, u8)> = requested
+            .iter()
+            .enumerate()
+            .map(|(i, (ip, bits))| (i as u64, *ip, *bits))
+            .collect();
+        write_half
+            .write_all(&address_capsule(CAPSULE_ADDRESS_REQUEST, &addresses))
+            .await
+            .map_err(|e| msg(format!("masque-client capsule: {e}")))?;
+    }
+    let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    tokio::spawn(async move {
+        while let Some(packet) = packet_out_rx.recv().await {
+            if write_half
+                .write_all(&capsule_datagram(&packet, include_context_id))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let (inner_buffer_tx, mut inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (assign_tx, mut assign_rx) = mpsc::channel::<Vec<(IpAddr, u8)>>(4);
+    tokio::spawn(async move {
+        let mut pending = leftover;
+        let mut buf = vec![0u8; 16384];
+        loop {
+            for (capsule_type, payload) in drain_capsules(&mut pending) {
+                match capsule_type {
+                    CAPSULE_DATAGRAM => {
+                        if include_context_id {
+                            if let Some((context_id, used)) = get_varint(&payload) {
+                                if context_id == 0 {
+                                    let _ = inner_buffer_tx.send(payload[used..].to_vec()).await;
+                                }
+                            }
+                        } else {
+                            let _ = inner_buffer_tx.send(payload).await;
+                        }
+                    }
+                    CAPSULE_ADDRESS_ASSIGN => {
+                        if let Ok(assigned) = parse_address_capsule(&payload) {
+                            let _ = assign_tx
+                                .send(
+                                    assigned
+                                        .into_iter()
+                                        .map(|(_, ip, bits)| (ip, bits))
+                                        .collect(),
+                                )
+                                .await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match read_half.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => pending.extend_from_slice(&buf[..n]),
             }
         }
     });

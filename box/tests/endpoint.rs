@@ -112,14 +112,14 @@ fn free_udp_port() -> u16 {
 
 #[test]
 fn endpoint_config_validation_collects_problems() {
-    // masque version 1/2 (HTTP/1.1, HTTP/2) unimplemented.
+    // masque version 1/2/3 parse; version 4 rejected.
     let err = option::parse(
         r#"{"endpoints": [{"type": "masque-client", "tag": "m",
-             "server": "example.com", "version": 1}]}"#,
+             "server": "example.com", "server_port": 443, "version": 4}]}"#,
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("version=1"), "{err}");
+    assert!(err.contains("version"), "{err}");
 
     // openconnect non-anyconnect flavors unimplemented.
     let err = option::parse(
@@ -747,4 +747,55 @@ async fn openvpn_tls_crypt_v2_real_chain() {
         b"hello tls-crypt-v2",
     )
     .await;
+}
+
+#[tokio::test]
+async fn masque_http1_http2_real_chain() {
+    for version in [1, 2] {
+        let echo_tcp = spawn_tcp_echo().await;
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+        let server_port = free_udp_port();
+        let server_json = serde_json::json!({
+            "endpoints": [{
+                "type": "masque-server", "tag": "masque-in",
+                "listen": "127.0.0.1", "listen_port": server_port,
+                "version": [version],
+                "users": [{"username": "alice", "password": "secret"}],
+                "address": ["10.9.0.1/24"],
+                "tls": {"enabled": true, "certificate": [cert_pem], "key": [key_pem]}
+            }],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct"}
+        })
+        .to_string();
+        let server = Engine::new(option::parse(&server_json).unwrap());
+        server.start_endpoints().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let client_json = format!(
+            r#"{{
+              "inbounds": [{{"type": "mixed", "tag": "mixed-in",
+                             "listen": "127.0.0.1", "listen_port": 0}}],
+              "endpoints": [{{
+                "type": "masque-client", "tag": "masque",
+                "server": "127.0.0.1", "server_port": {server_port},
+                "version": {version},
+                "username": "alice", "password": "secret",
+                "tls": {{"enabled": true, "insecure": true, "server_name": "localhost"}}
+              }}],
+              "outbounds": [{{"type": "selector", "tag": "proxy", "outbounds": ["masque"]}}],
+              "route": {{"final": "proxy"}}
+            }}"#
+        );
+        let client = std::sync::Arc::new(Engine::new(option::parse(&client_json).unwrap()));
+        let addrs = client.start_inbounds().await.unwrap();
+        socks_echo(
+            addrs["mixed-in"],
+            [127, 0, 0, 1],
+            echo_tcp,
+            format!("hello masque v{version}").as_bytes(),
+        )
+        .await;
+    }
 }

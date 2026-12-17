@@ -1006,11 +1006,6 @@ pub(crate) fn parse_masque_client(
             out.version
         ));
     }
-    if out.version == 1 {
-        problems.push(format!(
-            "{what} endpoint: unimplemented field: version=1 (HTTP/1.1 CONNECT-IP)"
-        ));
-    }
     if !out.protocol.is_empty() && !matches!(out.protocol.as_str(), "connect-ip" | "cf-connect-ip")
     {
         problems.push(format!(
@@ -1174,10 +1169,6 @@ pub(crate) fn parse_masque_server(
         if ![1, 2, 3].contains(version) {
             problems.push(format!(
                 "{what} endpoint: version: unknown value: {version}"
-            ));
-        } else if *version != 3 {
-            problems.push(format!(
-                "{what} endpoint: unimplemented field: version={version} (only HTTP/3 CONNECT-IP)"
             ));
         }
     }
