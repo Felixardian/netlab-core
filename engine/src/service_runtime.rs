@@ -5038,7 +5038,8 @@ struct UsageTracker {
 /// service/ccm/service_usage.go modelFamilies: (pattern,
 /// standard, premium) pricing per 1M tokens
 /// [input, output, cache_read, cache_write_5m, cache_write_1h].
-const CCM_MODEL_FAMILIES: &[(&str, [f64; 5], Option<[f64; 5]>)] = &[
+type CcmModelFamily = (&'static str, [f64; 5], Option<[f64; 5]>);
+const CCM_MODEL_FAMILIES: &[CcmModelFamily] = &[
     (
         r#"^claude-opus-4-6(?:-|$)"#,
         [5.0, 25.0, 0.5, 6.25, 10.0],
@@ -5106,9 +5107,10 @@ const CCM_MODEL_FAMILIES: &[(&str, [f64; 5], Option<[f64; 5]>)] = &[
     ),
 ];
 const CCM_DEFAULT_PRICING: [f64; 5] = [3.0, 15.0, 0.3, 3.75, 6.0];
+type OcmModelFamily = (&'static str, [f64; 3], Option<[f64; 3]>);
 /// service/ocm/service_usage.go standardModelFamilies: (pattern, pricing,
 /// premium) per 1M tokens [input, output, cached_input].
-const OCM_STANDARD_FAMILIES: &[(&str, [f64; 3], Option<[f64; 3]>)] = &[
+const OCM_STANDARD_FAMILIES: &[OcmModelFamily] = &[
     (
         r#"^gpt-5\.4-pro(?:$|-)"#,
         [30.0, 180.0, 30.0],
@@ -5161,7 +5163,7 @@ const OCM_STANDARD_FAMILIES: &[(&str, [f64; 3], Option<[f64; 3]>)] = &[
 ];
 /// service/ocm/service_usage.go flexModelFamilies: (pattern, pricing,
 /// premium) per 1M tokens [input, output, cached_input].
-const OCM_FLEX_FAMILIES: &[(&str, [f64; 3], Option<[f64; 3]>)] = &[
+const OCM_FLEX_FAMILIES: &[OcmModelFamily] = &[
     (
         r#"^gpt-5\.4-pro(?:$|-)"#,
         [15.0, 90.0, 15.0],
@@ -5182,7 +5184,7 @@ const OCM_FLEX_FAMILIES: &[(&str, [f64; 3], Option<[f64; 3]>)] = &[
 ];
 /// service/ocm/service_usage.go priorityModelFamilies: (pattern, pricing,
 /// premium) per 1M tokens [input, output, cached_input].
-const OCM_PRIORITY_FAMILIES: &[(&str, [f64; 3], Option<[f64; 3]>)] = &[
+const OCM_PRIORITY_FAMILIES: &[OcmModelFamily] = &[
     (
         r#"^gpt-5\.4(?:$|-)"#,
         [5.0, 30.0, 0.5],
@@ -5267,7 +5269,7 @@ fn ocm_normalize_service_tier(service_tier: &str) -> &'static str {
     }
 }
 
-fn ocm_families(service_tier: &str) -> &'static [(&'static str, [f64; 3], Option<[f64; 3]>)] {
+fn ocm_families(service_tier: &str) -> &'static [OcmModelFamily] {
     match ocm_normalize_service_tier(service_tier) {
         "flex" => OCM_FLEX_FAMILIES,
         "priority" => OCM_PRIORITY_FAMILIES,
@@ -5278,7 +5280,7 @@ fn ocm_families(service_tier: &str) -> &'static [(&'static str, [f64; 3], Option
 fn ocm_find_pricing(
     model: &str,
     context_window: i64,
-    families: &[(&str, [f64; 3], Option<[f64; 3]>)],
+    families: &[OcmModelFamily],
 ) -> Option<[f64; 3]> {
     let premium = context_window >= 1_050_000;
     for (pattern, pricing, premium_pricing) in families {
@@ -5294,7 +5296,7 @@ fn ocm_find_pricing(
     None
 }
 
-fn ocm_has_premium_pricing(model: &str, families: &[(&str, [f64; 3], Option<[f64; 3]>)]) -> bool {
+fn ocm_has_premium_pricing(model: &str, families: &[OcmModelFamily]) -> bool {
     for (pattern, _, premium_pricing) in families {
         if regex::Regex::new(pattern).is_ok_and(|re| re.is_match(model)) {
             return premium_pricing.is_some();
