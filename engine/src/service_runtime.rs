@@ -7419,8 +7419,14 @@ mod tests {
             ocm_detect_context_window("gpt-5.4", "default", 300_000),
             1_050_000
         );
+        // gpt-5.2 normalizes to gpt-5.4 (normalizeGPT5Model),
+        // which has premium pricing.
         assert_eq!(
             ocm_detect_context_window("gpt-5.2", "default", 300_000),
+            1_050_000
+        );
+        assert_eq!(
+            ocm_detect_context_window("gpt-4o", "default", 300_000),
             272_000
         );
         assert_eq!(
