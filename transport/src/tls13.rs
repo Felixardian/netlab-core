@@ -871,7 +871,14 @@ fn build_client_hello_hrr(
     }
     let mut extension_order = shape.extensions.clone();
     if shape.shuffle_extensions {
+        // Chrome shuffle pins GREASE (added outside) and the
+        // padding extension last (meow-rs profile principle).
+        let has_padding = extension_order.contains(&21);
+        extension_order.retain(|e| *e != 21);
         shuffle(&mut extension_order);
+        if has_padding {
+            extension_order.push(21);
+        }
     }
     for ext_type in &extension_order {
         if let Some(data) = build_extension(*ext_type, &ctx) {

@@ -438,7 +438,9 @@ async fn reality_handle(
             )
             .ok()?
     };
-    if plain[0] != 1 || plain[1] != 8 || plain[2] != 2 {
+    // ClientVer: current Xray client version (see tls13.rs;
+    // sing-box writes 1.8.2, minClientVer servers divert it).
+    if plain[0] != 26 || plain[1] != 10 || plain[2] != 31 {
         seen.lock().await.push("bad-version".into());
         return None;
     }

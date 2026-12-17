@@ -19,10 +19,9 @@
 //! independently): this layer acks every plaintext chunk it
 //! parses and flags raw mode on the direct block, after which
 //! the TLS bridge copies socket bytes through untouched.
-//! Uplink never sends commandPaddingDirect (clash-rs model);
-//! it ends padding with commandPaddingEnd once inner TLS
-//! application data (or non-TLS data) is seen, meow-rs style,
-//! and keeps writing through the outer TLS.
+//! Uplink never sends commandPaddingEnd/Direct (clash-rs
+//! model): Xray splices both directions raw on padding-end,
+//! and the uplink cannot leave the outer TLS stream here.
 
 use common::BoxStream;
 use std::sync::{Arc, Mutex};
@@ -161,18 +160,19 @@ fn wrap_vless(
                         f.filter(data);
                         (f.is_tls, f.is_tls12_or_above, f.packets_left)
                     };
-                    // End padding once the inner flow is TLS
-                    // application data, or immediately for
-                    // non-TLS data (meow-rs vision client);
-                    // never send padding-direct on the uplink
-                    // (clash-rs model: uplink stays in outer TLS).
-                    let starts_app_data = data.len() >= 3 && data[0] == 23 && data[1] == 3;
-                    let command = if (starts_app_data && is_tls) || (!is_tls && packets_left < 8) {
-                        COMMAND_END
-                    } else {
-                        COMMAND_CONTINUE
-                    };
-                    let _ = is_tls12;
+                    // Never send padding-end/direct on the
+                    // uplink (clash-rs model): Xray answers
+                    // padding-end by splicing both directions
+                    // raw around the outer TLS, and our uplink
+                    // cannot leave the TLS stream (interop
+                    // vless-vision timed out with END). Padding
+                    // forever is wire-compatible; the server may
+                    // still switch the downlink to direct, which
+                    // the splice handles. meow-rs sends END only
+                    // in its no-raw-write fallback against
+                    // servers that keep reading through TLS.
+                    let command = COMMAND_CONTINUE;
+                    let _ = (is_tls12, packets_left);
                     let block = padding_block(write_uuid.as_ref(), command, data, is_tls);
                     write_uuid = None;
                     let wr_result = wr.write_all(&block).await;
@@ -396,7 +396,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uplink_ends_padding_on_inner_app_data() {
+    async fn uplink_never_ends_padding() {
         let uuid = [3u8; 16];
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let mut stream = wrap_vless_response(Box::pin(client), Some(uuid));
@@ -404,6 +404,7 @@ mod tests {
         let mut hello = vec![22u8, 3, 1, 0, 4, 1, 0, 0, 0];
         hello.resize(64, 0);
         stream.write_all(&hello).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         stream
             .write_all(&[23u8, 3, 3, 0, 4, 1, 2, 3, 4])
             .await
@@ -430,6 +431,6 @@ mod tests {
                 pos += 5 + content + padding;
             }
         }
-        assert_eq!(commands, vec![COMMAND_CONTINUE, COMMAND_END]);
+        assert_eq!(commands, vec![COMMAND_CONTINUE, COMMAND_CONTINUE]);
     }
 }

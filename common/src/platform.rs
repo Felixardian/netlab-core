@@ -570,7 +570,7 @@ pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::n
     let rc = unsafe { libc::connect(fd, &storage as *const _ as *const libc::sockaddr, len) };
     if rc != 0 {
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::WouldBlock {
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
             return Err(error);
         }
         let mut pfd = libc::pollfd {
