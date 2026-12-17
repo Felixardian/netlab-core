@@ -135,3 +135,27 @@ jobs:
           key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-peers-v2
       - name: Run docker peer interop tests
         run: cargo test -p sing-box-box --test interop -j2 -- --ignored --nocapture --test-threads=1
+
+  tor-bootstrap:
+    # Real Tor network bootstrap via Arti; dispatch/schedule
+    # only (external network, slow first bootstrap).
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/.cargo/registry
+            /home/runner/.cargo/git
+            /home/runner/work/sing-box-rust/sing-box-rust/target
+          key: cargo-interop-tor-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-interop-tor-
+      - name: Build sing-box-rust
+        run: cargo build -p sing-box-box --bin sing-box --release -j2
+      - name: Tor bootstrap check
+        run: |
+          python3 scripts/interop/tor_bootstrap.py \
+            --rust-bin "$PWD/target/release/sing-box" --timeout 300
