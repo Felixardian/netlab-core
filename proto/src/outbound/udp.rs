@@ -280,6 +280,35 @@ impl SsUdpCodec {
             Self::Ss2022(state) => state.decode(packet),
         }
     }
+
+    /// Server side: decode a client packet, returning the client
+    /// session id (0 for classic/none) needed to encode replies.
+    /// SS2022 client and server packets differ (header type 0 vs
+    /// 1, server packets carry the client session id), so the
+    /// client codec above must not be reused on the server.
+    pub fn decode_client(&self, packet: &[u8]) -> Result<(u64, UdpAddr, Vec<u8>), CoreError> {
+        match self {
+            Self::Ss2022(state) => state.decode_client(packet),
+            _ => {
+                let (dst, payload) = self.decode(packet)?;
+                Ok((0, dst, payload))
+            }
+        }
+    }
+
+    /// Server side: encode a reply packet for `client_session_id`
+    /// (ignored for classic/none).
+    pub fn encode_server(
+        &self,
+        client_session_id: u64,
+        dst: &UdpAddr,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        match self {
+            Self::Ss2022(state) => state.encode_server(client_session_id, dst, payload),
+            _ => self.encode(dst, payload),
+        }
+    }
 }
 
 /// Replay sliding window (shadowaead_2022/slidingwindow.go).
@@ -340,6 +369,9 @@ pub struct Ss2022Udp {
     session_id: u64,
     packet_id: AtomicU64,
     remote: Mutex<Ss2022RemoteState>,
+    /// Server side: replay window per client session id
+    /// (official serverPacketConn keeps a session table).
+    server_windows: Mutex<std::collections::HashMap<u64, SlidingWindow>>,
 }
 
 #[derive(Default)]
@@ -365,6 +397,7 @@ impl Ss2022Udp {
             session_id: u64::from_be_bytes(id_bytes),
             packet_id: AtomicU64::new(0),
             remote: Mutex::new(Ss2022RemoteState::default()),
+            server_windows: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -528,6 +561,146 @@ impl Ss2022Udp {
         }
         let (dst, used) = parse_socksaddr(&after[padding_len..])?;
         Ok((dst, after[padding_len + used..].to_vec()))
+    }
+
+    /// Server side (shadowaead_2022 serverPacketConn.ReadPacket):
+    /// client header type 0, no client-session-id field.
+    pub fn decode_client(&self, packet: &[u8]) -> Result<(u64, UdpAddr, Vec<u8>), CoreError> {
+        const MINIMAL: usize = 30;
+        let plain: Vec<u8>;
+        if self.is_chacha() {
+            if packet.len() < 24 + MINIMAL {
+                return Err(msg("shadowsocks 2022: packet too short"));
+            }
+            let cipher = crate::outbound::protocol::ss2022_xchacha(&self.psk_list[0]);
+            plain =
+                crate::outbound::protocol::cipher_decrypt(&cipher, &packet[..24], &packet[24..])
+                    .map_err(|_| msg("shadowsocks 2022: decrypt packet"))?;
+        } else {
+            if packet.len() < MINIMAL {
+                return Err(msg("shadowsocks 2022: packet too short"));
+            }
+            let mut packet_header: [u8; 16] = packet[..16].try_into().unwrap();
+            crate::outbound::protocol::aes_block_decrypt_pub(&self.psk_list[0], &mut packet_header);
+            // Identity headers (EIH) sit between the separate
+            // header and the sealed body when the password carries
+            // more than one PSK; the session key uses the last PSK.
+            let identity_len = 16 * self.psk_list.len().saturating_sub(1);
+            if packet.len() < 16 + identity_len {
+                return Err(msg("shadowsocks 2022: packet too short"));
+            }
+            let session_key = crate::outbound::protocol::ss2022_session_key(
+                self.psk_list.last().unwrap(),
+                &packet_header[..8],
+                self.key_len,
+            );
+            let cipher = crate::outbound::protocol::ss2022_cipher_pub(&self.method, &session_key);
+            let body = crate::outbound::protocol::cipher_decrypt(
+                &cipher,
+                &packet_header[4..16],
+                &packet[16 + identity_len..],
+            )
+            .map_err(|_| msg("shadowsocks 2022: decrypt packet"))?;
+            let mut full = packet_header.to_vec();
+            full.extend_from_slice(&body);
+            plain = full;
+        }
+        if plain.len() < 16 + 1 + 8 + 2 {
+            return Err(msg("shadowsocks 2022: packet too short"));
+        }
+        let session_id = u64::from_be_bytes(plain[0..8].try_into().unwrap());
+        let packet_id = u64::from_be_bytes(plain[8..16].try_into().unwrap());
+        let rest = &plain[16..];
+        if rest[0] != 0 {
+            return Err(msg(format!(
+                "shadowsocks 2022: bad header type: expected 0, got {}",
+                rest[0]
+            )));
+        }
+        let epoch = u64::from_be_bytes(rest[1..9].try_into().unwrap());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if now.abs_diff(epoch) > 30 {
+            return Err(msg(format!(
+                "shadowsocks 2022: bad timestamp: received {epoch}, diff {}s",
+                now.abs_diff(epoch)
+            )));
+        }
+        {
+            let mut windows = self.server_windows.lock().unwrap();
+            if windows.len() > 1024 {
+                windows.clear();
+            }
+            let window = windows.entry(session_id).or_default();
+            if !window.check(packet_id) {
+                return Err(msg("shadowsocks 2022: packet id not unique"));
+            }
+            window.add(packet_id);
+        }
+        let padding_len = u16::from_be_bytes([rest[9], rest[10]]) as usize;
+        let after = &rest[11..];
+        if padding_len > after.len() {
+            return Err(msg("shadowsocks 2022: packet too short"));
+        }
+        let (dst, used) = parse_socksaddr(&after[padding_len..])?;
+        Ok((session_id, dst, after[padding_len + used..].to_vec()))
+    }
+
+    /// Server side (serverPacketConn.WritePacket): header type 1
+    /// with the client session id echoed, own session/packet ids.
+    pub fn encode_server(
+        &self,
+        client_session_id: u64,
+        dst: &UdpAddr,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        let packet_id = self.packet_id.fetch_add(1, Ordering::SeqCst);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut body = Vec::new();
+        body.extend_from_slice(&self.session_id.to_be_bytes());
+        body.extend_from_slice(&packet_id.to_be_bytes());
+        if self.is_chacha() {
+            let mut nonce = [0u8; 24];
+            getrandom::fill(&mut nonce).expect("getrandom");
+            body.push(1); // HeaderTypeServer
+            body.extend_from_slice(&now.to_be_bytes());
+            body.extend_from_slice(&client_session_id.to_be_bytes());
+            body.extend_from_slice(&0u16.to_be_bytes()); // padding len
+            body.extend_from_slice(&socksaddr(&dst.host, dst.port));
+            body.extend_from_slice(payload);
+            let cipher = crate::outbound::protocol::ss2022_xchacha(&self.psk_list[0]);
+            let sealed = crate::outbound::protocol::cipher_encrypt(&cipher, &nonce, &body);
+            let mut out = nonce.to_vec();
+            out.extend_from_slice(&sealed);
+            return Ok(out);
+        }
+        let mut plain = Vec::new();
+        plain.push(1); // HeaderTypeServer
+        plain.extend_from_slice(&now.to_be_bytes());
+        plain.extend_from_slice(&client_session_id.to_be_bytes());
+        plain.extend_from_slice(&0u16.to_be_bytes()); // padding len
+        plain.extend_from_slice(&socksaddr(&dst.host, dst.port));
+        plain.extend_from_slice(payload);
+        let session_key = crate::outbound::protocol::ss2022_session_key(
+            self.psk_list.last().unwrap(),
+            &self.session_id.to_be_bytes(),
+            self.key_len,
+        );
+        let cipher = crate::outbound::protocol::ss2022_cipher_pub(&self.method, &session_key);
+        let sealed = crate::outbound::protocol::cipher_encrypt(&cipher, &body[4..16], &plain);
+        let mut packet_header: [u8; 16] = body[..16].try_into().unwrap();
+        crate::outbound::protocol::aes_block_encrypt_pub(
+            self.psk_list.last().unwrap(),
+            &mut packet_header,
+        );
+        let mut out = packet_header.to_vec();
+        out.extend_from_slice(&sealed);
+        Ok(out)
     }
 
     fn check_replay(&self, session_id: u64, packet_id: u64) -> Result<(), CoreError> {
@@ -1270,6 +1443,42 @@ mod tests {
                 .encode(&UdpAddr::new("8.8.8.8", 53), b"dns-query")
                 .unwrap();
             assert!(packet.len() > 30, "{method}");
+        }
+    }
+
+    #[test]
+    fn ss2022_udp_client_server_round_trip() {
+        // Regression: the inbound server reused the client codec
+        // (expects server header type 1), rejecting every official
+        // client packet (type 0); docker-peers ss2022 inbound UDP
+        // timed out while TCP passed.
+        for (method, psk) in [
+            ("2022-blake3-aes-128-gcm", "AAAAAAAAAAAAAAAAAAAAAA=="),
+            (
+                "2022-blake3-aes-256-gcm",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ),
+            (
+                "2022-blake3-chacha20-poly1305",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ),
+        ] {
+            let client = SsUdpCodec::new(method, psk).unwrap();
+            let server = SsUdpCodec::new(method, psk).unwrap();
+            let packet = client
+                .encode(&UdpAddr::new("127.0.0.1", 45165), b"udp-hello")
+                .unwrap();
+            let (session, dst, payload) = server.decode_client(&packet).unwrap();
+            assert_eq!(dst, UdpAddr::new("127.0.0.1", 45165), "{method}");
+            assert_eq!(payload, b"udp-hello", "{method}");
+            // Replay of the same packet is rejected.
+            assert!(server.decode_client(&packet).is_err(), "{method}");
+            let reply = server
+                .encode_server(session, &UdpAddr::new("127.0.0.1", 45165), b"udp-hello")
+                .unwrap();
+            let (src, payload) = client.decode(&reply).unwrap();
+            assert_eq!(src, UdpAddr::new("127.0.0.1", 45165), "{method}");
+            assert_eq!(payload, b"udp-hello", "{method}");
         }
     }
 }

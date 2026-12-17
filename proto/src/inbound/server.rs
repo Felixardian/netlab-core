@@ -1254,14 +1254,14 @@ pub async fn serve_shadowsocks_udp(
             return;
         };
         let packet = buf[..n].to_vec();
-        let mut decoded: Option<(usize, UdpAddr, Vec<u8>)> = None;
+        let mut decoded: Option<(usize, u64, UdpAddr, Vec<u8>)> = None;
         for (index, codec) in codecs.iter().enumerate() {
-            if let Ok((dst, payload)) = codec.decode(&packet) {
-                decoded = Some((index, dst, payload));
+            if let Ok((session, dst, payload)) = codec.decode_client(&packet) {
+                decoded = Some((index, session, dst, payload));
                 break;
             }
         }
-        let Some((index, dst, payload)) = decoded else {
+        let Some((index, session, dst, payload)) = decoded else {
             continue;
         };
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
@@ -1270,7 +1270,7 @@ pub async fn serve_shadowsocks_udp(
             let codecs = codecs.clone();
             tokio::spawn(async move {
                 while let Some((src, data)) = reply_rx.recv().await {
-                    if let Ok(encoded) = codecs[index].encode(&src, &data) {
+                    if let Ok(encoded) = codecs[index].encode_server(session, &src, &data) {
                         let _ = socket.send_to(&encoded, source).await;
                     }
                 }
@@ -1319,14 +1319,14 @@ pub async fn serve_shadowsocks_udp_dynamic(
             .iter()
             .filter_map(|u| crate::outbound::udp::SsUdpCodec::new(&method, &u.password).ok())
             .collect();
-        let mut decoded: Option<(usize, UdpAddr, Vec<u8>)> = None;
+        let mut decoded: Option<(usize, u64, UdpAddr, Vec<u8>)> = None;
         for (index, codec) in codecs.iter().enumerate() {
-            if let Ok((dst, payload)) = codec.decode(&packet) {
-                decoded = Some((index, dst, payload));
+            if let Ok((session, dst, payload)) = codec.decode_client(&packet) {
+                decoded = Some((index, session, dst, payload));
                 break;
             }
         }
-        let Some((index, dst, payload)) = decoded else {
+        let Some((index, session, dst, payload)) = decoded else {
             continue;
         };
         let user_name = users.get(index).map(|u| u.name.clone()).unwrap_or_default();
@@ -1353,7 +1353,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
                     if let Some(tracker) = &tracker {
                         tracker.count_udp(&user_name, false, data.len());
                     }
-                    if let Ok(encoded) = codec.encode(&src, &data) {
+                    if let Ok(encoded) = codec.encode_server(session, &src, &data) {
                         let _ = socket.send_to(&encoded, source).await;
                     }
                 }
