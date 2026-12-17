@@ -310,8 +310,17 @@ pub async fn httpupgrade_wrap(
 /// `unframe` statefully transforms response chunks.
 fn h2_bridge(
     send_stream: h2::SendStream<bytes::Bytes>,
+    recv_stream: h2::RecvStream,
+    grpc: bool,
+) -> BoxStream {
+    h2_bridge_trailers(send_stream, recv_stream, grpc, false)
+}
+
+fn h2_bridge_trailers(
+    send_stream: h2::SendStream<bytes::Bytes>,
     mut recv_stream: h2::RecvStream,
     grpc: bool,
+    grpc_trailers: bool,
 ) -> BoxStream {
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
@@ -333,7 +342,14 @@ fn h2_bridge(
                 }
             }
         }
-        let _ = send_stream.send_data(bytes::Bytes::new(), true);
+        if grpc_trailers {
+            let _ = send_stream.send_data(bytes::Bytes::new(), false);
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            let _ = send_stream.send_trailers(trailers);
+        } else {
+            let _ = send_stream.send_data(bytes::Bytes::new(), true);
+        }
     });
     tokio::spawn(async move {
         let mut pending: Vec<u8> = Vec::new();
@@ -613,6 +629,113 @@ pub async fn http_wrap(
         )));
     }
     Ok(h2_bridge(send_stream, response.into_body(), false))
+}
+
+/// Handler for one accepted h2 transport stream (grpc Tun /
+/// http request body) as a duplex proxy stream.
+pub type H2StreamHandler = std::sync::Arc<
+    dyn Fn(BoxStream) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// transport/v2raygrpc server: h2 POST /<service_name>/Tun,
+/// Hunk framing both ways, grpc-status trailer at end. Every
+/// Tun stream on the pooled h2 connection is handed to
+/// `handler` as its own proxy connection (official
+/// transport/v2raygrpc server.go).
+pub async fn grpc_serve(
+    stream: BoxStream,
+    service_name: &str,
+    handler: H2StreamHandler,
+) -> Result<(), CoreError> {
+    let service = if service_name.is_empty() {
+        "GunService"
+    } else {
+        service_name
+    };
+    let expected = format!("/{service}/Tun");
+    let mut connection = h2::server::handshake(stream)
+        .await
+        .map_err(|e| msg(format!("grpc transport server handshake: {e}")))?;
+    while let Some(accepted) = connection.accept().await {
+        let (request, mut respond) =
+            accepted.map_err(|e| msg(format!("grpc transport server accept: {e}")))?;
+        if request.method() != http::Method::POST || request.uri().path() != expected {
+            let response = http::Response::builder()
+                .status(http::StatusCode::NOT_FOUND)
+                .body(())
+                .unwrap();
+            let _ = respond.send_response(response, true);
+            continue;
+        }
+        let response = http::Response::builder()
+            .status(http::StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .body(())
+            .unwrap();
+        let send_stream = respond
+            .send_response(response, false)
+            .map_err(|e| msg(format!("grpc transport server response: {e}")))?;
+        let bridged = h2_bridge_trailers(send_stream, request.into_body(), true, true);
+        let handler = handler.clone();
+        tokio::spawn(async move { handler(bridged).await });
+    }
+    Ok(())
+}
+
+/// transport/v2rayhttp server: h2 request (method default PUT,
+/// path default /), raw body both ways; every request stream
+/// on the pooled connection goes to `handler`.
+pub async fn http_serve(
+    stream: BoxStream,
+    hosts: &[String],
+    path: &str,
+    method: &str,
+    handler: H2StreamHandler,
+) -> Result<(), CoreError> {
+    let expected_path = if path.is_empty() {
+        "/".to_string()
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let expected_method = if method.is_empty() { "PUT" } else { method };
+    let mut connection = h2::server::handshake(stream)
+        .await
+        .map_err(|e| msg(format!("http transport server handshake: {e}")))?;
+    while let Some(accepted) = connection.accept().await {
+        let (request, mut respond) =
+            accepted.map_err(|e| msg(format!("http transport server accept: {e}")))?;
+        let host_ok = hosts.is_empty()
+            || request
+                .uri()
+                .authority()
+                .is_some_and(|a| hosts.iter().any(|h| h == a.host()));
+        if request.method().as_str() != expected_method
+            || request.uri().path() != expected_path
+            || !host_ok
+        {
+            let response = http::Response::builder()
+                .status(http::StatusCode::NOT_FOUND)
+                .body(())
+                .unwrap();
+            let _ = respond.send_response(response, true);
+            continue;
+        }
+        let response = http::Response::builder()
+            .status(http::StatusCode::OK)
+            .body(())
+            .unwrap();
+        let send_stream = respond
+            .send_response(response, false)
+            .map_err(|e| msg(format!("http transport server response: {e}")))?;
+        let bridged = h2_bridge(send_stream, request.into_body(), false);
+        let handler = handler.clone();
+        tokio::spawn(async move { handler(bridged).await });
+    }
+    Ok(())
 }
 
 /// transport/v2rayquic client: QUIC connection (ALPN h3 default),

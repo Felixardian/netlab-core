@@ -754,8 +754,28 @@ impl Engine {
                 } => {
                     let stream =
                         server::accept_tls_optional(stream, tls, &["h2", "http/1.1"]).await?;
-                    let stream = server::accept_transport(stream, transport).await?;
-                    server::handle_vless(engine, stream, &tag, source, users, udp_timeout).await
+                    let users = users.clone();
+                    server::accept_transport_handler(
+                        stream,
+                        transport,
+                        Arc::new(move |stream| {
+                            let engine = engine.clone();
+                            let tag = tag.clone();
+                            let users = users.clone();
+                            Box::pin(async move {
+                                let _ = server::handle_vless(
+                                    engine,
+                                    stream,
+                                    &tag,
+                                    source,
+                                    &users,
+                                    udp_timeout,
+                                )
+                                .await;
+                            })
+                        }),
+                    )
+                    .await
                 }
                 InboundKind::Vmess {
                     users,
@@ -765,8 +785,28 @@ impl Engine {
                 } => {
                     let stream =
                         server::accept_tls_optional(stream, tls, &["h2", "http/1.1"]).await?;
-                    let stream = server::accept_transport(stream, transport).await?;
-                    server::handle_vmess(engine, stream, &tag, source, users, udp_timeout).await
+                    let users = users.clone();
+                    server::accept_transport_handler(
+                        stream,
+                        transport,
+                        Arc::new(move |stream| {
+                            let engine = engine.clone();
+                            let tag = tag.clone();
+                            let users = users.clone();
+                            Box::pin(async move {
+                                let _ = server::handle_vmess(
+                                    engine,
+                                    stream,
+                                    &tag,
+                                    source,
+                                    &users,
+                                    udp_timeout,
+                                )
+                                .await;
+                            })
+                        }),
+                    )
+                    .await
                 }
                 InboundKind::Trojan {
                     users,
@@ -788,15 +828,28 @@ impl Engine {
                                 .map(|(_, host, port)| (host.clone(), *port))
                         })
                         .or_else(|| fallback.clone());
-                    let stream = server::accept_transport(stream, transport).await?;
-                    server::handle_trojan(
-                        engine,
+                    let users = users.clone();
+                    server::accept_transport_handler(
                         stream,
-                        &tag,
-                        source,
-                        users,
-                        fallback,
-                        udp_timeout,
+                        transport,
+                        Arc::new(move |stream| {
+                            let engine = engine.clone();
+                            let tag = tag.clone();
+                            let users = users.clone();
+                            let fallback = fallback.clone();
+                            Box::pin(async move {
+                                let _ = server::handle_trojan(
+                                    engine,
+                                    stream,
+                                    &tag,
+                                    source,
+                                    &users,
+                                    fallback,
+                                    udp_timeout,
+                                )
+                                .await;
+                            })
+                        }),
                     )
                     .await
                 }

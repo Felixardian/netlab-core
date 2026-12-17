@@ -314,6 +314,15 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
         outbound = {"type": "vless", "tag": "proxy", **server_addr,
                     "uuid": UUID, "tls": tls_client(["h2"]),
                     "transport": transport}
+    elif proto == "vless-http":
+        transport = {"type": "http", "path": "/http"}
+        inbound = {"type": "vless", "tag": "in", **listen,
+                   "users": [{"name": "u", "uuid": UUID}],
+                   "tls": tls_server(cert, key, ["h2"]),
+                   "transport": transport}
+        outbound = {"type": "vless", "tag": "proxy", **server_addr,
+                    "uuid": UUID, "tls": tls_client(["h2"]),
+                    "transport": transport}
     elif proto == "shadowtls":
         # ss2022 inner protocol via detour (official
         # test/shadowtls_test.go topology).
@@ -567,7 +576,7 @@ PROTOCOLS = [
     "hysteria", "hysteria-xplus",
     "hysteria2", "hysteria2-salamander", "hysteria2-gecko", "tuic", "anytls",
     "socks", "http", "naive", "snell", "snell-raw",
-    "vless-grpc", "shadowtls", "vless-reality", "wireguard",
+    "vless-grpc", "vless-http", "shadowtls", "vless-reality", "wireguard",
     "ss-mux-h2mux", "ss-mux-smux", "ss-mux-yamux", "ss-mux-padding",
 ]
 
@@ -576,8 +585,6 @@ PROTOCOLS = [
 SKIP_DIRECTIONS = {
     ("vless-reality", "go_to_rust"):
         "rust inbound reality server unimplemented (PARITY item)",
-    ("vless-grpc", "go_to_rust"):
-        "rust inbound grpc transport unimplemented (accept_transport)",
     ("wireguard", "go_to_rust"):
         "rust wg endpoint does not route unsolicited inbound flows",
 }

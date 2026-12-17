@@ -1278,9 +1278,33 @@ pub async fn accept_transport(
         }
         Some(option::Transport::HttpUpgrade { path, .. }) => accept_httpupgrade(stream, path).await,
         Some(other) => Err(msg(format!(
-            "inbound transport {} unimplemented",
+            "inbound transport {} requires accept_transport_handler",
             other.type_name()
         ))),
+    }
+}
+
+/// Like `accept_transport`, but h2 transports (grpc/http)
+/// multiplex many proxy streams over one connection: each
+/// accepted stream is handed to `handler`. Non-h2 transports
+/// call `handler` once with the accepted stream.
+pub async fn accept_transport_handler(
+    stream: BoxStream,
+    transport: &Option<option::Transport>,
+    handler: transport::stream::H2StreamHandler,
+) -> Result<(), CoreError> {
+    match transport {
+        Some(option::Transport::Grpc { service_name, .. }) => {
+            transport::stream::grpc_serve(stream, service_name, handler).await
+        }
+        Some(option::Transport::Http {
+            host, path, method, ..
+        }) => transport::stream::http_serve(stream, host, path, method, handler).await,
+        _ => {
+            let stream = accept_transport(stream, transport).await?;
+            handler(stream).await;
+            Ok(())
+        }
     }
 }
 

@@ -363,18 +363,19 @@ async fn trojan_tls_echo() {
 
 #[test]
 fn unimplemented_fields_listed() {
-    // utls/reality/grpc/multiplex and dialer bind_interface are
-    // implemented; shadowsocks plugin remains an explicit error.
+    // utls/reality/grpc/multiplex, dialer bind_interface and
+    // shadowsocks plugin are implemented; inbound quic transport
+    // remains an explicit error.
     let err = option::parse(
-        r#"{"outbounds":[
-          {"type":"shadowsocks","tag":"b","server":"x","server_port":8388,
-           "method":"aes-256-gcm","password":"p","plugin":"obfs-local",
-           "bind_interface":"eth0"}
+        r#"{"inbounds":[
+          {"type":"vless","tag":"b","listen_port":443,
+           "users":[{"name":"u","uuid":"b831381d-6324-4d53-ad4f-8cda48b30811"}],
+           "transport":{"type":"quic"}}
         ]}"#,
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("plugin"), "{err}");
+    assert!(err.contains("quic"), "{err}");
     // Implemented surface parses: reality+utls+grpc+multiplex.
     option::parse(
         r#"{"outbounds":[
