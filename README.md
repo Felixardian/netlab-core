@@ -156,7 +156,7 @@ trojan/anytls/naive/snell/hysteria/hysteria2/tuic/cns/direct.
 
 | type | status | notes |
 | --- | --- | --- |
-| api | done | gRPC-Web unary subset + dashboard static + CORS + Bearer; streaming/native gRPC/websocket not ported |
+| api | done | gRPC-Web unary subset + dashboard download/static + CORS + Bearer; streaming/native gRPC/websocket not ported |
 | resolved | done | DNS listener UDP+TCP; D-Bus registration not ported |
 | ssm-api | done | user CRUD + traffic stats, cache_path persistence |
 | derp | done | frame relay, naclbox, verify_client_key/url admission, STUN, mesh_with dial-out; verify_client_endpoint/inbound error |

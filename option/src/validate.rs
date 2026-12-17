@@ -389,6 +389,14 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         }
     }
     for service in &options.services {
+        check_http_client_ref(
+            &service.dashboard_http_client,
+            &format!(
+                "service {}[{}] dashboard http_client",
+                service.service_type, service.tag
+            ),
+            problems,
+        );
         for (index, verify) in service.verify_client_url.iter().enumerate() {
             check_http_client_ref(
                 &verify.http_client,

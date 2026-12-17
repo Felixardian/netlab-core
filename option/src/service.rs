@@ -517,7 +517,9 @@ pub struct Service {
     /// update_interval are recorded as unimplemented flags.
     pub dashboard_enabled: bool,
     pub dashboard_path: Option<String>,
-    pub dashboard_download: bool,
+    pub dashboard_download_url: Option<String>,
+    pub dashboard_http_client: Option<HttpClientRef>,
+    pub dashboard_update_interval: Option<String>,
     /// ssm-api: (route prefix, inbound tag) in config order
     /// (`option/ssmapi.go` Servers TypedMap).
     pub ssm_servers: Vec<(String, String)>,
@@ -726,9 +728,14 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                     )?;
                     service.dashboard_enabled = get_bool(dashboard, "enabled");
                     service.dashboard_path = get_str(dashboard, "path").filter(|s| !s.is_empty());
-                    service.dashboard_download = dashboard.contains_key("download_url")
-                        || dashboard.contains_key("http_client")
-                        || dashboard.contains_key("update_interval");
+                    service.dashboard_download_url =
+                        get_str(dashboard, "download_url").filter(|s| !s.is_empty());
+                    service.dashboard_http_client = match dashboard.get("http_client") {
+                        Some(v) => parse_http_client_ref(v, "services[api].dashboard http_client")?,
+                        None => None,
+                    };
+                    service.dashboard_update_interval =
+                        get_str(dashboard, "update_interval").filter(|s| !s.is_empty());
                 }
                 Some(_) => return Err(invalid("services[api].dashboard: invalid form")),
                 None => {}

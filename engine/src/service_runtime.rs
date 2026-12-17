@@ -2758,18 +2758,28 @@ async fn handle_api(engine: Arc<Engine>, mut stream: BoxStream, service: Arc<opt
         write_http_response(&mut stream, 200, out_type, &out_body, &cors).await;
         return;
     }
-    // Dashboard static files (service/api/dashboard.go subset:
-    // local path only, download_url fails startup).
+    // Dashboard static files (service/api/dashboard.go):
+    // /dashboard/ prefix, root redirects there.
     if service.dashboard_enabled {
-        if let Some(dir) = &service.dashboard_path {
-            let relative = request.path.trim_start_matches('/');
+        if request.path == "/" || request.path == "/dashboard" {
+            let mut headers = cors.clone();
+            headers.push(("Location".into(), "/dashboard/".into()));
+            write_http_response(&mut stream, 302, "text/plain", b"", &headers).await;
+            return;
+        }
+        {
+            let dir = dashboard_dir(&service);
+            let relative = request
+                .path
+                .strip_prefix("/dashboard/")
+                .unwrap_or_else(|| request.path.trim_start_matches('/'));
             let relative = if relative.is_empty() {
                 "index.html"
             } else {
                 relative
             };
             if !relative.contains("..") {
-                let path = std::path::Path::new(dir).join(relative);
+                let path = std::path::Path::new(&dir).join(relative);
                 if let Ok(content) = std::fs::read(&path) {
                     let content_type = match path.extension().and_then(|e| e.to_str()) {
                         Some("html") => "text/html",
@@ -2856,7 +2866,288 @@ pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+// ---- api dashboard download (service/api/dashboard.go) ----
+
+const DEFAULT_DASHBOARD_URL: &str =
+    "https://github.com/SagerNet/sing-box-dashboard/archive/refs/heads/gh-pages.zip";
+
+fn dashboard_dir(service: &option::Service) -> String {
+    let path = service
+        .dashboard_path
+        .clone()
+        .unwrap_or_else(|| "dashboard".to_string());
+    // os.ExpandEnv subset: $VAR and ${VAR}.
+    let mut out = String::new();
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' {
+            let braced = chars.peek() == Some(&'{');
+            if braced {
+                chars.next();
+            }
+            let mut name = String::new();
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_alphanumeric() || next == '_' {
+                    name.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if braced && chars.peek() == Some(&'}') {
+                chars.next();
+            }
+            out.push_str(&std::env::var(&name).unwrap_or_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// dashboard loadState: Empty / Managed (.etag present) /
+/// UserProvided (files without .etag).
+fn dashboard_state(dir: &str) -> (u8, String, Option<std::time::SystemTime>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.count(),
+        Err(_) => return (0, String::new(), None),
+    };
+    if entries == 0 {
+        return (0, String::new(), None);
+    }
+    let etag_path = std::path::Path::new(dir).join(".etag");
+    match std::fs::read_to_string(&etag_path) {
+        Ok(etag) => {
+            let modified = std::fs::metadata(&etag_path)
+                .and_then(|m| m.modified())
+                .ok();
+            (1, etag.trim().to_string(), modified)
+        }
+        Err(_) => (2, String::new(), None),
+    }
+}
+
+async fn dashboard_fetch(
+    engine: &Arc<Engine>,
+    service: &option::Service,
+    dir: &str,
+    etag: &str,
+) -> Result<String, CoreError> {
+    let url = service
+        .dashboard_download_url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_DASHBOARD_URL.to_string());
+    engine.log(
+        LogLevel::Info,
+        format!("dashboard: updating dashboard from URL: {url}"),
+    );
+    let client = engine
+        .resolve_http_client(&service.dashboard_http_client, None)
+        .map_err(|e| msg(format!("create dashboard http client: {e}")))?;
+    let response = engine.http_get(&url, None, etag, &client).await?;
+    match response.status {
+        200 => {}
+        304 => {
+            let _ = std::fs::write(std::path::Path::new(dir).join(".etag"), etag);
+            engine.log(LogLevel::Info, "dashboard: not modified".to_string());
+            return Ok(etag.to_string());
+        }
+        other => return Err(msg(format!("unexpected status: {other}"))),
+    }
+    dashboard_extract(dir, &response.body, &response.etag)?;
+    engine.log(LogLevel::Info, "dashboard: updated".to_string());
+    Ok(response.etag)
+}
+
+/// Minimal zip extraction (archive/zip): central directory,
+/// stored + deflate entries, single-top-directory trim,
+/// path traversal rejection, atomic dir swap via .tmp.
+fn dashboard_extract(dir: &str, body: &[u8], etag: &str) -> Result<(), CoreError> {
+    let entries = zip_entries(body)?;
+    let trim_dir = zip_single_directory(&entries);
+    let temp_dir = format!("{dir}.tmp");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir)?;
+    let extract = || -> Result<(), CoreError> {
+        for entry in &entries {
+            if entry.name.ends_with('/') {
+                continue;
+            }
+            let mut parts: Vec<&str> = entry.name.split('/').collect();
+            if trim_dir {
+                parts.drain(..1);
+            }
+            if parts.is_empty() {
+                continue;
+            }
+            if parts
+                .iter()
+                .any(|p| *p == ".." || *p == "." || p.is_empty())
+            {
+                return Err(msg(format!(
+                    "invalid dashboard archive entry: {}",
+                    entry.name
+                )));
+            }
+            let save_path = std::path::Path::new(&temp_dir).join(parts.join("/"));
+            if let Some(parent) = save_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&save_path, zip_entry_data(body, entry)?)?;
+        }
+        std::fs::write(std::path::Path::new(&temp_dir).join(".etag"), etag)?;
+        Ok(())
+    };
+    if let Err(e) = extract() {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::rename(&temp_dir, dir)?;
+    Ok(())
+}
+
+struct ZipEntry {
+    name: String,
+    method: u16,
+    compressed_size: usize,
+    local_offset: usize,
+}
+
+fn zip_entries(body: &[u8]) -> Result<Vec<ZipEntry>, CoreError> {
+    // End of central directory record (scan last 64KiB).
+    let scan = body.len().saturating_sub(65_557);
+    let mut eocd = None;
+    for i in (scan..body.len().saturating_sub(21)).rev() {
+        if body[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            eocd = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd.ok_or_else(|| msg("dashboard archive: not a zip file"))?;
+    let count = u16::from_le_bytes(body[eocd + 10..eocd + 12].try_into().unwrap()) as usize;
+    let mut pos = u32::from_le_bytes(body[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        if pos + 46 > body.len() || body[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err(msg("dashboard archive: bad central directory"));
+        }
+        let method = u16::from_le_bytes(body[pos + 10..pos + 12].try_into().unwrap());
+        let compressed_size =
+            u32::from_le_bytes(body[pos + 20..pos + 24].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(body[pos + 28..pos + 30].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(body[pos + 30..pos + 32].try_into().unwrap()) as usize;
+        let comment_len = u16::from_le_bytes(body[pos + 32..pos + 34].try_into().unwrap()) as usize;
+        let local_offset =
+            u32::from_le_bytes(body[pos + 42..pos + 46].try_into().unwrap()) as usize;
+        let name = String::from_utf8_lossy(&body[pos + 46..pos + 46 + name_len]).into_owned();
+        entries.push(ZipEntry {
+            name,
+            method,
+            compressed_size,
+            local_offset,
+        });
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(entries)
+}
+
+fn zip_entry_data(body: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, CoreError> {
+    let pos = entry.local_offset;
+    if pos + 30 > body.len() || body[pos..pos + 4] != [0x50, 0x4b, 0x03, 0x04] {
+        return Err(msg("dashboard archive: bad local header"));
+    }
+    let name_len = u16::from_le_bytes(body[pos + 26..pos + 28].try_into().unwrap()) as usize;
+    let extra_len = u16::from_le_bytes(body[pos + 28..pos + 30].try_into().unwrap()) as usize;
+    let start = pos + 30 + name_len + extra_len;
+    let end = start + entry.compressed_size;
+    if end > body.len() {
+        return Err(msg("dashboard archive: truncated entry"));
+    }
+    match entry.method {
+        0 => Ok(body[start..end].to_vec()),
+        8 => {
+            use std::io::Read;
+            let mut decoder = flate2::read::DeflateDecoder::new(&body[start..end]);
+            let mut out = Vec::new();
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|e| msg(format!("dashboard archive: inflate: {e}")))?;
+            Ok(out)
+        }
+        other => Err(msg(format!(
+            "dashboard archive: unsupported compression method {other}"
+        ))),
+    }
+}
+
+fn zip_single_directory(entries: &[ZipEntry]) -> bool {
+    let mut dir_name = "";
+    for entry in entries {
+        if entry.name.ends_with('/') {
+            continue;
+        }
+        let parts: Vec<&str> = entry.name.split('/').collect();
+        if parts.len() < 2 {
+            return false;
+        }
+        if dir_name.is_empty() {
+            dir_name = parts[0];
+        } else if dir_name != parts[0] {
+            return false;
+        }
+    }
+    !dir_name.is_empty()
+}
+
+/// dashboard start + loopUpdate.
+fn start_dashboard(engine: &Arc<Engine>, service: &option::Service) {
+    if !service.dashboard_enabled {
+        return;
+    }
+    let dir = dashboard_dir(service);
+    let (status, etag, modified) = dashboard_state(&dir);
+    if status == 2 {
+        engine.log(
+            LogLevel::Info,
+            format!("dashboard: serving user-provided files at {dir}, auto-update disabled"),
+        );
+        return;
+    }
+    let interval = service
+        .dashboard_update_interval
+        .as_deref()
+        .and_then(option::parse_duration)
+        .filter(|d| !d.is_zero())
+        .unwrap_or_else(|| Duration::from_secs(24 * 3600));
+    let engine = engine.clone();
+    let service = service.clone();
+    tokio::spawn(async move {
+        let mut etag = etag;
+        let mut next_update = if status == 1 {
+            modified
+                .and_then(|m| m.elapsed().ok())
+                .map(|elapsed| std::time::Instant::now() + interval.saturating_sub(elapsed))
+                .unwrap_or_else(std::time::Instant::now)
+        } else {
+            std::time::Instant::now()
+        };
+        loop {
+            let now = std::time::Instant::now();
+            if now < next_update {
+                tokio::time::sleep(next_update - now).await;
+            }
+            match dashboard_fetch(&engine, &service, &dir, &etag).await {
+                Ok(new_etag) => etag = new_etag,
+                Err(e) => engine.log(LogLevel::Error, format!("update dashboard: {e}")),
+            }
+            next_update = std::time::Instant::now() + interval;
+        }
+    });
+}
+
 async fn start_api(engine: &Arc<Engine>, service: &option::Service) -> Result<(), CoreError> {
+    start_dashboard(engine, service);
     let service = Arc::new(service.clone());
     let service_for_handler = service.clone();
     serve_tcp(
@@ -3718,18 +4009,6 @@ pub(crate) fn service_unimplemented(service: &option::Service) -> Vec<String> {
     let mut bad = Vec::new();
     let label = format!("service {}[{}]", service.service_type, service.tag);
     match service.service_type.as_str() {
-        "api" => {
-            if service.dashboard_download {
-                bad.push(format!(
-                    "{label} dashboard download_url/http_client/update_interval unimplemented"
-                ));
-            }
-            if service.dashboard_enabled && service.dashboard_path.is_none() {
-                bad.push(format!(
-                    "{label} dashboard without path unimplemented (download)"
-                ));
-            }
-        }
         "derp" => {
             if !service.verify_client_endpoint.is_empty() {
                 bad.push(format!("{label} verify_client_endpoint unimplemented"));
