@@ -223,3 +223,150 @@ async fn ss_plugin_obfs_tls() {
     let payload = vec![7u8; 4096];
     assert_eq!(socks5_echo(mixed, echo, &payload).await, payload);
 }
+
+/// v2ray-plugin server half: websocket accept, then sing-vmess
+/// mux frames (first frame carries v1.mux.cool address; payload
+/// frames [meta_len u16][id u16][status u8][option u8]
+/// [payload_len u16][payload]).
+async fn v2ray_plugin_server(ss_port: u16) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let rest = read_until(&mut client, b"\r\n\r\n").await;
+                assert!(rest.is_empty());
+                client
+                    .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut upstream = TcpStream::connect(("127.0.0.1", ss_port)).await.unwrap();
+                let (mut cr, mut cw) = client.into_split();
+                let (mut ur, mut uw) = upstream.into_split();
+                // ws frames -> mux unwrap -> upstream
+                let a = tokio::spawn(async move {
+                    let mut pending: Vec<u8> = Vec::new();
+                    loop {
+                        // one ws frame
+                        let mut head = [0u8; 2];
+                        if cr.read_exact(&mut head).await.is_err() {
+                            break;
+                        }
+                        let mut len = (head[1] & 0x7f) as usize;
+                        if len == 126 {
+                            let mut b = [0u8; 2];
+                            if cr.read_exact(&mut b).await.is_err() {
+                                break;
+                            }
+                            len = u16::from_be_bytes(b) as usize;
+                        } else if len == 127 {
+                            let mut b = [0u8; 8];
+                            if cr.read_exact(&mut b).await.is_err() {
+                                break;
+                            }
+                            len = u64::from_be_bytes(b) as usize;
+                        }
+                        let masked = head[1] & 0x80 != 0;
+                        let mut mask = [0u8; 4];
+                        if masked && cr.read_exact(&mut mask).await.is_err() {
+                            break;
+                        }
+                        let mut data = vec![0u8; len];
+                        if cr.read_exact(&mut data).await.is_err() {
+                            break;
+                        }
+                        if masked {
+                            for (i, byte) in data.iter_mut().enumerate() {
+                                *byte ^= mask[i % 4];
+                            }
+                        }
+                        pending.extend_from_slice(&data);
+                        // mux frames
+                        loop {
+                            if pending.len() < 6 {
+                                break;
+                            }
+                            let meta_len =
+                                u16::from_be_bytes([pending[0], pending[1]]) as usize;
+                            let status = pending[4];
+                            let option = pending[5];
+                            if pending.len() < 2 + meta_len {
+                                break;
+                            }
+                            if status == 3 {
+                                return;
+                            }
+                            let mut offset = 2 + meta_len;
+                            if option & 1 != 0 {
+                                if pending.len() < offset + 2 {
+                                    break;
+                                }
+                                let plen =
+                                    u16::from_be_bytes([pending[offset], pending[offset + 1]])
+                                        as usize;
+                                offset += 2;
+                                if pending.len() < offset + plen {
+                                    break;
+                                }
+                                if uw
+                                    .write_all(&pending[offset..offset + plen])
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                offset += plen;
+                            }
+                            pending.drain(..offset);
+                        }
+                    }
+                });
+                // upstream -> mux wrap -> ws frames (unmasked)
+                let b = tokio::spawn(async move {
+                    let mut buf = [0u8; 16384];
+                    loop {
+                        match ur.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut frame = Vec::new();
+                                frame.extend_from_slice(&4u16.to_be_bytes());
+                                frame.extend_from_slice(&[0, 0, 2, 1]);
+                                frame.extend_from_slice(&(n as u16).to_be_bytes());
+                                frame.extend_from_slice(&buf[..n]);
+                                // ws binary frame
+                                let mut ws = vec![0x82u8];
+                                if frame.len() < 126 {
+                                    ws.push(frame.len() as u8);
+                                } else {
+                                    ws.push(126);
+                                    ws.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+                                }
+                                ws.extend_from_slice(&frame);
+                                if cw.write_all(&ws).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                let _ = tokio::join!(a, b);
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn ss_plugin_v2ray_websocket_mux() {
+    let echo = echo_server().await;
+    let (_server, ss_port) = ss_server().await;
+    let plugin_port = v2ray_plugin_server(ss_port).await;
+    let (_client, mixed) = client(
+        "v2ray-plugin",
+        "mode=websocket;host=example.com;path=/ws;mux=1",
+        plugin_port,
+    )
+    .await;
+    let payload = vec![9u8; 8192];
+    assert_eq!(socks5_echo(mixed, echo, &payload).await, payload);
+}
