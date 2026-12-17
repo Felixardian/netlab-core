@@ -1000,8 +1000,8 @@ pub fn ip_of(addr: SocketAddr) -> IpAddr {
 
 // ---- TLS / v2ray transport accept ----
 
-/// Wrap an accepted stream in inbound TLS when configured
-/// (protocol/*/inbound.go: listener -> tls -> transport).
+// Wrap an accepted stream in inbound TLS when configured
+// (protocol/*/inbound.go: listener -> tls -> transport).
 
 /// REALITY inbound accept when tls.reality.enabled: dial the
 /// handshake destination (system resolution; handshake dialer
