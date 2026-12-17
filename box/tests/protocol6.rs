@@ -961,7 +961,12 @@ async fn ech_client_hello_wire_format() {
         hello.windows(2).any(|w| w == [0xfe, 0x0d]),
         "ECH extension present"
     );
-    // Query-only ECH errors explicitly (DNS lookup not ported).
+    // Query-only ECH without a DNS query handler (standalone
+    // tls_wrap, no engine-installed domain_resolver lookup)
+    // errors explicitly instead of silently skipping ECH.
+    // (Through the engine, af5348b fetches the config list
+    // from the DNS HTTPS record; see engine::dns
+    // fetch_ech_config_list.)
     let config = format!(
         r#"{{"outbounds":[{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server},"uuid":"{UUID}",
             "tls":{{"enabled":true,"server_name":"example.com",
@@ -977,7 +982,10 @@ async fn ech_client_hello_wire_format() {
         Ok(_) => panic!("expected error"),
         Err(e) => e.to_string(),
     };
-    assert!(err.contains("DNS HTTPS lookup unimplemented"), "{err}");
+    assert!(
+        err.contains("fetch ECH config list for example.com") && err.contains("domain_resolver"),
+        "{err}"
+    );
     let parsed = transport::tls13::parse_ech_config_list(&[0, 2, 0xfe, 0x0d]);
     assert!(parsed.is_err());
 }

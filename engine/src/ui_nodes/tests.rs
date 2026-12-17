@@ -1348,18 +1348,27 @@ fn xhttp_share_download_settings() {
             .get("download_settings")
             .unwrap();
         assert!(value_equal(download, &decode(want).unwrap()));
-        // DEVIATION: xhttp download_settings is not implemented in
-        // this kernel's transport yet; the config check refuses it
-        // explicitly (the Go core accepts it).
-        if want != "{}" {
-            let error = option::parse(&format!(
-                "{{\"outbounds\":[{}]}}",
-                text(&Value::Object(node.clone()))
-            ))
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains("download_settings"), "{error}");
-        }
+        // download_settings is implemented in this kernel's
+        // transport, so the config check accepts the node as the
+        // Go core does and keeps the download endpoint's port
+        // (unset for the empty object).
+        let options = option::parse(&format!(
+            "{{\"outbounds\":[{}]}}",
+            text(&Value::Object(node.clone()))
+        ))
+        .unwrap();
+        let option::OutboundKind::Vless {
+            transport: Some(option::Transport::XHttp(xhttp)),
+            ..
+        } = &options.outbounds[0].kind
+        else {
+            panic!(
+                "want a vless xhttp outbound: {:?}",
+                options.outbounds[0].kind
+            );
+        };
+        let download = xhttp.download_settings.as_ref().unwrap();
+        assert_eq!(download.server_port, if want == "{}" { 0 } else { 8443 });
     }
 }
 
@@ -1490,19 +1499,26 @@ fn xhttp_encryption_parse() {
         assert_eq!(node.text("encryption"), encryption);
         assert!(node.get("domain_resolver").is_none());
     }
-    // DEVIATION: the same node as a sing-box document entry carries
-    // xhttp download_settings, unimplemented in this kernel's
-    // transport, so it is refused explicitly instead of kept.
+    // The same node as a sing-box document entry carries xhttp
+    // download_settings, implemented in this kernel's transport,
+    // so it is kept; the source document's domain_resolver is
+    // stripped from both the node and its download settings.
     let document = format!(
         r#"{{"dns":{{"servers":[{{"type":"local","tag":"ignored-source-dns"}}]}},"outbounds":[{{"type":"vless","tag":"Encrypted","server":"proxy.example","server_port":443,"uuid":"{UUID}","encryption":"{encryption}","domain_resolver":"ignored-source-dns","transport":{{"type":"xhttp","host":["cdn.example"],"path":"/encrypted","mode":"packet-up","download_settings":{{"path":"/down","domain_resolver":"ignored-source-dns"}}}}}}]}}"#
     );
     let result = parse(&document);
-    assert!(result.list("nodes").is_empty());
-    assert!(
-        skipped(&result).contains("download_settings"),
-        "{}",
-        skipped(&result)
-    );
+    assert_eq!(result.list("nodes").len(), 1, "{}", skipped(&result));
+    assert!(result.list("skipped").is_empty());
+    let node = find(result.list("nodes"), "Encrypted").unwrap();
+    assert_eq!(node.text("encryption"), encryption);
+    assert!(node.get("domain_resolver").is_none());
+    let download = node
+        .object("transport")
+        .unwrap()
+        .object("download_settings")
+        .unwrap();
+    assert_eq!(download.text("path"), "/down");
+    assert!(download.get("domain_resolver").is_none());
     for bad in [
         "SECRET-INVALID".to_string(),
         "mlkem768x25519plus.native.0rtt.SECRET-INVALID".to_string(),
@@ -1531,11 +1547,40 @@ fn xhttp_nested_detour_deduplication() {
         web
     );
     let incoming = format!("[{},{}]", web, node("Exit", "198.51.100.2"));
-    // DEVIATION: add refuses the node because this kernel's xhttp
-    // transport does not implement download_settings yet. The
-    // placement transform itself is pinned directly below.
-    let error = add_config_nodes(&current, &incoming, false).unwrap_err();
-    assert!(error.contains("download_settings"), "{error}");
+    // download_settings is implemented in this kernel's xhttp
+    // transport, so add keeps both nodes: the incoming Web/Exit
+    // pair is renamed, its download detour follows the renamed
+    // Exit, and the headers value that merely spells "Exit" is
+    // not a reference and stays put. The placement transform
+    // itself is also pinned directly below.
+    let update = add_config_nodes(&current, &incoming, false).unwrap();
+    assert_eq!((update.added, update.skipped), (2, 0));
+    let added_root = obj(&update.config);
+    assert_eq!(tags(added_root.list("outbounds")), "Exit,Web,Web 2,Exit 2");
+    assert_eq!(local_tags_of(&update.config), ["Web 2", "Exit 2"]);
+    let added_web = find(added_root.list("outbounds"), "Web 2").unwrap();
+    assert_eq!(
+        added_web
+            .object("transport")
+            .unwrap()
+            .object("download_settings")
+            .unwrap()
+            .text("detour"),
+        "Exit 2"
+    );
+    assert_eq!(
+        added_web
+            .object("transport")
+            .unwrap()
+            .object("headers")
+            .unwrap()
+            .text("detour"),
+        "Exit"
+    );
+    // Re-adding the same batch deduplicates both nodes.
+    let repeated = add_config_nodes(&update.config, &incoming, false).unwrap();
+    assert_eq!((repeated.added, repeated.skipped), (0, 2));
+    assert_eq!(repeated.config, update.config);
 
     let mut root = obj(&current);
     let mut batch = node_list(&incoming).unwrap();
@@ -1579,12 +1624,26 @@ fn xhttp_nested_detour_graphs() {
         "{{\"outbounds\":[{{\"type\":\"direct\",\"tag\":\"direct\"}},{{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"direct\",\"Old\"]}},{}]}}",
         node("Old", "198.51.100.1")
     );
-    // DEVIATION: download_settings unimplemented in this kernel;
-    // group exclusion for such a node is pinned via append_groups
-    // on a placed node instead of through add.
-    let error =
-        add_config_nodes(&current, &format!("[{}]", web("ViaGroup", "proxy")), false).unwrap_err();
-    assert!(error.contains("download_settings"), "{error}");
+    // download_settings is implemented in this kernel, so add
+    // keeps the node, but a download detour through a group
+    // excludes it from that group. Group exclusion is also pinned
+    // via append_groups on a placed node below.
+    let update =
+        add_config_nodes(&current, &format!("[{}]", web("ViaGroup", "proxy")), false).unwrap();
+    assert_eq!((update.added, update.skipped), (1, 0));
+    let added_root = obj(&update.config);
+    assert_eq!(members(&added_root, "proxy"), "direct,Old");
+    assert_eq!(local_tags_of(&update.config), ["ViaGroup"]);
+    assert_eq!(
+        find(added_root.list("outbounds"), "ViaGroup")
+            .unwrap()
+            .object("transport")
+            .unwrap()
+            .object("download_settings")
+            .unwrap()
+            .text("detour"),
+        "proxy"
+    );
     let mut root = obj(&current);
     let mut batch = node_list(&format!("[{}]", web("ViaGroup", "proxy"))).unwrap();
     let (added, _) = place_config(&mut root, &mut batch, true);
@@ -1592,11 +1651,12 @@ fn xhttp_nested_detour_graphs() {
     assert_eq!(members(&root, "proxy"), "direct,Old");
 
     let cycle = format!("[{},{}]", web("A", "B"), web("B", "A"));
-    // The download_settings refusal fires before the cycle check in
-    // this kernel; the cycle itself is pinned through parse below
-    // and detour_cycle directly.
+    // With download_settings implemented, add reaches the cycle
+    // check and refuses the cyclic download detours; the cycle
+    // itself is also pinned through parse below and detour_cycle
+    // directly.
     let error = add_config_nodes("{}", &cycle, false).unwrap_err();
-    assert!(error.contains("download_settings"), "{error}");
+    assert!(error.contains("cyclic detour"), "{error}");
     let graph = obj(&format!("{{\"outbounds\":{cycle}}}"));
     assert!(detour_cycle(&graph, "A"));
     let result = parse(&cycle);

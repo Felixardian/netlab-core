@@ -3471,15 +3471,17 @@ mod tests {
 
     #[test]
     fn svcb_ech_param_parse() {
-        // HTTPS rdata: priority 1, target ".", alpn=h2, ech=<list>,
-        // ipv4hint.
+        // HTTPS rdata: priority 1, target ".", alpn=h2, ipv4hint,
+        // ech=<list>.
         let ech_list = [0u8, 4, 0xfe, 0x0d, 0, 0];
         let mut rdata = vec![0, 1, 0];
-        rdata.extend_from_slice(&[1, 0, 3, 2]);
+        // SvcParams in increasing key order (RFC 9460 §2.2):
+        // alpn (1) = "h2", ipv4hint (4), ech (5).
+        rdata.extend_from_slice(&[0, 1, 0, 3, 2]);
         rdata.extend_from_slice(b"h2");
+        rdata.extend_from_slice(&[0, 4, 0, 4, 192, 0, 2, 1]);
         rdata.extend_from_slice(&[0, 5, 0, ech_list.len() as u8]);
         rdata.extend_from_slice(&ech_list);
-        rdata.extend_from_slice(&[0, 4, 0, 4, 192, 0, 2, 1]);
         assert_eq!(parse_svcb_ech(&rdata).unwrap(), ech_list.to_vec());
         // AliasMode and missing ech param.
         assert!(parse_svcb_ech(&[0, 0, 0]).is_none());

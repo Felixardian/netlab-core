@@ -268,10 +268,16 @@ fn reconstruct_inner(
         let ext_type = er.u16()?;
         let data = er.vec16()?.to_vec();
         if ext_type == EXT_ECH_OUTER_EXTENSIONS {
-            // List of extension types copied from the outer
-            // hello, in the listed order.
+            // ExtensionType OuterExtensions<2..254>: a u8-length
+            // prefixed list of extension types copied from the
+            // outer hello, in the listed order (§5.1).
             let mut lr = Reader::new(&data);
-            while lr.pos < data.len() {
+            let list = lr.vec8()?.to_vec();
+            if lr.pos != data.len() || list.len() % 2 != 0 {
+                return Err(msg("tls ech: outer_extensions malformed"));
+            }
+            let mut lr = Reader::new(&list);
+            while lr.pos < list.len() {
                 let copied_type = lr.u16()?;
                 let copied = outer
                     .extensions
@@ -346,15 +352,18 @@ fn decrypt_ech(
     let key = keys
         .iter()
         .find(|k| k.config_id == config_id && k.suites.contains(&(kdf_id, aead_id)))?;
-    // AAD: ClientHelloOuter with the payload zeroed (§7.1).
+    // AAD: ClientHelloOuterAAD (§5.2): the serialized
+    // ClientHello structure with the payload zeroed, WITHOUT
+    // the four-byte Handshake header (Go crypto/tls ech.go
+    // decryptECHPayload: hello[4:]).
     // Locate the payload inside the handshake message: the
     // extension raw bytes appear verbatim in the message.
     let ext_pos = outer_message
         .windows(ech.raw.len())
         .position(|w| w == ech.raw.as_slice())?;
     let payload_pos = ext_pos + 4 + payload_offset_in_ext;
-    let mut aad = outer_message.to_vec();
-    aad[payload_pos..payload_pos + payload.len()].fill(0);
+    let mut aad = outer_message[4..].to_vec();
+    aad[payload_pos - 4..payload_pos - 4 + payload.len()].fill(0);
     // HPKE info: "tls ech" || 0x00 || ECHConfig (§6.1).
     let mut info = b"tls ech\0".to_vec();
     info.extend_from_slice(&key.config);
