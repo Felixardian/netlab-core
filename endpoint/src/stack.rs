@@ -287,12 +287,18 @@ async fn run_stack(
                         }
                     }
                     if !remove {
-                        if socket.can_recv() {
+                        // Backpressure: recv_slice consumes and ACKs, so
+                        // only read while the bridge channel has room;
+                        // try_send into a full channel silently dropped
+                        // payload and stalled large transfers (wireguard
+                        // 256KiB interop flake).
+                        while socket.can_recv() && flow.to_bridge.capacity() > 0 {
                             let mut buf = vec![0u8; 16 * 1024];
-                            if let Ok(n) = socket.recv_slice(&mut buf) {
-                                if n > 0 {
+                            match socket.recv_slice(&mut buf) {
+                                Ok(n) if n > 0 => {
                                     let _ = flow.to_bridge.try_send(buf[..n].to_vec());
                                 }
+                                _ => break,
                             }
                         }
                         while !flow.inbound.is_empty() && socket.can_send() {
@@ -323,9 +329,9 @@ async fn run_stack(
                                     | tcp::State::TimeWait
                                     | tcp::State::Closed
                             )
+                            && flow.to_bridge.try_send(Vec::new()).is_ok()
                         {
                             flow.notified_eof = true;
-                            let _ = flow.to_bridge.try_send(Vec::new());
                         }
                         if socket.state() == tcp::State::Closed {
                             remove = true;

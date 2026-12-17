@@ -1996,6 +1996,19 @@ mod tests {
     }
 
     #[test]
+    fn hy1_response_parse() {
+        // [ok=1][sessionID u32][msgLen u16][msg], then payload.
+        let buf = [1u8, 0, 0, 0, 7, 0, 0, b'X'];
+        assert_eq!(parse_hy1_response(&buf), Ok(Some(7)));
+        assert_eq!(parse_hy1_response(&buf[..6]), Ok(None));
+        let err = [0u8, 0, 0, 0, 0, 0, 3, b'b', b'a', b'd'];
+        assert_eq!(
+            parse_hy1_response(&err),
+            Err("remote error: bad".to_string())
+        );
+    }
+
+    #[test]
     fn hy2_response_parse() {
         // status ok, empty message, 3 bytes padding, then payload.
         let buf = [0u8, 0, 3, b'a', b'b', b'c', b'X'];

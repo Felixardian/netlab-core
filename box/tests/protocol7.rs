@@ -882,8 +882,9 @@ async fn hysteria1_server(obfs: Option<&'static str>) -> u16 {
                             return;
                         }
                         // TCP echo. Official serverConn prepends
-                        // ServerResponse (ok + msg) lazily on first
-                        // write; client strips it before payload.
+                        // ServerResponse ([ok][sessionID u32]
+                        // [msgLen u16][msg]) lazily on first write;
+                        // client strips it before payload.
                         let mut buf = [0u8; 4096];
                         let mut responded = false;
                         loop {
@@ -891,7 +892,7 @@ async fn hysteria1_server(obfs: Option<&'static str>) -> u16 {
                                 Ok(Some(n)) => {
                                     if !responded {
                                         responded = true;
-                                        if send.write_all(&[1, 0, 0]).await.is_err() {
+                                        if send.write_all(&[1, 0, 0, 0, 0, 0, 0]).await.is_err() {
                                             return;
                                         }
                                     }
