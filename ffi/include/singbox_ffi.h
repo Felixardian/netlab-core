@@ -68,6 +68,27 @@ int32_t sbffi_format_config(const char *config, char **out, char **err_out);
 int32_t sbffi_has_tun_inbound(const char *config, int32_t *out_has_tun,
                               char **err_out);
 
+/* SBR ui_* config-document transforms, batch 1 (libbox
+ * GetUIDefaultConfig/ParseUINodes/AddUIConfigNodes/
+ * SetUIConfigNode/RemoveUIConfigNodes/PreserveUIConfigNodes).
+ * String results mirror StringBox.value; add returns JSON
+ * {"config","added","skipped"} (UIConfigNodeUpdate). */
+int32_t sbffi_ui_default_config(char **out, char **err_out);
+int32_t sbffi_ui_parse_nodes(const char *content, char **out,
+                             char **err_out);
+int32_t sbffi_ui_add_config_nodes(const char *config, const char *nodes,
+                                  int32_t default_profile, char **out,
+                                  char **err_out);
+int32_t sbffi_ui_set_config_node(const char *config, const char *tag,
+                                 const char *node, char **out,
+                                 char **err_out);
+int32_t sbffi_ui_remove_config_nodes(const char *config, const char *tags,
+                                     int32_t default_profile, char **out,
+                                     char **err_out);
+int32_t sbffi_ui_preserve_config_nodes(const char *previous,
+                                       const char *edited, char **out,
+                                       char **err_out);
+
 SbService *sbffi_service_create(const char *config,
                                 const SbPlatformCallbacks *callbacks,
                                 char **err_out);

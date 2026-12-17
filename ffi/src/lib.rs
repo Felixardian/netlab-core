@@ -4,8 +4,8 @@
 //! `CommandClient`, `config.go` `CheckConfig`, `tun.go`
 //! `TunOptions`, `setup.go`; SBR branch `Felixardian/sing-box`
 //! adds `ui_*.go` provider/rule-set/module commands, of which the
-//! provider/rule-set runtime commands are covered here and the
-//! config-editing `ui_*` document transforms are not — see
+//! provider/rule-set runtime commands and the batch-1 node
+//! document transforms (`sbffi_ui_*`) are covered here — see
 //! `ffi/README.md` for the full inventory).
 //!
 //! The Go kernel reaches the Android host through gomobile libbox;
@@ -696,10 +696,12 @@ pub unsafe extern "C" fn sbffi_format_config(
         if let Err(error) = option::parse(&config) {
             return fail(err_out, SBFFI_ERROR, error.to_string());
         }
-        match serde_json::from_str::<Value>(&config)
+        match serde_json::from_str::<Value>(&option::strip_json_comments(&config))
             .and_then(|value| serde_json::to_string_pretty(&value))
         {
             Ok(text) => {
+                // Go FormatConfig re-applies the local-node marker.
+                let text = engine::ui_nodes::preserve_config_nodes(&config, &text).unwrap_or(text);
                 write_out(out, &text);
                 SBFFI_OK
             }
@@ -734,6 +736,160 @@ pub unsafe extern "C" fn sbffi_has_tun_inbound(
             }
             Err(error) => fail(err_out, SBFFI_ERROR, error.to_string()),
         }
+    })
+}
+
+// ---- SBR ui_* config-document transforms (batch 1: nodes) ----
+//
+// libbox equivalents: GetUIDefaultConfig, ParseUINodes,
+// AddUIConfigNodes, SetUIConfigNode, RemoveUIConfigNodes,
+// PreserveUIConfigNodes (experimental/libbox/ui_nodes*.go).
+// String results mirror gomobile StringBox.value; the add result
+// is JSON {"config","added","skipped"} mirroring
+// UIConfigNodeUpdate fields. Remaining ui_* transforms
+// (subscriptions, providers editing, LAN/WARP, capture migration)
+// are not ported yet; see ffi/README.md.
+
+fn ui_string(
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+    result: Result<String, String>,
+) -> i32 {
+    match result {
+        Ok(text) => {
+            write_out(out, &text);
+            SBFFI_OK
+        }
+        Err(message) => fail(err_out, SBFFI_ERROR, message),
+    }
+}
+
+/// libbox `GetUIDefaultConfig`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_ui_default_config(
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        write_out(out, engine::ui_nodes::default_config());
+        SBFFI_OK
+    })
+}
+
+/// libbox `ParseUINodes`: result JSON
+/// {"format","nodes","skipped","hint"}.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_ui_parse_nodes(
+    content: *const c_char,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || match cstr_to_string(content) {
+        Ok(content) => ui_string(out, err_out, engine::ui_nodes::parse_nodes(&content)),
+        Err(message) => fail(err_out, SBFFI_INVALID, message),
+    })
+}
+
+/// libbox `AddUIConfigNodes`: out JSON
+/// {"config","added","skipped"}.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_ui_add_config_nodes(
+    config: *const c_char,
+    nodes: *const c_char,
+    default_profile: i32,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let (config, nodes) = match (cstr_to_string(config), cstr_to_string(nodes)) {
+            (Ok(config), Ok(nodes)) => (config, nodes),
+            (Err(message), _) | (_, Err(message)) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        match engine::ui_nodes::add_config_nodes(&config, &nodes, default_profile != 0) {
+            Ok(update) => {
+                let text = json!({
+                    "config": update.config,
+                    "added": update.added,
+                    "skipped": update.skipped,
+                })
+                .to_string();
+                write_out(out, &text);
+                SBFFI_OK
+            }
+            Err(message) => fail(err_out, SBFFI_ERROR, message),
+        }
+    })
+}
+
+/// libbox `SetUIConfigNode`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_ui_set_config_node(
+    config: *const c_char,
+    tag: *const c_char,
+    node: *const c_char,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let args = (
+            cstr_to_string(config),
+            cstr_to_string(tag),
+            cstr_to_string(node),
+        );
+        let (config, tag, node) = match args {
+            (Ok(config), Ok(tag), Ok(node)) => (config, tag, node),
+            (Err(message), _, _) | (_, Err(message), _) | (_, _, Err(message)) => {
+                return fail(err_out, SBFFI_INVALID, message)
+            }
+        };
+        ui_string(
+            out,
+            err_out,
+            engine::ui_nodes::set_config_node(&config, &tag, &node),
+        )
+    })
+}
+
+/// libbox `RemoveUIConfigNodes` (tags is a JSON name array).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_ui_remove_config_nodes(
+    config: *const c_char,
+    tags: *const c_char,
+    default_profile: i32,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let (config, tags) = match (cstr_to_string(config), cstr_to_string(tags)) {
+            (Ok(config), Ok(tags)) => (config, tags),
+            (Err(message), _) | (_, Err(message)) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        ui_string(
+            out,
+            err_out,
+            engine::ui_nodes::remove_config_nodes(&config, &tags, default_profile != 0),
+        )
+    })
+}
+
+/// libbox `PreserveUIConfigNodes`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_ui_preserve_config_nodes(
+    previous: *const c_char,
+    edited: *const c_char,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let (previous, edited) = match (cstr_to_string(previous), cstr_to_string(edited)) {
+            (Ok(previous), Ok(edited)) => (previous, edited),
+            (Err(message), _) | (_, Err(message)) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        ui_string(
+            out,
+            err_out,
+            engine::ui_nodes::preserve_config_nodes(&previous, &edited),
+        )
     })
 }
 

@@ -38,6 +38,7 @@ newer than the SBR base; SBR-only surface is marked below.
 | `PlatformInterface.ClearDNSCache` | callback, fired on clash-mode change |
 | `Version()` | `sbffi_version` / `sbffi_abi_version` |
 | SBR `ui_providers.go` runtime state | `sbffi_providers`, `sbffi_refresh_provider`, `sbffi_provider_health_check` |
+| SBR `ui_nodes*.go` default config + node import/edit (batch 1) | `sbffi_ui_default_config`, `sbffi_ui_parse_nodes`, `sbffi_ui_add_config_nodes`, `sbffi_ui_set_config_node`, `sbffi_ui_remove_config_nodes`, `sbffi_ui_preserve_config_nodes` |
 | SBR `ui_rule_set.go` runtime state | `sbffi_rule_sets`, `sbffi_refresh_rule_set` |
 
 Tun platform fields: host-owned fields (`auto_route`,
@@ -86,9 +87,14 @@ yet and must not be assumed:
   HTTP client factory (`NewHTTPClient`), `Pause`/`Wake`/
   `RecordScreenState`/`ResetNetwork`/`NeedWIFIState`/
   `NeedFindProcess` (host drives refresh explicitly).
-- SBR `ui_*.go` config-editing transforms (nodes/capture/LAN/WARP
-  document editing): pure config document functions in the Go
-  kernel, not ported. Module/MitM *runtime* is ported:
+- SBR `ui_*.go` config-editing transforms beyond batch 1:
+  subscription apply/refresh (`ui_nodes_subscription.go`),
+  provider document editing, LAN/WARP document editing, capture
+  migration (`ui_capture_migration.go`), module document editing
+  (`ui_modules.go` editing side), DNS lookup / endpoint probe
+  helpers. Batch 1 (default config, ParseUINodes,
+  Add/Set/Remove/PreserveUIConfigNodes) is ported; see
+  `engine/src/ui_nodes/`. Module/MitM *runtime* is ported:
   `sbffi_mitm_generate_ca` (cert PEM/DER + key PEM; SBR keeps the
   key in Android Keystore via a signer — the kernel exposes the
   same external-signer hook in Rust, the C surface takes cert+key
@@ -101,7 +107,18 @@ yet and must not be assumed:
 ## Deviations
 
 - `FormatConfig` reformats JSON; upstream re-marshals through
-  option structs (normalizes defaults/field order).
+  option structs (normalizes defaults/field order). The SBR
+  local-node marker comment is preserved, as upstream does.
+- ui_* node validation runs through this kernel's option parser:
+  fields this kernel does not implement yet (Shadowsocks
+  `plugin`/`udp_over_tcp`, dialer `tcp_fast_open`/`tcp_multi_path`/
+  `udp_fragment`, xhttp `xmux`/`download_settings` and other
+  unimplemented xhttp settings) refuse the node with an explicit
+  unimplemented reason where the Go core keeps it. The default
+  config template is byte-identical to Go, but this kernel's
+  config check still refuses it (`route.auto_detect_interface`,
+  route reject `method: "drop"` unimplemented) — kernel gaps, not
+  template differences.
 - `SetClashMode` with an unknown mode errors; the clashmode
   manager itself no-ops.
 - Status/group/connection data is pull-based JSON snapshots plus

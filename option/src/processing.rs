@@ -2132,6 +2132,9 @@ pub fn expand_modules(content: &str) -> Result<String, ConfigError> {
 }
 
 pub fn expand_modules_with_panels(content: &str) -> Result<(String, Vec<Value>), ConfigError> {
+    // Profile documents may carry the local-node marker comment.
+    let stripped = crate::strip_json_comments(content);
+    let content = stripped.as_str();
     if !content.contains("modules") && !content.contains("\\u") {
         return Ok((content.to_string(), Vec::new()));
     }

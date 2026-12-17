@@ -3565,6 +3565,7 @@ dependencies = [
  "regex",
  "rustls",
  "serde_json",
+ "serde_yaml",
  "sha2 0.10.9",
  "sing-box-adapter",
  "sing-box-common",

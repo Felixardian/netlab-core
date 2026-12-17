@@ -323,7 +323,111 @@ pub(crate) const DIALER_KEYS: &[&str] = &[
     "domain_strategy",
 ];
 
+/// The core JSON decoder (sing/common/json) accepts comments and
+/// trailing commas; profile documents carry the SBR local-node
+/// marker as a JSON comment, so strip both before serde_json.
+/// String contents are never touched.
+pub fn strip_json_comments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            // Copy the whole scalar; escapes pass through.
+            let ch_len = utf8_len(byte);
+            out.push_str(&input[index..index + ch_len]);
+            index += ch_len;
+            if byte == b'\\' && index < bytes.len() {
+                let ch_len = utf8_len(bytes[index]);
+                out.push_str(&input[index..index + ch_len]);
+                index += ch_len;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => {
+                in_string = true;
+                out.push('"');
+                index += 1;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    if bytes[index] == b'\n' {
+                        out.push('\n');
+                    }
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+                out.push(' ');
+            }
+            b',' => {
+                // Drop a trailing comma before ] or } (comments and
+                // whitespace may intervene; look ahead in the raw
+                // input, skipping both).
+                let mut look = index + 1;
+                loop {
+                    while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                        look += 1;
+                    }
+                    if bytes[look..].starts_with(b"//") {
+                        while look < bytes.len() && bytes[look] != b'\n' {
+                            look += 1;
+                        }
+                    } else if bytes[look..].starts_with(b"/*") {
+                        look += 2;
+                        while look + 1 < bytes.len()
+                            && !(bytes[look] == b'*' && bytes[look + 1] == b'/')
+                        {
+                            look += 1;
+                        }
+                        look = (look + 2).min(bytes.len());
+                    } else {
+                        break;
+                    }
+                }
+                if matches!(bytes.get(look), Some(b']' | b'}')) {
+                    out.push(' ');
+                } else {
+                    out.push(',');
+                }
+                index += 1;
+            }
+            _ => {
+                let ch_len = utf8_len(byte);
+                out.push_str(&input[index..index + ch_len]);
+                index += ch_len;
+            }
+        }
+    }
+    out
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >> 5 == 0b110 {
+        2
+    } else if first >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
 pub fn parse(input: &str) -> Result<Options, ConfigError> {
+    let stripped = strip_json_comments(input);
+    let input = stripped.as_str();
     // SBR libbox expandModuleConfig (experimental/libbox/
     // ui_modules.go): enabled modules expand into the profile
     // before parsing; the stored module list is retained on the

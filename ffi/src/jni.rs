@@ -52,6 +52,18 @@
 //!     external fun nativeUpdateDefaultInterface(handle: Long,
 //!         name: String, index: Int, type: Int,
 //!         expensive: Boolean, constrained: Boolean)
+//!     // SBR ui_* node transforms (batch 1); add returns JSON
+//!     // {"config","added","skipped"}.
+//!     external fun nativeUiDefaultConfig(): String
+//!     external fun nativeUiParseNodes(content: String): String
+//!     external fun nativeUiAddConfigNodes(config: String,
+//!         nodes: String, defaultProfile: Boolean): String
+//!     external fun nativeUiSetConfigNode(config: String,
+//!         tag: String, node: String): String
+//!     external fun nativeUiRemoveConfigNodes(config: String,
+//!         tags: String, defaultProfile: Boolean): String
+//!     external fun nativeUiPreserveConfigNodes(previous: String,
+//!         edited: String): String
 //! }
 //! ```
 //!
@@ -786,4 +798,136 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUpdateDefaultIn
             )
         })
     });
+}
+
+// ---- SBR ui_* node transforms (batch 1) ----
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDefaultConfig(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    call_json(&mut env, |out, err| unsafe {
+        sbffi_ui_default_config(out, err)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiParseNodes(
+    mut env: JNIEnv,
+    _class: JClass,
+    content: JString,
+) -> jstring {
+    let Some(content) = java_string(&mut env, &content) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&content, |content| unsafe {
+            sbffi_ui_parse_nodes(content, out, err)
+        })
+    })
+}
+
+/// Returns JSON {"config","added","skipped"}.
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiAddConfigNodes(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    nodes: JString,
+    default_profile: jboolean,
+) -> jstring {
+    let (Some(config), Some(nodes)) = (
+        java_string(&mut env, &config),
+        java_string(&mut env, &nodes),
+    ) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| {
+            with_cstring(&nodes, |nodes| unsafe {
+                sbffi_ui_add_config_nodes(config, nodes, i32::from(default_profile != 0), out, err)
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiSetConfigNode(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    tag: JString,
+    node: JString,
+) -> jstring {
+    let (Some(config), Some(tag), Some(node)) = (
+        java_string(&mut env, &config),
+        java_string(&mut env, &tag),
+        java_string(&mut env, &node),
+    ) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| {
+            with_cstring(&tag, |tag| {
+                with_cstring(&node, |node| unsafe {
+                    sbffi_ui_set_config_node(config, tag, node, out, err)
+                })
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveConfigNodes(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    tags: JString,
+    default_profile: jboolean,
+) -> jstring {
+    let (Some(config), Some(tags)) = (java_string(&mut env, &config), java_string(&mut env, &tags))
+    else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| {
+            with_cstring(&tags, |tags| unsafe {
+                sbffi_ui_remove_config_nodes(
+                    config,
+                    tags,
+                    i32::from(default_profile != 0),
+                    out,
+                    err,
+                )
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiPreserveConfigNodes(
+    mut env: JNIEnv,
+    _class: JClass,
+    previous: JString,
+    edited: JString,
+) -> jstring {
+    let (Some(previous), Some(edited)) = (
+        java_string(&mut env, &previous),
+        java_string(&mut env, &edited),
+    ) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&previous, |previous| {
+            with_cstring(&edited, |edited| unsafe {
+                sbffi_ui_preserve_config_nodes(previous, edited, out, err)
+            })
+        })
+    })
 }

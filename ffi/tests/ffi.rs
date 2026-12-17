@@ -616,3 +616,90 @@ fn ffi_unimplemented_is_explicit() {
         .to_string();
     assert!(version.contains("sing-box-rust"));
 }
+
+#[test]
+fn ffi_ui_node_transforms() {
+    // Default config template.
+    let result = call_json(|out, err| unsafe { sbffi_ui_default_config(out, err) });
+    assert_eq!(result.code, SBFFI_OK);
+    let default_config = result.out.unwrap();
+    assert!(default_config.contains("\"certificate\""));
+    assert!(default_config.contains("\"geosite-cn\""));
+
+    // Parse share links.
+    let links = cstring(
+        "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@198.51.100.1:8388#SS%20One\n\
+         trojan://password@trojan.example.com:443?sni=sni.example.com#Trojan One\n",
+    );
+    let result = call_json(|out, err| unsafe { sbffi_ui_parse_nodes(links.as_ptr(), out, err) });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let parsed: serde_json::Value = serde_json::from_str(&result.out.unwrap()).unwrap();
+    assert_eq!(parsed["format"], "links");
+    assert_eq!(parsed["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["skipped"].as_array().unwrap().len(), 0);
+
+    // Add to a minimal config, then set/remove/preserve.
+    let config = cstring(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"},{"type":"selector","tag":"proxy","outbounds":["direct"]}]}"#,
+    );
+    let nodes = cstring(&parsed["nodes"].to_string());
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_add_config_nodes(config.as_ptr(), nodes.as_ptr(), 0, out, err)
+    });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let update: serde_json::Value = serde_json::from_str(&result.out.unwrap()).unwrap();
+    assert_eq!(update["added"], 2);
+    assert_eq!(update["skipped"], 0);
+    let added_config = update["config"].as_str().unwrap().to_string();
+    assert!(added_config.starts_with("// sbr-local-nodes: "));
+    // The marker config passes the core check (comments accepted).
+    let added_c = cstring(&added_config);
+    let result = call_void(|err| unsafe { sbffi_check_config(added_c.as_ptr(), err) });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+
+    let tag = cstring("SS One");
+    let node = cstring(
+        r#"{"type":"shadowsocks","tag":"Renamed","server":"198.51.100.9","server_port":8388,"method":"aes-256-gcm","password":"password"}"#,
+    );
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_set_config_node(added_c.as_ptr(), tag.as_ptr(), node.as_ptr(), out, err)
+    });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let renamed = result.out.unwrap();
+    assert!(renamed.contains("\"Renamed\""));
+    assert!(renamed.contains("// sbr-local-nodes: [\"Renamed\",\"Trojan One\"]"));
+
+    let renamed_c = cstring(&renamed);
+    let tags = cstring(r#"["Renamed"]"#);
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_remove_config_nodes(renamed_c.as_ptr(), tags.as_ptr(), 0, out, err)
+    });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let removed = result.out.unwrap();
+    assert!(!removed.contains("\"Renamed\""));
+
+    // Preserve recovers the marker after a comment-stripping edit.
+    let stripped: String = removed
+        .lines()
+        .filter(|line| !line.starts_with("// sbr-local-nodes:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let previous = cstring(&removed);
+    let edited = cstring(&stripped);
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_preserve_config_nodes(previous.as_ptr(), edited.as_ptr(), out, err)
+    });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    assert!(result.out.unwrap().starts_with("// sbr-local-nodes: "));
+
+    // Error paths are explicit, never crashes.
+    let bad = cstring("just some text");
+    let result = call_json(|out, err| unsafe { sbffi_ui_parse_nodes(bad.as_ptr(), out, err) });
+    assert_eq!(result.code, SBFFI_ERROR);
+    assert_eq!(
+        result.err.unwrap(),
+        "the text is not in a known form of proxy nodes"
+    );
+    let result = call_json(|out, err| unsafe { sbffi_ui_parse_nodes(std::ptr::null(), out, err) });
+    assert_eq!(result.code, SBFFI_INVALID);
+}
