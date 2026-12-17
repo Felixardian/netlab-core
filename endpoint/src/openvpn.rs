@@ -24,7 +24,7 @@
 //! - Server: multiple TLS clients on one inner stack, address
 //!   assignment from `address` prefixes, push routes/DNS.
 //!
-//! Deviations: tls-crypt-v2, renegotiation (soft reset ends the
+//! Deviations: renegotiation (soft reset ends the
 //! session), compression framing, fragment, epoch data format,
 //! static challenge, auth-token, and P_CONTROL_V2/AUX are
 //! unimplemented (explicit errors where configurable).
@@ -779,6 +779,16 @@ enum ControlWrap {
         keys: KeySlots,
         send_slot: usize,
         recv_slot: usize,
+        /// tls-crypt-v2 client: wrapped client key appended to
+        /// HARD_RESET_CLIENT_V3 / WKC packets.
+        wrapped_key: Option<Arc<Vec<u8>>>,
+    },
+    /// tls-crypt-v2 server: holds only the server key until a
+    /// client's wrapped key is unwrapped (sing-openvpn
+    /// control_wrap.go extractTLSCryptV2ClientKey).
+    TlsCryptV2Server {
+        server_key: Arc<Vec<u8>>,
+        keys: Arc<std::sync::Mutex<Option<KeySlots>>>,
     },
 }
 
@@ -840,26 +850,133 @@ fn encode_control(
             out
         }
         ControlWrap::TlsCrypt {
-            keys, send_slot, ..
+            keys,
+            send_slot,
+            wrapped_key,
+            ..
         } => {
-            let counter = replay_counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let mut replay_id = counter.to_be_bytes().to_vec();
-            replay_id.extend_from_slice(&epoch.to_be_bytes());
-            let mut mac_data = vec![opcode_byte];
-            mac_data.extend_from_slice(&packet.session_id);
-            mac_data.extend_from_slice(&replay_id);
-            mac_data.extend_from_slice(&tail);
-            let tag = Auth::Sha256.hmac(keys.hmac_key(*send_slot, 32), &mac_data);
-            let iv: [u8; 16] = tag[..16].try_into().unwrap();
-            let ciphertext = ctr_crypt(keys.cipher_key(*send_slot, 32), &iv, &tail);
-            let mut out = vec![opcode_byte];
-            out.extend_from_slice(&packet.session_id);
-            out.extend_from_slice(&replay_id);
-            out.extend_from_slice(&tag);
-            out.extend_from_slice(&ciphertext);
+            let mut out = encode_tls_crypt(
+                opcode_byte,
+                &packet.session_id,
+                &tail,
+                keys,
+                *send_slot,
+                replay_counter,
+                epoch,
+            );
+            if let Some(wrapped) = wrapped_key {
+                if packet.opcode == 10 || packet.opcode == 11 {
+                    out.extend_from_slice(wrapped);
+                }
+            }
             out
         }
+        ControlWrap::TlsCryptV2Server { keys, .. } => {
+            let keys = keys.lock().unwrap().clone();
+            match keys {
+                Some(keys) => encode_tls_crypt(
+                    opcode_byte,
+                    &packet.session_id,
+                    &tail,
+                    &keys,
+                    0,
+                    replay_counter,
+                    epoch,
+                ),
+                None => Vec::new(),
+            }
+        }
     }
+}
+
+fn encode_tls_crypt(
+    opcode_byte: u8,
+    session_id: &[u8; 8],
+    tail: &[u8],
+    keys: &KeySlots,
+    send_slot: usize,
+    replay_counter: &AtomicU32,
+    epoch: u32,
+) -> Vec<u8> {
+    let counter = replay_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut replay_id = counter.to_be_bytes().to_vec();
+    replay_id.extend_from_slice(&epoch.to_be_bytes());
+    let mut mac_data = vec![opcode_byte];
+    mac_data.extend_from_slice(session_id);
+    mac_data.extend_from_slice(&replay_id);
+    mac_data.extend_from_slice(tail);
+    let tag = Auth::Sha256.hmac(keys.hmac_key(send_slot, 32), &mac_data);
+    let iv: [u8; 16] = tag[..16].try_into().unwrap();
+    let ciphertext = ctr_crypt(keys.cipher_key(send_slot, 32), &iv, tail);
+    let mut out = vec![opcode_byte];
+    out.extend_from_slice(session_id);
+    out.extend_from_slice(&replay_id);
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(&ciphertext);
+    out
+}
+
+fn decode_tls_crypt_tail(
+    packet: &[u8],
+    session_id: &[u8; 8],
+    keys: &KeySlots,
+    recv_slot: usize,
+) -> Option<Vec<u8>> {
+    if packet.len() < 9 + 8 + 32 {
+        return None;
+    }
+    let replay_id = &packet[9..17];
+    let tag = &packet[17..49];
+    let ciphertext = &packet[49..];
+    let iv: [u8; 16] = tag[..16].try_into().ok()?;
+    let plain = ctr_crypt(keys.cipher_key(recv_slot, 32), &iv, ciphertext);
+    let mut mac_data = vec![packet[0]];
+    mac_data.extend_from_slice(session_id);
+    mac_data.extend_from_slice(replay_id);
+    mac_data.extend_from_slice(&plain);
+    let expected = Auth::Sha256.hmac(keys.hmac_key(recv_slot, 32), &mac_data);
+    if tag != expected.as_slice() {
+        return None;
+    }
+    Some(plain)
+}
+
+/// unwrapTLSCryptV2ClientKey (sing-openvpn control_wrap.go):
+/// tag = HMAC-SHA256(server_key[64:96], net_len || plaintext),
+/// ciphertext AES-256-CTR(server_key[..32], iv = tag[..16]).
+fn unwrap_tls_crypt_v2_client_key(wrapped: &[u8], server_key: &[u8]) -> Option<KeySlots> {
+    if server_key.len() < 128 || wrapped.len() < 34 {
+        return None;
+    }
+    let net_len = u16::from_be_bytes(wrapped[wrapped.len() - 2..].try_into().ok()?) as usize;
+    if net_len != wrapped.len() {
+        return None;
+    }
+    let tag = &wrapped[..32];
+    let ciphertext = &wrapped[32..wrapped.len() - 2];
+    let iv: [u8; 16] = tag[..16].try_into().ok()?;
+    let plaintext = ctr_crypt(&server_key[..32], &iv, ciphertext);
+    let mut mac_data = wrapped[wrapped.len() - 2..].to_vec();
+    mac_data.extend_from_slice(&plaintext);
+    let expected = Auth::Sha256.hmac(&server_key[64..96], &mac_data);
+    if tag != expected.as_slice() || plaintext.len() < 256 {
+        return None;
+    }
+    KeySlots::from_bytes(&plaintext[..256]).ok()
+}
+
+fn parse_pem_key(lines: &[String], path: &str, expected_type: &str) -> Result<Vec<u8>, CoreError> {
+    let mut text = lines.join("\n");
+    if text.trim().is_empty() && !path.is_empty() {
+        text = std::fs::read_to_string(path)
+            .map_err(|e| msg(format!("openvpn: read control wrap key: {e}")))?;
+    }
+    let blocks = transport::tls::pem_blocks(&text, expected_type);
+    blocks.into_iter().next().ok_or_else(|| {
+        msg(format!(
+            "openvpn: invalid pem content (want {expected_type})"
+        ))
+    })
 }
 
 fn decode_control(packet: &[u8], wrap: &ControlWrap) -> Option<ControlPacket> {
@@ -867,6 +984,32 @@ fn decode_control(packet: &[u8], wrap: &ControlWrap) -> Option<ControlPacket> {
         return None;
     }
     let opcode = packet[0] >> 3;
+    // tls-crypt-v2: HARD_RESET_CLIENT_V3 (10) / WKC (11) carry
+    // the wrapped client key appended; strip before decoding.
+    let stripped;
+    let packet = if opcode == 10 || opcode == 11 {
+        let ControlWrap::TlsCryptV2Server { server_key, keys } = wrap else {
+            return None;
+        };
+        if packet.len() < 11 {
+            return None;
+        }
+        let wrapped_len = u16::from_be_bytes(packet[packet.len() - 2..].try_into().ok()?) as usize;
+        if wrapped_len < 34 || wrapped_len > packet.len() - 9 {
+            return None;
+        }
+        let wrapped = &packet[packet.len() - wrapped_len..];
+        {
+            let mut guard = keys.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(unwrap_tls_crypt_v2_client_key(wrapped, server_key)?);
+            }
+        }
+        stripped = packet[..packet.len() - wrapped_len].to_vec();
+        &stripped
+    } else {
+        packet
+    };
     let key_id = packet[0] & 0x07;
     let session_id: [u8; 8] = packet[1..9].try_into().ok()?;
     let tail: Vec<u8> = match wrap {
@@ -896,24 +1039,10 @@ fn decode_control(packet: &[u8], wrap: &ControlWrap) -> Option<ControlPacket> {
         }
         ControlWrap::TlsCrypt {
             keys, recv_slot, ..
-        } => {
-            if packet.len() < 9 + 8 + 32 {
-                return None;
-            }
-            let replay_id = &packet[9..17];
-            let tag = &packet[17..49];
-            let ciphertext = &packet[49..];
-            let iv: [u8; 16] = tag[..16].try_into().ok()?;
-            let plain = ctr_crypt(keys.cipher_key(*recv_slot, 32), &iv, ciphertext);
-            let mut mac_data = vec![packet[0]];
-            mac_data.extend_from_slice(&session_id);
-            mac_data.extend_from_slice(replay_id);
-            mac_data.extend_from_slice(&plain);
-            let expected = Auth::Sha256.hmac(keys.hmac_key(*recv_slot, 32), &mac_data);
-            if tag != expected.as_slice() {
-                return None;
-            }
-            plain
+        } => decode_tls_crypt_tail(packet, &session_id, keys, *recv_slot)?,
+        ControlWrap::TlsCryptV2Server { keys, .. } => {
+            let keys = keys.lock().unwrap().clone()?;
+            decode_tls_crypt_tail(packet, &session_id, &keys, 1)?
         }
     };
     if tail.is_empty() {
@@ -980,12 +1109,13 @@ fn control_wrap(
         }
         "tls_crypt" => {
             let keys = parse_static_key(&tls.control_wrap_key, &tls.control_wrap_key_path)?;
-            // Role-based slots unless direction is explicit.
+            // sing-openvpn: server direction normal (send slot
+            // 0), client inverse (send slot 1).
             let (send_slot, recv_slot) = if tls.control_wrap_direction.is_empty() {
                 if is_server {
-                    (1, 0)
-                } else {
                     (0, 1)
+                } else {
+                    (1, 0)
                 }
             } else {
                 direction_slots(&tls.control_wrap_direction)
@@ -994,9 +1124,41 @@ fn control_wrap(
                 keys,
                 send_slot,
                 recv_slot,
+                wrapped_key: None,
             })
         }
-        "tls_crypt_v2" => Err(msg("openvpn: tls_crypt_v2 unimplemented")),
+        "tls_crypt_v2" => {
+            if is_server {
+                let server_key = parse_pem_key(
+                    &tls.control_wrap_key,
+                    &tls.control_wrap_key_path,
+                    "OpenVPN tls-crypt-v2 server key",
+                )?;
+                if server_key.len() < 128 {
+                    return Err(msg("openvpn: invalid tls-crypt-v2 server key"));
+                }
+                Ok(ControlWrap::TlsCryptV2Server {
+                    server_key: Arc::new(server_key[..128].to_vec()),
+                    keys: Arc::new(std::sync::Mutex::new(None)),
+                })
+            } else {
+                let key_bytes = parse_pem_key(
+                    &tls.control_wrap_key,
+                    &tls.control_wrap_key_path,
+                    "OpenVPN tls-crypt-v2 client key",
+                )?;
+                if key_bytes.len() <= 256 {
+                    return Err(msg("openvpn: missing wrapped tls-crypt-v2 client key"));
+                }
+                let keys = KeySlots::from_bytes(&key_bytes[..256])?;
+                Ok(ControlWrap::TlsCrypt {
+                    keys,
+                    send_slot: 1,
+                    recv_slot: 0,
+                    wrapped_key: Some(Arc::new(key_bytes[256..].to_vec())),
+                })
+            }
+        }
         other => Err(msg(format!(
             "openvpn: control_wrap type {other} unimplemented"
         ))),
@@ -1120,7 +1282,16 @@ async fn tls_handshake(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
         .unwrap_or(0);
-    let replay_counter = Arc::new(AtomicU32::new(0));
+    // tls-crypt-v2 client seeds the packet id with the
+    // early-negotiation marker 0x0f000000.
+    let replay_seed = match &wrap {
+        ControlWrap::TlsCrypt {
+            wrapped_key: Some(_),
+            ..
+        } => 0x0f00_0000,
+        _ => 0,
+    };
+    let replay_counter = Arc::new(AtomicU32::new(replay_seed));
 
     // Duplex bridge between control payloads and rustls.
     let (tls_side, control_side) = tokio::io::duplex(256 * 1024);
@@ -1227,7 +1398,7 @@ async fn tls_handshake(
                         } else if message_id > state.recv_expected {
                             state.reorder.insert(message_id, control.payload.clone());
                         }
-                        if control.opcode == 7 || control.opcode == 8 {
+                        if control.opcode == 7 || control.opcode == 8 || control.opcode == 10 {
                             state.established = true;
                         }
                     }
@@ -1296,7 +1467,14 @@ async fn tls_handshake(
 
     // Hard reset.
     if !is_server {
-        send_control(7, Vec::new()).await;
+        let hard_reset = match &wrap {
+            ControlWrap::TlsCrypt {
+                wrapped_key: Some(_),
+                ..
+            } => 10,
+            _ => 7,
+        };
+        send_control(hard_reset, Vec::new()).await;
     } else {
         // Wait for client hard reset, then reply.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);

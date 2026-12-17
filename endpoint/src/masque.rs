@@ -17,7 +17,9 @@
 //! QUIC datagrams with quarter-stream-id + context-id 0.
 //! QPACK: encoder uses literal field lines (no dynamic table);
 //! decoder handles indexed/literal static-table forms and
-//! rejects dynamic-table references explicitly.
+//! Huffman strings (RFC 7541 App. B); dynamic-table
+//! references are rejected explicitly (capacity 0 advertised,
+//! so peers must not use them).
 //!
 //! Deviations: HTTP/1.1 and HTTP/2 versions (option version 1/2)
 //! error at parse; no connection pooling/reconnect (official
@@ -70,6 +72,7 @@ pub(crate) fn get_varint(buf: &[u8]) -> Option<(u64, usize)> {
 // ---- QPACK subset (RFC 9204) ----
 
 include!("qpack_static.rs");
+include!("huffman.rs");
 
 fn qpack_prefix_int(out: &mut Vec<u8>, prefix_bits: u32, first: u8, mut value: u64) {
     let max = (1u64 << prefix_bits) - 1;
@@ -124,16 +127,50 @@ fn qpack_read_string(buf: &[u8], pos: &mut usize, prefix_bits: u32) -> Result<Ve
         .get(*pos)
         .ok_or_else(|| msg("qpack: truncated string"))?;
     let huffman = first & (1 << prefix_bits) != 0;
-    if huffman {
-        return Err(msg("qpack: Huffman-coded strings unimplemented"));
-    }
     let len = qpack_read_prefix_int(buf, pos, prefix_bits)? as usize;
     if buf.len() < *pos + len {
         return Err(msg("qpack: truncated string value"));
     }
-    let value = buf[*pos..*pos + len].to_vec();
+    let raw = &buf[*pos..*pos + len];
     *pos += len;
-    Ok(value)
+    if huffman {
+        huffman_decode(raw)
+    } else {
+        Ok(raw.to_vec())
+    }
+}
+
+/// RFC 7541 §5.2 Huffman decoding: padding must be a prefix
+/// of EOS (all ones, < 8 bits); EOS symbol is an error.
+fn huffman_decode(data: &[u8]) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    let mut code: u32 = 0;
+    let mut bits: u8 = 0;
+    for byte in data {
+        for shift in (0..8).rev() {
+            code = (code << 1) | ((byte >> shift) & 1) as u32;
+            bits += 1;
+            if bits > 30 {
+                return Err(msg("qpack: invalid Huffman code"));
+            }
+            if let Some(symbol) = HUFFMAN.iter().position(|(c, l)| *l == bits && *c == code) {
+                if symbol == 256 {
+                    return Err(msg("qpack: Huffman EOS in string"));
+                }
+                out.push(symbol as u8);
+                code = 0;
+                bits = 0;
+            }
+        }
+    }
+    if bits > 0 {
+        // Remaining bits must be all-ones padding shorter
+        // than a byte and a prefix of EOS.
+        if bits >= 8 || code != (1u32 << bits) - 1 {
+            return Err(msg("qpack: invalid Huffman padding"));
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn qpack_encode(headers: &[(String, String)]) -> Vec<u8> {
@@ -1393,6 +1430,17 @@ mod tests {
         let (len, used2) = get_varint(&encoded[used..]).unwrap();
         let payload = &encoded[used + used2..used + used2 + len as usize];
         assert_eq!(parse_address_capsule(payload).unwrap(), addresses);
+    }
+
+    #[test]
+    fn huffman_rfc7541_example() {
+        // RFC 7541 C.4.1: "www.example.com".
+        let encoded = [
+            0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+        ];
+        assert_eq!(huffman_decode(&encoded).unwrap(), b"www.example.com");
+        // Bad padding (not all ones).
+        assert!(huffman_decode(&[0xf1, 0xe3, 0x00]).is_err());
     }
 
     #[test]

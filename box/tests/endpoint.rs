@@ -139,7 +139,7 @@ fn endpoint_config_validation_collects_problems() {
     .to_string();
     assert!(err.contains("transport=tcp"), "{err}");
 
-    // openvpn tls_crypt_v2 unimplemented; unknown fields listed.
+    // openvpn tls_crypt_v2 parses; unknown fields listed.
     let err = option::parse(
         r#"{"endpoints": [{"type": "openvpn-client", "tag": "o",
              "servers": [{"server": "vpn.example.com"}],
@@ -148,7 +148,7 @@ fn endpoint_config_validation_collects_problems() {
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("tls_crypt_v2"), "{err}");
+    assert!(!err.contains("tls_crypt_v2"), "{err}");
     assert!(err.contains("bogus_field"), "{err}");
 
     // tailscale parses (runtime errors explicitly, see below).
@@ -627,4 +627,124 @@ async fn openvpn_tls_udp_real_chain() {
     )
     .await;
     udp_echo(&client, "127.0.0.1", echo_udp, b"ovpn-udp").await;
+}
+
+fn pem_lines(kind: &str, der: &[u8]) -> Vec<String> {
+    fn b64(data: &[u8]) -> String {
+        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let mut buf = [0u8; 3];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            let n = u32::from_be_bytes([0, buf[0], buf[1], buf[2]]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(TABLE[(n >> (18 - 6 * i)) as usize & 63] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+    let mut lines = vec![format!("-----BEGIN {kind}-----")];
+    let encoded = b64(der);
+    for chunk in encoded.as_bytes().chunks(64) {
+        lines.push(String::from_utf8_lossy(chunk).into_owned());
+    }
+    lines.push(format!("-----END {kind}-----"));
+    lines
+}
+
+#[tokio::test]
+async fn openvpn_tls_crypt_v2_real_chain() {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use sha2::Digest;
+    fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut block = [0u8; 64];
+        block[..key.len()].copy_from_slice(key);
+        let inner: Vec<u8> = block
+            .iter()
+            .map(|b| b ^ 0x36)
+            .chain(data.iter().copied())
+            .collect();
+        let inner_hash = sha2::Sha256::digest(&inner);
+        let outer: Vec<u8> = block
+            .iter()
+            .map(|b| b ^ 0x5c)
+            .chain(inner_hash.iter().copied())
+            .collect();
+        sha2::Sha256::digest(&outer).to_vec()
+    }
+    // Server key 128B; client material 256B; wrapped key per
+    // sing-openvpn unwrapTLSCryptV2ClientKey.
+    let server_key: Vec<u8> = (0..128).map(|i| (i * 5 + 1) as u8).collect();
+    let client_material: Vec<u8> = (0..256).map(|i| (i * 11 + 7) as u8).collect();
+    let wrapped_len = (32 + client_material.len() + 2) as u16;
+    let mut mac_data = wrapped_len.to_be_bytes().to_vec();
+    mac_data.extend_from_slice(&client_material);
+    let tag = hmac_sha256(&server_key[64..96], &mac_data);
+    let mut ciphertext = Vec::new();
+    let start = u128::from_be_bytes(tag[..16].try_into().unwrap());
+    for (counter, chunk) in (start..).zip(client_material.chunks(16)) {
+        let mut block = counter.to_be_bytes();
+        aes::Aes256::new(server_key[..32].into()).encrypt_block((&mut block).into());
+        for (i, byte) in chunk.iter().enumerate() {
+            ciphertext.push(byte ^ block[i]);
+        }
+    }
+    let mut wrapped = tag;
+    wrapped.extend_from_slice(&ciphertext);
+    wrapped.extend_from_slice(&wrapped_len.to_be_bytes());
+    let mut client_key_der = client_material;
+    client_key_der.extend_from_slice(&wrapped);
+
+    let echo_tcp = spawn_tcp_echo().await;
+    let server_port = free_udp_port();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let server_json = serde_json::json!({
+        "endpoints": [{
+            "type": "openvpn-server", "tag": "ovpn-in",
+            "listen": "127.0.0.1", "listen_port": server_port,
+            "network": "tcp",
+            "address": ["10.14.0.1/24"],
+            "tls": {"certificate": [cert_pem], "key": [key_pem],
+                    "control_wrap": {"type": "tls_crypt_v2",
+                                     "key": pem_lines("OpenVPN tls-crypt-v2 server key", &server_key)}}
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"final": "direct"}
+    })
+    .to_string();
+    let server = Engine::new(option::parse(&server_json).unwrap());
+    server.start_endpoints().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let client_json = serde_json::json!({
+        "inbounds": [{"type": "mixed", "tag": "mixed-in",
+                      "listen": "127.0.0.1", "listen_port": 0}],
+        "endpoints": [{
+            "type": "openvpn-client", "tag": "ovpn",
+            "server": "127.0.0.1", "server_port": server_port,
+            "network": "tcp",
+            "tls": {"server_name": "localhost",
+                    "certificate": [cert_pem],
+                    "control_wrap": {"type": "tls_crypt_v2",
+                                     "key": pem_lines("OpenVPN tls-crypt-v2 client key", &client_key_der)}}
+        }],
+        "outbounds": [{"type": "selector", "tag": "proxy", "outbounds": ["ovpn"]}],
+        "route": {"final": "proxy"}
+    })
+    .to_string();
+    let client = std::sync::Arc::new(Engine::new(option::parse(&client_json).unwrap()));
+    let addrs = client.start_inbounds().await.unwrap();
+    socks_echo(
+        addrs["mixed-in"],
+        [127, 0, 0, 1],
+        echo_tcp,
+        b"hello tls-crypt-v2",
+    )
+    .await;
 }

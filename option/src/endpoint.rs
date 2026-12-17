@@ -1336,11 +1336,6 @@ fn parse_openvpn_tls(
                     &out.control_wrap_type,
                     &["", "tls_auth", "tls_crypt", "tls_crypt_v2"],
                 );
-                if out.control_wrap_type == "tls_crypt_v2" {
-                    problems.push(format!(
-                        "{what} endpoint: unimplemented field: tls.control_wrap.type=tls_crypt_v2"
-                    ));
-                }
                 vpn_enum(
                     problems,
                     what,

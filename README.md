@@ -147,7 +147,7 @@ trojan/anytls/naive/snell/hysteria/hysteria2/tuic/cns/direct.
 | --- | --- | --- |
 | wireguard | done | multi-peer, allowed_ips routing, detour; system interface/on_demand error |
 | masque-client / masque-server | done | CONNECT-IP over H3; HTTP/1.1+2 variants error |
-| openvpn-client / openvpn-server | done | static_key + TLS, tls-auth/tls-crypt; tls-crypt-v2/renegotiation/compression error |
+| openvpn-client / openvpn-server | done | static_key + TLS, tls-auth/tls-crypt/tls-crypt-v2; renegotiation/compression error |
 | openconnect | done | CSTP subset; DTLS not ported, token/CSD/HIP/SAML error |
 | ikev2-client / ikev2-server | done | PSK, AES-GCM-256, Curve25519/P-256 DH; cert/EAP/MOBIKE/fragmentation error |
 | tailscale | decision | modeled; startup error (official embeds Go tsnet, no Rust equivalent) |
@@ -256,7 +256,7 @@ SBR integration step. "Type coverage complete" is not
 - Corners: snell v6 shaped profile, multiplex brutal, ECH
   P-256/P-384 KEM + DNS-HTTPS query-only, OpenConnect DTLS,
   MASQUE HTTP/1.1+2, IKEv2 cert/EAP/rekey, OpenVPN
-  tls-crypt-v2/renegotiation, api streaming/native gRPC, derp
+  renegotiation, api streaming/native gRPC, derp
   usbip URB/VHCI, ccm/ocm usage + websocket,
   certificate providers, network_namespaces,
   v2ray_api, DNS dhcp/mdns/endpoint servers, processing zstd +
