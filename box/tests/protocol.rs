@@ -364,8 +364,9 @@ async fn trojan_tls_echo() {
 #[test]
 fn unimplemented_fields_listed() {
     // utls/reality/grpc/multiplex, dialer bind_interface,
-    // shadowsocks plugin and inbound quic/xhttp transports are
-    // implemented; hysteria2 realm remains an explicit error.
+    // shadowsocks plugin, inbound quic/xhttp transports and
+    // hysteria2 realm are implemented; realm without STUN
+    // servers is a validation error (realm.NewServer).
     let err = option::parse(
         r#"{"inbounds":[
           {"type":"hysteria2","tag":"b","listen_port":443,
@@ -376,7 +377,27 @@ fn unimplemented_fields_listed() {
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("realm"), "{err}");
+    assert!(
+        err.contains("at least one STUN server is required"),
+        "{err}"
+    );
+    // Valid realm parses on both sides.
+    option::parse(
+        r#"{"inbounds":[
+          {"type":"hysteria2","tag":"b","listen_port":443,
+           "users":[{"name":"u","password":"pw"}],
+           "tls":{"enabled":true,"server_name":"example.com"},
+           "realm":{"server_url":"https://realm.example.com","token":"t",
+                    "realm_id":"r1","stun_servers":["stun.example.com"]}}
+        ],
+        "outbounds":[
+          {"type":"hysteria2","tag":"a","password":"pw",
+           "tls":{"enabled":true,"server_name":"example.com"},
+           "realm":{"server_url":"https://realm.example.com","token":"t",
+                    "realm_id":"r1","stun_servers":["stun.example.com"]}}
+        ]}"#,
+    )
+    .unwrap();
     // Implemented surface parses: reality+utls+grpc+multiplex.
     option::parse(
         r#"{"outbounds":[

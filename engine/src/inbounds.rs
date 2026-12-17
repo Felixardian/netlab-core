@@ -116,6 +116,7 @@ impl Engine {
                 quic,
                 masquerade,
                 bbr_profile,
+                realm,
                 ..
             } => {
                 let tls = tls
@@ -140,17 +141,57 @@ impl Engine {
                         1200
                     },
                 ));
-                let endpoint = quic_server::quic_endpoint(
-                    bind,
-                    tls,
-                    &["h3"],
-                    quic,
-                    obfs,
-                    None,
-                    if bbr_profile.is_empty() { "" } else { "bbr" },
-                    gecko,
-                )
-                .await?;
+                let congestion = if bbr_profile.is_empty() { "" } else { "bbr" };
+                let endpoint = match realm {
+                    // Realm (sing-quic hysteria2/service.go
+                    // startWithRealm): raw socket -> demux ->
+                    // obfs -> QUIC; registration loop beside it.
+                    // No inbound shutdown hook exists, so the
+                    // loop deregisters only on process exit
+                    // (deviation; session expires by TTL).
+                    Some(realm) => {
+                        let socket = Arc::new(common::bind_udp(bind).await?);
+                        let demux = transport::realm::RealmDemux::new(64);
+                        let demuxed: Arc<dyn quinn::AsyncUdpSocket> =
+                            Arc::new(transport::realm::RealmSocket {
+                                inner: Arc::new(transport::quic::UdpSocketWrapper(socket.clone())),
+                                demux: demux.clone(),
+                            });
+                        let socket_stack: Arc<dyn quinn::AsyncUdpSocket> = match obfs {
+                            Some(password) => Arc::new(transport::quic::SalamanderSocket::new(
+                                demuxed,
+                                password.as_bytes().to_vec(),
+                                gecko,
+                            )),
+                            None => demuxed,
+                        };
+                        let server_config =
+                            quic_server::quic_server_config(tls, &["h3"], quic, congestion)?;
+                        let endpoint =
+                            quic_server::quic_endpoint_with_socket(socket_stack, server_config)?;
+                        proto::realm::start_realm_server(
+                            self.clone() as Arc<dyn DialContext>,
+                            (**realm).clone(),
+                            socket,
+                            demux,
+                            inbound.tag.clone(),
+                        )?;
+                        endpoint
+                    }
+                    None => {
+                        quic_server::quic_endpoint(
+                            bind,
+                            tls,
+                            &["h3"],
+                            quic,
+                            obfs,
+                            None,
+                            congestion,
+                            gecko,
+                        )
+                        .await?
+                    }
+                };
                 let addr = endpoint.local_addr().ok();
                 tokio::spawn(quic_server::serve_hysteria2(
                     self.clone() as Arc<dyn DialContext>,

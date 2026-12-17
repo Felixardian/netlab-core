@@ -371,3 +371,151 @@ fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, payload: &[u8]) -> Ve
     packet.extend_from_slice(payload);
     packet
 }
+
+/// Fake STUN server: binding success with XOR-MAPPED-ADDRESS =
+/// the request source (RFC 5389), so loopback realm peers
+/// discover their real local address.
+async fn fake_stun_server() -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 1500];
+        loop {
+            let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                return;
+            };
+            if n < 20 {
+                continue;
+            }
+            let mut response = Vec::new();
+            response.extend_from_slice(&0x0101u16.to_be_bytes());
+            response.extend_from_slice(&12u16.to_be_bytes());
+            response.extend_from_slice(&buf[4..20]);
+            // XOR-MAPPED-ADDRESS attribute.
+            response.extend_from_slice(&0x0020u16.to_be_bytes());
+            response.extend_from_slice(&8u16.to_be_bytes());
+            response.push(0);
+            response.push(1); // IPv4
+            let xport = peer.port() ^ 0x2112;
+            response.extend_from_slice(&xport.to_be_bytes());
+            let cookie = 0x2112A442u32.to_be_bytes();
+            let ip = match peer.ip() {
+                std::net::IpAddr::V4(v4) => v4.octets(),
+                _ => [127, 0, 0, 1],
+            };
+            for i in 0..4 {
+                response.push(ip[i] ^ cookie[i]);
+            }
+            let _ = socket.send_to(&response, peer).await;
+        }
+    });
+    addr
+}
+
+/// Hysteria2 realm loopback: hysteria-realm service + fake
+/// STUN + hy2 inbound realm registration + hy2 outbound realm
+/// connect/punch, then TCP echo through the punched QUIC
+/// connection. NAT traversal itself is not exercised (both
+/// peers on loopback); control/STUN/punch/QUIC wiring is.
+#[tokio::test]
+#[ignore]
+async fn hysteria2_realm_real_loopback() {
+    require_real_udp();
+    // TCP echo target.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let stun = fake_stun_server().await;
+    // Realm control service.
+    let control = engine(
+        r#"{"log":{"disabled":true},
+            "outbounds":[{"type":"direct","tag":"direct"}],
+            "services":[{"type":"hysteria-realm","tag":"realm",
+              "listen":"127.0.0.1","listen_port":0,
+              "users":[{"name":"bob","token":"realm-token","max_realms":2}]}]}"#,
+    );
+    control.start_services().await.unwrap();
+    let control_addr = control.service_addr("realm").unwrap();
+    let realm_json = format!(
+        r#"{{"server_url":"http://{control_addr}","token":"realm-token",
+             "realm_id":"myrealm","stun_servers":["{stun}"],
+             "ip_version":4}}"#
+    );
+    // Server: hy2 inbound with realm.
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let cert_lines: Vec<&str> = cert_pem.lines().collect();
+    let cert_json = serde_json::to_string(&cert_lines).unwrap();
+    let key_pem = cert.key_pair.serialize_pem();
+    let key_lines: Vec<&str> = key_pem.lines().collect();
+    let key_json = serde_json::to_string(&key_lines).unwrap();
+    let server = engine(&format!(
+        r#"{{"log":{{"disabled":true}},
+            "inbounds":[{{"type":"hysteria2","tag":"hy2-in",
+              "listen":"127.0.0.1","listen_port":0,
+              "users":[{{"name":"u","password":"pw"}}],
+              "tls":{{"enabled":true,"server_name":"localhost",
+                      "certificate":{cert_json},"key":{key_json}}},
+              "realm":{realm_json}}}] ,
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"direct"}}}}"#
+    ));
+    server.start_inbounds().await.unwrap();
+    // Registration is async (STUN + register); give it a moment,
+    // retrying the dial until the realm is registered.
+    let client = engine(&format!(
+        r#"{{"log":{{"disabled":true}},
+            "inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1",
+              "listen_port":0}}],
+            "outbounds":[{{"type":"hysteria2","tag":"proxy",
+              "password":"pw",
+              "tls":{{"enabled":true,"server_name":"localhost",
+                      "insecure":true}},
+              "realm":{realm_json}}}] ,
+            "route":{{"final":"proxy"}}}}"#
+    ));
+    let target = Target {
+        host: "127.0.0.1".into(),
+        port: echo.port(),
+        network: "tcp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    let mut last_err = String::new();
+    let mut stream = None;
+    for _ in 0..20 {
+        match tokio::time::timeout(Duration::from_secs(15), client.dial(&target)).await {
+            Ok(Ok(connected)) => {
+                stream = Some(connected);
+                break;
+            }
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(_) => last_err = "dial timeout".into(),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let mut stream = stream.unwrap_or_else(|| panic!("realm dial failed: {last_err}"));
+    stream.write_all(b"realm-ping").await.unwrap();
+    let mut got = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut got))
+        .await
+        .expect("realm echo timed out")
+        .unwrap();
+    assert_eq!(&got, b"realm-ping");
+}

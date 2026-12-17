@@ -1736,9 +1736,8 @@ pub(crate) fn parse_xhttp(
 }
 
 /// Hysteria2Realm (option/hysteria2.go): NAT-traversal
-/// rendezvous via realm server + STUN. Parsed/stored; runtime
-/// registration/discovery errors explicitly (protocol is in
-/// sing-quic, not in the reference option source).
+/// rendezvous via realm server + STUN (sing-quic
+/// hysteria2/realm).
 #[derive(Debug, Clone, Default)]
 pub struct Hy2Realm {
     pub server_url: String,
@@ -1750,6 +1749,35 @@ pub struct Hy2Realm {
     pub port_mapping_timeout: Option<String>,
     pub port_mapping_lifetime: Option<String>,
     pub stun_domain_resolver: Option<DomainResolver>,
+    pub http_client: Option<HttpClientRef>,
+}
+
+impl Hy2Realm {
+    /// sing-quic realm.NewServer/NewClient + hysteria2
+    /// client.go validation, listed together.
+    pub fn validate(&self, what: &str) -> Result<(), ConfigError> {
+        let mut problems = Vec::new();
+        if self.server_url.is_empty() {
+            problems.push("control server URL is required".to_string());
+        }
+        if self.realm_id.is_empty() {
+            problems.push("realm ID is required".to_string());
+        }
+        if self.stun_servers.is_empty() {
+            problems.push("at least one STUN server is required".to_string());
+        }
+        if !matches!(self.ip_version, 0 | 4 | 6) {
+            problems.push(format!("invalid IP version: {}", self.ip_version));
+        }
+        if self.ip_version == 6 && self.port_mapping_enabled {
+            problems.push("port mapping requires IPv4".to_string());
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(invalid(format!("{what} realm: {}", problems.join("; "))))
+        }
+    }
 }
 
 pub(crate) fn parse_hy2_realm(
@@ -1794,6 +1822,10 @@ pub(crate) fn parse_hy2_realm(
         out.port_mapping_enabled = get_bool(mapping, "enabled");
         out.port_mapping_timeout = get_str(mapping, "timeout");
         out.port_mapping_lifetime = get_str(mapping, "lifetime");
+    }
+    if let Some(http_client) = realm.get("http_client") {
+        out.http_client =
+            crate::service::parse_http_client_ref(http_client, &format!("{what}.realm"))?;
     }
     if let Some(resolver) = realm.get("stun_domain_resolver") {
         let wrapper: Map<String, Value> = [("domain_resolver".to_string(), resolver.clone())]

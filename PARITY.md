@@ -24,8 +24,7 @@ explicit-error (named unimplemented) / missing (absent).
 
 Conditional/runtime items still explicit-error (field script
 counts them implemented because the fields parse): server
-ECH, ACME/certificate providers, hy2 realm client + inbound
-realm registration, snell v6 shaped + tls obfs server,
+ECH, ACME/certificate providers, snell v6 shaped + tls obfs server,
 xhttp xmux/download_settings/quic client fields, bbr_profile conservative/aggressive, multiplex brutal,
 set_system_proxy, bridge L3 backend, provider endpoints.
 Platform/decision items: cloudflared/tailcat/dns dhcp/mdns
@@ -35,7 +34,9 @@ unsupported/unaudited). Done since first inventory:
 redirect/tproxy, hysteria-v1 + snell servers, inbound
 REALITY server, tor via embedded Arti with CI tor-bootstrap
 verified (dispatch run), ss legacy stream ciphers + plugin,
-mux UDP-over-mux.
+mux UDP-over-mux, hy2 realm client+server
+(STUN/control/punch/port-mapping), UoT magic-destination
+server for all inbounds.
 
 ## dialer
 

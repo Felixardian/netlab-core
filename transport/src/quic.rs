@@ -7,7 +7,7 @@ use tokio::io::ReadBuf;
 
 /// tokio UdpSocket as quinn AsyncUdpSocket.
 #[derive(Debug)]
-pub struct UdpSocketWrapper(pub tokio::net::UdpSocket);
+pub struct UdpSocketWrapper(pub Arc<tokio::net::UdpSocket>);
 
 impl quinn::AsyncUdpSocket for UdpSocketWrapper {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {

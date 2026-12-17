@@ -348,6 +348,46 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             check_http_client_ref(http_client, "rule_set http_client", problems);
         }
     }
+    // hy2 realm http_client references (protocol/hysteria2
+    // inbound.go/outbound.go HTTPClientManager.ResolveTransport).
+    for inbound in &options.inbounds {
+        if let crate::InboundKind::Hysteria2 {
+            realm: Some(realm), ..
+        } = &inbound.kind
+        {
+            check_http_client_ref(
+                &realm.http_client,
+                &format!("inbound[{}] realm http_client", inbound.tag),
+                problems,
+            );
+            if let Some(tag) = realm
+                .stun_domain_resolver
+                .as_ref()
+                .and_then(|r| r.server_tag())
+            {
+                check_dns_ref(tag, "realm stun_domain_resolver", problems);
+            }
+        }
+    }
+    for outbound in &options.outbounds {
+        if let crate::OutboundKind::Hysteria2 {
+            realm: Some(realm), ..
+        } = &outbound.kind
+        {
+            check_http_client_ref(
+                &realm.http_client,
+                &format!("outbound[{}] realm http_client", outbound.tag),
+                problems,
+            );
+            if let Some(tag) = realm
+                .stun_domain_resolver
+                .as_ref()
+                .and_then(|r| r.server_tag())
+            {
+                check_dns_ref(tag, "realm stun_domain_resolver", problems);
+            }
+        }
+    }
     for server in &options.dns.servers {
         match &server.kind {
             DnsServerKind::Group { servers } => {

@@ -9,6 +9,7 @@ pub mod brutal;
 pub mod hpke;
 pub mod mux;
 pub mod quic;
+pub mod realm;
 pub mod sip003;
 pub mod stack;
 pub mod stream;

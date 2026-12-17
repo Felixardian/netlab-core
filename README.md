@@ -85,7 +85,7 @@ implementing crate; the summary below must not run ahead of code.
 | anytls | done | padding scheme, UoT |
 | shadowtls | done | v1/v2/v3 server, detour injection |
 | naive | done | h2 + h3 |
-| hysteria2 | done | h3 auth, masquerade (string), salamander/gecko, udp; realm registration error, brutal_debug no-op |
+| hysteria2 | done | h3 auth, masquerade (string), salamander/gecko, udp; realm registration (STUN/control/punch, port mapping NAT-PMP/UPnP), brutal_debug no-op |
 | tuic | done | exporter-token auth, udp datagram + uni-stream |
 | tun | done | host packet channel + smoltcp stack, DNS hijack, MitM flows; platform fields host-owned via ffi open_tun, kernel-unimplemented fields error listing all |
 | redirect | done | SO_ORIGINAL_DST (Linux/Android; other platforms explicit error) |
@@ -117,7 +117,7 @@ route-options override are implemented.
 | naive | done | h2/h3 CONNECT, padding, UoT incl. QUIC; no cronet fingerprint |
 | snell | done | v1-v6 legacy/v4/v5 records, v6 unshaped + unsafe-raw, obfs, reuse, QUIC-proxy UDP; **v6 default shaped profile errors** |
 | hysteria | done | v1 XPlus obfs, port hopping, Brutal CC |
-| hysteria2 | done | salamander/gecko obfs, Brutal CC when up_mbps>0, server_ports hopping + hop_interval_max; realm client error, bbr_profile conservative/aggressive error |
+| hysteria2 | done | salamander/gecko obfs, Brutal CC when up_mbps>0, server_ports hopping + hop_interval_max; realm client (STUN/control/punch; realm+detour error), bbr_profile conservative/aggressive error |
 | tuic | done | udp_over_stream UoT, cubic/bbr/new_reno |
 | ssh | done | russh, password/key, host-key pinning |
 | selector | done | persistence via cache_file, interrupt_exist_connections |

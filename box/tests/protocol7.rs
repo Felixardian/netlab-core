@@ -810,9 +810,9 @@ async fn hysteria1_server(obfs: Option<&'static str>) -> u16 {
                 quinn::EndpointConfig::default(),
                 Some(quic_config),
                 Arc::new(transport::quic::XPlusSocket {
-                    socket: Arc::new(transport::quic::UdpSocketWrapper(
+                    socket: Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
                         tokio::net::UdpSocket::from_std(socket).unwrap(),
-                    )),
+                    ))),
                     key: key.as_bytes().to_vec(),
                 }),
                 runtime,

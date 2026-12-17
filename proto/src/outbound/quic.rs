@@ -646,6 +646,10 @@ pub struct Hysteria2Params<'a> {
     pub hop_interval: Option<Duration>,
     pub hop_interval_max: Option<Duration>,
     pub gecko: Option<(usize, usize)>,
+    /// Realm rendezvous (sing-quic hysteria2/realm): when set,
+    /// server/server_port are unused (server carries the realm
+    /// server_url hostname for TLS server_name default).
+    pub realm: Option<&'a option::Hy2Realm>,
 }
 
 async fn hysteria2_conn(
@@ -686,7 +690,69 @@ async fn hysteria2_conn(
         hy2_defaults: true,
         early_data: true,
     };
-    let (endpoint, conn) = connect(engine, cache, &dial, inbound).await?;
+    let (endpoint, conn) = if let Some(realm) = params.realm {
+        if params.detour.is_some() {
+            return Err(msg(
+                "hysteria2 realm with dialer detour is unimplemented (official ListenPacket rides the detour; no stable local address for STUN/punch here)",
+            ));
+        }
+        // offerNewRealm: STUN + control connect + punch, then
+        // QUIC over the winning socket (obfs outside).
+        let realm_dial = crate::realm::realm_dial(engine, realm).await?;
+        let server_name = if params.tls.disable_sni {
+            if !params.tls.insecure {
+                return Err(msg("tls disable_sni without insecure is unimplemented"));
+            }
+            "127.0.0.1".to_string()
+        } else {
+            params
+                .tls
+                .server_name
+                .clone()
+                .unwrap_or_else(|| params.server.to_string())
+        };
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config(cache, &dial)?)
+            .map_err(|e| msg(format!("quic tls config: {e}")))?;
+        let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
+        client_config.transport_config(Arc::new(transport_config(&dial)?));
+        let base: Arc<dyn quinn::AsyncUdpSocket> =
+            Arc::new(transport::quic::UdpSocketWrapper(realm_dial.socket));
+        let socket: Arc<dyn quinn::AsyncUdpSocket> =
+            if let Some(password) = dial.salamander_password {
+                Arc::new(SalamanderSocket::new(
+                    base,
+                    password.as_bytes().to_vec(),
+                    dial.gecko,
+                ))
+            } else {
+                base
+            };
+        let runtime = quinn::default_runtime().ok_or_else(|| msg("quic: no async runtime"))?;
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            runtime,
+        )?;
+        let connecting = endpoint
+            .connect_with(client_config, realm_dial.peer, &server_name)
+            .map_err(|e| msg(format!("quic connect: {e}")))?;
+        let conn = match connecting.into_0rtt() {
+            Ok((conn, _accepted)) => conn,
+            Err(connecting) => connecting.await.map_err(|e| msg(format!("quic: {e}")))?,
+        };
+        // Keep the port mapping alive for the connection.
+        if let Some(mapper) = realm_dial.port_mapper {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                let _ = conn.closed().await;
+                let _ = mapper.close().await;
+            });
+        }
+        (endpoint, conn)
+    } else {
+        connect(engine, cache, &dial, inbound).await?
+    };
     let (send, udp_enabled) = hysteria2_auth(&conn, params).await?;
     *cache.hy2_udp_enabled.lock().unwrap() = udp_enabled;
     if udp_enabled {

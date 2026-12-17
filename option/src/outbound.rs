@@ -773,8 +773,18 @@ pub(crate) fn parse_outbound_tagged(
             // rides the detour outbound's UDP relay.
             let mut extra = Vec::new();
             let realm = parse_hy2_realm(obj, "hysteria2 outbound")?;
-            if realm.is_some() {
-                extra.push("realm");
+            if let Some(realm) = &realm {
+                realm.validate("hysteria2 outbound")?;
+                // protocol/hysteria2/outbound.go
+                // outboundTLSOptions + client.go realm checks.
+                let has_server = get_str(obj, "server").is_some_and(|s| !s.is_empty())
+                    || obj.get("server_port").and_then(Value::as_u64).unwrap_or(0) != 0
+                    || !get_str_list(obj, "server_ports").is_empty();
+                if has_server {
+                    return Err(invalid(
+                        "realm conflicts with server, server_port, and server_ports",
+                    ));
+                }
             }
             // brutal_debug: debug logging only, no-op.
             match get_str(obj, "bbr_profile").as_deref() {
@@ -824,7 +834,27 @@ pub(crate) fn parse_outbound_tagged(
                     "hysteria2 outbound: up_mbps/down_mbps must not be negative",
                 ));
             }
-            let (server, server_port) = server_of(obj, "hysteria2 outbound")?;
+            // Realm mode: no server; TLS server name defaults
+            // to the realm server_url hostname
+            // (outboundTLSOptions).
+            let (server, server_port) = if let Some(realm) = &realm {
+                let host = realm
+                    .server_url
+                    .split_once("://")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(&realm.server_url)
+                    .split(['/', ':'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches(['[', ']'])
+                    .to_string();
+                if host.is_empty() {
+                    return Err(invalid("missing host in realm server_url"));
+                }
+                (host, 0)
+            } else {
+                server_of(obj, "hysteria2 outbound")?
+            };
             let tls = parse_tls(obj, "hysteria2 outbound")?;
             if !tls.as_ref().is_some_and(|t| t.enabled) {
                 return Err(invalid("hysteria2 outbound: tls required"));

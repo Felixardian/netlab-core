@@ -1413,6 +1413,7 @@ impl Engine {
                 obfs_type,
                 obfs_min_packet_size,
                 obfs_max_packet_size,
+                realm,
                 ..
             }) => {
                 let ports = expand_server_ports(&server_ports)?;
@@ -1451,6 +1452,7 @@ impl Engine {
                                 1200
                             },
                         )),
+                        realm: realm.as_ref(),
                     },
                     target,
                 )
@@ -2788,6 +2790,7 @@ impl Engine {
                 obfs_type,
                 obfs_min_packet_size,
                 obfs_max_packet_size,
+                realm,
                 ..
             }) => {
                 let ports = expand_server_ports(&server_ports)?;
@@ -2826,6 +2829,7 @@ impl Engine {
                                 1200
                             },
                         )),
+                        realm: realm.as_ref(),
                     },
                     inbound,
                 )

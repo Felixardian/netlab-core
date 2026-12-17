@@ -601,6 +601,7 @@ pub enum InboundKind {
         quic: QuicOptions,
         masquerade: Option<String>,
         bbr_profile: String,
+        realm: Option<Box<Hy2Realm>>,
     },
     Tuic {
         listen: ListenOptions,
@@ -1158,10 +1159,27 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
             // brutal_debug only enables debug logging in
             // sing-quic; accepted as a no-op (deviation: no
             // brutal debug logs are emitted).
-            if parse_hy2_realm(obj, "hysteria2 inbound")?.is_some() {
-                return Err(invalid(
-                    "hysteria2 inbound: realm unimplemented (rendezvous registration)",
-                ));
+            let realm = parse_hy2_realm(obj, "hysteria2 inbound")?;
+            if let Some(realm) = &realm {
+                realm.validate("hysteria2 inbound")?;
+                // protocol/hysteria2/inbound.go ip_version vs
+                // listen address conflict.
+                if realm.ip_version != 0 {
+                    if let Some(listen) = get_str(obj, "listen") {
+                        if let Ok(addr) = listen.parse::<std::net::IpAddr>() {
+                            if realm.ip_version == 6 && addr.is_ipv4() {
+                                return Err(invalid(format!(
+                                    "realm.ip_version 6 conflicts with listen address {addr}"
+                                )));
+                            }
+                            if realm.ip_version == 4 && addr.is_ipv6() && !addr.is_unspecified() {
+                                return Err(invalid(format!(
+                                    "realm.ip_version 4 conflicts with listen address {addr}"
+                                )));
+                            }
+                        }
+                    }
+                }
             }
             let (mut obfs_type, mut obfs_password) = (String::new(), String::new());
             let (mut obfs_min_packet_size, mut obfs_max_packet_size) = (0i64, 0i64);
@@ -1234,6 +1252,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 quic: parse_quic(obj, "hysteria2 inbound")?,
                 masquerade,
                 bbr_profile,
+                realm: realm.map(Box::new),
             }
         }
         "tuic" => {

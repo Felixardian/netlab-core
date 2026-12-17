@@ -79,25 +79,19 @@ pub async fn quic_endpoint(
     congestion: &str,
     gecko: Option<(usize, usize)>,
 ) -> Result<quinn::Endpoint, CoreError> {
-    let mut config = (*transport::tls::tls_server_config(tls, default_alpn)?).clone();
-    config.max_early_data_size = u32::MAX;
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(config))
-        .map_err(|e| msg(format!("quic server tls: {e}")))?;
-    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server_config.transport_config(Arc::new(server_transport(quic, congestion)));
-    let runtime = quinn::default_runtime().ok_or_else(|| msg("quic: no async runtime"))?;
+    let server_config = quic_server_config(tls, default_alpn, quic, congestion)?;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match (obfs_password, xplus_password) {
         (Some(password), _) => Arc::new(transport::quic::SalamanderSocket::new(
-            Arc::new(transport::quic::UdpSocketWrapper(
+            Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
                 common::bind_udp(bind).await?,
-            )),
+            ))),
             password.as_bytes().to_vec(),
             gecko,
         )),
         (None, Some(password)) => Arc::new(transport::quic::XPlusSocket {
-            socket: Arc::new(transport::quic::UdpSocketWrapper(
+            socket: Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
                 common::bind_udp(bind).await?,
-            )),
+            ))),
             key: password.as_bytes().to_vec(),
         }),
         (None, None) => {
@@ -109,12 +103,39 @@ pub async fn quic_endpoint(
             ))
         }
     };
+    quic_endpoint_with_socket(socket, server_config)
+}
+
+/// QUIC server endpoint on a caller-built socket stack (hy2
+/// realm: raw -> RealmSocket demux -> obfs -> QUIC).
+pub fn quic_endpoint_with_socket(
+    socket: Arc<dyn quinn::AsyncUdpSocket>,
+    server_config: quinn::ServerConfig,
+) -> Result<quinn::Endpoint, CoreError> {
+    let runtime = quinn::default_runtime().ok_or_else(|| msg("quic: no async runtime"))?;
     Ok(quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(server_config),
         socket,
         runtime,
     )?)
+}
+
+/// Server config half of `quic_endpoint`, for callers building
+/// their own socket stack (realm).
+pub fn quic_server_config(
+    tls: &option::InboundTlsOptions,
+    default_alpn: &[&str],
+    quic: &option::QuicOptions,
+    congestion: &str,
+) -> Result<quinn::ServerConfig, CoreError> {
+    let mut config = (*transport::tls::tls_server_config(tls, default_alpn)?).clone();
+    config.max_early_data_size = u32::MAX;
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(config))
+        .map_err(|e| msg(format!("quic server tls: {e}")))?;
+    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    server_config.transport_config(Arc::new(server_transport(quic, congestion)));
+    Ok(server_config)
 }
 
 fn quic_stream(send: quinn::SendStream, recv: quinn::RecvStream) -> BoxStream {

@@ -609,6 +609,24 @@ where
     G: FnOnce(BoxStream) -> Gut,
     Gut: std::future::Future<Output = Result<BoxStream, CoreError>>,
 {
+    // UDP-over-TCP magic destination (sing common/uot
+    // server.go, route NewConnectionEx): any inbound stream
+    // dialed to sp[.v2].udp-over-tcp.arpa becomes a UoT packet
+    // session instead of a TCP relay to that name.
+    if target.host == "sp.v2.udp-over-tcp.arpa" || target.host == "sp.udp-over-tcp.arpa" {
+        let version = if target.host == "sp.v2.udp-over-tcp.arpa" {
+            2
+        } else {
+            1
+        };
+        let stream = reply_ok(stream).await?;
+        let stream: BoxStream = Box::pin(prefixed(prefix, stream));
+        let source = match (target.meta.source_ip, target.meta.source_port) {
+            (Some(ip), Some(port)) => SocketAddr::new(ip, port),
+            _ => "127.0.0.1:0".parse().unwrap(),
+        };
+        return handle_uot_server(engine, stream, &target.inbound, source, version).await;
+    }
     // Multiplex inbound (common/mux/router.go): a connection to
     // the mux destination on a multiplex-enabled inbound becomes
     // a mux session; each stream routes normally.
@@ -893,6 +911,108 @@ async fn handle_mux_stream_inner(
         .await;
     }
     writer.abort();
+}
+
+/// UoT server session (sing common/uot server.go + conn.go):
+/// request header `[isConnect u8][destination socksaddr]`,
+/// then v2 non-connect frames `[AddrParser address][u16
+/// length][payload]`, connect/v1 frames `[u16 length]
+/// [payload]` bound to the request destination. Replies
+/// mirror the frame shape.
+pub async fn handle_uot_server(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    version: i64,
+) -> Result<(), CoreError> {
+    let is_connect = read_exact_vec(&mut stream, 1).await?[0] != 0;
+    let destination = read_socksaddr(&mut stream).await?;
+    let bound = is_connect || version == 1;
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+    tokio::spawn(async move {
+        while let Some((src, data)) = reply_rx.recv().await {
+            if data.len() > u16::MAX as usize {
+                continue;
+            }
+            let mut frame = Vec::new();
+            if !bound {
+                match crate::outbound::udp::uot_addr_encode(&src) {
+                    Ok(addr) => frame.extend_from_slice(&addr),
+                    Err(_) => continue,
+                }
+            }
+            frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            frame.extend_from_slice(&data);
+            if wr.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    // ReadHalf is not a BoxStream; bridge for addr parsing.
+    let (mut app, bridge) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut rd, &mut app).await;
+        let _ = app.shutdown().await;
+    });
+    let mut stream: BoxStream = Box::pin(bridge);
+    loop {
+        let (dst, payload) = if bound {
+            let mut len = [0u8; 2];
+            if stream.read_exact(&mut len).await.is_err() {
+                return Ok(());
+            }
+            let payload = read_exact_vec(&mut stream, u16::from_be_bytes(len) as usize).await?;
+            (destination.clone(), payload)
+        } else {
+            // AddrParser address: family 0=v4, 1=v6, 2=domain.
+            let family = match read_exact_vec(&mut stream, 1).await {
+                Ok(bytes) => bytes[0],
+                Err(_) => return Ok(()),
+            };
+            let host = match family {
+                0 => {
+                    let b = read_exact_vec(&mut stream, 4).await?;
+                    std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string()
+                }
+                1 => {
+                    let b = read_exact_vec(&mut stream, 16).await?;
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&b);
+                    std::net::Ipv6Addr::from(octets).to_string()
+                }
+                2 => {
+                    let len = read_exact_vec(&mut stream, 1).await?[0] as usize;
+                    String::from_utf8_lossy(&read_exact_vec(&mut stream, len).await?).into_owned()
+                }
+                other => return Err(msg(format!("uot: unknown address family {other}"))),
+            };
+            let port_bytes = read_exact_vec(&mut stream, 2).await?;
+            let dst = UdpAddr {
+                host,
+                port: u16::from_be_bytes([port_bytes[0], port_bytes[1]]),
+            };
+            let len_bytes = read_exact_vec(&mut stream, 2).await?;
+            let payload = read_exact_vec(
+                &mut stream,
+                u16::from_be_bytes(len_bytes.try_into().unwrap()) as usize,
+            )
+            .await?;
+            (dst, payload)
+        };
+        forward_udp(
+            &engine,
+            tag,
+            source,
+            &dst,
+            &payload,
+            std::time::Duration::from_secs(300),
+            ReplySink::Channel(reply_tx.clone()),
+        )
+        .await?;
+    }
 }
 
 /// UDP forward helper for server inbounds: one packet in,
@@ -2425,14 +2545,10 @@ async fn anytls_uot(
     leftover: Vec<u8>,
     udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
-    // UoT v2: request header [isConnect][addr] then
-    // [len u16][addr][payload] frames (common/uot).
+    // UoT v2: request header [isConnect][destination
+    // socksaddr] (destination always present), then frames
+    // (common/uot conn.go).
     let mut buffered = leftover;
-    let mut read_more = |buffered: &mut Vec<u8>| {
-        let _ = buffered;
-    };
-    let _ = &mut read_more;
-    // Collect the request header first.
     while buffered.len() < 2 {
         match rx.recv().await {
             Some(Some(data)) => buffered.extend_from_slice(&data),
@@ -2440,43 +2556,37 @@ async fn anytls_uot(
         }
     }
     let is_connect = buffered[0] != 0;
-    // Parse connect address if present.
-    let mut pos = 1;
-    let mut connect_dst: Option<UdpAddr> = None;
-    if is_connect {
-        loop {
-            match parse_uot_addr(&buffered[pos..]) {
-                Some((dst, used)) => {
-                    connect_dst = Some(dst);
-                    pos += used;
-                    break;
-                }
-                None => match rx.recv().await {
-                    Some(Some(data)) => buffered.extend_from_slice(&data),
-                    _ => return Ok(()),
-                },
+    let destination = loop {
+        match parse_socksaddr(&buffered[1..]) {
+            Ok((dst, used)) => {
+                buffered.drain(..1 + used);
+                break dst;
             }
+            Err(_) => match rx.recv().await {
+                Some(Some(data)) => buffered.extend_from_slice(&data),
+                _ => return Ok(()),
+            },
         }
-    }
-    buffered.drain(..pos);
+    };
+    let connect_dst: Option<UdpAddr> = is_connect.then_some(destination);
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
     {
         let writer = writer.clone();
         let connect_dst = connect_dst.clone();
         tokio::spawn(async move {
             while let Some((src, data)) = reply_rx.recv().await {
-                let mut frame = Vec::new();
+                // UoT frame (common/uot conn.go encodePacket):
+                // non-connect [AddrParser address][u16 length]
+                // [payload]; connect [u16 length][payload].
+                let mut out = Vec::new();
                 if connect_dst.is_none() {
-                    if let Ok(addr) = crate::outbound::udp::uot_addr_encode(&src) {
-                        frame.extend_from_slice(&addr);
+                    match crate::outbound::udp::uot_addr_encode(&src) {
+                        Ok(addr) => out.extend_from_slice(&addr),
+                        Err(_) => continue,
                     }
                 }
-                // UoT frame: [len][addr?][payload]; len covers
-                // addr+payload in non-connect mode (conn.go).
-                let mut body = frame;
-                body.extend_from_slice(&data);
-                let mut out = (body.len() as u16).to_be_bytes().to_vec();
-                out.extend_from_slice(&body);
+                out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                out.extend_from_slice(&data);
                 if write_anytls_frame(&writer, ANYTLS_PSH, stream_id, &out)
                     .await
                     .is_err()
@@ -2487,28 +2597,39 @@ async fn anytls_uot(
         });
     }
     loop {
-        while buffered.len() < 2 {
-            match rx.recv().await {
-                Some(Some(data)) => buffered.extend_from_slice(&data),
-                _ => return Ok(()),
-            }
-        }
-        let frame_len = u16::from_be_bytes([buffered[0], buffered[1]]) as usize;
-        while buffered.len() < 2 + frame_len {
-            match rx.recv().await {
-                Some(Some(data)) => buffered.extend_from_slice(&data),
-                _ => return Ok(()),
-            }
-        }
-        let frame: Vec<u8> = buffered.drain(..2 + frame_len).skip(2).collect();
-        let (dst, payload) = if let Some(dst) = &connect_dst {
-            (dst.clone(), frame)
+        // Frame: connect [u16 length][payload]; non-connect
+        // [AddrParser address][u16 length][payload] (conn.go).
+        let (dst, header_len) = if let Some(dst) = &connect_dst {
+            (dst.clone(), 0)
         } else {
-            match parse_uot_addr(&frame) {
-                Some((dst, used)) => (dst, frame[used..].to_vec()),
-                None => continue,
+            loop {
+                match parse_uot_addr(&buffered) {
+                    Some((dst, used)) => break (dst, used),
+                    None => match rx.recv().await {
+                        Some(Some(data)) => buffered.extend_from_slice(&data),
+                        _ => return Ok(()),
+                    },
+                }
             }
         };
+        while buffered.len() < header_len + 2 {
+            match rx.recv().await {
+                Some(Some(data)) => buffered.extend_from_slice(&data),
+                _ => return Ok(()),
+            }
+        }
+        let frame_len =
+            u16::from_be_bytes([buffered[header_len], buffered[header_len + 1]]) as usize;
+        while buffered.len() < header_len + 2 + frame_len {
+            match rx.recv().await {
+                Some(Some(data)) => buffered.extend_from_slice(&data),
+                _ => return Ok(()),
+            }
+        }
+        let payload: Vec<u8> = buffered
+            .drain(..header_len + 2 + frame_len)
+            .skip(header_len + 2)
+            .collect();
         forward_udp(
             &engine,
             tag,
