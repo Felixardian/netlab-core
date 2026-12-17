@@ -394,15 +394,14 @@ async fn sip008_provider_real_chain() {
     assert_eq!(socks5_echo(proxy, echo, b"sip008").await, b"sip008");
     let _ = std::fs::remove_file(&path);
 
-    // A plugin server errors explicitly (ss plugin unimplemented).
-    let err = option::parse_subscription(
+    // A plugin server parses (SIP003 plugin implemented).
+    let nodes = option::parse_subscription(
         r#"{"version":1,"servers":[{"remarks":"p","server":"127.0.0.1",
             "server_port":8388,"password":"x","method":"aes-256-gcm",
             "plugin":"obfs-local","plugin_opts":"obfs=http"}]}"#,
     )
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("plugin"), "{err}");
+    .unwrap();
+    assert_eq!(nodes.len(), 1);
 }
 
 #[test]
