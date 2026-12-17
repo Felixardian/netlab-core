@@ -254,7 +254,7 @@ SBR integration step. "Type coverage complete" is not
   2026-12-17: not for now, explicit error).
 - Platform inbounds: cloudflared, tailcat, ebpf.
 - Corners: snell v6 shaped profile, multiplex brutal, ECH
-  P-384 KEM + DNS-HTTPS query-only, OpenConnect DTLS,
+  DNS-HTTPS query-only, OpenConnect DTLS,
   IKEv2 cert/EAP/rekey, OpenVPN
   renegotiation, api streaming/native gRPC,
   usbip URB/VHCI, ccm/ocm usage + websocket,

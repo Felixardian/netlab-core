@@ -40,6 +40,7 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa",
 h2 = "0.4"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 p256 = { version = "0.13", features = ["ecdh"] }
+p384 = { version = "0.13", features = ["ecdh"] }
 ml-kem = "0.3"
 num-bigint = "0.4"
 argon2 = "0.6"

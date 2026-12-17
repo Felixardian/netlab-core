@@ -1,11 +1,10 @@
 //! HPKE base mode (RFC 9180) for ECH: DHKEM(X25519,
-//! HKDF-SHA256) and DHKEM(P-256, HKDF-SHA256) with
-//! HKDF-SHA256 and AES-128/256-GCM / ChaCha20Poly1305,
-//! implementing rustls's `Hpke` trait (the ring provider
-//! ships no HPKE suites; only aws-lc-rs does).
-//! P-384 KEM and HKDF-SHA384/512 suites are not implemented;
-//! ECH configs offering only those error explicitly at
-//! config selection.
+//! HKDF-SHA256), DHKEM(P-256, HKDF-SHA256) and DHKEM(P-384,
+//! HKDF-SHA384) with HKDF-SHA256/SHA384 and AES-128/256-GCM /
+//! ChaCha20Poly1305, implementing rustls's `Hpke` trait (the
+//! ring provider ships no HPKE suites; only aws-lc-rs does).
+//! HKDF-SHA512 suites are not implemented; ECH configs
+//! offering only those error explicitly at config selection.
 
 use rustls::crypto::hpke::{
     EncapsulatedSecret, Hpke, HpkeOpener, HpkePrivateKey, HpkePublicKey, HpkeSealer, HpkeSuite,
@@ -15,21 +14,44 @@ use rustls::internal::msgs::handshake::HpkeSymmetricCipherSuite;
 
 const KEM_X25519: u16 = 0x0020;
 const KEM_P256: u16 = 0x0010;
-const KDF_ID: u16 = 0x0001;
+const KEM_P384: u16 = 0x0011;
+const KDF_SHA256: u16 = 0x0001;
+const KDF_SHA384: u16 = 0x0002;
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    crate::tls13::hmac::<sha2::Sha256>(key, data, 64)
-}
-
-fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Vec<u8> {
-    if salt.is_empty() {
-        hmac_sha256(&[0u8; 32], ikm)
+/// KDF bound to a KEM (RFC 9180 Table 2).
+fn kem_kdf(kem_id: u16) -> u16 {
+    if kem_id == KEM_P384 {
+        KDF_SHA384
     } else {
-        hmac_sha256(salt, ikm)
+        KDF_SHA256
     }
 }
 
-fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+fn hash_len(kdf_id: u16) -> usize {
+    if kdf_id == KDF_SHA384 {
+        48
+    } else {
+        32
+    }
+}
+
+fn hmac(kdf_id: u16, key: &[u8], data: &[u8]) -> Vec<u8> {
+    if kdf_id == KDF_SHA384 {
+        crate::tls13::hmac::<sha2::Sha384>(key, data, 128)
+    } else {
+        crate::tls13::hmac::<sha2::Sha256>(key, data, 64)
+    }
+}
+
+fn hkdf_extract(kdf_id: u16, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    if salt.is_empty() {
+        hmac(kdf_id, &vec![0u8; hash_len(kdf_id)], ikm)
+    } else {
+        hmac(kdf_id, salt, ikm)
+    }
+}
+
+fn hkdf_expand(kdf_id: u16, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut t: Vec<u8> = Vec::new();
     let mut counter = 1u8;
@@ -37,7 +59,7 @@ fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
         let mut data = t.clone();
         data.extend_from_slice(info);
         data.push(counter);
-        t = hmac_sha256(prk, &data);
+        t = hmac(kdf_id, prk, &data);
         out.extend_from_slice(&t);
         counter += 1;
     }
@@ -51,41 +73,79 @@ fn suite_id_kem(kem_id: u16) -> Vec<u8> {
     id
 }
 
-fn suite_id_hpke(kem_id: u16, aead_id: u16) -> Vec<u8> {
+fn suite_id_hpke(kem_id: u16, kdf_id: u16, aead_id: u16) -> Vec<u8> {
     let mut id = b"HPKE".to_vec();
     id.extend_from_slice(&kem_id.to_be_bytes());
-    id.extend_from_slice(&KDF_ID.to_be_bytes());
+    id.extend_from_slice(&kdf_id.to_be_bytes());
     id.extend_from_slice(&aead_id.to_be_bytes());
     id
 }
 
-fn labeled_extract(suite_id: &[u8], salt: &[u8], label: &str, ikm: &[u8]) -> Vec<u8> {
+fn labeled_extract(kdf_id: u16, suite_id: &[u8], salt: &[u8], label: &str, ikm: &[u8]) -> Vec<u8> {
     let mut data = b"HPKE-v1".to_vec();
     data.extend_from_slice(suite_id);
     data.extend_from_slice(label.as_bytes());
     data.extend_from_slice(ikm);
-    hkdf_extract(salt, &data)
+    hkdf_extract(kdf_id, salt, &data)
 }
 
-fn labeled_expand(suite_id: &[u8], prk: &[u8], label: &str, info: &[u8], len: usize) -> Vec<u8> {
+fn labeled_expand(
+    kdf_id: u16,
+    suite_id: &[u8],
+    prk: &[u8],
+    label: &str,
+    info: &[u8],
+    len: usize,
+) -> Vec<u8> {
     let mut data = (len as u16).to_be_bytes().to_vec();
     data.extend_from_slice(b"HPKE-v1");
     data.extend_from_slice(suite_id);
     data.extend_from_slice(label.as_bytes());
     data.extend_from_slice(info);
-    hkdf_expand(prk, &data, len)
+    hkdf_expand(kdf_id, prk, &data, len)
 }
 
 /// DHKEM ExtractAndExpand (RFC 9180 §4.1).
 fn extract_and_expand(kem_id: u16, dh: &[u8], kem_context: &[u8]) -> Vec<u8> {
+    let kdf_id = kem_kdf(kem_id);
     let suite_id = suite_id_kem(kem_id);
-    let eae_prk = labeled_extract(&suite_id, &[], "eae_prk", dh);
-    labeled_expand(&suite_id, &eae_prk, "shared_secret", kem_context, 32)
+    let eae_prk = labeled_extract(kdf_id, &suite_id, &[], "eae_prk", dh);
+    // Nsecret = hash length for all three KEMs.
+    labeled_expand(
+        kdf_id,
+        &suite_id,
+        &eae_prk,
+        "shared_secret",
+        kem_context,
+        hash_len(kdf_id),
+    )
 }
 
 fn derive_key_pair(kem_id: u16, ikm: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let kdf_id = kem_kdf(kem_id);
     let suite_id = suite_id_kem(kem_id);
-    let dkp_prk = labeled_extract(&suite_id, &[], "dkp_prk", ikm);
+    let dkp_prk = labeled_extract(kdf_id, &suite_id, &[], "dkp_prk", ikm);
+    if kem_id == KEM_P384 {
+        // RFC 9180 §7.1.3 DeriveKeyPair for P-384.
+        const ORDER: [u8; 48] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc7, 0x63, 0x4d, 0x81,
+            0xf4, 0x37, 0x2d, 0xdf, 0x58, 0x1a, 0x0d, 0xb2, 0x48, 0xb0, 0xa7, 0x7a, 0xec, 0xec,
+            0x19, 0x6a, 0xcc, 0xc5, 0x29, 0x73,
+        ];
+        for counter in 0u8..=255 {
+            let candidate =
+                labeled_expand(kdf_id, &suite_id, &dkp_prk, "candidate", &[counter], 48);
+            if candidate.iter().all(|b| *b == 0) || candidate.as_slice() >= ORDER.as_slice() {
+                continue;
+            }
+            let secret = p384::SecretKey::from_slice(&candidate).expect("valid scalar");
+            use p384::elliptic_curve::sec1::ToEncodedPoint;
+            let pk = secret.public_key().to_encoded_point(false);
+            return (candidate, pk.as_bytes().to_vec());
+        }
+        unreachable!("P-384 DeriveKeyPair counter exhausted");
+    }
     if kem_id == KEM_P256 {
         // RFC 9180 §7.1.3 DeriveKeyPair for P-256: rejection
         // sampling with a counter byte.
@@ -95,7 +155,8 @@ fn derive_key_pair(kem_id: u16, ikm: &[u8]) -> (Vec<u8>, Vec<u8>) {
             0xfc, 0x63, 0x25, 0x51,
         ];
         for counter in 0u8..=255 {
-            let candidate = labeled_expand(&suite_id, &dkp_prk, "candidate", &[counter], 32);
+            let candidate =
+                labeled_expand(kdf_id, &suite_id, &dkp_prk, "candidate", &[counter], 32);
             if candidate.iter().all(|b| *b == 0) || candidate.as_slice() >= ORDER.as_slice() {
                 continue;
             }
@@ -107,7 +168,7 @@ fn derive_key_pair(kem_id: u16, ikm: &[u8]) -> (Vec<u8>, Vec<u8>) {
         unreachable!("P-256 DeriveKeyPair counter exhausted");
     }
     // RFC 9180 §7.1.2 DeriveKeyPair for X25519.
-    let sk = labeled_expand(&suite_id, &dkp_prk, "sk", &[], 32);
+    let sk = labeled_expand(kdf_id, &suite_id, &dkp_prk, "sk", &[], 32);
     let secret =
         x25519_dalek::StaticSecret::from(<[u8; 32]>::try_from(sk.as_slice()).expect("32 bytes"));
     let pk = x25519_dalek::PublicKey::from(&secret);
@@ -115,6 +176,14 @@ fn derive_key_pair(kem_id: u16, ikm: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn dh(kem_id: u16, sk: &[u8], pk: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+    if kem_id == KEM_P384 {
+        let secret = p384::SecretKey::from_slice(sk)
+            .map_err(|_| rustls::Error::General("hpke: bad secret key".into()))?;
+        let peer = p384::PublicKey::from_sec1_bytes(pk)
+            .map_err(|_| rustls::Error::General("hpke: bad public key".into()))?;
+        let shared = p384::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+        return Ok(shared.raw_secret_bytes().as_slice().to_vec());
+    }
     if kem_id == KEM_P256 {
         let secret = p256::SecretKey::from_slice(sk)
             .map_err(|_| rustls::Error::General("hpke: bad secret key".into()))?;
@@ -137,6 +206,16 @@ fn dh(kem_id: u16, sk: &[u8], pk: &[u8]) -> Result<Vec<u8>, rustls::Error> {
 }
 
 fn public_from_secret(kem_id: u16, sk: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+    if kem_id == KEM_P384 {
+        let secret = p384::SecretKey::from_slice(sk)
+            .map_err(|_| rustls::Error::General("hpke: bad secret key".into()))?;
+        use p384::elliptic_curve::sec1::ToEncodedPoint;
+        return Ok(secret
+            .public_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec());
+    }
     if kem_id == KEM_P256 {
         let secret = p256::SecretKey::from_slice(sk)
             .map_err(|_| rustls::Error::General("hpke: bad secret key".into()))?;
@@ -231,17 +310,23 @@ impl HpkeOpener for Context {
 }
 
 /// KeySchedule base mode (RFC 9180 §5.1).
-fn key_schedule(kem_id: u16, aead_id: u16, shared_secret: &[u8], info: &[u8]) -> Context {
-    let suite_id = suite_id_hpke(kem_id, aead_id);
-    let psk_id_hash = labeled_extract(&suite_id, &[], "psk_id_hash", &[]);
-    let info_hash = labeled_extract(&suite_id, &[], "info_hash", info);
+fn key_schedule(
+    kem_id: u16,
+    kdf_id: u16,
+    aead_id: u16,
+    shared_secret: &[u8],
+    info: &[u8],
+) -> Context {
+    let suite_id = suite_id_hpke(kem_id, kdf_id, aead_id);
+    let psk_id_hash = labeled_extract(kdf_id, &suite_id, &[], "psk_id_hash", &[]);
+    let info_hash = labeled_extract(kdf_id, &suite_id, &[], "info_hash", info);
     let mut context = vec![0u8]; // mode_base
     context.extend_from_slice(&psk_id_hash);
     context.extend_from_slice(&info_hash);
-    let secret = labeled_extract(&suite_id, shared_secret, "secret", &[]);
+    let secret = labeled_extract(kdf_id, &suite_id, shared_secret, "secret", &[]);
     let key_len = if aead_id == 0x0001 { 16 } else { 32 };
-    let key = labeled_expand(&suite_id, &secret, "key", &context, key_len);
-    let base_nonce = labeled_expand(&suite_id, &secret, "base_nonce", &context, 12);
+    let key = labeled_expand(kdf_id, &suite_id, &secret, "key", &context, key_len);
+    let base_nonce = labeled_expand(kdf_id, &suite_id, &secret, "base_nonce", &context, 12);
     Context {
         aead_id,
         key,
@@ -253,31 +338,53 @@ fn key_schedule(kem_id: u16, aead_id: u16, shared_secret: &[u8], info: &[u8]) ->
 #[derive(Debug)]
 pub struct HpkeImpl {
     kem_id: u16,
+    kdf_id: u16,
     aead_id: u16,
 }
 
 pub static HPKE_AES128: HpkeImpl = HpkeImpl {
     kem_id: KEM_X25519,
+    kdf_id: KDF_SHA256,
     aead_id: 0x0001,
 };
 pub static HPKE_AES256: HpkeImpl = HpkeImpl {
     kem_id: KEM_X25519,
+    kdf_id: KDF_SHA256,
     aead_id: 0x0002,
 };
 pub static HPKE_CHACHA: HpkeImpl = HpkeImpl {
     kem_id: KEM_X25519,
+    kdf_id: KDF_SHA256,
     aead_id: 0x0003,
 };
 pub static HPKE_P256_AES128: HpkeImpl = HpkeImpl {
     kem_id: KEM_P256,
+    kdf_id: KDF_SHA256,
     aead_id: 0x0001,
 };
 pub static HPKE_P256_AES256: HpkeImpl = HpkeImpl {
     kem_id: KEM_P256,
+    kdf_id: KDF_SHA256,
     aead_id: 0x0002,
 };
 pub static HPKE_P256_CHACHA: HpkeImpl = HpkeImpl {
     kem_id: KEM_P256,
+    kdf_id: KDF_SHA256,
+    aead_id: 0x0003,
+};
+pub static HPKE_P384_AES128: HpkeImpl = HpkeImpl {
+    kem_id: KEM_P384,
+    kdf_id: KDF_SHA384,
+    aead_id: 0x0001,
+};
+pub static HPKE_P384_AES256: HpkeImpl = HpkeImpl {
+    kem_id: KEM_P384,
+    kdf_id: KDF_SHA384,
+    aead_id: 0x0002,
+};
+pub static HPKE_P384_CHACHA: HpkeImpl = HpkeImpl {
+    kem_id: KEM_P384,
+    kdf_id: KDF_SHA384,
     aead_id: 0x0003,
 };
 pub static ALL_SUITES: &[&dyn Hpke] = &[
@@ -287,6 +394,9 @@ pub static ALL_SUITES: &[&dyn Hpke] = &[
     &HPKE_P256_AES128,
     &HPKE_P256_AES256,
     &HPKE_P256_CHACHA,
+    &HPKE_P384_AES128,
+    &HPKE_P384_AES256,
+    &HPKE_P384_CHACHA,
 ];
 
 impl HpkeImpl {
@@ -347,7 +457,13 @@ impl Hpke for HpkeImpl {
         let (enc, shared) = self.encap(pub_key, None)?;
         Ok((
             EncapsulatedSecret(enc),
-            Box::new(key_schedule(self.kem_id, self.aead_id, &shared, info)),
+            Box::new(key_schedule(
+                self.kem_id,
+                self.kdf_id,
+                self.aead_id,
+                &shared,
+                info,
+            )),
         ))
     }
 
@@ -372,6 +488,7 @@ impl Hpke for HpkeImpl {
         let shared = self.decap(enc, secret_key)?;
         Ok(Box::new(key_schedule(
             self.kem_id,
+            self.kdf_id,
             self.aead_id,
             &shared,
             info,
@@ -387,13 +504,17 @@ impl Hpke for HpkeImpl {
 
     fn suite(&self) -> HpkeSuite {
         HpkeSuite {
-            kem: if self.kem_id == KEM_P256 {
-                HpkeKem::DHKEM_P256_HKDF_SHA256
-            } else {
-                HpkeKem::DHKEM_X25519_HKDF_SHA256
+            kem: match self.kem_id {
+                KEM_P256 => HpkeKem::DHKEM_P256_HKDF_SHA256,
+                KEM_P384 => HpkeKem::DHKEM_P384_HKDF_SHA384,
+                _ => HpkeKem::DHKEM_X25519_HKDF_SHA256,
             },
             sym: HpkeSymmetricCipherSuite {
-                kdf_id: HpkeKdf::HKDF_SHA256,
+                kdf_id: if self.kdf_id == KDF_SHA384 {
+                    HpkeKdf::HKDF_SHA384
+                } else {
+                    HpkeKdf::HKDF_SHA256
+                },
                 aead_id: match self.aead_id {
                     0x0001 => HpkeAead::AES_128_GCM,
                     0x0002 => HpkeAead::AES_256_GCM,
@@ -434,7 +555,7 @@ mod tests {
             shared,
             hex("fe0e18c9f024ce43799ae393c7e8fe8fce9d218875e8227b0187c04e7d2ea1fc")
         );
-        let context = key_schedule(KEM_X25519, 0x0001, &shared, &info);
+        let context = key_schedule(KEM_X25519, KDF_SHA256, 0x0001, &shared, &info);
         assert_eq!(context.key, hex("4531685d41d65f03dc48f6b8302c05b0"));
         assert_eq!(context.base_nonce, hex("56d890e5accaaf011cff4b7d"));
         // Recipient side derives the same context and opens.
@@ -472,7 +593,7 @@ mod tests {
             shared,
             hex("6c0d26aeab536609a572b07695d933b589dcf363ff9d93c93adea537aeabb8cb8")
         );
-        let context = key_schedule(KEM_P256, 0x0001, &shared, &info);
+        let context = key_schedule(KEM_P256, KDF_SHA256, 0x0001, &shared, &info);
         assert_eq!(context.key, hex("868c066ef58aae6dc589b6cfdd18f97e"));
         assert_eq!(context.base_nonce, hex("4e0bc5018beba4bf004cca59"));
         // Recipient opens with skRm.
@@ -486,5 +607,22 @@ mod tests {
             .open(&enc2, &info, b"aad", &ciphertext, &sk_r)
             .unwrap();
         assert_eq!(opened, b"hello p256 ech");
+    }
+
+    #[test]
+    fn p384_roundtrip() {
+        // No RFC 9180 P-384 test vector exists; pin shape and
+        // self-consistency (enc 97 bytes, secret 48 bytes).
+        let (pk_r, sk_r) = HPKE_P384_AES256.generate_key_pair().unwrap();
+        assert_eq!(pk_r.0.len(), 97);
+        let info = b"ech";
+        let (enc, ciphertext) = HPKE_P384_AES256
+            .seal(info, b"aad", b"hello p384 ech", &pk_r)
+            .unwrap();
+        assert_eq!(enc.0.len(), 97);
+        let opened = HPKE_P384_AES256
+            .open(&enc, info, b"aad", &ciphertext, &sk_r)
+            .unwrap();
+        assert_eq!(opened, b"hello p384 ech");
     }
 }

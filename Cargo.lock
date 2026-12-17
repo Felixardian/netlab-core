@@ -5224,6 +5224,7 @@ dependencies = [
  "http",
  "ml-kem",
  "p256 0.13.2",
+ "p384 0.13.1",
  "quinn",
  "quinn-proto",
  "ring",
