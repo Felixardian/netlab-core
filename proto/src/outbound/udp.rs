@@ -567,15 +567,13 @@ impl Ss2022Udp {
     /// client header type 0, no client-session-id field.
     pub fn decode_client(&self, packet: &[u8]) -> Result<(u64, UdpAddr, Vec<u8>), CoreError> {
         const MINIMAL: usize = 30;
-        let plain: Vec<u8>;
-        if self.is_chacha() {
+        let plain: Vec<u8> = if self.is_chacha() {
             if packet.len() < 24 + MINIMAL {
                 return Err(msg("shadowsocks 2022: packet too short"));
             }
             let cipher = crate::outbound::protocol::ss2022_xchacha(&self.psk_list[0]);
-            plain =
-                crate::outbound::protocol::cipher_decrypt(&cipher, &packet[..24], &packet[24..])
-                    .map_err(|_| msg("shadowsocks 2022: decrypt packet"))?;
+            crate::outbound::protocol::cipher_decrypt(&cipher, &packet[..24], &packet[24..])
+                .map_err(|_| msg("shadowsocks 2022: decrypt packet"))?
         } else {
             if packet.len() < MINIMAL {
                 return Err(msg("shadowsocks 2022: packet too short"));
@@ -603,8 +601,8 @@ impl Ss2022Udp {
             .map_err(|_| msg("shadowsocks 2022: decrypt packet"))?;
             let mut full = packet_header.to_vec();
             full.extend_from_slice(&body);
-            plain = full;
-        }
+            full
+        };
         if plain.len() < 16 + 1 + 8 + 2 {
             return Err(msg("shadowsocks 2022: packet too short"));
         }
