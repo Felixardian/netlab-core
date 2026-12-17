@@ -24,7 +24,7 @@ explicit-error (named unimplemented) / missing (absent).
 
 Platform/decision items (not counted as gaps to close by
 field work): bridge/redirect/tproxy/cloudflared/tailcat,
-hysteria-v1/snell servers, dns dhcp/mdns — explicit
+hysteria-v1 server, dns dhcp/mdns — explicit
 errors. ebpf: not doing (user decision, SBR extension,
 explicit error). tor: embedded Arti backend (arti-client 0.49, rustls +
 static-sqlite); executable_path/extra_args/detour/

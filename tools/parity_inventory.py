@@ -94,7 +94,7 @@ def main():
     print()
     print("Platform/decision items (not counted as gaps to close by")
     print("field work): bridge/redirect/tproxy/cloudflared/tailcat,")
-    print("hysteria-v1/snell servers, dns dhcp/mdns — explicit")
+    print("hysteria-v1 server, dns dhcp/mdns — explicit")
     print("errors. ebpf: not doing (user decision, SBR extension,")
     print("explicit error). tor: Arti integration planned.")
     print("tailscale: tailscale-rs evaluation pending user decision.")

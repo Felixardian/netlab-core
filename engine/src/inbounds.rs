@@ -698,6 +698,33 @@ impl Engine {
                     }
                     server::handle_naive_h2(engine, stream, &tag, source, users).await
                 }
+                InboundKind::Snell {
+                    version,
+                    psk,
+                    users,
+                    obfs_mode,
+                    mode,
+                    ..
+                } => {
+                    proto::outbound::snell::handle_snell_server(
+                        engine,
+                        stream,
+                        &tag,
+                        source,
+                        proto::outbound::snell::SnellServerParams {
+                            version: *version,
+                            psk: psk.clone(),
+                            users: users
+                                .iter()
+                                .map(|u| (u.name.clone(), u.userkey.clone()))
+                                .collect(),
+                            obfs_mode: obfs_mode.clone(),
+                            mode: mode.clone(),
+                        },
+                        udp_timeout,
+                    )
+                    .await
+                }
                 InboundKind::Hysteria2 { .. } | InboundKind::Tuic { .. } => Err(msg(format!(
                     "inbound {} is QUIC-only and cannot accept TCP detour injection",
                     inbound.tag

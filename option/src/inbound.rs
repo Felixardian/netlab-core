@@ -364,6 +364,8 @@ pub struct User {
 pub struct NamedUser {
     pub name: String,
     pub password: String,
+    /// option/snell.go SnellUser.UserKey.
+    pub userkey: String,
     pub uuid: String,
     pub alter_id: i64,
     pub flow: String,
@@ -396,6 +398,7 @@ fn parse_named_users(
         out.push(NamedUser {
             name: get_str(user, "name").unwrap_or_default(),
             password: get_str(user, "password").unwrap_or_default(),
+            userkey: get_str(user, "userkey").unwrap_or_default(),
             uuid: get_str(user, "uuid").unwrap_or_default(),
             alter_id: user.get("alterId").and_then(Value::as_i64).unwrap_or(0),
             flow: get_str(user, "flow").unwrap_or_default(),
@@ -561,6 +564,15 @@ pub enum InboundKind {
         quic_congestion_control: String,
         tls: Option<InboundTlsOptions>,
     },
+    /// option/snell.go SnellInboundOptions (version 5/6).
+    Snell {
+        listen: ListenOptions,
+        version: i64,
+        psk: String,
+        users: Vec<NamedUser>,
+        obfs_mode: String,
+        mode: String,
+    },
     Tun(Box<TunOptions>),
     /// Modeled/validated types whose runtime is platform- or
     /// endpoint-bound and not ported; startup errors explicitly
@@ -590,6 +602,7 @@ impl InboundKind {
             InboundKind::Hysteria2 { .. } => "hysteria2",
             InboundKind::Tuic { .. } => "tuic",
             InboundKind::Naive { .. } => "naive",
+            InboundKind::Snell { .. } => "snell",
             InboundKind::Tun(_) => "tun",
             InboundKind::Unimplemented { .. } => "unimplemented",
         }
@@ -608,7 +621,8 @@ impl InboundKind {
             | InboundKind::ShadowTls { listen, .. }
             | InboundKind::Hysteria2 { listen, .. }
             | InboundKind::Tuic { listen, .. }
-            | InboundKind::Naive { listen, .. } => Some(listen),
+            | InboundKind::Naive { listen, .. }
+            | InboundKind::Snell { listen, .. } => Some(listen),
             InboundKind::Tun(_) | InboundKind::Unimplemented { .. } => None,
         }
     }
@@ -1218,6 +1232,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
             }
         }
         "snell" => {
+            // option/snell.go: v5 obfs_mode, v6 mode.
             check_keys(
                 obj,
                 &keys_with(&[
@@ -1226,30 +1241,64 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     "users",
                     "obfs_mode",
                     "obfs_host",
+                    "mode",
                     "multi_user_authentication",
                 ]),
                 "snell inbound",
             )?;
             let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+            if version == 0 {
+                return Err(invalid("snell: missing version"));
+            }
             if ![5, 6].contains(&version) {
+                return Err(invalid(format!("snell: unsupported version: {version}")));
+            }
+            let obfs_mode = get_str(obj, "obfs_mode").unwrap_or_default();
+            let mode = get_str(obj, "mode").unwrap_or_default();
+            let mut bad: Vec<String> = Vec::new();
+            if version == 5 {
+                if !matches!(obfs_mode.as_str(), "" | "none" | "http") {
+                    bad.push(format!(
+                        "obfs_mode {obfs_mode} (tls obfs server unimplemented)"
+                    ));
+                }
+                if !mode.is_empty() {
+                    bad.push("mode (version 6 only)".into());
+                }
+            } else {
+                if !matches!(mode.as_str(), "unshaped" | "unsafe-raw") {
+                    bad.push(format!(
+                        "mode {} (shaped profile unimplemented; use unshaped or unsafe-raw)",
+                        if mode.is_empty() { "default" } else { &mode }
+                    ));
+                }
+                if !obfs_mode.is_empty() && obfs_mode != "none" {
+                    bad.push("obfs_mode (version 5 only)".into());
+                }
+            }
+            if !bad.is_empty() {
                 return Err(invalid(format!(
-                    "snell inbound: unsupported version: {version}"
+                    "snell inbound: unimplemented fields: {}",
+                    bad.join(", ")
                 )));
             }
-            let _ = parse_listen(obj, "snell inbound")?;
-            if let Some(mode) = get_str(obj, "multi_user_authentication") {
-                if !matches!(mode.as_str(), "userkey" | "psk") {
+            if let Some(mua) = get_str(obj, "multi_user_authentication") {
+                if !matches!(mua.as_str(), "userkey" | "psk") {
                     return Err(invalid(format!(
-                        "snell: unknown multi_user_authentication: {mode}"
+                        "snell: unknown multi_user_authentication: {mua}"
                     )));
                 }
                 if obj.get("users").is_none() {
                     return Err(invalid("snell: multi_user_authentication requires users"));
                 }
             }
-            InboundKind::Unimplemented {
-                type_name: ty.clone(),
-                reason: "snell inbound server unimplemented".into(),
+            InboundKind::Snell {
+                listen: parse_listen(obj, "snell inbound")?,
+                version,
+                psk: get_str(obj, "psk").unwrap_or_default(),
+                users: parse_named_users(obj, "snell inbound", &["name", "userkey"])?,
+                obfs_mode,
+                mode,
             }
         }
         "cloudflared" => {

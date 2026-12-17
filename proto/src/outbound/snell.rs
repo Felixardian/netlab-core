@@ -858,23 +858,11 @@ impl SnellClient {
                 mut writer,
             } = session;
             let (mut duplex_read, mut duplex_write) = tokio::io::split(server_side);
-            // Reply record first (lazy upstream; eager here is
-            // wire-identical, data may already be in the record).
-            let reply = async {
-                match reader.read_record(&mut read).await {
-                    Ok(Some(record)) => parse_reply(record),
-                    Ok(None) => Err(msg("snell: server closed before reply")),
-                    Err(e) => Err(e),
-                }
-            }
-            .await;
-            let cached = match reply {
-                Ok(cached) => cached,
-                Err(_) => return,
-            };
-            if !cached.is_empty() && duplex_write.write_all(&cached).await.is_err() {
-                return;
-            }
+            // Upload must run concurrently with the reply read:
+            // the official server sends the reply lazily with
+            // the first downstream data, so waiting for it
+            // before uploading deadlocks (verified against
+            // official 1.15.0-beta.1 snell v6 unshaped/raw).
             let upload = async {
                 let mut buf = vec![0u8; 32 * 1024];
                 loop {
@@ -895,6 +883,19 @@ impl SnellClient {
                 }
             };
             let download = async {
+                // Reply record first; remainder is stream data.
+                match reader.read_record(&mut read).await {
+                    Ok(Some(record)) => match parse_reply(record) {
+                        Ok(cached) => {
+                            if !cached.is_empty() && duplex_write.write_all(&cached).await.is_err()
+                            {
+                                return (reader, read, false);
+                            }
+                        }
+                        Err(_) => return (reader, read, false),
+                    },
+                    _ => return (reader, read, false),
+                }
                 loop {
                     match reader.read_record(&mut read).await {
                         Ok(Some(record)) => {
@@ -1260,6 +1261,389 @@ impl adapter::PacketConnection for QuicProxyConn {
         })
     }
 }
+
+// ---- server (official protocol/snell/inbound.go +
+// sing-snell snellv5/snellv6 Service; record layer symmetric
+// with the client above) ----
+
+/// HTTP simple-obfs server side: strip the request head on
+/// first read, prepend a 101 response head on first write
+/// (client drops everything to the first CRLFCRLF).
+struct ObfsServerStream {
+    inner: BoxStream,
+    read_buf: Vec<u8>,
+    head_done: bool,
+    first_write: bool,
+}
+
+impl AsyncRead for ObfsServerStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if !self.head_done {
+            let mut chunk = vec![0u8; 8192];
+            let mut rb = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
+                Poll::Ready(Ok(())) => {
+                    let filled = rb.filled().to_vec();
+                    if filled.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    self.read_buf.extend_from_slice(&filled);
+                    if let Some(pos) = find_subslice(&self.read_buf, b"\r\n\r\n") {
+                        self.read_buf.drain(..pos + 4);
+                        self.head_done = true;
+                    } else if self.read_buf.len() > 65536 {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "snell http obfs: request head too large",
+                        )));
+                    } else {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                }
+                other => return other,
+            }
+        }
+        if !self.read_buf.is_empty() {
+            let n = self.read_buf.len().min(buf.remaining());
+            buf.put_slice(&self.read_buf[..n]);
+            self.read_buf.drain(..n);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ObfsServerStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let data = if self.first_write {
+            let mut out = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n".to_vec();
+            out.extend_from_slice(buf);
+            out
+        } else {
+            buf.to_vec()
+        };
+        match Pin::new(&mut self.inner).poll_write(cx, &data) {
+            Poll::Ready(Ok(n)) if n == data.len() => {
+                self.first_write = false;
+                Poll::Ready(Ok(buf.len()))
+            }
+            Poll::Ready(Ok(_)) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "snell obfs server: partial write",
+            ))),
+            other => other,
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub struct SnellServerParams {
+    pub version: i64,
+    pub psk: String,
+    /// (name, userkey); empty = psk-only.
+    pub users: Vec<(String, String)>,
+    pub obfs_mode: String,
+    pub mode: String,
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_request(record: &[u8]) -> Result<(u8, String, Option<(String, u16)>, Vec<u8>), CoreError> {
+    // sing-snell request.go: [version=1, command, userkey_len,
+    // userkey, host_len, host, port]; remainder is stream data.
+    if record.len() < 3 || record[0] != 0x01 {
+        return Err(msg("snell: bad request header"));
+    }
+    let command = record[1];
+    let uk_len = record[2] as usize;
+    if record.len() < 3 + uk_len {
+        return Err(msg("snell: short request userkey"));
+    }
+    let userkey = String::from_utf8_lossy(&record[3..3 + uk_len]).into_owned();
+    let rest = &record[3 + uk_len..];
+    if command == 0x06 {
+        return Ok((command, userkey, None, rest.to_vec()));
+    }
+    if rest.is_empty() {
+        return Err(msg("snell: short request host"));
+    }
+    let host_len = rest[0] as usize;
+    if rest.len() < 1 + host_len + 2 {
+        return Err(msg("snell: short request host"));
+    }
+    let host = String::from_utf8_lossy(&rest[1..1 + host_len]).into_owned();
+    let port = u16::from_be_bytes([rest[1 + host_len], rest[2 + host_len]]);
+    Ok((
+        command,
+        userkey,
+        Some((host, port)),
+        rest[3 + host_len..].to_vec(),
+    ))
+}
+
+fn parse_udp_request(record: &[u8]) -> Result<(UdpAddr, Vec<u8>), CoreError> {
+    // address.go ReadUDPRequestAddress: [0x01, 0x00, 0x04/0x06,
+    // ip, port] or [0x01, host_len, host, port].
+    if record.len() < 2 || record[0] != 0x01 {
+        return Err(msg("snell: bad udp request"));
+    }
+    if record[1] == 0x00 {
+        if record.len() < 3 {
+            return Err(msg("snell: short udp request"));
+        }
+        match record[2] {
+            0x04 if record.len() >= 9 => {
+                let ip = IpAddr::from(<[u8; 4]>::try_from(&record[3..7]).unwrap());
+                let port = u16::from_be_bytes([record[7], record[8]]);
+                Ok((UdpAddr::new(ip.to_string(), port), record[9..].to_vec()))
+            }
+            0x06 if record.len() >= 21 => {
+                let ip = IpAddr::from(<[u8; 16]>::try_from(&record[3..19]).unwrap());
+                let port = u16::from_be_bytes([record[19], record[20]]);
+                Ok((UdpAddr::new(ip.to_string(), port), record[21..].to_vec()))
+            }
+            other => Err(msg(format!("snell: udp request address type {other}"))),
+        }
+    } else {
+        let host_len = record[1] as usize;
+        if record.len() < 2 + host_len + 2 {
+            return Err(msg("snell: short udp request host"));
+        }
+        let host = String::from_utf8_lossy(&record[2..2 + host_len]).into_owned();
+        let port = u16::from_be_bytes([record[2 + host_len], record[3 + host_len]]);
+        Ok((UdpAddr::new(host, port), record[4 + host_len..].to_vec()))
+    }
+}
+
+fn udp_response_record(src: &UdpAddr, payload: &[u8]) -> Option<Vec<u8>> {
+    let ip = src.host.parse::<IpAddr>().ok()?;
+    let mut out = Vec::new();
+    match ip {
+        IpAddr::V4(v4) => {
+            out.push(0x04);
+            out.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            out.push(0x06);
+            out.extend_from_slice(&v6.octets());
+        }
+    }
+    out.extend_from_slice(&src.port.to_be_bytes());
+    out.extend_from_slice(payload);
+    Some(out)
+}
+
+/// Snell inbound connection (v5 record layer / v6 unshaped /
+/// unsafe-raw; shaped + tls obfs error at option parse).
+/// Supports session reuse: after a clean zero-chunk EOF both
+/// ways the next request is read on the same record layer.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_snell_server(
+    engine: Arc<dyn adapter::DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: std::net::SocketAddr,
+    params: SnellServerParams,
+    udp_timeout: std::time::Duration,
+) -> Result<(), CoreError> {
+    let kind = record_kind(&SnellParams {
+        version: params.version,
+        psk: params.psk.clone(),
+        userkey: String::new(),
+        reuse: false,
+        obfs_mode: String::new(),
+        obfs_host: String::new(),
+        mode: params.mode.clone(),
+        quic_proxy_mode: false,
+        server_port: 0,
+    })?;
+    let stream: BoxStream = if params.obfs_mode == "http" {
+        Box::pin(ObfsServerStream {
+            inner: stream,
+            read_buf: Vec::new(),
+            head_done: false,
+            first_write: true,
+        })
+    } else {
+        stream
+    };
+    let (mut read, mut write) = tokio::io::split(stream);
+    let mut reader = RecordReader::new(kind, params.psk.as_bytes());
+    let mut writer = RecordWriter::new(kind, params.psk.as_bytes());
+    loop {
+        let record = match reader.read_record(&mut read).await? {
+            Some(record) => record,
+            None => return Ok(()),
+        };
+        let (command, userkey, destination, remainder) = parse_request(&record)?;
+        let auth_user = if params.users.is_empty() {
+            None
+        } else {
+            match params.users.iter().find(|(_, key)| *key == userkey) {
+                Some((name, _)) => Some(name.clone()).filter(|n| !n.is_empty()),
+                None => {
+                    // request.go ReplyError(2) + code + message.
+                    let message = b"invalid userkey";
+                    let mut reply = vec![0x02, 0x01, message.len() as u8];
+                    reply.extend_from_slice(message);
+                    let encoded = writer.encode(&reply);
+                    let _ = write.write_all(&encoded).await;
+                    return Err(msg("snell: invalid userkey"));
+                }
+            }
+        };
+        match command {
+            0x01 | 0x05 => {
+                let (host, port) = destination.ok_or_else(|| msg("snell: missing destination"))?;
+                let target = crate::inbound::server::target_of(
+                    tag,
+                    host,
+                    port,
+                    "tcp",
+                    Some(source),
+                    auth_user,
+                );
+                // Bridge record layer to a duplex stream; the
+                // reply record goes out in relay_routed's
+                // reply_ok (after route+dial), upload data
+                // buffers in the duplex meanwhile.
+                let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+                let (mut duplex_read, mut duplex_write) = tokio::io::split(server_side);
+                if !remainder.is_empty() {
+                    duplex_write.write_all(&remainder).await?;
+                }
+                let shared_writer = Arc::new(tokio::sync::Mutex::new((writer, write)));
+                let up_writer = shared_writer.clone();
+                let upload = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    loop {
+                        match duplex_read.read(&mut buf).await {
+                            Ok(0) => {
+                                let mut guard = up_writer.lock().await;
+                                let encoded = guard.0.encode(&[]);
+                                let _ = guard.1.write_all(&encoded).await;
+                                return true;
+                            }
+                            Ok(n) => {
+                                let mut guard = up_writer.lock().await;
+                                let encoded = guard.0.encode(&buf[..n]);
+                                if guard.1.write_all(&encoded).await.is_err() {
+                                    return false;
+                                }
+                            }
+                            Err(_) => return false,
+                        }
+                    }
+                });
+                let reply_writer = shared_writer.clone();
+                let relay = crate::inbound::server::relay_routed(
+                    engine.clone(),
+                    Box::pin(client_side),
+                    target,
+                    Vec::new(),
+                    |s| async move {
+                        let mut guard = reply_writer.lock().await;
+                        let encoded = guard.0.encode(&[0x00]);
+                        guard.1.write_all(&encoded).await?;
+                        Ok(s)
+                    },
+                );
+                let download = async {
+                    loop {
+                        match reader.read_record(&mut read).await {
+                            Ok(Some(record)) => {
+                                if duplex_write.write_all(&record).await.is_err() {
+                                    return false;
+                                }
+                            }
+                            Ok(None) => {
+                                let _ = duplex_write.shutdown().await;
+                                return true;
+                            }
+                            Err(_) => return false,
+                        }
+                    }
+                };
+                let (relay_result, down_clean) = tokio::join!(relay, download);
+                let up_clean = upload.await.unwrap_or(false);
+                let (w, wr) = Arc::try_unwrap(shared_writer)
+                    .map(|m| m.into_inner())
+                    .map_err(|_| msg("snell: writer still shared"))?;
+                writer = w;
+                write = wr;
+                relay_result?;
+                if !(up_clean && down_clean) {
+                    return Ok(());
+                }
+                // Clean EOF both ways: reuse session, next request.
+            }
+            0x06 => {
+                let encoded = writer.encode(&[0x00]);
+                write.write_all(&encoded).await?;
+                let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+                let shared_writer = Arc::new(tokio::sync::Mutex::new((writer, write)));
+                let reply_writer = shared_writer.clone();
+                let replies = tokio::spawn(async move {
+                    while let Some((src, payload)) = reply_rx.recv().await {
+                        let Some(record) = udp_response_record(&src, &payload) else {
+                            continue;
+                        };
+                        let mut guard = reply_writer.lock().await;
+                        let encoded = guard.0.encode(&record);
+                        if guard.1.write_all(&encoded).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let mut pending = if remainder.is_empty() {
+                    None
+                } else {
+                    Some(remainder)
+                };
+                loop {
+                    let record = match pending.take() {
+                        Some(record) => Some(record),
+                        None => reader.read_record(&mut read).await?,
+                    };
+                    let Some(record) = record else { break };
+                    let (dst, payload) = parse_udp_request(&record)?;
+                    crate::inbound::server::forward_udp(
+                        &engine,
+                        tag,
+                        source,
+                        &dst,
+                        &payload,
+                        udp_timeout,
+                        adapter::ReplySink::Channel(reply_tx.clone()),
+                    )
+                    .await?;
+                }
+                drop(reply_tx);
+                let _ = replies.await;
+                let (w, wr) = Arc::try_unwrap(shared_writer)
+                    .map(|m| m.into_inner())
+                    .map_err(|_| msg("snell: writer still shared"))?;
+                writer = w;
+                write = wr;
+            }
+            other => return Err(msg(format!("snell: unknown command {other}"))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod send_assert {
     fn assert_send_sync<T: Send + Sync>() {}

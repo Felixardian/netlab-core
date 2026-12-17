@@ -93,7 +93,7 @@ implementing crate; the summary below must not run ahead of code.
 | cloudflared | error | modeled, startup error |
 | tailcat | error | modeled, startup error |
 | hysteria | error | v1 server not ported (client done) |
-| snell | error | server not ported (client done) |
+| snell | done | v5 (obfs none/http; tls obfs errors) + v6 unshaped/unsafe-raw server, multi-user userkey, UDP, reuse; shaped errors |
 | ebpf (SBR) | error | modeled, startup error |
 
 Inbound detour injection with loop detection, route sniff action
@@ -252,7 +252,7 @@ SBR integration step. "Type coverage complete" is not
 - Decisions: tor (embedded process), bridge (L3 backend),
   tailscale (external implementation).
 - Platform inbounds: redirect, tproxy, cloudflared, tailcat,
-  ebpf, hysteria-v1 server, snell server.
+  ebpf, hysteria-v1 server.
 - Corners: snell v6 shaped profile, multiplex brutal, ECH
   P-256/P-384 KEM + DNS-HTTPS query-only, OpenConnect DTLS,
   MASQUE HTTP/1.1+2, IKEv2 cert/EAP/rekey, OpenVPN

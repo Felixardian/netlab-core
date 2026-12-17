@@ -238,11 +238,8 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
                     "tls": {"enabled": True, "server_name": "local.test",
                             "certificate": cert_lines}}
     elif proto in ("snell", "snell-raw"):
-        # Rust snell inbound is unimplemented (platform item);
-        # rust_to_go only, see SKIP_DIRECTIONS. v6 mode is a
-        # wire-format choice with no negotiation: both ends
-        # must match (official default is shaped; the earlier
-        # timeout was this matrix leaving inbound modeless).
+        # v6 mode is a wire-format choice with no negotiation:
+        # both ends must match (official default is shaped).
         mode = "unshaped" if proto == "snell" else "unsafe-raw"
         inbound = {"type": "snell", "tag": "in", **listen,
                    "version": 6, "psk": "snell-psk-123456",
@@ -362,10 +359,7 @@ PROTOCOLS = [
 
 # Directions that cannot pass by design (explicit, with reason;
 # never used to hide a failure that should pass).
-SKIP_DIRECTIONS = {
-    ("snell", "go_to_rust"): "rust snell inbound server unimplemented (platform item)",
-    ("snell-raw", "go_to_rust"): "rust snell inbound server unimplemented (platform item)",
-}
+SKIP_DIRECTIONS = {}
 
 
 def main():

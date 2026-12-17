@@ -39,14 +39,18 @@ nginx:stable, plus locally built openvpn/openconnect images.
 
 ## Known interop failures found, not hidden
 
-- snell v6 timeout root-caused 2026-12-17: matrix mode
-  mismatch (inbound modeless = official shaped default vs
-  client unshaped; v6 mode is a wire-format choice with no
-  negotiation). Both ends now pin the mode; snell +
-  snell-raw are in the default matrix (rust_to_go; rust
-  snell inbound unimplemented, go_to_rust explicit skip).
-  Rust v6 mode=default (shaped profile) still explicit
-  error — separate gap from the matrix bug.
+- snell v6 timeout root-caused 2026-12-17 in two layers:
+  (1) matrix mode mismatch (inbound modeless = official
+  shaped default vs client unshaped; v6 mode is a
+  wire-format choice with no negotiation) — both ends pin
+  the mode; (2) real client bug: the bridge waited for the
+  reply record before uploading, but the official server
+  sends the reply lazily with first downstream data —
+  deadlock. Upload now runs concurrently with the reply
+  read. Rust snell inbound (v5/v6 unshaped/unsafe-raw)
+  implemented same day; snell + snell-raw pass both
+  directions locally (4/4). Rust v6 mode=default (shaped
+  profile) still explicit error.
 
 ## Per-file official test inventory vs coverage
 
