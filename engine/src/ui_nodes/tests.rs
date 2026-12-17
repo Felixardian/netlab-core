@@ -447,12 +447,10 @@ const PROVIDERS: &str =
 fn parse_clash() {
     let document = CLASH.replace("UUID", UUID);
     let result = parse(&document);
-    // DEVIATION: One carries udp_over_tcp, which this kernel does
-    // not implement yet, so it is refused explicitly and Through,
-    // which detours through it, is left without its detour. The Go
-    // core keeps One,Web,Through.
+    // One carries udp_over_tcp (implemented 2026-12-17), so
+    // One,Web,Through are all kept, matching the Go core.
     assert_eq!(result.text("format"), "clash");
-    assert_eq!(tags(result.list("nodes")), "Web");
+    assert_eq!(tags(result.list("nodes")), "One,Web,Through");
     let reasons = skipped(&result);
     assert!(
         reasons.contains("Old: ShadowsocksR was removed from the core"),
@@ -464,11 +462,8 @@ fn parse_clash() {
         ),
         "{reasons}"
     );
-    assert!(
-        reasons.contains("One:") && reasons.contains("udp_over_tcp"),
-        "{reasons}"
-    );
-    assert!(reasons.contains("Through:"), "{reasons}");
+    assert!(!reasons.contains("One:"), "{reasons}");
+    assert!(!reasons.contains("Through:"), "{reasons}");
     let web = find(result.list("nodes"), "Web").unwrap();
     assert!(value_equal(
         web.get("tls").unwrap(),
