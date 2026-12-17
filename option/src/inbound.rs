@@ -534,6 +534,8 @@ pub enum InboundKind {
         up_mbps: i64,
         down_mbps: i64,
         obfs_type: String,
+        obfs_min_packet_size: i64,
+        obfs_max_packet_size: i64,
         obfs_password: String,
         users: Vec<NamedUser>,
         ignore_client_bandwidth: bool,
@@ -1041,6 +1043,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 ));
             }
             let (mut obfs_type, mut obfs_password) = (String::new(), String::new());
+            let (mut obfs_min_packet_size, mut obfs_max_packet_size) = (0i64, 0i64);
             if let Some(obfs) = obj.get("obfs") {
                 let obfs = obj_of(obfs, "hysteria2 inbound obfs")?;
                 check_keys(
@@ -1055,9 +1058,14 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                         "hysteria2 inbound: unknown obfs type: {obfs_type}"
                     )));
                 }
-                if obfs_type == "gecko" {
-                    return Err(invalid("hysteria2 inbound: gecko obfs unimplemented"));
-                }
+                obfs_min_packet_size = obfs
+                    .get("min_packet_size")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                obfs_max_packet_size = obfs
+                    .get("max_packet_size")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 if !obfs_type.is_empty() && obfs_password.is_empty() {
                     return Err(invalid("hysteria2 inbound: obfs password is required"));
                 }
@@ -1096,6 +1104,8 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 up_mbps: obj.get("up_mbps").and_then(Value::as_i64).unwrap_or(0),
                 down_mbps: obj.get("down_mbps").and_then(Value::as_i64).unwrap_or(0),
                 obfs_type,
+                obfs_min_packet_size,
+                obfs_max_packet_size,
                 obfs_password,
                 users: parse_named_users(obj, "hysteria2 inbound", &["name", "password"])?,
                 ignore_client_bandwidth: get_bool(obj, "ignore_client_bandwidth"),

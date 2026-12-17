@@ -120,7 +120,7 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
     """Return (server_config, client_config, udp_server)."""
     listen = {"listen": "127.0.0.1", "listen_port": server_port}
     server_addr = {"server": "127.0.0.1", "server_port": server_port}
-    udp = proto in ("hysteria2", "tuic", "hysteria2-salamander")
+    udp = proto in ("hysteria2", "tuic", "hysteria2-salamander", "hysteria2-gecko")
     if proto == "ss2022":
         inbound = {"type": "shadowsocks", "tag": "in", **listen,
                    "method": "2022-blake3-aes-128-gcm",
@@ -218,8 +218,9 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
             outbound = {"type": "trojan", "tag": "proxy", **server_addr,
                         "password": PASSWORD, "tls": tls_client(),
                         "transport": transport}
-    elif proto == "hysteria2-salamander":
-        obfs = {"type": "salamander", "password": PASSWORD}
+    elif proto in ("hysteria2-salamander", "hysteria2-gecko"):
+        obfs_type = "gecko" if proto == "hysteria2-gecko" else "salamander"
+        obfs = {"type": obfs_type, "password": PASSWORD}
         inbound = {"type": "hysteria2", "tag": "in", **listen,
                    "users": [{"name": "u", "password": PASSWORD}],
                    "obfs": obfs, "tls": tls_server(cert, key, ["h3"])}
@@ -355,7 +356,7 @@ PROTOCOLS = [
     "ss2022-aes256", "ss2022-chacha",
     "trojan", "vmess", "vless", "vless-vision",
     "vless-ws", "vmess-ws", "trojan-ws",
-    "hysteria2", "hysteria2-salamander", "tuic", "anytls",
+    "hysteria2", "hysteria2-salamander", "hysteria2-gecko", "tuic", "anytls",
     "socks", "http", "naive", "snell", "snell-raw",
 ]
 

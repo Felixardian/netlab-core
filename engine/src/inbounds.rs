@@ -67,6 +67,8 @@ impl Engine {
         match &inbound.kind {
             InboundKind::Hysteria2 {
                 obfs_type,
+                obfs_min_packet_size,
+                obfs_max_packet_size,
                 obfs_password,
                 users,
                 tls,
@@ -82,8 +84,21 @@ impl Engine {
                 let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
                     .parse()
                     .map_err(|_| msg("hysteria2 inbound: bad listen address"))?;
-                let obfs = (obfs_type == "salamander" && !obfs_password.is_empty())
-                    .then_some(obfs_password.as_str());
+                let obfs = (matches!(obfs_type.as_str(), "salamander" | "gecko")
+                    && !obfs_password.is_empty())
+                .then_some(obfs_password.as_str());
+                let gecko = (obfs_type == "gecko").then_some((
+                    if *obfs_min_packet_size > 0 {
+                        *obfs_min_packet_size as usize
+                    } else {
+                        512
+                    },
+                    if *obfs_max_packet_size > 0 {
+                        *obfs_max_packet_size as usize
+                    } else {
+                        1200
+                    },
+                ));
                 let endpoint = quic_server::quic_endpoint(
                     bind,
                     tls,
@@ -91,6 +106,7 @@ impl Engine {
                     quic,
                     obfs,
                     if bbr_profile.is_empty() { "" } else { "bbr" },
+                    gecko,
                 )
                 .await?;
                 let addr = endpoint.local_addr().ok();
@@ -120,9 +136,16 @@ impl Engine {
                 let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
                     .parse()
                     .map_err(|_| msg("tuic inbound: bad listen address"))?;
-                let endpoint =
-                    quic_server::quic_endpoint(bind, tls, &["h3"], quic, None, congestion_control)
-                        .await?;
+                let endpoint = quic_server::quic_endpoint(
+                    bind,
+                    tls,
+                    &["h3"],
+                    quic,
+                    None,
+                    congestion_control,
+                    None,
+                )
+                .await?;
                 let addr = endpoint.local_addr().ok();
                 tokio::spawn(quic_server::serve_tuic(
                     self.clone() as Arc<dyn DialContext>,
@@ -159,6 +182,7 @@ impl Engine {
                         &option::QuicOptions::default(),
                         None,
                         quic_congestion_control,
+                        None,
                     )
                     .await?;
                     addr = endpoint.local_addr().ok();
@@ -194,6 +218,7 @@ impl Engine {
                     &option::QuicOptions::default(),
                     None,
                     "",
+                    None,
                 )
                 .await?;
                 let mut addr = endpoint.local_addr().ok();

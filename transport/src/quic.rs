@@ -156,9 +156,117 @@ impl quinn::AsyncUdpSocket for PacketConnSocket {
     }
 }
 
+/// Hysteria2 obfs socket: salamander (sing-quic
+/// hysteria2/salamander.go), optionally gecko (hysteria2/gecko.go:
+/// salamander plus fragmentation of long-header packets into
+/// 2-8 padded chunks with reassembly, 8s TTL).
 pub struct SalamanderSocket {
     pub socket: Arc<dyn quinn::AsyncUdpSocket>,
     pub password: Vec<u8>,
+    /// (min_packet_size, max_packet_size); None = salamander only.
+    pub gecko: Option<(usize, usize)>,
+    msg_counter: std::sync::atomic::AtomicU32,
+    reassembly: std::sync::Mutex<std::collections::HashMap<(SocketAddr, u8), GeckoEntry>>,
+}
+
+struct GeckoEntry {
+    chunks: Vec<Option<Vec<u8>>>,
+    received: usize,
+    deadline: std::time::Instant,
+}
+
+impl SalamanderSocket {
+    pub fn new(
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+        password: Vec<u8>,
+        gecko: Option<(usize, usize)>,
+    ) -> Self {
+        Self {
+            socket,
+            password,
+            gecko,
+            msg_counter: std::sync::atomic::AtomicU32::new(0),
+            reassembly: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn send_datagram(
+        &self,
+        destination: SocketAddr,
+        ecn: Option<quinn::udp::EcnCodepoint>,
+        src_ip: Option<std::net::IpAddr>,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        let mut salt = [0u8; 8];
+        getrandom::fill(&mut salt).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let datagram = salamander_encode(&self.password, &salt, payload);
+        self.socket.try_send(&quinn::udp::Transmit {
+            destination,
+            ecn,
+            contents: &datagram,
+            segment_size: None,
+            src_ip,
+        })
+    }
+
+    fn gecko_accept(&self, addr: SocketAddr, frame: &[u8]) -> Option<Vec<u8>> {
+        // gecko.go ReadFrom/acceptChunk validation.
+        if frame.len() < 5 {
+            return None;
+        }
+        let msg_id = frame[1];
+        let chunk_idx = frame[2] >> 4;
+        let total = frame[2] & 0x0f;
+        let pad_len = u16::from_be_bytes([frame[3], frame[4]]) as usize;
+        if !(2..=8).contains(&total) || chunk_idx >= total {
+            return None;
+        }
+        let payload_start = 5 + pad_len;
+        if payload_start > frame.len() {
+            return None;
+        }
+        let payload = frame[payload_start..].to_vec();
+        let mut map = self.reassembly.lock().unwrap();
+        let now = std::time::Instant::now();
+        map.retain(|_, e| e.deadline > now);
+        let key = (addr, msg_id);
+        if !map.contains_key(&key) {
+            let per_source = map.keys().filter(|(a, _)| *a == addr).count();
+            if per_source >= 8 {
+                return None;
+            }
+            if map.len() >= 4096 {
+                if let Some(oldest) = map.iter().min_by_key(|(_, e)| e.deadline).map(|(k, _)| *k) {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(
+                key,
+                GeckoEntry {
+                    chunks: vec![None; total as usize],
+                    received: 0,
+                    deadline: now + std::time::Duration::from_secs(8),
+                },
+            );
+        }
+        let entry = map.get_mut(&key)?;
+        if entry.chunks.len() != total as usize || entry.chunks[chunk_idx as usize].is_some() {
+            return None;
+        }
+        entry.chunks[chunk_idx as usize] = Some(payload);
+        entry.received += 1;
+        if entry.received < entry.chunks.len() {
+            return None;
+        }
+        let entry = map.remove(&key)?;
+        Some(
+            entry
+                .chunks
+                .into_iter()
+                .flat_map(|c| c.unwrap_or_default())
+                .collect(),
+        )
+    }
 }
 
 impl std::fmt::Debug for SalamanderSocket {
@@ -224,16 +332,68 @@ impl quinn::AsyncUdpSocket for SalamanderSocket {
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
-        let mut salt = [0u8; 8];
-        getrandom::fill(&mut salt).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let datagram = salamander_encode(&self.password, &salt, transmit.contents);
-        self.socket.try_send(&quinn::udp::Transmit {
-            destination: transmit.destination,
-            ecn: transmit.ecn,
-            contents: &datagram,
-            segment_size: None,
-            src_ip: transmit.src_ip,
-        })
+        // Split GSO batches back into datagrams (official writes
+        // per packet).
+        let segment = transmit.segment_size.unwrap_or(transmit.contents.len());
+        for packet in transmit.contents.chunks(segment.max(1)) {
+            match self.gecko {
+                Some((min_size, max_size)) if !packet.is_empty() && packet[0] & 0x80 != 0 => {
+                    // gecko.go writeFragmented.
+                    let mut rand = [0u8; 8];
+                    getrandom::fill(&mut rand).map_err(|e| std::io::Error::other(e.to_string()))?;
+                    let chunks = 2 + (rand[0] as usize % 7);
+                    let chunk_size = packet.len() / chunks;
+                    let msg_id = (self
+                        .msg_counter
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1) as u8;
+                    for i in 0..chunks {
+                        let start = i * chunk_size;
+                        let end = if i + 1 < chunks {
+                            start + chunk_size
+                        } else {
+                            packet.len()
+                        };
+                        let chunk = &packet[start..end];
+                        let base = 8 + 5 + chunk.len();
+                        let lo = min_size.max(base);
+                        let pad_len = if lo > max_size {
+                            0
+                        } else {
+                            let span = max_size - lo + 1;
+                            let r =
+                                u16::from_le_bytes([rand[1 + (i % 6)], rand[2 + (i % 6)]]) as usize;
+                            lo - base + r % span
+                        };
+                        let mut frame = Vec::with_capacity(5 + pad_len + chunk.len());
+                        frame.push(0x80);
+                        frame.push(msg_id);
+                        frame.push(((i as u8) << 4) | (chunks as u8 & 0x0f));
+                        frame.extend_from_slice(&(pad_len as u16).to_be_bytes());
+                        let mut pad = vec![0u8; pad_len];
+                        getrandom::fill(&mut pad)
+                            .map_err(|e| std::io::Error::other(e.to_string()))?;
+                        frame.extend_from_slice(&pad);
+                        frame.extend_from_slice(chunk);
+                        self.send_datagram(
+                            transmit.destination,
+                            transmit.ecn,
+                            transmit.src_ip,
+                            &frame,
+                        )?;
+                    }
+                }
+                _ => {
+                    self.send_datagram(
+                        transmit.destination,
+                        transmit.ecn,
+                        transmit.src_ip,
+                        packet,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn poll_recv(
@@ -248,6 +408,18 @@ impl quinn::AsyncUdpSocket for SalamanderSocket {
                     let n = meta[0].len;
                     match salamander_decode(&self.password, &mut bufs[0][..n]) {
                         Some(len) => {
+                            if self.gecko.is_some() && len > 0 && bufs[0][0] & 0x80 != 0 {
+                                let frame = bufs[0][..len].to_vec();
+                                match self.gecko_accept(meta[0].addr, &frame) {
+                                    Some(out) if out.len() <= bufs[0].len() => {
+                                        bufs[0][..out.len()].copy_from_slice(&out);
+                                        meta[0].len = out.len();
+                                        meta[0].stride = out.len();
+                                        return Poll::Ready(Ok(1));
+                                    }
+                                    _ => continue,
+                                }
+                            }
                             meta[0].len = len;
                             meta[0].stride = len;
                             return Poll::Ready(Ok(1));

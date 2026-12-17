@@ -75,6 +75,7 @@ pub async fn quic_endpoint(
     quic: &option::QuicOptions,
     obfs_password: Option<&str>,
     congestion: &str,
+    gecko: Option<(usize, usize)>,
 ) -> Result<quinn::Endpoint, CoreError> {
     let mut config = (*transport::tls::tls_server_config(tls, default_alpn)?).clone();
     config.max_early_data_size = u32::MAX;
@@ -84,12 +85,13 @@ pub async fn quic_endpoint(
     server_config.transport_config(Arc::new(server_transport(quic, congestion)));
     let runtime = quinn::default_runtime().ok_or_else(|| msg("quic: no async runtime"))?;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match obfs_password {
-        Some(password) => Arc::new(transport::quic::SalamanderSocket {
-            socket: Arc::new(transport::quic::UdpSocketWrapper(
+        Some(password) => Arc::new(transport::quic::SalamanderSocket::new(
+            Arc::new(transport::quic::UdpSocketWrapper(
                 common::bind_udp(bind).await?,
             )),
-            password: password.as_bytes().to_vec(),
-        }),
+            password.as_bytes().to_vec(),
+            gecko,
+        )),
         None => {
             let socket = std::net::UdpSocket::bind(bind)?;
             common::protect_std_udp(&socket)?;

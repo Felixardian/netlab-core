@@ -1313,8 +1313,14 @@ impl Engine {
                 quic: quic_options,
                 domain_resolver,
                 detour,
+                server_ports,
+                hop_interval,
+                obfs_type,
+                obfs_min_packet_size,
+                obfs_max_packet_size,
                 ..
             }) => {
+                let ports = expand_server_ports(&server_ports)?;
                 let cache = self.quic_cache(tag);
                 let tls = tls.as_ref().expect("config requires tls");
                 quic::hysteria2_dial(
@@ -1331,6 +1337,22 @@ impl Engine {
                         quic: &quic_options,
                         domain_resolver: domain_resolver.as_ref(),
                         detour: detour.as_deref(),
+                        server_ports: &ports,
+                        hop_interval: hop_interval
+                            .as_deref()
+                            .and_then(option::parse_duration),
+                        gecko: (obfs_type == "gecko").then_some((
+                            if obfs_min_packet_size > 0 {
+                                obfs_min_packet_size as usize
+                            } else {
+                                512
+                            },
+                            if obfs_max_packet_size > 0 {
+                                obfs_max_packet_size as usize
+                            } else {
+                                1200
+                            },
+                        )),
                     },
                     target,
                 )
@@ -2602,8 +2624,14 @@ impl Engine {
                 quic: quic_options,
                 domain_resolver,
                 detour,
+                server_ports,
+                hop_interval,
+                obfs_type,
+                obfs_min_packet_size,
+                obfs_max_packet_size,
                 ..
             }) => {
+                let ports = expand_server_ports(&server_ports)?;
                 let cache = self.quic_cache(tag);
                 let tls = tls.as_ref().expect("config requires tls");
                 let session = quic::hysteria2_listen_packet(
@@ -2620,6 +2648,22 @@ impl Engine {
                         quic: &quic_options,
                         domain_resolver: domain_resolver.as_ref(),
                         detour: detour.as_deref(),
+                        server_ports: &ports,
+                        hop_interval: hop_interval
+                            .as_deref()
+                            .and_then(option::parse_duration),
+                        gecko: (obfs_type == "gecko").then_some((
+                            if obfs_min_packet_size > 0 {
+                                obfs_min_packet_size as usize
+                            } else {
+                                512
+                            },
+                            if obfs_max_packet_size > 0 {
+                                obfs_max_packet_size as usize
+                            } else {
+                                1200
+                            },
+                        )),
                     },
                     inbound,
                 )

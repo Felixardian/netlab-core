@@ -2395,7 +2395,9 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     up_mbps: 0,
                     down_mbps: 0,
                     obfs_password: match link.param("obfs") {
-                        Some("salamander") => link.param("obfs-password").map(str::to_string),
+                        Some("salamander" | "gecko") => {
+                            link.param("obfs-password").map(str::to_string)
+                        }
                         Some(other) => return Err(invalid(format!("unknown obfs type: {other}"))),
                         None => None,
                     },
@@ -2412,6 +2414,15 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     detour: None,
                     domain_resolver: None,
                     realm: None,
+                    obfs_type: link.param("obfs").unwrap_or_default().to_string(),
+                    obfs_min_packet_size: link
+                        .param("min_packet_size")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                    obfs_max_packet_size: link
+                        .param("max_packet_size")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
                     server_ports: Vec::new(),
                     hop_interval: None,
                 },

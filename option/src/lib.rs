@@ -1945,17 +1945,14 @@ mod tests {
     #[test]
     fn quic_outbound_validation() {
         // option/hysteria2.go + protocol/hysteria2/outbound.go.
-        let err = parse(
+        // server_ports/hop_interval + gecko obfs parse (runtime
+        // wired: hop socket + gecko fragmentation).
+        parse(
             r#"{"outbounds":[{"type":"hysteria2","tag":"a","server":"127.0.0.1",
                "server_port":443,"server_ports":["2000:3000"],"hop_interval":"30s",
                "obfs":{"type":"gecko","password":"x"},"tls":{"enabled":true}}]}"#,
         )
-        .unwrap_err()
-        .to_string();
-        // server_ports/hop_interval parse and store (port-hopping
-        // runtime pending); gecko obfs is still explicit-error.
-        assert!(err.contains("obfs(gecko)"), "{err}");
-        assert!(!err.contains("server_ports"), "{err}");
+        .unwrap();
         parse(
             r#"{"outbounds":[{"type":"hysteria2","tag":"a","server":"127.0.0.1",
                "server_port":443,"server_ports":["2000:3000"],"hop_interval":"30s",

@@ -13,6 +13,7 @@ pub struct Outbound {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum OutboundKind {
     Direct {
         detour: Option<String>,
@@ -138,6 +139,9 @@ pub enum OutboundKind {
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
         realm: Option<Hy2Realm>,
+        obfs_type: String,
+        obfs_min_packet_size: i64,
+        obfs_max_packet_size: i64,
         server_ports: Vec<String>,
         hop_interval: Option<String>,
     },
@@ -740,7 +744,7 @@ pub(crate) fn parse_outbound_tagged(
             check_keys(obj, &keys, "hysteria2 outbound")?;
             // protocol/hysteria2/outbound.go NewOutbound: obfs password
             // required, unknown obfs type rejected. Gecko/realm/port
-            // hopping/brutal-debug are unimplemented here; detour
+            // brutal-debug is unimplemented here; detour
             // rides the detour outbound's UDP relay.
             let mut extra = vec!["hop_interval_max"];
             let realm = parse_hy2_realm(obj, "hysteria2 outbound")?;
@@ -758,6 +762,8 @@ pub(crate) fn parse_outbound_tagged(
                 }
             }
             let mut obfs_password = None;
+            let (mut obfs_type, mut obfs_min_packet_size, mut obfs_max_packet_size) =
+                (String::new(), 0i64, 0i64);
             if let Some(obfs) = obj.get("obfs") {
                 let obfs = obj_of(obfs, "hysteria2 obfs")?;
                 check_keys(
@@ -768,9 +774,17 @@ pub(crate) fn parse_outbound_tagged(
                 if get_str(obfs, "password").is_none_or(|p| p.is_empty()) {
                     return Err(invalid("missing obfs password"));
                 }
+                obfs_type = get_str(obfs, "type").unwrap_or_default();
+                obfs_min_packet_size = obfs
+                    .get("min_packet_size")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                obfs_max_packet_size = obfs
+                    .get("max_packet_size")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 match get_str(obfs, "type").as_deref() {
-                    Some("salamander") => obfs_password = get_str(obfs, "password"),
-                    Some("gecko") => extra.push("obfs(gecko)"),
+                    Some("salamander" | "gecko") => obfs_password = get_str(obfs, "password"),
                     other => {
                         return Err(invalid(format!(
                             "unknown obfs type: {}",
@@ -804,6 +818,9 @@ pub(crate) fn parse_outbound_tagged(
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
                 realm,
+                obfs_type,
+                obfs_min_packet_size,
+                obfs_max_packet_size,
                 server_ports: get_str_list(obj, "server_ports"),
                 hop_interval: get_str(obj, "hop_interval"),
             }

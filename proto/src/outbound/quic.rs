@@ -116,6 +116,7 @@ struct DialParams<'a> {
     /// Port hopping (sing-quic hysteria/hop.go).
     server_ports: &'a [u16],
     hop_interval: Option<Duration>,
+    gecko: Option<(usize, usize)>,
     /// Default ALPN when tls.alpn is empty (h3 / hysteria).
     default_alpn: Option<&'a str>,
     congestion: &'a str,
@@ -341,10 +342,11 @@ async fn make_endpoint(
         }
     };
     let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(password) = p.salamander_password {
-        Arc::new(SalamanderSocket {
-            socket: base,
-            password: password.as_bytes().to_vec(),
-        })
+        Arc::new(SalamanderSocket::new(
+            base,
+            password.as_bytes().to_vec(),
+            p.gecko,
+        ))
     } else if let Some(password) = p.xplus_password {
         Arc::new(transport::quic::XPlusSocket {
             socket: base,
@@ -598,6 +600,10 @@ pub struct Hysteria2Params<'a> {
     pub quic: &'a QuicOptions,
     pub domain_resolver: Option<&'a DomainResolver>,
     pub detour: Option<&'a str>,
+    /// Port hopping (sing-quic hysteria/hop.go).
+    pub server_ports: &'a [u16],
+    pub hop_interval: Option<Duration>,
+    pub gecko: Option<(usize, usize)>,
 }
 
 async fn hysteria2_conn(
@@ -622,8 +628,9 @@ async fn hysteria2_conn(
         quic: params.quic,
         salamander_password: params.obfs_password,
         xplus_password: None,
-        server_ports: &[],
-        hop_interval: None,
+        server_ports: params.server_ports,
+        hop_interval: params.hop_interval,
+        gecko: params.gecko,
         default_alpn: Some("h3"),
         // Official: BBR fallback when no brutal rate.
         congestion: if params.up_mbps == 0 { "bbr" } else { "" },
@@ -780,6 +787,7 @@ async fn tuic_conn(
         xplus_password: None,
         server_ports: &[],
         hop_interval: None,
+        gecko: None,
         default_alpn: None,
         congestion: params.congestion_control,
         brutal_bps: 0,
@@ -1543,6 +1551,7 @@ async fn hysteria1_conn(
         xplus_password: (!params.obfs.is_empty()).then_some(params.obfs),
         server_ports: params.server_ports,
         hop_interval: params.hop_interval,
+        gecko: None,
         // sing-quic hysteria/protocol.go DefaultALPN.
         default_alpn: Some("hysteria"),
         congestion: "",
@@ -1737,6 +1746,7 @@ pub async fn naive_quic_dial(
             xplus_password: None,
             server_ports: &[],
             hop_interval: None,
+            gecko: None,
             default_alpn: Some("h3"),
             congestion: params.congestion_control,
             brutal_bps: 0,
@@ -1811,6 +1821,7 @@ pub async fn http3_open(
             xplus_password: None,
             server_ports: &[],
             hop_interval: None,
+            gecko: None,
             default_alpn: Some("h3"),
             congestion: "",
             brutal_bps: 0,
