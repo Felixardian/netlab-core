@@ -123,18 +123,29 @@ impl CacheFile {
     }
 
     fn namespace<'a>(&self, root: &'a mut Value) -> &'a mut Map<String, Value> {
+        // A cache file written by another version (or corrupted)
+        // must never panic a select/store path: reset non-object
+        // levels to empty objects.
+        if !root.is_object() {
+            *root = json!({});
+        }
         let namespaces = root
             .as_object_mut()
-            .expect("cache root object")
+            .unwrap()
             .entry("namespaces")
             .or_insert_with(|| json!({}));
-        namespaces
+        if !namespaces.is_object() {
+            *namespaces = json!({});
+        }
+        let namespace = namespaces
             .as_object_mut()
-            .expect("namespaces object")
+            .unwrap()
             .entry(self.cache_id.clone())
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .expect("namespace object")
+            .or_insert_with(|| json!({}));
+        if !namespace.is_object() {
+            *namespace = json!({});
+        }
+        namespace.as_object_mut().unwrap()
     }
 
     fn save(&self, root: &Value) -> Result<(), CoreError> {
@@ -185,10 +196,13 @@ impl CacheFile {
     pub fn store_selected(&self, group: &str, member: &str) {
         let (group, member) = (group.to_string(), member.to_string());
         self.mutate(|ns| {
-            ns.entry("selected")
-                .or_insert_with(|| json!({}))
+            let selected = ns.entry("selected").or_insert_with(|| json!({}));
+            if !selected.is_object() {
+                *selected = json!({});
+            }
+            selected
                 .as_object_mut()
-                .expect("selected object")
+                .unwrap()
                 .insert(group, json!(member));
         });
     }
@@ -246,10 +260,12 @@ impl CacheFile {
     pub fn store_dns_entry(&self, key: &str, expire_unix: u64, message_hex: &str) {
         let (key, message_hex) = (key.to_string(), message_hex.to_string());
         self.mutate(|ns| {
-            ns.entry("dns")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .expect("dns object")
+            let dns = ns.entry("dns").or_insert_with(|| json!({}));
+            if !dns.is_object() {
+                *dns = json!({});
+            }
+            dns.as_object_mut()
+                .unwrap()
                 .insert(key, json!({"expire": expire_unix, "message": message_hex}));
         });
     }

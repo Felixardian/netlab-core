@@ -210,14 +210,42 @@ impl Engine {
         self: &Arc<Self>,
         group: &str,
     ) -> Result<HashMap<String, u16>, CoreError> {
-        let state = self
-            .urltest
+        if let Some(state) = self.urltest.get(group).cloned() {
+            *state.last_active.lock().unwrap() = Instant::now();
+            self.urltest_ensure_loop(group.to_string(), state.clone());
+            return self.urltest_run(group, &state).await;
+        }
+        // libbox URLTest(ctx, group): selector/loadbalance groups
+        // probe every member too (common/urltest CheckOutbounds);
+        // delays are stored for the group UI. Only a non-group
+        // outbound errors.
+        match self.kind_clone(group) {
+            Some(OutboundKind::Selector { .. } | OutboundKind::LoadBalance { .. }) => {}
+            Some(_) => return Err(msg(format!("{group} is not a group"))),
+            None => return Err(msg(format!("unknown outbound: {group}"))),
+        }
+        let members = self.group_members(group);
+        let results = self
+            .probe_members(&members, "https://www.gstatic.com/generate_204")
+            .await;
+        let delays: HashMap<String, u16> = results
+            .into_iter()
+            .filter_map(|(member, delay)| delay.map(|d| (member, d)))
+            .collect();
+        self.manual_delays
+            .lock()
+            .unwrap()
+            .insert(group.to_string(), delays.clone());
+        Ok(delays)
+    }
+
+    pub fn manual_delays(&self, group: &str) -> HashMap<String, u16> {
+        self.manual_delays
+            .lock()
+            .unwrap()
             .get(group)
-            .ok_or_else(|| msg(format!("{group} is not a urltest group")))?
-            .clone();
-        *state.last_active.lock().unwrap() = Instant::now();
-        self.urltest_ensure_loop(group.to_string(), state.clone());
-        self.urltest_run(group, &state).await
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn urltest_latencies(&self, group: &str) -> HashMap<String, u16> {

@@ -474,3 +474,29 @@ async fn loadbalance_consistent_and_sticky_pin_member() {
         }
     }
 }
+
+/// Manual URLTest on a selector group probes members instead of
+/// erroring "not a urltest group" (libbox URLTest), and delays
+/// surface in groups_info for the UI.
+#[tokio::test]
+async fn urltest_check_selector_group_probes_members() {
+    let json = r#"{
+      "inbounds": [{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+      "outbounds": [
+        {"type":"direct","tag":"direct"},
+        {"type":"block","tag":"block"},
+        {"type":"selector","tag":"sel","outbounds":["direct","block"],"default":"direct"}
+      ],
+      "route": {"final": "sel"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let delays = engine.urltest_check("sel").await.unwrap();
+    let groups = engine.groups_info();
+    let sel = groups.iter().find(|g| g.tag == "sel").unwrap();
+    assert_eq!(sel.delays, delays);
+    // Switching members after a probe must not panic/error.
+    engine.select("sel", "block").unwrap();
+    engine.select("sel", "direct").unwrap();
+    assert!(engine.urltest_check("direct").await.is_err());
+}

@@ -202,7 +202,7 @@ impl Engine {
             let delays = if group_type == "urltest" {
                 self.urltest_latencies(&outbound.tag)
             } else {
-                HashMap::new()
+                self.manual_delays(&outbound.tag)
             };
             out.push(GroupInfo {
                 tag: outbound.tag.clone(),

@@ -56,6 +56,9 @@ pub struct Engine {
     pub(crate) options: Options,
     pub(crate) geo_db: Mutex<geo::GeoDb>,
     pub(crate) selections: Mutex<HashMap<String, String>>,
+    /// Manual URLTest delays for selector/loadbalance groups
+    /// (libbox URLTest probes any group; history shown in UI).
+    pub(crate) manual_delays: Mutex<HashMap<String, HashMap<String, u16>>>,
     pub(crate) urltest: HashMap<String, Arc<urltest::UrlTestState>>,
     pub(crate) loadbalance: HashMap<String, Arc<urltest::LoadBalanceState>>,
     /// Existing connections per selector/urltest group, for
@@ -194,6 +197,17 @@ impl tokio::io::AsyncRead for InterruptStream {
         if self.handle.is_closed() {
             return std::task::Poll::Ready(Ok(())); // EOF
         }
+        // Register for interrupt wakeup; without this a switch
+        // never wakes a blocked read (notify_waiters with no
+        // registered waiter is lost).
+        {
+            let handle = self.handle.clone();
+            let notified = handle.notify.notified();
+            tokio::pin!(notified);
+            if std::future::Future::poll(notified.as_mut(), cx).is_ready() || handle.is_closed() {
+                return std::task::Poll::Ready(Ok(()));
+            }
+        }
         std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
@@ -309,6 +323,7 @@ impl Engine {
             )),
             options,
             selections: Mutex::new(HashMap::new()),
+            manual_delays: Mutex::new(HashMap::new()),
             urltest,
             loadbalance,
             group_connections: Mutex::new(HashMap::new()),
