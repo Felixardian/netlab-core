@@ -2829,23 +2829,33 @@ fn api_member_delay(engine: &Engine, group: &str, tag: &str) -> Option<u16> {
         .or_else(|| engine.loadbalance_latencies(group).get(tag).copied())
 }
 
-fn api_group_item(engine: &Engine, group: Option<&str>, tag: &str) -> Option<Vec<u8>> {
+fn api_group_item(engine: &Engine, delay: Option<u16>, tag: &str) -> Option<Vec<u8>> {
     use proto_wire as pw;
     let type_name = api_outbound_type(engine, tag)?;
     let mut item = Vec::new();
     pw::string(&mut item, 1, tag);
     pw::string(&mut item, 2, type_name);
     // urlTestTime (3) omitted: history timestamps are not kept.
-    let delay = match group {
-        Some(group) => api_member_delay(engine, group, tag),
-        None => api_all_outbound_tags(engine)
-            .iter()
-            .find_map(|group| api_member_delay(engine, group, tag)),
-    };
     if let Some(delay) = delay {
         pw::int32(&mut item, 4, delay as i32);
     }
     Some(item)
+}
+
+/// Delay per member tag across all groups (first group wins).
+fn api_all_delays(engine: &Engine) -> HashMap<String, u16> {
+    let mut delays = HashMap::new();
+    for group in api_all_outbound_tags(engine) {
+        for (tag, delay) in engine
+            .manual_delays(&group)
+            .into_iter()
+            .chain(engine.urltest_latencies(&group))
+            .chain(engine.loadbalance_latencies(&group))
+        {
+            delays.entry(tag).or_insert(delay);
+        }
+    }
+    delays
 }
 
 fn api_group_expand_map() -> &'static Mutex<HashMap<(usize, String), bool>> {
@@ -2896,7 +2906,9 @@ fn api_groups_message(engine: &Engine) -> Vec<u8> {
         let items: Vec<Vec<u8>> = engine
             .group_members(&tag)
             .iter()
-            .filter_map(|member| api_group_item(engine, Some(&tag), member))
+            .filter_map(|member| {
+                api_group_item(engine, api_member_delay(engine, &tag, member), member)
+            })
             .collect();
         if items.is_empty() {
             continue;
@@ -2928,14 +2940,17 @@ fn api_groups_message(engine: &Engine) -> Vec<u8> {
 fn api_outbounds_message(engine: &Engine) -> Vec<u8> {
     use proto_wire as pw;
     // daemon SubscribeOutbounds: outbounds then endpoints.
+    let delays = api_all_delays(engine);
     let mut out = Vec::new();
     for tag in api_all_outbound_tags(engine) {
-        if let Some(item) = api_group_item(engine, None, &tag) {
+        if let Some(item) = api_group_item(engine, delays.get(&tag).copied(), &tag) {
             pw::message(&mut out, 1, &item);
         }
     }
     for endpoint in &engine.options.endpoints {
-        if let Some(item) = api_group_item(engine, None, &endpoint.tag) {
+        if let Some(item) =
+            api_group_item(engine, delays.get(&endpoint.tag).copied(), &endpoint.tag)
+        {
             pw::message(&mut out, 1, &item);
         }
     }
@@ -3009,7 +3024,7 @@ struct ApiConnSnapshot {
     uplink: i64,
     downlink: i64,
     had_traffic: bool,
-    proto: Vec<u8>,
+    info: Arc<crate::services::ConnectionInfo>,
 }
 
 fn api_connection_event(
@@ -3142,6 +3157,7 @@ async fn api_stream_produce(
             // (daemon SubscribeLog); a clear/ring wrap shows up
             // as no overlap with what was sent -> reset again.
             let mut sent: Vec<(i32, String)> = Vec::new();
+            let mut first = true;
             loop {
                 let current: Vec<(i32, String)> = engine
                     .logger()
@@ -3155,7 +3171,7 @@ async fn api_stream_produce(
                     .unwrap_or(0);
                 let reset = overlap == 0 && !sent.is_empty() && current != sent;
                 let fresh = &current[overlap..];
-                if reset || !fresh.is_empty() || sent.is_empty() {
+                if reset || !fresh.is_empty() || first {
                     let mut out = Vec::new();
                     for (level, message) in fresh {
                         let mut entry = Vec::new();
@@ -3163,7 +3179,8 @@ async fn api_stream_produce(
                         pw::string(&mut entry, 2, message);
                         pw::message(&mut out, 1, &entry);
                     }
-                    pw::boolean(&mut out, 2, reset || sent.is_empty());
+                    pw::boolean(&mut out, 2, reset || first);
+                    first = false;
                     send!(out);
                     sent = current;
                 }
@@ -3253,7 +3270,7 @@ async fn api_stream_produce(
                             uplink: info.upload.load(Ordering::Relaxed) as i64,
                             downlink: info.download.load(Ordering::Relaxed) as i64,
                             had_traffic: false,
-                            proto,
+                            info: info.clone(),
                         },
                     );
                 }
@@ -3287,7 +3304,7 @@ async fn api_stream_produce(
                                     uplink: up,
                                     downlink: down,
                                     had_traffic: false,
-                                    proto,
+                                    info: info.clone(),
                                 },
                             );
                         }
@@ -3318,8 +3335,9 @@ async fn api_stream_produce(
                 for id in closed_ids {
                     let snapshot = snapshots.remove(&id).unwrap();
                     let closed_at = unix_now() as i64 * 1000;
-                    // Connection.closedAt (13) on the final copy.
-                    let mut proto = snapshot.proto;
+                    // Final copy with closing totals +
+                    // Connection.closedAt (13).
+                    let mut proto = api_connection_proto(&engine, &snapshot.info);
                     pw::int64(&mut proto, 13, closed_at);
                     events.push(api_connection_event(2, &id, Some(&proto), 0, 0, closed_at));
                 }
@@ -6334,7 +6352,12 @@ async fn relay_tracked_response(
     let content_encoding = proxy_header(&headers, "content-encoding")
         .unwrap_or_default()
         .to_string();
-    let decompress = track && !is_streaming && !content_encoding.is_empty();
+    let decompress = track
+        && !is_streaming
+        && matches!(
+            content_encoding.trim().to_ascii_lowercase().as_str(),
+            "gzip" | "x-gzip" | "deflate" | "br" | "zstd"
+        );
     // Client head: upstream headers minus hop-by-hop/framing.
     let mut head = format!("HTTP/1.1 {status} {}\r\n", status_text(status));
     for (name, value) in &headers {
