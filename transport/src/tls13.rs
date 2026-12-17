@@ -587,7 +587,9 @@ fn ext(out: &mut Vec<u8>, ext_type: u16, data: &[u8]) {
 }
 
 /// One GREASE seed set per ClientHello (uTLS/BoringSSL
-/// ssl_grease_* indexes): supported_groups and key_share MUST
+/// ssl_grease_* indexes; same model as meow-rs
+/// crates/meow-transport/src/reality_hello.rs GreaseValues,
+/// MIT, principle only): supported_groups and key_share MUST
 /// carry the same group value, otherwise strict servers reject
 /// the hello with illegal_parameter (RFC 8446 4.2.8: key_share
 /// groups must appear in supported_groups, GREASE included).

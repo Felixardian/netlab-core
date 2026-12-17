@@ -36,7 +36,8 @@ jobs:
       - name: Install musl cross toolchain
         run: |
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-            curl -sL https://musl.cc/aarch64-linux-musl-cross.tgz | tar xz -C /tmp
+            for i in 1 2 3; do curl -fL --retry 3 -o /tmp/musl-cross.tgz https://musl.cc/aarch64-linux-musl-cross.tgz && tar tzf /tmp/musl-cross.tgz >/dev/null && break || sleep 5; done
+            tar xzf /tmp/musl-cross.tgz -C /tmp
             echo "/tmp/aarch64-linux-musl-cross/bin" >> "$GITHUB_PATH"
           else
             sudo apt-get update && sudo apt-get install -y musl-tools
