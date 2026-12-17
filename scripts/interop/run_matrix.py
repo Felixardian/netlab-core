@@ -400,7 +400,8 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
             "log": {"level": "info"},
             "inbounds": [{"type": "mixed", "tag": "mixed-in",
                           "listen": "127.0.0.1",
-                          "listen_port": client_port}],
+                          "listen_port": client_port,
+                          "udp_timeout": "2s"}],
             "endpoints": [{
                 "type": "wireguard", "tag": "proxy",
                 "mtu": 1280,
@@ -437,7 +438,8 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
     client = {
         "log": {"level": "info"},
         "inbounds": [{"type": "mixed", "tag": "mixed-in",
-                      "listen": "127.0.0.1", "listen_port": client_port}],
+                      "listen": "127.0.0.1", "listen_port": client_port,
+                      "udp_timeout": "2s"}],
         "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
         "route": {"final": "proxy"},
     }
