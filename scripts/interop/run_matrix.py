@@ -433,6 +433,28 @@ def socks5_roundtrip(client_port, echo_port, payload, timeout,
         return received
 
 
+def check_connections_drained(clash_port, timeout=6.0):
+    """Poll clash_api /connections until empty; return a
+    description of leaked connections or None."""
+    import urllib.request
+    deadline = time.time() + timeout
+    last = "no response"
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{clash_port}/connections",
+                    timeout=2) as resp:
+                data = json.loads(resp.read())
+            conns = data.get("connections") or []
+            if not conns:
+                return None
+            last = f"{len(conns)} connection(s) still open"
+        except Exception as error:  # noqa: BLE001
+            last = f"clash_api unreachable: {error}"
+        time.sleep(0.3)
+    return last
+
+
 def run_case(proto, direction, rust_bin, official_bin, out_dir, echo, timeout):
     if (proto, direction) in SKIP_DIRECTIONS:
         return "skip", SKIP_DIRECTIONS[(proto, direction)]
@@ -447,6 +469,12 @@ def run_case(proto, direction, rust_bin, official_bin, out_dir, echo, timeout):
     server_port, client_port = free_port(), free_port()
     server_cfg, client_cfg, udp = build_pair_configs(
         proto, server_port, client_port, cert, key)
+    # goleak equivalent: clash_api /connections must drain to
+    # empty after the roundtrips close (connection/task leak
+    # check; official test/ uses goleak on goroutines).
+    clash_port = free_port()
+    client_cfg["experimental"] = {
+        "clash_api": {"external_controller": f"127.0.0.1:{clash_port}"}}
     (case_dir / "server.json").write_text(json.dumps(server_cfg, indent=2))
     (case_dir / "client.json").write_text(json.dumps(client_cfg, indent=2))
     if direction == "rust_to_go":
@@ -482,6 +510,9 @@ def run_case(proto, direction, rust_bin, official_bin, out_dir, echo, timeout):
                                echo_host)
         if hashlib.sha256(got).digest() != hashlib.sha256(payload).digest():
             return "fail", "256KiB payload sha256 mismatch"
+        leak = check_connections_drained(clash_port)
+        if leak:
+            return "fail", f"connection leak: {leak}"
         return "pass", ""
     except Exception as error:  # noqa: BLE001 - reported in summary
         return "fail", f"{type(error).__name__}: {error}"

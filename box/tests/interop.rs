@@ -381,3 +381,123 @@ async fn interop_hysteria2_outbound_official() {
     .await;
     test_suite(proxy, tcp, udp).await;
 }
+
+const IMAGE_XRAY: &str = "teddysun/xray:latest";
+const IMAGE_HYSTERIA: &str = "tobyxdd/hysteria:latest";
+
+fn peer_server(
+    name: &str,
+    image: &str,
+    config_name: &str,
+    config: &str,
+    dir: &std::path::Path,
+    args: &[&str],
+) -> DockerGuard {
+    std::fs::write(dir.join(config_name), config).unwrap();
+    let mut run_args: Vec<String> = vec![
+        "-v".into(),
+        format!("{}:/etc/peer", dir.display()),
+        image.into(),
+    ];
+    run_args.extend(args.iter().map(|a| a.to_string()));
+    DockerGuard::run(name, &run_args)
+}
+
+#[tokio::test]
+#[ignore]
+async fn interop_trojan_outbound_xray() {
+    gate();
+    let tcp = tcp_echo();
+    let udp = udp_echo();
+    let dir = temp_dir("xray-trojan");
+    let _ = make_cert(&dir);
+    let port = free_port();
+    let config = format!(
+        r#"{{"log":{{"loglevel":"warning"}},
+            "inbounds":[{{"port":{port},"listen":"127.0.0.1","protocol":"trojan",
+              "settings":{{"clients":[{{"password":"{PASSWORD}"}}]}},
+              "streamSettings":{{"network":"tcp","security":"tls",
+                "tlsSettings":{{"certificates":[{{"certificateFile":"/etc/peer/cert.pem","keyFile":"/etc/peer/key.pem"}}]}}}}}}],
+            "outbounds":[{{"protocol":"freedom"}}]}}"#
+    );
+    let _docker = peer_server(
+        "interop-xray-trojan",
+        IMAGE_XRAY,
+        "config.json",
+        &config,
+        &dir,
+        &["xray", "run", "-c", "/etc/peer/config.json"],
+    );
+    wait_tcp(port);
+    let proxy = rust_client(&format!(
+        r#"{{"type":"trojan","tag":"proxy","server":"127.0.0.1","server_port":{port},"password":"{PASSWORD}","tls":{{"enabled":true,"server_name":"local.test","insecure":true}}}}"#
+    ))
+    .await;
+    test_suite(proxy, tcp, udp).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn interop_vless_reality_outbound_xray() {
+    gate();
+    let tcp = tcp_echo();
+    let udp = udp_echo();
+    let dir = temp_dir("xray-reality");
+    let port = free_port();
+    // Reality dest google.com:443 (official test topology);
+    // requires outbound network in CI.
+    let config = format!(
+        r#"{{"log":{{"loglevel":"warning"}},
+            "inbounds":[{{"port":{port},"listen":"127.0.0.1","protocol":"vless",
+              "settings":{{"clients":[{{"id":"{UUID}","flow":"xtls-rprx-vision"}}],"decryption":"none"}},
+              "streamSettings":{{"network":"tcp","security":"reality",
+                "realitySettings":{{"dest":"google.com:443","serverNames":["google.com"],
+                  "privateKey":"uKKhI5gnCXes64sf4iTwcGz4w-Au_i2gZgKZ3OBl0kM",
+                  "shortIds":["0123456789abcdef"]}}}}}}],
+            "outbounds":[{{"protocol":"freedom"}}]}}"#
+    );
+    let _docker = peer_server(
+        "interop-xray-reality",
+        IMAGE_XRAY,
+        "config.json",
+        &config,
+        &dir,
+        &["xray", "run", "-c", "/etc/peer/config.json"],
+    );
+    wait_tcp(port);
+    let proxy = rust_client(&format!(
+        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{port},"uuid":"{UUID}","flow":"xtls-rprx-vision","tls":{{"enabled":true,"server_name":"google.com","utls":{{"enabled":true,"fingerprint":"chrome"}},"reality":{{"enabled":true,"public_key":"uiDsDkIZKQSCxtHZIAr3hVPhWmmKvtUkVUM_N7ns20E","short_id":"0123456789abcdef"}}}}}}"#
+    ))
+    .await;
+    test_suite(proxy, tcp, udp).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn interop_hysteria2_outbound_hysteria_official() {
+    gate();
+    let tcp = tcp_echo();
+    let udp = udp_echo();
+    let dir = temp_dir("hysteria-official");
+    let _ = make_cert(&dir);
+    let port = free_port();
+    let config = format!(
+        "listen: 127.0.0.1:{port}\n\
+         tls:\n  cert: /etc/peer/cert.pem\n  key: /etc/peer/key.pem\n\
+         auth:\n  type: password\n  password: {PASSWORD}\n"
+    );
+    let _docker = peer_server(
+        "interop-hysteria-official",
+        IMAGE_HYSTERIA,
+        "config.yaml",
+        &config,
+        &dir,
+        &["server", "-c", "/etc/peer/config.yaml"],
+    );
+    std::thread::sleep(Duration::from_millis(800));
+    let proxy = rust_client(&format!(
+        r#"{{"type":"hysteria2","tag":"proxy","server":"127.0.0.1","server_port":{port},"password":"{PASSWORD}","tls":{{"enabled":true,"server_name":"local.test","insecure":true,"alpn":["h3"]}}}}"#
+    ))
+    .await;
+    test_suite(proxy, tcp, udp).await;
+}

@@ -107,25 +107,31 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /home/runner/work/sing-box-rust/sing-box-rust/docker-images
-          key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-ssserver-rust-latest-v1
+          key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-peers-v2
       - name: Load peer images
         if: steps.peer-images-cache.outputs.cache-hit == 'true'
         run: |
           docker load -i docker-images/sing-box.tar
           docker load -i docker-images/ssserver-rust.tar
+          docker load -i docker-images/xray.tar
+          docker load -i docker-images/hysteria.tar
       - name: Pull peer images
         if: steps.peer-images-cache.outputs.cache-hit != 'true'
         run: |
           docker pull "ghcr.io/sagernet/sing-box:v${OFFICIAL_SINGBOX_VERSION}"
           docker pull ghcr.io/shadowsocks/ssserver-rust:latest
+          docker pull teddysun/xray:latest
+          docker pull tobyxdd/hysteria:latest
           mkdir -p docker-images
           docker save "ghcr.io/sagernet/sing-box:v${OFFICIAL_SINGBOX_VERSION}" -o docker-images/sing-box.tar
           docker save ghcr.io/shadowsocks/ssserver-rust:latest -o docker-images/ssserver-rust.tar
+          docker save teddysun/xray:latest -o docker-images/xray.tar
+          docker save tobyxdd/hysteria:latest -o docker-images/hysteria.tar
       - name: Save peer images cache
         if: steps.peer-images-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: /home/runner/work/sing-box-rust/sing-box-rust/docker-images
-          key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-ssserver-rust-latest-v1
+          key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-peers-v2
       - name: Run docker peer interop tests
         run: cargo test -p sing-box-box --test interop -j2 -- --ignored --nocapture --test-threads=1
