@@ -557,16 +557,16 @@ async fn route_options_override_address() {
 async fn unimplemented_inbounds_listed_at_startup() {
     let options = option::parse(
         r#"{"inbounds":[
-              {"type":"redirect","tag":"redir","listen_port":0},
-              {"type":"tproxy","tag":"tproxy","listen_port":0},
+              {"type":"cloudflared","tag":"cf","token":"x"},
+              {"type":"tailcat","tag":"tailcat"},
               {"type":"ebpf","tag":"ebpf","listen_port":0}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#,
     )
     .unwrap();
     let engine = Engine::new(options);
     let err = engine.start_inbounds().await.unwrap_err().to_string();
-    assert!(err.contains("redir"), "{err}");
-    assert!(err.contains("tproxy"), "{err}");
+    assert!(err.contains("cf"), "{err}");
+    assert!(err.contains("tailcat"), "{err}");
     assert!(err.contains("ebpf"), "{err}");
 }
 

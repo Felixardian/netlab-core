@@ -451,7 +451,7 @@ async fn interop_vless_reality_outbound_xray() {
             "inbounds":[{{"port":{port},"listen":"127.0.0.1","protocol":"vless",
               "settings":{{"clients":[{{"id":"{UUID}","flow":"xtls-rprx-vision"}}],"decryption":"none"}},
               "streamSettings":{{"network":"tcp","security":"reality",
-                "realitySettings":{{"show":true,"dest":"google.com:443","serverNames":["google.com"],
+                "realitySettings":{{"show":true,"dest":"google.com:443","serverNames":["google.com"],"minClientVer":"0.0.0","maxTimeDiff":0,
                   "privateKey":"uKKhI5gnCXes64sf4iTwcGz4w-Au_i2gZgKZ3OBl0kM",
                   "shortIds":["0123456789abcdef"]}}}}}}],
             "outbounds":[{{"protocol":"freedom","settings":{{"finalRules":[{{"action":"allow"}}]}}}}]}}"#
