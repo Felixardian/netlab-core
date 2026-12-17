@@ -149,6 +149,12 @@ impl CacheFile {
     }
 
     fn save(&self, root: &Value) -> Result<(), CoreError> {
+        if let Some(parent) = std::path::Path::new(&self.path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
+            }
+        }
         let tmp = format!("{}.tmp", self.path);
         let text = serde_json::to_string(root).map_err(|e| msg(e.to_string()))?;
         std::fs::write(&tmp, text)
@@ -661,6 +667,12 @@ impl Engine {
                     "download {kind} database: HTTP {}",
                     response.status
                 )));
+            }
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| msg(format!("create {kind} database directory: {e}")))?;
+                }
             }
             std::fs::write(path, &response.body)
                 .map_err(|e| msg(format!("write {kind} database: {e}")))?;

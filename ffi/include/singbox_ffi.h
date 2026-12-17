@@ -322,6 +322,9 @@ int32_t sbffi_service_set_mitm_ca(SbService *service, const char *cert_pem,
 int32_t sbffi_service_set_processing_directory(SbService *service,
                                                const char *directory,
                                                char **err_out);
+int32_t sbffi_service_set_working_directory(SbService *service,
+                                            const char *directory,
+                                            char **err_out);
 int32_t sbffi_processing_status(SbService *service, char **out_json,
                                 char **err_out);
 int32_t sbffi_modules(const char *config, char **out_json, char **err_out);

@@ -637,7 +637,9 @@ impl Engine {
             cached.push_str(body);
             if let Some(parent) = std::path::Path::new(cache_path).parent() {
                 if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        msg(format!("create outbound provider cache directory: {e}"))
+                    })?;
                 }
             }
             std::fs::write(cache_path, cached)

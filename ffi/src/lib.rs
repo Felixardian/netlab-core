@@ -298,6 +298,7 @@ struct ServiceInner {
     mitm_cert_pem: Option<String>,
     mitm_key_pem: Option<String>,
     processing_directory: Option<String>,
+    working_directory: Option<String>,
 }
 
 /// Opaque service handle (libbox `CommandServer`).
@@ -669,6 +670,16 @@ impl ServiceInner {
     fn start(&mut self) -> Result<(), String> {
         if self.started_at.is_some() {
             return Err("service is already started".to_string());
+        }
+        // libbox SetupOptions.WorkingPath (filemanager.BasePath):
+        // relative cache paths (./source/*.json provider/rule-set
+        // caches, cache.db) resolve under it. Android process cwd
+        // is "/", so without this every relative cache save fails.
+        if let Some(directory) = &self.working_directory {
+            std::fs::create_dir_all(directory)
+                .map_err(|e| format!("create working directory {directory}: {e}"))?;
+            std::env::set_current_dir(directory)
+                .map_err(|e| format!("set working directory {directory}: {e}"))?;
         }
         let engine = self.ensure_engine()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1282,6 +1293,7 @@ pub unsafe extern "C" fn sbffi_service_create(
                 mitm_cert_pem: None,
                 mitm_key_pem: None,
                 processing_directory: None,
+                working_directory: None,
             }),
         }));
         SBFFI_OK
@@ -2238,6 +2250,28 @@ pub unsafe extern "C" fn sbffi_service_set_processing_directory(
                     .map_err(|e| e.to_string())?;
             }
             inner.processing_directory = Some(directory);
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// libbox SetupOptions.WorkingPath. Call before start.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_set_working_directory(
+    service: *mut SbService,
+    directory: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let directory = match cstr_to_string(directory) {
+        Ok(value) => value,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            inner.working_directory = Some(directory);
             Ok(None)
         },
         std::ptr::null_mut(),

@@ -953,6 +953,10 @@ jni_string_arg!(
     sbffi_service_set_processing_directory
 );
 jni_string_arg!(
+    Java_com_sbr_box_core_SingBoxNative_nativeSetWorkingDirectory,
+    sbffi_service_set_working_directory
+);
+jni_string_arg!(
     Java_com_sbr_box_core_SingBoxNative_nativeNotifyScriptEvent,
     sbffi_notify_script_event
 );
