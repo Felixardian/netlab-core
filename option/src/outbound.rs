@@ -262,7 +262,8 @@ pub enum OutboundKind {
     },
     /// option/tor.go TorOutboundOptions. Official spawns an
     /// embedded/external tor process (protocol/tor/outbound.go,
-    /// cretz/bine); modeled here, dialing errors explicitly.
+    /// cretz/bine); here embedded Arti (engine/src/tor.rs),
+    /// external-process fields error explicitly at dial.
     Tor {
         executable_path: String,
         extra_args: Vec<String>,

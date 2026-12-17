@@ -1023,7 +1023,10 @@ async fn naive_quic_h3_real_quic() {
 #[tokio::test]
 async fn tor_bridge_dial_errors_and_ssr_rejected() {
     for outbound in [
-        r#"{"type":"tor","tag":"proxy"}"#.to_string(),
+        // executable_path is an explicit Arti-mapping error;
+        // a bare tor outbound would bootstrap Arti (network),
+        // which tests must not do.
+        r#"{"type":"tor","tag":"proxy","executable_path":"/usr/bin/tor"}"#.to_string(),
         r#"{"type":"bridge","tag":"proxy","interface":"eth0"}"#.to_string(),
     ] {
         let (engine, _) = run_config(outbound).await;

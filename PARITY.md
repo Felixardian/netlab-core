@@ -26,8 +26,16 @@ Platform/decision items (not counted as gaps to close by
 field work): bridge/redirect/tproxy/cloudflared/tailcat,
 hysteria-v1/snell servers, dns dhcp/mdns — explicit
 errors. ebpf: not doing (user decision, SBR extension,
-explicit error). tor: Arti integration planned.
-tailscale: tailscale-rs evaluation pending user decision.
+explicit error). tor: embedded Arti backend (arti-client 0.49, rustls +
+static-sqlite); executable_path/extra_args/detour/
+domain_resolver and torrc keys other than DataDirectory are
+explicit errors; UDP unsupported as official. Real Tor
+network bootstrap not verified in CI (no network egress to
+relays assumed); Android aarch64 via android-check.
+tailscale: tailscale-rs evaluated parent-side (Android
+unsupported upstream, exit_node/subnet/accept_routes
+missing, unaudited) — not integrated, awaiting user
+decision on experimental subset vs wait.
 
 ## dialer
 

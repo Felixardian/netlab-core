@@ -31,6 +31,7 @@ pub mod ruleset;
 pub mod service_runtime;
 pub mod services;
 pub mod srs;
+pub mod tor;
 pub mod udp;
 pub mod ui_nodes;
 pub mod ui_runtime;
@@ -67,6 +68,8 @@ pub struct Engine {
         Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessEncryption>>>>,
     ssh_clients: Mutex<HashMap<String, Arc<ssh::SshClient>>>,
     snell_clients: Mutex<HashMap<String, Arc<snell::SnellClient>>>,
+    tor_clients:
+        tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<tor::TorClient>>>>>,
     naive_clients: Mutex<HashMap<String, Arc<naive::NaiveClient>>>,
     http_clients: Mutex<HashMap<String, Arc<protocol::HttpClient>>>,
     pub(crate) quic_clients: Mutex<HashMap<String, Arc<quic::QuicCache>>>,
@@ -313,6 +316,7 @@ impl Engine {
             vless_encryption: Mutex::new(HashMap::new()),
             ssh_clients: Mutex::new(HashMap::new()),
             snell_clients: Mutex::new(HashMap::new()),
+            tor_clients: tokio::sync::Mutex::new(HashMap::new()),
             naive_clients: Mutex::new(HashMap::new()),
             http_clients: Mutex::new(HashMap::new()),
             quic_clients: Mutex::new(HashMap::new()),
@@ -1567,15 +1571,35 @@ impl Engine {
                 .await
             }
             Some(OutboundKind::Tor {
-                executable_path, ..
-            }) => Err(msg(format!(
-                "tor outbound: embedded tor process unimplemented (official protocol/tor spawns {} via cretz/bine and dials its local socks5; run tor externally and use a socks outbound to it)",
-                if executable_path.is_empty() {
-                    "the embedded tor binary"
-                } else {
-                    &executable_path
-                }
-            ))),
+                executable_path,
+                extra_args,
+                data_directory,
+                torrc,
+                detour,
+                domain_resolver,
+            }) => {
+                let params = tor::TorParams {
+                    executable_path: executable_path.clone(),
+                    extra_args: extra_args.clone(),
+                    data_directory: data_directory.clone(),
+                    torrc: torrc.clone(),
+                    detour: detour.clone(),
+                    domain_resolver: domain_resolver.is_some(),
+                };
+                let data_directory = tor::validate(&params)?;
+                let cell = {
+                    let mut clients = self.tor_clients.lock().await;
+                    clients
+                        .entry(tag.to_string())
+                        .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                        .clone()
+                };
+                let client = cell
+                    .get_or_try_init(|| tor::bootstrap(&data_directory))
+                    .await?
+                    .clone();
+                tor::dial(&client, target).await
+            }
             Some(OutboundKind::Bridge { .. }) => Err(msg(
                 "only L3 traffic is supported by bridge (protocol/bridge/outbound.go; platform backend unimplemented)",
             )),

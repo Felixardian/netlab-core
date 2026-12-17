@@ -42,3 +42,5 @@ jaq-std = { workspace = true }
 jaq-json = { workspace = true }
 jiff = { workspace = true }
 x509-parser = { workspace = true }
+arti-client = { workspace = true }
+tor-rtcompat = { workspace = true }
