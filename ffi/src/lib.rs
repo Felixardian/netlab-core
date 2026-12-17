@@ -1328,23 +1328,28 @@ pub unsafe extern "C" fn sbffi_service_reload(
     config: *const c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
-    let config = match cstr_to_string(config) {
-        Ok(config) => config,
-        Err(message) => return fail(err_out, SBFFI_INVALID, message),
-    };
-    if let Err(error) = option::parse(&config) {
-        return fail(err_out, SBFFI_ERROR, error.to_string());
-    }
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            inner.stop();
-            inner.config = config;
-            inner.start().map(|_| None)
-        },
-        std::ptr::null_mut(),
-    )
+    // Whole body inside guard: config conversion and parse used
+    // to run outside it, so a panic there would unwind across
+    // the C boundary.
+    guard(err_out, move || {
+        let config = match cstr_to_string(config) {
+            Ok(config) => config,
+            Err(message) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        if let Err(error) = option::parse(&config) {
+            return fail(err_out, SBFFI_ERROR, error.to_string());
+        }
+        with_service(
+            service,
+            err_out,
+            |inner| {
+                inner.stop();
+                inner.config = config;
+                inner.start().map(|_| None)
+            },
+            std::ptr::null_mut(),
+        )
+    })
 }
 
 /// Destroy the service (stops it first). NULL is a no-op.

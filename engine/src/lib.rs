@@ -2962,7 +2962,12 @@ impl Engine {
                     let detour_udp = detour.clone();
                     let resolver_udp = domain_resolver.clone();
                     let inbound_udp = inbound.to_string();
-                    let udp_connect: snell::UdpConnectFn = Box::new(move || {
+                    let udp_connect: snell::UdpConnectFn = Arc::new(move || {
+                        let engine = engine.clone();
+                        let server_udp = server_udp.clone();
+                        let detour_udp = detour_udp.clone();
+                        let resolver_udp = resolver_udp.clone();
+                        let inbound_udp = inbound_udp.clone();
                         Box::pin(async move {
                             engine
                                 .datagram_transport(
@@ -2980,7 +2985,14 @@ impl Engine {
                     let client_tcp = client.clone();
                     let inbound_tcp = inbound.to_string();
                     let dst_tcp = dst.clone();
-                    let tcp_connect: snell::TcpConnectFn = Box::new(move || {
+                    let tcp_connect: snell::TcpConnectFn = Arc::new(move || {
+                        let engine = engine.clone();
+                        let client_tcp = client_tcp.clone();
+                        let inbound_tcp = inbound_tcp.clone();
+                        let dst_tcp = dst_tcp.clone();
+                        let server = server.clone();
+                        let detour = detour.clone();
+                        let domain_resolver = domain_resolver.clone();
                         Box::pin(async move {
                             let target = Target {
                                 host: dst_tcp.host.clone(),

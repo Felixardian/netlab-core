@@ -1125,11 +1125,14 @@ pub fn quic_proxy_init_frame(
 /// Lazy QUIC-proxy packet conn (SBR outbound.go
 /// quicProxyLazyPacketConn): first packet decides QUIC-proxy
 /// (UDP to server) vs UDP-over-TCP.
-pub type UdpConnectFn = Box<
-    dyn FnOnce() -> BoxFuture<'static, Result<adapter::DatagramTransport, CoreError>> + Send + Sync,
+/// Connect closures are `Fn`, not `FnOnce`: a failed first
+/// connect must be retryable on the next packet instead of
+/// leaving a taken `Option` that panics on retry.
+pub type UdpConnectFn = Arc<
+    dyn Fn() -> BoxFuture<'static, Result<adapter::DatagramTransport, CoreError>> + Send + Sync,
 >;
-pub type TcpConnectFn = Box<
-    dyn FnOnce() -> BoxFuture<'static, Result<Arc<dyn adapter::PacketConnection>, CoreError>>
+pub type TcpConnectFn = Arc<
+    dyn Fn() -> BoxFuture<'static, Result<Arc<dyn adapter::PacketConnection>, CoreError>>
         + Send
         + Sync,
 >;
@@ -1139,9 +1142,9 @@ pub struct SnellQuicProxyPacket {
     destination: UdpAddr,
     params: SnellParams,
     /// Opens UDP datagram transport to the snell server.
-    udp_connect: std::sync::Mutex<Option<UdpConnectFn>>,
+    udp_connect: UdpConnectFn,
     /// Opens UDP-over-TCP packet conn (fallback).
-    tcp_connect: std::sync::Mutex<Option<TcpConnectFn>>,
+    tcp_connect: TcpConnectFn,
 }
 
 impl SnellQuicProxyPacket {
@@ -1156,8 +1159,8 @@ impl SnellQuicProxyPacket {
             inner: tokio::sync::Mutex::new(None),
             destination,
             params,
-            udp_connect: std::sync::Mutex::new(Some(udp_connect)),
-            tcp_connect: std::sync::Mutex::new(Some(tcp_connect)),
+            udp_connect,
+            tcp_connect,
         }
     }
 
@@ -1169,9 +1172,10 @@ impl SnellQuicProxyPacket {
         if let Some(conn) = guard.as_ref() {
             return Ok(conn.clone());
         }
+        // On connect error `inner` stays None and the next
+        // packet retries; never panic on a taken closure.
         let conn: Arc<dyn adapter::PacketConnection> = if is_quic_initial(first_payload) {
-            let connect = self.udp_connect.lock().unwrap().take().unwrap();
-            let transport = connect().await?;
+            let transport = (self.udp_connect)().await?;
             Arc::new(QuicProxyConn {
                 transport,
                 destination: self.destination.clone(),
@@ -1180,8 +1184,7 @@ impl SnellQuicProxyPacket {
                 initial_sent: std::sync::atomic::AtomicBool::new(false),
             })
         } else {
-            let connect = self.tcp_connect.lock().unwrap().take().unwrap();
-            connect().await?
+            (self.tcp_connect)().await?
         };
         *guard = Some(conn.clone());
         Ok(conn)
@@ -1265,5 +1268,71 @@ mod send_assert {
         assert_send_sync::<super::SnellClient>();
         assert_send_sync::<super::SnellQuicProxyPacket>();
         assert_send_sync::<super::SnellPacket>();
+    }
+}
+
+#[cfg(test)]
+mod ensure_retry_tests {
+    use super::*;
+    use adapter::PacketConnection;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct EchoConn;
+    impl PacketConnection for EchoConn {
+        fn send_to<'a>(
+            &'a self,
+            _payload: &'a [u8],
+            _dst: &'a UdpAddr,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recv_from<'a>(&'a self) -> BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+            Box::pin(async { Err(msg("no data")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_retries_after_connect_failure() {
+        // Regression: FnOnce closures were take()n on first
+        // connect; a failure left None and the retry panicked
+        // on unwrap instead of returning/retrying the error.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_tcp = attempts.clone();
+        let tcp_connect: TcpConnectFn = Arc::new(move || {
+            let attempt = attempts_tcp.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if attempt == 0 {
+                    Err(msg("connect refused"))
+                } else {
+                    Ok(Arc::new(EchoConn) as Arc<dyn PacketConnection>)
+                }
+            })
+        });
+        let udp_connect: UdpConnectFn = Arc::new(|| Box::pin(async { Err(msg("unused")) }));
+        let packet = SnellQuicProxyPacket::new(
+            SnellParams {
+                version: 5,
+                psk: "psk".into(),
+                userkey: String::new(),
+                reuse: false,
+                obfs_mode: String::new(),
+                obfs_host: String::new(),
+                mode: String::new(),
+                quic_proxy_mode: true,
+                server_port: 443,
+            },
+            UdpAddr::new("127.0.0.1", 53),
+            udp_connect,
+            tcp_connect,
+        );
+        let dst = UdpAddr::new("127.0.0.1", 53);
+        // Non-QUIC payload takes the UDP-over-TCP path.
+        let first = packet.send_to(b"hello", &dst).await;
+        assert!(first.is_err(), "first connect must error, not panic");
+        packet
+            .send_to(b"hello", &dst)
+            .await
+            .expect("retry after failure must succeed");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }

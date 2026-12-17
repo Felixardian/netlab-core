@@ -588,6 +588,25 @@ fn throw(env: &mut JNIEnv, message: &str) {
     let _ = env.throw_new("java/lang/IllegalStateException", message);
 }
 
+/// Panic guard for every JNI entry point: a panic must never
+/// unwind across the JNI boundary (that aborts the process).
+/// On panic, throw IllegalStateException and return `default`.
+/// `env_raw` is `JNIEnv::get_raw` captured before the body moves
+/// the env; the same thread's env pointer stays valid for the
+/// duration of the native call.
+fn jni_guard<R>(env_raw: usize, default: R, body: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(value) => value,
+        Err(_) => {
+            // SAFETY: env_raw came from this call's JNIEnv.
+            if let Ok(mut env) = unsafe { JNIEnv::from_raw(env_raw as *mut ::jni::sys::JNIEnv) } {
+                throw(&mut env, "internal panic in sing-box jni");
+            }
+            default
+        }
+    }
+}
+
 fn java_string(env: &mut JNIEnv, value: &JString) -> Option<String> {
     env.get_string(value).ok().map(|text| text.into())
 }
@@ -656,6 +675,13 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeVersion(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeVersion_impl(env, _class)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeVersion_impl(env: JNIEnv, _class: JClass) -> jstring {
     env.new_string(cstr(sbffi_version()))
         .map(|value| value.into_raw())
         .unwrap_or(std::ptr::null_mut())
@@ -663,6 +689,17 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeVersion(
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeCheckConfig(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+) {
+    jni_guard(env.get_raw() as usize, (), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeCheckConfig_impl(env, _class, config)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeCheckConfig_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -678,6 +715,18 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeCheckConfig(
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeCreate(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    callbacks: JObject,
+) -> jlong {
+    jni_guard(env.get_raw() as usize, 0, move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeCreate_impl(env, _class, config, callbacks)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeCreate_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -755,8 +804,10 @@ macro_rules! jni_void {
     ($name:ident, $call:expr) => {
         #[no_mangle]
         pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, handle: jlong) {
-            let call: unsafe extern "C" fn(*mut SbService, *mut *mut c_char) -> i32 = $call;
-            call_void(&mut env, |err| unsafe { call(service(handle), err) });
+            jni_guard(env.get_raw() as usize, (), move || {
+                let call: unsafe extern "C" fn(*mut SbService, *mut *mut c_char) -> i32 = $call;
+                call_void(&mut env, |err| unsafe { call(service(handle), err) });
+            })
         }
     };
 }
@@ -786,13 +837,15 @@ macro_rules! jni_json {
     ($name:ident, $call:expr) => {
         #[no_mangle]
         pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, handle: jlong) -> jstring {
-            let call: unsafe extern "C" fn(
-                *mut SbService,
-                *mut *mut c_char,
-                *mut *mut c_char,
-            ) -> i32 = $call;
-            call_json(&mut env, |out, err| unsafe {
-                call(service(handle), out, err)
+            jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+                let call: unsafe extern "C" fn(
+                    *mut SbService,
+                    *mut *mut c_char,
+                    *mut *mut c_char,
+                ) -> i32 = $call;
+                call_json(&mut env, |out, err| unsafe {
+                    call(service(handle), out, err)
+                })
             })
         }
     };
@@ -835,15 +888,20 @@ macro_rules! jni_string_arg {
     ($name:ident, $call:expr) => {
         #[no_mangle]
         pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, handle: jlong, arg: JString) {
-            let Some(arg) = java_string(&mut env, &arg) else {
-                throw(&mut env, "null argument");
-                return;
-            };
-            let call: unsafe extern "C" fn(*mut SbService, *const c_char, *mut *mut c_char) -> i32 =
-                $call;
-            call_void(&mut env, |err| {
-                with_cstring(&arg, |arg| unsafe { call(service(handle), arg, err) })
-            });
+            jni_guard(env.get_raw() as usize, (), move || {
+                let Some(arg) = java_string(&mut env, &arg) else {
+                    throw(&mut env, "null argument");
+                    return;
+                };
+                let call: unsafe extern "C" fn(
+                    *mut SbService,
+                    *const c_char,
+                    *mut *mut c_char,
+                ) -> i32 = $call;
+                call_void(&mut env, |err| {
+                    with_cstring(&arg, |arg| unsafe { call(service(handle), arg, err) })
+                });
+            })
         }
     };
 }
@@ -883,6 +941,17 @@ jni_string_arg!(
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeDestroy(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    jni_guard(env.get_raw() as usize, (), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeDestroy_impl(env, _class, handle)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeDestroy_impl(
     _env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -897,6 +966,21 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeDestroy(
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeSelectOutbound(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    group: JString,
+    member: JString,
+) {
+    jni_guard(env.get_raw() as usize, (), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeSelectOutbound_impl(
+            env, _class, handle, group, member,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeSelectOutbound_impl(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -921,6 +1005,18 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeSelectOutbound(
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUrlTest(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    group: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUrlTest_impl(env, _class, handle, group)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUrlTest_impl(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -939,6 +1035,18 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUrlTest(
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeProviderHealthCheck(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    tag: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeProviderHealthCheck_impl(env, _class, handle, tag)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeProviderHealthCheck_impl(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -957,6 +1065,31 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeProviderHealthC
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUpdateDefaultInterface(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    name: JString,
+    index: jint,
+    interface_type: jint,
+    expensive: jboolean,
+    constrained: jboolean,
+) {
+    jni_guard(env.get_raw() as usize, (), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUpdateDefaultInterface_impl(
+            env,
+            _class,
+            handle,
+            name,
+            index,
+            interface_type,
+            expensive,
+            constrained,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUpdateDefaultInterface_impl(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -989,6 +1122,16 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUpdateDefaultIn
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDefaultConfig(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiDefaultConfig_impl(env, _class)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiDefaultConfig_impl(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
@@ -999,6 +1142,17 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDefaultConfig
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiParseNodes(
+    env: JNIEnv,
+    _class: JClass,
+    content: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiParseNodes_impl(env, _class, content)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiParseNodes_impl(
     mut env: JNIEnv,
     _class: JClass,
     content: JString,
@@ -1017,6 +1171,25 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiParseNodes(
 /// Returns JSON {"config","added","skipped"}.
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiAddConfigNodes(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    nodes: JString,
+    default_profile: jboolean,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiAddConfigNodes_impl(
+            env,
+            _class,
+            config,
+            nodes,
+            default_profile,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiAddConfigNodes_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1041,6 +1214,21 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiAddConfigNode
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiSetConfigNode(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    tag: JString,
+    node: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiSetConfigNode_impl(
+            env, _class, config, tag, node,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiSetConfigNode_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1068,6 +1256,25 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiSetConfigNode
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveConfigNodes(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    tags: JString,
+    default_profile: jboolean,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveConfigNodes_impl(
+            env,
+            _class,
+            config,
+            tags,
+            default_profile,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveConfigNodes_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1096,6 +1303,20 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveConfigN
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiPreserveConfigNodes(
+    env: JNIEnv,
+    _class: JClass,
+    previous: JString,
+    edited: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiPreserveConfigNodes_impl(
+            env, _class, previous, edited,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiPreserveConfigNodes_impl(
     mut env: JNIEnv,
     _class: JClass,
     previous: JString,
@@ -1120,6 +1341,27 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiPreserveConfi
 /// Returns JSON {"config","tags","added","skipped","warnings"}.
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiApplySubscriptionNodes(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    subscription: JString,
+    previous_tags: JString,
+    default_profile: jboolean,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiApplySubscriptionNodes_impl(
+            env,
+            _class,
+            config,
+            subscription,
+            previous_tags,
+            default_profile,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiApplySubscriptionNodes_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1155,6 +1397,20 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiApplySubscrip
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRetainSubscriptionNodes(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    tags: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiRetainSubscriptionNodes_impl(
+            env, _class, config, tags,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiRetainSubscriptionNodes_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1176,6 +1432,21 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRetainSubscri
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiApplyProviderSubscription(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    provider: JString,
+    groups: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiApplyProviderSubscription_impl(
+            env, _class, config, provider, groups,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiApplyProviderSubscription_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1203,6 +1474,20 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiApplyProvider
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveProviderSubscription(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    tag: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveProviderSubscription_impl(
+            env, _class, config, tag,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveProviderSubscription_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1224,6 +1509,17 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveProvide
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiListConfigProviders(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiListConfigProviders_impl(env, _class, config)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiListConfigProviders_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1247,6 +1543,25 @@ fn java_bytes(env: &mut JNIEnv, array: &::jni::objects::JByteArray) -> Option<Ve
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiSetLanProxyEnabled(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    enabled: jboolean,
+    initial_port: jint,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiSetLanProxyEnabled_impl(
+            env,
+            _class,
+            config,
+            enabled,
+            initial_port,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiSetLanProxyEnabled_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1266,6 +1581,23 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiSetLanProxyEn
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiReadLanProxyListeners(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    interface_addresses: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiReadLanProxyListeners_impl(
+            env,
+            _class,
+            config,
+            interface_addresses,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiReadLanProxyListeners_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1289,6 +1621,19 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiReadLanProxyL
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveRetiredCaptureOptions(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveRetiredCaptureOptions_impl(
+            env, _class, config,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveRetiredCaptureOptions_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1307,6 +1652,17 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveRetired
 /// Returns ProfileContent JSON.
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDecodeProfileContent(
+    env: JNIEnv,
+    _class: JClass,
+    data: ::jni::objects::JByteArray,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiDecodeProfileContent_impl(env, _class, data)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiDecodeProfileContent_impl(
     mut env: JNIEnv,
     _class: JClass,
     data: ::jni::objects::JByteArray,
@@ -1322,6 +1678,16 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDecodeProfile
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskCreate(
+    env: JNIEnv,
+    _class: JClass,
+) -> jlong {
+    jni_guard(env.get_raw() as usize, 0, move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskCreate_impl(env, _class)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskCreate_impl(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jlong {
@@ -1338,6 +1704,25 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskCreat
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskRegister(
+    env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+    name: JString,
+    http_version: jint,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskRegister_impl(
+            env,
+            _class,
+            task,
+            name,
+            http_version,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskRegister_impl(
     mut env: JNIEnv,
     _class: JClass,
     task: jlong,
@@ -1363,6 +1748,20 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskRegis
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskRegisterWireGuard(
+    env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+    name: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskRegisterWireGuard_impl(
+            env, _class, task, name,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskRegisterWireGuard_impl(
     mut env: JNIEnv,
     _class: JClass,
     task: jlong,
@@ -1381,6 +1780,17 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskRegis
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskClose(
+    env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+) {
+    jni_guard(env.get_raw() as usize, (), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskClose_impl(env, _class, task)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskClose_impl(
     _env: JNIEnv,
     _class: JClass,
     task: jlong,
@@ -1390,6 +1800,17 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskClose
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskDestroy(
+    env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+) {
+    jni_guard(env.get_raw() as usize, (), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskDestroy_impl(env, _class, task)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskDestroy_impl(
     _env: JNIEnv,
     _class: JClass,
     task: jlong,
@@ -1399,6 +1820,16 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiWarpTaskDestr
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskCreate(
+    env: JNIEnv,
+    _class: JClass,
+) -> jlong {
+    jni_guard(env.get_raw() as usize, 0, move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskCreate_impl(env, _class)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskCreate_impl(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jlong {
@@ -1415,6 +1846,21 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskCreat
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskProfileGet(
+    env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+    url: JString,
+    user_agent: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskProfileGet_impl(
+            env, _class, task, url, user_agent,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskProfileGet_impl(
     mut env: JNIEnv,
     _class: JClass,
     task: jlong,
@@ -1445,6 +1891,17 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskProfi
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskClose(
+    env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+) {
+    jni_guard(env.get_raw() as usize, (), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskClose_impl(env, _class, task)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskClose_impl(
     _env: JNIEnv,
     _class: JClass,
     task: jlong,
@@ -1454,6 +1911,17 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskClose
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskDestroy(
+    env: JNIEnv,
+    _class: JClass,
+    task: jlong,
+) {
+    jni_guard(env.get_raw() as usize, (), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskDestroy_impl(env, _class, task)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskDestroy_impl(
     _env: JNIEnv,
     _class: JClass,
     task: jlong,
@@ -1463,6 +1931,20 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiHttpTaskDestr
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDescribeProfileModule(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    id: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiDescribeProfileModule_impl(
+            env, _class, config, id,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiDescribeProfileModule_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1484,6 +1966,19 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDescribeProfi
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDescribeProfileModulePanels(
+    env: JNIEnv,
+    _class: JClass,
+    config: JString,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiDescribeProfileModulePanels_impl(
+            env, _class, config,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiDescribeProfileModulePanels_impl(
     mut env: JNIEnv,
     _class: JClass,
     config: JString,
@@ -1501,15 +1996,33 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDescribeProfi
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiStopCapture(
-    _env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
 ) {
+    jni_guard(env.get_raw() as usize, (), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiStopCapture_impl(env, _class)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiStopCapture_impl(_env: JNIEnv, _class: JClass) {
     sbffi_ui_stop_capture();
 }
 
 /// handle 0 = no service (inactive status shape).
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiReadCaptureStatus(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiReadCaptureStatus_impl(env, _class, handle)
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiReadCaptureStatus_impl(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -1562,6 +2075,23 @@ unsafe extern "C" fn jni_capture_sign(
 /// Returns the CA certificate PEM.
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiGenerateCaptureCa(
+    env: JNIEnv,
+    _class: JClass,
+    public_key_der: ::jni::objects::JByteArray,
+    signer: JObject,
+) -> jstring {
+    jni_guard(env.get_raw() as usize, std::ptr::null_mut(), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiGenerateCaptureCa_impl(
+            env,
+            _class,
+            public_key_der,
+            signer,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiGenerateCaptureCa_impl(
     mut env: JNIEnv,
     _class: JClass,
     public_key_der: ::jni::objects::JByteArray,
@@ -1644,6 +2174,20 @@ unsafe extern "C" fn jni_script_notification(
 /// clear. handle 0 = no service yet (global registration).
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiSetScriptNotificationHandler(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    handler: JObject,
+) {
+    jni_guard(env.get_raw() as usize, (), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeUiSetScriptNotificationHandler_impl(
+            env, _class, handle, handler,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+fn Java_com_sbr_box_core_SingBoxNative_nativeUiSetScriptNotificationHandler_impl(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
