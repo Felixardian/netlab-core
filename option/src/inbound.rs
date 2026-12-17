@@ -371,6 +371,15 @@ pub struct NamedUser {
     pub flow: String,
 }
 
+/// option/shadowsocks.go ShadowsocksDestination (EIH relay).
+#[derive(Debug, Clone, Default)]
+pub struct SsDestination {
+    pub name: String,
+    pub password: String,
+    pub server: String,
+    pub server_port: u16,
+}
+
 fn parse_users(obj: &Map<String, Value>, what: &str) -> Result<Vec<User>, ConfigError> {
     match obj.get("users") {
         Some(u) => {
@@ -495,6 +504,7 @@ pub enum InboundKind {
         /// option/shadowsocks.go Managed: users are owned by an
         /// ssm-api service (adapter.ManagedSSMServer).
         managed: bool,
+        destinations: Vec<SsDestination>,
     },
     Vless {
         listen: ListenOptions,
@@ -842,11 +852,40 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 "shadowsocks inbound",
             )?;
             check_multiplex(obj, "shadowsocks inbound")?;
-            if obj
-                .get("destinations")
-                .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-            {
-                return Err(invalid("shadowsocks inbound: destinations unimplemented"));
+            let mut destinations = Vec::new();
+            if let Some(list) = obj.get("destinations") {
+                let list = list
+                    .as_array()
+                    .ok_or_else(|| invalid("shadowsocks inbound destinations must be an array"))?;
+                for item in list {
+                    let item = obj_of(item, "shadowsocks destination")?;
+                    check_keys(
+                        item,
+                        &["name", "password", "server", "server_port"],
+                        "shadowsocks destination",
+                    )?;
+                    destinations.push(SsDestination {
+                        name: get_str(item, "name").unwrap_or_default(),
+                        password: get_str(item, "password").unwrap_or_default(),
+                        server: get_str(item, "server").unwrap_or_default(),
+                        server_port: item.get("server_port").and_then(Value::as_u64).unwrap_or(0)
+                            as u16,
+                    });
+                }
+            }
+            // protocol/shadowsocks/inbound.go NewInbound checks.
+            let has_users = obj
+                .get("users")
+                .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+            if has_users && !destinations.is_empty() {
+                return Err(invalid(
+                    "users and destinations options must not be combined",
+                ));
+            }
+            if get_bool(obj, "managed") && (has_users || !destinations.is_empty()) {
+                return Err(invalid(
+                    "users and destinations options are not supported in managed servers",
+                ));
             }
             let method = get_str(obj, "method")
                 .ok_or_else(|| invalid("shadowsocks inbound missing method"))?;
@@ -874,6 +913,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 password: get_str(obj, "password").unwrap_or_default(),
                 users: parse_named_users(obj, "shadowsocks inbound", &["name", "password"])?,
                 managed: get_bool(obj, "managed"),
+                destinations,
             }
         }
         "vless" => {
@@ -1064,9 +1104,9 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
             ]);
             allowed.extend_from_slice(QUIC_KEYS);
             check_keys(obj, &allowed, "hysteria2 inbound")?;
-            if get_bool(obj, "brutal_debug") {
-                return Err(invalid("hysteria2 inbound: brutal_debug unimplemented"));
-            }
+            // brutal_debug only enables debug logging in
+            // sing-quic; accepted as a no-op (deviation: no
+            // brutal debug logs are emitted).
             if parse_hy2_realm(obj, "hysteria2 inbound")?.is_some() {
                 return Err(invalid(
                     "hysteria2 inbound: realm unimplemented (rendezvous registration)",

@@ -249,6 +249,7 @@ impl Engine {
                 password,
                 users,
                 managed,
+                destinations,
                 ..
             } => {
                 let mut addr = None;
@@ -278,6 +279,15 @@ impl Engine {
                             method.clone(),
                             users_fn,
                             self.ssm_tracker(&inbound.tag),
+                            udp_timeout,
+                        ));
+                    } else if !destinations.is_empty() {
+                        tokio::spawn(server::serve_shadowsocks_udp_destinations(
+                            self.clone() as Arc<dyn DialContext>,
+                            socket,
+                            inbound.tag.clone(),
+                            method.clone(),
+                            destinations.clone(),
                             udp_timeout,
                         ));
                     } else {
@@ -655,9 +665,20 @@ impl Engine {
                     password,
                     users,
                     managed,
+                    destinations,
                     ..
                 } => {
-                    if *managed {
+                    if !destinations.is_empty() {
+                        server::handle_shadowsocks_destinations(
+                            engine,
+                            stream,
+                            &tag,
+                            source,
+                            method,
+                            destinations,
+                        )
+                        .await
+                    } else if *managed {
                         let current = self
                             .ssm_state(&tag)
                             .map(|state| state.current_users())

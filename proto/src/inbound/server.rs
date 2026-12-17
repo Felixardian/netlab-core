@@ -1222,6 +1222,166 @@ pub async fn handle_shadowsocks_with(
     relay_routed(engine, stream, target, Vec::new(), |s| async move { Ok(s) }).await
 }
 
+/// Shadowsocks EIH relay inbound (official
+/// protocol/shadowsocks/inbound_relay.go): identity selects a
+/// destination; the decrypted stream is re-encrypted to the
+/// destination server with its password (end-to-end
+/// equivalent of the official raw relay).
+pub async fn handle_shadowsocks_destinations(
+    engine: Arc<dyn DialContext>,
+    stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    method: &str,
+    destinations: &[option::SsDestination],
+) -> Result<(), CoreError> {
+    let passwords: Vec<String> = destinations.iter().map(|d| d.password.clone()).collect();
+    let (stream, dst, index) =
+        crate::outbound::protocol::shadowsocks_accept(stream, method, &passwords).await?;
+    let destination = &destinations[index];
+    let _ = (tag, source);
+    let ips = if let Ok(ip) = destination.server.parse::<std::net::IpAddr>() {
+        vec![ip]
+    } else {
+        engine
+            .resolve_domain(&destination.server, None, None, tag, true)
+            .await?
+    };
+    let server_addr = SocketAddr::new(
+        *ips.first()
+            .ok_or_else(|| msg("shadowsocks destination: resolve failed"))?,
+        destination.server_port,
+    );
+    let upstream = common::connect_tcp(server_addr).await?;
+    let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), None);
+    let mut upstream = crate::outbound::protocol::shadowsocks_dial(
+        Box::pin(upstream),
+        method,
+        &destination.password,
+        &target,
+    )
+    .await?;
+    let mut stream = stream;
+    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+    Ok(())
+}
+
+/// UDP side of the EIH relay: decode with the destination
+/// password, re-encode to the destination server, relay
+/// replies back with the client session id.
+pub async fn serve_shadowsocks_udp_destinations(
+    engine: Arc<dyn DialContext>,
+    socket: Arc<tokio::net::UdpSocket>,
+    tag: String,
+    method: String,
+    destinations: Vec<option::SsDestination>,
+    timeout: std::time::Duration,
+) {
+    let codecs: Vec<crate::outbound::udp::SsUdpCodec> = destinations
+        .iter()
+        .filter_map(|d| crate::outbound::udp::SsUdpCodec::new(&method, &d.password).ok())
+        .collect();
+    if codecs.len() != destinations.len() {
+        return;
+    }
+    let codecs = Arc::new(codecs);
+    let destinations = Arc::new(destinations);
+    // Per-source relay sockets to destination servers.
+    let sessions: Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<SocketAddr, (Arc<tokio::net::UdpSocket>, std::time::Instant)>,
+        >,
+    > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut buf = vec![0u8; 65_536];
+    loop {
+        let Ok((n, source)) = socket.recv_from(&mut buf).await else {
+            return;
+        };
+        let packet = buf[..n].to_vec();
+        let mut decoded: Option<(usize, u64, UdpAddr, Vec<u8>)> = None;
+        for (index, codec) in codecs.iter().enumerate() {
+            if let Ok((session, dst, payload)) = codec.decode_client(&packet) {
+                decoded = Some((index, session, dst, payload));
+                break;
+            }
+        }
+        let Some((index, session, dst, payload)) = decoded else {
+            continue;
+        };
+        let destination = destinations[index].clone();
+        let engine = engine.clone();
+        let tag = tag.clone();
+        let socket = socket.clone();
+        let codecs = codecs.clone();
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            let relay = {
+                let mut guard = sessions.lock().await;
+                guard.retain(|_, (_, seen)| seen.elapsed() < timeout);
+                if let Some((relay, seen)) = guard.get_mut(&source) {
+                    *seen = std::time::Instant::now();
+                    relay.clone()
+                } else {
+                    let Ok(relay) = tokio::net::UdpSocket::bind(if source.is_ipv6() {
+                        "[::]:0"
+                    } else {
+                        "0.0.0.0:0"
+                    })
+                    .await
+                    else {
+                        return;
+                    };
+                    let relay = Arc::new(relay);
+                    guard.insert(source, (relay.clone(), std::time::Instant::now()));
+                    // Reply pump for this session.
+                    let relay_rx = relay.clone();
+                    let socket = socket.clone();
+                    let codecs = codecs.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65_536];
+                        loop {
+                            let Ok((n, _peer)) =
+                                tokio::time::timeout(timeout, relay_rx.recv_from(&mut buf))
+                                    .await
+                                    .unwrap_or(Err(std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "udp relay timeout",
+                                    )))
+                            else {
+                                return;
+                            };
+                            if let Ok((src, data)) = codecs[index].decode(&buf[..n]) {
+                                if let Ok(encoded) =
+                                    codecs[index].encode_server(session, &src, &data)
+                                {
+                                    let _ = socket.send_to(&encoded, source).await;
+                                }
+                            }
+                        }
+                    });
+                    relay
+                }
+            };
+            let ips = if let Ok(ip) = destination.server.parse::<std::net::IpAddr>() {
+                vec![ip]
+            } else {
+                match engine
+                    .resolve_domain(&destination.server, None, None, &tag, false)
+                    .await
+                {
+                    Ok(ips) => ips,
+                    Err(_) => return,
+                }
+            };
+            let Some(ip) = ips.first() else { return };
+            let server_addr = SocketAddr::new(*ip, destination.server_port);
+            if let Ok(encoded) = codecs[index].encode(&dst, &payload) {
+                let _ = relay.send_to(&encoded, server_addr).await;
+            }
+        });
+    }
+}
+
 /// Shadowsocks UDP server socket loop (shadowaead packet conn):
 /// decode with any user password, forward, encode replies with
 /// the matched password.
