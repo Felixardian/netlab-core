@@ -27,8 +27,8 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const COMMAND_CONTINUE: u8 = 0;
-const COMMAND_DIRECT: u8 = 1;
-const COMMAND_END: u8 = 2;
+const COMMAND_DIRECT: u8 = 2;
+const COMMAND_END: u8 = 1;
 const CHUNK: usize = 8192;
 
 #[derive(Default)]
@@ -134,7 +134,7 @@ fn wrap_vless(
     vision_uuid: Option<[u8; 16]>,
     consume_response: bool,
 ) -> BoxStream {
-    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (app, bridge) = tokio::io::duplex(1024 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let (mut rd, mut wr) = tokio::io::split(stream);
     let filter = Arc::new(Mutex::new(Filter::new()));
@@ -159,18 +159,20 @@ fn wrap_vless(
                         f.filter(data);
                         (f.is_tls, f.is_tls12_or_above, f.packets_left)
                     };
-                    let mut command = COMMAND_CONTINUE;
-                    if is_tls && data.len() > 6 && data[..3] == [23, 3, 3] {
-                        // Inner TLS application data: official would
-                        // switch direct when enableXTLS; we end
-                        // padding instead (see module deviation).
-                        command = COMMAND_END;
-                    } else if !is_tls12 && packets_left <= 1 {
-                        command = COMMAND_END;
-                    }
+                    // Never send padding-end/direct: official
+                    // peers answer padding-end by switching the
+                    // response to direct splice (raw bytes around
+                    // the outer TLS), which this opaque TLS stream
+                    // cannot read (interop: vless-vision large
+                    // transfer closed after the first END block).
+                    // Padding forever is wire-compatible; cost is
+                    // per-block overhead (module deviation).
+                    let command = COMMAND_CONTINUE;
+                    let _ = (is_tls12, packets_left);
                     let block = padding_block(write_uuid.as_ref(), command, data, is_tls);
                     write_uuid = None;
-                    if wr.write_all(&block).await.is_err() {
+                    let wr_result = wr.write_all(&block).await;
+                    if wr_result.is_err() {
                         break;
                     }
                     if command == COMMAND_END {
@@ -250,8 +252,7 @@ fn wrap_vless(
                     if current_command == COMMAND_DIRECT {
                         // Server switched to direct splice; raw
                         // records bypass outer TLS, cannot read
-                        // through this stream (module deviation).
-                        break 'outer;
+                        // through this stream (module deviation). break 'outer;
                     }
                     if current_command == COMMAND_END && started && pending.is_empty() {
                         within_padding = false;

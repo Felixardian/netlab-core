@@ -125,7 +125,12 @@ pub async fn serve_hysteria2(
         let tag = tag.clone();
         let params = params.clone();
         tokio::spawn(async move {
-            let _ = hy2_connection(engine, incoming, &tag, &params).await;
+            if let Err(e) = hy2_connection(engine.clone(), incoming, &tag, &params).await {
+                engine.log(
+                    common::LogLevel::Warn,
+                    format!("hysteria2 inbound[{tag}] connection error: {e}"),
+                );
+            }
         });
     }
 }
@@ -265,9 +270,23 @@ async fn hy2_connection_raw(
                 if recv.read_exact(&mut second).await.is_err() || second[0] != 0x01 {
                     return;
                 }
-                let _ = hy2_tcp_stream(engine, send, recv, &tag, source, &auth).await;
+                if let Err(e) =
+                    hy2_tcp_stream(engine.clone(), send, recv, &tag, source, &auth).await
+                {
+                    engine.log(
+                        common::LogLevel::Warn,
+                        format!("hysteria2 inbound[{tag}] tcp stream error: {e}"),
+                    );
+                }
             } else {
-                let _ = hy2_h3_request(send, recv, first[0], &users, &masquerade, &auth).await;
+                if let Err(e) =
+                    hy2_h3_request(send, recv, first[0], &users, &masquerade, &auth).await
+                {
+                    engine.log(
+                        common::LogLevel::Warn,
+                        format!("hysteria2 inbound[{tag}] h3 request error: {e}"),
+                    );
+                }
             }
         });
     }

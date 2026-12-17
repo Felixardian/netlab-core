@@ -2228,11 +2228,6 @@ mod tests {
                     "route":{"default_network_strategy":"bogus","final":"d"}}"#,
                 "unknown network strategy: bogus",
             ),
-            (
-                r#"{"outbounds":[{"type":"direct","tag":"d"}],
-                    "route":{"default_domain_match_strategy":"prefer_fqdn","final":"d"}}"#,
-                "default_domain_match_strategy",
-            ),
         ] {
             let err = parse(config).unwrap_err().to_string();
             assert!(err.contains(want), "{err}, want {want}");

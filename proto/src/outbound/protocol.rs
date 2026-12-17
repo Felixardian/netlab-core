@@ -1443,9 +1443,11 @@ async fn shadowsocks2022_dial(
     let mut variable = addr;
     variable.extend_from_slice(&(padding_len as u16).to_be_bytes());
     variable.resize(variable.len() + padding_len, 0);
-    let mut counter = 0u64;
-    request.extend_from_slice(&ss_chunk_encrypt(&enc, &mut counter, &fixed));
-    request.extend_from_slice(&ss_chunk_encrypt(&enc, &mut counter, &variable));
+    // SIP022: fixed/variable headers are single AEAD messages
+    // (nonce 0/1), app-data chunks follow from nonce 2.
+    request.extend_from_slice(&enc.encrypt(&nonce(0, 12), &fixed));
+    request.extend_from_slice(&enc.encrypt(&nonce(1, 12), &variable));
+    let mut counter = 2u64;
     stream.write_all(&request).await?;
 
     let (app, bridge) = tokio::io::duplex(64 * 1024);
@@ -1474,8 +1476,11 @@ async fn shadowsocks2022_dial(
             return;
         }
         let dec = ss2022_cipher(&method_owned, &session_key(&resp_salt));
-        let mut rcounter = 0u64;
-        let Ok(fixed) = ss_chunk_decrypt(&mut rd, &dec, &mut rcounter).await else {
+        let mut fixed_ct = vec![0u8; 1 + 8 + key_len + 2 + 16];
+        if rd.read_exact(&mut fixed_ct).await.is_err() {
+            return;
+        }
+        let Ok(fixed) = dec.decrypt(&nonce(0, 12), &fixed_ct) else {
             return;
         };
         if fixed.len() != 1 + 8 + key_len + 2 || fixed[0] != 1 {
@@ -1494,12 +1499,21 @@ async fn shadowsocks2022_dial(
         }
         let var_len =
             u16::from_be_bytes(fixed[9 + key_len..11 + key_len].try_into().unwrap()) as usize;
-        let Ok(variable) = ss_chunk_decrypt(&mut rd, &dec, &mut rcounter).await else {
+        let mut variable_ct = vec![0u8; var_len + 16];
+        if rd.read_exact(&mut variable_ct).await.is_err() {
+            return;
+        }
+        let Ok(variable) = dec.decrypt(&nonce(1, 12), &variable_ct) else {
             return;
         };
         if variable.len() != var_len {
             return;
         }
+        // Response variable header carries initial payload.
+        if !variable.is_empty() && app_wr.write_all(&variable).await.is_err() {
+            return;
+        }
+        let mut rcounter = 2u64;
         while let Ok(body) = ss_chunk_decrypt(&mut rd, &dec, &mut rcounter).await {
             if app_wr.write_all(&body).await.is_err() {
                 break;
@@ -1738,23 +1752,12 @@ async fn shadowsocks2022_accept(
             let dec = ss2022_cipher(method, &session_key);
             for identity_count in 0..=8usize {
                 let offset = identity_count * 16;
-                if buffered.len() < offset + 18 {
+                // SIP022 fixed header: single AEAD of 11 bytes.
+                if buffered.len() < offset + 11 + 16 {
                     continue;
                 }
-                let Ok(len_pt) = dec.decrypt(&nonce(0, 12), &buffered[offset..offset + 18]) else {
-                    continue;
-                };
-                let len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
-                if len != 11 {
-                    continue;
-                }
-                if buffered.len() < offset + 18 + len + 16 {
-                    continue;
-                }
-                let Ok(fixed) = dec.decrypt(
-                    &nonce(1, 12),
-                    &buffered[offset + 18..offset + 18 + len + 16],
-                ) else {
+                let Ok(fixed) = dec.decrypt(&nonce(0, 12), &buffered[offset..offset + 11 + 16])
+                else {
                     continue;
                 };
                 if fixed.len() != 11 || fixed[0] != 0 {
@@ -1769,7 +1772,7 @@ async fn shadowsocks2022_accept(
                     continue;
                 }
                 let var_len = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
-                found = Some((index, dec, offset + 18 + len + 16, {
+                found = Some((index, dec, offset + 11 + 16, {
                     let mut v = Vec::new();
                     v.extend_from_slice(&(var_len as u16).to_be_bytes());
                     v
@@ -1780,7 +1783,7 @@ async fn shadowsocks2022_accept(
         if found.is_some() {
             break;
         }
-        if buffered.len() > 16 * 8 + 18 + 27 + 4096 {
+        if buffered.len() > 16 * 8 + 27 + 4096 {
             break;
         }
         match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
@@ -1791,8 +1794,8 @@ async fn shadowsocks2022_accept(
     let (index, dec, mut consumed, var_len_bytes) =
         found.ok_or_else(|| msg("shadowsocks 2022: bad request header (bad password)"))?;
     let var_len = u16::from_be_bytes([var_len_bytes[0], var_len_bytes[1]]) as usize;
-    // Variable chunk (counter 2,3).
-    let need = consumed + 18 + var_len + 16;
+    // Variable header: single AEAD (nonce 1).
+    let need = consumed + var_len + 16;
     while buffered.len() < need {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
@@ -1800,16 +1803,8 @@ async fn shadowsocks2022_accept(
         }
         buffered.extend_from_slice(&chunk[..n]);
     }
-    let len_pt = dec.decrypt(&nonce(2, 12), &buffered[consumed..consumed + 18])?;
-    let vlen = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
-    if vlen != var_len {
-        return Err(msg("shadowsocks 2022: variable header length mismatch"));
-    }
-    let variable = dec.decrypt(
-        &nonce(3, 12),
-        &buffered[consumed + 18..consumed + 18 + var_len + 16],
-    )?;
-    consumed += 18 + var_len + 16;
+    let variable = dec.decrypt(&nonce(1, 12), &buffered[consumed..consumed + var_len + 16])?;
+    consumed += var_len + 16;
     let (dst, used) = common::parse_socksaddr(&variable)?;
     // variable: socksaddr + padding_len u16 + padding.
     if variable.len() < used + 2 {
@@ -1819,6 +1814,7 @@ async fn shadowsocks2022_accept(
     if used + 2 + padding_len > variable.len() {
         return Err(msg("shadowsocks 2022: bad padding length"));
     }
+    let initial_payload = variable[used + 2 + padding_len..].to_vec();
     let leftover_cipher = buffered[consumed..].to_vec();
 
     // Response: salt + fixed(type1, ts, request salt, varlen=0)
@@ -1835,10 +1831,10 @@ async fn shadowsocks2022_accept(
     fixed.extend_from_slice(&now.to_be_bytes());
     fixed.extend_from_slice(&salt);
     fixed.extend_from_slice(&0u16.to_be_bytes());
-    let mut counter = 0u64;
     let mut response = resp_salt.clone();
-    response.extend_from_slice(&ss_chunk_encrypt(&enc, &mut counter, &fixed));
-    response.extend_from_slice(&ss_chunk_encrypt(&enc, &mut counter, &[]));
+    response.extend_from_slice(&enc.encrypt(&nonce(0, 12), &fixed));
+    response.extend_from_slice(&enc.encrypt(&nonce(1, 12), &[]));
+    let mut counter = 2u64;
     stream.write_all(&response).await?;
 
     let stream = prepend(leftover_cipher, stream);
@@ -1846,7 +1842,10 @@ async fn shadowsocks2022_accept(
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     tokio::spawn(async move {
-        let mut rcounter = 4u64;
+        if !initial_payload.is_empty() && app_wr.write_all(&initial_payload).await.is_err() {
+            return;
+        }
+        let mut rcounter = 2u64;
         loop {
             let Ok(body) = ss_chunk_decrypt(&mut rd, &dec, &mut rcounter).await else {
                 break;
