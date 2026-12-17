@@ -52,8 +52,9 @@
 //!     external fun nativeUpdateDefaultInterface(handle: Long,
 //!         name: String, index: Int, type: Int,
 //!         expensive: Boolean, constrained: Boolean)
-//!     // SBR ui_* node transforms (batch 1); add returns JSON
-//!     // {"config","added","skipped"}.
+//!     // SBR ui_* transforms (batches 1-2); add returns JSON
+//!     // {"config","added","skipped"}, subscription apply returns
+//!     // {"config","tags","added","skipped","warnings"}.
 //!     external fun nativeUiDefaultConfig(): String
 //!     external fun nativeUiParseNodes(content: String): String
 //!     external fun nativeUiAddConfigNodes(config: String,
@@ -64,6 +65,16 @@
 //!         tags: String, defaultProfile: Boolean): String
 //!     external fun nativeUiPreserveConfigNodes(previous: String,
 //!         edited: String): String
+//!     external fun nativeUiApplySubscriptionNodes(config: String,
+//!         subscription: String, previousTags: String,
+//!         defaultProfile: Boolean): String
+//!     external fun nativeUiRetainSubscriptionNodes(config: String,
+//!         tags: String): String
+//!     external fun nativeUiApplyProviderSubscription(
+//!         config: String, provider: String, groups: String): String
+//!     external fun nativeUiRemoveProviderSubscription(
+//!         config: String, tag: String): String
+//!     external fun nativeUiListConfigProviders(config: String): String
 //! }
 //! ```
 //!
@@ -800,7 +811,7 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUpdateDefaultIn
     });
 }
 
-// ---- SBR ui_* node transforms (batch 1) ----
+// ---- SBR ui_* transforms (batches 1-2) ----
 
 #[no_mangle]
 pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiDefaultConfig(
@@ -928,6 +939,128 @@ pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiPreserveConfi
             with_cstring(&edited, |edited| unsafe {
                 sbffi_ui_preserve_config_nodes(previous, edited, out, err)
             })
+        })
+    })
+}
+
+/// Returns JSON {"config","tags","added","skipped","warnings"}.
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiApplySubscriptionNodes(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    subscription: JString,
+    previous_tags: JString,
+    default_profile: jboolean,
+) -> jstring {
+    let (Some(config), Some(subscription), Some(previous_tags)) = (
+        java_string(&mut env, &config),
+        java_string(&mut env, &subscription),
+        java_string(&mut env, &previous_tags),
+    ) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| {
+            with_cstring(&subscription, |subscription| {
+                with_cstring(&previous_tags, |previous_tags| unsafe {
+                    sbffi_ui_apply_subscription_nodes(
+                        config,
+                        subscription,
+                        previous_tags,
+                        i32::from(default_profile != 0),
+                        out,
+                        err,
+                    )
+                })
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRetainSubscriptionNodes(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    tags: JString,
+) -> jstring {
+    let (Some(config), Some(tags)) = (java_string(&mut env, &config), java_string(&mut env, &tags))
+    else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| {
+            with_cstring(&tags, |tags| unsafe {
+                sbffi_ui_retain_subscription_nodes(config, tags, out, err)
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiApplyProviderSubscription(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    provider: JString,
+    groups: JString,
+) -> jstring {
+    let (Some(config), Some(provider), Some(groups)) = (
+        java_string(&mut env, &config),
+        java_string(&mut env, &provider),
+        java_string(&mut env, &groups),
+    ) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| {
+            with_cstring(&provider, |provider| {
+                with_cstring(&groups, |groups| unsafe {
+                    sbffi_ui_apply_provider_subscription(config, provider, groups, out, err)
+                })
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiRemoveProviderSubscription(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+    tag: JString,
+) -> jstring {
+    let (Some(config), Some(tag)) = (java_string(&mut env, &config), java_string(&mut env, &tag))
+    else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| {
+            with_cstring(&tag, |tag| unsafe {
+                sbffi_ui_remove_provider_subscription(config, tag, out, err)
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeUiListConfigProviders(
+    mut env: JNIEnv,
+    _class: JClass,
+    config: JString,
+) -> jstring {
+    let Some(config) = java_string(&mut env, &config) else {
+        throw(&mut env, "null argument");
+        return std::ptr::null_mut();
+    };
+    call_json(&mut env, |out, err| {
+        with_cstring(&config, |config| unsafe {
+            sbffi_ui_list_config_providers(config, out, err)
         })
     })
 }

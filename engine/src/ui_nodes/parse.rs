@@ -27,7 +27,7 @@ pub(crate) struct Parsed {
 /// were read.
 const HINT_CONFIG: &str = "config";
 /// The nodes of the document are kept by providers, not fetched.
-const HINT_PROVIDERS: &str = "providers";
+pub(crate) const HINT_PROVIDERS: &str = "providers";
 
 impl Parsed {
     /// Records a node that is left out. The reason never quotes the node.
@@ -118,13 +118,13 @@ fn server_node(server: &Object) -> UiResult<Object> {
 }
 
 const FORMAT_BOX: &str = "sing-box";
-const FORMAT_SIP008: &str = "sip008";
+pub(crate) const FORMAT_SIP008: &str = "sip008";
 
 impl Parsed {
     /// Reads an object that stands for one node, an outbound or
     /// endpoint of sing-box or a Shadowsocks server, and returns
     /// which of the two it was, or nothing for neither.
-    fn entry(&mut self, item: &Value) -> &'static str {
+    pub(crate) fn entry(&mut self, item: &Value) -> &'static str {
         let Value::Object(entry) = item else {
             return "";
         };
@@ -318,7 +318,7 @@ fn wireguard_file(
 
 /// Reads a JSON document. Nothing is returned for one that holds no
 /// nodes in a known form.
-fn parse_json(value: &Value) -> Option<Parsed> {
+pub(crate) fn parse_json(value: &Value) -> Option<Parsed> {
     let mut parsed = Parsed::default();
     fn each(parsed: &mut Parsed, list: &[Value], unknown: &str) {
         for item in list {
@@ -392,7 +392,7 @@ fn parse_json(value: &Value) -> Option<Parsed> {
 
 /// Tells the form of a text and reads it. Nothing is returned for a
 /// text in none of the forms.
-fn parse_text(content: &str, decoded: bool) -> Option<Parsed> {
+pub(crate) fn parse_text(content: &str, decoded: bool) -> Option<Parsed> {
     let content = content
         .trim()
         .strip_prefix('\u{FEFF}')

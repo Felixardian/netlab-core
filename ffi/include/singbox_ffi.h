@@ -27,7 +27,9 @@ typedef struct SbService SbService;
 
 typedef struct SbPlatformCallbacks {
     void *user_data;
-    /* AutoDetectInterfaceControl: VpnService.protect(fd). */
+    /* AutoDetectInterfaceControl: VpnService.protect(fd). Called
+       for egress sockets only when the config sets
+       route.auto_detect_interface (upstream semantics). */
     int32_t (*protect_socket)(void *user_data, int32_t fd);
     /* OpenTun: apply TunOptions JSON (auto_route etc. host-owned),
        return tun fd in out_fd; fd ownership moves to the kernel. */
@@ -68,11 +70,16 @@ int32_t sbffi_format_config(const char *config, char **out, char **err_out);
 int32_t sbffi_has_tun_inbound(const char *config, int32_t *out_has_tun,
                               char **err_out);
 
-/* SBR ui_* config-document transforms, batch 1 (libbox
+/* SBR ui_* config-document transforms, batches 1-2 (libbox
  * GetUIDefaultConfig/ParseUINodes/AddUIConfigNodes/
- * SetUIConfigNode/RemoveUIConfigNodes/PreserveUIConfigNodes).
+ * SetUIConfigNode/RemoveUIConfigNodes/PreserveUIConfigNodes,
+ * ApplyUISubscriptionNodes/RetainUISubscriptionNodes,
+ * ApplyUIProviderSubscription/RemoveUIProviderSubscription/
+ * ListUIConfigProviders).
  * String results mirror StringBox.value; add returns JSON
- * {"config","added","skipped"} (UIConfigNodeUpdate). */
+ * {"config","added","skipped"} (UIConfigNodeUpdate), subscription
+ * apply returns {"config","tags","added","skipped","warnings"}
+ * (UISubscriptionNodeUpdate; tags/warnings are JSON strings). */
 int32_t sbffi_ui_default_config(char **out, char **err_out);
 int32_t sbffi_ui_parse_nodes(const char *content, char **out,
                              char **err_out);
@@ -87,6 +94,23 @@ int32_t sbffi_ui_remove_config_nodes(const char *config, const char *tags,
                                      char **err_out);
 int32_t sbffi_ui_preserve_config_nodes(const char *previous,
                                        const char *edited, char **out,
+                                       char **err_out);
+int32_t sbffi_ui_apply_subscription_nodes(const char *config,
+                                          const char *subscription,
+                                          const char *previous_tags,
+                                          int32_t default_profile,
+                                          char **out, char **err_out);
+int32_t sbffi_ui_retain_subscription_nodes(const char *config,
+                                           const char *tags, char **out,
+                                           char **err_out);
+int32_t sbffi_ui_apply_provider_subscription(const char *config,
+                                             const char *provider,
+                                             const char *groups, char **out,
+                                             char **err_out);
+int32_t sbffi_ui_remove_provider_subscription(const char *config,
+                                              const char *tag, char **out,
+                                              char **err_out);
+int32_t sbffi_ui_list_config_providers(const char *config, char **out,
                                        char **err_out);
 
 SbService *sbffi_service_create(const char *config,
@@ -130,7 +154,10 @@ int32_t sbffi_update_host_environment(SbService *service,
                                       const char *environment_json,
                                       char **err_out);
 int32_t sbffi_refresh_platform_state(SbService *service, char **err_out);
-/* interface_type: 0 wifi, 1 cellular, 2 ethernet, 3 other. */
+/* Default-interface monitor event. interface_type: 0 wifi,
+ * 1 cellular, 2 ethernet, 3 other. Name/index feed
+ * route.auto_detect_interface egress binding when no
+ * protect_socket callback is registered. */
 int32_t sbffi_update_default_interface(SbService *service,
                                        const char *interface_name,
                                        int32_t interface_index,

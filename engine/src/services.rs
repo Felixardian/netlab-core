@@ -1449,7 +1449,7 @@ impl Engine {
                     option::RuleAction::Route { outbound, .. } => outbound.clone(),
                     option::RuleAction::RouteOptions { .. } => "route-options".into(),
                     option::RuleAction::Sniff { .. } => "sniff".into(),
-                    option::RuleAction::Reject => "reject".into(),
+                    option::RuleAction::Reject { .. } => "reject".into(),
                     option::RuleAction::HijackDns => "hijack-dns".into(),
                 };
                 json!({"type": type_name, "payload": payload, "proxy": proxy})

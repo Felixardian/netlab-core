@@ -516,6 +516,7 @@ impl ServiceInner {
             }
             Err(error) => {
                 common::set_socket_protector(None);
+                common::set_auto_detect_interface(false);
                 runtime.shutdown_timeout(Duration::from_secs(3));
                 // A failed start leaves a half-started engine;
                 // drop it so the next start is clean (libbox
@@ -541,6 +542,8 @@ impl ServiceInner {
             self.tun_handles.clear();
         }
         common::set_socket_protector(None);
+        common::set_auto_detect_interface(false);
+        common::set_default_interface(common::DefaultInterface::default());
         self.listen_addrs.clear();
         self.started_at = None;
         // CloseService destroys the instance; selections persist
@@ -739,16 +742,21 @@ pub unsafe extern "C" fn sbffi_has_tun_inbound(
     })
 }
 
-// ---- SBR ui_* config-document transforms (batch 1: nodes) ----
+// ---- SBR ui_* config-document transforms (batches 1-2) ----
 //
 // libbox equivalents: GetUIDefaultConfig, ParseUINodes,
 // AddUIConfigNodes, SetUIConfigNode, RemoveUIConfigNodes,
-// PreserveUIConfigNodes (experimental/libbox/ui_nodes*.go).
+// PreserveUIConfigNodes (batch 1), ApplyUISubscriptionNodes,
+// RetainUISubscriptionNodes, ApplyUIProviderSubscription,
+// RemoveUIProviderSubscription, ListUIConfigProviders (batch 2)
+// (experimental/libbox/ui_nodes*.go, ui_providers.go).
 // String results mirror gomobile StringBox.value; the add result
 // is JSON {"config","added","skipped"} mirroring
-// UIConfigNodeUpdate fields. Remaining ui_* transforms
-// (subscriptions, providers editing, LAN/WARP, capture migration)
-// are not ported yet; see ffi/README.md.
+// UIConfigNodeUpdate fields and the subscription result JSON
+// {"config","tags","added","skipped","warnings"} mirroring
+// UISubscriptionNodeUpdate. Remaining ui_* transforms (LAN/WARP,
+// capture migration, modules editing) are not ported yet; see
+// ffi/README.md.
 
 fn ui_string(
     out: *mut *mut c_char,
@@ -890,6 +898,145 @@ pub unsafe extern "C" fn sbffi_ui_preserve_config_nodes(
             err_out,
             engine::ui_nodes::preserve_config_nodes(&previous, &edited),
         )
+    })
+}
+
+/// libbox `ApplyUISubscriptionNodes`: out JSON
+/// {"config","tags","added","skipped","warnings"}
+/// (UISubscriptionNodeUpdate; tags is a JSON name array string).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_ui_apply_subscription_nodes(
+    config: *const c_char,
+    subscription: *const c_char,
+    previous_tags: *const c_char,
+    default_profile: i32,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let args = (
+            cstr_to_string(config),
+            cstr_to_string(subscription),
+            cstr_to_string(previous_tags),
+        );
+        let (config, subscription, previous_tags) = match args {
+            (Ok(config), Ok(subscription), Ok(previous_tags)) => {
+                (config, subscription, previous_tags)
+            }
+            (Err(message), _, _) | (_, Err(message), _) | (_, _, Err(message)) => {
+                return fail(err_out, SBFFI_INVALID, message)
+            }
+        };
+        match engine::ui_nodes::apply_subscription_nodes(
+            &config,
+            &subscription,
+            &previous_tags,
+            default_profile != 0,
+        ) {
+            Ok(update) => {
+                let text = json!({
+                    "config": update.config,
+                    "tags": update.tags,
+                    "added": update.added,
+                    "skipped": update.skipped,
+                    "warnings": update.warnings,
+                })
+                .to_string();
+                write_out(out, &text);
+                SBFFI_OK
+            }
+            Err(message) => fail(err_out, SBFFI_ERROR, message),
+        }
+    })
+}
+
+/// libbox `RetainUISubscriptionNodes` (tags is a JSON name array).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_ui_retain_subscription_nodes(
+    config: *const c_char,
+    tags: *const c_char,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let (config, tags) = match (cstr_to_string(config), cstr_to_string(tags)) {
+            (Ok(config), Ok(tags)) => (config, tags),
+            (Err(message), _) | (_, Err(message)) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        ui_string(
+            out,
+            err_out,
+            engine::ui_nodes::retain_subscription_nodes(&config, &tags),
+        )
+    })
+}
+
+/// libbox `ApplyUIProviderSubscription` (groups is a JSON name
+/// array of the checked groups).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_ui_apply_provider_subscription(
+    config: *const c_char,
+    provider: *const c_char,
+    groups: *const c_char,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let args = (
+            cstr_to_string(config),
+            cstr_to_string(provider),
+            cstr_to_string(groups),
+        );
+        let (config, provider, groups) = match args {
+            (Ok(config), Ok(provider), Ok(groups)) => (config, provider, groups),
+            (Err(message), _, _) | (_, Err(message), _) | (_, _, Err(message)) => {
+                return fail(err_out, SBFFI_INVALID, message)
+            }
+        };
+        ui_string(
+            out,
+            err_out,
+            engine::ui_nodes::apply_provider_subscription(&config, &provider, &groups),
+        )
+    })
+}
+
+/// libbox `RemoveUIProviderSubscription`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_ui_remove_provider_subscription(
+    config: *const c_char,
+    tag: *const c_char,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let (config, tag) = match (cstr_to_string(config), cstr_to_string(tag)) {
+            (Ok(config), Ok(tag)) => (config, tag),
+            (Err(message), _) | (_, Err(message)) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        ui_string(
+            out,
+            err_out,
+            engine::ui_nodes::remove_provider_subscription(&config, &tag),
+        )
+    })
+}
+
+/// libbox `ListUIConfigProviders`: out JSON
+/// {"providers":[...],"groups":[...]} read from the document.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_ui_list_config_providers(
+    config: *const c_char,
+    out: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || match cstr_to_string(config) {
+        Ok(config) => ui_string(
+            out,
+            err_out,
+            engine::ui_nodes::list_config_providers(&config),
+        ),
+        Err(message) => fail(err_out, SBFFI_INVALID, message),
     })
 }
 
@@ -1670,11 +1817,10 @@ pub unsafe extern "C" fn sbffi_update_default_interface(
     is_constrained: i32,
     err_out: *mut *mut c_char,
 ) -> i32 {
-    let _name = match cstr_to_string(interface_name) {
+    let name = match cstr_to_string(interface_name) {
         Ok(name) => name,
         Err(message) => return fail(err_out, SBFFI_INVALID, message),
     };
-    let _ = interface_index;
     let network_type = match interface_type {
         0 => "wifi",
         1 => "cellular",
@@ -1688,6 +1834,13 @@ pub unsafe extern "C" fn sbffi_update_default_interface(
             )
         }
     };
+    // route.auto_detect_interface egress binding uses the pushed
+    // default interface when no protect callback is registered
+    // (common::platform).
+    common::set_default_interface(common::DefaultInterface {
+        name,
+        index: interface_index,
+    });
     with_service(
         service,
         err_out,

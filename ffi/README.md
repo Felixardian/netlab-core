@@ -28,7 +28,7 @@ newer than the SBR base; SBR-only surface is marked below.
 | `CommandConnections`, `CloseConnection(s)` | `sbffi_connections`, `sbffi_close_connection(s)` |
 | `CommandStatus`, `GetStartedAt` | `sbffi_status`, `sbffi_service_started_at` |
 | `CommandLog`, `WriteMessage`, `ClearLogs` | `on_log` push, `sbffi_write_log`, `sbffi_clear_logs` |
-| `PlatformInterface.AutoDetectInterfaceControl` | `protect_socket` callback, wired into every egress dial (TCP pre-connect, UDP pre-send; direct/server/DNS/provider/NTP/QUIC/WireGuard) |
+| `PlatformInterface.AutoDetectInterfaceControl` + `route.auto_detect_interface` | `protect_socket` callback, wired into every egress dial (TCP pre-connect, UDP pre-send; direct/server/DNS/provider/NTP/QUIC/WireGuard) — only when the config sets `route.auto_detect_interface`, as upstream; without a protect callback, egress sockets bind to the host-pushed default interface (`sbffi_update_default_interface` name, SO_BINDTODEVICE on Linux/Android) |
 | `PlatformInterface.OpenTun` + `TunOptions` | `open_tun` callback: full options JSON (address, mtu/effective_mtu, dns_mode/address, auto_route, strict_route, route/exclude address, include/exclude package, http_proxy, stack, udp_*), host returns fd |
 | `PlatformInterface.GetInterfaces` / `NetworkInterface` | `get_interfaces` callback (JSON), addresses feed interface conditions |
 | `PlatformInterface.ReadWIFIState` / `WIFIState` | `read_wifi_state` callback → wifi_ssid/bssid conditions |
@@ -39,6 +39,7 @@ newer than the SBR base; SBR-only surface is marked below.
 | `Version()` | `sbffi_version` / `sbffi_abi_version` |
 | SBR `ui_providers.go` runtime state | `sbffi_providers`, `sbffi_refresh_provider`, `sbffi_provider_health_check` |
 | SBR `ui_nodes*.go` default config + node import/edit (batch 1) | `sbffi_ui_default_config`, `sbffi_ui_parse_nodes`, `sbffi_ui_add_config_nodes`, `sbffi_ui_set_config_node`, `sbffi_ui_remove_config_nodes`, `sbffi_ui_preserve_config_nodes` |
+| SBR `ui_nodes_subscription.go` + `ui_providers.go` document editing (batch 2) | `sbffi_ui_apply_subscription_nodes` (JSON `{config,tags,added,skipped,warnings}`), `sbffi_ui_retain_subscription_nodes`, `sbffi_ui_apply_provider_subscription`, `sbffi_ui_remove_provider_subscription`, `sbffi_ui_list_config_providers` |
 | SBR `ui_rule_set.go` runtime state | `sbffi_rule_sets`, `sbffi_refresh_rule_set` |
 
 Tun platform fields: host-owned fields (`auto_route`,
@@ -87,14 +88,14 @@ yet and must not be assumed:
   HTTP client factory (`NewHTTPClient`), `Pause`/`Wake`/
   `RecordScreenState`/`ResetNetwork`/`NeedWIFIState`/
   `NeedFindProcess` (host drives refresh explicitly).
-- SBR `ui_*.go` config-editing transforms beyond batch 1:
-  subscription apply/refresh (`ui_nodes_subscription.go`),
-  provider document editing, LAN/WARP document editing, capture
-  migration (`ui_capture_migration.go`), module document editing
+- SBR `ui_*.go` config-editing transforms beyond batch 2:
+  LAN/WARP document editing, capture migration
+  (`ui_capture_migration.go`), module document editing
   (`ui_modules.go` editing side), DNS lookup / endpoint probe
   helpers. Batch 1 (default config, ParseUINodes,
-  Add/Set/Remove/PreserveUIConfigNodes) is ported; see
-  `engine/src/ui_nodes/`. Module/MitM *runtime* is ported:
+  Add/Set/Remove/PreserveUIConfigNodes) and batch 2
+  (Apply/RetainUISubscriptionNodes, provider document editing)
+  are ported; see `engine/src/ui_nodes/`. Module/MitM *runtime* is ported:
   `sbffi_mitm_generate_ca` (cert PEM/DER + key PEM; SBR keeps the
   key in Android Keystore via a signer — the kernel exposes the
   same external-signer hook in Rust, the C surface takes cert+key
@@ -115,10 +116,20 @@ yet and must not be assumed:
   `udp_fragment`, xhttp `xmux`/`download_settings` and other
   unimplemented xhttp settings) refuse the node with an explicit
   unimplemented reason where the Go core keeps it. The default
-  config template is byte-identical to Go, but this kernel's
-  config check still refuses it (`route.auto_detect_interface`,
-  route reject `method: "drop"` unimplemented) — kernel gaps, not
-  template differences.
+  config template is byte-identical to Go and passes this
+  kernel's config check/format (`route.auto_detect_interface`
+  and reject `method: "drop"` are implemented).
+- Provider document editing validates with `option::parse`
+  (parse + reference validation); Go `CheckConfig` additionally
+  constructs the box, so construction-only failures surface at
+  service start here instead of at edit time.
+- `route.auto_detect_interface` without a host (CLI): there is
+  no OS interface monitor in this kernel, so with neither a
+  protect callback nor a host-pushed default interface it is a
+  no-op; upstream desktop builds watch the default route
+  themselves. Protect/interface binding apply only when the
+  option is set, matching upstream (previously the ffi layer
+  protected unconditionally).
 - `SetClashMode` with an unknown mode errors; the clashmode
   manager itself no-ops.
 - Status/group/connection data is pull-based JSON snapshots plus

@@ -671,7 +671,10 @@ where
         }
         break plan;
     };
-    let decision = plan.decision.clone().unwrap_or(RouteDecision::Reject);
+    let decision = plan
+        .decision
+        .clone()
+        .unwrap_or_else(RouteDecision::reject_default);
     if decision == RouteDecision::HijackDns {
         let stream = match reply_ok.take() {
             Some(reply) => reply(stream).await?,
@@ -681,7 +684,7 @@ where
             .handle_hijack_dns(prefixed(prefix, stream), &target.inbound)
             .await;
     }
-    if decision == RouteDecision::Reject {
+    if decision.is_reject() {
         if let Some(reply) = reply_err.take() {
             let _ = reply(stream).await;
         }
@@ -2291,7 +2294,7 @@ async fn naive_h2_request(
     let target = target_of(tag, host, port, "tcp", Some(source), None);
     // Route first; only then 200 (dial failure -> 502).
     let plan = engine.route_plan(&target, 0, false)?;
-    if plan.decision == Some(RouteDecision::Reject) {
+    if plan.decision.as_ref().is_some_and(|d| d.is_reject()) {
         let response = http::Response::builder().status(403).body(()).unwrap();
         let _ = respond.send_response(response, true);
         return Err(msg("naive: rejected by route rule"));

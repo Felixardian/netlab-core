@@ -730,23 +730,11 @@ fn config_remove() {
 #[test]
 fn default_config_template() {
     let config = default_config();
-    // DEVIATION (kernel gap, not a template difference): this
-    // kernel does not implement route.auto_detect_interface yet,
-    // so its own config check refuses the template explicitly.
-    // Everything else in the template parses.
-    let error = option::parse(config).unwrap_err().to_string();
-    assert!(error.contains("auto_detect_interface"), "{error}");
-    // Next blocker behind it: route reject method "drop" is also
-    // unimplemented; with both removed the template parses.
-    let stripped = config.replace("\"auto_detect_interface\": true,", "");
-    let error = option::parse(&stripped).unwrap_err().to_string();
-    assert!(error.contains("method drop"), "{error}");
-    option::parse(
-        &stripped
-            .replace(",\n        \"method\": \"drop\"", "")
-            .replace(",\n      \"method\": \"drop\"", ""),
-    )
-    .unwrap();
+    // The template passes this kernel's own config check as-is:
+    // route.auto_detect_interface and reject method "drop" (DNS
+    // and route rules) are implemented.
+    let options = option::parse(config).unwrap();
+    assert!(options.route.auto_detect_interface);
     let root = obj(config);
     assert_eq!(root.object("certificate").unwrap().text("store"), "mozilla");
     assert_eq!(members(&root, "proxy"), "auto");
@@ -775,10 +763,8 @@ fn default_config_template() {
     assert_eq!(root.object("certificate").unwrap().text("store"), "mozilla");
     assert_eq!(members(&root, "proxy"), "auto,A,B");
     assert_eq!(members(&root, "auto"), "A,B");
-    // Same auto_detect_interface kernel gap as above; the marker
-    // comment itself is accepted by the config check.
-    let error = option::parse(&update.config).unwrap_err().to_string();
-    assert!(error.contains("auto_detect_interface"), "{error}");
+    // The marker comment is accepted by the config check.
+    option::parse(&update.config).unwrap();
     let removed = remove_config_nodes(&update.config, r#"["A","B"]"#, true).unwrap();
     let root = obj(&removed);
     assert_eq!(local_tags_of(&removed), Vec::<String>::new());

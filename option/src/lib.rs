@@ -1737,4 +1737,84 @@ mod tests {
         assert!(err.contains("duplicate outbound tag: a"), "{err}");
         assert!(err.contains("unknown outbound: nope"), "{err}");
     }
+    #[test]
+    fn reject_methods_and_auto_detect_interface() {
+        // option/rule_action.go RejectActionOptions /
+        // DNSRejectActionOptions, option/route.go
+        // AutoDetectInterface.
+        let options = parse(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+                "dns":{"servers":[{"type":"local","tag":"local"}],
+                       "rules":[{"domain_suffix":"ads.test","action":"reject","method":"drop"},
+                                {"domain_suffix":"refused.test","action":"reject","rcode":"NXDOMAIN"}],
+                       "final":"local"},
+                "route":{"auto_detect_interface":true,
+                         "rules":[{"port":853,"action":"reject"},
+                                  {"port":854,"action":"reject","method":"default","no_drop":true},
+                                  {"port":855,"action":"reject","method":"drop"},
+                                  {"network":"icmp","action":"reject","method":"reply"}],
+                         "final":"direct"}}"#,
+        )
+        .unwrap();
+        assert!(options.route.auto_detect_interface);
+        let methods: Vec<RejectMethod> = options
+            .route
+            .rules
+            .iter()
+            .map(|rule| match rule.action() {
+                RuleAction::Reject { method, .. } => *method,
+                other => panic!("expected reject, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                RejectMethod::Default,
+                RejectMethod::Default,
+                RejectMethod::Drop,
+                RejectMethod::Reply
+            ]
+        );
+        match &options.dns.rules[1] {
+            crate::DnsRule::Default { action, .. } => match action {
+                crate::DnsAction::Reject { method, rcode, .. } => {
+                    assert_eq!(*method, RejectMethod::Default);
+                    assert_eq!(*rcode, Some(3));
+                }
+                other => panic!("expected dns reject, got {other:?}"),
+            },
+            other => panic!("expected default dns rule, got {other:?}"),
+        }
+        for (config, want) in [
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "route":{"rules":[{"port":1,"action":"reject","method":"bogus"}]}}"#,
+                "unknown reject method: bogus",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "route":{"rules":[{"port":1,"action":"reject","method":"drop","no_drop":true}]}}"#,
+                "no_drop is not available in current context",
+            ),
+            (
+                // reply is route-only; DNS reject knows default/drop.
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "dns":{"servers":[{"type":"local","tag":"l"}],
+                           "rules":[{"domain_suffix":"x.test","action":"reject","method":"reply"}]}}"#,
+                "unknown reject method: reply",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "dns":{"servers":[{"type":"local","tag":"l"}],
+                           "rules":[{"domain_suffix":"x.test","action":"reject","method":"drop","no_drop":true}]}}"#,
+                "no_drop is not available in current context",
+            ),
+        ] {
+            let err = parse(config).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}, want {want}");
+        }
+        // Absent/false auto_detect_interface stays off.
+        let options = parse(r#"{"outbounds":[{"type":"direct","tag":"d"}]}"#).unwrap();
+        assert!(!options.route.auto_detect_interface);
+    }
 }

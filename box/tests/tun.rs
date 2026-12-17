@@ -428,3 +428,155 @@ fn tun_config_validation_collects_problems() {
     assert_eq!(tun.udp_timeout.as_deref(), Some("300s"));
     assert_eq!(tun.address.len(), 2);
 }
+
+#[tokio::test]
+async fn tun_reject_methods_tcp_udp_icmp() {
+    // route reject methods (option/rule_action.go): default
+    // replies (TCP RST, ICMP port/host unreachable), drop
+    // discards silently, reply answers ICMP echo.
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in",
+        "address": ["172.19.0.1/24"], "mtu": 1500, "stack": "go"
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {
+        "rules": [
+          {"network": "icmp", "ip_cidr": "192.0.2.1/32",
+           "action": "reject", "method": "reply"},
+          {"network": "icmp", "ip_cidr": "192.0.2.2/32",
+           "action": "reject", "method": "drop"},
+          {"network": "icmp", "ip_cidr": "192.0.2.3/32",
+           "action": "reject"},
+          {"ip_cidr": "203.0.113.0/24",
+           "action": "reject", "method": "drop"},
+          {"ip_cidr": "198.51.100.0/24", "action": "reject"}
+        ],
+        "final": "direct"
+      }
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    let client = Ipv4Addr::new(172, 19, 0, 3);
+
+    async fn recv_packet(host: &mut PacketChannel) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(5), host.rx.recv())
+            .await
+            .expect("packet timeout")
+            .expect("channel closed")
+    }
+    async fn expect_silence(host: &mut PacketChannel) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), host.rx.recv())
+                .await
+                .is_err(),
+            "drop method must discard silently"
+        );
+    }
+
+    // TCP default: SYN answered with RST.
+    host.tx
+        .send(tcp_segment(
+            client,
+            41001,
+            Ipv4Addr::new(198, 51, 100, 1),
+            443,
+            1000,
+            0,
+            0x02,
+            &[],
+        ))
+        .await
+        .unwrap();
+    let reply = recv_packet(&mut host).await;
+    assert_eq!(reply[9], 6, "expected TCP RST packet");
+    assert_ne!(reply[20 + 13] & 0x04, 0, "expected RST flag");
+
+    // TCP drop: silence.
+    host.tx
+        .send(tcp_segment(
+            client,
+            41002,
+            Ipv4Addr::new(203, 0, 113, 1),
+            443,
+            1000,
+            0,
+            0x02,
+            &[],
+        ))
+        .await
+        .unwrap();
+    expect_silence(&mut host).await;
+
+    let udp_packet = |dst: Ipv4Addr| {
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&41003u16.to_be_bytes());
+        udp.extend_from_slice(&12345u16.to_be_bytes());
+        udp.extend_from_slice(&12u16.to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(b"data");
+        ipv4_packet(client, dst, 17, &udp)
+    };
+    // UDP default: ICMP port-unreachable quoting the original.
+    host.tx
+        .send(udp_packet(Ipv4Addr::new(198, 51, 100, 1)))
+        .await
+        .unwrap();
+    let reply = recv_packet(&mut host).await;
+    assert_eq!(reply[9], 1, "expected ICMP reply");
+    assert_eq!((reply[20], reply[21]), (3, 3), "port unreachable");
+    assert_eq!(&reply[12..16], &Ipv4Addr::new(198, 51, 100, 1).octets());
+    assert_eq!(&reply[16..20], &client.octets());
+    // Quoted original header starts after ICMP header.
+    assert_eq!(
+        &reply[28 + 16..28 + 20],
+        &Ipv4Addr::new(198, 51, 100, 1).octets()
+    );
+
+    // UDP drop: silence.
+    host.tx
+        .send(udp_packet(Ipv4Addr::new(203, 0, 113, 1)))
+        .await
+        .unwrap();
+    expect_silence(&mut host).await;
+
+    let echo_packet = |dst: Ipv4Addr| {
+        let mut icmp = vec![8u8, 0, 0, 0, 0x12, 0x34, 0, 7];
+        icmp.extend_from_slice(b"ping");
+        let sum = checksum(&icmp);
+        icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+        ipv4_packet(client, dst, 1, &icmp)
+    };
+    // ICMP default: host-unreachable.
+    host.tx
+        .send(echo_packet(Ipv4Addr::new(192, 0, 2, 3)))
+        .await
+        .unwrap();
+    let reply = recv_packet(&mut host).await;
+    assert_eq!(reply[9], 1);
+    assert_eq!((reply[20], reply[21]), (3, 1), "host unreachable");
+
+    // ICMP reply: echo reply with id/sequence preserved.
+    host.tx
+        .send(echo_packet(Ipv4Addr::new(192, 0, 2, 1)))
+        .await
+        .unwrap();
+    let reply = recv_packet(&mut host).await;
+    assert_eq!(reply[9], 1);
+    assert_eq!(reply[20], 0, "echo reply");
+    assert_eq!(&reply[24..28], &[0x12, 0x34, 0, 7]);
+
+    // ICMP drop: silence.
+    host.tx
+        .send(echo_packet(Ipv4Addr::new(192, 0, 2, 2)))
+        .await
+        .unwrap();
+    expect_silence(&mut host).await;
+
+    let stats = handle.stats();
+    assert_eq!(stats.tcp_rejected, 2);
+    assert_eq!(stats.udp_rejected, 2);
+    assert_eq!(stats.icmp_echo_requests, 3);
+    handle.shutdown().await;
+}

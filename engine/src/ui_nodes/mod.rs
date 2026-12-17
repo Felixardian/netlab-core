@@ -1,14 +1,16 @@
-//! SBR `ui_*` config-document transforms, batch 1: default config
-//! and node import/editing.
+//! SBR `ui_*` config-document transforms: batch 1 default config
+//! and node import/editing, batch 2 subscription source
+//! apply/retain and provider document editing.
 //!
 //! Reference (SBR branch `Felixardian/sing-box`,
 //! `experimental/libbox/`): `ui_nodes.go` (ordered document values,
 //! reference scan, set/remove, default template),
 //! `ui_nodes_profile.go` (local-node marker, add/preserve),
 //! `ui_nodes_parse.go`, `ui_nodes_link.go`, `ui_nodes_scheme.go`,
-//! `ui_nodes_clash.go`, `ui_nodes_xhttp.go`, plus the detour-cycle
-//! helpers of `ui_nodes_subscription.go`. Reimplemented from those
-//! files' logic; test vectors come from the matching `*_test.go`.
+//! `ui_nodes_clash.go`, `ui_nodes_xhttp.go`,
+//! `ui_nodes_subscription.go`, `ui_providers.go` (document
+//! editing half). Reimplemented from those files' logic; test
+//! vectors come from the matching `*_test.go`.
 //!
 //! Documents are edited as ordered values, so key order, fields
 //! unknown to this code and integers beyond float64 precision reach
@@ -36,15 +38,23 @@
 mod clash;
 mod link;
 mod parse;
+mod providers;
 mod scheme;
+mod subscription;
 mod xhttp;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_batch2;
 
 use std::collections::{HashMap, HashSet};
 
 pub use parse::parse_nodes;
+pub use providers::{
+    apply_provider_subscription, list_config_providers, remove_provider_subscription,
+};
+pub use subscription::{apply_subscription_nodes, retain_subscription_nodes, SubscriptionUpdate};
 
 // ---------------------------------------------------------------------
 // Errors
@@ -1268,7 +1278,7 @@ fn local_prefix_of(header: &str) -> Option<&'static str> {
         .find(|prefix| header.starts_with(prefix))
 }
 
-fn local_tags(config: &str) -> UiResult<(Vec<String>, bool)> {
+pub(crate) fn local_tags(config: &str) -> UiResult<(Vec<String>, bool)> {
     let header = config.trim_start_matches([' ', '\t', '\r', '\n']);
     let Some(prefix) = local_prefix_of(header) else {
         return Ok((Vec::new(), false));
@@ -1281,7 +1291,7 @@ fn local_tags(config: &str) -> UiResult<(Vec<String>, bool)> {
     Ok((tags, true))
 }
 
-fn existing_local(root: &Object, tags: &[String]) -> Vec<String> {
+pub(crate) fn existing_local(root: &Object, tags: &[String]) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
     for tag in tags {
         let Some((_, _, node)) = find_node(root, tag) else {
@@ -1297,7 +1307,12 @@ fn existing_local(root: &Object, tags: &[String]) -> Vec<String> {
     kept
 }
 
-fn mark_config(config: &str, root: &Object, tags: &[String], mark_empty: bool) -> String {
+pub(crate) fn mark_config(
+    config: &str,
+    root: &Object,
+    tags: &[String],
+    mark_empty: bool,
+) -> String {
     let kept = existing_local(root, tags);
     if kept.is_empty() && !mark_empty {
         return config.to_string();
@@ -1316,7 +1331,7 @@ fn mark_config(config: &str, root: &Object, tags: &[String], mark_empty: bool) -
     format!("{LOCAL_PREFIX}{header}\n{body}")
 }
 
-fn encode_config(root: &Object, tags: &[String], mark_empty: bool) -> String {
+pub(crate) fn encode_config(root: &Object, tags: &[String], mark_empty: bool) -> String {
     let config = encode(&Value::Object(root.clone()), true);
     mark_config(&config, root, tags, mark_empty)
 }
@@ -1344,7 +1359,7 @@ fn preserve_inner(previous: &str, edited: &str) -> UiResult<String> {
 /// Reserves names against both outbounds and endpoints and rewrites
 /// detours inside the incoming batch to their final names. Repeated
 /// imports reuse identical nodes. Returns (added tags, skipped).
-fn place_config(
+pub(crate) fn place_config(
     root: &mut Object,
     incoming: &mut [Object],
     deduplicate: bool,
@@ -1526,7 +1541,7 @@ fn group_member(root: &Object, tag: &str) -> bool {
     tag.is_empty() || visit(root, tag, &mut HashMap::new())
 }
 
-fn append_groups(root: &mut Object, tags: &[String], default_profile: bool) {
+pub(crate) fn append_groups(root: &mut Object, tags: &[String], default_profile: bool) {
     let eligible: Vec<Value> = tags
         .iter()
         .filter(|tag| group_member(root, tag))

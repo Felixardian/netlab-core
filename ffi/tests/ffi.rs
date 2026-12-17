@@ -380,6 +380,7 @@ fn ffi_service_real_chain() {
               "url":"http://127.0.0.1:{}/generate_204","interval":"10m","idle_timeout":"1h"}}
           ],
           "route": {{
+            "auto_detect_interface": true,
             "rules": [
               {{"clash_mode":["Global"],"outbound":"block"}},
               {{"package_name":["com.example.app"],"outbound":"sel"}}
@@ -525,7 +526,7 @@ fn ffi_tun_open_tun_fd_real_chain() {
         "route_address": ["0.0.0.0/0"]
       }],
       "outbounds": [{"type": "direct", "tag": "direct"}],
-      "route": {"final": "direct"}
+      "route": {"final": "direct", "auto_detect_interface": true}
     }"#;
     let config_c = cstring(config);
     let mut err: *mut c_char = std::ptr::null_mut();
@@ -625,6 +626,16 @@ fn ffi_ui_node_transforms() {
     let default_config = result.out.unwrap();
     assert!(default_config.contains("\"certificate\""));
     assert!(default_config.contains("\"geosite-cn\""));
+    // The template passes check and format as-is
+    // (route.auto_detect_interface + reject method drop).
+    let default_c = cstring(&default_config);
+    let result = call_void(|err| unsafe { sbffi_check_config(default_c.as_ptr(), err) });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let result = call_json(|out, err| unsafe { sbffi_format_config(default_c.as_ptr(), out, err) });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let formatted = result.out.unwrap();
+    assert!(formatted.contains("\"auto_detect_interface\": true"));
+    assert!(formatted.contains("\"method\": \"drop\""));
 
     // Parse share links.
     let links = cstring(
@@ -702,4 +713,135 @@ fn ffi_ui_node_transforms() {
     );
     let result = call_json(|out, err| unsafe { sbffi_ui_parse_nodes(std::ptr::null(), out, err) });
     assert_eq!(result.code, SBFFI_INVALID);
+}
+
+#[test]
+fn ffi_ui_subscription_and_provider_transforms() {
+    // Subscription apply on the default template, refresh by tags,
+    // then retain as local nodes.
+    let result = call_json(|out, err| unsafe { sbffi_ui_default_config(out, err) });
+    let default_config = cstring(&result.out.unwrap());
+    let subscription = cstring(
+        "ss://aes-256-gcm:password@203.0.113.1:8388#New\n\
+         vless://b831381d-6324-4d53-ad4f-8cda48b30811@203.0.113.2:443?type=kcp#Skipped\n",
+    );
+    let empty_tags = cstring("[]");
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_apply_subscription_nodes(
+            default_config.as_ptr(),
+            subscription.as_ptr(),
+            empty_tags.as_ptr(),
+            1,
+            out,
+            err,
+        )
+    });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let update: serde_json::Value = serde_json::from_str(&result.out.unwrap()).unwrap();
+    assert_eq!(update["added"], 1);
+    assert_eq!(update["skipped"], 1);
+    assert_eq!(update["tags"], "[\"New\"]");
+    assert!(update["warnings"]
+        .as_str()
+        .unwrap()
+        .contains("transport of this node is not supported"));
+    let config = update["config"].as_str().unwrap().to_string();
+    assert!(config.contains("\"New\""));
+    let config_c = cstring(&config);
+    let result = call_void(|err| unsafe { sbffi_check_config(config_c.as_ptr(), err) });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+
+    // Refresh with the persisted tags replaces only owned nodes.
+    let tags = cstring(update["tags"].as_str().unwrap());
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_apply_subscription_nodes(
+            config_c.as_ptr(),
+            subscription.as_ptr(),
+            tags.as_ptr(),
+            1,
+            out,
+            err,
+        )
+    });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let refreshed: serde_json::Value = serde_json::from_str(&result.out.unwrap()).unwrap();
+    assert_eq!(refreshed["config"].as_str().unwrap(), config);
+
+    // Retain releases the source nodes to local ownership.
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_retain_subscription_nodes(config_c.as_ptr(), tags.as_ptr(), out, err)
+    });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    assert!(result
+        .out
+        .unwrap()
+        .starts_with("// sbr-local-nodes: [\"New\"]"));
+
+    // Provider document editing: apply with a checked group, list,
+    // remove. Same URL under another tag stays independent.
+    let base = cstring(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"},
+           {"type":"selector","tag":"proxy","outbounds":["direct"]},
+           {"type":"urltest","tag":"auto","outbounds":["direct"]}],
+           "route":{"final":"proxy"}}"#,
+    );
+    let entry = cstring(
+        r#"{"type":"remote","tag":"airport","url":"https://example.com/sub","update_interval":"1h"}"#,
+    );
+    let groups = cstring(r#"["proxy"]"#);
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_apply_provider_subscription(
+            base.as_ptr(),
+            entry.as_ptr(),
+            groups.as_ptr(),
+            out,
+            err,
+        )
+    });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let with_provider = result.out.unwrap();
+    let with_provider_c = cstring(&with_provider);
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_list_config_providers(with_provider_c.as_ptr(), out, err)
+    });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let listed: serde_json::Value = serde_json::from_str(&result.out.unwrap()).unwrap();
+    assert_eq!(listed["providers"][0]["tag"], "airport");
+    assert_eq!(listed["providers"][0]["groups"][0], "proxy");
+    assert_eq!(listed["providers"][0]["updateInterval"], "1h");
+    assert_eq!(listed["groups"][1]["tag"], "auto");
+
+    let tag = cstring("airport");
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_remove_provider_subscription(with_provider_c.as_ptr(), tag.as_ptr(), out, err)
+    });
+    assert_eq!(result.code, SBFFI_OK, "{:?}", result.err);
+    let removed = result.out.unwrap();
+    assert!(!removed.contains("\"providers\""), "{removed}");
+
+    // Error paths are explicit.
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_apply_subscription_nodes(
+            std::ptr::null(),
+            subscription.as_ptr(),
+            empty_tags.as_ptr(),
+            0,
+            out,
+            err,
+        )
+    });
+    assert_eq!(result.code, SBFFI_INVALID);
+    let empty = cstring("");
+    let result = call_json(|out, err| unsafe {
+        sbffi_ui_apply_subscription_nodes(
+            empty.as_ptr(),
+            subscription.as_ptr(),
+            empty_tags.as_ptr(),
+            0,
+            out,
+            err,
+        )
+    });
+    assert_eq!(result.code, SBFFI_ERROR);
+    assert_eq!(result.err.unwrap(), "a current configuration is required");
 }

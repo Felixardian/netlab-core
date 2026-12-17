@@ -7,8 +7,27 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteDecision {
     Outbound(String),
-    Reject,
+    /// Rule action reject with its effective method (flood
+    /// protection already applied by the engine). Packet inbounds
+    /// (tun) answer per method; stream inbounds just close.
+    Reject {
+        method: option::RejectMethod,
+        no_drop: bool,
+    },
     HijackDns,
+}
+
+impl RouteDecision {
+    pub fn reject_default() -> Self {
+        RouteDecision::Reject {
+            method: option::RejectMethod::Default,
+            no_drop: false,
+        }
+    }
+
+    pub fn is_reject(&self) -> bool {
+        matches!(self, RouteDecision::Reject { .. })
+    }
 }
 
 /// A matched sniff rule action (route/route.go actionSniff):

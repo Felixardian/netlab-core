@@ -15,8 +15,8 @@
 //! the client offers it.
 
 use super::server::{forward_udp, relay_routed, relay_routed_full, target_of};
+use adapter::DialContext;
 use adapter::ReplySink;
-use adapter::{DialContext, RouteDecision};
 use common::{msg, BoxStream, CoreError, UdpAddr};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -1002,7 +1002,7 @@ async fn naive_h3_request(
     let (host, port) = common::split_host_port(&authority, 443);
     let target = target_of(tag, host, port, "tcp", Some(source), None);
     let plan = engine.route_plan(&target, 0, false)?;
-    if plan.decision == Some(RouteDecision::Reject) {
+    if plan.decision.as_ref().is_some_and(|d| d.is_reject()) {
         let response = http::Response::builder().status(403).body(()).unwrap();
         let _ = stream.send_response(response).await;
         let _ = stream.finish().await;

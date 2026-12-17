@@ -276,3 +276,40 @@ async fn udp_dns_real_loopback() {
         "upstream must receive UDP datagram"
     );
 }
+
+#[tokio::test]
+async fn dns_reject_methods_drop_and_rcode() {
+    // DNS reject (option/rule_action.go DNSRejectActionOptions):
+    // default replies REFUSED (or the configured rcode), drop
+    // discards the query.
+    let json = r#"{
+      "dns": {
+        "servers": [{"type":"hosts","tag":"hosts",
+                     "predefined":{"host.test":["127.0.0.1"]}}],
+        "rules": [
+          {"domain":"drop.test","action":"reject","method":"drop"},
+          {"domain":"nx.test","action":"reject","rcode":"NXDOMAIN"},
+          {"domain":"refused.test","action":"reject"}
+        ],
+        "final": "hosts"
+      },
+      "outbounds": [{"type":"direct","tag":"direct"}]
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let error = engine
+        .dns_exchange(&Message::query(1, "drop.test", TYPE_A), "in")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("dropped by reject rule"), "{error}");
+    let resp = engine
+        .dns_exchange(&Message::query(2, "nx.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(resp.rcode(), 3);
+    let resp = engine
+        .dns_exchange(&Message::query(3, "refused.test", TYPE_A), "in")
+        .await
+        .unwrap();
+    assert_eq!(resp.rcode(), 5);
+}

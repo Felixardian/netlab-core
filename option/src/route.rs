@@ -3,10 +3,13 @@
 //! `option/rule_action.go`).
 //!
 //! Deviations (explicit): geoip/geosite legacy fields, find_neighbor,
-//! dhcp_lease_files, auto_detect_interface, override_android_vpn,
+//! dhcp_lease_files, override_android_vpn,
 //! default_interface/mark/network_strategy/network_type/http_client
 //! are accepted only when absent/false/empty; setting them errors
-//! listing all (platform interface layer not wired). find_process is
+//! listing all (platform interface layer not wired for those).
+//! auto_detect_interface is implemented: egress sockets go through
+//! the host platform control (libbox AutoDetectInterfaceControl /
+//! default-interface binding, see common::platform). find_process is
 //! accepted: process conditions match host-injected metadata only.
 
 use crate::*;
@@ -19,6 +22,35 @@ pub struct Route {
     pub final_outbound: Option<String>,
     pub default_domain_resolver: Option<DomainResolver>,
     pub find_process: bool,
+    /// option/route.go AutoDetectInterface: egress dials bind to /
+    /// are protected on the host default interface.
+    pub auto_detect_interface: bool,
+}
+
+/// Reject action method (constant/rule.go
+/// RuleActionRejectMethod*, option/rule_action.go
+/// RejectActionOptions): route rules accept default/drop/reply,
+/// DNS rules default/drop only. `default` replies (TCP RST / ICMP
+/// port-unreachable for route, REFUSED for DNS), `drop` silently
+/// discards, `reply` answers ICMP echo requests. Unless `no_drop`
+/// is set, 50 triggers within 30s temporarily overwrite the method
+/// to `drop` (flood protection, engine side).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RejectMethod {
+    #[default]
+    Default,
+    Drop,
+    Reply,
+}
+
+impl RejectMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RejectMethod::Default => "default",
+            RejectMethod::Drop => "drop",
+            RejectMethod::Reply => "reply",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,7 +75,7 @@ impl Rule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RuleAction {
     Route {
         outbound: String,
@@ -63,9 +95,20 @@ pub enum RuleAction {
         sniffers: Vec<String>,
         timeout: Option<String>,
     },
-    #[default]
-    Reject,
+    Reject {
+        method: RejectMethod,
+        no_drop: bool,
+    },
     HijackDns,
+}
+
+impl Default for RuleAction {
+    fn default() -> Self {
+        RuleAction::Reject {
+            method: RejectMethod::Default,
+            no_drop: false,
+        }
+    }
 }
 
 pub(crate) fn parse_route(v: &Value) -> Result<Route, ConfigError> {
@@ -99,7 +142,6 @@ pub(crate) fn parse_route(v: &Value) -> Result<Route, ConfigError> {
         "geosite",
         "find_neighbor",
         "dhcp_lease_files",
-        "auto_detect_interface",
         "override_android_vpn",
         "default_interface",
         "default_mark",
@@ -126,6 +168,7 @@ pub(crate) fn parse_route(v: &Value) -> Result<Route, ConfigError> {
     let mut route = Route {
         final_outbound: get_str(obj, "final"),
         find_process: get_bool(obj, "find_process"),
+        auto_detect_interface: get_bool(obj, "auto_detect_interface"),
         default_domain_resolver: match obj.get("default_domain_resolver") {
             Some(v) => Some(parse_domain_resolver(v)?),
             None => None,
@@ -259,13 +302,20 @@ fn parse_action(
             Ok(RuleAction::Sniff { sniffers, timeout })
         }
         Some("reject") => {
-            let method = get_str(obj, "method").unwrap_or_default();
-            if !matches!(method.as_str(), "" | "default") {
-                return Err(invalid(format!(
-                    "route reject method {method} unimplemented"
-                )));
+            // option/rule_action.go RejectActionOptions.
+            let method = match get_str(obj, "method").as_deref() {
+                None | Some("" | "default") => RejectMethod::Default,
+                Some("drop") => RejectMethod::Drop,
+                Some("reply") => RejectMethod::Reply,
+                Some(other) => {
+                    return Err(invalid(format!("unknown reject method: {other}")));
+                }
+            };
+            let no_drop = get_bool(obj, "no_drop");
+            if method == RejectMethod::Drop && no_drop {
+                return Err(invalid("no_drop is not available in current context"));
             }
-            Ok(RuleAction::Reject)
+            Ok(RuleAction::Reject { method, no_drop })
         }
         Some("hijack-dns") => Ok(RuleAction::HijackDns),
         Some(other) => Err(invalid(format!("unimplemented route rule action: {other}"))),
@@ -330,7 +380,7 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
                 rules,
                 invert: get_bool(obj, "invert"),
                 action: if nested {
-                    RuleAction::Reject
+                    RuleAction::default()
                 } else {
                     parse_action(obj, nested)?
                 },
@@ -343,7 +393,7 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
             check_keys(obj, &allowed, "route rule")?;
             let conditions = parse_conditions(obj, "route rule")?;
             let action = if nested {
-                RuleAction::Reject
+                RuleAction::default()
             } else {
                 parse_action(obj, nested)?
             };
@@ -352,7 +402,7 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
             // route-options) are valid.
             if conditions.is_empty()
                 && !nested
-                && action == RuleAction::Reject
+                && action == RuleAction::default()
                 && get_str(obj, "action").is_none()
             {
                 return Err(invalid("empty route rule"));

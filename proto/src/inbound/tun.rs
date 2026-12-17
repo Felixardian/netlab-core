@@ -56,13 +56,23 @@
 //! - ICMP echo is answered locally by the stack instead of being
 //!   forwarded to the destination through a ping socket
 //!   (sing-tun `ping/destination.go`); it proves stack reachability,
-//!   not destination reachability.
+//!   not destination reachability. A route reject rule matching the
+//!   echo (network `icmp`) is honored first: method `default`
+//!   answers ICMP host-unreachable, `drop` discards, `reply`
+//!   answers the echo reply (option/rule_action.go reject).
+//! - Route reject on tun flows (JudgeFlow): TCP method `default`
+//!   (and `reply`, which is ICMP-only upstream) leaves the SYN to
+//!   the stack, which answers RST; `drop` discards the SYN
+//!   silently. UDP `default` answers ICMP port-unreachable,
+//!   `drop` discards. Non-tun inbounds just close, as upstream.
 //! - Fragmented IP packets are dropped and counted.
 //! - `address` must be non-empty (the stack needs interface
 //!   addresses; official defers this to the platform interface).
 
 use adapter::{DialContext, PacketChannel, RouteDecision};
-use common::{build_udp_packet, msg, CoreError, Target};
+use common::{
+    build_icmp_echo_reply, build_icmp_unreachable, build_udp_packet, msg, CoreError, Target,
+};
 use option::TunOptions;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
@@ -688,7 +698,8 @@ async fn handle_packet(
                 .any(|f| f.src == (parsed.src, src_port) && f.dst == (parsed.dst, dst_port));
             if syn && !ack && !known {
                 // JudgeFlow (protocol/tun/inbound.go): reject verdict
-                // means no listening socket, stack answers RST.
+                // means no listening socket, stack answers RST;
+                // method drop discards the SYN silently instead.
                 let target = Target {
                     host: parsed.dst.to_string(),
                     port: dst_port,
@@ -700,9 +711,11 @@ async fn handle_packet(
                         ..Default::default()
                     },
                 };
-                if matches!(engine.route(&target), Ok(RouteDecision::Reject)) {
+                if let Ok(RouteDecision::Reject { method, .. }) = engine.route(&target) {
                     stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
-                    device.rx.push_back(packet);
+                    if method != option::RejectMethod::Drop {
+                        device.rx.push_back(packet);
+                    }
                     return;
                 }
                 let mut socket = tcp::Socket::new(
@@ -760,8 +773,24 @@ async fn handle_packet(
                     ..Default::default()
                 },
             };
+            let decision = engine.route(&target);
             let hijack = hijack_addrs.contains(&parsed.dst)
-                || matches!(engine.route(&target), Ok(RouteDecision::HijackDns));
+                || matches!(decision, Ok(RouteDecision::HijackDns));
+            if !hijack {
+                if let Ok(RouteDecision::Reject { method, .. }) = decision {
+                    // JudgeFlow reject: default answers ICMP
+                    // port-unreachable, drop discards silently.
+                    stats.udp_rejected.fetch_add(1, Ordering::Relaxed);
+                    if method != option::RejectMethod::Drop {
+                        let reply = build_icmp_unreachable(&packet, true);
+                        if !reply.is_empty() {
+                            stats.packets_out.fetch_add(1, Ordering::Relaxed);
+                            let _ = host_tx.try_send(reply);
+                        }
+                    }
+                    return;
+                }
+            }
             if hijack {
                 // NewDNSPacket -> router.HijackDNSPacket; reply is a
                 // synthesized UDP packet (sing-tun flow_dns.go).
@@ -814,8 +843,34 @@ async fn handle_packet(
             }
         }
         PROTO_ICMPV4 | PROTO_ICMPV6 => {
-            if payload.first() == Some(&8) || payload.first() == Some(&128) {
+            let echo = payload.first() == Some(&8) || payload.first() == Some(&128);
+            if echo {
                 stats.icmp_echo_requests.fetch_add(1, Ordering::Relaxed);
+                // Route reject for ICMP echo (rule_action.go):
+                // default = host-unreachable, drop = discard,
+                // reply = echo reply.
+                let target = Target {
+                    host: parsed.dst.to_string(),
+                    port: 0,
+                    network: "icmp".into(),
+                    inbound: tag.to_string(),
+                    meta: common::TargetMeta {
+                        source_ip: Some(parsed.src),
+                        ..Default::default()
+                    },
+                };
+                if let Ok(RouteDecision::Reject { method, .. }) = engine.route(&target) {
+                    let reply = match method {
+                        option::RejectMethod::Default => build_icmp_unreachable(&packet, false),
+                        option::RejectMethod::Drop => Vec::new(),
+                        option::RejectMethod::Reply => build_icmp_echo_reply(&packet),
+                    };
+                    if !reply.is_empty() {
+                        stats.packets_out.fetch_add(1, Ordering::Relaxed);
+                        let _ = host_tx.try_send(reply);
+                    }
+                    return;
+                }
             }
             // Stack answers echo locally (deviation: official forwards
             // via ping socket, sing-tun ping/destination.go).

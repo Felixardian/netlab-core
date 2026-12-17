@@ -336,3 +336,121 @@ pub fn build_udp_packet(
         _ => Vec::new(),
     }
 }
+
+const PROTO_ICMPV4: u8 = 1;
+const PROTO_ICMPV6: u8 = 58;
+
+/// Wrap an ICMP(v6) message in an IP packet src -> dst.
+fn build_icmp_packet(src: IpAddr, dst: IpAddr, message: &[u8]) -> Vec<u8> {
+    match (src, dst) {
+        (IpAddr::V4(src4), IpAddr::V4(dst4)) => {
+            let total = 20 + message.len();
+            let mut packet = Vec::with_capacity(total);
+            packet.extend_from_slice(&[0x45, 0]);
+            packet.extend_from_slice(&(total as u16).to_be_bytes());
+            packet.extend_from_slice(&[0, 0, 0x40, 0, 64, PROTO_ICMPV4, 0, 0]);
+            packet.extend_from_slice(&src4.octets());
+            packet.extend_from_slice(&dst4.octets());
+            let ip_sum = checksum(&packet);
+            packet[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+            let mut message = message.to_vec();
+            message[2..4].copy_from_slice(&[0, 0]);
+            let sum = checksum(&message);
+            message[2..4].copy_from_slice(&sum.to_be_bytes());
+            packet.extend_from_slice(&message);
+            packet
+        }
+        (IpAddr::V6(src6), IpAddr::V6(dst6)) => {
+            let mut packet = Vec::with_capacity(40 + message.len());
+            packet.extend_from_slice(&[0x60, 0, 0, 0]);
+            packet.extend_from_slice(&(message.len() as u16).to_be_bytes());
+            packet.extend_from_slice(&[PROTO_ICMPV6, 64]);
+            packet.extend_from_slice(&src6.octets());
+            packet.extend_from_slice(&dst6.octets());
+            let mut pseudo = Vec::new();
+            pseudo.extend_from_slice(&src6.octets());
+            pseudo.extend_from_slice(&dst6.octets());
+            pseudo.extend_from_slice(&(message.len() as u32).to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, PROTO_ICMPV6]);
+            let mut message = message.to_vec();
+            message[2..4].copy_from_slice(&[0, 0]);
+            pseudo.extend_from_slice(&message);
+            let sum = checksum(&pseudo);
+            message[2..4].copy_from_slice(&sum.to_be_bytes());
+            packet.extend_from_slice(&message);
+            packet
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Source/destination and header length of an IP packet.
+fn ip_endpoints(packet: &[u8]) -> Option<(IpAddr, IpAddr, usize)> {
+    match packet.first()? >> 4 {
+        4 if packet.len() >= 20 => {
+            let ihl = (packet[0] & 0x0f) as usize * 4;
+            if ihl < 20 || packet.len() < ihl {
+                return None;
+            }
+            Some((
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    packet[12], packet[13], packet[14], packet[15],
+                )),
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    packet[16], packet[17], packet[18], packet[19],
+                )),
+                ihl,
+            ))
+        }
+        6 if packet.len() >= 40 => {
+            let mut src = [0u8; 16];
+            let mut dst = [0u8; 16];
+            src.copy_from_slice(&packet[8..24]);
+            dst.copy_from_slice(&packet[24..40]);
+            Some((
+                IpAddr::V6(std::net::Ipv6Addr::from(src)),
+                IpAddr::V6(std::net::Ipv6Addr::from(dst)),
+                40,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// ICMP destination-unreachable answering `original` (route reject
+/// method `default`: port-unreachable for UDP, host-unreachable
+/// for ICMP echo; sing-tun stack reject replies). Empty when the
+/// packet cannot be parsed.
+pub fn build_icmp_unreachable(original: &[u8], port: bool) -> Vec<u8> {
+    let Some((src, dst, header_len)) = ip_endpoints(original) else {
+        return Vec::new();
+    };
+    let quote_len = (header_len + 8).min(original.len());
+    let (kind, code) = match (dst, port) {
+        (IpAddr::V4(_), true) => (3, 3),
+        (IpAddr::V4(_), false) => (3, 1),
+        (IpAddr::V6(_), true) => (1, 4),
+        (IpAddr::V6(_), false) => (1, 3),
+    };
+    let mut message = vec![kind, code, 0, 0, 0, 0, 0, 0];
+    message.extend_from_slice(&original[..quote_len]);
+    build_icmp_packet(dst, src, &message)
+}
+
+/// ICMP echo reply answering an echo request packet (route reject
+/// method `reply`). Empty when not an echo request.
+pub fn build_icmp_echo_reply(original: &[u8]) -> Vec<u8> {
+    let Some((src, dst, header_len)) = ip_endpoints(original) else {
+        return Vec::new();
+    };
+    let payload = &original[header_len.min(original.len())..];
+    let reply_type = match (dst, payload.first()) {
+        (IpAddr::V4(_), Some(8)) => 0,
+        (IpAddr::V6(_), Some(128)) => 129,
+        _ => return Vec::new(),
+    };
+    let mut message = payload.to_vec();
+    message[0] = reply_type;
+    message[1] = 0;
+    build_icmp_packet(dst, src, &message)
+}

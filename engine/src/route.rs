@@ -39,8 +39,12 @@ impl Engine {
                 continue;
             }
             match rule.action() {
-                RuleAction::Reject => {
-                    plan.decision = Some(RouteDecision::Reject);
+                RuleAction::Reject { method, no_drop } => {
+                    let method = self.reject_effective_method("route", index, *method, *no_drop);
+                    plan.decision = Some(RouteDecision::Reject {
+                        method,
+                        no_drop: *no_drop,
+                    });
                     return Ok(plan);
                 }
                 RuleAction::HijackDns => {
@@ -113,6 +117,37 @@ impl Engine {
         Ok(plan)
     }
 
+    /// Reject flood protection (route/rule/rule_action.go
+    /// RuleActionReject.Error, dns/router.go): without `no_drop`,
+    /// the 51st trigger within 30s and later ones are overwritten
+    /// to `drop` until the window drains. Counted per rule.
+    pub(crate) fn reject_effective_method(
+        &self,
+        kind: &'static str,
+        rule_index: usize,
+        method: option::RejectMethod,
+        no_drop: bool,
+    ) -> option::RejectMethod {
+        if no_drop || method == option::RejectMethod::Drop {
+            return method;
+        }
+        let now = std::time::Instant::now();
+        let mut triggers = self.reject_triggers.lock().unwrap();
+        let window = triggers.entry((kind, rule_index)).or_default();
+        while window
+            .front()
+            .is_some_and(|at| now.duration_since(*at) > std::time::Duration::from_secs(30))
+        {
+            window.pop_front();
+        }
+        window.push_back(now);
+        if window.len() > 50 {
+            option::RejectMethod::Drop
+        } else {
+            method
+        }
+    }
+
     pub(crate) fn rule_matches(&self, rule: &Rule, target: &Target) -> bool {
         match rule {
             Rule::Default { conditions, .. } => self.conditions_match(conditions, target, false),
@@ -130,5 +165,52 @@ impl Engine {
                 matched ^ invert
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+    use option::RejectMethod;
+
+    #[test]
+    fn reject_flood_overwrites_to_drop_after_50() {
+        let engine = Engine::new(
+            option::parse(r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#).unwrap(),
+        );
+        for _ in 0..50 {
+            assert_eq!(
+                engine.reject_effective_method("route", 0, RejectMethod::Default, false),
+                RejectMethod::Default
+            );
+        }
+        assert_eq!(
+            engine.reject_effective_method("route", 0, RejectMethod::Default, false),
+            RejectMethod::Drop
+        );
+        assert_eq!(
+            engine.reject_effective_method("route", 0, RejectMethod::Reply, false),
+            RejectMethod::Drop
+        );
+        // Other rules and the DNS side count separately; no_drop
+        // and explicit drop are never overwritten.
+        assert_eq!(
+            engine.reject_effective_method("route", 1, RejectMethod::Default, false),
+            RejectMethod::Default
+        );
+        assert_eq!(
+            engine.reject_effective_method("dns", 0, RejectMethod::Default, false),
+            RejectMethod::Default
+        );
+        for _ in 0..60 {
+            assert_eq!(
+                engine.reject_effective_method("route", 2, RejectMethod::Default, true),
+                RejectMethod::Default
+            );
+        }
+        assert_eq!(
+            engine.reject_effective_method("route", 0, RejectMethod::Drop, false),
+            RejectMethod::Drop
+        );
     }
 }

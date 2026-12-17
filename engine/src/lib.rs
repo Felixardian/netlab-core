@@ -75,6 +75,12 @@ pub struct Engine {
     pub(crate) rule_sets_state: ruleset::RuleSetsState,
     pub(crate) rule_sets_started: Mutex<bool>,
     pub(crate) host_environment: Mutex<common::HostEnvironment>,
+    /// Reject flood protection (route/rule/rule_action.go): trigger
+    /// times per rule, keyed ("route"|"dns", rule index); after 50
+    /// triggers in 30s the method is overwritten to drop unless
+    /// the rule sets no_drop.
+    pub(crate) reject_triggers:
+        Mutex<HashMap<(&'static str, usize), std::collections::VecDeque<std::time::Instant>>>,
     pub(crate) provider_load_error: Mutex<Option<String>>,
     pub(crate) udp_sessions: Arc<udp::UdpSessions>,
     pub(crate) wg_clients: tokio::sync::Mutex<HashMap<String, Arc<dyn adapter::Endpoint>>>,
@@ -295,6 +301,7 @@ impl Engine {
             rule_sets_state: Mutex::new(HashMap::new()),
             rule_sets_started: Mutex::new(false),
             host_environment: Mutex::new(common::HostEnvironment::default()),
+            reject_triggers: Mutex::new(HashMap::new()),
             provider_load_error: Mutex::new(None),
             udp_sessions: Arc::new(udp::UdpSessions::new()),
             wg_clients: tokio::sync::Mutex::new(HashMap::new()),
@@ -758,7 +765,7 @@ impl Engine {
                 let stream = self.dial_leaf(&leaf, target, 0).await?;
                 Ok(self.track_connection(stream, target, &leaf))
             }
-            RouteDecision::Reject => Err(msg("rejected by route rule")),
+            RouteDecision::Reject { .. } => Err(msg("rejected by route rule")),
             RouteDecision::HijackDns => Err(msg("hijack-dns handled at inbound")),
         }
     }
@@ -1897,7 +1904,7 @@ impl Engine {
                 self.listen_packet_leaf(&leaf, &dst, &udp_target.inbound, 0)
                     .await
             }
-            RouteDecision::Reject => Err(msg("rejected by route rule")),
+            RouteDecision::Reject { .. } => Err(msg("rejected by route rule")),
             RouteDecision::HijackDns => Err(msg("hijack-dns handled at inbound")),
         }
     }
@@ -3028,6 +3035,11 @@ impl Engine {
         ),
         CoreError,
     > {
+        // route.auto_detect_interface: egress control through the
+        // host platform (protect callback / default-interface
+        // binding, common::platform). Set before any service or
+        // provider dial.
+        common::set_auto_detect_interface(self.options.route.auto_detect_interface);
         self.start_services().await?;
         self.start_rule_sets().await?;
         self.start_providers().await?;

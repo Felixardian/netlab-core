@@ -41,6 +41,37 @@ pub(crate) fn clash_yaml(content: &str) -> Option<(Vec<Value>, bool)> {
     Some((list, has_providers))
 }
 
+/// Names of the discarded Clash proxy-groups (subscription
+/// detours naming one must not rebind to a local group). Decoder
+/// errors are swallowed: they can quote subscription credentials,
+/// and the node parser already validated the document.
+pub(crate) fn clash_group_names(content: &str) -> Vec<String> {
+    let Ok(mut document) = serde_yaml::from_str::<serde_yaml::Value>(content) else {
+        return Vec::new();
+    };
+    if document.apply_merge().is_err() {
+        return Vec::new();
+    }
+    let Some(groups) = document
+        .as_mapping()
+        .and_then(|mapping| mapping.get(serde_yaml::Value::String("proxy-groups".into())))
+        .and_then(|value| value.as_sequence())
+    else {
+        return Vec::new();
+    };
+    groups
+        .iter()
+        .filter_map(|group| {
+            group
+                .as_mapping()
+                .and_then(|mapping| mapping.get(serde_yaml::Value::String("name".into())))
+                .and_then(|name| name.as_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
 /// Decoded YAML as document values. YAML keeps no key order worth
 /// having here, so keys are sorted.
 fn from_yaml(value: &serde_yaml::Value, depth: usize) -> Value {

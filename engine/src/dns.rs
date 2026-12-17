@@ -529,7 +529,7 @@ impl Engine {
             disable_optimistic_cache: ctx.disable_optimistic_cache,
             timeout: ctx.timeout,
         };
-        for rule in &self.options.dns.rules {
+        for (rule_index, rule) in self.options.dns.rules.iter().enumerate() {
             let response_ips: Vec<IpAddr> = evaluated
                 .as_ref()
                 .map(|resp| resp.answers.iter().filter_map(|rr| rr.ip()).collect())
@@ -578,12 +578,18 @@ impl Engine {
                 DnsAction::RouteOptions { options } => {
                     pending = pending.with_options(options);
                 }
-                DnsAction::Reject { method } => {
-                    if method == "drop" {
+                DnsAction::Reject {
+                    method,
+                    no_drop,
+                    rcode,
+                } => {
+                    let method = self.reject_effective_method("dns", rule_index, *method, *no_drop);
+                    if method == option::RejectMethod::Drop {
                         return Err(msg("dns: query dropped by reject rule"));
                     }
-                    // dns/router.go: default reject replies REFUSED.
-                    return Ok(query.response_to(5));
+                    // dns/router.go: default reject replies REFUSED
+                    // (or the configured rcode).
+                    return Ok(query.response_to(rcode.unwrap_or(5)));
                 }
                 DnsAction::Predefined {
                     rcode,

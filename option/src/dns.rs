@@ -154,11 +154,14 @@ pub enum DnsAction {
     /// Return the evaluated response (dns/router.go).
     Respond,
     /// Non-terminal query options for later actions.
-    RouteOptions {
-        options: DnsActionOptions,
-    },
+    RouteOptions { options: DnsActionOptions },
+    /// option/rule_action.go DNSRejectActionOptions: method
+    /// default (REFUSED reply, or `rcode` when set) / drop; the
+    /// route-only `reply` method is unknown here.
     Reject {
-        method: String,
+        method: RejectMethod,
+        no_drop: bool,
+        rcode: Option<u16>,
     },
     Predefined {
         rcode: Option<u16>,
@@ -708,11 +711,26 @@ pub(crate) fn parse_dns_action(
             Ok(DnsAction::RouteOptions { options })
         }
         Some("reject") => {
-            let method = get_str(obj, "method").unwrap_or_else(|| "default".into());
-            if !["default", "drop", "reply"].contains(&method.as_str()) {
-                return Err(invalid(format!("unknown reject method: {method}")));
+            // option/rule_action.go DNSRejectActionOptions.
+            let method = match get_str(obj, "method").as_deref() {
+                None | Some("" | "default") => RejectMethod::Default,
+                Some("drop") => RejectMethod::Drop,
+                Some(other) => {
+                    return Err(invalid(format!("unknown reject method: {other}")));
+                }
+            };
+            let no_drop = get_bool(obj, "no_drop");
+            if method == RejectMethod::Drop && no_drop {
+                return Err(invalid("no_drop is not available in current context"));
             }
-            Ok(DnsAction::Reject { method })
+            Ok(DnsAction::Reject {
+                method,
+                no_drop,
+                rcode: match obj.get("rcode") {
+                    Some(v) => Some(rcode_code(v)?),
+                    None => None,
+                },
+            })
         }
         Some("predefined") => Ok(DnsAction::Predefined {
             rcode: match obj.get("rcode") {
