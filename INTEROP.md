@@ -3,14 +3,9 @@
 Reference: SagerNet/sing-box `v1.15.0-beta.1` `test/` directory
 (read-only text inventory: `func Test*` names + docker image
 constants; no official test files copied, cases rewritten by
-semantics). Official suite: 135 Test functions across
-shadowsocks (classic/2022/EIH/legacy/mux/UoT/obfs/none),
-vmess/vless transports (ws/grpc/httpupgrade/quic/mux), reality,
-trojan, hysteria/hysteria2 (incl. port hopping), tuic, naive,
-shadowtls, socks, http (h2/h3/forward), wireguard, masque,
-ikev2, openvpn, openconnect, ech, ktls, brutal, mux, clash,
-v2ray api. Suites: testSuit (TCP+UDP), testSuitSimple,
-testQUIC, testSuitLargeUDP, goleak leak checks.
+semantics). Official suite: 135 Test functions in 47 files.
+Suites: testSuit (TCP+UDP), testSuitSimple, testQUIC,
+testSuitLargeUDP, goleak leak checks.
 
 Official docker peers: ghcr.io/shadowsocks/ssserver-rust,
 ghcr.io/shadowsocks/sslocal-rust, mritd/shadowsocks (legacy),
@@ -22,25 +17,89 @@ nginx:stable, plus locally built openvpn/openconnect images.
 ## Current Rust interop coverage
 
 - Python binary matrix (`scripts/interop/run_matrix.py`,
-  workflow job `matrix`): 8 protocols x 2 directions
-  (ss2022, trojan, vmess, vless, vless-vision, hysteria2,
-  tuic, anytls), TCP small + 256 KiB SHA256 via SOCKS5.
+  workflow job `matrix`): 20 protocols x 2 directions
+  (ss2022, ss-aes128, ss-aes256, ss-chacha, ss2022-aes256,
+  ss2022-chacha, trojan, vmess, vless, vless-vision, vless-ws,
+  vmess-ws, trojan-ws, hysteria2, hysteria2-salamander, tuic,
+  anytls, socks, http, naive), TCP small + 256 KiB SHA256 via
+  SOCKS5. New cases verified locally against the official
+  binary 2026-12-17 (TCP ones; UDP salamander relies on CI,
+  sandbox UDP is restricted).
 - Docker peers (`box/tests/interop.rs`, workflow job
   `docker-peers`, `#[ignore]` + `SINGBOX_RUST_INTEROP=1`):
   ss2022 outbound vs ssserver-rust, ss2022 inbound vs official
   image, vless-vision outbound vs official, hysteria2 outbound
-  vs official; TCP small + 256 KiB + UDP roundtrip.
+  vs official; TCP small + 256 KiB + UDP roundtrip. First run
+  3/4 (ss2022 inbound UDP codec bug, fixed), second run 4/4
+  (dispatch 50008821135).
 - Official image: ghcr.io/sagernet/sing-box:v1.15.0-beta.1
-  (tag verified present 2026-12-17).
+  (tag verified present 2026-12-17). Official binary and peer
+  images are actions/cache-cached (restore-hit verified).
+
+## Known interop failures found, not hidden
+
+- snell v6 client (unshaped and unsafe-raw) times out against
+  the official snell server (2026-12-17 local matrix --only
+  snell). Kept out of the default matrix until the record
+  layer is fixed; rust snell inbound is unimplemented
+  (platform item), so go_to_rust is an explicit skip.
+
+## Per-file official test inventory vs coverage
+
+| official file | Test fns | area | Rust coverage |
+| --- | ---: | --- | --- |
+| box_test.go | 1 | self box start | partial (workspace e2e) |
+| brutal_test.go | 4 | hy2 brutal cc | not covered |
+| clash_*_test.go | 0 | clash api | partial (clash_api e2e, panel endpoints) |
+| direct_test.go | 0 | direct | covered (self e2e) |
+| docker_test.go | 0 | docker peer helpers | covered (interop.rs) |
+| domain_inbound_test.go | 1 | domain inbound | not covered |
+| ech_test.go | 3 | ECH | not covered (client ECH implemented) |
+| endpoint_udp_nat_test.go | 1 | endpoint UDP NAT | not covered |
+| http_forward_test.go | 10 | http forward | partial (http matrix) |
+| http_h2_test.go | 9 | http h2 | not covered |
+| http_h3_test.go | 6 | http h3 | not covered |
+| http_json_test.go | 1 | http json | not covered |
+| http_test.go | 1 | http | covered (matrix both directions) |
+| http_udp_test.go | 6 | http udp | not covered |
+| hysteria2_test.go | 4 | hy2 self/in/out, salamander, port hopping | matrix hy2 + salamander; port hopping not covered |
+| hysteria_test.go | 3 | hy1 | not covered (server platform item) |
+| ikev2_test.go | 7 | ikev2 endpoint | not covered |
+| inbound_detour_test.go | 1 | inbound detour | partial (self e2e) |
+| ktls_test.go | 3 | kTLS | not covered (explicit error) |
+| masque_test.go | 8 | masque endpoint | not covered (cf-connect-ip/http2/warp implemented, unverified vs Cloudflare) |
+| mux_cool_test.go | 3 | mux cool | partial (self e2e) |
+| mux_test.go | 4 | mux | partial (self e2e) |
+| naive_self_test.go | 5 | naive self | matrix naive both directions |
+| naive_test.go | 3 | naive docker peer | matrix vs official binary instead |
+| openconnect_test.go | 1 | openconnect endpoint | not covered |
+| openvpn_test.go | 11 | openvpn endpoint | not covered |
+| reality_test.go | 1 | reality | not covered (client implemented, server explicit error) |
+| shadowsocks_legacy_test.go | 1 | ss legacy stream | not covered |
+| shadowsocks_test.go | 5 | ss classic/2022/EIH/mux/UoT | matrix ss aes128/aes256/chacha + 2022 aes128/aes256/chacha; EIH/mux/UoT not covered |
+| shadowtls_test.go | 7 | shadowtls | not covered |
+| socks_test.go | 2 | socks | covered (matrix both directions) |
+| ss_plugin_test.go | 1 | ss plugin | not covered (explicit error) |
+| tailcat_test.go | 1 | tailcat | platform item |
+| tfo_test.go | 1 | tcp fast open | partial (dialer option) |
+| tls_test.go | 1 | tls | partial (self e2e) |
+| trojan_test.go | 3 | trojan | matrix trojan + trojan-ws |
+| tuic_test.go | 3 | tuic | matrix tuic |
+| v2ray_api_test.go | 1 | v2ray api | partial (services) |
+| v2ray_grpc_test.go | 3 | grpc transport | not covered |
+| v2ray_httpupgrade_test.go | 1 | httpupgrade | not covered |
+| v2ray_transport_test.go | 3 | transports | partial (ws matrix) |
+| v2ray_ws_test.go | 1 | ws transport | matrix vless-ws/vmess-ws/trojan-ws |
+| vmess_test.go | 2 | vmess | matrix vmess + vmess-ws |
+| wireguard_test.go | 1 | wireguard endpoint | not covered |
+| wrapper_test.go | 1 | wrapper | not covered |
 
 ## Gaps (next batches, in priority order)
 
-1. ss all methods (classic AEAD/stream, 2022 variants, EIH,
-   multiplex, UoT, obfs plugin), shadowtls, naive, snell,
-   wireguard endpoint, socks/http plain.
-2. Variants: hy2 salamander + port hopping, vless
-   reality/ws/grpc, vmess transports, tuic/anytls/trojan
-   docker peers (v2ray-core/xray/trojan/hysteria images).
+1. shadowtls, wireguard endpoint, vless reality/grpc,
+   vmess grpc/httpupgrade, hy2 port hopping, ss EIH/mux/UoT.
+2. Docker peers per official list (v2ray-core/xray/trojan/
+   hysteria/tuic/shadow-tls/naive images, tags to verify).
 3. UDP large-payload suite, QUIC suite equivalents.
 4. goleak equivalent: no direct equivalent; connection/task
    leak check via connections snapshot returning to empty
