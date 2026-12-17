@@ -1315,6 +1315,7 @@ impl Engine {
                 detour,
                 server_ports,
                 hop_interval,
+                hop_interval_max,
                 obfs_type,
                 obfs_min_packet_size,
                 obfs_max_packet_size,
@@ -1339,6 +1340,9 @@ impl Engine {
                         detour: detour.as_deref(),
                         server_ports: &ports,
                         hop_interval: hop_interval
+                            .as_deref()
+                            .and_then(option::parse_duration),
+                        hop_interval_max: hop_interval_max
                             .as_deref()
                             .and_then(option::parse_duration),
                         gecko: (obfs_type == "gecko").then_some((
@@ -2647,6 +2651,7 @@ impl Engine {
                 detour,
                 server_ports,
                 hop_interval,
+                hop_interval_max,
                 obfs_type,
                 obfs_min_packet_size,
                 obfs_max_packet_size,
@@ -2671,6 +2676,9 @@ impl Engine {
                         detour: detour.as_deref(),
                         server_ports: &ports,
                         hop_interval: hop_interval
+                            .as_deref()
+                            .and_then(option::parse_duration),
+                        hop_interval_max: hop_interval_max
                             .as_deref()
                             .and_then(option::parse_duration),
                         gecko: (obfs_type == "gecko").then_some((

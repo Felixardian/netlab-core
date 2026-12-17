@@ -1269,6 +1269,7 @@ pub async fn handle_shadowsocks_destinations(
 /// UDP side of the EIH relay: decode with the destination
 /// password, re-encode to the destination server, relay
 /// replies back with the client session id.
+#[allow(clippy::type_complexity)]
 pub async fn serve_shadowsocks_udp_destinations(
     engine: Arc<dyn DialContext>,
     socket: Arc<tokio::net::UdpSocket>,

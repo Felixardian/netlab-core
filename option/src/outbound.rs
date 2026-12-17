@@ -148,6 +148,7 @@ pub enum OutboundKind {
         obfs_max_packet_size: i64,
         server_ports: Vec<String>,
         hop_interval: Option<String>,
+        hop_interval_max: Option<String>,
     },
     /// option/tuic.go TUICOutboundOptions.
     Tuic {
@@ -758,14 +759,12 @@ pub(crate) fn parse_outbound_tagged(
             // required, unknown obfs type rejected. Gecko/realm/port
             // brutal-debug is unimplemented here; detour
             // rides the detour outbound's UDP relay.
-            let mut extra = vec!["hop_interval_max"];
+            let mut extra = Vec::new();
             let realm = parse_hy2_realm(obj, "hysteria2 outbound")?;
             if realm.is_some() {
                 extra.push("realm");
             }
-            if get_bool(obj, "brutal_debug") {
-                extra.push("brutal_debug");
-            }
+            // brutal_debug: debug logging only, no-op.
             match get_str(obj, "bbr_profile").as_deref() {
                 None | Some("" | "standard") => {}
                 Some("conservative" | "aggressive") => extra.push("bbr_profile"),
@@ -835,6 +834,7 @@ pub(crate) fn parse_outbound_tagged(
                 obfs_max_packet_size,
                 server_ports: get_str_list(obj, "server_ports"),
                 hop_interval: get_str(obj, "hop_interval"),
+                hop_interval_max: get_str(obj, "hop_interval_max"),
             }
         }
         "tuic" => {

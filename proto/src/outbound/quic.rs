@@ -116,6 +116,7 @@ struct DialParams<'a> {
     /// Port hopping (sing-quic hysteria/hop.go).
     server_ports: &'a [u16],
     hop_interval: Option<Duration>,
+    hop_interval_max: Option<Duration>,
     gecko: Option<(usize, usize)>,
     /// Default ALPN when tls.alpn is empty (h3 / hysteria).
     default_alpn: Option<&'a str>,
@@ -363,6 +364,7 @@ async fn make_endpoint(
             ports: p.server_ports.to_vec(),
             // sing-quic hysteria/hop.go defaultHopInterval 30s.
             interval: p.hop_interval.unwrap_or(Duration::from_secs(30)),
+            interval_max: p.hop_interval_max,
             started: std::time::Instant::now(),
             offset: (random_port_offset()) % p.server_ports.len(),
         })
@@ -603,6 +605,7 @@ pub struct Hysteria2Params<'a> {
     /// Port hopping (sing-quic hysteria/hop.go).
     pub server_ports: &'a [u16],
     pub hop_interval: Option<Duration>,
+    pub hop_interval_max: Option<Duration>,
     pub gecko: Option<(usize, usize)>,
 }
 
@@ -630,6 +633,7 @@ async fn hysteria2_conn(
         xplus_password: None,
         server_ports: params.server_ports,
         hop_interval: params.hop_interval,
+        hop_interval_max: params.hop_interval_max,
         gecko: params.gecko,
         default_alpn: Some("h3"),
         // Official: BBR fallback when no brutal rate.
@@ -787,6 +791,7 @@ async fn tuic_conn(
         xplus_password: None,
         server_ports: &[],
         hop_interval: None,
+        hop_interval_max: None,
         gecko: None,
         default_alpn: None,
         congestion: params.congestion_control,
@@ -1551,6 +1556,7 @@ async fn hysteria1_conn(
         xplus_password: (!params.obfs.is_empty()).then_some(params.obfs),
         server_ports: params.server_ports,
         hop_interval: params.hop_interval,
+        hop_interval_max: None,
         gecko: None,
         // sing-quic hysteria/protocol.go DefaultALPN.
         default_alpn: Some("hysteria"),
@@ -1746,6 +1752,7 @@ pub async fn naive_quic_dial(
             xplus_password: None,
             server_ports: &[],
             hop_interval: None,
+            hop_interval_max: None,
             gecko: None,
             default_alpn: Some("h3"),
             congestion: params.congestion_control,
@@ -1821,6 +1828,7 @@ pub async fn http3_open(
             xplus_password: None,
             server_ports: &[],
             hop_interval: None,
+            hop_interval_max: None,
             gecko: None,
             default_alpn: Some("h3"),
             congestion: "",

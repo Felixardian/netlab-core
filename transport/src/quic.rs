@@ -572,6 +572,9 @@ pub struct HopSocket {
     pub inner: Arc<dyn quinn::AsyncUdpSocket>,
     pub ports: Vec<u16>,
     pub interval: std::time::Duration,
+    /// sing-quic hysteria/hop.go hop_interval_max: each hop
+    /// waits a random interval in [interval, interval_max].
+    pub interval_max: Option<std::time::Duration>,
     pub started: std::time::Instant,
     pub offset: usize,
 }
@@ -583,6 +586,30 @@ impl HopSocket {
         }
         let hops = if self.interval.is_zero() {
             0
+        } else if let Some(max) = self.interval_max.filter(|m| *m > self.interval) {
+            // Deterministic pseudo-random hop boundaries:
+            // interval_i in [interval, max] from a splitmix
+            // hash of (offset, i), so send/recv agree.
+            let elapsed = self.started.elapsed().as_millis() as u64;
+            let min_ms = self.interval.as_millis() as u64;
+            let span = (max.as_millis() as u64).saturating_sub(min_ms);
+            let mut acc = 0u64;
+            let mut i = 0usize;
+            loop {
+                let mut z =
+                    (self.offset as u64).wrapping_add((i as u64).wrapping_mul(0x9E3779B97F4A7C15));
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+                z ^= z >> 31;
+                acc += min_ms + if span == 0 { 0 } else { z % span };
+                if elapsed < acc {
+                    break i;
+                }
+                i += 1;
+                if i > 1_000_000 {
+                    break i;
+                }
+            }
         } else {
             (self.started.elapsed().as_millis() / self.interval.as_millis().max(1)) as usize
         };
