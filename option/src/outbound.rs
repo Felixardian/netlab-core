@@ -62,6 +62,10 @@ pub enum OutboundKind {
         multiplex: Option<MultiplexOptions>,
         udp_over_tcp_enabled: bool,
         udp_over_tcp_version: i64,
+        /// SIP003 plugin (option/shadowsocks.go plugin/plugin_opts;
+        /// transport/sip003). Empty = none.
+        plugin: String,
+        plugin_opts: String,
     },
     Vless {
         server: String,
@@ -449,11 +453,17 @@ pub(crate) fn parse_outbound_tagged(
             ];
             keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "shadowsocks outbound")?;
-            let mut extra = Vec::new();
-            if get_str(obj, "plugin").is_some_and(|p| !p.is_empty()) {
-                extra.push("plugin");
+            let plugin = get_str(obj, "plugin").unwrap_or_default();
+            let plugin_opts = get_str(obj, "plugin_opts").unwrap_or_default();
+            if !plugin.is_empty() {
+                // transport/sip003 CreatePlugin validation.
+                match plugin.as_str() {
+                    "obfs-local" | "v2ray-plugin" => {}
+                    other => {
+                        return Err(invalid(format!("plugin not found: {other}")));
+                    }
+                }
             }
-            collect_unimpl(obj, "shadowsocks outbound", &extra)?;
             let (udp_over_tcp_enabled, udp_over_tcp_version) = parse_udp_over_tcp_flag(obj);
             let method = get_str(obj, "method")
                 .ok_or_else(|| invalid("shadowsocks outbound missing method"))?;
@@ -471,6 +481,8 @@ pub(crate) fn parse_outbound_tagged(
                 multiplex: parse_multiplex(obj, "shadowsocks outbound")?,
                 udp_over_tcp_enabled,
                 udp_over_tcp_version,
+                plugin,
+                plugin_opts,
             }
         }
         "vless" => {

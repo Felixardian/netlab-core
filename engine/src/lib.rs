@@ -1119,10 +1119,15 @@ impl Engine {
                 password,
                 detour,
                 domain_resolver,
+                plugin,
+                plugin_opts,
                 ..
             }) => {
-                let stream = self
-                    .connect_server(
+                // SIP003 plugin (protocol/shadowsocks/outbound.go:
+                // plugin.DialContext replaces the plain dial;
+                // UDP bypasses the plugin).
+                let stream = if plugin.is_empty() {
+                    self.connect_server(
                         &server,
                         server_port,
                         detour.as_deref(),
@@ -1130,7 +1135,96 @@ impl Engine {
                         target,
                         depth,
                     )
-                    .await?;
+                    .await?
+                } else {
+                    transport::sip003::validate_plugin(&plugin, &plugin_opts)?;
+                    let opts = transport::sip003::parse_plugin_opts(&plugin_opts)?;
+                    match plugin.as_str() {
+                        "obfs-local" => {
+                            let raw = self
+                                .connect_server(
+                                    &server,
+                                    server_port,
+                                    detour.as_deref(),
+                                    domain_resolver.as_ref(),
+                                    target,
+                                    depth,
+                                )
+                                .await?;
+                            let host = transport::sip003::opt_get(&opts, "obfs-host")
+                                .unwrap_or_default()
+                                .to_string();
+                            match transport::sip003::opt_get(&opts, "obfs")
+                                .unwrap_or("http")
+                            {
+                                "tls" => transport::sip003::tls_obfs_wrap(raw, host),
+                                _ => transport::sip003::http_obfs_wrap(
+                                    raw, host, server_port,
+                                ),
+                            }
+                        }
+                        "v2ray-plugin" => {
+                            // transport/sip003/v2ray.go defaults.
+                            let host = transport::sip003::opt_get(&opts, "host")
+                                .unwrap_or("cloudfront.com")
+                                .to_string();
+                            let path = transport::sip003::opt_get(&opts, "path")
+                                .unwrap_or("/")
+                                .to_string();
+                            let tls = if transport::sip003::opt_get(&opts, "tls")
+                                .is_some()
+                            {
+                                let mut tls = option::TlsOptions {
+                                    enabled: true,
+                                    server_name: Some(host.clone()),
+                                    ..Default::default()
+                                };
+                                if let Some(cert) =
+                                    transport::sip003::opt_get(&opts, "cert")
+                                {
+                                    tls.certificate_path = cert.to_string();
+                                }
+                                if let Some(raw) =
+                                    transport::sip003::opt_get(&opts, "certRaw")
+                                {
+                                    tls.certificate = vec![format!(
+                                        "-----BEGIN CERTIFICATE-----\n{raw}\n-----END CERTIFICATE-----"
+                                    )];
+                                }
+                                Some(tls)
+                            } else {
+                                None
+                            };
+                            let transport = option::Transport::WebSocket {
+                                path: Some(path),
+                                headers: vec![("Host".to_string(), host)],
+                                max_early_data: 0,
+                                early_data_header_name: String::new(),
+                            };
+                            let raw = self
+                                .dial_transport_stream(
+                                    &server,
+                                    server_port,
+                                    detour.as_deref(),
+                                    domain_resolver.as_ref(),
+                                    tls.as_ref(),
+                                    Some(&transport),
+                                    target,
+                                    depth,
+                                )
+                                .await?;
+                            let mux: i64 = transport::sip003::opt_get(&opts, "mux")
+                                .map(|v| v.parse().unwrap_or(1))
+                                .unwrap_or(1);
+                            if mux > 0 {
+                                transport::sip003::vmess_mux_wrap(raw)
+                            } else {
+                                raw
+                            }
+                        }
+                        other => return Err(msg(format!("plugin not found: {other}"))),
+                    }
+                };
                 protocol::shadowsocks_dial(stream, &method, &password, target).await
             }
             Some(OutboundKind::Vless {

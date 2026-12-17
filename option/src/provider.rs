@@ -2256,8 +2256,17 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
             if !SS_METHODS.contains(&method) {
                 return Err(invalid(format!("unknown shadowsocks method: {method}")));
             }
-            if link.param("plugin").is_some() {
-                return Err(invalid("ss link: plugin unimplemented"));
+            // SIP002 plugin param: "name;opts..." percent-decoded
+            // by link.param.
+            let (plugin, plugin_opts) = match link.param("plugin") {
+                Some(raw) => match raw.split_once(';') {
+                    Some((name, opts)) => (name.to_string(), opts.to_string()),
+                    None => (raw.to_string(), String::new()),
+                },
+                None => (String::new(), String::new()),
+            };
+            if !plugin.is_empty() && !matches!(plugin.as_str(), "obfs-local" | "v2ray-plugin") {
+                return Err(invalid(format!("plugin not found: {plugin}")));
             }
             Ok(Outbound {
                 tag: link.name,
@@ -2271,6 +2280,8 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     multiplex: None,
                     udp_over_tcp_enabled: false,
                     udp_over_tcp_version: 2,
+                    plugin,
+                    plugin_opts,
                 },
                 network: Vec::new(),
                 dialer: Default::default(),
