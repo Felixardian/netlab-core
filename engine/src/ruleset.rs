@@ -329,6 +329,38 @@ impl Engine {
             .any(|rule| self.headless_matches(rule, target, match_source))
     }
 
+    pub(crate) fn geo_conditions_match(&self, c: &Conditions, target: &Target, host: &str) -> bool {
+        let db = self.geo_db.lock().unwrap();
+        if !c.geoip.is_empty() {
+            let dest = target
+                .host
+                .parse::<IpAddr>()
+                .ok()
+                .or_else(|| target.meta.response_ips.first().copied());
+            let matched = dest
+                .and_then(|ip| db.country(ip))
+                .is_some_and(|code| c.geoip.iter().any(|want| want.eq_ignore_ascii_case(&code)));
+            if !matched {
+                return false;
+            }
+        }
+        if !c.source_geoip.is_empty() {
+            let matched = target
+                .meta
+                .source_ip
+                .and_then(|ip| db.country(ip))
+                .is_some_and(|code| {
+                    c.source_geoip
+                        .iter()
+                        .any(|want| want.eq_ignore_ascii_case(&code))
+                });
+            if !matched {
+                return false;
+            }
+        }
+        c.geosite.is_empty() || c.geosite.iter().any(|code| db.geosite_match(code, host))
+    }
+
     pub(crate) fn headless_matches(
         &self,
         rule: &HeadlessRule,
@@ -370,11 +402,38 @@ impl Engine {
         let meta = &target.meta;
         // Domain conditions match the sniffed domain when set
         // (adapter.InboundContext.Domain), else the destination.
-        let host = meta
-            .sniffed_domain
+        let strategy = c
+            .domain_match_strategy
             .as_deref()
-            .unwrap_or(&target.host)
-            .to_ascii_lowercase();
+            .or(self.options.route.default_domain_match_strategy.as_deref())
+            .unwrap_or("as_is");
+        let dest_is_domain = target.host.parse::<IpAddr>().is_err();
+        let host = match strategy {
+            "prefer_fqdn" => {
+                if dest_is_domain {
+                    target.host.clone()
+                } else {
+                    meta.sniffed_domain.clone().unwrap_or_default()
+                }
+            }
+            "prefer_sniffhost" => meta
+                .sniffed_domain
+                .clone()
+                .unwrap_or_else(|| target.host.clone()),
+            "fqdn_only" => {
+                if dest_is_domain {
+                    target.host.clone()
+                } else {
+                    String::new()
+                }
+            }
+            "sniffhost_only" => meta.sniffed_domain.clone().unwrap_or_default(),
+            _ => meta
+                .sniffed_domain
+                .clone()
+                .unwrap_or_else(|| target.host.clone()),
+        }
+        .to_ascii_lowercase();
         let dest_ip: Option<IpAddr> = target.host.parse().ok();
         let mut matched = true;
         let mut check = |ok: bool| {
@@ -590,15 +649,59 @@ impl Engine {
             );
         }
         if !c.interface_address.is_empty() {
-            // SRS network/default interface address: any host
-            // interface address inside any listed prefix. The
-            // interface-type key is not distinguished (host injects
-            // a flat address list) — stated deviation.
-            check(c.interface_address.values().any(|prefixes| {
-                meta.interface_addresses
+            check(c.interface_address.iter().any(|(name, prefixes)| {
+                meta.host_interfaces
                     .iter()
+                    .filter(|(iface, _, _)| name.is_empty() || iface == name)
+                    .flat_map(|(_, _, addrs)| addrs.iter())
+                    .chain(meta.interface_addresses.iter().filter(|_| name.is_empty()))
                     .any(|ip| cidr_match(prefixes, *ip))
             }));
+        }
+        if !c.network_interface_address.is_empty() {
+            check(c.network_interface_address.iter().any(|(kind, prefixes)| {
+                meta.host_interfaces
+                    .iter()
+                    .filter(|(_, iface_type, _)| iface_type == kind)
+                    .flat_map(|(_, _, addrs)| addrs.iter())
+                    .any(|ip| cidr_match(prefixes, *ip))
+            }));
+        }
+        if !c.default_interface_address.is_empty() {
+            check(
+                meta.interface_addresses
+                    .iter()
+                    .chain(
+                        meta.host_interfaces
+                            .iter()
+                            .flat_map(|(_, _, addrs)| addrs.iter()),
+                    )
+                    .any(|ip| cidr_match(&c.default_interface_address, *ip)),
+            );
+        }
+        if !c.preferred_by.is_empty() {
+            check(
+                meta.preferred_by
+                    .iter()
+                    .any(|tag| c.preferred_by.contains(tag)),
+            );
+        }
+        if !c.dns_server_address.is_empty() {
+            check(
+                c.dns_server_address
+                    .values()
+                    .any(|prefixes| meta.dns_servers.iter().any(|ip| cidr_match(prefixes, *ip))),
+            );
+        }
+        if !c.dns_search_domain.is_empty() {
+            check(c.dns_search_domain.values().any(|domains| {
+                meta.dns_search_domains
+                    .iter()
+                    .any(|domain| domains.contains(domain))
+            }));
+        }
+        if !c.geoip.is_empty() || !c.geosite.is_empty() || !c.source_geoip.is_empty() {
+            check(self.geo_conditions_match(c, target, &host));
         }
         if !c.query_type.is_empty() {
             check(meta.query_type.is_some_and(|q| c.query_type.contains(&q)));

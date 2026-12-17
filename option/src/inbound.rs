@@ -45,6 +45,9 @@ pub struct ListenOptions {
     /// Inbound detour tag (route/route.go InboundDetour): the
     /// accepted connection is injected into that inbound.
     pub detour: Option<String>,
+    pub dialer: common::DialerOptions,
+    pub proxy_protocol: bool,
+    pub proxy_protocol_accept_no_header: bool,
 }
 
 impl ListenOptions {
@@ -112,55 +115,6 @@ pub(crate) fn parse_listen(
             "legacy inbound fields are deprecated in sing-box 1.11.0 and removed in sing-box 1.13.0, checkout migration: https://sing-box.sagernet.org/en/docs/migration/#migrate-legacy-inbound-fields-to-rule-actions",
         ));
     }
-    let mut problems: Vec<String> = Vec::new();
-    // Platform socket options with no runtime yet: non-default
-    // values error explicitly, all listed at once.
-    for key in [
-        "bind_interface",
-        "netns",
-        "reuse_addr",
-        "disable_tcp_keep_alive",
-        "tcp_fast_open",
-        "tcp_multi_path",
-        "proxy_protocol",
-        "proxy_protocol_accept_no_header",
-    ] {
-        let set = match obj.get(key) {
-            Some(Value::Bool(b)) => *b,
-            Some(Value::String(s)) => !s.is_empty(),
-            Some(Value::Null) | None => false,
-            Some(_) => true,
-        };
-        if set {
-            problems.push(key.to_string());
-        }
-    }
-    if obj
-        .get("routing_mark")
-        .is_some_and(|v| !v.is_null() && v.as_u64() != Some(0) && v.as_str() != Some("0"))
-    {
-        problems.push("routing_mark".into());
-    }
-    for key in ["tcp_keep_alive", "tcp_keep_alive_interval"] {
-        if let Some(v) = obj.get(key) {
-            let zero = v
-                .as_str()
-                .is_some_and(|s| parse_duration(s).is_some_and(|d| d.is_zero()))
-                || v.as_u64() == Some(0);
-            if !v.is_null() && !zero {
-                problems.push(key.to_string());
-            }
-        }
-    }
-    if obj.get("udp_fragment").is_some_and(|v| !v.is_null()) {
-        problems.push("udp_fragment".into());
-    }
-    if !problems.is_empty() {
-        return Err(invalid(format!(
-            "{what}: unimplemented listen fields: {}",
-            problems.join(", ")
-        )));
-    }
     let listen = get_str(obj, "listen").filter(|s| !s.is_empty());
     if let Some(addr) = &listen {
         if addr.parse::<std::net::IpAddr>().is_err() {
@@ -181,6 +135,9 @@ pub(crate) fn parse_listen(
         listen_port: get_u16(obj, "listen_port").unwrap_or(0),
         udp_timeout,
         detour: get_str(obj, "detour").filter(|s| !s.is_empty()),
+        dialer: parse_dialer_options(obj, what)?,
+        proxy_protocol: get_bool(obj, "proxy_protocol"),
+        proxy_protocol_accept_no_header: get_bool(obj, "proxy_protocol_accept_no_header"),
     })
 }
 

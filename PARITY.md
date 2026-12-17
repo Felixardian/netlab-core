@@ -11,7 +11,7 @@ explicit-error (named unimplemented) / missing (absent).
 |---|---:|---:|---:|---:|
 | dialer | 34 | 34 | 0 | 0 |
 | route | 77 | 77 | 0 | 0 |
-| dns | 32 | 27 | 0 | 5 |
+| dns | 32 | 32 | 0 | 0 |
 | inbound | 118 | 117 | 0 | 1 |
 | outbound | 101 | 94 | 0 | 7 |
 | provider | 89 | 89 | 0 | 0 |
@@ -20,7 +20,7 @@ explicit-error (named unimplemented) / missing (absent).
 | services | 24 | 20 | 0 | 4 |
 | tls/transport | 72 | 69 | 0 | 3 |
 | top-level/log/ntp/certificate | 26 | 26 | 0 | 0 |
-| **total** | **860** | **813** | **0** | **47** |
+| **total** | **860** | **818** | **0** | **42** |
 
 Platform/decision items (not counted as gaps to close by
 field work): bridge/redirect/tproxy/cloudflared/tailcat,
@@ -42,7 +42,7 @@ tailscale: tailscale-rs evaluation pending user decision.
 ## dns
 
 - explicit-error: (none)
-- missing: allow_resolver_discovery, default_reject_rcode, max_cache_ttl, min_cache_ttl, round_robin_cache
+- missing: (none)
 
 ## inbound
 

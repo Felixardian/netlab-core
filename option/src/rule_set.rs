@@ -86,6 +86,15 @@ pub struct Conditions {
     /// default_interface_address prefixes by key ("" = default).
     /// Only populated from SRS binary; JSON form errors explicitly.
     pub interface_address: BTreeMap<String, Vec<String>>,
+    pub network_interface_address: BTreeMap<String, Vec<String>>,
+    pub default_interface_address: Vec<String>,
+    pub preferred_by: Vec<String>,
+    pub dns_server_address: BTreeMap<String, Vec<String>>,
+    pub dns_search_domain: BTreeMap<String, Vec<String>>,
+    pub domain_match_strategy: Option<String>,
+    pub geoip: Vec<String>,
+    pub geosite: Vec<String>,
+    pub source_geoip: Vec<String>,
 }
 
 impl Conditions {
@@ -241,15 +250,6 @@ pub(crate) const DNS_CONDITION_KEYS: &[&str] = &[
 /// Fields modeled but not yet matchable; present-and-nonempty errors
 /// listing all of them (never silently ignored).
 const UNMATCHABLE_KEYS: &[&str] = &[
-    "geosite",
-    "source_geoip",
-    "geoip",
-    "interface_address",
-    "network_interface_address",
-    "default_interface_address",
-    "preferred_by",
-    "dns_server_address",
-    "dns_search_domain",
     "query_client_subnet",
     "query_dnssec",
     "match_response",
@@ -324,6 +324,24 @@ pub fn parse_port_range(s: &str) -> Option<(u16, u16)> {
     (start <= end).then_some((start, end))
 }
 
+fn parse_typed_map(obj: &Map<String, Value>, key: &str) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    if let Some(map) = obj.get(key).and_then(Value::as_object) {
+        for (name, value) in map {
+            let values = match value {
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+                Value::String(text) => vec![text.clone()],
+                _ => Vec::new(),
+            };
+            out.insert(name.clone(), values);
+        }
+    }
+    out
+}
+
 pub(crate) fn parse_conditions(
     obj: &Map<String, Value>,
     what: &str,
@@ -354,19 +372,15 @@ pub(crate) fn parse_conditions(
     // SBR domain_match_strategy: sniffing is not wired, so only the
     // strategies equivalent to current behavior (host as-is / FQDN)
     // are accepted; sniffhost strategies error explicitly.
-    if let Some(strategy) = get_str(obj, "domain_match_strategy") {
-        match strategy.as_str() {
-            "" | "prefer_fqdn" | "fqdn_only" => {}
-            "prefer_sniffhost" | "sniffhost_only" => {
-                return Err(invalid(format!(
-                    "{what}: domain_match_strategy {strategy} requires sniffing (unimplemented)"
-                )))
-            }
-            other => {
-                return Err(invalid(format!(
-                    "{what}: unknown domain_match_strategy: {other}"
-                )))
-            }
+    let domain_match_strategy = get_str(obj, "domain_match_strategy").filter(|v| !v.is_empty());
+    if let Some(strategy) = &domain_match_strategy {
+        if !matches!(
+            strategy.as_str(),
+            "as_is" | "prefer_fqdn" | "prefer_sniffhost" | "fqdn_only" | "sniffhost_only"
+        ) {
+            return Err(invalid(format!(
+                "{what}: unknown domain_match_strategy: {strategy}"
+            )));
         }
     }
     let network = get_str_list(obj, "network");
@@ -491,7 +505,16 @@ pub(crate) fn parse_conditions(
         query_type,
         invert: get_bool(obj, "invert"),
         adguard_domain: Vec::new(),
-        interface_address: BTreeMap::new(),
+        interface_address: parse_typed_map(obj, "interface_address"),
+        network_interface_address: parse_typed_map(obj, "network_interface_address"),
+        default_interface_address: get_str_list(obj, "default_interface_address"),
+        preferred_by: get_str_list(obj, "preferred_by"),
+        dns_server_address: parse_typed_map(obj, "dns_server_address"),
+        dns_search_domain: parse_typed_map(obj, "dns_search_domain"),
+        domain_match_strategy,
+        geoip: get_str_list(obj, "geoip"),
+        geosite: get_str_list(obj, "geosite"),
+        source_geoip: get_str_list(obj, "source_geoip"),
     })
 }
 

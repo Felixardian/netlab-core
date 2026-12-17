@@ -639,6 +639,43 @@ async fn connect_tcp_with(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+fn sockaddr_storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let len = match addr {
+        SocketAddr::V4(v4) => {
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = v4.port().to_be();
+            sin.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    &sin as *const libc::sockaddr_in as *const u8,
+                    &mut storage as *mut libc::sockaddr_storage as *mut u8,
+                    std::mem::size_of::<libc::sockaddr_in>(),
+                );
+            }
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+        }
+        SocketAddr::V6(v6) => {
+            let mut sin: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sin.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin.sin6_port = v6.port().to_be();
+            sin.sin6_addr.s6_addr = v6.ip().octets();
+            sin.sin6_scope_id = v6.scope_id();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    &sin as *const libc::sockaddr_in6 as *const u8,
+                    &mut storage as *mut libc::sockaddr_storage as *mut u8,
+                    std::mem::size_of::<libc::sockaddr_in6>(),
+                );
+            }
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+        }
+    };
+    (storage, len)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn connect_mptcp(
     addr: SocketAddr,
     options: &DialerOptions,
@@ -844,6 +881,107 @@ impl ConnectionOwner {
             Some(base.to_string())
         }
     }
+}
+
+/// Bind a TCP listener honoring listen options (bind_interface,
+/// routing_mark, reuse_addr, netns, keepalive, fast open,
+/// multipath) — option/inbound.go ListenOptions.
+pub async fn bind_tcp_listener(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::TcpListener> {
+    let make = || -> io::Result<std::net::TcpListener> {
+        if options.tcp_multi_path {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let domain = if addr.is_ipv6() {
+                    libc::AF_INET6
+                } else {
+                    libc::AF_INET
+                };
+                // SAFETY: plain socket creation.
+                let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 262) };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                use std::os::fd::FromRawFd;
+                // SAFETY: fd just created and owned here.
+                let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+                apply_dialer_options(raw_fd(&listener), options, true)?;
+                let (storage, len) = sockaddr_storage(addr);
+                // SAFETY: storage holds a valid sockaddr.
+                let rc = unsafe {
+                    libc::bind(
+                        raw_fd(&listener),
+                        &storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+                        len,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: bound listening socket fd.
+                if unsafe { libc::listen(raw_fd(&listener), 1024) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(listener);
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "`tcp_multi_path` is only supported on Linux/Android",
+                ));
+            }
+        }
+        let listener = std::net::TcpListener::bind(addr)?;
+        Ok(listener)
+    };
+    // Socket options that must precede bind (reuse/mark/interface)
+    // need a raw socket; use TcpSocket when options are set.
+    if options.is_empty() {
+        return tokio::net::TcpListener::bind(addr).await;
+    }
+    if options.tcp_multi_path {
+        let listener = match options.effective_netns_path() {
+            Some(path) => in_netns(&path, make)?,
+            None => make()?,
+        };
+        listener.set_nonblocking(true)?;
+        return tokio::net::TcpListener::from_std(listener);
+    }
+    let make_socket = || {
+        if addr.is_ipv6() {
+            tokio::net::TcpSocket::new_v6()
+        } else {
+            tokio::net::TcpSocket::new_v4()
+        }
+    };
+    let socket = match options.effective_netns_path() {
+        Some(path) => in_netns(&path, make_socket)?,
+        None => make_socket()?,
+    };
+    apply_dialer_options(raw_fd(&socket), options, true)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
+}
+
+/// Bind a UDP listener honoring listen options.
+pub async fn bind_udp_listener(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::UdpSocket> {
+    if options.is_empty() {
+        return tokio::net::UdpSocket::bind(addr).await;
+    }
+    let make = || std::net::UdpSocket::bind(addr);
+    let std_socket = match options.effective_netns_path() {
+        Some(path) => in_netns(&path, make)?,
+        None => make()?,
+    };
+    apply_dialer_options(raw_fd(&std_socket), options, false)?;
+    std_socket.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(std_socket)
 }
 
 #[cfg(test)]

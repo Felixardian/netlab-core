@@ -21,6 +21,7 @@
 //! in dns.rs/provider.rs do not register for interruption.
 
 pub mod dns;
+pub mod geo;
 pub mod host;
 pub mod inbounds;
 pub mod processing;
@@ -51,6 +52,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub struct Engine {
     weak: Mutex<std::sync::Weak<Engine>>,
     pub(crate) options: Options,
+    pub(crate) geo_db: Mutex<geo::GeoDb>,
     pub(crate) selections: Mutex<HashMap<String, String>>,
     pub(crate) urltest: HashMap<String, Arc<urltest::UrlTestState>>,
     pub(crate) loadbalance: HashMap<String, Arc<urltest::LoadBalanceState>>,
@@ -287,6 +289,18 @@ impl Engine {
         let processing = processing::Processing::new(&options);
         let engine = Arc::new(Self {
             weak: Mutex::new(std::sync::Weak::new()),
+            geo_db: Mutex::new(geo::GeoDb::load(
+                options
+                    .route
+                    .geoip
+                    .as_ref()
+                    .map(|g| g.path.as_deref().unwrap_or("geoip.db")),
+                options
+                    .route
+                    .geosite
+                    .as_ref()
+                    .map(|g| g.path.as_deref().unwrap_or("geosite.db")),
+            )),
             options,
             selections: Mutex::new(HashMap::new()),
             urltest,

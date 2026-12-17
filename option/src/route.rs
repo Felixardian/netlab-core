@@ -50,6 +50,16 @@ pub struct Route {
     pub default_fallback_network_type: Vec<String>,
     pub default_fallback_delay: Option<std::time::Duration>,
     pub default_domain_match_strategy: Option<String>,
+    pub geoip: Option<GeoDbOptions>,
+    pub geosite: Option<GeoDbOptions>,
+    pub override_android_vpn: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GeoDbOptions {
+    pub path: Option<String>,
+    pub download_url: Option<String>,
+    pub download_detour: Option<String>,
 }
 
 /// Reject action method (constant/rule.go
@@ -163,19 +173,23 @@ pub(crate) fn parse_route(v: &Value) -> Result<Route, ConfigError> {
         ],
         "route",
     )?;
-    let mut unimplemented: Vec<String> = Vec::new();
-    for key in ["geoip", "geosite", "override_android_vpn"] {
-        let set = match obj.get(key) {
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Array(a)) => !a.is_empty(),
-            Some(Value::Object(o)) => !o.is_empty(),
-            Some(Value::Null) | None => false,
-            Some(_) => true,
-        };
-        if set {
-            unimplemented.push(key.to_string());
+    let unimplemented: Vec<String> = Vec::new();
+    let parse_geo = |key: &str| -> Result<Option<GeoDbOptions>, ConfigError> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let geo = obj_of(v, key)?;
+                check_keys(geo, &["path", "download_url", "download_detour"], key)?;
+                Ok(Some(GeoDbOptions {
+                    path: get_str(geo, "path").filter(|v| !v.is_empty()),
+                    download_url: get_str(geo, "download_url").filter(|v| !v.is_empty()),
+                    download_detour: get_str(geo, "download_detour").filter(|v| !v.is_empty()),
+                }))
+            }
         }
-    }
+    };
+    let geoip = parse_geo("geoip")?;
+    let geosite = parse_geo("geosite")?;
     // Network strategy/type selection (constant/network.go):
     // "default" strategy with no type restriction is the no-op
     // default; anything else needs interface-type inventory.
@@ -205,9 +219,7 @@ pub(crate) fn parse_route(v: &Value) -> Result<Route, ConfigError> {
         };
     match get_str(obj, "default_domain_match_strategy").as_deref() {
         None | Some("" | "as_is") => {}
-        Some("prefer_fqdn" | "prefer_sniffhost" | "fqdn_only" | "sniffhost_only") => {
-            unimplemented.push("default_domain_match_strategy".to_string())
-        }
+        Some("prefer_fqdn" | "prefer_sniffhost" | "fqdn_only" | "sniffhost_only") => {}
         Some(other) => {
             return Err(invalid(format!("unknown domain match strategy: {other}")));
         }
@@ -253,6 +265,9 @@ pub(crate) fn parse_route(v: &Value) -> Result<Route, ConfigError> {
         default_fallback_delay,
         default_domain_match_strategy: get_str(obj, "default_domain_match_strategy")
             .filter(|v| !v.is_empty() && v != "as_is"),
+        geoip,
+        geosite,
+        override_android_vpn: get_bool(obj, "override_android_vpn"),
         default_domain_resolver: match obj.get("default_domain_resolver") {
             Some(v) => Some(parse_domain_resolver(v)?),
             None => None,

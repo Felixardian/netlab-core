@@ -44,7 +44,7 @@
 //!   rejected, synced offset is exposed via `ntp_status()` but
 //!   not yet fed into TLS verification (upstream TimeService).
 
-use crate::Engine;
+use crate::{geo, Engine};
 use common::{msg, BoxStream, CoreError, LogLevel, Logger, Target};
 use option::OutboundKind;
 use serde_json::{json, Map, Value};
@@ -580,6 +580,7 @@ impl Engine {
             )));
         }
         self.start_cache_file()?;
+        self.ensure_geo_databases().await?;
         self.start_service_runtimes().await?;
         if self.options.experimental.clash_api.is_some() {
             self.start_clash_api().await?;
@@ -596,6 +597,96 @@ impl Engine {
             );
         }
         self.log(LogLevel::Info, "sing-box started");
+        Ok(())
+    }
+
+    /// Legacy geoip/geosite: download missing databases (route
+    /// geoip/geosite options) and refuse geo conditions without a
+    /// loaded database instead of silently never matching.
+    async fn ensure_geo_databases(self: &Arc<Self>) -> Result<(), CoreError> {
+        for (kind, options, default_url, default_path) in [
+            (
+                "geoip",
+                &self.options.route.geoip,
+                "https://github.com/SagerNet/sing-geoip/releases/latest/download/geoip.db",
+                "geoip.db",
+            ),
+            (
+                "geosite",
+                &self.options.route.geosite,
+                "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite.db",
+                "geosite.db",
+            ),
+        ] {
+            let Some(options) = options else { continue };
+            let path = options.path.as_deref().unwrap_or(default_path);
+            if std::path::Path::new(path).exists() {
+                continue;
+            }
+            let url = options.download_url.as_deref().unwrap_or(default_url);
+            let client = self.resolve_http_client(&None, options.download_detour.as_deref())?;
+            let response = self
+                .http_get(url, None, "", &client)
+                .await
+                .map_err(|e| msg(format!("download {kind} database: {e}")))?;
+            if response.status != 200 {
+                return Err(msg(format!(
+                    "download {kind} database: HTTP {}",
+                    response.status
+                )));
+            }
+            std::fs::write(path, &response.body)
+                .map_err(|e| msg(format!("write {kind} database: {e}")))?;
+        }
+        *self.geo_db.lock().unwrap() = geo::GeoDb::load(
+            self.options
+                .route
+                .geoip
+                .as_ref()
+                .map(|g| g.path.as_deref().unwrap_or("geoip.db")),
+            self.options
+                .route
+                .geosite
+                .as_ref()
+                .map(|g| g.path.as_deref().unwrap_or("geosite.db")),
+        );
+        fn rule_uses(rule: &option::Rule, geoip: bool) -> bool {
+            match rule {
+                option::Rule::Default { conditions, .. } => {
+                    if geoip {
+                        !conditions.geoip.is_empty() || !conditions.source_geoip.is_empty()
+                    } else {
+                        !conditions.geosite.is_empty()
+                    }
+                }
+                option::Rule::Logical { rules, .. } => {
+                    rules.iter().any(|rule| rule_uses(rule, geoip))
+                }
+            }
+        }
+        let uses_geoip = self
+            .options
+            .route
+            .rules
+            .iter()
+            .any(|rule| rule_uses(rule, true));
+        let uses_geosite = self
+            .options
+            .route
+            .rules
+            .iter()
+            .any(|rule| rule_uses(rule, false));
+        let db = self.geo_db.lock().unwrap();
+        if uses_geoip && db.geoip.is_none() {
+            return Err(msg(
+                "geoip condition requires route.geoip database (missing or unreadable)",
+            ));
+        }
+        if uses_geosite && db.geosite.is_empty() {
+            return Err(msg(
+                "geosite condition requires route.geosite database (missing or unreadable)",
+            ));
+        }
         Ok(())
     }
 

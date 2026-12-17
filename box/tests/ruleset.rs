@@ -325,12 +325,12 @@ fn rule_set_config_errors_listed() {
     // Unmatchable condition errors explicitly, not silently.
     let err = option::parse(
         r#"{"outbounds":[{"type":"direct","tag":"d"}],
-            "route":{"rules":[{"geosite":"cn","outbound":"d"}]}}"#,
+            "route":{"rules":[{"match_response":true,"outbound":"d"}]}}"#,
     )
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("unimplemented rule conditions: geosite"),
+        err.contains("unknown/unimplemented fields: match_response"),
         "{err}"
     );
 }

@@ -56,6 +56,11 @@ pub struct TargetMeta {
     /// ip_cidr/ip_is_private matching (dns/router.go).
     pub response_ips: Vec<IpAddr>,
     pub interface_addresses: Vec<IpAddr>,
+    /// (name, type, addresses) host interfaces.
+    pub host_interfaces: Vec<(String, String, Vec<IpAddr>)>,
+    pub dns_servers: Vec<IpAddr>,
+    pub dns_search_domains: Vec<String>,
+    pub preferred_by: Vec<String>,
 }
 
 /// Host-injected environment values applied to every connection whose
@@ -77,6 +82,9 @@ pub struct HostEnvironment {
     pub user_id: Option<i32>,
     /// Host interface addresses for interface_address conditions.
     pub interface_addresses: Vec<IpAddr>,
+    pub host_interfaces: Vec<(String, String, Vec<IpAddr>)>,
+    pub dns_servers: Vec<IpAddr>,
+    pub dns_search_domains: Vec<String>,
 }
 
 impl TargetMeta {
@@ -116,6 +124,15 @@ impl TargetMeta {
         }
         if self.interface_addresses.is_empty() {
             self.interface_addresses = env.interface_addresses.clone();
+        }
+        if self.host_interfaces.is_empty() {
+            self.host_interfaces = env.host_interfaces.clone();
+        }
+        if self.dns_servers.is_empty() {
+            self.dns_servers = env.dns_servers.clone();
+        }
+        if self.dns_search_domains.is_empty() {
+            self.dns_search_domains = env.dns_search_domains.clone();
         }
     }
 }

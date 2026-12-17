@@ -20,6 +20,11 @@ pub struct DnsOptions {
     pub optimistic_timeout: Option<String>,
     /// DNSClientOptions.client_subnet (EDNS ECS prefix).
     pub client_subnet: Option<String>,
+    pub default_reject_rcode: Option<u16>,
+    pub allow_resolver_discovery: bool,
+    pub round_robin_cache: bool,
+    pub min_cache_ttl: u32,
+    pub max_cache_ttl: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -333,6 +338,11 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
             "cache_capacity",
             "optimistic",
             "client_subnet",
+            "default_reject_rcode",
+            "allow_resolver_discovery",
+            "round_robin_cache",
+            "min_cache_ttl",
+            "max_cache_ttl",
             "fakeip",
         ],
         "dns",
@@ -374,6 +384,20 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
         optimistic,
         optimistic_timeout,
         client_subnet: parse_client_subnet(obj, "dns")?,
+        default_reject_rcode: match obj.get("default_reject_rcode") {
+            Some(v) => Some(rcode_code(v)?),
+            None => None,
+        },
+        allow_resolver_discovery: get_bool(obj, "allow_resolver_discovery"),
+        round_robin_cache: get_bool(obj, "round_robin_cache"),
+        min_cache_ttl: obj
+            .get("min_cache_ttl")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
+        max_cache_ttl: obj
+            .get("max_cache_ttl")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
         ..Default::default()
     };
     if let Some(servers) = obj.get("servers") {

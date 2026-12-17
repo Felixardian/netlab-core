@@ -510,6 +510,15 @@ impl Engine {
             .questions
             .first()
             .ok_or_else(|| msg("dns: no question"))?;
+        // SBR dns/router.go: resolver discovery (_dns. SVCB)
+        // rejected with empty success unless allowed.
+        if !self.options.dns.allow_resolver_discovery
+            && question.qtype == 64
+            && question.name.len() > 5
+            && question.name[..5].eq_ignore_ascii_case("_dns.")
+        {
+            return Ok(query.response_to(0));
+        }
         if let Some(tag) = ctx.server {
             return self.exchange_via(query, tag, ctx).await;
         }
@@ -589,7 +598,9 @@ impl Engine {
                     }
                     // dns/router.go: default reject replies REFUSED
                     // (or the configured rcode).
-                    return Ok(query.response_to(rcode.unwrap_or(5)));
+                    return Ok(query.response_to(
+                        rcode.or(self.options.dns.default_reject_rcode).unwrap_or(5),
+                    ));
                 }
                 DnsAction::Predefined {
                     rcode,
@@ -691,6 +702,12 @@ impl Engine {
                 if self.options.dns.disable_expire || expiry > Instant::now() {
                     let mut resp = cached;
                     resp.id = query.id;
+                    if self.options.dns.round_robin_cache && resp.answers.len() > 1 {
+                        resp.answers.rotate_left(1);
+                        if let Some(entry) = self.dns_state.cache.lock().unwrap().get_mut(&key) {
+                            entry.1.answers = resp.answers.clone();
+                        }
+                    }
                     return Ok(resp);
                 }
                 // Optimistic cache (dns/client.go): serve the
@@ -779,7 +796,13 @@ impl Engine {
             }
         }
         if cacheable && resp.rcode() == 0 && !resp.answers.is_empty() {
-            let ttl = resp.answers.iter().map(|r| r.ttl).min().unwrap_or(600);
+            let mut ttl = resp.answers.iter().map(|r| r.ttl).min().unwrap_or(600);
+            if self.options.dns.min_cache_ttl > 0 {
+                ttl = ttl.max(self.options.dns.min_cache_ttl);
+            }
+            if self.options.dns.max_cache_ttl > 0 {
+                ttl = ttl.min(self.options.dns.max_cache_ttl);
+            }
             if ttl > 0 || self.options.dns.disable_expire {
                 let mut cache = self.dns_state.cache.lock().unwrap();
                 if let Some(cap) = self.options.dns.cache_capacity {
