@@ -15,7 +15,7 @@ pub use endpoint::Endpoint;
 pub use inbound::{PacketChannel, TunPlatform};
 pub use outbound::{channel_pair, DatagramTransport, PacketConn, PacketConnection};
 pub use provider::ProviderMembers;
-pub use route::{NatBehavior, ReplySink, RouteDecision, RoutePlan, SniffRequest};
+pub use route::{NatBehavior, ReplySink, ResolveRequest, RouteDecision, RoutePlan, SniffRequest};
 
 /// Traffic accounting hook (official `service/ssmapi`
 /// TrafficManager): the engine installs one per managed

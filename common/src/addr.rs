@@ -55,6 +55,13 @@ pub struct TargetMeta {
     /// IPs from a DNS evaluate response, for response-based
     /// ip_cidr/ip_is_private matching (dns/router.go).
     pub response_ips: Vec<IpAddr>,
+    /// Resolve action (non-match_only) destination addresses:
+    /// direct dialing uses these instead of re-resolving `host`
+    /// (adapter.InboundContext.DestinationAddresses).
+    pub destination_ips: Vec<IpAddr>,
+    /// Route rule indexes whose resolve action already ran for
+    /// this connection (avoid re-resolving on re-walk).
+    pub resolved_rules: Vec<usize>,
     pub interface_addresses: Vec<IpAddr>,
     /// (name, type, addresses) host interfaces.
     pub host_interfaces: Vec<(String, String, Vec<IpAddr>)>,

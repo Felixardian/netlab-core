@@ -1814,6 +1814,7 @@ impl Engine {
                     option::RuleAction::Sniff { .. } => "sniff".into(),
                     option::RuleAction::Reject { .. } => "reject".into(),
                     option::RuleAction::HijackDns => "hijack-dns".into(),
+                    option::RuleAction::Resolve { .. } => "resolve".into(),
                 };
                 json!({"type": type_name, "payload": payload, "proxy": proxy, "size": -1})
             })

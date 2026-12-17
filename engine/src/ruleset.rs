@@ -274,6 +274,9 @@ impl Engine {
         let rules = Self::parse_rule_set_content(&format, &response.body)?;
         if let Some(cache) = &path {
             let cache = cache.replace("{tag}", tag);
+            if let Some(parent) = std::path::Path::new(&cache).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             let _ = std::fs::write(&cache, &response.body);
             if !response.etag.is_empty() {
                 let _ = std::fs::write(format!("{cache}.etag"), &response.etag);

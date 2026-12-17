@@ -870,7 +870,11 @@ impl Engine {
         } else {
             target
         };
-        match self.route(target)? {
+        let mut owned_target = target.clone();
+        let plan = self.route_async(&mut owned_target).await?;
+        plan.apply_override(&mut owned_target);
+        let target = &owned_target;
+        match plan.decision.expect("terminal plan") {
             RouteDecision::Outbound(leaf) => {
                 let stream = self.dial_leaf(&leaf, target, 0).await.map_err(|error| {
                     self.log(
@@ -1016,15 +1020,18 @@ impl Engine {
                     .route
                     .default_domain_resolver
                     .as_ref());
-                let ips = self
-                    .resolve_domain(
+                let ips = if !target.meta.destination_ips.is_empty() {
+                    target.meta.destination_ips.clone()
+                } else {
+                    self.resolve_domain(
                         &target.host,
                         resolver.and_then(|r| r.server_tag()),
                         resolver.and_then(|r| r.strategy.as_deref()),
                         &target.inbound,
                         true,
                     )
-                    .await?;
+                    .await?
+                };
                 let mut last_err = msg("direct: no addresses");
                 for ip in ips {
                     match common::connect_tcp(std::net::SocketAddr::new(ip, target.port)).await {
@@ -2238,7 +2245,9 @@ impl Engine {
         };
         let mut udp_target = target.clone();
         udp_target.network = "udp".into();
-        match self.route(&udp_target)? {
+        let plan = self.route_async(&mut udp_target).await?;
+        plan.apply_override(&mut udp_target);
+        match plan.decision.expect("terminal plan") {
             RouteDecision::Outbound(leaf) => {
                 let dst = UdpAddr::new(udp_target.host.clone(), udp_target.port);
                 let conn = self

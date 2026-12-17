@@ -691,6 +691,27 @@ where
     let mut reply_err = Some(reply_err);
     let plan = loop {
         let plan = engine.route_plan(&target, from, true)?;
+        if let Some(req) = &plan.resolve {
+            let ips = tokio::time::timeout(
+                req.timeout,
+                engine.resolve_domain(
+                    &target.host,
+                    req.server.as_deref(),
+                    req.strategy.as_deref(),
+                    &target.inbound,
+                    true,
+                ),
+            )
+            .await
+            .map_err(|_| msg(format!("resolve {}: timeout", target.host)))??;
+            target.meta.response_ips = ips.clone();
+            if !req.match_only {
+                target.meta.destination_ips = ips;
+            }
+            target.meta.resolved_rules.push(req.rule_index);
+            from = req.rule_index + 1;
+            continue;
+        }
         if let Some(sniff) = &plan.sniff {
             // Official socks/http reply success before routing;
             // clients only send payload (to sniff) after the

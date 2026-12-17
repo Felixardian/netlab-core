@@ -4,7 +4,7 @@
 //! non-terminal sniff/route-options actions keep matching).
 
 use crate::Engine;
-use adapter::{RouteDecision, RoutePlan, SniffRequest};
+use adapter::{ResolveRequest, RouteDecision, RoutePlan, SniffRequest};
 use common::{msg, CoreError, Target};
 use option::{OutboundKind, Rule, RuleAction};
 
@@ -33,6 +33,7 @@ impl Engine {
             override_address: None,
             override_port: 0,
             sniff: None,
+            resolve: None,
         };
         for (index, rule) in self.options.route.rules.iter().enumerate().skip(from_index) {
             if !self.rule_matches(rule, &target) {
@@ -81,6 +82,35 @@ impl Engine {
                         return Ok(plan);
                     }
                 }
+                RuleAction::Resolve {
+                    server,
+                    timeout,
+                    strategy,
+                    match_only,
+                    ..
+                } => {
+                    // route/rule/rule_action.go RouteActionResolve:
+                    // non-terminal; async caller resolves then
+                    // re-walks. Sync walks (allow_sniff=false)
+                    // skip it, as with sniff.
+                    if allow_sniff
+                        && target.host.parse::<std::net::IpAddr>().is_err()
+                        && !target.meta.resolved_rules.contains(&index)
+                    {
+                        plan.resolve = Some(ResolveRequest {
+                            rule_index: index,
+                            server: server.clone(),
+                            timeout: timeout
+                                .as_deref()
+                                .and_then(option::parse_duration)
+                                .filter(|d| !d.is_zero())
+                                .unwrap_or_else(|| self.dns_timeout()),
+                            strategy: strategy.clone(),
+                            match_only: *match_only,
+                        });
+                        return Ok(plan);
+                    }
+                }
                 RuleAction::Route {
                     outbound,
                     override_address,
@@ -115,6 +145,53 @@ impl Engine {
             &target.network,
         )?));
         Ok(plan)
+    }
+
+    /// Execute a pending resolve action on `target`
+    /// (RouteActionResolve.Apply): match_only fills CacheIPs
+    /// (response_ips) only; otherwise resolved addresses also
+    /// become DestinationAddresses (destination_ips).
+    pub(crate) async fn apply_resolve(
+        self: &std::sync::Arc<Self>,
+        target: &mut Target,
+        req: &ResolveRequest,
+    ) -> Result<(), CoreError> {
+        let ips = tokio::time::timeout(
+            req.timeout,
+            self.resolve_domain(
+                &target.host,
+                req.server.as_deref(),
+                req.strategy.as_deref(),
+                &target.inbound,
+                true,
+            ),
+        )
+        .await
+        .map_err(|_| msg(format!("resolve {}: timeout", target.host)))??;
+        target.meta.response_ips = ips.clone();
+        if !req.match_only {
+            target.meta.destination_ips = ips;
+        }
+        target.meta.resolved_rules.push(req.rule_index);
+        Ok(())
+    }
+
+    /// Async route walk honoring resolve actions (dial paths).
+    pub(crate) async fn route_async(
+        self: &std::sync::Arc<Self>,
+        target: &mut Target,
+    ) -> Result<RoutePlan, CoreError> {
+        let mut from = 0usize;
+        loop {
+            let plan = self.route_plan(target, from, true)?;
+            if let Some(req) = &plan.resolve {
+                let req = req.clone();
+                self.apply_resolve(target, &req).await?;
+                from = req.rule_index + 1;
+                continue;
+            }
+            return Ok(plan);
+        }
     }
 
     /// Reject flood protection (route/rule/rule_action.go

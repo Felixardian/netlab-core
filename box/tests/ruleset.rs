@@ -334,3 +334,38 @@ fn rule_set_config_errors_listed() {
         "{err}"
     );
 }
+
+/// Route resolve action (SBR match_only): resolve fills CacheIPs
+/// so the following ip_cidr rule matches; without it the final
+/// block outbound would reject.
+#[tokio::test]
+async fn route_resolve_match_only_enables_ip_rule() {
+    let echo = echo_server().await;
+    let json = r#"{
+          "dns": {{
+            "servers": [{{"type":"hosts","tag":"hosts","predefined":{{"echo.test":["127.0.0.1"]}}}}],
+            "final": "hosts",
+            "strategy": "ipv4_only"
+          }},
+          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"block","tag":"block"}}
+          ],
+          "route": {{
+            "rules": [
+              {{"action":"resolve","match_only":true,"strategy":"ipv4_only"}},
+              {{"ip_cidr":"127.0.0.0/8","outbound":"direct"}}
+            ],
+            "final": "block",
+            "default_domain_resolver": "hosts"
+          }}
+        }"#
+    .to_string();
+    let options = option::parse(&json).unwrap();
+    let engine = Engine::new(options);
+    let addrs = engine.start_inbounds().await.unwrap();
+    let proxy = *addrs.values().next().unwrap();
+    assert_eq!(socks5_domain(proxy, "echo.test", echo.port()).await, 0x00);
+    assert_ne!(socks5_domain(proxy, "other.test", echo.port()).await, 0x00);
+}

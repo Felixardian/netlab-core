@@ -40,6 +40,21 @@ pub struct SniffRequest {
     pub timeout: std::time::Duration,
 }
 
+/// A matched resolve rule action (route/rule/rule_action.go
+/// RouteActionResolve): the inbound resolves the destination
+/// domain, fills response_ips (CacheIPs) for later ip matching,
+/// and re-walks rules after `rule_index`. `match_only` keeps the
+/// domain as dial destination; otherwise resolved addresses
+/// become the dial destination (DestinationAddresses).
+#[derive(Debug, Clone)]
+pub struct ResolveRequest {
+    pub rule_index: usize,
+    pub server: Option<String>,
+    pub timeout: std::time::Duration,
+    pub strategy: Option<String>,
+    pub match_only: bool,
+}
+
 /// Result of walking route rules: either a terminal decision
 /// (with any route-options override collected on the way), or a
 /// pending sniff action.
@@ -49,6 +64,7 @@ pub struct RoutePlan {
     pub override_address: Option<String>,
     pub override_port: u16,
     pub sniff: Option<SniffRequest>,
+    pub resolve: Option<ResolveRequest>,
 }
 
 impl RoutePlan {
@@ -58,6 +74,7 @@ impl RoutePlan {
             override_address: None,
             override_port: 0,
             sniff: None,
+            resolve: None,
         }
     }
     /// Apply collected override to a target (route-options /

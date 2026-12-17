@@ -135,6 +135,20 @@ pub enum RuleAction {
         no_drop: bool,
     },
     HijackDns,
+    /// Non-terminal: resolve destination domain, keep matching
+    /// (option/rule_action.go RouteActionResolve; SBR match_only
+    /// fills CacheIPs for ip matching without replacing the
+    /// dial destination).
+    Resolve {
+        server: Option<String>,
+        timeout: Option<String>,
+        strategy: Option<String>,
+        disable_cache: bool,
+        disable_optimistic_cache: bool,
+        rewrite_ttl: Option<u32>,
+        client_subnet: Option<String>,
+        match_only: bool,
+    },
 }
 
 impl Default for RuleAction {
@@ -318,6 +332,7 @@ pub(crate) const ROUTE_ACTION_KEYS: &[&str] = &[
     "disable_optimistic_cache",
     "rewrite_ttl",
     "client_subnet",
+    "match_only",
 ];
 
 fn parse_action(
@@ -417,6 +432,36 @@ fn parse_action(
             Ok(RuleAction::Reject { method, no_drop })
         }
         Some("hijack-dns") => Ok(RuleAction::HijackDns),
+        Some("resolve") => {
+            let timeout = get_str(obj, "timeout");
+            if let Some(v) = &timeout {
+                if parse_duration(v).is_none() {
+                    return Err(invalid(format!("resolve action: invalid timeout: {v}")));
+                }
+            }
+            let strategy = get_str(obj, "strategy").filter(|s| !s.is_empty());
+            if let Some(v) = &strategy {
+                if !matches!(
+                    v.as_str(),
+                    "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only"
+                ) {
+                    return Err(invalid(format!("resolve action: unknown strategy: {v}")));
+                }
+            }
+            Ok(RuleAction::Resolve {
+                server: get_str(obj, "server").filter(|s| !s.is_empty()),
+                timeout,
+                strategy,
+                disable_cache: get_bool(obj, "disable_cache"),
+                disable_optimistic_cache: get_bool(obj, "disable_optimistic_cache"),
+                rewrite_ttl: obj
+                    .get("rewrite_ttl")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+                client_subnet: get_str(obj, "client_subnet").filter(|s| !s.is_empty()),
+                match_only: get_bool(obj, "match_only"),
+            })
+        }
         Some(other) => Err(invalid(format!("unimplemented route rule action: {other}"))),
     }
 }
@@ -458,6 +503,7 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
                     "disable_optimistic_cache",
                     "rewrite_ttl",
                     "client_subnet",
+                    "match_only",
                 ],
                 "logical route rule",
             )?;

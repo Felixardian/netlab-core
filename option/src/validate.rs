@@ -292,6 +292,19 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             problems.push(format!("duplicate dns server tag: {}", server.tag));
         }
     }
+    for rule in &options.route.rules {
+        if let RuleAction::Resolve {
+            server: Some(server),
+            ..
+        } = rule.action()
+        {
+            if !dns_tags.contains(server) {
+                problems.push(format!(
+                    "resolve action references unknown dns server: {server}"
+                ));
+            }
+        }
+    }
     let check_dns_ref = |tag: &str, what: &str, problems: &mut Vec<String>| {
         if !dns_tags.contains(tag) {
             problems.push(format!("{what} references unknown dns server: {tag}"));

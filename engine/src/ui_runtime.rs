@@ -830,6 +830,9 @@ impl Engine {
                 RuleAction::HijackDns => {
                     ("hijack-dns", "hijack-dns".to_string(), String::new(), true)
                 }
+                RuleAction::Resolve { .. } => {
+                    ("resolve", "resolve".to_string(), String::new(), false)
+                }
             };
             let rule_text = format!("rule[{index}] {text}");
             let mut step = Map::new();

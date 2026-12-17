@@ -481,7 +481,7 @@ impl<'a> QueryCtx<'a> {
 }
 
 impl Engine {
-    fn dns_timeout(&self) -> Duration {
+    pub(crate) fn dns_timeout(&self) -> Duration {
         self.options
             .dns
             .timeout
