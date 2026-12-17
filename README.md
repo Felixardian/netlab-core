@@ -137,10 +137,12 @@ plane explicit-error),
 multiplex smux/yamux/h2mux client+server with padding and
 UDP-over-mux (**multiplex brutal errors at dial**), REALITY
 client+server (dest mirror/splice), X25519MLKEM768 key share, uTLS ClientHello shapes, ECH
-handshake (HPKE DHKEM-X25519 suites; P-256/P-384 KEM and
-DNS-HTTPS query-only configs error; server ECH decryption
-on TCP inbounds, QUIC/masque server ECH and retry_configs
-explicit-error), TLS pinning/custom
+handshake (HPKE DHKEM-X25519 suites; P-256/P-384 KEM error;
+query-only ECH fetches the config list from the DNS HTTPS
+record `ech` SvcParam through the outbound domain_resolver on
+the TCP path, QUIC sync config path errors explicitly; server
+ECH decryption on TCP inbounds, QUIC/masque server ECH and
+retry_configs explicit-error), TLS pinning/custom
 roots/client cert/fragment, and QUIC detour (hy2/tuic/hysteria/
 naive-quic/http3/quic transport over the detour UDP relay) are
 implemented. UDP relay covers socks/shadowsocks/vless/vmess/
@@ -186,10 +188,16 @@ outbound (deprecated implicit-default option).
 ### Core systems
 
 - DNS: udp/tcp/tls/https/quic (DoQ)/h3 (DoH3)/local/hosts/
-  fakeip/group servers (dhcp/mdns/endpoint-bound error),
+  fakeip/group/dhcp/mdns servers (endpoint-bound error),
   route/evaluate/respond/route-options/reject/predefined
   actions, reverse_mapping, optimistic + disable_expire cache,
-  client_subnet ECS, EDNS OPT echo, TC-bit TCP retry.
+  client_subnet ECS, EDNS OPT echo, TC-bit TCP retry. dhcp:
+  DISCOVER/OFFER discovery (DNS + search domains, 1h cache,
+  sequential attempts, detour honored; lazy fetch, no
+  interface-change monitor). mdns: per-interface multicast
+  merge (detour errors explicitly; IPv4 source-prefix check
+  not done). Interface enumeration is /sys+/proc
+  (Linux/Android).
 - Route: full condition set, logical rules, rule-sets
   (inline/local/remote + SRS binary), clash_mode, network_type,
   wifi/process/package conditions via host environment,
@@ -260,12 +268,12 @@ SBR integration step. "Type coverage complete" is not
 - Platform inbounds: cloudflared, tailcat, ebpf.
 - Corners: snell v6 shaped profile, multiplex brutal,
   xhttp h2/h3 data plane, server ECH over QUIC/retry_configs,
-  ECH DNS-HTTPS query-only, OpenConnect DTLS,
+  OpenConnect DTLS,
   IKEv2 cert/EAP/rekey, OpenVPN
   renegotiation, api endpoint-status subscribes with a
   configured endpoint + bidi/test streams,
   usbip URB/VHCI,
   certificate providers, network_namespaces,
-  DNS dhcp/mdns/endpoint servers, processing
+  DNS endpoint-bound servers, processing
   Surge profile-line syntax, ffi stubs (see ffi/README.md).
 - Next: SBR client integration + real-device verification.

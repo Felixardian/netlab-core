@@ -61,17 +61,24 @@ pub enum DnsServerKind {
         neighbor_domain: Vec<String>,
     },
     /// DHCP-discovered servers (option/dns.go
-    /// DHCPDNSServerOptions); runtime needs platform DHCP lease
-    /// access and errors explicitly at exchange time.
+    /// DHCPDNSServerOptions: LocalDNSServerOptions + interface).
+    /// Runtime: dns/transport/dhcp (DISCOVER -> OFFER DNS/search
+    /// options, then UDP exchange to the discovered servers).
     Dhcp {
         interface: Option<String>,
         detour: Option<String>,
+        prefer_go: bool,
+        neighbor_domain: Vec<String>,
     },
-    /// mDNS (MDNSDNSServerOptions); runtime needs multicast
-    /// platform access and errors explicitly at exchange time.
+    /// mDNS (MDNSDNSServerOptions: LocalDNSServerOptions +
+    /// listable interface). Runtime: dns/transport/mdns
+    /// (multicast query to 224.0.0.251/ff02::fb:5353 per usable
+    /// interface, merged answers).
     Mdns {
         interface: Vec<String>,
         detour: Option<String>,
+        prefer_go: bool,
+        neighbor_domain: Vec<String>,
     },
     /// Endpoint-bound servers (tailscale/ikev2/openconnect/
     /// openvpn): modeled, exchange errors explicitly naming the
@@ -477,6 +484,99 @@ pub(crate) fn parse_remote_dns(
     })
 }
 
+/// LocalDNSServerOptions keys (option/dns.go): DialerOptions +
+/// prefer_go + neighbor_domain, plus type/tag.
+const LOCAL_DNS_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "detour",
+    "domain_resolver",
+    "prefer_go",
+    "neighbor_domain",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "bind_address_no_port",
+    "protect_path",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "disable_tcp_keep_alive",
+    "tcp_keep_alive",
+    "tcp_keep_alive_interval",
+    "udp_fragment",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+    "fallback_delay",
+    "domain_strategy",
+];
+
+/// DHCP/MDNS options add `interface` to the local keys.
+const LOCAL_DNS_KEYS_WITH_INTERFACE: &[&str] = &[
+    "type",
+    "tag",
+    "interface",
+    "detour",
+    "domain_resolver",
+    "prefer_go",
+    "neighbor_domain",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "bind_address_no_port",
+    "protect_path",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "disable_tcp_keep_alive",
+    "tcp_keep_alive",
+    "tcp_keep_alive_interval",
+    "udp_fragment",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+    "fallback_delay",
+    "domain_strategy",
+];
+
+/// Dialer socket fields embedded in LocalDNSServerOptions that
+/// the dhcp/mdns transports do not honor (detour and interface
+/// are modeled; the rest must error explicitly, never drop).
+fn local_dialer_unimpl(obj: &Map<String, Value>) -> Result<Vec<&'static str>, ConfigError> {
+    let mut extra: Vec<&'static str> = vec![
+        "bind_interface",
+        "inet4_bind_address",
+        "inet6_bind_address",
+        "bind_address_no_port",
+        "protect_path",
+        "routing_mark",
+        "reuse_addr",
+        "netns",
+        "connect_timeout",
+        "tcp_fast_open",
+        "tcp_multi_path",
+        "disable_tcp_keep_alive",
+        "tcp_keep_alive",
+        "tcp_keep_alive_interval",
+        "udp_fragment",
+        "network_strategy",
+        "network_type",
+        "fallback_network_type",
+        "fallback_delay",
+    ];
+    if legacy_domain_strategy(obj)?.is_some() {
+        extra.push("domain_strategy");
+    }
+    Ok(extra)
+}
+
 pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, ConfigError> {
     let obj = obj_of(v, "dns server")?;
     let ty = get_str(obj, "type").unwrap_or_default();
@@ -586,38 +686,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
             }
         }
         "local" => {
-            check_keys(
-                obj,
-                &[
-                    "type",
-                    "tag",
-                    "detour",
-                    "domain_resolver",
-                    "prefer_go",
-                    "neighbor_domain",
-                    "bind_interface",
-                    "inet4_bind_address",
-                    "inet6_bind_address",
-                    "bind_address_no_port",
-                    "protect_path",
-                    "routing_mark",
-                    "reuse_addr",
-                    "netns",
-                    "connect_timeout",
-                    "tcp_fast_open",
-                    "tcp_multi_path",
-                    "disable_tcp_keep_alive",
-                    "tcp_keep_alive",
-                    "tcp_keep_alive_interval",
-                    "udp_fragment",
-                    "network_strategy",
-                    "network_type",
-                    "fallback_network_type",
-                    "fallback_delay",
-                    "domain_strategy",
-                ],
-                "local dns server",
-            )?;
+            check_keys(obj, LOCAL_DNS_KEYS, "local dns server")?;
             // Local server has no server address to resolve, so a
             // legacy domain_strategy cannot be honored here.
             let local_extra: &[&str] = if legacy_domain_strategy(obj)?.is_some() {
@@ -632,42 +701,29 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
                 neighbor_domain: get_str_list(obj, "neighbor_domain"),
             }
         }
+        // DHCPDNSServerOptions / MDNSDNSServerOptions embed
+        // LocalDNSServerOptions (DialerOptions + prefer_go +
+        // neighbor_domain) plus `interface` (single for dhcp,
+        // listable for mdns). Dialer socket fields other than
+        // detour error explicitly via collect_unimpl, as local.
         "dhcp" => {
-            check_keys(
-                obj,
-                &[
-                    "type",
-                    "tag",
-                    "interface",
-                    "detour",
-                    "domain_resolver",
-                    "prefer_go",
-                    "neighbor_domain",
-                ],
-                "dhcp dns server",
-            )?;
+            check_keys(obj, LOCAL_DNS_KEYS_WITH_INTERFACE, "dhcp dns server")?;
+            collect_unimpl(obj, "dhcp dns server", &local_dialer_unimpl(obj)?)?;
             DnsServerKind::Dhcp {
                 interface: get_str(obj, "interface").filter(|s| !s.is_empty()),
                 detour: get_str(obj, "detour"),
+                prefer_go: get_bool(obj, "prefer_go"),
+                neighbor_domain: get_str_list(obj, "neighbor_domain"),
             }
         }
         "mdns" => {
-            check_keys(
-                obj,
-                &[
-                    "type",
-                    "tag",
-                    "interface",
-                    "detour",
-                    "domain_resolver",
-                    "prefer_go",
-                    "neighbor_domain",
-                ],
-                "mdns dns server",
-            )?;
+            check_keys(obj, LOCAL_DNS_KEYS_WITH_INTERFACE, "mdns dns server")?;
+            collect_unimpl(obj, "mdns dns server", &local_dialer_unimpl(obj)?)?;
             DnsServerKind::Mdns {
                 interface: get_str_list(obj, "interface"),
                 detour: get_str(obj, "detour"),
+                prefer_go: get_bool(obj, "prefer_go"),
+                neighbor_domain: get_str_list(obj, "neighbor_domain"),
             }
         }
         "tailscale" | "ikev2" | "openconnect" | "openvpn" => {

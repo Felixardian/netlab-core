@@ -182,6 +182,11 @@ pub struct EchOptions {
     pub config: Vec<String>,
     pub config_path: String,
     pub query_server_name: String,
+    /// Deprecated legacy fields (option/tls.go
+    /// OutboundECHOptions): official errors when either is set
+    /// on an enabled ECH client (common/tls/ech.go).
+    pub pq_signature_schemes_enabled: bool,
+    pub dynamic_record_sizing_disabled: bool,
 }
 
 /// OutboundUTLSOptions (option/tls.go); fingerprint enum there.
@@ -1423,6 +1428,8 @@ pub(crate) fn parse_tls(
             config: get_str_list(ech, "config"),
             config_path: get_str(ech, "config_path").unwrap_or_default(),
             query_server_name: get_str(ech, "query_server_name").unwrap_or_default(),
+            pq_signature_schemes_enabled: get_bool(ech, "pq_signature_schemes_enabled"),
+            dynamic_record_sizing_disabled: get_bool(ech, "dynamic_record_sizing_disabled"),
         });
     }
     if let Some(utls) = tls.get("utls") {

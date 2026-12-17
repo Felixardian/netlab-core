@@ -917,7 +917,23 @@ impl Engine {
         }
     }
 
-    pub(crate) async fn dial_leaf(
+    // Boxed future: the ECH query handler installed below calls
+    // back into the DNS router, whose detour path re-enters
+    // dial_leaf; an opaque async-fn type here makes Send
+    // inference cyclic (E0391).
+    pub(crate) fn dial_leaf<'a>(
+        self: &'a Arc<Self>,
+        tag: &'a str,
+        target: &'a Target,
+        depth: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<BoxStream, CoreError>> + Send + 'a>,
+    > {
+        let engine = self.clone();
+        Box::pin(async move { engine.dial_leaf_scoped(tag, target, depth).await })
+    }
+
+    async fn dial_leaf_scoped(
         self: &Arc<Self>,
         tag: &str,
         target: &Target,
@@ -926,11 +942,18 @@ impl Engine {
         // Internal dial (detour/probe/dns): registers under the
         // groups it resolves so a selection switch interrupts it
         // even without interrupt_exist_connections.
+        // Query-only ECH (common/tls/ech.go): the TLS layer
+        // fetches the config list through this leaf's
+        // domain_resolver via the DNS router (dns.rs).
+        let ech_query = self.ech_config_query_handler(tag);
         if GROUP_CHAIN.try_with(|_| ()).is_ok() {
             let dialer = self.dialer_for(tag);
-            return common::with_dialer_options(
-                dialer,
-                Box::pin(self.dial_leaf_inner(tag, target, depth)),
+            return transport::tls::with_ech_config_query(
+                ech_query,
+                Box::pin(common::with_dialer_options(
+                    dialer,
+                    Box::pin(self.dial_leaf_inner(tag, target, depth)),
+                )),
             )
             .await;
         }
@@ -939,9 +962,12 @@ impl Engine {
         let stream = GROUP_CHAIN
             .scope(
                 chain.clone(),
-                common::with_dialer_options(
-                    dialer,
-                    Box::pin(self.dial_leaf_inner(tag, target, depth)),
+                transport::tls::with_ech_config_query(
+                    ech_query,
+                    Box::pin(common::with_dialer_options(
+                        dialer,
+                        Box::pin(self.dial_leaf_inner(tag, target, depth)),
+                    )),
                 ),
             )
             .await?;

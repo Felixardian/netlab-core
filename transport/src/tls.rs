@@ -5,8 +5,12 @@
 //! TLS 1.3 (tls13.rs, uTLS required), utls -> hand-written TLS 1.3
 //! with fingerprint-shaped ClientHello, otherwise rustls.
 //! ECH handshake runs through rustls with our HPKE suites
-//! (hpke.rs, DHKEM-X25519); query-only ECH (DNS HTTPS lookup)
-//! errors explicitly, and ECH+uTLS loses the fingerprint shape. spoof (raw-socket fake ClientHello, common/tlsspoof),
+//! (hpke.rs, DHKEM-X25519); query-only ECH (no config/config_path)
+//! fetches the ECHConfigList from a DNS HTTPS record through the
+//! handler installed by the engine (`with_ech_config_query`,
+//! common/tls/ech.go loadECHConfigList) on the TCP path; the
+//! synchronous QUIC config path errors explicitly for query-only
+//! ECH. ECH+uTLS loses the fingerprint shape. spoof (raw-socket fake ClientHello, common/tlsspoof),
 //! kernel_tx/kernel_rx (kTLS) and non-go engines (apple/windows
 //! platform TLS) error explicitly listing all that are set.
 //!
@@ -171,13 +175,99 @@ fn unimplemented_tls_fields(tls: &TlsOptions) -> Vec<String> {
     bad
 }
 
+/// ECH config query handler (common/tls/ech.go
+/// ECHClientConfig.loadECHConfigList): given the query server
+/// name, return the raw ECHConfigList bytes from its DNS HTTPS
+/// record `ech` SvcParam. The engine installs this around
+/// outbound dials, resolving through the outbound's
+/// domain_resolver / route.default_domain_resolver / DNS rules
+/// (common/dialer.NewDNSQueryOptions semantics).
+pub type EchConfigQuery = Arc<
+    dyn Fn(String) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, CoreError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+tokio::task_local! {
+    static ECH_CONFIG_QUERY: EchConfigQuery;
+}
+
+/// Run `future` with `query` as the ECH DNS-HTTPS lookup handler.
+/// The future is type-erased: a generic wrapper here breaks
+/// Send inference in the engine's dial graph.
+pub async fn with_ech_config_query<'a, T>(
+    query: EchConfigQuery,
+    future: Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>,
+) -> T {
+    ECH_CONFIG_QUERY.scope(query, future).await
+}
+
+fn ech_legacy_check(tls: &TlsOptions) -> Result<(), CoreError> {
+    // common/tls/ech.go parseECHClientConfig: legacy fields were
+    // removed in sing-box 1.13.0.
+    if let Some(ech) = tls.ech.as_ref().filter(|e| e.enabled) {
+        if ech.pq_signature_schemes_enabled || ech.dynamic_record_sizing_disabled {
+            return Err(msg(
+                "legacy ECH options are deprecated in sing-box 1.12.0 and removed in sing-box 1.13.0",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Query name for query-only ECH (ech.go echQueryServerName):
+/// query_server_name wins, else the TLS server name (which
+/// defaults to the server address).
+fn ech_query_name(tls: &TlsOptions, server: &str) -> Option<String> {
+    let ech = tls.ech.as_ref().filter(|e| e.enabled)?;
+    if !ech.config.is_empty() || !ech.config_path.is_empty() {
+        return None;
+    }
+    Some(if !ech.query_server_name.is_empty() {
+        ech.query_server_name.clone()
+    } else if let Some(name) = tls.server_name.as_ref().filter(|n| !n.is_empty()) {
+        name.clone()
+    } else {
+        server.to_string()
+    })
+}
+
+/// Resolve query-only ECH before the handshake: fetch the
+/// ECHConfigList via DNS HTTPS and return TLS options carrying
+/// it as inline config. `None` when no query is needed
+/// (ECH disabled or config/config_path configured, as official).
+async fn resolve_ech_query(
+    tls: &TlsOptions,
+    server: &str,
+) -> Result<Option<TlsOptions>, CoreError> {
+    ech_legacy_check(tls)?;
+    let Some(query_name) = ech_query_name(tls, server) else {
+        return Ok(None);
+    };
+    let handler = ECH_CONFIG_QUERY.try_with(|h| h.clone()).map_err(|_| {
+        msg(format!(
+            "fetch ECH config list for {query_name}: ECH config query requires `domain_resolver` or `route.default_domain_resolver` (no DNS query handler in this dial context; provide ech.config/config_path)"
+        ))
+    })?;
+    let der = handler(query_name.clone()).await?;
+    crate::tls13::parse_ech_config_list(&der)
+        .map_err(|e| msg(format!("fetch ECH config list for {query_name}: {e}")))?;
+    let mut resolved = tls.clone();
+    if let Some(ech) = resolved.ech.as_mut() {
+        ech.config = vec![crate::stream::base64_encode(&der)];
+        ech.config_path.clear();
+    }
+    Ok(Some(resolved))
+}
+
 /// ECH config list bytes (common/tls/ech.go
 /// parseECHClientConfig): inline config/config_path PEM
-/// "ECH CONFIGS" (base64 also accepted). Query-only mode
-/// (query_server_name / DNS HTTPS lookup through the DNS
-/// router) is not ported in the transport layer and errors
-/// explicitly.
+/// "ECH CONFIGS" (base64 also accepted). Query-only mode is
+/// resolved asynchronously in `tls_wrap` via
+/// `resolve_ech_query`; reaching here query-only means a
+/// synchronous config path (QUIC), which errors explicitly.
 fn ech_config_list(tls: &TlsOptions) -> Result<Option<Vec<u8>>, CoreError> {
+    ech_legacy_check(tls)?;
     let Some(ech) = tls.ech.as_ref().filter(|e| e.enabled) else {
         return Ok(None);
     };
@@ -195,7 +285,7 @@ fn ech_config_list(tls: &TlsOptions) -> Result<Option<Vec<u8>>, CoreError> {
         Ok(Some(der))
     } else {
         Err(msg(format!(
-            "tls ech: query_server_name={} DNS HTTPS lookup unimplemented (provide ech.config/config_path)",
+            "tls ech: query-only ECH (query_server_name={}) is not supported on the synchronous QUIC config path; provide ech.config/config_path",
             ech.query_server_name
         )))
     }
@@ -222,6 +312,10 @@ pub async fn tls_wrap(
                 .ok_or_else(|| msg("tls: invalid handshake_timeout"))?,
         )
     };
+    // Query-only ECH: fetch the config list from DNS HTTPS
+    // before the handshake (common/tls/ech.go).
+    let resolved_tls = resolve_ech_query(tls, server).await?;
+    let tls = resolved_tls.as_ref().unwrap_or(tls);
     let stream = maybe_fragment(stream, tls);
     let handshake = async {
         if (tls.reality.as_ref().is_some_and(|r| r.enabled)

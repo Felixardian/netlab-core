@@ -14,15 +14,33 @@
 //! Also: quic (DoQ, ALPN doq) and h3 (DoH3) transports
 //! (`dns/transport/quic/`), evaluate/respond/route-options
 //! actions, reverse_mapping, optimistic/disable_expire cache,
-//! client_subnet EDNS ECS, EDNS OPT echo + TC-bit TCP retry.
-//! dhcp/mdns/endpoint-bound servers error explicitly naming the
-//! platform/endpoint dependency.
+//! client_subnet EDNS ECS, EDNS OPT echo + TC-bit TCP retry,
+//! dhcp (`dns/transport/dhcp/`: DISCOVER/OFFER discovery of DNS
+//! servers + search domains, 1h cache, sequential attempts) and
+//! mdns (`dns/transport/mdns/`: per-interface multicast query,
+//! merged answers) servers, and query-only ECH config fetch
+//! (`common/tls/ech.go`: HTTPS record `ech` SvcParam through the
+//! DNS router). Endpoint-bound servers still error explicitly
+//! naming the endpoint dependency.
 //!
 //! Deviations (explicit): local transport only synthesizes A/AAAA via the
 //! system resolver (prefer_go is therefore a no-op: the system
-//! resolver is always used); detour for UDP/QUIC servers only
-//! supports direct leaves; DNS server given as domain requires a
-//! domain_resolver or detour; EDNS subset is OPT + ECS only.
+//! resolver is always used; same for dhcp/mdns prefer_go, which
+//! official only uses for the local transport); detour for
+//! UDP/QUIC servers only supports direct leaves; DNS server
+//! given as domain requires a domain_resolver or detour; EDNS
+//! subset is OPT + ECS only. dhcp/mdns interface enumeration
+//! reads /sys/class/net + /proc/net/if_inet6 (Linux/Android);
+//! other platforms need an explicit `interface` (mdns) or error
+//! explicitly (dhcp, which needs the interface MAC). dhcp
+//! discovery is lazy on first exchange (official also prefetches
+//! at start) and there is no interface-change monitor: the 1h
+//! cache (constant/dhcp.go DHCPTTL) bounds staleness, failures
+//! retry after DHCPTimeout (5s). mdns source validation checks
+//! port/family and, for IPv6, the interface prefixes; IPv4
+//! prefix containment is not checked (no getifaddrs), and
+//! multicast egress interface selection relies on
+//! SO_BINDTODEVICE via the dialer bind_interface.
 
 use crate::Engine;
 use common::{msg, CoreError, Target};
@@ -354,6 +372,20 @@ pub struct DnsState {
     fakeip: Mutex<FakeIpState>,
     hosts: Mutex<Option<HashMap<String, Vec<IpAddr>>>>,
     reverse: Mutex<HashMap<IpAddr, String>>,
+    /// DHCP-discovered servers per interface ("" = auto),
+    /// dns/transport/dhcp transportState.
+    dhcp: Mutex<HashMap<String, DhcpState>>,
+    /// Query-only ECH config lists per query name with expiry
+    /// (common/tls/ech.go echClientState).
+    ech: Mutex<HashMap<String, (Instant, Vec<u8>)>>,
+}
+
+#[derive(Clone)]
+struct DhcpState {
+    updated_at: Instant,
+    servers: Vec<Ipv4Addr>,
+    search: Vec<String>,
+    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -371,6 +403,8 @@ impl DnsState {
             fakeip: Mutex::new(FakeIpState::default()),
             hosts: Mutex::new(None),
             reverse: Mutex::new(HashMap::new()),
+            dhcp: Mutex::new(HashMap::new()),
+            ech: Mutex::new(HashMap::new()),
         }
     }
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
@@ -927,21 +961,30 @@ impl Engine {
                 }
                 self.exchange_local(query, neighbor_domain).await
             }
-            DnsServerKind::Dhcp { interface, .. } => Err(msg(format!(
-                "dns dhcp server{}: unimplemented (needs platform DHCP lease access)",
-                interface
-                    .as_ref()
-                    .map(|i| format!(" interface {i}"))
-                    .unwrap_or_default()
-            ))),
-            DnsServerKind::Mdns { interface, .. } => Err(msg(format!(
-                "dns mdns server{}: unimplemented (needs multicast platform access)",
-                if interface.is_empty() {
-                    String::new()
-                } else {
-                    format!(" interface {}", interface.join(","))
+            DnsServerKind::Dhcp {
+                interface, detour, ..
+            } => {
+                // Boxed: dhcp detour re-enters the packet dial
+                // graph, which can resolve back through DNS;
+                // erasing the future type breaks the opaque
+                // Send-inference cycle.
+                Box::pin(self.exchange_dhcp(query, interface.as_deref(), detour.as_deref(), ctx))
+                    .await
+            }
+            DnsServerKind::Mdns {
+                interface, detour, ..
+            } => {
+                if let Some(detour) = detour {
+                    // Official mdns ignores the local dialer (it
+                    // multicasts directly per interface); a detour
+                    // cannot carry multicast, so error explicitly
+                    // instead of silently ignoring it.
+                    return Err(msg(format!(
+                        "dns mdns server detour {detour}: unimplemented (multicast cannot be detoured)"
+                    )));
                 }
-            ))),
+                Box::pin(self.exchange_mdns(query, interface)).await
+            }
             DnsServerKind::Endpoint {
                 type_name,
                 endpoint,
@@ -2047,6 +2090,1155 @@ fn decode_chunked(body: &[u8]) -> Vec<u8> {
     out
 }
 
+// ---- dhcp / mdns servers + query-only ECH fetch ----
+//
+// Official reference: dns/transport/dhcp/{dhcp,dhcp_shared}.go,
+// dns/transport/mdns/mdns.go, dns/transport/exchange_strategy.go
+// (ExchangeNames/ValidateQuestionName/NewFanOutRequest),
+// constant/dhcp.go (DHCPTTL 1h, DHCPTimeout 5s),
+// common/tls/ech.go (loadECHConfigList), option/dns.go
+// (DHCPDNSServerOptions/MDNSDNSServerOptions).
+
+pub const TYPE_HTTPS: u16 = 65;
+const DHCP_TTL: Duration = Duration::from_secs(3600);
+const DHCP_TIMEOUT: Duration = Duration::from_secs(5);
+const MDNS_PORT: u16 = 5353;
+const MDNS_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// One host network interface as read from /sys/class/net
+/// (Linux/Android). Flags are the kernel IFF_* bits.
+#[derive(Debug, Clone)]
+struct NetInterface {
+    name: String,
+    mac: Option<[u8; 6]>,
+    flags: u32,
+    v6_prefixes: Vec<(Ipv6Addr, u8)>,
+}
+
+const IFF_UP: u32 = 0x1;
+const IFF_BROADCAST: u32 = 0x2;
+const IFF_LOOPBACK: u32 = 0x8;
+const IFF_POINTOPOINT: u32 = 0x10;
+const IFF_MULTICAST: u32 = 0x1000;
+
+fn parse_mac(text: &str) -> Option<[u8; 6]> {
+    let mut mac = [0u8; 6];
+    let mut parts = text.trim().split(':');
+    for slot in &mut mac {
+        *slot = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    if parts.next().is_some() || mac == [0; 6] {
+        return None;
+    }
+    Some(mac)
+}
+
+/// IPv6 prefixes per interface from /proc/net/if_inet6:
+/// `addr32hex ifindex prefixlen scope flags name` (hex fields).
+fn v6_prefixes_by_interface() -> HashMap<String, Vec<(Ipv6Addr, u8)>> {
+    let mut out: HashMap<String, Vec<(Ipv6Addr, u8)>> = HashMap::new();
+    let Ok(content) = std::fs::read_to_string("/proc/net/if_inet6") else {
+        return out;
+    };
+    for line in content.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 6 || fields[0].len() != 32 {
+            continue;
+        }
+        let mut bytes = [0u8; 16];
+        let mut ok = true;
+        for i in 0..16 {
+            match u8::from_str_radix(&fields[0][i * 2..i * 2 + 2], 16) {
+                Ok(b) => bytes[i] = b,
+                Err(_) => ok = false,
+            }
+        }
+        let prefix_len = u8::from_str_radix(fields[2], 16).unwrap_or(128);
+        if ok {
+            out.entry(fields[5].to_string())
+                .or_default()
+                .push((Ipv6Addr::from(bytes), prefix_len));
+        }
+    }
+    out
+}
+
+/// Enumerate host interfaces (official: NetworkManager
+/// InterfaceFinder). Empty on platforms without /sys/class/net.
+fn list_interfaces() -> Vec<NetInterface> {
+    let mut v6 = v6_prefixes_by_interface();
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let base = format!("/sys/class/net/{name}");
+        let flags = std::fs::read_to_string(format!("{base}/flags"))
+            .ok()
+            .and_then(|text| u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0);
+        let mac = std::fs::read_to_string(format!("{base}/address"))
+            .ok()
+            .and_then(|text| parse_mac(&text));
+        out.push(NetInterface {
+            v6_prefixes: v6.remove(&name).unwrap_or_default(),
+            name,
+            mac,
+            flags,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Default-route interface from /proc/net/route (destination
+/// 00000000, lowest metric), the desktop stand-in for official's
+/// interface monitor default interface.
+fn default_route_interface() -> Option<String> {
+    let content = std::fs::read_to_string("/proc/net/route").ok()?;
+    let mut best: Option<(u32, String)> = None;
+    for line in content.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 7 || fields[1] != "00000000" {
+            continue;
+        }
+        let metric = fields[6].parse::<u32>().unwrap_or(u32::MAX);
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((metric, fields[0].to_string()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+impl Engine {
+    // ---- dhcp (dns/transport/dhcp) ----
+
+    async fn exchange_dhcp(
+        self: &Arc<Self>,
+        query: &Message,
+        interface: Option<&str>,
+        detour: Option<&str>,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<Message, CoreError> {
+        let question = &query.questions[0];
+        validate_question_name(&question.name)?;
+        let state = self
+            .dhcp_state(interface)
+            .await
+            .map_err(|e| msg(format!("dhcp: fetch DNS servers: {e}")))?;
+        if state.servers.is_empty() {
+            return Err(msg("dhcp: empty DNS servers from response"));
+        }
+        let timeout = ctx.timeout.unwrap_or_else(|| self.dns_timeout());
+        // dhcp_shared.go exchangeWithTransports + ExchangeNames:
+        // search-domain candidates for single-label names, each
+        // tried with attempts=2 sequential rounds over the
+        // discovered servers; first non-NXDOMAIN answer wins, a
+        // remembered NXDOMAIN beats a transport error.
+        let mut name_error: Option<Message> = None;
+        let mut last_err: Option<CoreError> = None;
+        for fqdn in dhcp_name_list(&state.search, &question.name) {
+            let mut fanout = query.clone();
+            fanout.flags = 0x0120; // RD + AD (NewFanOutRequest)
+            fanout.questions[0].name = fqdn.clone();
+            fanout.answers.clear();
+            fanout.authority.clear();
+            fanout.additional.clear();
+            fanout.edns = Some(Edns {
+                udp_size: 4096,
+                ..Default::default()
+            });
+            let mut attempt_result: Result<Message, CoreError> = Err(msg("dhcp: no servers"));
+            'attempts: for _ in 0..2 {
+                for server in &state.servers {
+                    let addr = SocketAddr::new(IpAddr::V4(*server), 53);
+                    let result = match detour {
+                        Some(detour) => {
+                            self.udp_exchange_detour(detour, addr, &fanout, timeout, ctx.inbound)
+                                .await
+                        }
+                        None => udp_exchange(addr, &fanout, timeout).await,
+                    };
+                    match result {
+                        Ok(resp) => {
+                            attempt_result = Ok(resp);
+                            break 'attempts;
+                        }
+                        Err(e) => attempt_result = Err(e),
+                    }
+                }
+            }
+            match attempt_result {
+                Ok(mut resp) => {
+                    restore_original_question(&mut resp, &fqdn, question);
+                    if resp.rcode() != 3 {
+                        return Ok(resp);
+                    }
+                    if name_error.is_none() || fqdn == question.name {
+                        name_error = Some(resp);
+                    }
+                }
+                Err(e) => last_err = Some(msg(format!("{fqdn}: {e}"))),
+            }
+        }
+        match (name_error, last_err) {
+            (Some(resp), _) => Ok(resp),
+            (None, Some(e)) => Err(e),
+            (None, None) => Err(msg("dhcp: missing name candidates")),
+        }
+    }
+
+    /// Cached DHCP discovery (dhcp.go fetch/shouldRefresh):
+    /// success cached DHCPTTL (1h), failure retried after
+    /// DHCPTimeout (5s).
+    async fn dhcp_state(self: &Arc<Self>, interface: Option<&str>) -> Result<DhcpState, CoreError> {
+        let key = interface.unwrap_or_default().to_string();
+        if let Some(state) = self.dns_state.dhcp.lock().unwrap().get(&key).cloned() {
+            let age = state.updated_at.elapsed();
+            match &state.error {
+                None if age < DHCP_TTL => return Ok(state),
+                Some(error) if age < DHCP_TIMEOUT => return Err(msg(error.clone())),
+                _ => {}
+            }
+        }
+        let result = self.dhcp_discover(interface).await;
+        let state = match &result {
+            Ok(state) => state.clone(),
+            Err(e) => DhcpState {
+                updated_at: Instant::now(),
+                servers: Vec::new(),
+                search: Vec::new(),
+                error: Some(e.to_string()),
+            },
+        };
+        self.dns_state
+            .dhcp
+            .lock()
+            .unwrap()
+            .insert(key, state.clone());
+        result.map(|_| state)
+    }
+
+    /// One DISCOVER/OFFER round (dhcp.go fetchInterface +
+    /// fetchServers0 + recreateServersLocked).
+    async fn dhcp_discover(
+        self: &Arc<Self>,
+        interface: Option<&str>,
+    ) -> Result<DhcpState, CoreError> {
+        let interfaces = list_interfaces();
+        let iface = match interface {
+            Some(name) => {
+                let found = interfaces.iter().find(|i| i.name == name).ok_or_else(|| {
+                    msg(format!(
+                        "prepare interface: interface {name} not found (enumeration via /sys/class/net; dhcp needs Linux/Android)"
+                    ))
+                })?;
+                if found.flags & IFF_UP == 0 {
+                    return Err(msg(format!("prepare interface: interface {name} is down")));
+                }
+                found.clone()
+            }
+            None => {
+                // Official auto mode needs the interface monitor
+                // (route.auto_detect_interface) and refuses
+                // cellular defaults on platform interfaces. Here:
+                // host-pushed default interface, else the
+                // default-route interface.
+                let pushed = common::default_interface().name;
+                let name = if !pushed.is_empty() {
+                    Some(pushed)
+                } else {
+                    default_route_interface()
+                }
+                .ok_or_else(|| {
+                    msg("prepare interface: missing monitor for auto DHCP, set route.auto_detect_interface")
+                })?;
+                if common::host_interfaces()
+                    .iter()
+                    .any(|i| i.name == name && i.interface_type == "cellular")
+                {
+                    return Err(msg("prepare interface: interface is cellular"));
+                }
+                interfaces
+                    .iter()
+                    .find(|i| i.name == name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        msg(format!(
+                            "prepare interface: missing default interface {name}"
+                        ))
+                    })?
+            }
+        };
+        let mac = iface.mac.ok_or_else(|| {
+            msg(format!(
+                "dhcp: interface {} has no MAC address for DISCOVER",
+                iface.name
+            ))
+        })?;
+        self.log(
+            common::LogLevel::Info,
+            format!("dhcp: query DNS servers on {}", iface.name),
+        );
+        // Bind :68 bound to the interface, SO_REUSEADDR, retry
+        // EADDRINUSE 5x1s (dhcp.go fetchServers0). Linux/Android
+        // bind the broadcast address.
+        let bind_addr: SocketAddr = if cfg!(any(target_os = "linux", target_os = "android")) {
+            "255.255.255.255:68".parse().unwrap()
+        } else {
+            "0.0.0.0:68".parse().unwrap()
+        };
+        let dialer = common::DialerOptions {
+            bind_interface: Some(iface.name.clone()),
+            reuse_addr: true,
+            ..Default::default()
+        };
+        let mut socket = None;
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match common::with_dialer_options(dialer.clone(), common::bind_udp(bind_addr)).await {
+                Ok(bound) => {
+                    socket = Some(bound);
+                    break;
+                }
+                Err(e) => {
+                    let in_use = e.kind() == std::io::ErrorKind::AddrInUse;
+                    last_err = Some(e);
+                    if !in_use || attempt == 4 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+        let socket = socket.ok_or_else(|| {
+            msg(format!(
+                "dhcp: bind {bind_addr} on {}: {}",
+                iface.name,
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            ))
+        })?;
+        socket
+            .set_broadcast(true)
+            .map_err(|e| msg(format!("dhcp: set broadcast: {e}")))?;
+        let xid = dhcp_xid();
+        let discovery = build_dhcp_discovery(mac, xid);
+        socket
+            .send_to(&discovery, "255.255.255.255:67")
+            .await
+            .map_err(|e| msg(format!("dhcp: send DISCOVER: {e}")))?;
+        let deadline = Instant::now() + DHCP_TIMEOUT;
+        let mut buf = vec![0u8; 1500];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(msg("dhcp: fetch DNS servers timeout"));
+            }
+            let (n, _src) = tokio::time::timeout(remaining, socket.recv_from(&mut buf))
+                .await
+                .map_err(|_| msg("dhcp: fetch DNS servers timeout"))?
+                .map_err(|e| msg(format!("dhcp: read response: {e}")))?;
+            match parse_dhcp_offer(&buf[..n], xid) {
+                DhcpParse::Offer { servers, search } => {
+                    if servers.is_empty() {
+                        return Err(msg("dhcp: empty DNS servers response"));
+                    }
+                    self.log(
+                        common::LogLevel::Info,
+                        format!(
+                            "dhcp: updated DNS servers from {}: [{}], search: [{}]",
+                            iface.name,
+                            servers
+                                .iter()
+                                .map(|s| format!("{s}:53"))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            search.join(",")
+                        ),
+                    );
+                    return Ok(DhcpState {
+                        updated_at: Instant::now(),
+                        servers,
+                        search,
+                        error: None,
+                    });
+                }
+                // Not an OFFER for our transaction: keep waiting
+                // (dhcp.go fetchServersResponse).
+                DhcpParse::Ignore => continue,
+                DhcpParse::Invalid(e) => {
+                    return Err(msg(format!("dhcp: parse DHCP response: {e}")))
+                }
+            }
+        }
+    }
+
+    /// UDP DNS exchange through a detour outbound (dhcp server
+    /// transports use the local dialer, detour included).
+    fn udp_exchange_detour<'a>(
+        self: &'a Arc<Self>,
+        detour: &'a str,
+        addr: SocketAddr,
+        query: &'a Message,
+        timeout: Duration,
+        inbound: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Message, CoreError>> + Send + 'a>>
+    {
+        Box::pin(self.udp_exchange_detour_inner(detour, addr, query, timeout, inbound))
+    }
+
+    async fn udp_exchange_detour_inner(
+        self: &Arc<Self>,
+        detour: &str,
+        addr: SocketAddr,
+        query: &Message,
+        timeout: Duration,
+        inbound: &str,
+    ) -> Result<Message, CoreError> {
+        let leaf = self.resolve_group(detour, 0)?;
+        let dst = common::UdpAddr::new(addr.ip().to_string(), addr.port());
+        let conn = Box::pin(self.listen_packet_leaf(&leaf, &dst, inbound, 0)).await?;
+        conn.send_to(&query.encode(), &dst).await?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(msg("dns: udp timeout"));
+            }
+            let (_src, payload) = tokio::time::timeout(remaining, conn.recv_from())
+                .await
+                .map_err(|_| msg("dns: udp timeout"))??;
+            if let Ok(resp) = Message::decode(&payload) {
+                if resp.id == query.id {
+                    return Ok(resp);
+                }
+            }
+        }
+    }
+
+    // ---- mdns (dns/transport/mdns) ----
+
+    async fn exchange_mdns(
+        self: &Arc<Self>,
+        query: &Message,
+        interface_names: &[String],
+    ) -> Result<Message, CoreError> {
+        let targets = self
+            .mdns_targets(interface_names)
+            .map_err(|e| msg(format!("mdns: prepare interfaces: {e}")))?;
+        self.mdns_exchange_targets(query, &targets).await
+    }
+
+    fn mdns_targets(&self, interface_names: &[String]) -> Result<Vec<MdnsTarget>, CoreError> {
+        let interfaces = list_interfaces();
+        let mut chosen: Vec<NetInterface> = Vec::new();
+        if !interface_names.is_empty() {
+            for name in interface_names {
+                match interfaces.iter().find(|i| &i.name == name) {
+                    Some(iface) if mdns_usable(iface) => chosen.push(iface.clone()),
+                    Some(_) => self.log(
+                        common::LogLevel::Warn,
+                        format!("mdns: interface {name} is not usable"),
+                    ),
+                    None if interfaces.is_empty() => {
+                        // No enumeration on this platform: try the
+                        // named interface for both families; socket
+                        // binding errors explicitly if unsupported.
+                        chosen.push(NetInterface {
+                            name: name.clone(),
+                            mac: None,
+                            flags: IFF_UP | IFF_BROADCAST | IFF_MULTICAST,
+                            v6_prefixes: Vec::new(),
+                        });
+                    }
+                    None => self.log(
+                        common::LogLevel::Warn,
+                        format!("mdns: interface {name} not found"),
+                    ),
+                }
+            }
+        } else {
+            // Official: usable, non-point-to-point, excluding the
+            // tun interfaces the monitor reports as ours.
+            let tun_names: Vec<&str> = self
+                .options
+                .inbounds
+                .iter()
+                .filter_map(|inbound| match &inbound.kind {
+                    option::InboundKind::Tun(tun) => tun.interface_name.as_deref(),
+                    _ => None,
+                })
+                .collect();
+            chosen = interfaces
+                .into_iter()
+                .filter(|iface| {
+                    mdns_usable(iface)
+                        && iface.flags & IFF_POINTOPOINT == 0
+                        && !tun_names.contains(&iface.name.as_str())
+                })
+                .collect();
+        }
+        if chosen.is_empty() {
+            return Err(msg("mdns: missing usable interface"));
+        }
+        let mut targets = Vec::new();
+        for iface in chosen {
+            // interfaceFamilies: official derives from interface
+            // addresses; here IPv4 from the broadcast flag (no
+            // getifaddrs), IPv6 from /proc/net/if_inet6. A named
+            // interface without enumeration data tries both.
+            let supports4 = iface.flags & IFF_BROADCAST != 0;
+            let supports6 = !iface.v6_prefixes.is_empty()
+                || (iface.mac.is_none() && interface_names.contains(&iface.name));
+            if supports4 {
+                targets.push(MdnsTarget {
+                    iface: iface.name.clone(),
+                    family: 4,
+                    dest: SocketAddr::new(IpAddr::from([224, 0, 0, 251]), MDNS_PORT),
+                    v6_prefixes: Vec::new(),
+                });
+            }
+            if supports6 {
+                targets.push(MdnsTarget {
+                    iface: iface.name.clone(),
+                    family: 6,
+                    dest: SocketAddr::new(IpAddr::V6("ff02::fb".parse().unwrap()), MDNS_PORT),
+                    v6_prefixes: iface.v6_prefixes.clone(),
+                });
+            }
+        }
+        if targets.is_empty() {
+            return Err(msg("missing usable mDNS interfaces"));
+        }
+        Ok(targets)
+    }
+
+    /// Fan the query out to all targets in parallel, merge
+    /// answers for MDNS_TIMEOUT (mdns.go Exchange).
+    async fn mdns_exchange_targets(
+        self: &Arc<Self>,
+        query: &Message,
+        targets: &[MdnsTarget],
+    ) -> Result<Message, CoreError> {
+        let question = &query.questions[0];
+        // makeQueryMessage: bare question, cache-flush bit
+        // stripped, id 0, no RD/EDNS.
+        let mut request = Message::query(0, &question.name, question.qtype);
+        request.flags = 0;
+        request.questions[0].qclass = question.qclass & 0x7fff;
+        let raw = request.encode();
+        let mut handles = Vec::new();
+        for target in targets {
+            let target = target.clone();
+            let raw = raw.clone();
+            let question = question.clone();
+            handles.push(tokio::spawn(async move {
+                mdns_exchange_target(&target, &raw, &question).await
+            }));
+        }
+        let mut response = mdns_new_response(query);
+        let mut seen: std::collections::HashSet<String> = Default::default();
+        let mut completed = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        for handle in handles {
+            match handle.await {
+                Ok(Ok(partial)) => {
+                    completed += 1;
+                    mdns_merge(&mut response, partial, &mut seen);
+                }
+                Ok(Err(e)) => errors.push(e.to_string()),
+                Err(e) => errors.push(format!("mdns: exchange task failed: {e}")),
+            }
+        }
+        if !response.answers.is_empty()
+            || !response.authority.is_empty()
+            || !response.additional.is_empty()
+        {
+            return Ok(response);
+        }
+        if completed == 0 {
+            return Err(msg(errors.join("; ")));
+        }
+        Ok(response)
+    }
+
+    // ---- query-only ECH (common/tls/ech.go) ----
+
+    /// Fetch the ECHConfigList for `query_name` from its DNS
+    /// HTTPS record, cached until the record TTL expires
+    /// (ech.go loadECHConfigList + echClientState). Resolver
+    /// selection mirrors common/dialer.NewDNSQueryOptions with
+    /// newDialer=true: outbound domain_resolver, else
+    /// route.default_domain_resolver, else the single/default
+    /// transport, else an explicit missing-resolver error.
+    pub async fn fetch_ech_config_list(
+        self: &Arc<Self>,
+        query_name: &str,
+        resolver: Option<&option::DomainResolver>,
+        inbound: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        let name = query_name.trim_end_matches('.').to_string();
+        if let Some((expiry, cached)) = self
+            .dns_state
+            .ech
+            .lock()
+            .unwrap()
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+        {
+            if expiry > Instant::now() {
+                return Ok(cached);
+            }
+        }
+        let effective = resolver.filter(|r| r.server_tag().is_some()).or_else(|| {
+            self.options
+                .route
+                .default_domain_resolver
+                .as_ref()
+                .filter(|r| r.server_tag().is_some())
+        });
+        if effective.is_none() && self.options.dns.servers.len() >= 2 {
+            return Err(msg(format!(
+                "fetch ECH config list for {name}: ECH config query requires `domain_resolver` or `route.default_domain_resolver`"
+            )));
+        }
+        let query = Message::query(rand_id(), &name, TYPE_HTTPS);
+        let ctx = QueryCtx {
+            server: effective.and_then(|r| r.server_tag()),
+            disable_cache: effective.is_some_and(|r| r.disable_cache),
+            rewrite_ttl: effective.and_then(|r| r.rewrite_ttl),
+            client_subnet: effective.and_then(|r| r.client_subnet.clone()),
+            disable_optimistic_cache: effective.is_some_and(|r| r.disable_optimistic_cache),
+            timeout: effective
+                .and_then(|r| r.timeout.as_deref())
+                .and_then(parse_duration),
+            ..QueryCtx::basic(inbound)
+        };
+        let response = Box::pin(self.dns_exchange_ctx(&query, &ctx))
+            .await
+            .map_err(|e| msg(format!("fetch ECH config list for {name}: {e}")))?;
+        if response.rcode() != 0 {
+            return Err(msg(format!(
+                "fetch ECH config list for {name}: {}",
+                rcode_name(response.rcode())
+            )));
+        }
+        for record in &response.answers {
+            if record.rtype != TYPE_HTTPS {
+                continue;
+            }
+            if let Some(ech) = parse_svcb_ech(&record.rdata) {
+                if !ech.is_empty() {
+                    self.dns_state.ech.lock().unwrap().insert(
+                        name.to_ascii_lowercase(),
+                        (
+                            Instant::now() + Duration::from_secs(record.ttl as u64),
+                            ech.clone(),
+                        ),
+                    );
+                    return Ok(ech);
+                }
+            }
+        }
+        Err(msg(format!(
+            "no ECH config found in DNS records for {name}"
+        )))
+    }
+
+    /// The outbound's domain_resolver (dialer options), for the
+    /// ECH query handler installed around dial_leaf.
+    pub(crate) fn domain_resolver_for(&self, tag: &str) -> Option<option::DomainResolver> {
+        let mut outbound = self
+            .options
+            .outbounds
+            .iter()
+            .find(|o| o.tag == tag)
+            .cloned()
+            .or_else(|| self.dynamic.lock().unwrap().get(tag).cloned())?;
+        option::outbound_domain_resolver_mut(&mut outbound.kind).and_then(|slot| slot.clone())
+    }
+
+    /// ECH DNS-HTTPS query handler bound to this engine and the
+    /// leaf outbound's domain_resolver (transport::tls hook).
+    pub(crate) fn ech_config_query_handler(
+        self: &Arc<Self>,
+        tag: &str,
+    ) -> transport::tls::EchConfigQuery {
+        let engine = self.clone();
+        let resolver = self.domain_resolver_for(tag);
+        Arc::new(move |query_name: String| {
+            let engine = engine.clone();
+            let resolver = resolver.clone();
+            Box::pin(async move {
+                engine
+                    .fetch_ech_config_list(&query_name, resolver.as_ref(), "")
+                    .await
+            })
+        })
+    }
+}
+
+fn validate_question_name(name: &str) -> Result<(), CoreError> {
+    // dns/transport/exchange_strategy.go ValidateQuestionName.
+    if name.len() > 254
+        || name
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .ends_with(".onion")
+    {
+        return Err(msg(format!("dns: invalid domain: {name}")));
+    }
+    Ok(())
+}
+
+/// dhcp_shared.go nameList: single-label names expand over the
+/// search domains first, bare name last.
+fn dhcp_name_list(search: &[String], name: &str) -> Vec<String> {
+    let bare = name.trim_end_matches('.');
+    if bare.contains('.') || bare.is_empty() {
+        return vec![bare.to_string()];
+    }
+    let mut names: Vec<String> = search
+        .iter()
+        .map(|suffix| format!("{bare}.{}", suffix.trim_matches('.')))
+        .filter(|fqdn| validate_question_name(fqdn).is_ok())
+        .collect();
+    names.push(bare.to_string());
+    names
+}
+
+/// exchange_strategy.go restoreOriginalQuestion.
+fn restore_original_question(response: &mut Message, fqdn: &str, question: &Question) {
+    response.questions = vec![question.clone()];
+    for record in &mut response.answers {
+        if record.name.eq_ignore_ascii_case(fqdn) {
+            record.name = question.name.clone();
+        }
+    }
+}
+
+fn dhcp_xid() -> u32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    (nanos ^ (nanos >> 32) ^ std::process::id() as u64) as u32
+}
+
+/// DHCPDISCOVER (RFC 2131 + insomniacslk/dhcp NewDiscovery with
+/// broadcast flag and requested options domain-name (15),
+/// domain-name-server (6), domain-search (119)).
+fn build_dhcp_discovery(mac: [u8; 6], xid: u32) -> Vec<u8> {
+    let mut packet = vec![0u8; 236];
+    packet[0] = 1; // BOOTREQUEST
+    packet[1] = 1; // Ethernet
+    packet[2] = 6; // hlen
+    packet[4..8].copy_from_slice(&xid.to_be_bytes());
+    packet[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // broadcast
+    packet[28..34].copy_from_slice(&mac);
+    packet.extend_from_slice(&[99, 130, 83, 99]); // magic cookie
+    packet.extend_from_slice(&[53, 1, 1]); // message type DISCOVER
+    packet.extend_from_slice(&[55, 3, 15, 6, 119]); // parameter request list
+    packet.extend_from_slice(&[57, 2, 0x05, 0xdc]); // max message size 1500
+    packet.push(255); // end
+    packet
+}
+
+enum DhcpParse {
+    Offer {
+        servers: Vec<Ipv4Addr>,
+        search: Vec<String>,
+    },
+    Ignore,
+    Invalid(String),
+}
+
+/// Parse a DHCP reply; only OFFERs for our transaction count
+/// (dhcp.go fetchServersResponse + recreateServersLocked:
+/// option 119 search list wins over option 15 domain name).
+fn parse_dhcp_offer(packet: &[u8], xid: u32) -> DhcpParse {
+    if packet.len() < 240 {
+        return DhcpParse::Ignore;
+    }
+    if packet[0] != 2 {
+        return DhcpParse::Ignore; // not BOOTREPLY
+    }
+    if packet[236..240] != [99, 130, 83, 99] {
+        return DhcpParse::Invalid("invalid magic cookie".into());
+    }
+    if u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]) != xid {
+        return DhcpParse::Ignore;
+    }
+    let mut message_type = None;
+    let mut servers = Vec::new();
+    let mut domain_name = String::new();
+    let mut search: Vec<String> = Vec::new();
+    let mut pos = 240;
+    while pos < packet.len() {
+        let code = packet[pos];
+        pos += 1;
+        if code == 0 {
+            continue; // pad
+        }
+        if code == 255 {
+            break; // end
+        }
+        if pos >= packet.len() {
+            return DhcpParse::Invalid("truncated option".into());
+        }
+        let len = packet[pos] as usize;
+        pos += 1;
+        if pos + len > packet.len() {
+            return DhcpParse::Invalid("truncated option value".into());
+        }
+        let value = &packet[pos..pos + len];
+        match code {
+            53 if len >= 1 => message_type = Some(value[0]),
+            6 => {
+                for chunk in value.as_chunks::<4>().0 {
+                    servers.push(Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]));
+                }
+            }
+            15 => domain_name = String::from_utf8_lossy(value).trim().to_string(),
+            119 => search = decode_domain_search_list(packet, pos, len),
+            _ => {}
+        }
+        pos += len;
+    }
+    if message_type != Some(2) {
+        return DhcpParse::Ignore; // expected OFFER
+    }
+    let search: Vec<String> = if !search.is_empty() {
+        search
+            .into_iter()
+            .map(|s| s.trim_matches('.').to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if !domain_name.trim_matches('.').is_empty() {
+        vec![domain_name.trim_matches('.').to_string()]
+    } else {
+        Vec::new()
+    };
+    DhcpParse::Offer { servers, search }
+}
+
+/// RFC 3397 domain search list: concatenated compressed domain
+/// names inside the option value (pointers are packet offsets).
+fn decode_domain_search_list(packet: &[u8], start: usize, len: usize) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut pos = start;
+    let end = (start + len).min(packet.len());
+    while pos < end {
+        match decode_name(packet, pos) {
+            Ok((name, next)) => {
+                if !name.is_empty() {
+                    names.push(name);
+                }
+                if next <= pos {
+                    break;
+                }
+                pos = next;
+            }
+            Err(_) => break,
+        }
+    }
+    names
+}
+
+#[derive(Debug, Clone)]
+struct MdnsTarget {
+    iface: String,
+    family: u8,
+    dest: SocketAddr,
+    v6_prefixes: Vec<(Ipv6Addr, u8)>,
+}
+
+/// mdns.go isUsableInterface: up + multicast + not loopback.
+fn mdns_usable(iface: &NetInterface) -> bool {
+    iface.flags & IFF_UP != 0 && iface.flags & IFF_MULTICAST != 0 && iface.flags & IFF_LOOPBACK == 0
+}
+
+/// mdns.go newResponse: authoritative success, original id and
+/// question (cache-flush bit stripped).
+fn mdns_new_response(query: &Message) -> Message {
+    let mut question = query.questions[0].clone();
+    question.qclass &= 0x7fff;
+    Message {
+        id: query.id,
+        flags: 0x8400, // QR + AA
+        questions: vec![question],
+        answers: Vec::new(),
+        authority: Vec::new(),
+        additional: Vec::new(),
+        edns: None,
+    }
+}
+
+/// mdns.go mergeResponse: append records not seen before
+/// (dedup key = full record rendering).
+fn mdns_merge(
+    response: &mut Message,
+    partial: Message,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    for (dst, src) in [
+        (&mut response.answers, partial.answers),
+        (&mut response.authority, partial.authority),
+        (&mut response.additional, partial.additional),
+    ] {
+        for record in src {
+            let key = format!(
+                "{} {} {} {} {:?}",
+                record.name.to_ascii_lowercase(),
+                record.rtype,
+                record.class,
+                record.ttl,
+                record.rdata
+            );
+            if seen.insert(key) {
+                dst.push(record);
+            }
+        }
+    }
+}
+
+/// One interface/family multicast exchange (mdns.go
+/// exchangeTarget): send once, collect valid responses until
+/// the 1s timeout.
+async fn mdns_exchange_target(
+    target: &MdnsTarget,
+    raw_query: &[u8],
+    question: &Question,
+) -> Result<Message, CoreError> {
+    let bind_addr: SocketAddr = if target.family == 6 {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let dialer = common::DialerOptions {
+        bind_interface: Some(target.iface.clone()),
+        ..Default::default()
+    };
+    let socket = common::with_dialer_options(dialer, common::bind_udp(bind_addr))
+        .await
+        .map_err(|e| {
+            msg(format!(
+                "mdns: listen on {} udp{}: {e}",
+                target.iface, target.family
+            ))
+        })?;
+    // Multicast TTL/hop limit 255 (mdns.go listenPacket).
+    if target.family == 4 {
+        let _ = socket.set_multicast_ttl_v4(255);
+    }
+    socket.send_to(raw_query, target.dest).await.map_err(|e| {
+        msg(format!(
+            "mdns: write request on {} udp{}: {e}",
+            target.iface, target.family
+        ))
+    })?;
+    let mut response = Message {
+        id: 0,
+        flags: 0x8400,
+        questions: vec![{
+            let mut q = question.clone();
+            q.qclass &= 0x7fff;
+            q
+        }],
+        answers: Vec::new(),
+        authority: Vec::new(),
+        additional: Vec::new(),
+        edns: None,
+    };
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    let deadline = Instant::now() + MDNS_TIMEOUT;
+    let mut buf = vec![0u8; 65535];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(response);
+        }
+        let (n, src) = match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                return Err(msg(format!(
+                    "mdns: read response on {} udp{}: {e}",
+                    target.iface, target.family
+                )))
+            }
+            Err(_) => return Ok(response),
+        };
+        if !mdns_valid_source(src, target) {
+            continue;
+        }
+        let Ok(mut candidate) = Message::decode(&buf[..n]) else {
+            continue;
+        };
+        if !mdns_valid_response(&candidate, question) {
+            continue;
+        }
+        // normalizeResponse: id 0, our question, strip
+        // cache-flush bits from record classes.
+        candidate.id = 0;
+        candidate.questions = response.questions.clone();
+        for record in candidate
+            .answers
+            .iter_mut()
+            .chain(&mut candidate.authority)
+            .chain(&mut candidate.additional)
+        {
+            record.class &= 0x7fff;
+        }
+        mdns_merge(&mut response, candidate, &mut seen);
+    }
+}
+
+/// mdns.go validSource: port 5353, family match, and for IPv6
+/// the source inside one of the interface prefixes (IPv4 prefix
+/// containment is a stated deviation: no getifaddrs).
+fn mdns_valid_source(src: SocketAddr, target: &MdnsTarget) -> bool {
+    if src.port() != MDNS_PORT {
+        return false;
+    }
+    match (target.family, src.ip()) {
+        (4, IpAddr::V4(_)) => true,
+        (6, IpAddr::V6(addr)) => {
+            target.v6_prefixes.is_empty()
+                || target.v6_prefixes.iter().any(|(prefix, len)| {
+                    let mask = if *len == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - (*len).min(128))
+                    };
+                    u128::from(addr) & mask == u128::from(*prefix) & mask
+                })
+        }
+        _ => false,
+    }
+}
+
+/// mdns.go validResponse: QR + opcode query + rcode success and
+/// a matching question or record.
+fn mdns_valid_response(response: &Message, question: &Question) -> bool {
+    if response.flags & 0x8000 == 0 // QR
+        || response.flags & 0x7800 != 0 // opcode
+        || response.rcode() != 0
+    {
+        return false;
+    }
+    let question_matches = response.questions.iter().any(|q| {
+        q.qtype == question.qtype
+            && q.qclass & 0x7fff == question.qclass & 0x7fff
+            && q.name.eq_ignore_ascii_case(&question.name)
+    });
+    if question_matches {
+        return true;
+    }
+    response
+        .answers
+        .iter()
+        .chain(&response.authority)
+        .chain(&response.additional)
+        .any(|record| {
+            record.name.eq_ignore_ascii_case(&question.name)
+                && (question.qtype == 255
+                    || record.rtype == question.qtype
+                    || record.rtype == TYPE_CNAME)
+        })
+}
+
+/// SVCB/HTTPS rdata `ech` SvcParam (key 5, RFC 9460): priority,
+/// target name (uncompressed), then key/length/value params.
+/// AliasMode (priority 0) carries no params.
+fn parse_svcb_ech(rdata: &[u8]) -> Option<Vec<u8>> {
+    if rdata.len() < 3 {
+        return None;
+    }
+    let priority = u16::from_be_bytes([rdata[0], rdata[1]]);
+    if priority == 0 {
+        return None;
+    }
+    let (_target, mut pos) = decode_name(rdata, 2).ok()?;
+    while pos + 4 <= rdata.len() {
+        let key = u16::from_be_bytes([rdata[pos], rdata[pos + 1]]);
+        let len = u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > rdata.len() {
+            return None;
+        }
+        if key == 5 {
+            return Some(rdata[pos..pos + len].to_vec());
+        }
+        pos += len;
+    }
+    None
+}
+
+fn rcode_name(rcode: u16) -> String {
+    // dns/rcode.go RcodeError wording subset.
+    match rcode {
+        1 => "format error".into(),
+        2 => "server failure".into(),
+        3 => "non-existent domain".into(),
+        4 => "not implemented".into(),
+        5 => "refused".into(),
+        other => format!("rcode {other}"),
+    }
+}
+
+/// mdns.go IsLocalDomain: .local and link-local reverse zones.
+pub fn mdns_is_local_domain(name: &str) -> bool {
+    let canonical = name.trim_end_matches('.').to_ascii_lowercase();
+    [
+        "local",
+        "254.169.in-addr.arpa",
+        "8.e.f.ip6.arpa",
+        "9.e.f.ip6.arpa",
+        "a.e.f.ip6.arpa",
+        "b.e.f.ip6.arpa",
+    ]
+    .iter()
+    .any(|zone| canonical == *zone || canonical.ends_with(&format!(".{zone}")))
+}
+
+impl Engine {
+    /// Tags of DNS servers whose PreferredDomain(domain) is
+    /// true (adapter.DNSTransportWithPreferredDomain: mdns
+    /// local zones, local neighbor_domain suffixes, hosts
+    /// predefined names), for the route `preferred_by`
+    /// condition (route/rule/rule_item_preferred_by_dns.go).
+    pub fn dns_preferred_by(&self, domain: &str) -> Vec<String> {
+        let canonical = domain.trim_end_matches('.').to_ascii_lowercase();
+        let mut tags = Vec::new();
+        for server in &self.options.dns.servers {
+            let preferred = match &server.kind {
+                DnsServerKind::Mdns { .. } => mdns_is_local_domain(&canonical),
+                DnsServerKind::Local {
+                    neighbor_domain, ..
+                } => neighbor_domain.iter().any(|suffix| {
+                    let suffix = suffix.trim_end_matches('.').to_ascii_lowercase();
+                    canonical.ends_with(&suffix)
+                        && (suffix.starts_with('.')
+                            || canonical.len() == suffix.len()
+                            || canonical[..canonical.len() - suffix.len()].ends_with('.'))
+                }),
+                DnsServerKind::Hosts { predefined, .. } => predefined
+                    .iter()
+                    .any(|(name, _)| name.trim_end_matches('.').eq_ignore_ascii_case(&canonical)),
+                _ => false,
+            };
+            if preferred {
+                tags.push(server.tag.clone());
+            }
+        }
+        tags
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2079,5 +3271,210 @@ mod tests {
         let rr = parse_record_line("example.com. 300 IN A 1.2.3.4", "x.test").unwrap();
         assert_eq!(rr.ttl, 300);
         assert_eq!(rr.ip(), Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))));
+    }
+    #[test]
+    fn dhcp_discovery_and_offer_parse() {
+        let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let discovery = build_dhcp_discovery(mac, 0xdeadbeef);
+        assert_eq!(discovery[0], 1);
+        assert_eq!(&discovery[28..34], &mac);
+        assert_eq!(&discovery[236..240], &[99, 130, 83, 99]);
+        // OFFER: dns 192.168.1.1 + 8.8.8.8, domain lan, search
+        // list corp.example + lan (second via compression pointer
+        // into the first search name is overkill; plain labels).
+        let mut offer = vec![0u8; 236];
+        offer[0] = 2;
+        offer[1] = 1;
+        offer[2] = 6;
+        offer[4..8].copy_from_slice(&0xdeadbeefu32.to_be_bytes());
+        offer[28..34].copy_from_slice(&mac);
+        offer.extend_from_slice(&[99, 130, 83, 99]);
+        offer.extend_from_slice(&[53, 1, 2]);
+        offer.extend_from_slice(&[6, 8, 192, 168, 1, 1, 8, 8, 8, 8]);
+        offer.extend_from_slice(&[15, 3]);
+        offer.extend_from_slice(b"lan");
+        let mut search = Vec::new();
+        encode_name(&mut search, "corp.example");
+        encode_name(&mut search, "lan");
+        offer.push(119);
+        offer.push(search.len() as u8);
+        offer.extend_from_slice(&search);
+        offer.push(255);
+        match parse_dhcp_offer(&offer, 0xdeadbeef) {
+            DhcpParse::Offer { servers, search } => {
+                assert_eq!(
+                    servers,
+                    vec![Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
+                );
+                // Option 119 wins over option 15.
+                assert_eq!(search, vec!["corp.example", "lan"]);
+            }
+            _ => panic!("expected offer"),
+        }
+        // Wrong transaction id and non-OFFER are ignored.
+        assert!(matches!(
+            parse_dhcp_offer(&offer, 0x1234),
+            DhcpParse::Ignore
+        ));
+        let mut ack = offer.clone();
+        ack[242] = 5; // message type ACK
+        assert!(matches!(
+            parse_dhcp_offer(&ack, 0xdeadbeef),
+            DhcpParse::Ignore
+        ));
+        // Domain-name fallback when no search list.
+        let mut bare = offer.clone();
+        // strip the 119 option: rebuild without it
+        bare.truncate(240);
+        bare.extend_from_slice(&[53, 1, 2]);
+        bare.extend_from_slice(&[6, 4, 10, 0, 0, 1]);
+        bare.extend_from_slice(&[15, 11]);
+        bare.extend_from_slice(b"home.lan   ");
+        bare.push(255);
+        match parse_dhcp_offer(&bare, 0xdeadbeef) {
+            DhcpParse::Offer { servers, search } => {
+                assert_eq!(servers, vec![Ipv4Addr::new(10, 0, 0, 1)]);
+                assert_eq!(search, vec!["home.lan"]);
+            }
+            _ => panic!("expected offer"),
+        }
+    }
+
+    #[test]
+    fn dhcp_name_list_search_expansion() {
+        let search = vec!["corp.example".to_string(), "lan".to_string()];
+        assert_eq!(
+            dhcp_name_list(&search, "printer"),
+            vec!["printer.corp.example", "printer.lan", "printer"]
+        );
+        assert_eq!(
+            dhcp_name_list(&search, "host.example.com"),
+            vec!["host.example.com"]
+        );
+        assert!(validate_question_name("x.onion").is_err());
+        assert!(validate_question_name("example.com").is_ok());
+    }
+
+    #[test]
+    fn mdns_merge_and_validation() {
+        let query = Message::query(7, "printer.local", TYPE_A);
+        let mut response = mdns_new_response(&query);
+        assert_eq!(response.id, 7);
+        assert_eq!(response.flags & 0x8400, 0x8400);
+        let mut partial = mdns_new_response(&query);
+        partial.answers.push(Record::a(
+            "printer.local",
+            120,
+            Ipv4Addr::new(192, 168, 1, 9),
+        ));
+        let mut seen = std::collections::HashSet::new();
+        mdns_merge(&mut response, partial.clone(), &mut seen);
+        mdns_merge(&mut response, partial, &mut seen);
+        assert_eq!(response.answers.len(), 1);
+        assert!(mdns_valid_response(&response, &query.questions[0]));
+        let mut wrong = response.clone();
+        wrong.flags = 0x0400; // no QR
+        assert!(!mdns_valid_response(&wrong, &query.questions[0]));
+        let target4 = MdnsTarget {
+            iface: "eth0".into(),
+            family: 4,
+            dest: "224.0.0.251:5353".parse().unwrap(),
+            v6_prefixes: Vec::new(),
+        };
+        assert!(mdns_valid_source(
+            "192.168.1.9:5353".parse().unwrap(),
+            &target4
+        ));
+        assert!(!mdns_valid_source(
+            "192.168.1.9:53".parse().unwrap(),
+            &target4
+        ));
+        let target6 = MdnsTarget {
+            iface: "eth0".into(),
+            family: 6,
+            dest: "[ff02::fb]:5353".parse().unwrap(),
+            v6_prefixes: vec![("fe80::".parse().unwrap(), 64)],
+        };
+        assert!(mdns_valid_source(
+            "[fe80::1]:5353".parse().unwrap(),
+            &target6
+        ));
+        assert!(!mdns_valid_source(
+            "[2001:db8::1]:5353".parse().unwrap(),
+            &target6
+        ));
+    }
+
+    #[tokio::test]
+    async fn mdns_exchange_target_loopback() {
+        // Fake responder on 127.0.0.1:5353 (source port must be
+        // 5353 per validSource). Skip if the port is taken.
+        let Ok(responder) = tokio::net::UdpSocket::bind("127.0.0.1:5353").await else {
+            return;
+        };
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let (n, src) = responder.recv_from(&mut buf).await.unwrap();
+            let query = Message::decode(&buf[..n]).unwrap();
+            assert_eq!(query.id, 0);
+            let mut resp = query.response_to(0);
+            resp.flags = 0x8400;
+            resp.answers.push(Record::a(
+                "printer.local",
+                120,
+                Ipv4Addr::new(192, 168, 1, 9),
+            ));
+            responder.send_to(&resp.encode(), src).await.unwrap();
+        });
+        let target = MdnsTarget {
+            iface: "lo".into(),
+            family: 4,
+            dest: "127.0.0.1:5353".parse().unwrap(),
+            v6_prefixes: Vec::new(),
+        };
+        let question = Question {
+            name: "printer.local".into(),
+            qtype: TYPE_A,
+            qclass: 1,
+        };
+        let mut request = Message::query(0, "printer.local", TYPE_A);
+        request.flags = 0;
+        let response = mdns_exchange_target(&target, &request.encode(), &question)
+            .await
+            .unwrap();
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(
+            response.answers[0].ip(),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9)))
+        );
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn mdns_local_domain_zones() {
+        assert!(mdns_is_local_domain("printer.local"));
+        assert!(mdns_is_local_domain("LOCAL."));
+        assert!(mdns_is_local_domain("1.254.169.in-addr.arpa"));
+        assert!(mdns_is_local_domain("a.b.e.f.ip6.arpa"));
+        assert!(!mdns_is_local_domain("example.com"));
+        assert!(!mdns_is_local_domain("notlocal"));
+    }
+
+    #[test]
+    fn svcb_ech_param_parse() {
+        // HTTPS rdata: priority 1, target ".", alpn=h2, ech=<list>,
+        // ipv4hint.
+        let ech_list = [0u8, 4, 0xfe, 0x0d, 0, 0];
+        let mut rdata = vec![0, 1, 0];
+        rdata.extend_from_slice(&[1, 0, 3, 2]);
+        rdata.extend_from_slice(b"h2");
+        rdata.extend_from_slice(&[0, 5, 0, ech_list.len() as u8]);
+        rdata.extend_from_slice(&ech_list);
+        rdata.extend_from_slice(&[0, 4, 0, 4, 192, 0, 2, 1]);
+        assert_eq!(parse_svcb_ech(&rdata).unwrap(), ech_list.to_vec());
+        // AliasMode and missing ech param.
+        assert!(parse_svcb_ech(&[0, 0, 0]).is_none());
+        assert!(parse_svcb_ech(&[0, 1, 0, 0, 1, 0, 0]).is_none());
+        assert!(parse_svcb_ech(&[0, 1]).is_none());
     }
 }
