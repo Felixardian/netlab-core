@@ -412,3 +412,38 @@ async fn cached_remote_rule_set_startup_does_not_block() {
     assert_eq!(engine.rule_set_rule_count("cached-set"), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn remote_rule_set_initial_fetch_failure_is_non_fatal() {
+    // Regression: a newly added remote rule-set with no cache
+    // file (e.g. category-ads-all added to a working config)
+    // fetched through a download_detour that resolved direct
+    // and killed startup when the host was unreachable direct.
+    // Startup must succeed with the set empty (background retry
+    // loads it later), not fail the whole config.
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let json = format!(
+        r#"{{
+          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"selector","tag":"Proxy","outbounds":["direct"],"default":"direct"}}
+          ],
+          "route": {{
+            "rule_set": [
+              {{"type":"remote","tag":"ads","format":"binary",
+                "url":"http://127.0.0.1:{dead_port}/ads.srs",
+                "download_detour":"Proxy","update_interval":"24h"}}
+            ],
+            "rules": [{{"rule_set":["ads"],"outbound":"direct"}}],
+            "final": "Proxy"
+          }}
+        }}"#
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let addrs = engine.start_inbounds().await.unwrap();
+    assert!(!addrs.is_empty());
+    assert!(!engine.rule_set_loaded("ads"));
+}

@@ -771,57 +771,115 @@ impl Engine {
             meta: Default::default(),
         };
         let start = Instant::now();
-        let probe = async {
-            // Phase marks (dial incl. node DNS + node handshake,
-            // inner TLS, HEAD) so a 2-3s delay can be attributed
-            // from the device log instead of guessed at.
-            let mut stream = self.dial_leaf(&leaf, &target, 0).await?;
-            let dial_ms = start.elapsed().as_millis();
-            if scheme == "https" {
-                let tls = TlsOptions {
-                    enabled: true,
-                    alpn: vec!["http/1.1".into()],
-                    ..Default::default()
+        // One fresh-dial retry on a TLS decrypt failure within
+        // the same budget: pooled-session/splice corruption
+        // (anytls idle pool, vision direct switch) surfaces as
+        // rustls "cannot decrypt peer's message" on an otherwise
+        // healthy node, and marking every such member dead made
+        // whole provider groups show no delay. The retry dials
+        // fresh; a deterministic failure still reports, now
+        // with the phase that failed (dial/tls/head) instead of
+        // a bare decrypt error.
+        let mut attempt = 0;
+        let (dial_ms, tls_ms) = loop {
+            attempt += 1;
+            let attempt_start = Instant::now();
+            let probe = async {
+                // Phase marks (dial incl. node DNS + node
+                // handshake, inner TLS, HEAD) so a 2-3s delay
+                // can be attributed from the device log instead
+                // of guessed at.
+                let mut stream = self
+                    .dial_leaf(&leaf, &target, 0)
+                    .await
+                    .map_err(|e| msg(format!("dial: {e}")))?;
+                let dial_ms = attempt_start.elapsed().as_millis();
+                if scheme == "https" {
+                    let tls = TlsOptions {
+                        enabled: true,
+                        alpn: vec!["http/1.1".into()],
+                        // Probe only: no MLKEM hybrid share. The
+                        // aws-lc-rs rustls provider otherwise
+                        // sends a ~1.2kB X25519MLKEM768 share,
+                        // inflating the inner ClientHello past
+                        // vision padding shaping and selecting a
+                        // hybrid group whose large ServerHello
+                        // flight stresses the splice path; a
+                        // reachability probe needs neither.
+                        curve_preferences: vec!["X25519".into(), "P256".into()],
+                        ..Default::default()
+                    };
+                    stream = transport::tls::tls_wrap(stream, &tls, &host)
+                        .await
+                        .map_err(|e| msg(format!("tls: {e}")))?;
+                }
+                let tls_ms = attempt_start.elapsed().as_millis() - dial_ms;
+                let host_header = if port == default_port {
+                    host.clone()
+                } else {
+                    format!("{host}:{port}")
                 };
-                stream = transport::tls::tls_wrap(stream, &tls, &host).await?;
-            }
-            let tls_ms = start.elapsed().as_millis() - dial_ms;
-            let host_header = if port == default_port {
-                host.clone()
-            } else {
-                format!("{host}:{port}")
+                let req = format!(
+                    "HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+                );
+                stream
+                    .write_all(req.as_bytes())
+                    .await
+                    .map_err(|e| msg(format!("head: {e}")))?;
+                // Any HTTP response head counts (redirects not
+                // followed).
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = stream
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|e| msg(format!("head: {e}")))?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+                if !buf.starts_with(b"HTTP/") {
+                    return Err(msg("urltest probe: not an HTTP response"));
+                }
+                Ok::<(u128, u128), CoreError>((dial_ms, tls_ms))
             };
-            let req =
-                format!("HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
-            stream.write_all(req.as_bytes()).await?;
-            // Any HTTP response head counts (redirects not followed).
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 1024];
-            loop {
-                let n = stream.read(&mut chunk).await?;
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
-                    break;
-                }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(msg("urltest probe timeout"));
             }
-            if !buf.starts_with(b"HTTP/") {
-                return Err(msg("urltest probe: not an HTTP response"));
+            match tokio::time::timeout(remaining, probe).await {
+                Ok(Ok(marks)) => break marks,
+                Ok(Err(error)) => {
+                    let retryable = error.to_string().contains("cannot decrypt");
+                    if attempt == 1
+                        && retryable
+                        && timeout.saturating_sub(start.elapsed()) > Duration::from_millis(500)
+                    {
+                        self.log(
+                            common::LogLevel::Warn,
+                            format!(
+                                "urltest probe {member} failed: {error}; retrying with a fresh dial"
+                            ),
+                        );
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Err(_) => return Err(msg("urltest probe timeout")),
             }
-            Ok::<(u128, u128), CoreError>((dial_ms, tls_ms))
         };
-        let (dial_ms, tls_ms) = tokio::time::timeout(timeout, probe)
-            .await
-            .map_err(|_| msg("urltest probe timeout"))??;
         let total_ms = start.elapsed().as_millis();
         if total_ms >= 1000 {
             self.log(
                 common::LogLevel::Info,
                 format!(
                     "urltest probe {member} delay {total_ms}ms (dial {dial_ms}ms, tls {tls_ms}ms, head {}ms)",
-                    total_ms - dial_ms - tls_ms
+                    total_ms.saturating_sub(dial_ms + tls_ms)
                 ),
             );
         }

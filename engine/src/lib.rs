@@ -3778,17 +3778,27 @@ impl Engine {
             common::LogLevel::Info,
             format!("startup stage services: {}ms", stage.elapsed().as_millis()),
         );
-        let stage = std::time::Instant::now();
-        self.start_rule_sets().await?;
-        self.log(
-            common::LogLevel::Info,
-            format!("startup stage rule-sets: {}ms", stage.elapsed().as_millis()),
-        );
+        // Providers before rule-sets: a remote rule-set's
+        // download_detour is commonly a selector over provider
+        // nodes (use_all_providers). Starting rule-sets first
+        // resolved that selector to its static default (usually
+        // direct, since no provider nodes existed yet), so the
+        // first uncached rule-set (e.g. a newly added
+        // category-ads-all) fetched direct, failed on networks
+        // where the rule-set host is unreachable direct, and
+        // killed startup even though the intended proxy node
+        // was available in the provider cache.
         let stage = std::time::Instant::now();
         self.start_providers().await?;
         self.log(
             common::LogLevel::Info,
             format!("startup stage providers: {}ms", stage.elapsed().as_millis()),
+        );
+        let stage = std::time::Instant::now();
+        self.start_rule_sets().await?;
+        self.log(
+            common::LogLevel::Info,
+            format!("startup stage rule-sets: {}ms", stage.elapsed().as_millis()),
         );
         let stage = std::time::Instant::now();
         self.start_endpoints().await?;

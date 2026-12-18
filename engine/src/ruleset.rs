@@ -13,7 +13,14 @@
 //! the SBR `path` field as a plain file (content + `.etag` sidecar);
 //! without `path`, remote sets live in memory only. Local file
 //! watching is 1s mtime polling (official: fsnotify). Update failure
-//! keeps previous rules (official logs and keeps serving).
+//! keeps previous rules (official logs and keeps serving). Initial
+//! remote fetch failure is non-fatal (official rule_set_remote.go
+//! Start returns the error): the set starts empty, a warning names
+//! the tag and error, and a background retry with backoff keeps
+//! trying — on Android the TUN is not established yet at this
+//! stage and a download_detour selector may only become usable
+//! once providers/inbounds are up, so one unreachable rule-set
+//! host must not make the whole config unstartable.
 
 use crate::srs;
 use crate::Engine;
@@ -51,8 +58,8 @@ pub fn match_headless(rules: &[HeadlessRule], target: &str) -> bool {
 
 impl Engine {
     /// Load inline/local rule-sets and fetch remote ones
-    /// (rule_set_remote.go Start: initial fetch error is fatal
-    /// unless initial_path/cache provided rules).
+    /// (rule_set_remote.go Start; initial remote fetch failure
+    /// is non-fatal here, see module deviation note).
     pub async fn start_rule_sets(self: &Arc<Self>) -> Result<(), CoreError> {
         {
             let mut started = self.rule_sets_started.lock().unwrap();
@@ -61,6 +68,12 @@ impl Engine {
             }
             *started = true;
         }
+        // All remote initial loads run concurrently across
+        // entries, not just within one entry's tags: configs
+        // list each remote set as its own entry, so per-entry
+        // joining still stacked one HTTP timeout per set
+        // (6 sets through a dead detour) before inbounds bound.
+        let mut joins = Vec::new();
         for set in &self.options.route.rule_sets {
             match &set.kind {
                 RuleSetKind::Inline { rules } => {
@@ -83,26 +96,20 @@ impl Engine {
                     }
                 }
                 RuleSetKind::Remote { .. } => {
-                    // Initial loads run concurrently: serial fetches
-                    // through a dead detour stacked one HTTP timeout
-                    // per set before inbounds even bound.
-                    let mut joins = Vec::new();
                     for tag in &set.tags {
+                        self.spawn_remote_rule_set_updater(tag.clone());
                         let engine = self.clone();
                         let tag = tag.clone();
                         joins.push(tokio::spawn(async move {
                             engine.load_remote_rule_set_initial(&tag).await
                         }));
                     }
-                    for join in joins {
-                        join.await
-                            .map_err(|e| msg(format!("initial rule-set task: {e}")))??;
-                    }
-                    for tag in &set.tags {
-                        self.spawn_remote_rule_set_updater(tag.clone());
-                    }
                 }
             }
+        }
+        for join in joins {
+            join.await
+                .map_err(|e| msg(format!("initial rule-set task: {e}")))??;
         }
         Ok(())
     }
@@ -245,9 +252,57 @@ impl Engine {
             }
             return Ok(());
         }
-        self.refresh_rule_set(tag)
-            .await
-            .map_err(|e| msg(format!("initial rule-set: {tag}: {e}")))
+        // Uncached initial fetch: failure is non-fatal (module
+        // deviation note). Start empty, warn with the tag and
+        // error, and retry in the background with backoff —
+        // the download detour/TUN may only become usable after
+        // startup completes, and the periodic updater's first
+        // tick is a full update_interval away.
+        match self.refresh_rule_set(tag).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.log(
+                    common::LogLevel::Warn,
+                    format!(
+                        "initial rule-set {tag} fetch failed: {error}; starting with empty rules, retrying in background"
+                    ),
+                );
+                self.rule_sets_state
+                    .lock()
+                    .unwrap()
+                    .entry(tag.to_string())
+                    .or_default();
+                let weak = Arc::downgrade(self);
+                let tag = tag.to_string();
+                tokio::spawn(async move {
+                    for delay_secs in [5u64, 15, 30, 60, 300] {
+                        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                        let Some(engine) = weak.upgrade() else {
+                            return;
+                        };
+                        if engine.rule_set_loaded(&tag) {
+                            return;
+                        }
+                        match engine.refresh_rule_set(&tag).await {
+                            Ok(()) => {
+                                engine.log(
+                                    common::LogLevel::Info,
+                                    format!("rule-set {tag} loaded after initial fetch retry"),
+                                );
+                                return;
+                            }
+                            Err(error) => {
+                                engine.log(
+                                    common::LogLevel::Warn,
+                                    format!("rule-set {tag} initial fetch retry failed: {error}"),
+                                );
+                            }
+                        }
+                    }
+                });
+                Ok(())
+            }
+        }
     }
 
     fn spawn_remote_rule_set_updater(self: &Arc<Self>, tag: String) {

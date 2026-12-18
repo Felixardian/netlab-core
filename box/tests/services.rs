@@ -934,3 +934,54 @@ async fn clash_group_delay_returns_member_map() {
     let single: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert!(single["delay"].as_u64().is_some_and(|d| d >= 1), "{body}");
 }
+
+#[tokio::test]
+async fn fakeip_mappings_survive_concurrent_queries_and_restart() {
+    // Regression: exchange_fakeip snapshots+stores on every
+    // query from concurrent tasks; a stale snapshot landing
+    // after a newer one replaced the whole persisted map and
+    // dropped the newest mappings, so after restart those
+    // fake addresses had no domain mapping.
+    let dir = temp_dir("fakeip-concurrent");
+    let cache_path = dir.join("cache.db");
+    let config = format!(
+        r#"{{
+          "log": {{"disabled": true}},
+          "dns": {{
+            "servers": [{{"type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15"}}],
+            "final": "fake"
+          }},
+          "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "experimental": {{
+            "cache_file": {{"enabled": true, "path": "{}", "cache_id": "test", "store_fakeip": true}}
+          }}
+        }}"#,
+        cache_path.display()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    let mut joins = Vec::new();
+    for i in 0..64u16 {
+        let engine = engine.clone();
+        joins.push(tokio::spawn(async move {
+            let query = singbox::dns::Message::query(i, &format!("host{i}.example.com"), 1);
+            let resp = engine.dns_exchange(&query, "").await.unwrap();
+            (i, resp.answers[0].ip().unwrap())
+        }));
+    }
+    let mut expected = std::collections::HashMap::new();
+    for join in joins {
+        let (i, ip) = join.await.unwrap();
+        expected.insert(i, ip);
+    }
+    drop(engine);
+
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    for (i, ip) in expected {
+        let query = singbox::dns::Message::query(i, &format!("host{i}.example.com"), 1);
+        let resp = engine.dns_exchange(&query, "").await.unwrap();
+        assert_eq!(resp.answers[0].ip().unwrap(), ip, "host{i} mapping lost");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

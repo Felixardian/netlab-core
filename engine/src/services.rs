@@ -255,11 +255,55 @@ impl CacheFile {
     }
 
     pub fn store_fakeip(&self, map: &HashMap<String, String>, next4: u32, next6: u128) {
-        let map: Map<String, Value> = map.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        // Merge, never replace: exchange_fakeip snapshots and
+        // stores on every query from concurrent tasks, so an
+        // older snapshot can land after a newer one. Replacing
+        // the whole map with that stale snapshot dropped the
+        // newest mappings from cache.db; after a restart those
+        // fake addresses had no domain mapping ("fakeip ...
+        // has no domain mapping") while the OS/app DNS cache
+        // still held them. Counters likewise only move forward
+        // so a stale store cannot rewind allocation onto an
+        // address another domain already owns.
+        let entries: Vec<(String, Value)> =
+            map.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         self.mutate(|ns| {
-            ns.insert("fakeip".into(), Value::Object(map));
-            ns.insert("fakeip_next4".into(), json!(next4));
-            ns.insert("fakeip_next6".into(), json!(next6.to_string()));
+            let fakeip = ns.entry("fakeip".to_string()).or_insert_with(|| json!({}));
+            if !fakeip.is_object() {
+                *fakeip = json!({});
+            }
+            let fakeip = fakeip.as_object_mut().unwrap();
+            for (key, value) in entries {
+                // An address reallocated to a new domain must
+                // not keep its previous owner in the merged
+                // map, or restore would claim one IP for two
+                // domains and reverse-map to the wrong one.
+                fakeip.retain(|existing_key, existing_value| {
+                    existing_key == &key || existing_value != &value
+                });
+                fakeip.insert(key, value);
+            }
+            let stored_next4 = ns.get("fakeip_next4").and_then(Value::as_u64).unwrap_or(0) as u32;
+            ns.insert("fakeip_next4".into(), json!(stored_next4.max(next4)));
+            let stored_next6: u128 = ns
+                .get("fakeip_next6")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            ns.insert(
+                "fakeip_next6".into(),
+                json!(stored_next6.max(next6).to_string()),
+            );
+        });
+    }
+
+    /// clash_api fakeip flush: drop persisted mappings too, or
+    /// the merge in store_fakeip would resurrect them on the
+    /// next query. Allocation counters keep moving forward so
+    /// flushed addresses are not immediately reused.
+    pub fn clear_fakeip(&self) {
+        self.mutate(|ns| {
+            ns.insert("fakeip".into(), json!({}));
         });
     }
 
@@ -1719,6 +1763,11 @@ impl Engine {
             }
             ("POST", "/cache/fakeip/flush") => {
                 self.dns_state.flush_fakeip();
+                if let Some(cache_file) = self.cache_file() {
+                    if cache_file.store_fakeip {
+                        cache_file.clear_fakeip();
+                    }
+                }
                 self.respond(&mut stream, api, 204, "text/plain", b"", "")
                     .await;
             }
