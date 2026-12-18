@@ -62,6 +62,7 @@ jobs:
           echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
           tar xJf /tmp/zig.tar.xz -C /tmp
           echo "/tmp/zig-linux-x86_64-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          export PATH="/tmp/zig-linux-x86_64-${ZIG_VERSION}:$HOME/.cargo/bin:$PATH"
           curl -fL --retry 3 -o /tmp/cargo-zigbuild.tar.gz \
             "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${CARGO_ZIGBUILD_VERSION}/cargo-zigbuild-v${CARGO_ZIGBUILD_VERSION}.x86_64-unknown-linux-musl.tar.gz"
           echo "${CARGO_ZIGBUILD_SHA256}  /tmp/cargo-zigbuild.tar.gz" | sha256sum -c -
