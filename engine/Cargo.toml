@@ -24,7 +24,6 @@ flate2 = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = "0.9"
 rcgen = { workspace = true }
-rquickjs = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 h2 = { workspace = true }
@@ -48,3 +47,13 @@ tor-rtcompat = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+# rquickjs-sys ships no pre-generated bindings for aarch64-linux-android;
+# generate them with bindgen there (needs LIBCLANG_PATH + NDK sysroot in
+# BINDGEN_EXTRA_CLANG_ARGS, see .github/workflows/ci.yaml android-check).
+# Other targets keep the bundled bindings so Linux/musl builds need no libclang.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rquickjs = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "0.14", default-features = false, features = ["std", "bindgen"] }
