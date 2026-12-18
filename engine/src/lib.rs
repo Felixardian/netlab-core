@@ -976,9 +976,10 @@ impl Engine {
         let engine = self.clone();
         let tag_owned = tag.to_string();
         Box::pin(async move {
-            with_exchange_dial_guard(&format!("dial {tag_owned}"), async move {
-                engine.dial_leaf_scoped(&tag_owned, target, depth).await
-            })
+            with_exchange_dial_guard(
+                &format!("dial {tag_owned}"),
+                Box::pin(async move { engine.dial_leaf_scoped(&tag_owned, target, depth).await }),
+            )
             .await?
         })
     }
@@ -2634,7 +2635,7 @@ impl Engine {
     ) -> Result<PacketConn, CoreError> {
         with_exchange_dial_guard(
             &format!("listen_packet {tag}"),
-            self.listen_packet_leaf_scoped(tag, dst, inbound, depth),
+            Box::pin(self.listen_packet_leaf_scoped(tag, dst, inbound, depth)),
         )
         .await?
     }

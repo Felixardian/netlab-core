@@ -905,7 +905,7 @@ impl Engine {
     ) -> Result<Message, CoreError> {
         crate::with_exchange_dial_guard(
             &format!("dns exchange via {tag}"),
-            self.exchange_via_inner(query, tag, ctx),
+            Box::pin(self.exchange_via_inner(query, tag, ctx)),
         )
         .await?
     }
@@ -1113,9 +1113,10 @@ impl Engine {
                 Err(_) => Err(msg(format!("dns: exchange via {tag} timeout"))),
             };
         }
-        let result = self
-            .exchange_via_upstream(query, tag, server, ctx, &key, cacheable, deadline)
-            .await;
+        let result = Box::pin(
+            self.exchange_via_upstream(query, tag, server, ctx, &key, cacheable, deadline),
+        )
+        .await;
         if remote && cacheable {
             let negative = match &result {
                 Err(error) => Some(Err(error.to_string())),
@@ -2170,7 +2171,12 @@ impl Engine {
                 (qtype, result, used)
             }
         };
-        let (a_result, aaaa_result) = tokio::join!(lookup(TYPE_A, want4), lookup(TYPE_AAAA, want6));
+        // Boxed: join! would inline both exchange futures into
+        // this frame, doubling its poll stack on dial chains.
+        let (a_result, aaaa_result) = tokio::join!(
+            Box::pin(lookup(TYPE_A, want4)),
+            Box::pin(lookup(TYPE_AAAA, want6))
+        );
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
         let mut last_err: Option<CoreError> = None;
