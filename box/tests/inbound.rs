@@ -1040,3 +1040,83 @@ async fn tproxy_unprivileged_start_error_names_inbound() {
         assert!(text.contains("CAP_NET_ADMIN"), "{text}");
     }
 }
+
+/// Snell v5 tls obfs server (sing-snell snellv5 Service
+/// ObfsModeTLS): own v4/v5 tls obfs client -> own v5 tls
+/// obfs inbound -> echo, large payload across the
+/// ClientHello ticket / record caps, a second dial on the
+/// reuse session, and UDP-over-TCP through the same obfs.
+#[tokio::test]
+async fn snell_v5_tls_obfs_server_chain() {
+    let echo = echo_server().await;
+    let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_echo_addr = udp_echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 65536];
+        loop {
+            let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await else {
+                return;
+            };
+            let _ = udp_echo.send_to(&buf[..n], peer).await;
+        }
+    });
+    let psk = "snell-psk-123456";
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"snell","tag":"snell-in","listen":"127.0.0.1",
+              "listen_port":0,"version":5,"psk":"{psk}","obfs_mode":"tls"}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    ))
+    .await;
+    let port = addrs["snell-in"].port();
+    for version in [4, 5] {
+        let (client_engine, proxy) = client(format!(
+            r#"{{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                "version":{version},"psk":"{psk}","reuse":true,
+                "obfs_mode":"tls","obfs_host":"obfs.example"}}"#
+        ))
+        .await;
+        let payload: Vec<u8> = (0..40_000usize).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            socks5_echo(proxy, echo, &payload).await,
+            payload,
+            "snell v{version} tls obfs large echo"
+        );
+        assert_eq!(
+            socks5_echo(proxy, echo, b"snell-tls-obfs-reuse").await,
+            b"snell-tls-obfs-reuse",
+            "snell v{version} tls obfs reuse echo"
+        );
+        if version == 4 {
+            // UDP-over-TCP records inside the tls obfs stream
+            // (v5 client UDP would take the QUIC-proxy path).
+            let dst = singbox::udp::UdpAddr::new("127.0.0.1".to_string(), udp_echo_addr.port());
+            let target = singbox::Target {
+                host: dst.host.clone(),
+                port: dst.port,
+                network: "udp".into(),
+                inbound: "in".into(),
+                meta: Default::default(),
+            };
+            let conn = client_engine.listen_packet(&target).await.unwrap();
+            conn.send_to(b"snell-tls-obfs-udp", &dst).await.unwrap();
+            let (src, data) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), conn.recv_from())
+                    .await
+                    .expect("snell tls obfs udp timeout")
+                    .unwrap();
+            assert_eq!(src.port, udp_echo_addr.port());
+            assert_eq!(data, b"snell-tls-obfs-udp");
+        }
+    }
+    // Unknown obfs modes and v6 obfs stay explicit errors.
+    for json in [
+        r#"{"inbounds":[{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":0,
+             "version":5,"psk":"x","obfs_mode":"bogus"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        r#"{"inbounds":[{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":0,
+             "version":6,"psk":"snell-psk-123456","mode":"unshaped","obfs_mode":"tls"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    ] {
+        assert!(option::parse(json).is_err(), "must reject: {json}");
+    }
+}

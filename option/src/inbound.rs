@@ -1457,10 +1457,12 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
             let mode = get_str(obj, "mode").unwrap_or_default();
             let mut bad: Vec<String> = Vec::new();
             if version == 5 {
-                if !matches!(obfs_mode.as_str(), "" | "none" | "http") {
-                    bad.push(format!(
-                        "obfs_mode {obfs_mode} (tls obfs server unimplemented)"
-                    ));
+                // tls obfs server follows sing-snell snellv5
+                // Service (ObfsModeTLS); SBR protocol/snell
+                // validation rejects it for v5. Deviation is
+                // deliberate, wire format identical.
+                if !matches!(obfs_mode.as_str(), "" | "none" | "http" | "tls") {
+                    bad.push(format!("obfs_mode {obfs_mode} (unknown obfs mode)"));
                 }
                 if !mode.is_empty() {
                     bad.push("mode (version 6 only)".into());

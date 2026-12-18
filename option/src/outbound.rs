@@ -1314,17 +1314,15 @@ pub(crate) fn parse_outbound_tagged(
                 return Err(invalid("snell: reuse requires version 4 or above"));
             }
             let obfs_mode = get_str(obj, "obfs_mode").unwrap_or_default();
+            // tls obfs on v4/v5 follows sing-snell snellv4
+            // Client (ObfsModeTLS, pairs with the v5 tls obfs
+            // server); SBR protocol/snell validation rejects
+            // it for v4/v5. Deliberate deviation.
             let obfs_ok = match version {
-                1..=3 => ["", "none", "http", "tls"].contains(&obfs_mode.as_str()),
-                4 | 5 => ["", "none", "http"].contains(&obfs_mode.as_str()),
+                1..=5 => ["", "none", "http", "tls"].contains(&obfs_mode.as_str()),
                 _ => obfs_mode.is_empty(),
             };
             if !obfs_ok {
-                if (version == 4 || version == 5) && obfs_mode == "tls" {
-                    return Err(invalid(format!(
-                        "snell: TLS obfs is unsupported for version {version}; use ShadowTLS instead"
-                    )));
-                }
                 return Err(invalid(format!(
                     "snell: unsupported obfs mode for version {version}: {obfs_mode}"
                 )));

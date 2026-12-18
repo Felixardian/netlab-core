@@ -90,7 +90,7 @@ implementing crate; the summary below must not run ahead of code.
 | cloudflared | error | modeled, startup error |
 | tailcat | error | modeled, startup error |
 | hysteria | done | v1 server: control-stream auth, TCP, UDP sessions, XPlus obfs; Brutal CC not ported (rates exchanged only) |
-| snell | done | v5 (obfs none/http; tls obfs errors) + v6 unshaped/unsafe-raw server, multi-user userkey, UDP, reuse; shaped errors |
+| snell | done | v5 (obfs none/http/tls) + v6 unshaped/unsafe-raw server, multi-user userkey, UDP, reuse; shaped errors |
 | ebpf (SBR) | error | modeled, startup error |
 
 Inbound detour injection with loop detection, route sniff action

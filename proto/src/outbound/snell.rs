@@ -20,6 +20,11 @@
 //! `argon2` (RustCrypto) for Argon2id.
 //!
 //! Deviations (explicit):
+//! - tls obfs is accepted for the v5 server and the v4/v5
+//!   client, following sing-snell (`snellv5` Service +
+//!   `snellv4` Client both accept ObfsModeTLS); SBR
+//!   `protocol/snell` validation rejects tls obfs for v4/v5
+//!   ("use ShadowTLS instead"). Wire format is identical.
 //! - v6 mode=default (shaped profile: sing-snell snellv6/
 //!   profile.go + shaped.go) is not ported and errors at dial
 //!   time; unshaped and unsafe-raw are implemented.
@@ -500,7 +505,9 @@ impl AsyncRead for ObfsStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if self.read_pos < self.read_buf.len() {
+        // tls mode keeps raw (still-framed) bytes in read_buf;
+        // only the http head-strip path buffers plaintext here.
+        if self.mode != "tls" && self.read_pos < self.read_buf.len() {
             let n = (self.read_buf.len() - self.read_pos).min(buf.remaining());
             buf.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
             self.read_pos += n;
@@ -542,6 +549,21 @@ impl AsyncRead for ObfsStream {
             // payload length at 0x69, payload at 0x6b; then
             // application_data records (5-byte header).
             if self.record_remaining > 0 {
+                // Bytes already pulled in with the header read
+                // are payload first; serve at most the record
+                // remainder so a coalesced next record header
+                // is never leaked as payload.
+                if !self.read_buf.is_empty() {
+                    let n = self
+                        .read_buf
+                        .len()
+                        .min(self.record_remaining)
+                        .min(buf.remaining());
+                    buf.put_slice(&self.read_buf[..n]);
+                    self.read_buf.drain(..n);
+                    self.record_remaining -= n;
+                    return Poll::Ready(Ok(()));
+                }
                 let want = self.record_remaining.min(buf.remaining());
                 let mut tmp = vec![0u8; want];
                 let mut read_buf = ReadBuf::new(&mut tmp);
@@ -599,6 +621,7 @@ impl AsyncWrite for ObfsStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        let was_first = self.first_write;
         let data = if self.first_write {
             self.first_write = false;
             if self.mode == "http" {
@@ -648,7 +671,10 @@ impl AsyncWrite for ObfsStream {
             ))),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => {
-                self.first_write = true;
+                // Nothing was written; only a first write is
+                // re-armed so the retry re-sends the head. A
+                // later write must not become a first write.
+                self.first_write = was_first;
                 Poll::Pending
             }
         }
@@ -1351,6 +1377,291 @@ impl AsyncWrite for ObfsServerStream {
     }
 }
 
+/// TLS simple-obfs server side (sing-snell `obfs.go`
+/// tlsObfsServerConn, used by the `snellv5` Service): the
+/// first client payload rides in the ClientHello session
+/// ticket extension (length at 0x8c, payload at 0x8e), the
+/// server-name extension and fixed trailer behind it are
+/// skipped, and everything after that is application_data
+/// records. The first server write goes out as a ServerHello
+/// template whose application_data payload length sits at
+/// 0x69 (payload at 0x6b); later writes are plain records.
+/// Record headers are not validated beyond their length,
+/// matching the reference reader.
+#[derive(Clone, Copy, PartialEq)]
+enum TlsObfsServerRead {
+    ClientHello,
+    Payload { remaining: usize, first: bool },
+    SkipNameHeader,
+    SkipNameTail { remaining: usize },
+    Record,
+}
+
+struct TlsObfsServerStream {
+    inner: BoxStream,
+    /// Framed bytes pulled from the wire, not yet decoded.
+    raw_buf: Vec<u8>,
+    /// Decoded payload waiting for the reader.
+    read_buf: Vec<u8>,
+    phase: TlsObfsServerRead,
+    eof: bool,
+    first_write: bool,
+    /// Encoded bytes accepted by poll_write but not yet
+    /// flushed to the wire (write_buf[write_pos..]).
+    write_buf: Vec<u8>,
+    write_pos: usize,
+}
+
+impl TlsObfsServerStream {
+    fn new(inner: BoxStream) -> Self {
+        Self {
+            inner,
+            raw_buf: Vec::new(),
+            read_buf: Vec::new(),
+            phase: TlsObfsServerRead::ClientHello,
+            eof: false,
+            first_write: true,
+            write_buf: Vec::new(),
+            write_pos: 0,
+        }
+    }
+
+    /// Decode as much of raw_buf as the current phase allows.
+    fn process_raw(&mut self) {
+        loop {
+            match self.phase {
+                TlsObfsServerRead::ClientHello => {
+                    if self.raw_buf.len() < 0x8e {
+                        return;
+                    }
+                    let len = u16::from_be_bytes([self.raw_buf[0x8c], self.raw_buf[0x8d]]) as usize;
+                    self.raw_buf.drain(..0x8e);
+                    self.phase = if len == 0 {
+                        TlsObfsServerRead::SkipNameHeader
+                    } else {
+                        TlsObfsServerRead::Payload {
+                            remaining: len,
+                            first: true,
+                        }
+                    };
+                }
+                TlsObfsServerRead::Payload { remaining, first } => {
+                    if self.raw_buf.is_empty() {
+                        return;
+                    }
+                    let n = remaining.min(self.raw_buf.len());
+                    self.read_buf.extend_from_slice(&self.raw_buf[..n]);
+                    self.raw_buf.drain(..n);
+                    let remaining = remaining - n;
+                    self.phase = if remaining == 0 {
+                        if first {
+                            TlsObfsServerRead::SkipNameHeader
+                        } else {
+                            TlsObfsServerRead::Record
+                        }
+                    } else {
+                        TlsObfsServerRead::Payload { remaining, first }
+                    };
+                }
+                TlsObfsServerRead::SkipNameHeader => {
+                    // 9-byte server-name extension header; the
+                    // hostname length is its last two bytes.
+                    if self.raw_buf.len() < 9 {
+                        return;
+                    }
+                    let host_len = u16::from_be_bytes([self.raw_buf[7], self.raw_buf[8]]) as usize;
+                    self.raw_buf.drain(..9);
+                    self.phase = TlsObfsServerRead::SkipNameTail {
+                        remaining: host_len + 0x42,
+                    };
+                }
+                TlsObfsServerRead::SkipNameTail { remaining } => {
+                    if self.raw_buf.is_empty() {
+                        return;
+                    }
+                    let n = remaining.min(self.raw_buf.len());
+                    self.raw_buf.drain(..n);
+                    let remaining = remaining - n;
+                    self.phase = if remaining == 0 {
+                        TlsObfsServerRead::Record
+                    } else {
+                        TlsObfsServerRead::SkipNameTail { remaining }
+                    };
+                }
+                TlsObfsServerRead::Record => {
+                    if self.raw_buf.len() < 5 {
+                        return;
+                    }
+                    let len = u16::from_be_bytes([self.raw_buf[3], self.raw_buf[4]]) as usize;
+                    self.raw_buf.drain(..5);
+                    if len > 0 {
+                        self.phase = TlsObfsServerRead::Payload {
+                            remaining: len,
+                            first: false,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_write(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "snell tls obfs server: write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => self.write_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for TlsObfsServerStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            if !self.read_buf.is_empty() {
+                let n = self.read_buf.len().min(buf.remaining());
+                buf.put_slice(&self.read_buf[..n]);
+                self.read_buf.drain(..n);
+                return Poll::Ready(Ok(()));
+            }
+            self.process_raw();
+            if !self.read_buf.is_empty() {
+                continue;
+            }
+            if self.eof {
+                // Clean close only between records (or before
+                // the ClientHello); anything else is truncated.
+                let clean = self.raw_buf.is_empty()
+                    && matches!(
+                        self.phase,
+                        TlsObfsServerRead::ClientHello | TlsObfsServerRead::Record
+                    );
+                if clean {
+                    return Poll::Ready(Ok(()));
+                }
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "snell tls obfs: truncated client hello or record",
+                )));
+            }
+            let mut chunk = vec![0u8; 8192];
+            let mut read_buf = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    let filled = read_buf.filled();
+                    if filled.is_empty() {
+                        self.eof = true;
+                    } else {
+                        self.raw_buf.extend_from_slice(filled);
+                    }
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for TlsObfsServerStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // Backpressure: never accept a new write while an
+        // earlier encoded write is still unflushed.
+        match self.drain_write(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
+        if self.first_write {
+            self.first_write = false;
+            self.write_buf = tls_obfs_server_hello(buf);
+        } else {
+            append_tls_obfs_records(&mut self.write_buf, buf);
+        }
+        self.write_pos = 0;
+        match self.drain_write(cx) {
+            // Fully written, or remainder buffered for the
+            // next write/flush: either way buf is consumed.
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.drain_write(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_flush(cx),
+            other => other,
+        }
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.drain_write(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+            other => other,
+        }
+    }
+}
+
+/// application_data records, 0x4000 payload each.
+fn append_tls_obfs_records(out: &mut Vec<u8>, payload: &[u8]) {
+    for chunk in payload.chunks(0x4000) {
+        out.extend_from_slice(&[0x17, 0x03, 0x03]);
+        out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+        out.extend_from_slice(chunk);
+    }
+}
+
+/// First server write: ServerHello template (0x6b header
+/// bytes) carrying up to 0x4000 payload bytes in its trailing
+/// application_data record, the rest as plain records. The
+/// peer only reads the payload length at 0x69.
+fn tls_obfs_server_hello(payload: &[u8]) -> Vec<u8> {
+    let first = &payload[..payload.len().min(0x4000)];
+    let mut out = Vec::with_capacity(0x6b + payload.len() + 5);
+    out.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x5b]);
+    out.extend_from_slice(&[0x02, 0x00, 0x00, 0x57, 0x03, 0x03]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    out.extend_from_slice(&now.to_be_bytes());
+    out.extend_from_slice(&random_bytes(28));
+    out.push(0x20);
+    out.extend_from_slice(&random_bytes(32));
+    out.extend_from_slice(&[
+        0xcc, 0xa8, 0x00, // cipher + compression
+        0x00, 0x00, // extensions length (fake, as reference)
+        0xff, 0x01, 0x00, 0x01, 0x00, // renegotiation_info
+        0x00, 0x17, 0x00, 0x00, // extended_master_secret
+        0x00, 0x0b, 0x00, 0x02, 0x01, 0x00, // ec_point_formats
+        0x14, 0x03, 0x03, 0x00, 0x01, 0x01, // change_cipher_spec
+        0x16, 0x03, 0x03, // application_data record header
+    ]);
+    debug_assert_eq!(out.len(), 0x69);
+    out.extend_from_slice(&(first.len() as u16).to_be_bytes());
+    out.extend_from_slice(first);
+    append_tls_obfs_records(&mut out, &payload[first.len()..]);
+    out
+}
+
 pub struct SnellServerParams {
     pub version: i64,
     pub psk: String,
@@ -1446,8 +1757,9 @@ fn udp_response_record(src: &UdpAddr, payload: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Snell inbound connection (v5 record layer / v6 unshaped /
-/// unsafe-raw; shaped + tls obfs error at option parse).
+/// Snell inbound connection (v5 record layer with none/http/
+/// tls obfs, v6 unshaped / unsafe-raw; shaped errors at
+/// option parse).
 /// Supports session reuse: after a clean zero-chunk EOF both
 /// ways the next request is read on the same record layer.
 #[allow(clippy::too_many_arguments)]
@@ -1470,15 +1782,15 @@ pub async fn handle_snell_server(
         quic_proxy_mode: false,
         server_port: 0,
     })?;
-    let stream: BoxStream = if params.obfs_mode == "http" {
-        Box::pin(ObfsServerStream {
+    let stream: BoxStream = match params.obfs_mode.as_str() {
+        "http" => Box::pin(ObfsServerStream {
             inner: stream,
             read_buf: Vec::new(),
             head_done: false,
             first_write: true,
-        })
-    } else {
-        stream
+        }),
+        "tls" => Box::pin(TlsObfsServerStream::new(stream)),
+        _ => stream,
     };
     let (mut read, mut write) = tokio::io::split(stream);
     let mut reader = RecordReader::new(kind, params.psk.as_bytes());
@@ -1718,5 +2030,116 @@ mod ensure_retry_tests {
             .await
             .expect("retry after failure must succeed");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(test)]
+mod tls_obfs_tests {
+    use super::*;
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_add(seed)).collect()
+    }
+
+    /// Own tls obfs client stream <-> own tls obfs server
+    /// stream over one duplex: first payloads cross the
+    /// ClientHello ticket cap (0x400) and the record cap
+    /// (0x4000) both ways, then a second exchange proves the
+    /// record phase (session reuse) keeps working.
+    #[tokio::test]
+    async fn tls_obfs_client_server_round_trip() {
+        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let params = SnellParams {
+            version: 5,
+            psk: "psk".into(),
+            userkey: String::new(),
+            reuse: true,
+            obfs_mode: "tls".into(),
+            obfs_host: "obfs.example".into(),
+            mode: String::new(),
+            quic_proxy_mode: false,
+            server_port: 443,
+        };
+        let mut client = ObfsStream::new(Box::pin(client_side), &params);
+        let mut server = TlsObfsServerStream::new(Box::pin(server_side));
+
+        for (up_len, down_len, seed) in [(50_000usize, 70_000usize, 7u8), (123, 45, 99)] {
+            let up = pattern(up_len, seed);
+            let down = pattern(down_len, seed.wrapping_add(1));
+            let up_write = up.clone();
+            let (_, read_result) = tokio::join!(
+                async {
+                    client.write_all(&up_write).await.unwrap();
+                    client.flush().await.unwrap();
+                },
+                async {
+                    let mut got = vec![0u8; up_len];
+                    server.read_exact(&mut got).await.unwrap();
+                    got
+                }
+            );
+            assert_eq!(read_result, up, "client -> server {up_len}");
+            let down_write = down.clone();
+            let (_, got) = tokio::join!(
+                async {
+                    server.write_all(&down_write).await.unwrap();
+                    server.flush().await.unwrap();
+                },
+                async {
+                    let mut got = vec![0u8; down_len];
+                    client.read_exact(&mut got).await.unwrap();
+                    got
+                }
+            );
+            assert_eq!(got, down, "server -> client {down_len}");
+        }
+    }
+
+    /// A ClientHello dribbled in one byte at a time (header,
+    /// ticket payload, name tail all fragmented) still
+    /// decodes, and the ServerHello length lands at 0x69.
+    #[tokio::test]
+    async fn tls_obfs_server_fragmented_client_hello() {
+        let (mut raw_client, server_side) = tokio::io::duplex(64 * 1024);
+        let mut server = TlsObfsServerStream::new(Box::pin(server_side));
+        let payload = pattern(0x500, 3);
+        let hello = tls_obfs_client_hello(&payload, "a.longer.obfs-host.example");
+        let feed = tokio::spawn(async move {
+            for byte in hello.chunks(1) {
+                raw_client.write_all(byte).await.unwrap();
+            }
+            // ServerHello back: length at 0x69, payload 0x6b.
+            let mut head = vec![0u8; 0x6b];
+            raw_client.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..3], &[0x16, 0x03, 0x01]);
+            let len = u16::from_be_bytes([head[0x69], head[0x6a]]) as usize;
+            assert_eq!(len, 5);
+            let mut body = vec![0u8; len];
+            raw_client.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, b"reply");
+            raw_client
+        });
+        let mut got = vec![0u8; payload.len()];
+        server.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+        server.write_all(b"reply").await.unwrap();
+        server.flush().await.unwrap();
+        let _raw_client = feed.await.unwrap();
+    }
+
+    /// EOF in the middle of the ClientHello is an error, not
+    /// a clean empty read.
+    #[tokio::test]
+    async fn tls_obfs_server_truncated_client_hello_errors() {
+        let (mut raw_client, server_side) = tokio::io::duplex(64 * 1024);
+        let mut server = TlsObfsServerStream::new(Box::pin(server_side));
+        raw_client
+            .write_all(&[0x16, 0x03, 0x01, 0x00])
+            .await
+            .unwrap();
+        drop(raw_client);
+        let mut buf = [0u8; 16];
+        let err = server.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }
