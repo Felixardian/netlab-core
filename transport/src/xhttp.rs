@@ -299,8 +299,15 @@ async fn pump_download_h3(
     let _ = app_wr.shutdown().await;
 }
 
-fn spawn_upload_h3(mut app_rd: tokio::io::ReadHalf<tokio::io::DuplexStream>, mut send: H3SendHalf) {
+fn spawn_upload_h3(
+    mut app_rd: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    mut send: H3SendHalf,
+    // Keeps the QUIC endpoint/connection alive for the
+    // upload's lifetime; dropping H3Client closes it.
+    guard: Option<H3Client>,
+) {
     tokio::spawn(async move {
+        let _guard = guard;
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -321,8 +328,9 @@ fn spawn_upload_h3(mut app_rd: tokio::io::ReadHalf<tokio::io::DuplexStream>, mut
 }
 
 /// Drain an h3 response we do not read (stream-up upload leg).
-fn spawn_drain_h3(mut recv: H3RecvHalf) {
+fn spawn_drain_h3(mut recv: H3RecvHalf, guard: Option<H3Client>) {
     tokio::spawn(async move {
+        let _guard = guard;
         if recv.recv_response().await.is_ok() {
             while let Ok(Some(_)) = recv.recv_data().await {}
         }
@@ -1012,7 +1020,7 @@ pub async fn xhttp_wrap_h3(
     let (send, mut recv) = h3_send_request(&mut client, &req, None).await?;
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (app_rd, app_wr) = tokio::io::split(bridge);
-    spawn_upload_h3(app_rd, send);
+    spawn_upload_h3(app_rd, send, Some(client));
     tokio::spawn(async move {
         match recv.recv_response().await {
             Ok(response) if response.status().is_success() => {
@@ -1237,6 +1245,7 @@ where
             )));
         }
         tokio::spawn(async move {
+            let _client = client;
             pump_download_h3(recv, app_wr).await;
         });
     } else if let XHttpDialed::Tcp(download_stream, XHttpVersion::H2) = download_dialed {
@@ -1287,8 +1296,8 @@ where
         )?;
         if let XHttpDialed::H3(mut client) = upload_dialed {
             let (send, recv) = h3_send_request(&mut client, &req, None).await?;
-            spawn_drain_h3(recv);
-            spawn_upload_h3(app_rd, send);
+            spawn_drain_h3(recv, None);
+            spawn_upload_h3(app_rd, send, Some(client));
             return Ok(Box::pin(app));
         }
         let (mut upload, upload_version) = match upload_dialed {
