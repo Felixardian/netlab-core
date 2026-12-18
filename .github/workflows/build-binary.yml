@@ -9,12 +9,14 @@ concurrency:
 # targets correctly, including ring/zstd/sqlite C deps. The
 # previous hand-rolled zig-cc wrapper broke cc-rs compiler
 # detection and passed --allow-multiple-definition, which
-# zig's linker rejects.
+# zig's linker rejects. Versions must stay new enough that
+# zig accepts rustc's --fix-cortex-a53-843419 on aarch64
+# (zig 0.13 rejects it; 0.15.1 + cargo-zigbuild 0.25 links).
 env:
-  ZIG_VERSION: 0.13.0
-  ZIG_SHA256: d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea
-  CARGO_ZIGBUILD_VERSION: 0.19.8
-  CARGO_ZIGBUILD_SHA256: f7fe3a25727e5b58e1b1d7fb8119a845675d441276214039cd1c2e3e49376180
+  ZIG_VERSION: 0.15.1
+  ZIG_SHA256: c61c5da6edeea14ca51ecd5e4520c6f4189ef5250383db33d01848293bfafe05
+  CARGO_ZIGBUILD_VERSION: 0.25.0
+  CARGO_ZIGBUILD_SHA256: f9cc0d0a3d055ff276f097bf5fe0c879c674f27f1bd815fced4bdb0937264cb8
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -58,15 +60,15 @@ jobs:
       - name: Install pinned zig + cargo-zigbuild
         run: |
           curl -fL --retry 3 -o /tmp/zig.tar.xz \
-            "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
           echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
           tar xJf /tmp/zig.tar.xz -C /tmp
-          echo "/tmp/zig-linux-x86_64-${ZIG_VERSION}" >> "$GITHUB_PATH"
-          export PATH="/tmp/zig-linux-x86_64-${ZIG_VERSION}:$HOME/.cargo/bin:$PATH"
-          curl -fL --retry 3 -o /tmp/cargo-zigbuild.tar.gz \
-            "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${CARGO_ZIGBUILD_VERSION}/cargo-zigbuild-v${CARGO_ZIGBUILD_VERSION}.x86_64-unknown-linux-musl.tar.gz"
-          echo "${CARGO_ZIGBUILD_SHA256}  /tmp/cargo-zigbuild.tar.gz" | sha256sum -c -
-          tar xzf /tmp/cargo-zigbuild.tar.gz -C "$HOME/.cargo/bin"
+          echo "/tmp/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          export PATH="/tmp/zig-x86_64-linux-${ZIG_VERSION}:$HOME/.cargo/bin:$PATH"
+          curl -fL --retry 3 -o /tmp/cargo-zigbuild.tar.xz \
+            "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${CARGO_ZIGBUILD_VERSION}/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
+          echo "${CARGO_ZIGBUILD_SHA256}  /tmp/cargo-zigbuild.tar.xz" | sha256sum -c -
+          tar xJf /tmp/cargo-zigbuild.tar.xz -C /tmp && cp /tmp/cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild "$HOME/.cargo/bin/"
           zig version
           cargo-zigbuild --version
       - name: Build
