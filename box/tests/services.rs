@@ -819,3 +819,44 @@ async fn external_ui_download_serve_and_failure_does_not_block() {
     assert_eq!(status, 503);
     assert!(body.contains("not ready"), "{body}");
 }
+
+/// Selection of a provider node must survive restart: providers
+/// load after services, so membership validation at cache
+/// restore time dropped it and the group reset to default.
+#[tokio::test]
+async fn selector_provider_member_selection_restored() {
+    let dir = temp_dir("cache-provider-sel");
+    let cache_path = dir.join("cache.db");
+    std::fs::write(
+        &cache_path,
+        r#"{"version":1,"namespaces":{"test":{"selected":{"sel":"prov/node-a"}}}}"#,
+    )
+    .unwrap();
+    let config = format!(
+        r#"{{
+          "log": {{"disabled": true}},
+          "outbounds": [
+            {{"type": "direct", "tag": "direct"}},
+            {{"type": "selector", "tag": "sel", "outbounds": ["direct"],
+              "providers": ["prov"], "default": "direct"}}
+          ],
+          "providers": [
+            {{"type": "inline", "tag": "prov", "outbounds": [
+              {{"type": "direct", "tag": "node-a"}}
+            ]}}
+          ],
+          "route": {{"final": "sel"}},
+          "experimental": {{
+            "cache_file": {{"enabled": true, "path": "{}", "cache_id": "test"}}
+          }}
+        }}"#,
+        cache_path.display()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(
+        engine.selections().get("sel").map(String::as_str),
+        Some("prov/node-a")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

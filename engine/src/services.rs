@@ -788,15 +788,26 @@ impl Engine {
                 *self.clash_mode.lock().unwrap() = mode;
             }
         }
-        // protocol/group/selector.go: restore selections that are
-        // still valid members; stale entries are dropped.
+        // protocol/group/selector.go: restore selections. Do not
+        // validate membership here: providers have not loaded yet
+        // at service start, so provider-node selections looked
+        // stale and were dropped (selection reset to default on
+        // every restart/import). Use sites filter by current
+        // membership, so a truly stale entry is inert.
         let mut restored = HashMap::new();
         for (group, member) in cache.load_selected() {
-            if matches!(self.kind_clone(&group), Some(OutboundKind::Selector { .. }))
-                && self.group_members(&group).contains(&member)
-            {
+            if matches!(self.kind_clone(&group), Some(OutboundKind::Selector { .. })) {
                 restored.insert(group, member);
             }
+        }
+        if !restored.is_empty() {
+            self.log(
+                LogLevel::Info,
+                format!(
+                    "selector: restored {} selection(s) from cache_file",
+                    restored.len()
+                ),
+            );
         }
         if !restored.is_empty() {
             self.selections.lock().unwrap().extend(restored);
