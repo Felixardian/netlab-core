@@ -1518,22 +1518,15 @@ pub unsafe extern "C" fn sbffi_urltest(
         Ok(group) => group,
         Err(message) => return fail(err_out, SBFFI_INVALID, message),
     };
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            let engine = inner.ensure_engine()?;
-            let runtime = inner
-                .runtime
-                .as_ref()
-                .ok_or_else(|| "service is not started".to_string())?;
-            let delays = runtime
-                .block_on(engine.urltest_check(&group))
-                .map_err(|e| e.to_string())?;
-            Ok(Some(json!(delays).to_string()))
-        },
-        out_json,
-    )
+    // with_running_engine drops the service lock before the
+    // blocking probe: holding it (with_service) froze every
+    // other command (select node included) for the whole test.
+    with_running_engine(service, err_out, out_json, |engine, handle| {
+        let delays = handle
+            .block_on(engine.urltest_check(&group))
+            .map_err(|e| e.to_string())?;
+        Ok(Some(json!(delays).to_string()))
+    })
 }
 
 /// libbox `CommandClient.SetClashMode`. Unknown modes error
@@ -1707,22 +1700,12 @@ pub unsafe extern "C" fn sbffi_refresh_provider(
         Ok(tag) => tag,
         Err(message) => return fail(err_out, SBFFI_INVALID, message),
     };
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            let engine = inner.ensure_engine()?;
-            let runtime = inner
-                .runtime
-                .as_ref()
-                .ok_or_else(|| "service is not started".to_string())?;
-            runtime
-                .block_on(engine.refresh_provider(&tag))
-                .map(|_| None)
-                .map_err(|e| e.to_string())
-        },
-        std::ptr::null_mut(),
-    )
+    with_running_engine(service, err_out, std::ptr::null_mut(), |engine, handle| {
+        handle
+            .block_on(engine.refresh_provider(&tag))
+            .map(|_| None)
+            .map_err(|e| e.to_string())
+    })
 }
 
 /// Provider health check (blocking); JSON member -> delay ms.
@@ -1737,22 +1720,12 @@ pub unsafe extern "C" fn sbffi_provider_health_check(
         Ok(tag) => tag,
         Err(message) => return fail(err_out, SBFFI_INVALID, message),
     };
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            let engine = inner.ensure_engine()?;
-            let runtime = inner
-                .runtime
-                .as_ref()
-                .ok_or_else(|| "service is not started".to_string())?;
-            let delays = runtime
-                .block_on(engine.provider_health_check(&tag))
-                .map_err(|e| e.to_string())?;
-            Ok(Some(json!(delays).to_string()))
-        },
-        out_json,
-    )
+    with_running_engine(service, err_out, out_json, |engine, handle| {
+        let delays = handle
+            .block_on(engine.provider_health_check(&tag))
+            .map_err(|e| e.to_string())?;
+        Ok(Some(json!(delays).to_string()))
+    })
 }
 
 /// JSON array of rule-sets with load state (SBR
@@ -1798,22 +1771,12 @@ pub unsafe extern "C" fn sbffi_refresh_rule_set(
         Ok(tag) => tag,
         Err(message) => return fail(err_out, SBFFI_INVALID, message),
     };
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            let engine = inner.ensure_engine()?;
-            let runtime = inner
-                .runtime
-                .as_ref()
-                .ok_or_else(|| "service is not started".to_string())?;
-            runtime
-                .block_on(engine.refresh_rule_set(&tag))
-                .map(|_| None)
-                .map_err(|e| e.to_string())
-        },
-        std::ptr::null_mut(),
-    )
+    with_running_engine(service, err_out, std::ptr::null_mut(), |engine, handle| {
+        handle
+            .block_on(engine.refresh_rule_set(&tag))
+            .map(|_| None)
+            .map_err(|e| e.to_string())
+    })
 }
 
 /// JSON array of tracked connections (libbox
