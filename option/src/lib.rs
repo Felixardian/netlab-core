@@ -2596,6 +2596,7 @@ mod tests {
             r#"{"dns":{"servers":[
                 {"type":"https","tag":"doh","server":"1.12.12.12",
                  "bind_interface":"wlan0","network_type":["wifi"],
+                 "fallback_delay":"1s",
                  "routing_mark":4660,"connect_timeout":"3s"}],
               "final":"doh"},
               "outbounds":[{"type":"direct","tag":"direct"}]}"#,
