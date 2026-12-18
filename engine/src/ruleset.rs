@@ -257,8 +257,23 @@ impl Engine {
         // error, and retry in the background with backoff —
         // the download detour/TUN may only become usable after
         // startup completes, and the periodic updater's first
-        // tick is a full update_interval away.
-        match self.refresh_rule_set(tag).await {
+        // tick is a full update_interval away. The startup wait
+        // is bounded well under the download's own TLS handshake
+        // timeout: with every set uncached and the download
+        // detour dead (e.g. a LAN detour only reachable on
+        // cellular), startup otherwise sat in this stage for
+        // the full 15s handshake timeout before inbounds bound,
+        // even though the result was already known to be
+        // non-fatal. A fetch that would have succeeded after
+        // the bound lands via the background retry instead.
+        let initial = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.refresh_rule_set(tag),
+        )
+        .await
+        .map_err(|_| msg("initial fetch timed out after 5s (detour unreachable?)"))
+        .and_then(|result| result);
+        match initial {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.log(

@@ -1740,6 +1740,17 @@ pub(crate) fn app_bridge(
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let wr_write = wr.clone();
     let (client_key, client_iv) = client;
+    // Vision splice (common::VisionSplice): when armed, hand
+    // plaintext over record by record and wait for the Vision
+    // layer to consume it before reading the next record, so a
+    // padding-direct switch to raw inner records is seen before
+    // those raw bytes are mistaken for outer TLS records. The
+    // uplink mirrors it: Vision's own direct block is acked
+    // once encrypted and flushed, after which uplink bytes are
+    // raw inner records copied through untouched (official
+    // transport/vless/vision.go Write directWrite).
+    let splice = common::current_vision_splice();
+    let splice_write = splice.clone();
     tokio::spawn(async move {
         let mut seq: u64 = 0;
         let mut buf = [0u8; MAX_PLAINTEXT];
@@ -1747,6 +1758,15 @@ pub(crate) fn app_bridge(
             match app_rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    if splice_write.as_ref().is_some_and(|s| s.raw_write()) {
+                        // Uplink left the outer TLS (Vision
+                        // direct): raw inner records.
+                        let mut guard = wr_write.lock().await;
+                        if guard.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let mut inner = buf[..n].to_vec();
                     inner.push(APPLICATION_DATA);
                     let header = record_header(APPLICATION_DATA, inner.len() + 16);
@@ -1762,8 +1782,18 @@ pub(crate) fn app_bridge(
                     {
                         break;
                     }
+                    if let Some(splice) = &splice_write {
+                        splice.ack_write(n as u64);
+                    }
                 }
             }
+        }
+        if splice_write.as_ref().is_some_and(|s| s.raw_write()) {
+            // Raw uplink: no outer close_notify to send; the
+            // inner TLS owns its own alerts.
+            let mut guard = wr_write.lock().await;
+            let _ = guard.shutdown().await;
+            return;
         }
         // close_notify alert (level warning, description 0).
         let inner = [1u8, 0, ALERT];
@@ -1776,12 +1806,6 @@ pub(crate) fn app_bridge(
         }
     });
     let (server_key, server_iv) = server;
-    // Vision splice (common::VisionSplice): when armed, hand
-    // plaintext over record by record and wait for the Vision
-    // layer to consume it before reading the next record, so a
-    // padding-direct switch to raw inner records is seen before
-    // those raw bytes are mistaken for outer TLS records.
-    let splice = common::current_vision_splice();
     tokio::spawn(async move {
         let mut seq: u64 = 0;
         let mut pending = leftover_handshake;

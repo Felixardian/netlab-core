@@ -456,6 +456,12 @@ pub struct DnsState {
     /// dial itself, and flooded the detour with 20 concurrent
     /// handshakes at probe concurrency 10.
     doh_pool: Mutex<HashMap<String, Vec<(Instant, DohStream)>>>,
+    /// Recent detour-dial failures per resolved leaf tag, for
+    /// fail-fast cooldown (see dial_remote): a detour chain
+    /// through a dead hop (e.g. a LAN proxy only reachable on
+    /// cellular) otherwise charged every DNS query the full
+    /// connect timeout, twice per group exchange.
+    detour_failures: Mutex<HashMap<String, (Instant, String)>>,
 }
 
 type DohStream = tokio_rustls::client::TlsStream<crate::BoxStream>;
@@ -568,6 +574,7 @@ impl DnsState {
             dhcp: Mutex::new(HashMap::new()),
             ech: Mutex::new(HashMap::new()),
             doh_pool: Mutex::new(HashMap::new()),
+            detour_failures: Mutex::new(HashMap::new()),
         }
     }
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
@@ -596,6 +603,7 @@ impl DnsState {
         // Pooled DoH connections may ride a detour selection
         // that the mode switch just invalidated.
         self.doh_pool.lock().unwrap().clear();
+        self.detour_failures.lock().unwrap().clear();
     }
 
     /// clash_api POST /cache/fakeip/flush.
@@ -1601,18 +1609,56 @@ impl Engine {
         };
         if let Some(detour) = &remote.detour {
             let leaf = self.resolve_group(detour, 0)?;
-            return tokio::time::timeout(
+            // Fail-fast cooldown: when this leaf's dial just
+            // failed (dead detour hop, e.g. a LAN proxy only
+            // reachable on cellular while on Wi-Fi), every
+            // query — and every group member sharing the leaf —
+            // otherwise pays the full connect timeout again
+            // before failing, stalling hijacked DNS for the
+            // whole exchange deadline. Replay the recent error
+            // for a short window (aligned with the negative
+            // cache TTL); a selection change resolves to a
+            // different leaf and bypasses it, and clear_cache
+            // (mode switch / network change) resets it.
+            if let Some((at, error)) = self
+                .dns_state
+                .detour_failures
+                .lock()
+                .unwrap()
+                .get(&leaf)
+                .cloned()
+            {
+                if at.elapsed() < NEGATIVE_CACHE_TTL {
+                    return Err(msg(format!(
+                        "detour {leaf} -> {}:{port}: {error} (detour cooldown)",
+                        remote.server
+                    )));
+                }
+            }
+            let result = tokio::time::timeout(
                 self.ctx_remaining(ctx),
                 Box::pin(self.dial_leaf(&leaf, &target, 0)),
             )
             .await
-            .map_err(|_| {
-                msg(format!(
-                    "detour {leaf} -> {}:{port}: dns connect timeout",
-                    remote.server
-                ))
-            })?
-            .map_err(|e| msg(format!("detour {leaf} -> {}:{port}: {e}", remote.server)));
+            .map_err(|_| msg("dns connect timeout".to_string()))
+            .and_then(|result| result.map_err(|e| msg(e.to_string())));
+            return match result {
+                Ok(stream) => {
+                    self.dns_state.detour_failures.lock().unwrap().remove(&leaf);
+                    Ok(stream)
+                }
+                Err(error) => {
+                    self.dns_state
+                        .detour_failures
+                        .lock()
+                        .unwrap()
+                        .insert(leaf.clone(), (Instant::now(), error.to_string()));
+                    Err(msg(format!(
+                        "detour {leaf} -> {}:{port}: {error}",
+                        remote.server
+                    )))
+                }
+            };
         }
         let addr = self.remote_addr(remote, default_port, ctx).await?;
         let stream = tokio::time::timeout(

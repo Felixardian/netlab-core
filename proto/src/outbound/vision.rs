@@ -10,18 +10,25 @@
 //! inner TLS -> pad to 900+rand(500), else rand(256). Content is
 //! reshaped into 8192-byte chunks (xrayChunkSize).
 //!
-//! Downlink splice: when the server sends commandPaddingDirect
-//! its following bytes are raw inner-TLS records outside the
-//! outer TLS. The TLS record layer and this unpadding layer
-//! coordinate through `common::VisionSplice` (record-at-a-time
-//! handover + ack, principle after clash-rs SplicableTlsStream
-//! and meow-rs directional passthrough, implemented
-//! independently): this layer acks every plaintext chunk it
-//! parses and flags raw mode on the direct block, after which
-//! the TLS bridge copies socket bytes through untouched.
-//! Uplink never sends commandPaddingEnd/Direct (clash-rs
-//! model): Xray splices both directions raw on padding-end,
-//! and the uplink cannot leave the outer TLS stream here.
+//! Splice: when either side sends commandPaddingDirect its
+//! following bytes in that direction are raw inner-TLS
+//! records outside the outer TLS (vision.go Read directRead /
+//! Write directWrite). The TLS record layer and this padding
+//! layer coordinate through `common::VisionSplice`
+//! (record-at-a-time handover + ack, principle after clash-rs
+//! SplicableTlsStream, implemented independently): the read
+//! side acks every plaintext chunk it parses and flags raw
+//! mode on the server's direct block; the write side sends
+//! its own direct block for the first inner application-data
+//! record when XTLS is enabled (TLS 1.3 ServerHello seen),
+//! waits for the TLS bridge to ack the encrypted flush, and
+//! only then flags raw write. Without XTLS (TLS 1.2 or
+//! non-TLS) the write side sends commandPaddingEnd and keeps
+//! writing unpadded inside the outer TLS, as vision.go does.
+//! Padding the uplink forever instead broke servers that had
+//! switched their downlink to direct: the first inner
+//! application data after the handshake (e.g. a urltest HEAD)
+//! failed with inner-TLS "cannot decrypt peer's message".
 
 use common::BoxStream;
 use std::sync::{Arc, Mutex};
@@ -140,9 +147,12 @@ fn wrap_vless(
     let (mut rd, mut wr) = tokio::io::split(stream);
     let filter = Arc::new(Mutex::new(Filter::new()));
     let write_filter = filter.clone();
+    let splice = common::current_vision_splice();
+    let splice_write = splice.clone();
     tokio::spawn(async move {
         let mut is_padding = vision_uuid.is_some();
         let mut write_uuid = vision_uuid;
+        let mut written_bytes: u64 = 0;
         let mut buf = [0u8; CHUNK];
         loop {
             match app_rd.read(&mut buf).await {
@@ -155,31 +165,63 @@ fn wrap_vless(
                         }
                         continue;
                     }
-                    let (is_tls, is_tls12, packets_left) = {
+                    let (is_tls, is_tls12, enable_xtls, packets_left) = {
                         let mut f = write_filter.lock().unwrap();
                         f.filter(data);
-                        (f.is_tls, f.is_tls12_or_above, f.packets_left)
+                        (f.is_tls, f.is_tls12_or_above, f.enable_xtls, f.packets_left)
                     };
-                    // Never send padding-end/direct on the
-                    // uplink (clash-rs model): Xray answers
-                    // padding-end by splicing both directions
-                    // raw around the outer TLS, and our uplink
-                    // cannot leave the TLS stream (interop
-                    // vless-vision timed out with END). Padding
-                    // forever is wire-compatible; the server may
-                    // still switch the downlink to direct, which
-                    // the splice handles. meow-rs sends END only
-                    // in its no-raw-write fallback against
-                    // servers that keep reading through TLS.
-                    let command = COMMAND_CONTINUE;
-                    let _ = (is_tls12, packets_left);
+                    // vision.go Write: the first inner
+                    // application-data record ends padding —
+                    // commandPaddingDirect when XTLS is
+                    // enabled (TLS 1.3 ServerHello seen on the
+                    // read side), else commandPaddingEnd.
+                    // Non-TLS / TLS 1.2 traffic ends padding
+                    // once filtering is exhausted. Direct
+                    // needs the splice handover; without it
+                    // (server side, transports) end padding
+                    // inside the outer TLS instead.
+                    let is_app_data =
+                        data.len() > 6 && data[0] == 23 && data[1] == 3 && data[2] == 3;
+                    let command = if is_tls && is_app_data {
+                        if enable_xtls && splice_write.is_some() {
+                            COMMAND_DIRECT
+                        } else {
+                            COMMAND_END
+                        }
+                    } else if !is_tls12 && packets_left <= 1 {
+                        COMMAND_END
+                    } else {
+                        COMMAND_CONTINUE
+                    };
                     let block = padding_block(write_uuid.as_ref(), command, data, is_tls);
                     write_uuid = None;
-                    let wr_result = wr.write_all(&block).await;
-                    if wr_result.is_err() {
+                    if wr.write_all(&block).await.is_err() {
                         break;
                     }
-                    if command == COMMAND_END {
+                    written_bytes += block.len() as u64;
+                    if command == COMMAND_DIRECT {
+                        // Barrier: raw bytes may only follow
+                        // once the TLS bridge has encrypted and
+                        // flushed everything up to the end of
+                        // this direct block, or they would
+                        // coalesce with it inside the bridge
+                        // duplex and be encrypted (or the block
+                        // sent raw) — either way the peer's
+                        // inner TLS fails to decrypt.
+                        let Some(splice) = &splice_write else {
+                            break;
+                        };
+                        let flushed = tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            splice.wait_write_acked(written_bytes),
+                        )
+                        .await;
+                        if flushed.is_err() {
+                            break;
+                        }
+                        splice.set_raw_write();
+                        is_padding = false;
+                    } else if command == COMMAND_END {
                         is_padding = false;
                     }
                 }
@@ -187,7 +229,6 @@ fn wrap_vless(
         }
         let _ = wr.shutdown().await;
     });
-    let splice = common::current_vision_splice();
     tokio::spawn(async move {
         if consume_response {
             // ReadResponse: version + addons length + addons.
@@ -402,7 +443,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uplink_never_ends_padding() {
+    async fn uplink_ends_padding_on_app_data_without_xtls() {
         let uuid = [3u8; 16];
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let mut stream = wrap_vless_response(Box::pin(client), Some(uuid));
@@ -437,6 +478,63 @@ mod tests {
                 pos += 5 + content + padding;
             }
         }
-        assert_eq!(commands, vec![COMMAND_CONTINUE, COMMAND_CONTINUE]);
+        // No TLS 1.3 ServerHello seen: first application data
+        // ends padding inside the outer TLS (vision.go Write).
+        assert_eq!(commands, vec![COMMAND_CONTINUE, COMMAND_END]);
+    }
+
+    #[tokio::test]
+    async fn uplink_direct_block_then_raw_after_ack() {
+        let uuid = [7u8; 16];
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let splice = common::VisionSplice::new();
+        let mut stream = common::with_vision_splice(splice.clone(), async move {
+            wrap_vless_response(Box::pin(client), Some(uuid))
+        })
+        .await;
+        // ServerHello (TLS 1.3, cipher 0x1301, supported_versions
+        // 0304) inside a continue block: enables XTLS.
+        let mut hello = vec![22u8, 3, 3, 0, 0, 2, 0, 0, 0, 3, 3];
+        hello.resize(43, 0); // random
+        hello.push(0); // session id len
+        hello.extend_from_slice(&[0x13, 0x01]); // cipher
+        hello.push(0); // compression
+        hello.extend_from_slice(&6u16.to_be_bytes()); // ext len
+        hello.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        let record_len = (hello.len() - 5) as u16;
+        hello[3..5].copy_from_slice(&record_len.to_be_bytes());
+        let hs_len = (hello.len() - 9) as u32;
+        hello[6..9].copy_from_slice(&hs_len.to_be_bytes()[1..]);
+        let mut wire = vec![0u8, 0];
+        wire.extend_from_slice(&uuid);
+        wire.push(COMMAND_CONTINUE);
+        wire.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&hello);
+        server.write_all(&wire).await.unwrap();
+        let mut got = vec![0u8; hello.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, hello);
+        // First inner application data: direct block, then raw
+        // once the TLS bridge acks the encrypted flush.
+        let app_data = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
+        stream.write_all(&app_data).await.unwrap();
+        let mut head = [0u8; 21];
+        server.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head[..16], &uuid);
+        assert_eq!(head[16], COMMAND_DIRECT);
+        let content = u16::from_be_bytes([head[17], head[18]]) as usize;
+        let padding = u16::from_be_bytes([head[19], head[20]]) as usize;
+        assert_eq!(content, app_data.len());
+        let mut rest = vec![0u8; content + padding];
+        server.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest[..content], &app_data);
+        assert!(!splice.raw_write(), "raw only after bridge ack");
+        splice.ack_write((21 + content + padding) as u64);
+        stream.write_all(b"raw-uplink").await.unwrap();
+        let mut raw = [0u8; 10];
+        server.read_exact(&mut raw).await.unwrap();
+        assert_eq!(&raw, b"raw-uplink");
+        assert!(splice.raw_write());
     }
 }

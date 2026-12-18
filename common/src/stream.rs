@@ -7,23 +7,40 @@ pub trait Io: AsyncRead + AsyncWrite {}
 impl<T: AsyncRead + AsyncWrite> Io for T {}
 pub type BoxStream = std::pin::Pin<Box<dyn Io + Send + Unpin>>;
 
-/// XTLS Vision downlink splice coordination between the TLS
-/// record layer and the Vision unpadding layer (principle after
-/// clash-rs `SplicableTlsStream`/`RecordReads` and meow-rs
-/// directional raw passthrough; implemented independently):
-/// the server may switch its downlink from outer-TLS records to
-/// raw inner-TLS records after a Vision `padding-direct` block.
-/// The TLS bridge therefore hands plaintext to Vision record by
-/// record and waits until Vision has consumed (acked) those
-/// bytes before reading the next record; Vision sets `raw`
-/// when it parses the direct block, and the bridge then copies
-/// socket bytes through untouched. Uplink stays inside the
-/// outer TLS, as in clash-rs.
+/// XTLS Vision splice coordination between the TLS record
+/// layer and the Vision padding layer (official sing-box
+/// `transport/vless/vision.go` VisionConn Read/Write; the
+/// record-at-a-time handover principle after clash-rs
+/// `SplicableTlsStream`/`RecordReads`, implemented
+/// independently): either side may switch its direction from
+/// outer-TLS records to raw inner-TLS records after a Vision
+/// `padding-direct` block. The TLS bridge therefore hands
+/// plaintext to Vision record by record and waits until
+/// Vision has consumed (acked) those bytes before reading the
+/// next record; Vision sets `raw_read` when it parses a
+/// direct block, and the bridge then copies socket bytes
+/// through untouched. On the uplink Vision sends its own
+/// direct block for the first inner application-data record
+/// (vision.go Write: `commandPaddingDirect` + `directWrite`)
+/// and then waits for the TLS bridge to ack that every byte
+/// up to the end of that block has been encrypted and written
+/// to the socket before setting `raw_write`; only then may
+/// following bytes bypass the outer TLS, so a raw chunk can
+/// never overtake or coalesce with the direct block inside
+/// the bridge duplex. Keeping the uplink padded forever
+/// instead left Xray/sing-box servers that had switched their
+/// downlink to direct reading outer-TLS records on a socket
+/// they had already spliced raw, which surfaced as inner-TLS
+/// "cannot decrypt peer's message" on the first application
+/// data after the handshake (urltest HEAD probes).
 #[derive(Debug, Default)]
 pub struct VisionSplice {
     raw_read: AtomicBool,
     acked_bytes: AtomicU64,
     ack_notify: Notify,
+    raw_write: AtomicBool,
+    write_acked_bytes: AtomicU64,
+    write_ack_notify: Notify,
 }
 
 impl VisionSplice {
@@ -57,6 +74,39 @@ impl VisionSplice {
             // Register before re-checking to avoid a lost wakeup.
             let _ = notified.as_mut().enable();
             if self.raw_read() || self.acked_bytes.load(Ordering::SeqCst) >= total {
+                return;
+            }
+            notified.await;
+        }
+    }
+    /// Vision sent its uplink padding-direct block and the TLS
+    /// bridge has flushed it: subsequent uplink bytes are raw
+    /// inner records, not outer TLS plaintext.
+    pub fn set_raw_write(&self) {
+        self.raw_write.store(true, Ordering::SeqCst);
+        self.write_ack_notify.notify_waiters();
+    }
+    pub fn raw_write(&self) -> bool {
+        self.raw_write.load(Ordering::SeqCst)
+    }
+    /// TLS bridge encrypted and wrote `n` more uplink plaintext
+    /// bytes to the socket.
+    pub fn ack_write(&self, n: u64) {
+        self.write_acked_bytes.fetch_add(n, Ordering::SeqCst);
+        self.write_ack_notify.notify_waiters();
+    }
+    /// Vision: wait until the TLS bridge has flushed at least
+    /// `total` uplink plaintext bytes (the direct block) before
+    /// switching the uplink to raw.
+    pub async fn wait_write_acked(&self, total: u64) {
+        loop {
+            if self.write_acked_bytes.load(Ordering::SeqCst) >= total {
+                return;
+            }
+            let notified = self.write_ack_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if self.write_acked_bytes.load(Ordering::SeqCst) >= total {
                 return;
             }
             notified.await;
