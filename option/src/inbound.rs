@@ -1232,13 +1232,22 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 _ => None,
             };
             let bbr_profile = get_str(obj, "bbr_profile").unwrap_or_default();
-            if !matches!(
-                bbr_profile.as_str(),
-                "" | "standard" | "conservative" | "aggressive"
-            ) {
-                return Err(invalid(format!(
-                    "hysteria2 inbound: unknown bbr_profile: {bbr_profile}"
-                )));
+            // conservative/aggressive need a parameterized BBR
+            // sender (sing-quic congestion_meta2); quinn only
+            // exposes initial_window, so approximating would be
+            // fake support. Explicit error, matching outbound.
+            match bbr_profile.as_str() {
+                "" | "standard" => {}
+                "conservative" | "aggressive" => {
+                    return Err(invalid(format!(
+                        "hysteria2 inbound: bbr_profile {bbr_profile} unimplemented"
+                    )));
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "hysteria2 inbound: unknown bbr_profile: {bbr_profile}"
+                    )));
+                }
             }
             InboundKind::Hysteria2 {
                 listen: parse_listen(obj, "hysteria2 inbound")?,
