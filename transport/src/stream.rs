@@ -16,7 +16,7 @@
 //! §5.5.2, as gorilla/websocket does for official/meow-rs/
 //! clash-rs clients) and inbound frame length is capped.
 
-use crate::tls::tls_wrap;
+use crate::tls::{tls_wrap, tls_wrap_alpn};
 use common::{msg, BoxStream, CoreError};
 use option::{TlsOptions, Transport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -638,7 +638,7 @@ pub fn grpc_unframe(pending: &mut Vec<u8>) -> Result<Option<Vec<u8>>, CoreError>
     Ok(Some(payload))
 }
 
-async fn h2_client(
+pub(crate) async fn h2_client(
     stream: BoxStream,
     idle_timeout: &str,
     ping_timeout: &str,
@@ -1015,16 +1015,13 @@ pub async fn wrap_tls_transport(
     transport: Option<&Transport>,
     server: &str,
 ) -> Result<BoxStream, CoreError> {
-    // xhttp with ALPN exactly ["h3"] selects XHTTP/3 in
-    // official (transport/v2rayxhttp/client.go
-    // decideHTTPVersion); our xhttp is HTTP/1.1.
-    if let (Some(t), Some(Transport::XHttp(_))) = (tls, transport) {
-        if t.enabled && t.alpn.len() == 1 && t.alpn[0] == "h3" {
-            return Err(msg(
-                "xhttp: h3 (QUIC) transport unimplemented; quic_congestion/quic_up parsed and validated but need the h3 data plane",
-            ));
-        }
-    }
+    // xhttp HTTP version from the configured TLS
+    // (transport/v2rayxhttp/client.go decideHTTPVersion);
+    // ALPN exactly ["h3"] errors there.
+    let xhttp_decided = match transport {
+        Some(Transport::XHttp(_)) => Some(crate::xhttp::decide_http_version(tls)?),
+        _ => None,
+    };
     // Default ALPN per transport (official NewClient calls).
     let mut tls_owned: Option<TlsOptions> = None;
     if let (Some(t), Some(tr)) = (tls, transport) {
@@ -1033,8 +1030,11 @@ pub async fn wrap_tls_transport(
                 Transport::Grpc { .. } | Transport::Http { .. } => &["h2"],
                 Transport::HttpUpgrade { .. } => &["http/1.1"],
                 Transport::Quic => &["h3"],
-                // xhttp implementation is HTTP/1.1 (see xhttp.rs).
-                Transport::XHttp(_) => &["http/1.1"],
+                // xhttp decided h2 with empty ALPN offers
+                // ["h2", "http/1.1"] (client.go); decided h1
+                // here means no TLS or ALPN ["http/1.1"], the
+                // latter never reaches the empty-ALPN branch.
+                Transport::XHttp(_) => &["h2", "http/1.1"],
                 Transport::WebSocket { .. } => &[],
             };
             if !default_alpn.is_empty() {
@@ -1045,8 +1045,15 @@ pub async fn wrap_tls_transport(
         }
     }
     let tls = tls_owned.as_ref().or(tls);
+    let mut negotiated_alpn: Option<String> = None;
     if let Some(tls) = tls.filter(|t| t.enabled) {
-        stream = tls_wrap(stream, tls, server).await?;
+        if xhttp_decided.is_some() {
+            let (wrapped, alpn) = tls_wrap_alpn(stream, tls, server).await?;
+            stream = wrapped;
+            negotiated_alpn = alpn;
+        } else {
+            stream = tls_wrap(stream, tls, server).await?;
+        }
     }
     if let Some(transport) = transport {
         let host = tls
@@ -1110,7 +1117,13 @@ pub async fn wrap_tls_transport(
                 )
                 .await?
             }
-            Transport::XHttp(options) => crate::xhttp::xhttp_wrap(stream, options, &host).await?,
+            Transport::XHttp(options) => {
+                let version = crate::xhttp::effective_version(
+                    xhttp_decided.unwrap_or(crate::xhttp::XHttpVersion::H1),
+                    negotiated_alpn.as_deref(),
+                )?;
+                crate::xhttp::xhttp_wrap(stream, options, &host, version).await?
+            }
             Transport::Quic => {
                 return Err(msg(
                     "quic transport: requires UDP dial (engine path), not TCP layering",

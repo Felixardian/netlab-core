@@ -304,6 +304,18 @@ pub async fn tls_wrap(
     tls: &TlsOptions,
     server: &str,
 ) -> Result<BoxStream, CoreError> {
+    Ok(tls_wrap_alpn(stream, tls, server).await?.0)
+}
+
+/// Like `tls_wrap`, also returning the negotiated ALPN protocol
+/// (None when the server selected none). The xhttp transport
+/// needs it to speak the HTTP version the peer actually
+/// negotiated instead of the configured guess.
+pub async fn tls_wrap_alpn(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+) -> Result<(BoxStream, Option<String>), CoreError> {
     let bad = unimplemented_tls_fields(tls);
     if !bad.is_empty() {
         return Err(msg(format!(
@@ -915,7 +927,7 @@ async fn rustls_wrap(
     stream: BoxStream,
     tls: &TlsOptions,
     server: &str,
-) -> Result<BoxStream, CoreError> {
+) -> Result<(BoxStream, Option<String>), CoreError> {
     let config = tls_client_config(tls, server, None)?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let name = tls_server_name(tls, server)?;
@@ -923,7 +935,12 @@ async fn rustls_wrap(
         .connect(name, stream)
         .await
         .map_err(|e| msg(format!("tls handshake: {e}")))?;
-    Ok(Box::pin(tls_stream))
+    let alpn = tls_stream
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .map(|proto| String::from_utf8_lossy(proto).into_owned());
+    Ok((Box::pin(tls_stream), alpn))
 }
 
 /// TLS handshake only, returning the raw underlying stream

@@ -264,7 +264,7 @@ pub async fn dial_boring(
     stream: BoxStream,
     tls: &TlsOptions,
     server: &str,
-) -> Result<BoxStream, CoreError> {
+) -> Result<(BoxStream, Option<String>), CoreError> {
     let fingerprint = tls
         .utls
         .as_ref()
@@ -300,11 +300,18 @@ pub async fn dial_boring(
     let tls_stream = tokio_boring::connect(config, name, stream)
         .await
         .map_err(|e| msg(format!("boring utls handshake: {e}")))?;
-    Ok(Box::pin(BoringStream {
-        inner: Box::pin(tls_stream),
-        _hello: hello,
-        _secrets: secrets,
-    }))
+    let alpn = tls_stream
+        .ssl()
+        .selected_alpn_protocol()
+        .map(|proto| String::from_utf8_lossy(proto).into_owned());
+    Ok((
+        Box::pin(BoringStream {
+            inner: Box::pin(tls_stream),
+            _hello: hello,
+            _secrets: secrets,
+        }),
+        alpn,
+    ))
 }
 
 #[cfg(test)]

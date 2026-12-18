@@ -2004,6 +2004,94 @@ async fn xhttp_modes_echo() {
     }
 }
 
+/// xhttp over HTTP/2, JSON config closed loop: our vless
+/// inbound (TLS + xhttp transport) against our vless outbound
+/// for every mode, plus the ALPN version-selection corners:
+/// empty ALPN defaults to h2, ALPN ["http/1.1"] stays HTTP/1.1
+/// over TLS, and plaintext stays HTTP/1.1. Self-consistency
+/// only (both ends ours), not Xray interop.
+#[allow(deprecated)]
+#[tokio::test]
+async fn xhttp_h2_modes_echo() {
+    let echo = echo_server().await;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem().replace('\n', "\\n");
+    let key_pem = cert.key_pair.serialize_pem().replace('\n', "\\n");
+    // (mode, client alpn json, server alpn json)
+    for (mode, client_alpn, server_alpn) in [
+        ("stream-one", r#","alpn":["h2"]"#, r#","alpn":["h2"]"#),
+        ("stream-up", r#","alpn":["h2"]"#, r#","alpn":["h2"]"#),
+        ("packet-up", r#","alpn":["h2"]"#, r#","alpn":["h2"]"#),
+        ("auto", r#","alpn":["h2"]"#, r#","alpn":["h2"]"#),
+        // Empty ALPN both ends: decideHTTPVersion -> h2,
+        // offering ["h2", "http/1.1"].
+        ("packet-up", "", ""),
+        ("stream-one", "", ""),
+        // Only http/1.1: HTTP/1.1 over TLS, packet-up POSTs
+        // reuse the keep-alive connection against our server.
+        (
+            "packet-up",
+            r#","alpn":["http/1.1"]"#,
+            r#","alpn":["http/1.1"]"#,
+        ),
+        (
+            "stream-up",
+            r#","alpn":["http/1.1"]"#,
+            r#","alpn":["http/1.1"]"#,
+        ),
+    ] {
+        let server_config = format!(
+            r#"{{"inbounds":[{{"type":"vless","tag":"in","listen":"127.0.0.1","listen_port":0,
+                "users":[{{"name":"u","uuid":"{UUID}"}}],
+                "tls":{{"enabled":true,"server_name":"localhost"{server_alpn},
+                        "certificate":["{cert_pem}"],"key":["{key_pem}"]}},
+                "transport":{{"type":"xhttp","host":["example.com"],"path":"/xh","mode":"{mode}"}}}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"final":"direct"}}}}"#
+        );
+        let server_engine = Engine::new(option::parse(&server_config).unwrap());
+        let server = server_engine.start_inbounds().await.unwrap()["in"].port();
+        let mixed = run_config(format!(
+            r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server},"uuid":"{UUID}",
+                "tls":{{"enabled":true,"server_name":"localhost","insecure":true{client_alpn}}},
+                "transport":{{"type":"xhttp","host":["example.com"],"path":"/xh","mode":"{mode}",
+                    "uplink_chunk_size":8192,"sc_min_posts_interval_ms":1}}}}"#
+        ))
+        .await;
+        // >64KiB payload: multiple DATA frames / flow-control
+        // windows both ways, several packet-up POSTs.
+        let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            socks5_echo(mixed, echo, &payload).await,
+            payload,
+            "xhttp {mode} client_alpn={client_alpn} server_alpn={server_alpn}"
+        );
+        drop(server_engine);
+    }
+    // Plaintext (no TLS) stays HTTP/1.1 against our own
+    // inbound, packet-up keep-alive reuse included.
+    let server_config = format!(
+        r#"{{"inbounds":[{{"type":"vless","tag":"in","listen":"127.0.0.1","listen_port":0,
+            "users":[{{"name":"u","uuid":"{UUID}"}}],
+            "transport":{{"type":"xhttp","host":["example.com"],"path":"/xh","mode":"packet-up"}}}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"final":"direct"}}}}"#
+    );
+    let server_engine = Engine::new(option::parse(&server_config).unwrap());
+    let server = server_engine.start_inbounds().await.unwrap()["in"].port();
+    let mixed = run_config(format!(
+        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server},"uuid":"{UUID}",
+            "transport":{{"type":"xhttp","host":["example.com"],"path":"/xh","mode":"packet-up",
+                "uplink_chunk_size":4096,"sc_min_posts_interval_ms":1}}}}"#
+    ))
+    .await;
+    let payload: Vec<u8> = (0..50_000u32).map(|i| (i % 241) as u8).collect();
+    assert_eq!(
+        socks5_echo(mixed, echo, &payload).await,
+        payload,
+        "xhttp plaintext packet-up"
+    );
+    drop(server_engine);
+}
+
 /// QUIC transport needs real UDP: CI-gated like other UDP tests.
 #[allow(deprecated)]
 #[tokio::test]

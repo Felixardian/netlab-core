@@ -919,8 +919,8 @@ impl Engine {
                     transport,
                     ..
                 } => {
-                    let stream =
-                        server::accept_tls_optional(stream, tls, &["h2", "http/1.1"]).await?;
+                    let (stream, negotiated_alpn) =
+                        server::accept_tls_optional_alpn(stream, tls, &["h2", "http/1.1"]).await?;
                     let users = users.clone();
                     server::accept_transport_handler(
                         stream,
@@ -941,6 +941,7 @@ impl Engine {
                                 .await;
                             })
                         }),
+                        negotiated_alpn.as_deref(),
                     )
                     .await
                 }
@@ -950,8 +951,8 @@ impl Engine {
                     transport,
                     ..
                 } => {
-                    let stream =
-                        server::accept_tls_optional(stream, tls, &["h2", "http/1.1"]).await?;
+                    let (stream, negotiated_alpn) =
+                        server::accept_tls_optional_alpn(stream, tls, &["h2", "http/1.1"]).await?;
                     let users = users.clone();
                     server::accept_transport_handler(
                         stream,
@@ -972,6 +973,7 @@ impl Engine {
                                 .await;
                             })
                         }),
+                        negotiated_alpn.as_deref(),
                     )
                     .await
                 }
@@ -1017,6 +1019,7 @@ impl Engine {
                                 .await;
                             })
                         }),
+                        alpn.as_deref(),
                     )
                     .await
                 }

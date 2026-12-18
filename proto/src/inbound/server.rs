@@ -1257,8 +1257,21 @@ pub async fn accept_tls_optional(
     tls: &Option<option::InboundTlsOptions>,
     default_alpn: &[&str],
 ) -> Result<BoxStream, CoreError> {
+    Ok(accept_tls_optional_alpn(stream, tls, default_alpn).await?.0)
+}
+
+/// Like `accept_tls_optional`, also returning the negotiated
+/// ALPN (xhttp h1/h2 dispatch). None for plaintext and for
+/// REALITY (the hand-written server handshake does not surface
+/// its selection; xhttp then sniffs the h2 client preface,
+/// which is unambiguous on the decrypted stream).
+pub async fn accept_tls_optional_alpn(
+    stream: BoxStream,
+    tls: &Option<option::InboundTlsOptions>,
+    default_alpn: &[&str],
+) -> Result<(BoxStream, Option<String>), CoreError> {
     if reality_enabled(tls) {
-        return accept_reality(stream, tls.as_ref().unwrap()).await;
+        return Ok((accept_reality(stream, tls.as_ref().unwrap()).await?, None));
     }
     match tls {
         Some(tls) if tls.enabled => {
@@ -1266,12 +1279,9 @@ pub async fn accept_tls_optional(
                 .handshake_timeout
                 .as_deref()
                 .and_then(option::parse_duration);
-            let (stream, _alpn) =
-                transport::ech_server::tls_accept_options(stream, tls, default_alpn, timeout)
-                    .await?;
-            Ok(stream)
+            transport::ech_server::tls_accept_options(stream, tls, default_alpn, timeout).await
         }
-        _ => Ok(stream),
+        _ => Ok((stream, None)),
     }
 }
 
@@ -1504,6 +1514,7 @@ pub async fn accept_transport_handler(
     stream: BoxStream,
     transport: &Option<option::Transport>,
     handler: transport::stream::H2StreamHandler,
+    negotiated_alpn: Option<&str>,
 ) -> Result<(), CoreError> {
     match transport {
         Some(option::Transport::Grpc { service_name, .. }) => {
@@ -1513,7 +1524,7 @@ pub async fn accept_transport_handler(
             host, path, method, ..
         }) => transport::stream::http_serve(stream, host, path, method, handler).await,
         Some(option::Transport::XHttp(options)) => {
-            transport::xhttp::xhttp_serve(stream, options, handler).await
+            transport::xhttp::xhttp_serve(stream, options, handler, negotiated_alpn).await
         }
         _ => {
             let stream = accept_transport(stream, transport).await?;

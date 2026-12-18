@@ -1177,7 +1177,7 @@ pub async fn dial_tls13(
     server: &str,
     roots_der: &[Vec<u8>],
     client_cert: Option<&(Vec<Vec<u8>>, Vec<u8>)>,
-) -> Result<BoxStream, CoreError> {
+) -> Result<(BoxStream, Option<String>), CoreError> {
     let fingerprint = tls
         .utls
         .as_ref()
@@ -1369,6 +1369,7 @@ pub async fn dial_tls13(
     let spki_pins = decode_pins(&tls.certificate_public_key_sha256)?;
     let pinning = !cert_pins.is_empty() || !spki_pins.is_empty();
     let mut certs: Vec<Vec<u8>> = Vec::new();
+    let mut negotiated_alpn: Option<String> = None;
     let mut cert_request: Option<Vec<u16>> = None;
     let mut pending: Vec<u8> = Vec::new();
     let mut seq: u64 = 0;
@@ -1409,7 +1410,25 @@ pub async fn dial_tls13(
             let msg_type = message[0];
             let body = &message[4..];
             match msg_type {
-                8 => {} // EncryptedExtensions
+                8 => {
+                    // EncryptedExtensions: extensions vec16;
+                    // ALPN (16) carries the negotiated protocol
+                    // as a one-entry ProtocolNameList.
+                    let mut r = Reader::new(body);
+                    let extensions = r.vec16()?.to_vec();
+                    let mut er = Reader::new(&extensions);
+                    while er.pos < extensions.len() {
+                        let ext_type = er.u16()?;
+                        let data = er.vec16()?.to_vec();
+                        if ext_type == 16 {
+                            let mut sr = Reader::new(&data);
+                            let list = sr.vec16()?.to_vec();
+                            let mut lr = Reader::new(&list);
+                            negotiated_alpn =
+                                Some(String::from_utf8_lossy(lr.vec8()?).into_owned());
+                        }
+                    }
+                }
                 13 => {
                     // CertificateRequest: context vec8, extensions vec16
                     let mut r = Reader::new(body);
@@ -1565,12 +1584,15 @@ pub async fn dial_tls13(
     let app_client_iv = suite.expand_label(&client_app, "iv", &[], 12);
     let app_server_key = suite.expand_label(&server_app, "key", &[], suite.key_len());
     let app_server_iv = suite.expand_label(&server_app, "iv", &[], 12);
-    Ok(app_bridge(
-        stream,
-        suite,
-        (app_client_key, app_client_iv),
-        (app_server_key, app_server_iv),
-        pending,
+    Ok((
+        app_bridge(
+            stream,
+            suite,
+            (app_client_key, app_client_iv),
+            (app_server_key, app_server_iv),
+            pending,
+        ),
+        negotiated_alpn,
     ))
 }
 

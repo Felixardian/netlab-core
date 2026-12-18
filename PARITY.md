@@ -25,8 +25,9 @@ explicit-error (named unimplemented) / missing (absent).
 Conditional/runtime items still explicit-error (field script
 counts them implemented because the fields parse):
 ACME/certificate providers, snell v6 shaped,
-xhttp h2/h3 data plane (xmux/download_settings implemented on
-HTTP/1.1; quic_congestion/quic_up parse+validate, h3 ALPN
+xhttp h3 data plane (h2 client+server implemented with
+decideHTTPVersion selection; xmux/download_settings on both
+h1/h2; quic_congestion/quic_up parse+validate, h3 ALPN
 errors explicitly), server ECH over QUIC + retry_configs
 (TCP inbound server ECH implemented), bbr_profile
 conservative/aggressive, multiplex brutal,

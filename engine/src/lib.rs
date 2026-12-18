@@ -2233,26 +2233,20 @@ impl Engine {
             Some(option::Transport::XHttp(options))
                 if !matches!(options.mode.as_str(), "stream-one") =>
             {
-                // client.go decideHTTPVersion: ALPN exactly
-                // ["h3"] selects XHTTP/3 (QUIC, quic_congestion/
-                // quic_up apply there); our xhttp is HTTP/1.1, so
-                // error explicitly instead of speaking HTTP/1.1
-                // over a h3-negotiated connection.
-                let h3_only = |tls: Option<&option::TlsOptions>| {
-                    tls.is_some_and(|t| t.enabled && t.alpn.len() == 1 && t.alpn[0] == "h3")
-                };
-                if h3_only(tls) {
-                    return Err(msg(
-                        "xhttp: h3 (QUIC) transport unimplemented; quic_congestion/quic_up parsed and validated but need the h3 data plane",
-                    ));
-                }
+                // client.go decideHTTPVersion per leg (upload
+                // TLS here, download_settings TLS below): ALPN
+                // exactly ["h3"] selects XHTTP/3 and errors
+                // explicitly until the h3 data plane lands.
+                transport::xhttp::decide_http_version(tls)?;
                 let reality = tls
                     .and_then(|t| t.reality.as_ref())
                     .is_some_and(|r| r.enabled);
                 // One redial closure per leg (upload, and the
                 // download_settings endpoint when enabled):
-                // connect_server + tls_wrap with HTTP/1.1 ALPN
-                // default, like wrap_tls_transport. A non-empty
+                // connect_server + tls_wrap_alpn, decided
+                // version + negotiated ALPN resolved to the
+                // effective version per connection, like
+                // wrap_tls_transport. A non-empty
                 // download dialer replaces the upload dialer
                 // wholesale (xhttp.go newDownloadEndpoint
                 // reflect-IsZero check); download TLS is its
@@ -2287,17 +2281,32 @@ impl Engine {
                                             depth,
                                         )
                                         .await?;
+                                    let decided =
+                                        transport::xhttp::decide_http_version(leg_tls.as_ref())?;
                                     let mut leg_tls = leg_tls;
                                     if let Some(t) = leg_tls.as_mut() {
-                                        if t.enabled && t.alpn.is_empty() {
-                                            t.alpn = vec!["http/1.1".to_string()];
+                                        if let Some(alpn) =
+                                            transport::xhttp::default_alpn(t, decided)
+                                        {
+                                            t.alpn = alpn;
                                         }
                                     }
                                     match leg_tls.as_ref().filter(|t| t.enabled) {
                                         Some(t) => {
-                                            transport::tls::tls_wrap(stream, t, &leg_server).await
+                                            let (stream, negotiated) =
+                                                transport::tls::tls_wrap_alpn(
+                                                    stream,
+                                                    t,
+                                                    &leg_server,
+                                                )
+                                                .await?;
+                                            let version = transport::xhttp::effective_version(
+                                                decided,
+                                                negotiated.as_deref(),
+                                            )?;
+                                            Ok((stream, version))
                                         }
-                                        None => Ok(stream),
+                                        None => Ok((stream, decided)),
                                     }
                                 })
                                 .await
@@ -2321,11 +2330,8 @@ impl Engine {
                     .filter(|d| d.enabled != Some(false))
                 {
                     Some(download) => {
-                        if h3_only(download.tls.as_ref()) {
-                            return Err(msg(
-                                "xhttp: download_settings h3 (QUIC) transport unimplemented",
-                            ));
-                        }
+                        transport::xhttp::decide_http_version(download.tls.as_ref())
+                            .map_err(|e| msg(format!("xhttp download_settings: {e}")))?;
                         let dialer_empty = download.detour.is_none()
                             && download.domain_resolver.is_none()
                             && download.dialer.is_empty();

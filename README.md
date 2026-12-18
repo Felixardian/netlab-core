@@ -264,7 +264,7 @@ SBR integration step. "Type coverage complete" is not
   2026-12-17: not for now, explicit error).
 - Platform inbounds: cloudflared, tailcat, ebpf.
 - Corners: snell v6 shaped profile, multiplex brutal,
-  xhttp h2/h3 data plane, server ECH over QUIC/retry_configs,
+  xhttp h3 data plane, server ECH over QUIC/retry_configs,
   OpenConnect DTLS,
   IKEv2 cert/EAP/rekey, OpenVPN
   renegotiation, api endpoint-status subscribes with a
