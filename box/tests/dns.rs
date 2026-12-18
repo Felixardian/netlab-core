@@ -515,3 +515,92 @@ async fn dns_singleflight_and_negative_cache() {
     assert!(error.contains("negative cache"), "{error}");
     assert_eq!(dead_count.load(Ordering::SeqCst), 1);
 }
+
+/// Provider node domains can answer A with a bare CNAME and no
+/// address records (AliDNS DoH); resolve_domain must chase the
+/// chain through the same default_domain_resolver server
+/// instead of failing the dial with "no addresses".
+#[tokio::test]
+async fn dns_resolve_domain_chases_bare_cname() {
+    // TCP upstream: sandbox forbids UDP sendto.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                loop {
+                    let mut len = [0u8; 2];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        break;
+                    }
+                    let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+                    if stream.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    let query = Message::decode(&buf).unwrap();
+                    let name = query.questions[0].name.clone();
+                    let mut resp = query.response_to(0);
+                    match name.as_str() {
+                        "node.test" => {
+                            resp.answers
+                                .push(Record::cname("node.test", 300, "target.test"))
+                        }
+                        "loop-a.test" => {
+                            resp.answers
+                                .push(Record::cname("loop-a.test", 300, "loop-b.test"))
+                        }
+                        "loop-b.test" => {
+                            resp.answers
+                                .push(Record::cname("loop-b.test", 300, "loop-a.test"))
+                        }
+                        "target.test" if query.questions[0].qtype == TYPE_A => {
+                            resp.answers.push(Record::a(
+                                "target.test",
+                                300,
+                                Ipv4Addr::new(127, 0, 0, 1),
+                            ));
+                        }
+                        _ => {}
+                    }
+                    let payload = resp.encode();
+                    if stream
+                        .write_all(&(payload.len() as u16).to_be_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if stream.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let json = format!(
+        r#"{{"dns":{{"servers":[{{"type":"tcp","tag":"ali","server":"127.0.0.1","server_port":{}}},
+                               {{"type":"fakeip","tag":"remote","inet4_range":"198.18.0.0/15"}}],
+                    "rules":[{{"query_type":["A","AAAA"],"server":"remote"}}],
+                    "strategy":"ipv4_only"}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"direct","default_domain_resolver":"ali"}}}}"#,
+        addr.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    // Same call shape connect_server makes for a node server
+    // domain: default resolver tag + skip_fakeip.
+    let ips = engine
+        .resolve_domain("node.test", Some("ali"), None, "mixed_in", true)
+        .await
+        .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+    let error = engine
+        .resolve_domain("loop-a.test", Some("ali"), None, "mixed_in", true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("CNAME loop"), "{error}");
+}

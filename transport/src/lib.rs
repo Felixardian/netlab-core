@@ -13,6 +13,7 @@ pub mod hpke;
 pub mod mux;
 pub mod quic;
 pub mod realm;
+pub mod record_io;
 pub mod sip003;
 pub mod stack;
 pub mod stream;

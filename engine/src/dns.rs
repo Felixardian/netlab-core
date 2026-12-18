@@ -111,6 +111,29 @@ impl Record {
             rdata: ip.octets().to_vec(),
         }
     }
+    pub fn cname(name: &str, ttl: u32, target: &str) -> Self {
+        let mut rdata = Vec::new();
+        encode_name(&mut rdata, target);
+        Self {
+            name: name.into(),
+            rtype: TYPE_CNAME,
+            class: 1,
+            ttl,
+            rdata,
+        }
+    }
+    /// CNAME target, when this record is a CNAME. Decode
+    /// normalizes compressed targets to plain labels, so the
+    /// rdata is a self-contained name.
+    pub fn cname_target(&self) -> Option<String> {
+        if self.rtype != TYPE_CNAME {
+            return None;
+        }
+        decode_name(&self.rdata, 0)
+            .ok()
+            .map(|(target, _)| target)
+            .filter(|target| !target.is_empty())
+    }
 }
 
 /// EDNS OPT subset (RFC 6891): udp size, version, flags
@@ -1681,6 +1704,21 @@ impl Engine {
             };
             match self.https_round_trip(&mut tls, &request, ctx).await {
                 Ok((message, reusable)) => {
+                    // A pooled connection with a leftover response
+                    // would otherwise answer this query with
+                    // another name's (often empty) result.
+                    let question_matches = message.questions.first().is_some_and(|q| {
+                        q.qtype == query.questions[0].qtype
+                            && q.name
+                                .trim_end_matches('.')
+                                .eq_ignore_ascii_case(query.questions[0].name.trim_end_matches('.'))
+                    });
+                    if !question_matches {
+                        if from_pool && attempt == 0 {
+                            continue;
+                        }
+                        return Err(msg("dns: https response question does not match query"));
+                    }
                     if reusable {
                         let mut pool = self.dns_state.doh_pool.lock().unwrap();
                         let idle = pool.entry(pool_key).or_default();
@@ -2287,9 +2325,40 @@ impl Engine {
         inbound: &str,
         skip_fakeip: bool,
     ) -> Result<Vec<IpAddr>, CoreError> {
+        Box::pin(self.resolve_domain_inner(
+            domain,
+            server,
+            strategy,
+            inbound,
+            skip_fakeip,
+            &mut Vec::new(),
+        ))
+        .await
+    }
+
+    async fn resolve_domain_inner(
+        self: &Arc<Self>,
+        domain: &str,
+        server: Option<&str>,
+        strategy: Option<&str>,
+        inbound: &str,
+        skip_fakeip: bool,
+        cname_chain: &mut Vec<String>,
+    ) -> Result<Vec<IpAddr>, CoreError> {
         if let Ok(ip) = domain.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
+        let domain = domain.trim_end_matches('.');
+        if cname_chain
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(domain))
+        {
+            return Err(msg(format!(
+                "dns: no addresses for {domain}: CNAME loop ({})",
+                cname_chain.join(" -> ")
+            )));
+        }
+        cname_chain.push(domain.to_ascii_lowercase());
         let strategy = strategy
             .or(self.options.dns.strategy.as_deref())
             .unwrap_or("");
@@ -2383,9 +2452,14 @@ impl Engine {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
         let mut last_err: Option<CoreError> = None;
+        let mut cname_target: Option<String> = None;
+        let mut empty_rcode: Option<u16> = None;
         for (qtype, result, used) in results {
             match result {
                 Ok(resp) => {
+                    if resp.rcode() != 0 {
+                        empty_rcode = Some(resp.rcode());
+                    }
                     for rr in &resp.answers {
                         if let Some(ip) = rr.ip() {
                             if skip_fakeip && self.is_fakeip_ip(ip) {
@@ -2395,6 +2469,14 @@ impl Engine {
                                 IpAddr::V4(_) => v4.push(ip),
                                 IpAddr::V6(_) => v6.push(ip),
                             }
+                        } else if cname_target.is_none() {
+                            // Some recursive resolvers (observed
+                            // with AliDNS DoH on provider node
+                            // domains) answer A/AAAA with a bare
+                            // CNAME and no address records; the
+                            // chain must be chased explicitly or
+                            // the dial fails "no addresses".
+                            cname_target = rr.cname_target();
                         }
                     }
                 }
@@ -2416,9 +2498,37 @@ impl Engine {
             _ => [v4, v6].concat(),
         };
         if ordered.is_empty() {
-            return Err(match last_err {
-                Some(e) => msg(format!("dns: no addresses for {domain}: {e}")),
-                None => msg(format!("dns: no addresses for {domain}")),
+            if let Some(target) = cname_target {
+                if cname_chain.len() >= 8 {
+                    return Err(msg(format!(
+                        "dns: no addresses for {domain}: CNAME chain too long ({})",
+                        cname_chain.join(" -> ")
+                    )));
+                }
+                return Box::pin(self.resolve_domain_inner(
+                    &target,
+                    server,
+                    Some(strategy),
+                    inbound,
+                    skip_fakeip,
+                    cname_chain,
+                ))
+                .await
+                .map_err(|e| {
+                    msg(format!(
+                        "dns: no addresses for {domain} (CNAME {target}): {e}"
+                    ))
+                });
+            }
+            return Err(match (last_err, empty_rcode) {
+                (Some(e), _) => msg(format!("dns: no addresses for {domain}: {e}")),
+                (None, Some(rcode)) => {
+                    msg(format!("dns: no addresses for {domain}: rcode {rcode}"))
+                }
+                (None, None) => msg(format!(
+                    "dns: no addresses for {domain}: empty answer via {}",
+                    server.unwrap_or("<dns rules/final>")
+                )),
             });
         }
         Ok(ordered)

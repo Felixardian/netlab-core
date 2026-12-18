@@ -21,9 +21,15 @@
 //! keys never leave the library, and there is no session_id or
 //! transcript hook. Forking/patching BoringSSL would be required,
 //! which Phase0 explicitly does not do; REALITY stays on the
-//! hand-written tls13.rs path. Vision likewise stays there: the
-//! direct splice needs raw record handover mid-stream, which a
-//! BoringSSL stream cannot provide.
+//! hand-written tls13.rs path. Concord reaches the same split:
+//! its boring_backend is record-aligned IO + keylog capture
+//! under BoringSSL for non-REALITY uTLS, while REALITY runs
+//! its own handshake. We adopt that principle with our own
+//! record_io implementation: the boring path now runs over
+//! record-aligned IO with ClientHello capture (the injection
+//! seam) and keylog secret retention, which is the
+//! prerequisite for a Vision record-layer handoff; Vision
+//! itself stays on tls13.rs until that handoff lands.
 //!
 //! Deviations vs the hand-written chrome/edge shape (explicit):
 //! - No ALPS (application_settings, 17513): BoringSSL has
@@ -47,6 +53,69 @@ use boring::ssl::{
 use common::{msg, BoxStream, CoreError};
 use option::TlsOptions;
 use std::io::{Read as _, Write};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use crate::record_io::{capture_hook, HelloCapture, RecordIo};
+
+/// Application traffic secrets BoringSSL logged for one
+/// connection (keylog callback). Retained with the stream so
+/// a future record-layer handoff (Vision direct splice over
+/// the boring path) can take over between records; never
+/// logged.
+#[derive(Default)]
+pub struct BoringSecrets {
+    pub client_app: Option<Vec<u8>>,
+    pub server_app: Option<Vec<u8>>,
+}
+
+pub type SecretSlot = Arc<Mutex<BoringSecrets>>;
+
+/// Stream returned by the boring path: the TLS stream plus
+/// the captured ClientHello record and logged secrets.
+struct BoringStream {
+    inner: BoxStream,
+    _hello: HelloCapture,
+    _secrets: SecretSlot,
+}
+
+impl AsyncRead for BoringStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for BoringStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
 
 /// Chrome TLS<=1.2 cipher list, in the hand-written chrome_shape
 /// order (tls13.rs). TLS 1.3 suites are fixed by BoringSSL
@@ -110,7 +179,11 @@ impl CertificateCompressor for BrotliCertDecompressor {
     }
 }
 
-fn build_connector(tls: &TlsOptions, edge: bool) -> Result<SslConnector, CoreError> {
+fn build_connector(
+    tls: &TlsOptions,
+    edge: bool,
+    secrets: SecretSlot,
+) -> Result<SslConnector, CoreError> {
     let mut builder = SslConnector::builder(SslMethod::tls())
         .map_err(|e| msg(format!("boring utls: connector: {e}")))?;
     let apply = |what: &str, result: Result<(), boring::error::ErrorStack>| {
@@ -160,6 +233,25 @@ fn build_connector(tls: &TlsOptions, edge: bool) -> Result<SslConnector, CoreErr
     if tls.insecure {
         builder.set_verify(SslVerifyMode::NONE);
     }
+    // Keylog capture (Concord boring_backend principle):
+    // retain application traffic secrets for a record-layer
+    // handoff; lines are parsed, never logged.
+    builder.set_keylog_callback(move |_ssl, line| {
+        let mut parts = line.split_whitespace();
+        let (Some(label), Some(_random), Some(secret)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return;
+        };
+        let Some(secret) = hex_decode(secret) else {
+            return;
+        };
+        let mut slot = secrets.lock().unwrap();
+        match label {
+            "CLIENT_TRAFFIC_SECRET_0" => slot.client_app = Some(secret),
+            "SERVER_TRAFFIC_SECRET_0" => slot.server_app = Some(secret),
+            _ => {}
+        }
+    });
     // Otherwise SslConnector::builder defaults stand: PEER
     // verification against the default verify paths.
     Ok(builder.build())
@@ -178,7 +270,8 @@ pub async fn dial_boring(
         .as_ref()
         .map(|u| u.fingerprint.as_str())
         .unwrap_or_default();
-    let connector = build_connector(tls, fingerprint == "edge")?;
+    let secrets: SecretSlot = Arc::new(Mutex::new(BoringSecrets::default()));
+    let connector = build_connector(tls, fingerprint == "edge", secrets.clone())?;
     let mut config = connector
         .configure()
         .map_err(|e| msg(format!("boring utls: configure: {e}")))?;
@@ -198,10 +291,20 @@ pub async fn dial_boring(
         // shape; edge drops it there and here.
         config.set_enable_ech_grease(true);
     }
+    // Record-aligned IO under BoringSSL (see record_io):
+    // reads never cross a record boundary, and the exact
+    // ClientHello BoringSSL emitted is captured through the
+    // injection hook.
+    let hello: HelloCapture = Arc::new(Mutex::new(None));
+    let stream = RecordIo::new(stream).with_hello_hook(capture_hook(hello.clone()));
     let tls_stream = tokio_boring::connect(config, name, stream)
         .await
         .map_err(|e| msg(format!("boring utls handshake: {e}")))?;
-    Ok(Box::pin(tls_stream))
+    Ok(Box::pin(BoringStream {
+        inner: Box::pin(tls_stream),
+        _hello: hello,
+        _secrets: secrets,
+    }))
 }
 
 #[cfg(test)]
@@ -214,14 +317,14 @@ mod tests {
         // linked BoringSSL: a typo'd name fails here, not on a
         // user's first dial.
         let tls = TlsOptions::default();
-        build_connector(&tls, false).expect("chrome connector");
-        build_connector(&tls, true).expect("edge connector");
+        build_connector(&tls, false, SecretSlot::default()).expect("chrome connector");
+        build_connector(&tls, true, SecretSlot::default()).expect("edge connector");
         let tls = TlsOptions {
             insecure: true,
             alpn: vec!["h2".into()],
             min_version: "1.3".into(),
             ..Default::default()
         };
-        build_connector(&tls, false).expect("insecure tls1.3 connector");
+        build_connector(&tls, false, SecretSlot::default()).expect("insecure tls1.3 connector");
     }
 }
