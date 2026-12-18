@@ -1951,7 +1951,7 @@ impl Engine {
             if method != "GET" {
                 builder = builder.header("content-type", "application/dns-message");
             }
-            for (k, v) in headers {
+            for (k, v) in transport::stream::sanitize_h2_headers(headers) {
                 builder = builder.header(k.as_str(), v.as_str());
             }
             let request = builder

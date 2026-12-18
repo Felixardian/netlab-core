@@ -726,6 +726,42 @@ pub async fn grpc_wrap(
     Ok(h2_bridge_grpc(send_stream, response))
 }
 
+/// Headers legal on an HTTP/2 request. Subscription http
+/// transports routinely carry HTTP/1.1 connection-specific
+/// headers (classic Clash http-opts: `Connection: keep-alive`);
+/// Go's http2 transport strips them silently, while the h2
+/// crate rejects the whole request as "malformed headers".
+/// Drop connection-specific fields (RFC 9113 §8.2.2), `Host`
+/// (carried by :authority) and `TE` values other than
+/// `trailers`, matching Go. Invalid names/values are dropped
+/// for the same reason: one junk header must not kill the node.
+pub fn sanitize_h2_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, v)| {
+            let name = k.trim().to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "host"
+                    | "content-length"
+            ) {
+                return false;
+            }
+            if name == "te" && !v.trim().eq_ignore_ascii_case("trailers") {
+                return false;
+            }
+            http::HeaderName::from_bytes(k.trim().as_bytes()).is_ok()
+                && http::HeaderValue::from_str(v).is_ok()
+        })
+        .map(|(k, v)| (k.trim().to_string(), v.clone()))
+        .collect()
+}
+
 /// transport/v2rayhttp client: HTTP/2 request, method default PUT.
 #[allow(clippy::too_many_arguments)]
 pub async fn http_wrap(
@@ -755,7 +791,7 @@ pub async fn http_wrap(
     let mut builder = http::Request::builder()
         .method(method)
         .uri(format!("https://{host}{path}"));
-    for (k, v) in headers {
+    for (k, v) in sanitize_h2_headers(headers) {
         builder = builder.header(k.as_str(), v.as_str());
     }
     let request = builder
@@ -1087,7 +1123,30 @@ pub async fn wrap_tls_transport(
 
 #[cfg(test)]
 mod upgrade_request_tests {
-    use super::{try_parse_frame, upgrade_request, ws_bridge, MAX_WS_FRAME};
+    use super::{sanitize_h2_headers, try_parse_frame, upgrade_request, ws_bridge, MAX_WS_FRAME};
+
+    #[test]
+    fn h2_headers_drop_connection_specific() {
+        // Classic Clash http-opts shape that made h2 reject the
+        // request as "malformed headers" on real nodes.
+        let headers = vec![
+            ("Connection".to_string(), "keep-alive".to_string()),
+            ("Keep-Alive".to_string(), "timeout=5".to_string()),
+            ("Proxy-Connection".to_string(), "keep-alive".to_string()),
+            ("Transfer-Encoding".to_string(), "chunked".to_string()),
+            ("Upgrade".to_string(), "h2c".to_string()),
+            ("Host".to_string(), "cdn.example.com".to_string()),
+            ("TE".to_string(), "gzip".to_string()),
+            ("User-Agent".to_string(), "test".to_string()),
+            ("Bad Name".to_string(), "x".to_string()),
+        ];
+        assert_eq!(
+            sanitize_h2_headers(&headers),
+            vec![("User-Agent".to_string(), "test".to_string())]
+        );
+        let trailers = vec![("te".to_string(), "trailers".to_string())];
+        assert_eq!(sanitize_h2_headers(&trailers), trailers);
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]

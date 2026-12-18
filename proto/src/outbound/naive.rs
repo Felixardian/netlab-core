@@ -38,7 +38,7 @@ use common::{msg, BoxStream, CoreError, Target, UdpAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use transport::stream::{base64_encode, random_bytes};
+use transport::stream::{base64_encode, random_bytes, sanitize_h2_headers};
 
 #[derive(Clone)]
 pub struct NaiveParams {
@@ -167,7 +167,7 @@ fn connect_headers(
         let auth = base64_encode(format!("{}:{}", params.username, params.password).as_bytes());
         request = request.header("proxy-authorization", format!("Basic {auth}"));
     }
-    for (name, value) in &params.extra_headers {
+    for (name, value) in &sanitize_h2_headers(&params.extra_headers) {
         request = request.header(name.as_str(), value.as_str());
     }
     request
