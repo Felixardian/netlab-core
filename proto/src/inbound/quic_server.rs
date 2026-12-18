@@ -61,6 +61,15 @@ fn server_transport(quic: &option::QuicOptions, congestion: &str) -> quinn::Tran
         "new_reno" => {
             t.congestion_controller_factory(Arc::new(quinn::congestion::NewRenoConfig::default()));
         }
+        // xhttp h3 force-brutal (h3.go applyH3CongestionControl
+        // on the server connection too): "brutal:<bytes/s>".
+        _ if congestion.starts_with("brutal:") => {
+            if let Ok(bytes_per_sec) = congestion["brutal:".len()..].parse::<u64>() {
+                t.congestion_controller_factory(Arc::new(transport::brutal::BrutalConfig {
+                    bps: bytes_per_sec.saturating_mul(8),
+                }));
+            }
+        }
         _ => {}
     }
     t
@@ -1829,6 +1838,30 @@ pub async fn serve_v2ray_quic(endpoint: quinn::Endpoint, handler: QuicStreamHand
                     handler(quic_stream(send, recv), source).await;
                 });
             }
+        });
+    }
+}
+
+/// XHTTP over HTTP/3 inbound (transport/v2rayxhttp h3.go
+/// serveH3): accept QUIC connections, each request stream is
+/// one xhttp request handed to `handler` as a proxy stream.
+pub async fn serve_xhttp_h3(
+    endpoint: quinn::Endpoint,
+    options: option::XHttpOptions,
+    handler: QuicStreamHandler,
+) {
+    let options = Arc::new(options);
+    while let Some(incoming) = endpoint.accept().await {
+        let options = options.clone();
+        let handler = handler.clone();
+        tokio::spawn(async move {
+            let source = incoming.remote_address();
+            let Ok(conn) = incoming.await else { return };
+            let handler: transport::stream::H2StreamHandler = Arc::new(move |stream| {
+                let handler = handler.clone();
+                Box::pin(async move { handler(stream, source).await })
+            });
+            let _ = transport::xhttp::xhttp_serve_h3(conn, &options, handler).await;
         });
     }
 }

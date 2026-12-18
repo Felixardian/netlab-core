@@ -25,10 +25,7 @@ explicit-error (named unimplemented) / missing (absent).
 Conditional/runtime items still explicit-error (field script
 counts them implemented because the fields parse):
 ACME/certificate providers, snell v6 shaped,
-xhttp h3 data plane (h2 client+server implemented with
-decideHTTPVersion selection; xmux/download_settings on both
-h1/h2; quic_congestion/quic_up parse+validate, h3 ALPN
-errors explicitly), server ECH over QUIC + retry_configs
+server ECH over QUIC + retry_configs
 (TCP inbound server ECH implemented), bbr_profile
 conservative/aggressive, multiplex brutal,
 set_system_proxy, bridge L3 backend, provider endpoints.
@@ -48,7 +45,12 @@ REALITY server, tor via embedded Arti with CI tor-bootstrap
 verified (dispatch run), ss legacy stream ciphers + plugin,
 mux UDP-over-mux, hy2 realm client+server
 (STUN/control/punch/port-mapping), UoT magic-destination
-server for all inbounds.
+server for all inbounds, xhttp h1/h2/h3 client+server
+(decideHTTPVersion; ALPN ["h3"] = QUIC dial + UDP-only
+inbound; quic_congestion bbr/reno/force-brutal applied;
+xmux/download_settings on all versions; reno maps to
+NewReno vs quic-go default, server keep-alive shared
+default — named deviations).
 
 ## dialer
 

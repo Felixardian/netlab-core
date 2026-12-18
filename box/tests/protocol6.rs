@@ -2092,6 +2092,59 @@ async fn xhttp_h2_modes_echo() {
     drop(server_engine);
 }
 
+/// xhttp over HTTP/3, JSON config closed loop: our vless
+/// inbound (TLS ALPN ["h3"] -> UDP-only h3 server) against
+/// our vless outbound (ALPN ["h3"] -> QUIC dial) for every
+/// mode, plus force-brutal congestion. Self-consistency only
+/// (both ends ours), not Xray interop. Real UDP: CI-gated
+/// like other UDP tests.
+#[allow(deprecated)]
+#[tokio::test]
+#[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
+async fn xhttp_h3_modes_echo() {
+    assert_eq!(std::env::var("SINGBOX_RUST_UDP_TESTS").unwrap(), "1");
+    let echo = echo_server().await;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem().replace('\n', "\\n");
+    let key_pem = cert.key_pair.serialize_pem().replace('\n', "\\n");
+    for (mode, extra) in [
+        ("stream-one", ""),
+        ("stream-up", ""),
+        ("packet-up", ""),
+        ("auto", ""),
+        (
+            "packet-up",
+            r#","quic_congestion":"force-brutal","quic_up":1048576"#,
+        ),
+        ("stream-up", r#","quic_congestion":"reno""#),
+    ] {
+        let server_config = format!(
+            r#"{{"inbounds":[{{"type":"vless","tag":"in","listen":"127.0.0.1","listen_port":0,
+                "users":[{{"name":"u","uuid":"{UUID}"}}],
+                "tls":{{"enabled":true,"server_name":"localhost","alpn":["h3"],
+                        "certificate":["{cert_pem}"],"key":["{key_pem}"]}},
+                "transport":{{"type":"xhttp","host":["example.com"],"path":"/xh","mode":"{mode}"}}}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"final":"direct"}}}}"#
+        );
+        let server_engine = Engine::new(option::parse(&server_config).unwrap());
+        let server = server_engine.start_inbounds().await.unwrap()["in"].port();
+        let mixed = run_config(format!(
+            r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server},"uuid":"{UUID}",
+                "tls":{{"enabled":true,"server_name":"localhost","insecure":true,"alpn":["h3"]}},
+                "transport":{{"type":"xhttp","host":["example.com"],"path":"/xh","mode":"{mode}",
+                    "uplink_chunk_size":8192,"sc_min_posts_interval_ms":1{extra}}}}}"#
+        ))
+        .await;
+        let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            socks5_echo(mixed, echo, &payload).await,
+            payload,
+            "xhttp h3 {mode} extra={extra}"
+        );
+        drop(server_engine);
+    }
+}
+
 /// QUIC transport needs real UDP: CI-gated like other UDP tests.
 #[allow(deprecated)]
 #[tokio::test]

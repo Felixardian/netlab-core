@@ -2230,13 +2230,11 @@ impl Engine {
                 };
                 transport::stream::quic_transport_dial(addr, tls, server, packet).await
             }
-            Some(option::Transport::XHttp(options))
-                if !matches!(options.mode.as_str(), "stream-one") =>
-            {
+            Some(option::Transport::XHttp(options)) => {
                 // client.go decideHTTPVersion per leg (upload
                 // TLS here, download_settings TLS below): ALPN
-                // exactly ["h3"] selects XHTTP/3 and errors
-                // explicitly until the h3 data plane lands.
+                // exactly ["h3"] selects XHTTP/3 (QUIC dial in
+                // make_dial), stream-one included.
                 transport::xhttp::decide_http_version(tls)?;
                 let reality = tls
                     .and_then(|t| t.reality.as_ref())
@@ -2258,7 +2256,8 @@ impl Engine {
                      leg_detour: Option<String>,
                      leg_resolver: Option<option::DomainResolver>,
                      leg_tls: Option<option::TlsOptions>,
-                     leg_dialer: common::DialerOptions| {
+                     leg_dialer: common::DialerOptions,
+                     leg_options: option::XHttpOptions| {
                         let engine = self.clone();
                         let target_owned = target.clone();
                         move || {
@@ -2268,9 +2267,81 @@ impl Engine {
                             let leg_resolver = leg_resolver.clone();
                             let leg_tls = leg_tls.clone();
                             let leg_dialer = leg_dialer.clone();
+                            let leg_options = leg_options.clone();
                             let target_owned = target_owned.clone();
                             async move {
                                 common::with_dialer_options(leg_dialer, async move {
+                                    let decided =
+                                        transport::xhttp::decide_http_version(leg_tls.as_ref())?;
+                                    if decided == transport::xhttp::XHttpVersion::H3 {
+                                        // h3.go buildH3Transport Dial:
+                                        // UDP to the server address
+                                        // (detour packet conn when
+                                        // set), QUIC + HTTP/3.
+                                        let tls = leg_tls
+                                            .as_ref()
+                                            .filter(|t| t.enabled)
+                                            .ok_or_else(|| msg("xhttp h3: TLS required"))?;
+                                        let resolver = leg_resolver.as_ref().or(engine
+                                            .options
+                                            .route
+                                            .default_domain_resolver
+                                            .as_ref());
+                                        let ips = engine
+                                            .resolve_domain(
+                                                &leg_server,
+                                                resolver.and_then(|r| r.server_tag()),
+                                                resolver.and_then(|r| r.strategy.as_deref()),
+                                                &target_owned.inbound,
+                                                true,
+                                            )
+                                            .await?;
+                                        let mut last_err = msg("xhttp h3: server did not resolve");
+                                        for ip in ips {
+                                            let packet = match leg_detour.as_deref() {
+                                                Some(detour) => {
+                                                    let dst = common::UdpAddr::new(
+                                                        ip.to_string(),
+                                                        leg_port,
+                                                    );
+                                                    let ctx: Arc<dyn DialContext> = engine.clone();
+                                                    match adapter::DialContext::listen_packet_leaf(
+                                                        &*ctx,
+                                                        detour,
+                                                        &dst,
+                                                        &target_owned.inbound,
+                                                        depth,
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(packet) => Some(packet),
+                                                        Err(e) => {
+                                                            last_err = e;
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                                None => None,
+                                            };
+                                            match transport::xhttp::xhttp_h3_dial(
+                                                std::net::SocketAddr::new(ip, leg_port),
+                                                tls,
+                                                &leg_server,
+                                                packet,
+                                                &leg_options,
+                                            )
+                                            .await
+                                            {
+                                                Ok(client) => {
+                                                    return Ok(transport::xhttp::XHttpDialed::H3(
+                                                        client,
+                                                    ))
+                                                }
+                                                Err(e) => last_err = e,
+                                            }
+                                        }
+                                        return Err(last_err);
+                                    }
                                     let stream = engine
                                         .connect_server(
                                             &leg_server,
@@ -2281,8 +2352,6 @@ impl Engine {
                                             depth,
                                         )
                                         .await?;
-                                    let decided =
-                                        transport::xhttp::decide_http_version(leg_tls.as_ref())?;
                                     let mut leg_tls = leg_tls;
                                     if let Some(t) = leg_tls.as_mut() {
                                         if let Some(alpn) =
@@ -2304,9 +2373,11 @@ impl Engine {
                                                 decided,
                                                 negotiated.as_deref(),
                                             )?;
-                                            Ok((stream, version))
+                                            Ok(transport::xhttp::XHttpDialed::Tcp(stream, version))
                                         }
-                                        None => Ok((stream, decided)),
+                                        None => {
+                                            Ok(transport::xhttp::XHttpDialed::Tcp(stream, decided))
+                                        }
                                     }
                                 })
                                 .await
@@ -2323,6 +2394,7 @@ impl Engine {
                     // (the scope dial_leaf installed); passing
                     // empty would now clear it.
                     common::current_dialer_options(),
+                    (**options).clone(),
                 );
                 let download_dial = match options
                     .download_settings
@@ -2358,6 +2430,7 @@ impl Engine {
                             },
                             download.tls.clone(),
                             download.dialer.clone(),
+                            download.options.clone(),
                         ))
                     }
                     None => None,

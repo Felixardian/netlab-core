@@ -1016,12 +1016,19 @@ pub async fn wrap_tls_transport(
     server: &str,
 ) -> Result<BoxStream, CoreError> {
     // xhttp HTTP version from the configured TLS
-    // (transport/v2rayxhttp/client.go decideHTTPVersion);
-    // ALPN exactly ["h3"] errors there.
+    // (transport/v2rayxhttp/client.go decideHTTPVersion).
+    // ALPN exactly ["h3"] is QUIC: it cannot layer over this
+    // TCP stream, the engine dials UDP instead (like the
+    // quic transport below).
     let xhttp_decided = match transport {
         Some(Transport::XHttp(_)) => Some(crate::xhttp::decide_http_version(tls)?),
         _ => None,
     };
+    if xhttp_decided == Some(crate::xhttp::XHttpVersion::H3) {
+        return Err(msg(
+            "xhttp h3 transport: requires UDP dial (engine path), not TCP layering",
+        ));
+    }
     // Default ALPN per transport (official NewClient calls).
     let mut tls_owned: Option<TlsOptions> = None;
     if let (Some(t), Some(tr)) = (tls, transport) {

@@ -431,6 +431,110 @@ impl Engine {
             }
             InboundKind::Vless {
                 tls,
+                transport: Some(option::Transport::XHttp(xhttp_options)),
+                ..
+            }
+            | InboundKind::Vmess {
+                tls,
+                transport: Some(option::Transport::XHttp(xhttp_options)),
+                ..
+            }
+            | InboundKind::Trojan {
+                tls,
+                transport: Some(option::Transport::XHttp(xhttp_options)),
+                ..
+            } if tls.as_ref().is_some_and(|t| t.enabled && t.alpn == ["h3"]) => {
+                // transport/v2rayxhttp server.go isH3: inbound
+                // TLS ALPN exactly ["h3"] serves HTTP/3 over
+                // UDP only (ServePacket -> h3.go serveH3), no
+                // TCP listener. Congestion from the xhttp
+                // options (applyH3CongestionControl).
+                let tls = tls.as_ref().unwrap();
+                if xhttp_options.download_settings.is_some() {
+                    return Err(msg("xhttp: download_settings is a client-only option"));
+                }
+                let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
+                    .parse()
+                    .map_err(|_| msg("xhttp h3 inbound: bad listen address"))?;
+                let congestion = match xhttp_options.quic_congestion.as_str() {
+                    "" | "bbr" => "bbr".to_string(),
+                    "reno" => "new_reno".to_string(),
+                    "force-brutal" => format!("brutal:{}", xhttp_options.quic_up),
+                    other => {
+                        return Err(msg(format!("xhttp: unknown quic_congestion: {other}")));
+                    }
+                };
+                // h3.go serveH3 QUIC config: idle 300s
+                // (ConnIdleTimeout). Keep-alive stays at the
+                // shared QUIC server default (deviation).
+                let quic = option::QuicOptions {
+                    idle_timeout: Some("300s".to_string()),
+                    ..Default::default()
+                };
+                let endpoint = quic_server::quic_endpoint(
+                    bind,
+                    tls,
+                    &["h3"],
+                    &quic,
+                    None,
+                    None,
+                    &congestion,
+                    None,
+                )
+                .await?;
+                let addr = endpoint.local_addr().ok();
+                let local = addr.unwrap_or(bind);
+                let mut synthetic = inbound.clone();
+                match &mut synthetic.kind {
+                    InboundKind::Vless {
+                        listen,
+                        tls,
+                        transport,
+                        ..
+                    }
+                    | InboundKind::Vmess {
+                        listen,
+                        tls,
+                        transport,
+                        ..
+                    }
+                    | InboundKind::Trojan {
+                        listen,
+                        tls,
+                        transport,
+                        ..
+                    } => {
+                        listen.proxy_protocol = false;
+                        *tls = None;
+                        *transport = None;
+                    }
+                    _ => unreachable!(),
+                }
+                let engine = self.clone();
+                let handler: quic_server::QuicStreamHandler = Arc::new(move |stream, source| {
+                    let engine = engine.clone();
+                    let synthetic = synthetic.clone();
+                    Box::pin(async move {
+                        if let Err(e) = engine
+                            .dispatch_conn(synthetic, stream, source, local, Vec::new())
+                            .await
+                        {
+                            engine.log(
+                                common::LogLevel::Warn,
+                                format!("xhttp h3 inbound dispatch error: {e}"),
+                            );
+                        }
+                    })
+                });
+                tokio::spawn(quic_server::serve_xhttp_h3(
+                    endpoint,
+                    (**xhttp_options).clone(),
+                    handler,
+                ));
+                Ok(addr)
+            }
+            InboundKind::Vless {
+                tls,
                 transport: Some(option::Transport::Quic),
                 ..
             }

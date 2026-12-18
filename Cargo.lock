@@ -5347,6 +5347,8 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "getrandom 0.3.4",
  "h2",
+ "h3",
+ "h3-quinn",
  "http",
  "ml-kem",
  "p256 0.13.2",

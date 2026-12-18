@@ -1,5 +1,5 @@
-//! XHTTP (splithttp) client + server transport (HTTP/1.1 and
-//! HTTP/2), SBR extension
+//! XHTTP (splithttp) client + server transport (HTTP/1.1,
+//! HTTP/2 and HTTP/3), SBR extension
 //! (Felixardian/sing-box branch SBR: `option/v2rayxhttp.go`,
 //! `transport/v2rayxhttp/`; semantics from XTLS/Xray-core
 //! splithttp). Official sing-box has no xhttp transport.
@@ -26,8 +26,10 @@
 //! exactly ["http/1.1"] -> HTTP/1.1, ALPN exactly ["h3"] ->
 //! h3, anything else (including empty ALPN, which then offers
 //! ["h2", "http/1.1"]) -> h2. The server accepts HTTP/1.1,
-//! h2 over TLS ALPN and h2c prior knowledge on one listener
-//! (server.go ServeHTTP PRI handling).
+//! h2 over TLS ALPN and h2c prior knowledge on one TCP
+//! listener (server.go ServeHTTP PRI handling); inbound TLS
+//! ALPN exactly ["h3"] is UDP-only HTTP/3 instead (server.go
+//! isH3 + ServePacket -> h3.go serveH3).
 //!
 //! xmux (transport/v2rayxhttp/mux.go): packet-up POSTs run over
 //! a pool of reusable connections (HTTP/1.1 keep-alive or h2
@@ -38,12 +40,19 @@
 //! (xhttp.go newDownloadEndpoint): the GET stream-down leg dials
 //! its own server/tls/dialer with its own nested XHTTP
 //! parameters; upload stays on the outer config.
-//! quic_congestion/quic_up are parsed and validated
-//! (config.go); they only take effect on the h3 path.
+//! quic_congestion/quic_up (config.go, h3.go
+//! applyH3CongestionControl): ""/"bbr" -> BBR, "force-brutal"
+//! -> Brutal at quic_up bytes/s, "reno" -> quic-go default
+//! there, NewReno here (named deviation). h3 QUIC config
+//! (h3.go buildH3Transport): idle timeout 300s
+//! (const.go ConnIdleTimeout), keep-alive 10s default
+//! (QuicgoH3KeepAlivePeriod) overridden by
+//! xmux.h_keep_alive_period (>0 seconds, <0 off), path MTU
+//! discovery off outside Linux/Windows/macOS. uTLS
+//! fingerprints are ignored on h3 (client.go: QUIC handshake
+//! uses the standard TLS config), as here (rustls).
 //!
-//! Deviations (explicit): h3 (ALPN exactly ["h3"]) errors
-//! explicitly instead of speaking another version, so
-//! quic_congestion/quic_up have no data-plane effect yet; when
+//! Deviations (explicit): when
 //! the peer negotiates the other of h2/http/1.1 than
 //! decideHTTPVersion picked (e.g. an h1-only server answering
 //! the default ["h2", "http/1.1"] offer with http/1.1), the
@@ -71,13 +80,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub enum XHttpVersion {
     H1,
     H2,
+    H3,
 }
 
 /// transport/v2rayxhttp/client.go decideHTTPVersion, from the
 /// configured TLS (not the negotiated result): no TLS ->
 /// HTTP/1.1; REALITY -> h2; ALPN exactly ["http/1.1"] ->
-/// HTTP/1.1; ALPN exactly ["h3"] -> h3 (explicit error here,
-/// the h3 data plane is a later batch); anything else -> h2.
+/// HTTP/1.1; ALPN exactly ["h3"] -> h3 (QUIC dial, engine
+/// path); anything else -> h2.
 pub fn decide_http_version(tls: Option<&TlsOptions>) -> Result<XHttpVersion, CoreError> {
     let Some(tls) = tls.filter(|t| t.enabled) else {
         return Ok(XHttpVersion::H1);
@@ -87,9 +97,7 @@ pub fn decide_http_version(tls: Option<&TlsOptions>) -> Result<XHttpVersion, Cor
     }
     match tls.alpn.as_slice() {
         [only] if only == "http/1.1" => Ok(XHttpVersion::H1),
-        [only] if only == "h3" => Err(msg(
-            "xhttp: h3 (QUIC) transport unimplemented; quic_congestion/quic_up parsed and validated but need the h3 data plane",
-        )),
+        [only] if only == "h3" => Ok(XHttpVersion::H3),
         _ => Ok(XHttpVersion::H2),
     }
 }
@@ -119,10 +127,206 @@ pub fn effective_version(
         None => Ok(decided),
         Some("h2") => Ok(XHttpVersion::H2),
         Some("http/1.1") => Ok(XHttpVersion::H1),
+        Some("h3") => Ok(XHttpVersion::H3),
         Some(other) => Err(msg(format!(
-            "xhttp: unexpected negotiated ALPN {other:?}; expected h2 or http/1.1"
+            "xhttp: unexpected negotiated ALPN {other:?}; expected h2, http/1.1 or h3"
         ))),
     }
+}
+
+/// One established HTTP/3 client connection (h3.go
+/// buildH3Transport): the h3 SendRequest handle plus the QUIC
+/// endpoint/connection kept alive for its lifetime. Cloning
+/// shares the connection (xmux pool entries).
+#[derive(Clone)]
+pub struct H3Client {
+    send_request: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    _endpoint: std::sync::Arc<quinn::Endpoint>,
+    _conn: quinn::Connection,
+}
+
+/// What one xhttp redial produced: a TCP stream with its
+/// effective HTTP version (h1/h2), or an HTTP/3 connection.
+pub enum XHttpDialed {
+    Tcp(BoxStream, XHttpVersion),
+    H3(H3Client),
+}
+
+/// Dial one HTTP/3 connection (h3.go buildH3Transport): QUIC
+/// over a protected UDP socket, or over the detour packet
+/// connection when given. `options` supplies
+/// quic_congestion/quic_up and xmux keep-alive.
+pub async fn xhttp_h3_dial(
+    addr: std::net::SocketAddr,
+    tls: &TlsOptions,
+    server: &str,
+    packet: Option<adapter::PacketConn>,
+    options: &XHttpOptions,
+) -> Result<H3Client, CoreError> {
+    if !tls.enabled {
+        return Err(msg("xhttp h3: TLS required"));
+    }
+    let config = crate::tls::tls_client_config(tls, server, Some(&[&rustls::version::TLS13]))?;
+    let mut client_config = quinn::ClientConfig::new(std::sync::Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(config)
+            .map_err(|e| msg(format!("xhttp h3 tls: {e}")))?,
+    ));
+    let mut transport = quinn::TransportConfig::default();
+    // const.go ConnIdleTimeout. quic-go MaxIncomingStreams -1
+    // (no peer stream limit); quinn defaults stand here.
+    transport.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(std::time::Duration::from_secs(300))
+            .map_err(|_| msg("xhttp h3 idle timeout"))?,
+    ));
+    let keep_alive = options
+        .xmux
+        .as_ref()
+        .map(|x| x.h_keep_alive_period)
+        .unwrap_or(0);
+    match keep_alive {
+        0 => {
+            transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+        }
+        secs if secs > 0 => {
+            transport.keep_alive_interval(Some(std::time::Duration::from_secs(secs as u64)));
+        }
+        _ => {}
+    }
+    // h3.go disablePathMTUDiscovery: off outside
+    // Linux/Windows/macOS (Android included).
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    transport.mtu_discovery_config(None);
+    // h3.go applyH3CongestionControl.
+    match options.quic_congestion.as_str() {
+        "" | "bbr" => {
+            transport.congestion_controller_factory(std::sync::Arc::new(
+                quinn::congestion::BbrConfig::default(),
+            ));
+        }
+        "force-brutal" => {
+            transport.congestion_controller_factory(std::sync::Arc::new(
+                crate::brutal::BrutalConfig {
+                    bps: options.quic_up.saturating_mul(8),
+                },
+            ));
+        }
+        // SBR leaves quic-go's default sender; NewReno is the
+        // closest named equivalent (deviation stated above).
+        "reno" => {
+            transport.congestion_controller_factory(std::sync::Arc::new(
+                quinn::congestion::NewRenoConfig::default(),
+            ));
+        }
+        other => return Err(msg(format!("xhttp: unknown quic_congestion: {other}"))),
+    }
+    client_config.transport_config(std::sync::Arc::new(transport));
+    let bind: std::net::SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let runtime = quinn::default_runtime().ok_or_else(|| msg("xhttp h3: no runtime"))?;
+    let socket: std::sync::Arc<dyn quinn::AsyncUdpSocket> = match packet {
+        Some(packet) => std::sync::Arc::new(crate::quic::PacketConnSocket::new(packet, bind)),
+        None => std::sync::Arc::new(crate::quic::UdpSocketWrapper(std::sync::Arc::new(
+            common::bind_udp(bind).await?,
+        ))),
+    };
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        runtime,
+    )
+    .map_err(|e| msg(format!("xhttp h3 endpoint: {e}")))?;
+    endpoint.set_default_client_config(client_config);
+    let server_name = tls
+        .server_name
+        .clone()
+        .unwrap_or_else(|| server.to_string());
+    let connecting = endpoint
+        .connect(addr, &server_name)
+        .map_err(|e| msg(format!("xhttp h3 connect: {e}")))?;
+    let conn = tokio::time::timeout(std::time::Duration::from_secs(10), connecting)
+        .await
+        .map_err(|_| msg(format!("xhttp h3 handshake timeout to {addr}")))?
+        .map_err(|e| msg(format!("xhttp h3 connect: {e}")))?;
+    let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .map_err(|e| msg(format!("xhttp h3 handshake: {e}")))?;
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    Ok(H3Client {
+        send_request,
+        _endpoint: std::sync::Arc::new(endpoint),
+        _conn: conn,
+    })
+}
+
+type H3SendHalf = h3::client::RequestStream<h3_quinn::SendStream<bytes::Bytes>, bytes::Bytes>;
+type H3RecvHalf = h3::client::RequestStream<h3_quinn::RecvStream, bytes::Bytes>;
+
+/// Send one h3 request; returns the split halves so upload
+/// and download pump concurrently (stream-one / stream-up).
+async fn h3_send_request(
+    client: &mut H3Client,
+    req: &XHttpRequest,
+    content_length: Option<usize>,
+) -> Result<(H3SendHalf, H3RecvHalf), CoreError> {
+    let request = req.to_h2(content_length)?;
+    let stream = client
+        .send_request
+        .send_request(request)
+        .await
+        .map_err(|e| msg(format!("xhttp transport: h3 send request: {e}")))?;
+    Ok(stream.split())
+}
+
+/// Pump an h3 response body into app writes (response head
+/// already read by the caller).
+async fn pump_download_h3(
+    mut recv: H3RecvHalf,
+    mut app_wr: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) {
+    use bytes::Buf;
+    while let Ok(Some(mut data)) = recv.recv_data().await {
+        let chunk = data.copy_to_bytes(data.remaining());
+        if app_wr.write_all(&chunk).await.is_err() {
+            return;
+        }
+    }
+    let _ = app_wr.shutdown().await;
+}
+
+fn spawn_upload_h3(mut app_rd: tokio::io::ReadHalf<tokio::io::DuplexStream>, mut send: H3SendHalf) {
+    tokio::spawn(async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match app_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if send
+                        .send_data(bytes::Bytes::copy_from_slice(&buf[..n]))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = send.finish().await;
+    });
+}
+
+/// Drain an h3 response we do not read (stream-up upload leg).
+fn spawn_drain_h3(mut recv: H3RecvHalf) {
+    tokio::spawn(async move {
+        if recv.recv_response().await.is_ok() {
+            while let Ok(Some(_)) = recv.recv_data().await {}
+        }
+    });
 }
 
 fn rand_range(range: (i64, i64), default: (i64, i64)) -> i64 {
@@ -783,6 +987,46 @@ pub async fn xhttp_wrap(
     Ok(Box::pin(app))
 }
 
+/// stream-one over an HTTP/3 connection: one request stream,
+/// DATA frames up + down.
+pub async fn xhttp_wrap_h3(
+    mut client: H3Client,
+    options: &XHttpOptions,
+    fallback_host: &str,
+) -> Result<BoxStream, CoreError> {
+    let host = pick_host(options, fallback_host);
+    let method = if options.uplink_http_method.is_empty() {
+        "POST"
+    } else {
+        options.uplink_http_method.as_str()
+    };
+    let req = build_request(
+        options,
+        method,
+        &host,
+        None,
+        None,
+        upload_content_type(options),
+        &download_accept(options),
+    )?;
+    let (send, mut recv) = h3_send_request(&mut client, &req, None).await?;
+    let (app, bridge) = tokio::io::duplex(64 * 1024);
+    let (app_rd, app_wr) = tokio::io::split(bridge);
+    spawn_upload_h3(app_rd, send);
+    tokio::spawn(async move {
+        match recv.recv_response().await {
+            Ok(response) if response.status().is_success() => {
+                pump_download_h3(recv, app_wr).await;
+            }
+            _ => {
+                let mut app_wr = app_wr;
+                let _ = app_wr.shutdown().await;
+            }
+        }
+    });
+    Ok(Box::pin(app))
+}
+
 /// Resolved xmux limits (transport/v2rayxhttp/config.go +
 /// mux.go): an absent or all-zero xmux gets the Xray defaults
 /// max_connections=3, h_max_request_times=600-900,
@@ -848,6 +1092,7 @@ fn xmux_limits(options: &XHttpOptions) -> XmuxLimits {
 enum PooledTransport {
     H1(BoxStream),
     H2(h2::client::SendRequest<bytes::Bytes>),
+    H3(H3Client),
 }
 
 struct PooledConn {
@@ -877,9 +1122,10 @@ impl PooledConn {
     }
 }
 
-/// stream-up / packet-up / auto with redial closures producing a
-/// fresh tls-wrapped stream plus its effective HTTP version per
-/// HTTP request. `download_dial`
+/// stream-up / packet-up / auto (and stream-one) with redial
+/// closures producing a fresh connection per HTTP request: a
+/// tls-wrapped TCP stream plus its effective HTTP version, or
+/// an HTTP/3 connection when the leg decided h3. `download_dial`
 /// is the download_settings endpoint (its own server/tls/
 /// dialer, built by the engine); when present the GET
 /// stream-down leg uses it with the nested download XHTTP
@@ -894,9 +1140,9 @@ pub async fn xhttp_dial<F, Fut, G, Gut>(
 ) -> Result<BoxStream, CoreError>
 where
     F: FnMut() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<(BoxStream, XHttpVersion), CoreError>>,
+    Fut: Future<Output = Result<XHttpDialed, CoreError>>,
     G: FnMut() -> Gut + Send + 'static,
-    Gut: Future<Output = Result<(BoxStream, XHttpVersion), CoreError>>,
+    Gut: Future<Output = Result<XHttpDialed, CoreError>>,
 {
     let download = options
         .download_settings
@@ -932,8 +1178,12 @@ where
                 "xhttp: can not use download_settings in stream-one mode",
             ));
         }
-        let (stream, version) = dial().await?;
-        return xhttp_wrap(stream, options, fallback_host, version).await;
+        return match dial().await? {
+            XHttpDialed::Tcp(stream, version) => {
+                xhttp_wrap(stream, options, fallback_host, version).await
+            }
+            XHttpDialed::H3(client) => xhttp_wrap_h3(client, options, fallback_host).await,
+        };
     }
     let host = pick_host(options, fallback_host);
     let session = session_id(options);
@@ -956,7 +1206,7 @@ where
         }
         None => (options.clone(), host.clone()),
     };
-    let (mut download_stream, download_version) = match download_dial {
+    let download_dialed = match download_dial {
         Some(mut download_dial) => download_dial().await?,
         None => dial().await?,
     };
@@ -971,7 +1221,25 @@ where
     )?;
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, app_wr) = tokio::io::split(bridge);
-    if download_version == XHttpVersion::H2 {
+    if let XHttpDialed::H3(mut client) = download_dialed {
+        let (mut send, mut recv) = h3_send_request(&mut client, &req, None).await?;
+        send.finish()
+            .await
+            .map_err(|e| msg(format!("xhttp transport: download h3 finish: {e}")))?;
+        let response = recv
+            .recv_response()
+            .await
+            .map_err(|e| msg(format!("xhttp transport: download h3 response: {e}")))?;
+        if !response.status().is_success() {
+            return Err(msg(format!(
+                "xhttp transport: download unexpected status {}",
+                response.status()
+            )));
+        }
+        tokio::spawn(async move {
+            pump_download_h3(recv, app_wr).await;
+        });
+    } else if let XHttpDialed::Tcp(download_stream, XHttpVersion::H2) = download_dialed {
         let mut send_request = crate::stream::h2_client(download_stream, "", "").await?;
         let (response, _send_stream) = h2_send_request(&mut send_request, &req, None, true).await?;
         let response = response
@@ -986,7 +1254,7 @@ where
         tokio::spawn(async move {
             pump_download_h2(response.into_body(), app_wr).await;
         });
-    } else {
+    } else if let XHttpDialed::Tcp(mut download_stream, _) = download_dialed {
         download_stream
             .write_all(req.to_h1(false, None).as_bytes())
             .await?;
@@ -1007,7 +1275,7 @@ where
         options.uplink_http_method.clone()
     };
     if mode == "stream-up" {
-        let (mut upload, upload_version) = dial().await?;
+        let upload_dialed = dial().await?;
         let req = build_request(
             &options,
             &method,
@@ -1017,6 +1285,16 @@ where
             upload_content_type(&options),
             &[],
         )?;
+        if let XHttpDialed::H3(mut client) = upload_dialed {
+            let (send, recv) = h3_send_request(&mut client, &req, None).await?;
+            spawn_drain_h3(recv);
+            spawn_upload_h3(app_rd, send);
+            return Ok(Box::pin(app));
+        }
+        let (mut upload, upload_version) = match upload_dialed {
+            XHttpDialed::Tcp(stream, version) => (stream, version),
+            XHttpDialed::H3(_) => unreachable!(),
+        };
         if upload_version == XHttpVersion::H2 {
             let mut send_request = crate::stream::h2_client(upload, "", "").await?;
             let (response, send_stream) =
@@ -1141,20 +1419,24 @@ where
                                         let mut dial = dial.borrow_mut();
                                         dial()
                                     };
-                                    let Ok((stream, version)) = dial_future.await else {
+                                    let Ok(dialed) = dial_future.await else {
                                         failed.set(true);
                                         return;
                                     };
-                                    let transport = if version == XHttpVersion::H2 {
-                                        match crate::stream::h2_client(stream, "", "").await {
-                                            Ok(send_request) => PooledTransport::H2(send_request),
-                                            Err(_) => {
-                                                failed.set(true);
-                                                return;
+                                    let transport = match dialed {
+                                        XHttpDialed::H3(client) => PooledTransport::H3(client),
+                                        XHttpDialed::Tcp(stream, XHttpVersion::H2) => {
+                                            match crate::stream::h2_client(stream, "", "").await {
+                                                Ok(send_request) => {
+                                                    PooledTransport::H2(send_request)
+                                                }
+                                                Err(_) => {
+                                                    failed.set(true);
+                                                    return;
+                                                }
                                             }
                                         }
-                                    } else {
-                                        PooledTransport::H1(stream)
+                                        XHttpDialed::Tcp(stream, _) => PooledTransport::H1(stream),
                                     };
                                     let left_requests = rand_range(h_max_request_times, (0, 0));
                                     let reusable_secs = rand_range(h_max_reusable_secs, (0, 0));
@@ -1265,6 +1547,44 @@ where
                                         }
                                     }
                                 }
+                                PooledTransport::H3(client) => {
+                                    let sent =
+                                        h3_send_request(client, &req, Some(body.len())).await;
+                                    let Ok((mut send, mut recv)) = sent else {
+                                        failed.set(true);
+                                        return;
+                                    };
+                                    if !body.is_empty()
+                                        && send.send_data(bytes::Bytes::from(body)).await.is_err()
+                                    {
+                                        failed.set(true);
+                                        return;
+                                    }
+                                    if send.finish().await.is_err() {
+                                        failed.set(true);
+                                        return;
+                                    }
+                                    match recv.recv_response().await {
+                                        Ok(response) if response.status().is_success() => {
+                                            let mut drained = true;
+                                            loop {
+                                                match recv.recv_data().await {
+                                                    Ok(Some(_)) => {}
+                                                    Ok(None) => break,
+                                                    Err(_) => {
+                                                        drained = false;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            drained
+                                        }
+                                        _ => {
+                                            failed.set(true);
+                                            return;
+                                        }
+                                    }
+                                }
                                 PooledTransport::H1(stream) => {
                                     if stream
                                         .write_all(req.to_h1(false, Some(body.len())).as_bytes())
@@ -1338,7 +1658,9 @@ where
 // registry keyed by base path + session id (the
 // per-connection dispatch has no inbound-scoped state slot);
 // entries are removed when the download stream ends. The h3
-// server mode is not ported.
+// server (xhttp_serve_h3) shares the same session registry,
+// so a download leg on one version can pair with uploads on
+// another when both listeners exist (download_settings).
 
 struct XHttpSession {
     upload_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
@@ -2114,6 +2436,244 @@ async fn xhttp_handle_h2_request(
     let _ = send_stream.send_data(bytes::Bytes::new(), true);
 }
 
+/// HTTP/3 server (h3.go serveH3): one QUIC connection, every
+/// request stream is one xhttp request, mirroring server.go
+/// over http3.Server. The engine binds the UDP endpoint when
+/// inbound TLS ALPN is exactly ["h3"] (server.go isH3).
+pub async fn xhttp_serve_h3(
+    conn: quinn::Connection,
+    options: &XHttpOptions,
+    handler: crate::stream::H2StreamHandler,
+) -> Result<(), CoreError> {
+    if options.download_settings.is_some() {
+        return Err(msg("xhttp: download_settings is a client-only option"));
+    }
+    let mut connection =
+        h3::server::Connection::<_, bytes::Bytes>::new(h3_quinn::Connection::new(conn))
+            .await
+            .map_err(|e| msg(format!("xhttp server h3 handshake: {e}")))?;
+    loop {
+        match connection.accept().await {
+            Ok(Some(resolver)) => {
+                let options = options.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    xhttp_handle_h3_request(resolver, &options, &handler).await;
+                });
+            }
+            Ok(None) => return Ok(()),
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+type H3ServerSend = h3::server::RequestStream<h3_quinn::SendStream<bytes::Bytes>, bytes::Bytes>;
+type H3ServerRecv = h3::server::RequestStream<h3_quinn::RecvStream, bytes::Bytes>;
+
+async fn h3_respond_status(send: &mut H3ServerSend, status: http::StatusCode) {
+    let response = http::Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_LENGTH, "0")
+        .body(())
+        .unwrap();
+    let _ = send.send_response(response).await;
+    let _ = send.finish().await;
+}
+
+async fn h3_respond_download(send: &mut H3ServerSend, options: &XHttpOptions) -> bool {
+    let mut builder = http::Response::builder().status(http::StatusCode::OK);
+    if !options.no_sse_header {
+        builder = builder.header(http::header::CONTENT_TYPE, "text/event-stream");
+    }
+    let response = builder
+        .header(http::header::CACHE_CONTROL, "no-cache")
+        .body(())
+        .unwrap();
+    send.send_response(response).await.is_ok()
+}
+
+/// Pump an h3 request body into a sink closure.
+async fn pump_body_h3<F, Fut>(mut recv: H3ServerRecv, mut sink: F)
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    use bytes::Buf;
+    while let Ok(Some(mut data)) = recv.recv_data().await {
+        let chunk = data.copy_to_bytes(data.remaining()).to_vec();
+        if !sink(chunk).await {
+            return;
+        }
+    }
+}
+
+async fn xhttp_handle_h3_request(
+    resolver: h3::server::RequestResolver<h3_quinn::Connection, bytes::Bytes>,
+    options: &XHttpOptions,
+    handler: &crate::stream::H2StreamHandler,
+) {
+    let Ok((request, stream)) = resolver.resolve_request().await else {
+        return;
+    };
+    let method = request.method().to_string();
+    let target = request
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let mut headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    if let Some(authority) = request.uri().authority() {
+        headers.push(("host".to_string(), authority.to_string()));
+    }
+    let (mut send, recv) = stream.split();
+    let base = server_base(options);
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.clone(), String::new()),
+    };
+    let Some((session, seq)) = extract_session_seq(options, &base, &path, &query, &headers) else {
+        h3_respond_status(&mut send, http::StatusCode::NOT_FOUND).await;
+        return;
+    };
+
+    if method.eq_ignore_ascii_case("GET") {
+        // Download stream: create session + handler stream.
+        let Some(session_id) = session else {
+            h3_respond_status(&mut send, http::StatusCode::BAD_REQUEST).await;
+            return;
+        };
+        let key = format!("{base}\0{session_id}");
+        let mut bridge_rd = register_session(&key, handler);
+        if !h3_respond_download(&mut send, options).await {
+            xhttp_sessions().lock().unwrap().remove(&key);
+            return;
+        }
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match bridge_rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if send
+                        .send_data(bytes::Bytes::copy_from_slice(&buf[..n]))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = send.finish().await;
+        xhttp_sessions().lock().unwrap().remove(&key);
+        return;
+    }
+
+    // Upload (POST or configured uplink method).
+    let Some(session_id) = session else {
+        // stream-one: DATA frames up + down on one h3 stream.
+        let (app, bridge) = tokio::io::duplex(64 * 1024);
+        let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
+        let handler = handler.clone();
+        tokio::spawn(async move {
+            handler(Box::pin(app)).await;
+        });
+        if !h3_respond_download(&mut send, options).await {
+            return;
+        }
+        let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        tokio::spawn(async move {
+            while let Some(data) = upload_rx.recv().await {
+                if bridge_wr.write_all(&data).await.is_err() {
+                    break;
+                }
+            }
+            let _ = bridge_wr.shutdown().await;
+        });
+        let upload = async {
+            pump_body_h3(recv, move |data| {
+                let upload_tx = upload_tx.clone();
+                async move { upload_tx.send(data).await.is_ok() }
+            })
+            .await;
+        };
+        let download = async {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match bridge_rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if send
+                            .send_data(bytes::Bytes::copy_from_slice(&buf[..n]))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = send.finish().await;
+        };
+        tokio::join!(upload, download);
+        return;
+    };
+
+    let key = format!("{base}\0{session_id}");
+    let Some(session_state) = lookup_session(&key) else {
+        h3_respond_status(&mut send, http::StatusCode::NOT_FOUND).await;
+        return;
+    };
+    let placed_data = placed_uplink_data(options, &headers);
+    if let Some(seq) = seq {
+        // packet-up: collect the DATA body, deliver in seq
+        // order, answer 200 on the same stream.
+        let mut packet = placed_data.unwrap_or_default();
+        if packet.is_empty() {
+            let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_collected = collected.clone();
+            pump_body_h3(recv, move |data| {
+                let collected = sink_collected.clone();
+                async move {
+                    collected.lock().unwrap().extend_from_slice(&data);
+                    true
+                }
+            })
+            .await;
+            packet = collected.lock().unwrap().clone();
+        }
+        deliver_packet(&session_state, seq, packet).await;
+        h3_respond_status(&mut send, http::StatusCode::OK).await;
+        return;
+    }
+    // stream-up: DATA body into the session; 200 head first.
+    let response = http::Response::builder()
+        .status(http::StatusCode::OK)
+        .body(())
+        .unwrap();
+    if send.send_response(response).await.is_err() {
+        return;
+    }
+    if let Some(data) = placed_data {
+        let _ = session_state.upload_tx.send(data).await;
+    }
+    let upload_tx = session_state.upload_tx.clone();
+    pump_body_h3(recv, move |data| {
+        let upload_tx = upload_tx.clone();
+        async move { upload_tx.send(data).await.is_ok() }
+    })
+    .await;
+    let _ = send.finish().await;
+}
+
 #[cfg(test)]
 mod version_tests {
     use super::{decide_http_version, effective_version, XHttpVersion};
@@ -2156,12 +2716,15 @@ mod version_tests {
             decide_http_version(Some(&tls(&["http/1.1", "h2"]))).unwrap(),
             XHttpVersion::H2
         );
-        // Only http/1.1 -> HTTP/1.1; only h3 -> explicit error.
+        // Only http/1.1 -> HTTP/1.1; only h3 -> HTTP/3.
         assert_eq!(
             decide_http_version(Some(&tls(&["http/1.1"]))).unwrap(),
             XHttpVersion::H1
         );
-        assert!(decide_http_version(Some(&tls(&["h3"]))).is_err());
+        assert_eq!(
+            decide_http_version(Some(&tls(&["h3"]))).unwrap(),
+            XHttpVersion::H3
+        );
         // REALITY -> h2 regardless of ALPN.
         let mut reality = tls(&["http/1.1"]);
         reality.reality = Some(option::RealityOptions {

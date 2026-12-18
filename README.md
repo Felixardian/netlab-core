@@ -128,9 +128,10 @@ route-options override are implemented.
 | cns (SBR) | done | tcp+udp |
 
 Transports ws (early data)/httpupgrade/grpc/http/quic/xhttp
-(HTTP/1.1; xmux pooled packet-up, download_settings split
-download leg, quic_congestion/quic_up validated — h2/h3 data
-plane explicit-error),
+(HTTP/1.1 + HTTP/2 + HTTP/3 client and server with
+decideHTTPVersion selection; xmux pooled packet-up,
+download_settings split download leg,
+quic_congestion/quic_up applied on h3),
 multiplex smux/yamux/h2mux client+server with padding and
 UDP-over-mux (**multiplex brutal errors at dial**), REALITY
 client+server (dest mirror/splice), X25519MLKEM768 key share, uTLS ClientHello shapes, ECH
@@ -264,7 +265,7 @@ SBR integration step. "Type coverage complete" is not
   2026-12-17: not for now, explicit error).
 - Platform inbounds: cloudflared, tailcat, ebpf.
 - Corners: snell v6 shaped profile, multiplex brutal,
-  xhttp h3 data plane, server ECH over QUIC/retry_configs,
+  server ECH over QUIC/retry_configs,
   OpenConnect DTLS,
   IKEv2 cert/EAP/rekey, OpenVPN
   renegotiation, api endpoint-status subscribes with a
