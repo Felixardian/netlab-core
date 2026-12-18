@@ -13,7 +13,12 @@
 //! (commands, protocol version 2).
 //!
 //! Deviations (explicit): idle cleanup is lazy (on dial/release)
-//! instead of a background timer; UDP/UoT not implemented (no UDP
+//! instead of a background timer; a pooled v>=2 session idle
+//! over 2s is heartbeat-probed before reuse and redialed fresh
+//! when silent (pool-liveness principle as in Concord's anytls
+//! client, own implementation; waiting for SYNACK is unusable
+//! because real v2 servers never send a success SYNACK); every
+//! framed write is flushed. UDP/UoT not implemented (no UDP
 //! data plane in this core yet).
 //!
 //! Session liveness: close() tears down the underlying
@@ -45,7 +50,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 const CMD_WASTE: u8 = 0;
 const CMD_SYN: u8 = 1;
@@ -203,7 +208,7 @@ impl AnyTlsClient {
         out
     }
 
-    fn take_idle(&self) -> Option<Arc<Session>> {
+    fn take_idle(&self) -> Option<(Arc<Session>, Duration)> {
         let mut idle = self.idle.lock().unwrap();
         // Lazy cleanupIdleSessions: expire beyond min_idle_session.
         // Expire oldest-first across the whole pool, keeping
@@ -222,14 +227,14 @@ impl AnyTlsClient {
             }
         }
         *idle = kept;
-        while let Some((_, session)) = idle.pop() {
+        while let Some((since, session)) = idle.pop() {
             if session.is_dead() || !session.ever_received.load(Ordering::SeqCst) {
                 // Closed, or heartbeat overdue: tear the
                 // underlying connection down and never reuse.
                 session.close();
                 continue;
             }
-            return Some(session);
+            return Some((session, since.elapsed()));
         }
         None
     }
@@ -310,16 +315,39 @@ impl AnyTlsClient {
         if target.host.len() > 255 {
             return Err(msg(format!("anytls: domain too long: {}", target.host)));
         }
-        if let Some(session) = self.take_idle() {
-            match session.open_stream(target).await {
-                Ok(stream) if !session.is_closed() => return Ok(stream),
-                _ => session.close(),
+        if let Some((session, idle_for)) = self.take_idle() {
+            // A pooled session can be silently dead or poisoned
+            // (auth-rejected/fallback peer, NAT timeout): the
+            // SYN write succeeds locally and the stream then
+            // blackholes or delivers fallback plaintext into a
+            // TLS-expecting app ("wrong version number").
+            // Waiting for SYNACK is not an option: real v2
+            // servers announce v=2 but never send a success
+            // SYNACK (verified against a live node), and PSH
+            // only follows app data. Instead, a session idle
+            // long enough to plausibly have died is probed
+            // with CMD_HEART_REQ before reuse; no frame back
+            // within the deadline closes it and falls through
+            // to a fresh dial (pool-liveness principle as in
+            // Concord's anytls pool, own implementation).
+            // Recently-active sessions skip the probe latency.
+            let probe_needed = idle_for > Duration::from_secs(2)
+                && session.peer_version.load(Ordering::SeqCst) >= 2;
+            if probe_needed && !session.probe(Duration::from_millis(1_500)).await {
+                session.close();
+            } else {
+                match session.open_stream(target).await {
+                    Ok((stream, _ack)) if !session.is_closed() => return Ok(stream),
+                    _ => session.close(),
+                }
             }
         }
         let mut stream = connect().await?;
         stream.write_all(&self.auth_header()).await?;
+        stream.flush().await?;
         let session = self.new_session(stream);
-        session.open_stream(target).await
+        let (stream, _ack) = session.open_stream(target).await?;
+        Ok(stream)
     }
 }
 
@@ -332,6 +360,18 @@ fn frame_header(cmd: u8, stream_id: u32, len: usize) -> Vec<u8> {
 
 struct StreamEntry {
     tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
+    /// Stream-open proof for pooled-session reuse: resolved Ok
+    /// on SYNACK (empty) or first PSH, Err on SYNACK refusal /
+    /// FIN / session close. Taken on first resolution.
+    ack: Option<oneshot::Sender<Result<(), CoreError>>>,
+}
+
+impl StreamEntry {
+    fn resolve_ack(&mut self, result: Result<(), CoreError>) {
+        if let Some(ack) = self.ack.take() {
+            let _ = ack.send(result);
+        }
+    }
 }
 
 pub struct Session {
@@ -422,7 +462,8 @@ impl Session {
             return;
         }
         let streams: Vec<_> = self.streams.lock().unwrap().drain().collect();
-        for (_, entry) in streams {
+        for (_, mut entry) in streams {
+            entry.resolve_ack(Err(msg("anytls: session closed")));
             let _ = entry.tx.send(None);
         }
         if let Some(task) = self.reader_task.lock().unwrap().take() {
@@ -449,6 +490,20 @@ impl Session {
     }
 
     async fn write_packet_locked(
+        &self,
+        writer: &mut tokio::io::WriteHalf<BoxStream>,
+        data: &[u8],
+    ) -> Result<(), CoreError> {
+        // Flush every packet: TLS writers may buffer a record
+        // until flush, and a held SYN/PSH looks like a dead
+        // session to the peer (Concord's anytls writer flushes
+        // after each framed write).
+        self.write_packet_inner(writer, data).await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    async fn write_packet_inner(
         &self,
         writer: &mut tokio::io::WriteHalf<BoxStream>,
         mut data: &[u8],
@@ -542,12 +597,16 @@ impl Session {
         self.write_locked_data(frame).await
     }
 
-    async fn open_stream(self: &Arc<Self>, target: &Target) -> Result<BoxStream, CoreError> {
+    async fn open_stream(
+        self: &Arc<Self>,
+        target: &Target,
+    ) -> Result<(BoxStream, oneshot::Receiver<Result<(), CoreError>>), CoreError> {
         if self.is_closed() {
             return Err(msg("anytls: session closed"));
         }
         let stream_id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+        let (ack_tx, ack_rx) = oneshot::channel();
         {
             // Recheck closed under the streams lock: close()
             // swaps closed then drains, so an insert racing the
@@ -558,7 +617,13 @@ impl Session {
             if self.is_closed() {
                 return Err(msg("anytls: session closed"));
             }
-            streams.insert(stream_id, StreamEntry { tx });
+            streams.insert(
+                stream_id,
+                StreamEntry {
+                    tx,
+                    ack: Some(ack_tx),
+                },
+            );
         }
         // Stream-open watchdog (sing-anytls session.go
         // OpenStream): sid >= 2 && peerVersion >= 2, armed
@@ -620,7 +685,7 @@ impl Session {
             }
             let _ = app_wr.shutdown().await;
         });
-        Ok(Box::pin(app))
+        Ok((Box::pin(app), ack_rx))
     }
 
     async fn read_loop(
@@ -654,27 +719,42 @@ impl Session {
                     if length == 0 {
                         continue;
                     }
-                    let tx = self
-                        .streams
-                        .lock()
-                        .unwrap()
-                        .get(&stream_id)
-                        .map(|entry| entry.tx.clone());
+                    let tx = {
+                        let mut streams = self.streams.lock().unwrap();
+                        streams.get_mut(&stream_id).map(|entry| {
+                            // First data also proves the stream
+                            // opened (v2 peers that answer with
+                            // PSH instead of a success SYNACK).
+                            entry.resolve_ack(Ok(()));
+                            entry.tx.clone()
+                        })
+                    };
                     if let Some(tx) = tx {
                         let _ = tx.send(Some(payload));
                     }
                 }
                 CMD_FIN => {
-                    if let Some(entry) = self.streams.lock().unwrap().remove(&stream_id) {
+                    if let Some(mut entry) = self.streams.lock().unwrap().remove(&stream_id) {
+                        entry.resolve_ack(Err(msg("anytls: stream finished by peer")));
                         let _ = entry.tx.send(None);
                     }
                     self.client.release(self.clone());
                 }
                 CMD_SYNACK => {
                     if length > 0 {
-                        if let Some(entry) = self.streams.lock().unwrap().remove(&stream_id) {
+                        // SYNACK with payload = dial refusal
+                        // (sing-anytls session.go): fail the
+                        // stream open so a pooled session falls
+                        // back to a fresh dial.
+                        if let Some(mut entry) = self.streams.lock().unwrap().remove(&stream_id) {
+                            entry.resolve_ack(Err(msg(format!(
+                                "anytls: dial refused by peer: {}",
+                                String::from_utf8_lossy(&payload)
+                            ))));
                             let _ = entry.tx.send(None);
                         }
+                    } else if let Some(entry) = self.streams.lock().unwrap().get_mut(&stream_id) {
+                        entry.resolve_ack(Ok(()));
                     }
                 }
                 CMD_HEART_RESP => {
@@ -706,6 +786,33 @@ impl Session {
                 }
                 _ => {} // waste/settings/unknown: discard
             }
+        }
+    }
+
+    /// Liveness probe before pooled reuse: send CMD_HEART_REQ
+    /// and wait for any inbound frame. A peer that does not
+    /// answer heartbeats fails the probe and the caller redials
+    /// fresh, so the cost is one redial, never a broken stream.
+    async fn probe(&self, timeout: Duration) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let before = *self.last_recv.lock().unwrap();
+        if self.write_frame(CMD_HEART_REQ, 0, &[]).await.is_err() {
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.is_closed() {
+                return false;
+            }
+            if *self.last_recv.lock().unwrap() > before {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -815,7 +922,7 @@ mod tests {
         session.syn_watchdog_ms.store(100, Ordering::SeqCst);
         session.peer_version.store(2, Ordering::SeqCst);
         let _first = session.open_stream(&target()).await.unwrap();
-        let mut second = session.open_stream(&target()).await.unwrap();
+        let (mut second, _ack) = session.open_stream(&target()).await.unwrap();
         // Server never SYNACKs: watchdog tears the session down
         // and the stream ends instead of blackholing.
         wait_until(|| session.is_closed()).await;
@@ -859,7 +966,7 @@ mod tests {
         session.syn_watchdog_ms.store(100, Ordering::SeqCst);
         session.peer_version.store(2, Ordering::SeqCst);
         let _first = session.open_stream(&target()).await.unwrap();
-        let mut second = session.open_stream(&target()).await.unwrap();
+        let (mut second, _ack) = session.open_stream(&target()).await.unwrap();
         let mut frame = frame_header(CMD_PSH, 2, 2);
         frame.extend_from_slice(b"hi");
         server_side.write_all(&frame).await.unwrap();
@@ -969,7 +1076,7 @@ mod tests {
         client.release(session.clone());
         tokio::time::sleep(Duration::from_millis(800)).await;
         assert!(!session.is_dead());
-        let reused = client.take_idle().expect("live idle session reused");
+        let (reused, _idle_for) = client.take_idle().expect("live idle session reused");
         assert!(Arc::ptr_eq(&reused, &session));
         session.close();
     }
@@ -988,5 +1095,61 @@ mod tests {
         client.release(session.clone());
         assert!(session.is_closed());
         assert!(client.take_idle().is_none());
+    }
+
+    #[tokio::test]
+    async fn pooled_silent_session_probe_fails_redials_fresh() {
+        // Poisoned pooled session (peer went silent / fallback
+        // plaintext): dial must not hand out a stream on it.
+        // The pre-reuse heartbeat probe gets no frame back, so
+        // the session is closed and dial redials fresh instead
+        // of blackholing the app.
+        let client = client();
+        let (client_side, _silent_peer) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        session.syn_watchdog_ms.store(150, Ordering::SeqCst);
+        session.peer_version.store(2, Ordering::SeqCst);
+        session.ever_received.store(true, Ordering::SeqCst);
+        client.release(session.clone());
+        client.idle.lock().unwrap()[0].0 = Instant::now() - Duration::from_secs(10);
+        let (fresh_client, _fresh_peer) = tokio::io::duplex(64 * 1024);
+        let fresh = std::sync::Mutex::new(Some(fresh_client));
+        let stream = client
+            .dial(&target(), move || {
+                let fresh = fresh.lock().unwrap().take().unwrap();
+                async move { Ok(Box::pin(fresh) as BoxStream) }
+            })
+            .await
+            .unwrap();
+        drop(stream);
+        assert!(session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn pooled_session_answering_probe_reused() {
+        let client = client();
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        session.syn_watchdog_ms.store(2_000, Ordering::SeqCst);
+        session.peer_version.store(2, Ordering::SeqCst);
+        session.ever_received.store(true, Ordering::SeqCst);
+        client.release(session.clone());
+        client.idle.lock().unwrap()[0].0 = Instant::now() - Duration::from_secs(10);
+        tokio::spawn(async move {
+            // Drain SYN/PSH, then SYNACK stream 1.
+            let mut buf = [0u8; 4096];
+            let _ = server_side.read(&mut buf).await;
+            let _ = server_side.write_all(&frame_header(CMD_SYNACK, 1, 0)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+        let stream = client
+            .dial(&target(), || async {
+                panic!("fresh dial must not happen when probe answers")
+            })
+            .await
+            .unwrap();
+        drop(stream);
+        assert!(!session.is_closed());
+        session.close();
     }
 }
