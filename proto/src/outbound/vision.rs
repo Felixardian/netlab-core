@@ -496,7 +496,8 @@ mod tests {
         // 0304) inside a continue block: enables XTLS.
         let mut hello = vec![22u8, 3, 3, 0, 0, 2, 0, 0, 0, 3, 3];
         hello.resize(43, 0); // random
-        hello.push(0); // session id len
+        hello.push(32); // session id len (echoed)
+        hello.resize(43 + 1 + 32, 0);
         hello.extend_from_slice(&[0x13, 0x01]); // cipher
         hello.push(0); // compression
         hello.extend_from_slice(&6u16.to_be_bytes()); // ext len
