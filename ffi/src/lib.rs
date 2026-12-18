@@ -279,11 +279,28 @@ fn install_crash_hook() {
     });
 }
 
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_string())
+}
+
 fn guard(err_out: *mut *mut c_char, body: impl FnOnce() -> i32) -> i32 {
     install_crash_hook();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(code) => code,
-        Err(_) => fail(err_out, SBFFI_ERROR, "internal panic in sing-box ffi"),
+        // Surface the payload: a bare "internal panic" left the
+        // emulator anytls reload failure undiagnosable from logs.
+        Err(payload) => fail(
+            err_out,
+            SBFFI_ERROR,
+            format!(
+                "internal panic in sing-box ffi: {}",
+                panic_message(&*payload)
+            ),
+        ),
     }
 }
 
@@ -981,7 +998,7 @@ fn with_service(
             Ok(service) => service,
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
         };
-        let mut inner = service.inner.lock().unwrap();
+        let mut inner = service.inner.lock().unwrap_or_else(|e| e.into_inner());
         match body(&mut inner) {
             Ok(Some(text)) => {
                 write_out(out, &text);
@@ -1507,7 +1524,11 @@ pub unsafe extern "C" fn sbffi_service_destroy(service: *mut SbService) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: handle from sbffi_service_create, destroyed once.
         let service = unsafe { Box::from_raw(service) };
-        service.inner.lock().unwrap().stop();
+        service
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop();
     }));
 }
 
@@ -3046,7 +3067,7 @@ pub unsafe extern "C" fn sbffi_ui_set_script_notification_handler(
             Ok(service) => service,
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
         };
-        let inner = service.inner.lock().unwrap();
+        let inner = service.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(engine) = &inner.engine {
             engine
                 .processing
@@ -3081,7 +3102,7 @@ fn with_running_engine(
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
         };
         let (engine, handle) = {
-            let mut inner = service.inner.lock().unwrap();
+            let mut inner = service.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.started_at.is_none() {
                 return fail(err_out, SBFFI_ERROR, "local service is not running");
             }

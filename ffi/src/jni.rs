@@ -622,10 +622,16 @@ fn throw(env: &mut JNIEnv, message: &str) {
 fn jni_guard<R>(env_raw: usize, default: R, body: impl FnOnce() -> R) -> R {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(value) => value,
-        Err(_) => {
+        Err(payload) => {
             // SAFETY: env_raw came from this call's JNIEnv.
             if let Ok(mut env) = unsafe { JNIEnv::from_raw(env_raw as *mut ::jni::sys::JNIEnv) } {
-                throw(&mut env, "internal panic in sing-box jni");
+                throw(
+                    &mut env,
+                    &format!(
+                        "internal panic in sing-box jni: {}",
+                        super::panic_message(&*payload)
+                    ),
+                );
             }
             default
         }
