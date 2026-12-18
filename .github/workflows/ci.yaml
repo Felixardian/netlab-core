@@ -123,6 +123,17 @@ jobs:
           # android target enables its bindgen feature (engine/Cargo.toml),
           # which needs the NDK libclang and sysroot.
           NDK_LLVM="$ANDROID_SDK_ROOT/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64"
-          export LIBCLANG_PATH="$NDK_LLVM/lib64"
+          # NDK layout changed across releases (lib64/ -> lib/); locate
+          # libclang instead of hard-coding a directory that may not
+          # contain it, and fall back to the distro libclang.
+          LIBCLANG_SO="$(find "$NDK_LLVM" -maxdepth 3 -name 'libclang.so*' -print -quit)"
+          if [[ -n "$LIBCLANG_SO" ]]; then
+            export LIBCLANG_PATH="$(dirname "$LIBCLANG_SO")"
+          else
+            sudo apt-get update
+            sudo apt-get install -y libclang-dev
+            export LIBCLANG_PATH="$(llvm-config --libdir)"
+          fi
+          ls "$LIBCLANG_PATH"/libclang.so*
           export BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-linux-android21 --sysroot=$NDK_LLVM/sysroot"
           cargo check -p sing-box-ffi --target aarch64-linux-android
