@@ -36,6 +36,7 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["aws-
 regex = "1"
 flate2 = "1"
 boringtun = "0.7"
+gotatun = { version = "0.11", default-features = false, features = ["aws-lc-rs"] }
 russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "rsa", "flate2"] }
 h2 = "0.4"
 x25519-dalek = { version = "2", features = ["static_secrets"] }

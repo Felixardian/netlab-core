@@ -15,11 +15,22 @@
 //!   `transport/wireguard/client_bind.go` (reserved bytes patched
 //!   into header bytes 1..4 at the bind layer, cleared on receive).
 //!
-//! Noise IK handshake + transport data plane choice: `boringtun`
-//! (Cloudflare's generic WireGuard implementation, crates.io; only
-//! its `noise::Tunn` state machine is used, no device/TUN code).
-//! Inner TCP runs over the same smoltcp userspace stack as the tun
-//! inbound; inner UDP is NATed by a small table here.
+//! Noise IK handshake + transport data plane choice: `gotatun`
+//! 0.11 (Mullvad's WireGuard implementation, MPL-2.0, MSRV 1.95;
+//! only its `noise::Tunn` state machine is used, no device/TUN
+//! code, aws-lc-rs crypto backend). Unlike boringtun's single
+//! `decapsulate`, gotatun splits the receive path and the caller
+//! owns each step: `RateLimiter::verify_packet` (handshake MAC1
+//! verification, per-source-IP rate limiting, cookie replies
+//! under load), then `Tunn::handle_incoming_packet` (dispatch by
+//! packet type), then draining `Tunn::get_queued_packets` once a
+//! session exists, and finally validating the inner IP packet
+//! (`Packet::try_into_ipvx`: version/header/total-length checks,
+//! padding trimmed) plus cryptokey routing against allowed_ips.
+//! One `IndexTable` and one `RateLimiter` are shared by all peers
+//! (device semantics, as in wireguard-go). Inner TCP runs over
+//! the same smoltcp userspace stack as the tun inbound; inner
+//! UDP is NATed by a small table here.
 //!
 //! Explicit deviations / unimplemented (error, never silent):
 //! - `system: true` (OS interface), interface `name`, and
@@ -41,10 +52,14 @@
 //! - `workers` is accepted and ignored (parallelism hint only).
 
 use adapter::{channel_pair, DialContext, NatBehavior, PacketConn, ReplySink};
-use boringtun::noise::{Tunn, TunnResult};
-use boringtun::x25519::{PublicKey, StaticSecret};
+use bytes::BytesMut;
 use common::UdpAddr;
 use common::{msg, BoxStream, CoreError, Target};
+use gotatun::noise::index_table::IndexTable;
+use gotatun::noise::rate_limiter::RateLimiter;
+use gotatun::noise::{PresharedKey, Tunn, TunnResult};
+use gotatun::packet::{Packet, WgKind};
+use gotatun::x25519::{PublicKey, StaticSecret};
 use option::WireGuardOptions;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
@@ -61,6 +76,23 @@ use transport::stack::QueueDevice;
 
 const DEFAULT_MTU: u32 = 1408; // transport/wireguard/endpoint.go
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Handshake packets per source IP per second before cookie
+/// replies are required (gotatun device-layer magnitude;
+/// wireguard-go likewise only demands cookies under load).
+const HANDSHAKE_RATE_LIMIT: u64 = 100;
+
+/// Destination IP of an inner packet (cryptokey routing key).
+fn dst_address(packet: &[u8]) -> Option<IpAddr> {
+    match packet.first()? >> 4 {
+        4 if packet.len() >= 20 => Some(IpAddr::from(<[u8; 4]>::try_from(&packet[16..20]).ok()?)),
+        6 if packet.len() >= 40 => Some(IpAddr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?)),
+        _ => None,
+    }
+}
+
+fn wg_bytes(kind: WgKind) -> Vec<u8> {
+    Packet::from(kind).as_ref().to_vec()
+}
 
 type UdpNatMap = HashMap<(IpAddr, u16), mpsc::Sender<(UdpAddr, Vec<u8>)>>;
 
@@ -228,6 +260,11 @@ pub async fn start_endpoint(
 
     // Resolve peer endpoints (protocol/wireguard/endpoint.go:
     // domain peers resolve through the DNS router/detour resolver).
+    // Session indices and handshake rate limiting are device-wide,
+    // shared across peers (wireguard-go device semantics).
+    let index_table = IndexTable::from_os_rng();
+    let own_public = PublicKey::from(&StaticSecret::from(private_key));
+    let rate_limiter = Arc::new(RateLimiter::new(&own_public, HANDSHAKE_RATE_LIMIT));
     let mut peers: Vec<Peer> = Vec::new();
     for (index, peer) in options.peers.iter().enumerate() {
         let public_key = key32(&peer.public_key).ok_or_else(|| {
@@ -252,10 +289,10 @@ pub async fn start_endpoint(
         let tunn = Tunn::new(
             StaticSecret::from(private_key),
             PublicKey::from(public_key),
-            preshared,
+            preshared.map(PresharedKey::new),
             keepalive,
-            index as u32 + 1,
-            None,
+            index_table.clone(),
+            rate_limiter.clone(),
         );
         let mut reserved = [0u8; 3];
         if peer.reserved.len() == 3 {
@@ -364,7 +401,7 @@ pub async fn start_endpoint(
             });
         }
     }
-    // The smoltcp stack + boringtun state machine run on a
+    // The smoltcp stack + gotatun state machines run on a
     // dedicated thread with a current-thread runtime (same
     // single-poll-task structure as the tun inbound stack).
     let stack_tag = tag.clone();
@@ -378,6 +415,7 @@ pub async fn start_endpoint(
             stack_tag,
             options,
             peers,
+            rate_limiter,
             socket,
             mtu,
             udp_timeout,
@@ -416,6 +454,7 @@ struct UdpReg {
 
 struct Stack {
     peers: Vec<Peer>,
+    rate_limiter: Arc<RateLimiter>,
     socket: Option<Arc<UdpSocket>>,
     addresses: Vec<IpAddr>,
     mtu: usize,
@@ -441,7 +480,18 @@ impl Stack {
             .find(|a| a.is_ipv6() == dst.is_ipv6())
     }
 
-    async fn send_datagram(&self, peer_index: usize, mut data: Vec<u8>) {
+    async fn send_datagram(&self, peer_index: usize, data: Vec<u8>) {
+        self.send_datagram_to(peer_index, data, None).await;
+    }
+
+    /// Send one outer datagram; `dst_override` addresses a source
+    /// that is not (yet) the peer endpoint (cookie replies).
+    async fn send_datagram_to(
+        &self,
+        peer_index: usize,
+        mut data: Vec<u8>,
+        dst_override: Option<SocketAddr>,
+    ) {
         let peer = &self.peers[peer_index];
         // client_bind.go: reserved bytes patched at the bind layer.
         if peer.reserved != [0; 3] && data.len() > 3 {
@@ -451,15 +501,21 @@ impl Stack {
             if let Some(addr) = &peer.endpoint_addr {
                 let _ = conn.send_to(&data, addr).await;
             }
-        } else if let (Some(socket), Some(endpoint)) = (&self.socket, peer.endpoint) {
+        } else if let (Some(socket), Some(endpoint)) =
+            (&self.socket, dst_override.or(peer.endpoint))
+        {
             let _ = socket.send_to(&data, endpoint).await;
         }
+    }
+
+    fn mtu_u16(&self) -> u16 {
+        u16::try_from(self.mtu).unwrap_or(u16::MAX)
     }
 
     /// Encapsulate one inner IP packet towards its peer
     /// (cryptokey routing by allowed_ips longest prefix).
     async fn encapsulate(&mut self, packet: &[u8]) {
-        let Some(dst) = Tunn::dst_address(packet) else {
+        let Some(dst) = dst_address(packet) else {
             return;
         };
         let Some(index) = self.peer_for(dst) else {
@@ -468,102 +524,144 @@ impl Stack {
         if packet.len() > self.mtu {
             return;
         }
-        // boringtun encapsulate dst must hold a handshake initiation
-        // (148 bytes) as well as data overhead.
-        let mut buf = vec![0u8; (packet.len() + 64).max(2048)];
-        let out = match self.peers[index].tunn.encapsulate(packet, &mut buf) {
-            TunnResult::WriteToNetwork(data) => Some(data.to_vec()),
-            _ => None, // queued pending handshake, or error: drop
-        };
-        if let Some(data) = out {
-            self.send_datagram(index, data).await;
+        // No session yet: gotatun queues the packet and returns a
+        // handshake initiation (or None if one is in flight); the
+        // queue is drained when the session is established.
+        let mtu = self.mtu_u16();
+        let out = self.peers[index]
+            .tunn
+            .handle_outgoing_packet(Packet::from_bytes(BytesMut::from(packet)), || mtu);
+        if let Some(kind) = out {
+            self.send_datagram(index, wg_bytes(kind)).await;
         }
     }
 
-    /// Decapsulate one outer datagram; returns inner packets.
+    /// Send packets queued while no session existed.
+    async fn drain_queued(&mut self, peer_index: usize) {
+        let mtu = self.mtu_u16();
+        let queued: Vec<Vec<u8>> = self.peers[peer_index]
+            .tunn
+            .get_queued_packets(|| mtu)
+            .map(wg_bytes)
+            .collect();
+        for data in queued {
+            self.send_datagram(peer_index, data).await;
+        }
+    }
+
+    fn roam(&mut self, peer_index: usize, src: Option<SocketAddr>) {
+        // Roaming: the last authenticated source wins
+        // (wireguard-go); detour peers keep their configured path.
+        if let Some(src) = src {
+            if self.peers[peer_index].detour_conn.is_none() {
+                self.peers[peer_index].endpoint = Some(src);
+            }
+        }
+    }
+
+    /// Decapsulate one outer datagram; returns inner packets and
+    /// whether this peer consumed the datagram (false lets the
+    /// caller try the next candidate peer).
     async fn decapsulate(
         &mut self,
         peer_index: usize,
         src: Option<SocketAddr>,
         mut data: Vec<u8>,
-    ) -> Vec<Vec<u8>> {
+    ) -> (Vec<Vec<u8>>, bool) {
         if self.peers[peer_index].reserved != [0; 3] && data.len() > 3 {
             data[1..4].copy_from_slice(&[0, 0, 0]);
         }
-        let mut inner = Vec::new();
-        let mut first = true;
-        loop {
-            let mut buf = vec![0u8; 65536];
-            let result = if first {
-                first = false;
-                self.peers[peer_index]
-                    .tunn
-                    .decapsulate(src.map(|s| s.ip()), &data, &mut buf)
-            } else {
-                self.peers[peer_index].tunn.decapsulate(None, &[], &mut buf)
-            };
-            match result {
-                TunnResult::WriteToNetwork(out) => {
+        // Step 1: verify handshake MACs and apply rate limiting.
+        // Detour datagrams may lack a source address; fall back to
+        // the configured endpoint (or unspecified) so the cookie
+        // binding stays consistent across retries. Note the
+        // per-IP counter is charged once per candidate peer tried,
+        // so unknown-source handshakes to a multi-peer endpoint
+        // hit the cookie threshold sooner, never later.
+        let verify_src = src
+            .or(self.peers[peer_index].endpoint)
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let kind = match self
+            .rate_limiter
+            .verify_packet(verify_src, Packet::from_bytes(BytesMut::from(&data[..])))
+        {
+            Ok(kind) => kind,
+            Err(TunnResult::WriteToNetwork(cookie_reply)) => {
+                // Under load and no valid cookie: reply to the
+                // source. MAC1 alone does not authenticate the
+                // peer, so this must not roam the endpoint.
+                self.send_datagram_to(peer_index, wg_bytes(cookie_reply), src)
+                    .await;
+                return (Vec::new(), true);
+            }
+            Err(TunnResult::Err(e)) => {
+                eprintln!("wireguard verify error from {src:?}: {e:?}");
+                return (Vec::new(), false);
+            }
+            Err(_) => return (Vec::new(), false),
+        };
+        // Step 2: dispatch by packet type.
+        match self.peers[peer_index].tunn.handle_incoming_packet(kind) {
+            TunnResult::WriteToNetwork(out) => {
+                let out = wg_bytes(out);
+                if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
+                    eprintln!("wg write-to-network {} bytes", out.len());
+                }
+                self.roam(peer_index, src);
+                self.send_datagram(peer_index, out).await;
+                // Step 3: a session may now exist; flush the queue.
+                self.drain_queued(peer_index).await;
+                (Vec::new(), true)
+            }
+            TunnResult::WriteToTunnel(packet) => {
+                if packet.as_ref().is_empty() {
+                    // Authenticated keepalive: roam, nothing inner.
+                    self.roam(peer_index, src);
+                    return (Vec::new(), true);
+                }
+                // Step 4: validate the inner IP packet (version,
+                // header and total length; padding trimmed), then
+                // cryptokey routing against allowed_ips.
+                let validated = packet.try_into_ipvx().ok().and_then(|either| {
+                    if either.is_left() {
+                        let packet = either.left()?;
+                        let src_ip = IpAddr::V4(packet.header.source());
+                        Some((src_ip, packet.into_bytes().as_ref().to_vec()))
+                    } else {
+                        let packet = either.right()?;
+                        let src_ip = IpAddr::V6(packet.header.source());
+                        Some((src_ip, packet.into_bytes().as_ref().to_vec()))
+                    }
+                });
+                let Some((src_ip, inner)) = validated else {
                     if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
-                        eprintln!(
-                            "wg write-to-network {} bytes type={}",
-                            out.len(),
-                            out.first().copied().unwrap_or(0)
-                        );
+                        eprintln!("wg dropping invalid inner packet from {src:?}");
                     }
-                    let out = out.to_vec();
-                    // Roaming: authenticated peer traffic updates the
-                    // endpoint (wireguard-go); handshake responses
-                    // count once the session exists, which boringtun
-                    // has already validated by producing output.
-                    if let Some(src) = src {
-                        if self.peers[peer_index].detour_conn.is_none() {
-                            self.peers[peer_index].endpoint = Some(src);
-                        }
-                    }
-                    self.send_datagram(peer_index, out).await;
+                    return (Vec::new(), true);
+                };
+                if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
+                    eprintln!("wg inner {} bytes from {src_ip}", inner.len());
                 }
-                TunnResult::WriteToTunnelV4(packet, src_ip) => {
-                    if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
-                        eprintln!("wg inner v4 {} bytes from {src_ip}", packet.len());
-                    }
-                    let packet = packet.to_vec();
-                    if self.peers[peer_index]
-                        .allowed_ips
-                        .iter()
-                        .any(|p| prefix_match(p, IpAddr::V4(src_ip)))
-                    {
-                        if let Some(src) = src {
-                            if self.peers[peer_index].detour_conn.is_none() {
-                                self.peers[peer_index].endpoint = Some(src);
-                            }
-                        }
-                        inner.push(packet);
-                    }
+                if !self.peers[peer_index]
+                    .allowed_ips
+                    .iter()
+                    .any(|p| prefix_match(p, src_ip))
+                {
+                    return (Vec::new(), true);
                 }
-                TunnResult::WriteToTunnelV6(packet, src_ip) => {
-                    let packet = packet.to_vec();
-                    if self.peers[peer_index]
-                        .allowed_ips
-                        .iter()
-                        .any(|p| prefix_match(p, IpAddr::V6(src_ip)))
-                    {
-                        if let Some(src) = src {
-                            if self.peers[peer_index].detour_conn.is_none() {
-                                self.peers[peer_index].endpoint = Some(src);
-                            }
-                        }
-                        inner.push(packet);
-                    }
-                }
-                TunnResult::Done => break,
-                TunnResult::Err(e) => {
-                    eprintln!("wireguard decapsulate error from {src:?}: {e:?}");
-                    break;
-                }
+                self.roam(peer_index, src);
+                // Receiving data can promote a rekeyed session to
+                // current; flush anything queued meanwhile.
+                self.drain_queued(peer_index).await;
+                (vec![inner], true)
+            }
+            // Cookie reply consumed; no endpoint change.
+            TunnResult::Done => (Vec::new(), true),
+            TunnResult::Err(e) => {
+                eprintln!("wireguard decapsulate error from {src:?}: {e:?}");
+                (Vec::new(), false)
             }
         }
-        inner
     }
 }
 
@@ -573,6 +671,7 @@ async fn run_stack(
     tag: String,
     options: WireGuardOptions,
     peers: Vec<Peer>,
+    rate_limiter: Arc<RateLimiter>,
     socket: Option<Arc<UdpSocket>>,
     mtu: usize,
     udp_timeout: Duration,
@@ -585,6 +684,7 @@ async fn run_stack(
         .collect();
     let mut stack = Stack {
         peers,
+        rate_limiter,
         socket: socket.clone(),
         addresses: addresses.clone(),
         mtu,
@@ -820,7 +920,7 @@ async fn run_stack(
                         }
                     }
                     Cmd::Datagram { peer, src, data } => {
-                        let inner = stack.decapsulate(peer, src, data).await;
+                        let (inner, _handled) = stack.decapsulate(peer, src, data).await;
                         for packet in inner {
                             handle_inner(
                                 &engine, &tag, &addresses, udp_timeout, udp_nat_max,
@@ -845,7 +945,7 @@ async fn run_stack(
                     // Demux: configured/roamed endpoint match first;
                     // unknown sources try inbound-only peers, then
                     // every peer (handshake identifies the static
-                    // key; failures are dropped by boringtun).
+                    // key; failures are dropped by gotatun).
                     let mut candidates: Vec<usize> = stack.peers.iter().enumerate()
                         .filter(|(_, p)| p.endpoint == Some(src))
                         .map(|(i, _)| i).collect();
@@ -858,15 +958,16 @@ async fn run_stack(
                         candidates = (0..stack.peers.len()).collect();
                     }
                     for index in candidates {
-                        let inner = stack.decapsulate(index, Some(src), data.clone()).await;
-                        if !inner.is_empty() {
-                            for packet in inner {
-                                handle_inner(
-                                    &engine, &tag, &addresses, udp_timeout, udp_nat_max,
-                                    &mut device, &mut sockets, &mut flows, &flow_tx,
-                                    &mut udp_regs, &mut udp_nat, &udp_reply_tx, packet,
-                                );
-                            }
+                        let (inner, handled) =
+                            stack.decapsulate(index, Some(src), data.clone()).await;
+                        for packet in inner {
+                            handle_inner(
+                                &engine, &tag, &addresses, udp_timeout, udp_nat_max,
+                                &mut device, &mut sockets, &mut flows, &flow_tx,
+                                &mut udp_regs, &mut udp_nat, &udp_reply_tx, packet,
+                            );
+                        }
+                        if handled {
                             break;
                         }
                     }
@@ -906,12 +1007,13 @@ async fn run_stack(
                 }
             }
             _ = timer.tick() => {
-                // boringtun timers: handshake retransmit, keepalive,
-                // rekey (wireguard-go device timers).
+                // gotatun timers: handshake retransmit, keepalive,
+                // rekey (wireguard-go device timers). An expired
+                // handshake surfaces as Err(ConnectionExpired); the
+                // next outgoing packet starts a fresh handshake.
                 for index in 0..stack.peers.len() {
-                    let mut buf = vec![0u8; 2048];
-                    let out = match stack.peers[index].tunn.update_timers(&mut buf) {
-                        TunnResult::WriteToNetwork(data) => Some(data.to_vec()),
+                    let out = match stack.peers[index].tunn.update_timers() {
+                        Ok(Some(kind)) => Some(wg_bytes(kind)),
                         _ => None,
                     };
                     if let Some(data) = out {
