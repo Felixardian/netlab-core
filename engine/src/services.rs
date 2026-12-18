@@ -1254,6 +1254,7 @@ fn status_text(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Unknown",
     }
@@ -2234,26 +2235,38 @@ impl Engine {
             return;
         };
         let rel = if rest.is_empty() { "index.html" } else { rest };
-        // Path traversal guard (upstream http.FileServer cleans).
-        if rel.split('/').any(|part| part == "..") {
+        // Path traversal guard: reject parent segments, absolute
+        // paths (Path::join would replace the UI root) and
+        // backslashes; the canonical check below also stops
+        // symlink escapes. The request path is already
+        // percent-decoded, so %2e%2e lands here as "..".
+        if rel.starts_with('/') || rel.contains('\\') || rel.split('/').any(|part| part == "..") {
             self.respond_error(stream, api, 404, "Resource not found")
                 .await;
             return;
         }
-        let path = std::path::Path::new(dir).join(rel);
+        let root = std::path::Path::new(dir);
+        let index = root.join("index.html");
+        let path = root.join(rel);
         let path = if path.is_dir() {
             path.join("index.html")
         } else {
             path
         };
-        match std::fs::read(&path) {
-            Ok(body) => {
+        let resolved = match (std::fs::canonicalize(root), std::fs::canonicalize(&path)) {
+            (Ok(root_real), Ok(path_real)) if path_real.starts_with(&root_real) => Some(path_real),
+            _ => None,
+        };
+        if let Some(path) = resolved {
+            if let Ok(body) = std::fs::read(&path) {
                 let content_type = match path.extension().and_then(|e| e.to_str()) {
                     Some("html") => "text/html; charset=utf-8",
-                    Some("js") => "text/javascript",
+                    Some("js") | Some("mjs") => "text/javascript",
                     Some("css") => "text/css",
                     Some("json") => "application/json",
                     Some("png") => "image/png",
+                    Some("jpg") | Some("jpeg") => "image/jpeg",
+                    Some("gif") => "image/gif",
                     Some("svg") => "image/svg+xml",
                     Some("ico") => "image/x-icon",
                     Some("webp") => "image/webp",
@@ -2262,16 +2275,57 @@ impl Engine {
                     Some("ttf") => "font/ttf",
                     Some("map") => "application/json",
                     Some("txt") => "text/plain; charset=utf-8",
+                    Some("wasm") => "application/wasm",
                     _ => "application/octet-stream",
                 };
-                self.respond(stream, api, 200, content_type, &body, "")
+                // index.html must revalidate so a re-downloaded UI
+                // is picked up; hashed assets may cache.
+                let extra = if content_type.starts_with("text/html") {
+                    "Cache-Control: no-cache\r\n"
+                } else {
+                    ""
+                };
+                self.respond(stream, api, 200, content_type, &body, extra)
                     .await;
-            }
-            Err(_) => {
-                self.respond_error(stream, api, 404, "Resource not found")
-                    .await;
+                return;
             }
         }
+        if !index.is_file() {
+            // Not downloaded yet (or the download failed): the API
+            // keeps serving and startup was never blocked; say so
+            // explicitly instead of a bare 404.
+            let body = b"<!doctype html><html><head><meta charset=\"utf-8\"><title>external UI</title></head><body><h1>External UI not ready</h1><p>The web UI is still downloading in the background, or its download failed. Check the core log, then reload this page.</p></body></html>";
+            self.respond(
+                stream,
+                api,
+                503,
+                "text/html; charset=utf-8",
+                body,
+                "Cache-Control: no-store\r\nRetry-After: 5\r\n",
+            )
+            .await;
+            return;
+        }
+        // SPA fallback: an extensionless route is a client-side
+        // route, serve the app shell. Missing assets (with an
+        // extension) stay a real 404.
+        let last = rel.rsplit('/').next().unwrap_or(rel);
+        if !last.contains('.') {
+            if let Ok(body) = std::fs::read(&index) {
+                self.respond(
+                    stream,
+                    api,
+                    200,
+                    "text/html; charset=utf-8",
+                    &body,
+                    "Cache-Control: no-cache\r\n",
+                )
+                .await;
+                return;
+            }
+        }
+        self.respond_error(stream, api, 404, "Resource not found")
+            .await;
     }
 }
 

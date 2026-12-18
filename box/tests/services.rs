@@ -160,6 +160,18 @@ async fn clash_api_http_chain() {
     assert!(body.contains("<h1>ui</h1>"), "{body}");
     let (status, _) = http(api, "GET", "/ui/../secret", None, None).await;
     assert_eq!(status, 404);
+    // absolute-path and encoded traversal must not escape the root
+    let (status, _) = http(api, "GET", "/ui//etc/passwd", None, None).await;
+    assert_eq!(status, 404);
+    let (status, _) = http(api, "GET", "/ui/%2e%2e/secret", None, None).await;
+    assert_eq!(status, 404);
+    // SPA fallback: extensionless route serves the app shell,
+    // a missing asset stays 404
+    let (status, body) = http(api, "GET", "/ui/proxies/group", None, None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("<h1>ui</h1>"), "{body}");
+    let (status, _) = http(api, "GET", "/ui/assets/missing.js", None, None).await;
+    assert_eq!(status, 404);
 
     // configs: mode list from rules, default Rule
     let (status, body) = http(api, "GET", "/configs", Some("s3cret"), None).await;
@@ -763,7 +775,7 @@ async fn external_ui_download_serve_and_failure_does_not_block() {
     assert_eq!(hits.load(Ordering::SeqCst), 1, "existing UI re-downloaded");
 
     // Download failure (closed port, legacy detour field):
-    // startup succeeds, API serves, UI is 404.
+    // startup succeeds, API serves, UI reports not-ready.
     let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = closed.local_addr().unwrap();
     drop(closed);
@@ -790,6 +802,8 @@ async fn external_ui_download_serve_and_failure_does_not_block() {
     let (status, _) = http(api, "GET", "/version", None, None).await;
     assert_eq!(status, 200);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let (status, _) = http(api, "GET", "/ui/", None, None).await;
-    assert_eq!(status, 404);
+    // not downloaded: explicit not-ready page, API unaffected
+    let (status, body) = http(api, "GET", "/ui/", None, None).await;
+    assert_eq!(status, 503);
+    assert!(body.contains("not ready"), "{body}");
 }
