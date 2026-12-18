@@ -113,6 +113,9 @@ pub struct CacheFile {
     pub store_fakeip: bool,
     pub store_dns: bool,
     state: Mutex<Value>,
+    /// Engine logger: persistence failures must reach the host
+    /// log, not stderr (invisible on Android).
+    logger: Arc<Logger>,
 }
 
 impl CacheFile {
@@ -121,6 +124,7 @@ impl CacheFile {
         cache_id: String,
         store_fakeip: bool,
         store_dns: bool,
+        logger: Arc<Logger>,
     ) -> Result<CacheFile, CoreError> {
         let state = match std::fs::read_to_string(&path) {
             Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
@@ -133,6 +137,7 @@ impl CacheFile {
             store_fakeip,
             store_dns,
             state: Mutex::new(state),
+            logger,
         })
     }
 
@@ -180,7 +185,8 @@ impl CacheFile {
         let mut root = self.state.lock().unwrap();
         f(self.namespace(&mut root));
         if let Err(e) = self.save(&root) {
-            eprintln!("cache_file save failed: {e}");
+            self.logger
+                .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
         }
     }
 
@@ -737,11 +743,35 @@ impl Engine {
     }
 
     fn start_cache_file(&self) -> Result<(), CoreError> {
+        let has_fakeip = self
+            .options
+            .dns
+            .servers
+            .iter()
+            .any(|s| matches!(s.kind, option::DnsServerKind::FakeIp { .. }));
         let Some(options) = &self.options.experimental.cache_file else {
+            if has_fakeip {
+                self.log(
+                    LogLevel::Warn,
+                    "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
+                );
+            }
             return Ok(());
         };
         if !options.enabled {
+            if has_fakeip {
+                self.log(
+                    LogLevel::Warn,
+                    "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
+                );
+            }
             return Ok(());
+        }
+        if has_fakeip && !options.store_fakeip {
+            self.log(
+                LogLevel::Warn,
+                "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
+            );
         }
         // experimental/cachefile/cache.go New: default path cache.db.
         let path = options.path.clone().unwrap_or_else(|| "cache.db".into());
@@ -750,6 +780,7 @@ impl Engine {
             options.cache_id.clone().unwrap_or_default(),
             options.store_fakeip,
             options.store_dns || options.store_rdrc,
+            self.logger.clone(),
         )?);
         // clashmode Manager.Start: restore mode if still listed.
         if let Some(mode) = cache.load_mode() {
@@ -772,7 +803,11 @@ impl Engine {
         }
         if cache.store_fakeip {
             let (map, next4, next6) = cache.load_fakeip();
-            self.dns_state.restore_fakeip(map, next4, next6);
+            let restored = self.dns_state.restore_fakeip(map, next4, next6);
+            self.log(
+                LogLevel::Info,
+                format!("fakeip: restored {restored} mappings from cache_file"),
+            );
         }
         if cache.store_dns {
             let now = unix_now();

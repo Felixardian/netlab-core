@@ -400,6 +400,8 @@ impl Engine {
             remove_client_subnet: false,
             disable_optimistic_cache: false,
             timeout: None,
+            deadline: None,
+            used_server: None,
         };
         let start = Instant::now();
         let response =

@@ -176,6 +176,36 @@ tokio::task_local! {
     static GROUP_CHAIN: Arc<Mutex<(Vec<String>, bool)>>;
 }
 
+tokio::task_local! {
+    /// DNS exchange <-> dial recursion depth. A DNS detour dial
+    /// resolves the node server through DNS, whose detour dials
+    /// again...; each leg resets the detour `depth` parameter,
+    /// so this task-local is the bound that actually stops a
+    /// detour/domain_resolver cycle instead of recursing until
+    /// every stage times out.
+    static EXCHANGE_DIAL_DEPTH: usize;
+}
+
+pub(crate) const EXCHANGE_DIAL_MAX_DEPTH: usize = 48;
+
+/// Run `future` one recursion level deeper; error explicitly
+/// past the cap. `what` names the leg for the error message.
+pub(crate) async fn with_exchange_dial_guard<F>(
+    what: &str,
+    future: F,
+) -> Result<F::Output, CoreError>
+where
+    F: std::future::Future,
+{
+    let depth = EXCHANGE_DIAL_DEPTH.try_with(|d| *d).unwrap_or(0);
+    if depth >= EXCHANGE_DIAL_MAX_DEPTH {
+        return Err(msg(format!(
+            "dns/dial recursion too deep (>{EXCHANGE_DIAL_MAX_DEPTH} at {what}): possible dns detour/domain_resolver cycle"
+        )));
+    }
+    Ok(EXCHANGE_DIAL_DEPTH.scope(depth + 1, future).await)
+}
+
 pub(crate) fn record_group_chain(tag: &str) {
     let _ = GROUP_CHAIN.try_with(|chain| {
         let mut chain = chain.lock().unwrap();
@@ -944,7 +974,13 @@ impl Engine {
         Box<dyn std::future::Future<Output = Result<BoxStream, CoreError>> + Send + 'a>,
     > {
         let engine = self.clone();
-        Box::pin(async move { engine.dial_leaf_scoped(tag, target, depth).await })
+        let tag_owned = tag.to_string();
+        Box::pin(async move {
+            with_exchange_dial_guard(&format!("dial {tag_owned}"), async move {
+                engine.dial_leaf_scoped(&tag_owned, target, depth).await
+            })
+            .await?
+        })
     }
 
     async fn dial_leaf_scoped(
@@ -2270,7 +2306,10 @@ impl Engine {
                     detour.map(str::to_string),
                     domain_resolver.cloned(),
                     tls.cloned(),
-                    common::DialerOptions::default(),
+                    // Upload leg uses this node's own dialer
+                    // (the scope dial_leaf installed); passing
+                    // empty would now clear it.
+                    common::current_dialer_options(),
                 );
                 let download_dial = match options
                     .download_settings
@@ -2346,7 +2385,12 @@ impl Engine {
                 inbound: target.inbound.clone(),
                 meta: Default::default(),
             };
-            return Box::pin(self.dial_leaf(&leaf, &server_target, depth + 1)).await;
+            // Chain context: the bare tail error (e.g. connect
+            // to the detour's own server) otherwise reads as if
+            // the target itself were that address.
+            return Box::pin(self.dial_leaf(&leaf, &server_target, depth + 1))
+                .await
+                .map_err(|e| msg(format!("detour {leaf} -> {server}:{server_port}: {e}")));
         }
         let resolver = domain_resolver.or(self.options.route.default_domain_resolver.as_ref());
         let ips = self
@@ -2543,7 +2587,10 @@ impl Engine {
                 let server_addr = UdpAddr::new(server.clone(), server_port);
                 let conn =
                     Box::pin(engine.listen_packet_leaf(&leaf, &server_addr, &inbound, depth + 1))
-                        .await?;
+                        .await
+                        .map_err(|e| {
+                            msg(format!("detour {leaf} -> {server}:{server_port}: {e}"))
+                        })?;
                 return Ok(adapter::DatagramTransport::Packet(conn, server_addr));
             }
             let resolver =
@@ -2579,6 +2626,20 @@ impl Engine {
     }
 
     pub(crate) async fn listen_packet_leaf(
+        self: &Arc<Self>,
+        tag: &str,
+        dst: &UdpAddr,
+        inbound: &str,
+        depth: usize,
+    ) -> Result<PacketConn, CoreError> {
+        with_exchange_dial_guard(
+            &format!("listen_packet {tag}"),
+            self.listen_packet_leaf_scoped(tag, dst, inbound, depth),
+        )
+        .await?
+    }
+
+    async fn listen_packet_leaf_scoped(
         self: &Arc<Self>,
         tag: &str,
         dst: &UdpAddr,
@@ -3716,6 +3777,19 @@ impl Engine {
             .map(|i| i.tag.as_str())
             .collect();
         let mut tun_handles = HashMap::new();
+        if !tun_tags.is_empty()
+            && cfg!(target_os = "android")
+            && common::socket_protector().is_none()
+        {
+            // Without VpnService.protect, kernel egress sockets
+            // loop back into the tun and every direct/DoH dial
+            // times out. Warn loudly, do not block startup
+            // (host may register late / route may not need it).
+            self.log(
+                common::LogLevel::Warn,
+                "platform: tun inbound on Android but no socket protector registered; egress sockets will loop into the tun (host must provide protect_socket)",
+            );
+        }
         if !tun_tags.is_empty() {
             match platform {
                 Some(platform) => {
@@ -4093,6 +4167,12 @@ impl DialContext for Engine {
             let resp = engine.dns_exchange(&query, inbound).await?;
             Ok(resp.encode())
         })
+    }
+    fn dns_hijack_timeout(&self) -> std::time::Duration {
+        match self.arc_self() {
+            Ok(engine) => engine.dns_hijack_timeout(),
+            Err(_) => std::time::Duration::from_secs(35),
+        }
     }
     fn reverse_domain(&self, ip: std::net::IpAddr) -> Option<String> {
         if !self.options.dns.reverse_mapping {

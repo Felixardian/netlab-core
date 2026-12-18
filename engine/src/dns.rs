@@ -26,8 +26,13 @@
 //! Deviations (explicit): local transport only synthesizes A/AAAA via the
 //! system resolver (prefer_go is therefore a no-op: the system
 //! resolver is always used; same for dhcp/mdns prefer_go, which
-//! official only uses for the local transport); detour for
-//! UDP/QUIC servers only supports direct leaves; DNS server
+//! official only uses for the local transport); UDP server
+//! detour rides the detour outbound's packet connection, QUIC/H3
+//! detour only supports direct leaves; concurrent identical
+//! remote exchanges are singleflighted and remote failures /
+//! SERVFAIL are negative-cached for 5s (behavior not verified
+//! against official; local/fakeip/hosts servers are excluded);
+//! DNS server
 //! given as domain requires a domain_resolver or detour; EDNS
 //! subset is OPT + ECS only. dhcp/mdns interface enumeration
 //! reads /sys/class/net + /proc/net/if_inet6 (Linux/Android);
@@ -45,7 +50,7 @@
 use crate::Engine;
 use common::{msg, CoreError, Target};
 use option::{DnsAction, DnsRule, DnsServerKind, RemoteDns};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -366,9 +371,24 @@ fn decode_name(buf: &[u8], mut pos: usize) -> Result<(String, usize), CoreError>
 }
 
 type CacheKey = (String, String, u16);
+/// Singleflight/negative key: (server tag, name, qtype, ECS).
+type FlightKey = (String, String, u16, Option<String>);
+type FlightResult = Result<Message, String>;
+
+/// Short negative-cache window for remote exchange failures /
+/// SERVFAIL (see module deviations).
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+/// FakeIP mapping table cap; oldest mappings evict past this.
+const FAKEIP_MAX_MAPPINGS: usize = 65_536;
+
 #[derive(Default)]
 pub struct DnsState {
     cache: Mutex<HashMap<CacheKey, (Instant, Message)>>,
+    /// In-flight remote exchanges: concurrent identical queries
+    /// share one upstream exchange (singleflight).
+    inflight: Mutex<HashMap<FlightKey, tokio::sync::broadcast::Sender<FlightResult>>>,
+    /// Recent remote failures / SERVFAIL responses.
+    negative: Mutex<HashMap<FlightKey, (Instant, FlightResult)>>,
     fakeip: Mutex<FakeIpState>,
     hosts: Mutex<Option<HashMap<String, Vec<IpAddr>>>>,
     reverse: Mutex<HashMap<IpAddr, String>>,
@@ -395,14 +415,93 @@ struct FakeIpState {
     /// the other and churn allocations).
     by_domain: HashMap<(String, u16), IpAddr>,
     by_ip: HashMap<IpAddr, String>,
+    /// Allocation order for oldest-first eviction.
+    order: VecDeque<(String, u16)>,
     next4: u32,
     next6: u128,
+}
+
+impl FakeIpState {
+    fn evict(&mut self, key: &(String, u16)) {
+        if let Some(ip) = self.by_domain.remove(key) {
+            if self.by_ip.get(&ip).map(|d| d == &key.0).unwrap_or(false) {
+                self.by_ip.remove(&ip);
+            }
+        }
+    }
+
+    /// Allocate (or return the existing) fake address for
+    /// `domain`/`qtype` inside `base`/`prefix` (`bits` = 32/128).
+    /// The offset counter is bounded by the prefix: past the
+    /// last in-range address it wraps to the first, evicting
+    /// whoever held the reused address; the table itself is
+    /// capped with oldest-first eviction. Allocation never
+    /// leaves the configured range.
+    fn allocate(&mut self, domain: &str, qtype: u16, base: u128, prefix: u32, bits: u32) -> IpAddr {
+        let key = (domain.to_ascii_lowercase(), qtype);
+        if let Some(ip) = self.by_domain.get(&key) {
+            return *ip;
+        }
+        let host_bits = bits.saturating_sub(prefix);
+        let range_size: u128 = if host_bits >= 128 {
+            u128::MAX
+        } else {
+            1u128 << host_bits
+        };
+        let network = if host_bits >= 128 {
+            0
+        } else {
+            base & !(range_size - 1)
+        };
+        // Largest offset from `base` still inside the prefix.
+        let max_offset = network
+            .saturating_add(range_size - 1)
+            .saturating_sub(base)
+            .max(1);
+        let offset = if bits == 32 {
+            self.next4 = self.next4.wrapping_add(1);
+            if self.next4 as u128 > max_offset {
+                self.next4 = 1;
+            }
+            self.next4 as u128
+        } else {
+            self.next6 = self.next6.wrapping_add(1);
+            if self.next6 > max_offset {
+                self.next6 = 1;
+            }
+            self.next6
+        };
+        let value = base + offset;
+        let ip = if bits == 32 {
+            IpAddr::V4(Ipv4Addr::from(value as u32))
+        } else {
+            IpAddr::V6(Ipv6Addr::from(value))
+        };
+        // Wrapped/reused address: evict its previous owner.
+        if let Some(previous) = self.by_ip.get(&ip).cloned() {
+            if previous.to_ascii_lowercase() != key.0 {
+                self.evict(&(previous.to_ascii_lowercase(), qtype));
+            }
+        }
+        while self.by_domain.len() >= FAKEIP_MAX_MAPPINGS {
+            match self.order.pop_front() {
+                Some(oldest) => self.evict(&oldest),
+                None => break,
+            }
+        }
+        self.by_domain.insert(key.clone(), ip);
+        self.by_ip.insert(ip, domain.to_string());
+        self.order.push_back(key);
+        ip
+    }
 }
 
 impl DnsState {
     pub fn new() -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+            negative: Mutex::new(HashMap::new()),
             fakeip: Mutex::new(FakeIpState::default()),
             hosts: Mutex::new(None),
             reverse: Mutex::new(HashMap::new()),
@@ -427,12 +526,15 @@ impl DnsState {
     /// (experimental/clashmode/manager.go).
     pub fn clear_cache(&self) {
         self.cache.lock().unwrap().clear();
+        self.negative.lock().unwrap().clear();
     }
 
     /// Restore persisted fakeip mappings (cache_file store_fakeip,
     /// experimental/cachefile/fakeip.go).
-    pub fn restore_fakeip(&self, map: HashMap<String, String>, next4: u32, next6: u128) {
+    /// Returns how many mappings were restored.
+    pub fn restore_fakeip(&self, map: HashMap<String, String>, next4: u32, next6: u128) -> usize {
         let mut state = self.fakeip.lock().unwrap();
+        let mut restored = 0;
         for (key, ip) in map {
             if let Ok(ip) = ip.parse::<IpAddr>() {
                 // Snapshot keys are `domain#4` / `domain#6`;
@@ -443,14 +545,17 @@ impl DnsState {
                     Some((domain, "6")) => (domain.to_string(), TYPE_AAAA),
                     _ => (key, if ip.is_ipv6() { TYPE_AAAA } else { TYPE_A }),
                 };
-                state
-                    .by_domain
-                    .insert((domain.to_ascii_lowercase(), qtype), ip);
+                let key = (domain.to_ascii_lowercase(), qtype);
+                if state.by_domain.insert(key.clone(), ip).is_none() {
+                    state.order.push_back(key);
+                    restored += 1;
+                }
                 state.by_ip.insert(ip, domain);
             }
         }
         state.next4 = state.next4.max(next4);
         state.next6 = state.next6.max(next6);
+        restored
     }
 
     pub fn fakeip_snapshot(&self) -> (HashMap<String, String>, u32, u128) {
@@ -493,6 +598,15 @@ pub struct QueryCtx<'a> {
     pub remove_client_subnet: bool,
     pub disable_optimistic_cache: bool,
     pub timeout: Option<Duration>,
+    /// Total exchange deadline (dial/TLS/read/group share it),
+    /// set by exchange_via from `timeout`/dns timeout; nested
+    /// exchanges inherit it instead of each getting a fresh
+    /// per-stage timeout.
+    pub deadline: Option<tokio::time::Instant>,
+    /// Actual server tag the exchange reached, for failure
+    /// logs (rule routing otherwise hides it behind a
+    /// placeholder).
+    pub used_server: Option<Arc<Mutex<Option<String>>>>,
 }
 
 impl<'a> QueryCtx<'a> {
@@ -507,6 +621,8 @@ impl<'a> QueryCtx<'a> {
             remove_client_subnet: false,
             disable_optimistic_cache: false,
             timeout: None,
+            deadline: None,
+            used_server: None,
         }
     }
     fn with_options(&self, options: &option::DnsActionOptions) -> Self {
@@ -528,18 +644,87 @@ impl<'a> QueryCtx<'a> {
                 .as_deref()
                 .and_then(parse_duration)
                 .or(self.timeout),
+            deadline: self.deadline,
+            used_server: self.used_server.clone(),
+        }
+    }
+    fn with_deadline(&self, deadline: tokio::time::Instant) -> Self {
+        Self {
+            inbound: self.inbound,
+            server: self.server,
+            disable_cache: self.disable_cache,
+            rewrite_ttl: self.rewrite_ttl,
+            skip_fakeip: self.skip_fakeip,
+            client_subnet: self.client_subnet.clone(),
+            remove_client_subnet: self.remove_client_subnet,
+            disable_optimistic_cache: self.disable_optimistic_cache,
+            timeout: self.timeout,
+            deadline: Some(deadline),
+            used_server: self.used_server.clone(),
         }
     }
 }
 
 impl Engine {
-    pub(crate) fn dns_timeout(&self) -> Duration {
+    pub fn dns_timeout(&self) -> Duration {
         self.options
             .dns
             .timeout
             .as_deref()
             .and_then(parse_duration)
             .unwrap_or(Duration::from_secs(10))
+    }
+
+    /// Remaining budget of an exchange: the shared deadline
+    /// when set, else the action/dns timeout.
+    fn ctx_remaining(&self, ctx: &QueryCtx<'_>) -> Duration {
+        match ctx.deadline {
+            Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
+            None => ctx.timeout.unwrap_or_else(|| self.dns_timeout()),
+        }
+    }
+
+    /// Worst-case bound for one hijacked exchange: the largest
+    /// configured per-exchange timeout (dns timeout or any rule
+    /// action timeout) times the pipeline stages that can each
+    /// spend it (evaluate actions + the terminal exchange),
+    /// plus slack. The tun outer timeout uses this so it never
+    /// cuts an exchange the DNS layer is still entitled to run.
+    pub fn dns_hijack_timeout(&self) -> Duration {
+        fn scan(rule: &DnsRule, base: &mut Duration, evaluates: &mut u32) {
+            match rule {
+                DnsRule::Default { action, .. } => scan_action(action, base, evaluates),
+                DnsRule::Logical { rules, action, .. } => {
+                    for rule in rules {
+                        scan(rule, base, evaluates);
+                    }
+                    scan_action(action, base, evaluates);
+                }
+            }
+        }
+        fn scan_action(action: &DnsAction, base: &mut Duration, evaluates: &mut u32) {
+            let options = match action {
+                DnsAction::Route { options, .. } => Some(options),
+                DnsAction::Evaluate { options, .. } => {
+                    *evaluates += 1;
+                    Some(options)
+                }
+                DnsAction::RouteOptions { options } => Some(options),
+                _ => None,
+            };
+            if let Some(timeout) = options
+                .and_then(|o| o.timeout.as_deref())
+                .and_then(parse_duration)
+            {
+                *base = (*base).max(timeout);
+            }
+        }
+        let mut base = self.dns_timeout();
+        let mut evaluates = 0;
+        for rule in &self.options.dns.rules {
+            scan(rule, &mut base, &mut evaluates);
+        }
+        base * (evaluates + 1) + Duration::from_secs(2)
     }
 
     /// Exchange a raw DNS message through the rule pipeline
@@ -589,6 +774,8 @@ impl Engine {
             remove_client_subnet: ctx.remove_client_subnet,
             disable_optimistic_cache: ctx.disable_optimistic_cache,
             timeout: ctx.timeout,
+            deadline: ctx.deadline,
+            used_server: ctx.used_server.clone(),
         };
         for (rule_index, rule) in self.options.dns.rules.iter().enumerate() {
             let response_ips: Vec<IpAddr> = evaluated
@@ -613,7 +800,7 @@ impl Engine {
                         .or_else(|| self.default_dns_server(ctx.skip_fakeip));
                     return match tag {
                         Some(tag) => self.exchange_via(query, &tag, &sub).await,
-                        None => self.exchange_local(query, &[]).await,
+                        None => self.exchange_local(query, &[], &sub).await,
                     };
                 }
                 DnsAction::Evaluate {
@@ -628,7 +815,7 @@ impl Engine {
                         .or_else(|| self.default_dns_server(ctx.skip_fakeip));
                     evaluated = Some(match tag {
                         Some(tag) => self.exchange_via(query, &tag, &sub).await?,
-                        None => self.exchange_local(query, &[]).await?,
+                        None => self.exchange_local(query, &[], &sub).await?,
                     });
                 }
                 DnsAction::Respond => {
@@ -681,7 +868,7 @@ impl Engine {
         }
         match self.default_dns_server(ctx.skip_fakeip) {
             Some(tag) => self.exchange_via(query, &tag, &pending).await,
-            None => self.exchange_local(query, &[]).await,
+            None => self.exchange_local(query, &[], &pending).await,
         }
     }
 
@@ -716,6 +903,19 @@ impl Engine {
         tag: &str,
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
+        crate::with_exchange_dial_guard(
+            &format!("dns exchange via {tag}"),
+            self.exchange_via_inner(query, tag, ctx),
+        )
+        .await?
+    }
+
+    async fn exchange_via_inner(
+        self: &Arc<Self>,
+        query: &Message,
+        tag: &str,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<Message, CoreError> {
         let server = self
             .options
             .dns
@@ -731,6 +931,16 @@ impl Engine {
                 _ => Err(msg("dns: only fakeip server available for real resolution")),
             };
         }
+        if let Some(slot) = &ctx.used_server {
+            *slot.lock().unwrap() = Some(tag.to_string());
+        }
+        // One total deadline for the whole exchange (resolve +
+        // dial + TLS + read; group members share it), instead of
+        // a fresh timeout per stage stacking past any outer
+        // bound. Nested exchanges inherit the caller's deadline.
+        let deadline = ctx.deadline.unwrap_or_else(|| {
+            tokio::time::Instant::now() + ctx.timeout.unwrap_or_else(|| self.dns_timeout())
+        });
         let question = &query.questions[0];
         // FakeIP answers must never enter the shared DNS cache:
         // with independent_cache off the key has no server tag,
@@ -825,6 +1035,127 @@ impl Engine {
                 }
             }
         }
+        // Singleflight + short negative cache for remote
+        // servers only: local/fakeip/hosts/group servers answer
+        // locally (or fan out to member exchanges, which are
+        // themselves singleflighted) and must not be negative-
+        // cached. Deviation from official, see module docs.
+        let remote = matches!(
+            server.kind,
+            DnsServerKind::Udp(_)
+                | DnsServerKind::Tcp(_)
+                | DnsServerKind::Tls(_)
+                | DnsServerKind::Https { .. }
+                | DnsServerKind::Quic(_)
+                | DnsServerKind::H3 { .. }
+        );
+        let flight_key: FlightKey = (
+            tag.to_string(),
+            question.name.to_ascii_lowercase(),
+            question.qtype,
+            if ctx.remove_client_subnet {
+                None
+            } else {
+                ctx.client_subnet
+                    .clone()
+                    .or_else(|| self.options.dns.client_subnet.clone())
+            },
+        );
+        if remote && cacheable {
+            let negative = self
+                .dns_state
+                .negative
+                .lock()
+                .unwrap()
+                .get(&flight_key)
+                .filter(|(until, _)| *until > Instant::now())
+                .map(|(_, result)| result.clone());
+            if let Some(result) = negative {
+                return match result {
+                    Ok(mut resp) => {
+                        resp.id = query.id;
+                        Ok(resp)
+                    }
+                    Err(error) => Err(msg(format!("{error} (negative cache)"))),
+                };
+            }
+        }
+        enum Flight {
+            Leader(tokio::sync::broadcast::Sender<FlightResult>),
+            Follower(tokio::sync::broadcast::Receiver<FlightResult>),
+            Solo,
+        }
+        let flight = if remote {
+            let mut inflight = self.dns_state.inflight.lock().unwrap();
+            match inflight.get(&flight_key) {
+                Some(sender) => Flight::Follower(sender.subscribe()),
+                None => {
+                    let (sender, _) = tokio::sync::broadcast::channel(1);
+                    inflight.insert(flight_key.clone(), sender.clone());
+                    Flight::Leader(sender)
+                }
+            }
+        } else {
+            Flight::Solo
+        };
+        if let Flight::Follower(mut receiver) = flight {
+            // Share the leader's upstream exchange; our own
+            // deadline still bounds the wait.
+            return match tokio::time::timeout_at(deadline, receiver.recv()).await {
+                Ok(Ok(Ok(mut resp))) => {
+                    resp.id = query.id;
+                    Ok(resp)
+                }
+                Ok(Ok(Err(error))) => Err(msg(error)),
+                Ok(Err(_)) => Err(msg(format!(
+                    "dns: exchange via {tag} aborted (singleflight leader dropped)"
+                ))),
+                Err(_) => Err(msg(format!("dns: exchange via {tag} timeout"))),
+            };
+        }
+        let result = self
+            .exchange_via_upstream(query, tag, server, ctx, &key, cacheable, deadline)
+            .await;
+        if remote && cacheable {
+            let negative = match &result {
+                Err(error) => Some(Err(error.to_string())),
+                Ok(resp) if resp.rcode() == 2 => Some(Ok(resp.clone())),
+                _ => None,
+            };
+            if let Some(negative) = negative {
+                let mut table = self.dns_state.negative.lock().unwrap();
+                if table.len() >= 4096 {
+                    table.retain(|_, (until, _)| *until > Instant::now());
+                }
+                table.insert(
+                    flight_key.clone(),
+                    (Instant::now() + NEGATIVE_CACHE_TTL, negative),
+                );
+            }
+        }
+        if let Flight::Leader(sender) = flight {
+            self.dns_state.inflight.lock().unwrap().remove(&flight_key);
+            let shared: FlightResult = match &result {
+                Ok(resp) => Ok(resp.clone()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = sender.send(shared);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_via_upstream(
+        self: &Arc<Self>,
+        query: &Message,
+        tag: &str,
+        server: &option::DnsServer,
+        ctx: &QueryCtx<'_>,
+        key: &CacheKey,
+        cacheable: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<Message, CoreError> {
+        let question = &query.questions[0];
         // client_subnet EDNS ECS injection (option/dns.go
         // DNSClientOptions.client_subnet; action-level wins,
         // remove_client_subnet strips).
@@ -853,7 +1184,13 @@ impl Engine {
         } else {
             query
         };
-        let mut resp = self.transport_exchange(query, &server.kind, ctx).await?;
+        let sub_ctx = ctx.with_deadline(deadline);
+        let mut resp = tokio::time::timeout_at(
+            deadline,
+            self.transport_exchange(query, &server.kind, &sub_ctx),
+        )
+        .await
+        .map_err(|_| msg(format!("dns: exchange via {tag} timeout")))??;
         if self.options.dns.reverse_mapping {
             let ips: Vec<IpAddr> = resp.answers.iter().filter_map(|rr| rr.ip()).collect();
             if !ips.is_empty() {
@@ -922,15 +1259,32 @@ impl Engine {
         kind: &DnsServerKind,
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
-        let timeout = ctx.timeout.unwrap_or_else(|| self.dns_timeout());
+        let timeout = self.ctx_remaining(ctx);
         match kind {
             DnsServerKind::Udp(remote) => {
                 let addr = self.remote_addr(remote, 53, ctx).await?;
-                let resp = common::with_dialer_options(
-                    remote.dialer.clone(),
-                    udp_exchange(addr, query, timeout),
-                )
-                .await?;
+                // Detour rides the detour outbound's packet
+                // connection (previously ignored: the query went
+                // direct regardless of the configured detour).
+                let resp = match &remote.detour {
+                    Some(detour) => self
+                        .udp_exchange_detour(detour, addr, query, timeout, ctx.inbound)
+                        .await
+                        .map_err(|e| {
+                            msg(format!(
+                                "detour {detour} -> {}:{}: {e}",
+                                remote.server,
+                                remote.server_port.unwrap_or(53)
+                            ))
+                        })?,
+                    None => {
+                        common::with_dialer_options(
+                            remote.dialer.clone(),
+                            udp_exchange(addr, query, timeout),
+                        )
+                        .await?
+                    }
+                };
                 if resp.flags & 0x0200 != 0 {
                     // TC bit: retry over TCP (dns/transport/udp.go
                     // truncation handling).
@@ -945,9 +1299,10 @@ impl Engine {
             }
             DnsServerKind::Tls(remote) => {
                 let stream = self.dial_remote(remote, 853, ctx).await?;
-                let mut tls = tokio::time::timeout(timeout, tls_connect(stream, remote))
-                    .await
-                    .map_err(|_| msg("dns: tls handshake timeout"))??;
+                let mut tls =
+                    tokio::time::timeout(self.ctx_remaining(ctx), tls_connect(stream, remote))
+                        .await
+                        .map_err(|_| msg("dns: tls handshake timeout"))??;
                 tcp_exchange(&mut tls, query, timeout).await
             }
             DnsServerKind::Https {
@@ -998,7 +1353,7 @@ impl Engine {
                         "dns local server detour {detour}: unimplemented (system resolver address unknown)"
                     )));
                 }
-                self.exchange_local(query, neighbor_domain).await
+                self.exchange_local(query, neighbor_domain, ctx).await
             }
             DnsServerKind::Dhcp {
                 interface, detour, ..
@@ -1033,7 +1388,7 @@ impl Engine {
                 if *accept_default_resolvers {
                     // accept_default_resolvers: fall back to the
                     // host default resolvers (local transport).
-                    self.exchange_local(query, &[]).await
+                    self.exchange_local(query, &[], ctx).await
                 } else {
                     Err(msg(format!(
                         "dns {type_name} server: unimplemented (depends on endpoint {}; set accept_default_resolvers for host resolvers)",
@@ -1068,9 +1423,13 @@ impl Engine {
                                 listen.listen_port
                             },
                         );
-                        udp_exchange(addr, query, std::time::Duration::from_secs(10)).await
+                        common::with_dialer_options(
+                            common::DialerOptions::default(),
+                            udp_exchange(addr, query, self.ctx_remaining(ctx)),
+                        )
+                        .await
                     }
-                    None if *accept_default_resolvers => self.exchange_local(query, &[]).await,
+                    None if *accept_default_resolvers => self.exchange_local(query, &[], ctx).await,
                     None => Err(msg(format!(
                         "dns resolved server: service {service} not found"
                     ))),
@@ -1147,19 +1506,26 @@ impl Engine {
         if let Some(detour) = &remote.detour {
             let leaf = self.resolve_group(detour, 0)?;
             return tokio::time::timeout(
-                self.dns_timeout(),
+                self.ctx_remaining(ctx),
                 Box::pin(self.dial_leaf(&leaf, &target, 0)),
             )
             .await
-            .map_err(|_| msg("dns: connect timeout"))?;
+            .map_err(|_| {
+                msg(format!(
+                    "detour {leaf} -> {}:{port}: dns connect timeout",
+                    remote.server
+                ))
+            })?
+            .map_err(|e| msg(format!("detour {leaf} -> {}:{port}: {e}", remote.server)));
         }
         let addr = self.remote_addr(remote, default_port, ctx).await?;
         let stream = tokio::time::timeout(
-            self.dns_timeout(),
+            self.ctx_remaining(ctx),
             common::with_dialer_options(remote.dialer.clone(), common::connect_tcp(addr)),
         )
         .await
-        .map_err(|_| msg("dns: connect timeout"))??;
+        .map_err(|_| msg(format!("dns: connect {}:{port} timeout", remote.server)))?
+        .map_err(|e| msg(format!("{}:{port}: {e}", remote.server)))?;
         Ok(Box::pin(stream))
     }
 
@@ -1176,7 +1542,7 @@ impl Engine {
         let path = path.unwrap_or("/dns-query");
         let method = method.unwrap_or("POST");
         let stream = self.dial_remote(remote, 443, ctx).await?;
-        let mut tls = tokio::time::timeout(self.dns_timeout(), tls_connect(stream, remote))
+        let mut tls = tokio::time::timeout(self.ctx_remaining(ctx), tls_connect(stream, remote))
             .await
             .map_err(|_| msg("dns: tls handshake timeout"))??;
         let host = remote
@@ -1212,7 +1578,9 @@ impl Engine {
         // Content-Length / terminal chunk are in; an EOF error
         // with a parseable response is success.
         let mut raw = Vec::new();
-        let read_deadline = tokio::time::Instant::now() + self.dns_timeout();
+        let read_deadline = ctx
+            .deadline
+            .unwrap_or_else(|| tokio::time::Instant::now() + self.ctx_remaining(ctx));
         loop {
             if http_response_complete(&raw) {
                 break;
@@ -1274,7 +1642,7 @@ impl Engine {
         remote: &RemoteDns,
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
-        let timeout = ctx.timeout.unwrap_or_else(|| self.dns_timeout());
+        let timeout = self.ctx_remaining(ctx);
         let conn = self.quic_connect(remote, 853, "doq", ctx).await?;
         let exchange = async {
             let (mut send, mut recv) = conn
@@ -1314,7 +1682,7 @@ impl Engine {
         headers: &[(String, String)],
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
-        let timeout = ctx.timeout.unwrap_or_else(|| self.dns_timeout());
+        let timeout = self.ctx_remaining(ctx);
         let conn = self.quic_connect(remote, 443, "h3", ctx).await?;
         let path = path.unwrap_or("/dns-query");
         let method = method.unwrap_or("POST");
@@ -1434,8 +1802,20 @@ impl Engine {
         } else {
             "0.0.0.0:0".parse().unwrap()
         };
+        // Self-built socket so fd protection (Android
+        // VpnService.protect) and the server's dialer options
+        // apply before any packet leaves; Endpoint::client
+        // would create an unprotected socket that loops into
+        // the tun.
+        let socket = common::with_dialer_options(remote.dialer.clone(), async move {
+            common::bind_udp_std(bind)
+        })
+        .await
+        .map_err(|e| msg(format!("dns quic socket: {e}")))?;
+        let runtime = quinn::default_runtime().ok_or_else(|| msg("dns quic: no async runtime"))?;
         let mut endpoint =
-            quinn::Endpoint::client(bind).map_err(|e| msg(format!("dns quic endpoint: {e}")))?;
+            quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, runtime)
+                .map_err(|e| msg(format!("dns quic endpoint: {e}")))?;
         endpoint.set_default_client_config(client_config);
         let server_name = remote
             .tls_server_name
@@ -1444,7 +1824,7 @@ impl Engine {
         let connecting = endpoint
             .connect(addr, &server_name)
             .map_err(|e| msg(format!("dns quic connect: {e}")))?;
-        let conn = tokio::time::timeout(self.dns_timeout(), connecting)
+        let conn = tokio::time::timeout(self.ctx_remaining(ctx), connecting)
             .await
             .map_err(|_| msg("dns: quic connect timeout"))?
             .map_err(|e| msg(format!("dns quic: {e}")))?;
@@ -1462,8 +1842,9 @@ impl Engine {
         &self,
         query: &Message,
         transport: &common::LocalDnsTransport,
+        ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
-        let timeout = self.dns_timeout();
+        let timeout = self.ctx_remaining(ctx);
         if transport.raw {
             let exchange = transport.exchange.clone().ok_or_else(|| {
                 msg("dns local server: LocalDNSTransport raw=true but no exchange callback")
@@ -1553,13 +1934,14 @@ impl Engine {
         &self,
         query: &Message,
         neighbor_domain: &[String],
+        ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
         // libbox platformTransport.Exchange: host
         // LocalDNSTransport wins over the system resolver; on
         // Android the system resolver would loop into the TUN.
         let transport = self.local_dns_transport.lock().unwrap().clone();
         if let Some(transport) = transport {
-            return self.exchange_local_platform(query, &transport).await;
+            return self.exchange_local_platform(query, &transport, ctx).await;
         }
         if self
             .require_local_dns_transport
@@ -1585,7 +1967,16 @@ impl Engine {
         let mut addrs = Vec::new();
         let mut last_err = None;
         for candidate in &candidates {
-            match tokio::net::lookup_host((candidate.as_str(), 0)).await {
+            match tokio::time::timeout(
+                self.ctx_remaining(ctx),
+                tokio::net::lookup_host((candidate.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "local dns lookup timeout")
+            })
+            .and_then(|result| result)
+            {
                 Ok(found) => {
                     addrs = found.collect();
                     if !addrs.is_empty() {
@@ -1677,40 +2068,21 @@ impl Engine {
         let question = &query.questions[0];
         let mut resp = query.response_to(0);
         let mut state = self.dns_state.fakeip.lock().unwrap();
-        let key = question.name.to_ascii_lowercase();
         match question.qtype {
             TYPE_A => {
-                if let Some((base, _, _)) = inet4_range.and_then(option::parse_cidr) {
-                    let ip = match state.by_domain.get(&(key.clone(), TYPE_A)) {
-                        Some(IpAddr::V4(ip)) => *ip,
-                        _ => {
-                            state.next4 += 1;
-                            let ip = Ipv4Addr::from(base as u32 + state.next4);
-                            state
-                                .by_domain
-                                .insert((key.clone(), TYPE_A), IpAddr::V4(ip));
-                            state.by_ip.insert(IpAddr::V4(ip), question.name.clone());
-                            ip
-                        }
-                    };
-                    resp.answers.push(Record::a(&question.name, 600, ip));
+                if let Some((base, prefix, _)) = inet4_range.and_then(option::parse_cidr) {
+                    let ip = state.allocate(&question.name, TYPE_A, base, prefix, 32);
+                    if let IpAddr::V4(ip) = ip {
+                        resp.answers.push(Record::a(&question.name, 600, ip));
+                    }
                 }
             }
             TYPE_AAAA => {
-                if let Some((base, _, _)) = inet6_range.and_then(option::parse_cidr) {
-                    let ip = match state.by_domain.get(&(key.clone(), TYPE_AAAA)) {
-                        Some(IpAddr::V6(ip)) => *ip,
-                        _ => {
-                            state.next6 += 1;
-                            let ip = Ipv6Addr::from(base + state.next6);
-                            state
-                                .by_domain
-                                .insert((key.clone(), TYPE_AAAA), IpAddr::V6(ip));
-                            state.by_ip.insert(IpAddr::V6(ip), question.name.clone());
-                            ip
-                        }
-                    };
-                    resp.answers.push(Record::aaaa(&question.name, 600, ip));
+                if let Some((base, prefix, _)) = inet6_range.and_then(option::parse_cidr) {
+                    let ip = state.allocate(&question.name, TYPE_AAAA, base, prefix, 128);
+                    if let IpAddr::V6(ip) = ip {
+                        resp.answers.push(Record::aaaa(&question.name, 600, ip));
+                    }
                 }
             }
             _ => {}
@@ -1769,20 +2141,41 @@ impl Engine {
             "ipv6_only" => (false, true),
             _ => (true, true),
         };
+        // A and AAAA concurrently (dns/client.go Lookup): a
+        // dead upstream otherwise costs one full timeout per
+        // family in series before a dial can even start.
+        let lookup = |qtype: u16, want: bool| {
+            let engine = self.clone();
+            let domain = domain.to_string();
+            let server = server.map(str::to_string);
+            let inbound = inbound.to_string();
+            async move {
+                if !want {
+                    return (
+                        qtype,
+                        Ok(Message::query(0, &domain, qtype).response_to(0)),
+                        None,
+                    );
+                }
+                let query = Message::query(rand_id(), &domain, qtype);
+                let used_server = Arc::new(Mutex::new(None));
+                let ctx = QueryCtx {
+                    server: server.as_deref(),
+                    skip_fakeip,
+                    used_server: Some(used_server.clone()),
+                    ..QueryCtx::basic(&inbound)
+                };
+                let result = Box::pin(engine.dns_exchange_ctx(&query, &ctx)).await;
+                let used = used_server.lock().unwrap().clone();
+                (qtype, result, used)
+            }
+        };
+        let (a_result, aaaa_result) = tokio::join!(lookup(TYPE_A, want4), lookup(TYPE_AAAA, want6));
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
         let mut last_err: Option<CoreError> = None;
-        for (qtype, want) in [(TYPE_A, want4), (TYPE_AAAA, want6)] {
-            if !want {
-                continue;
-            }
-            let query = Message::query(rand_id(), domain, qtype);
-            let ctx = QueryCtx {
-                server,
-                skip_fakeip,
-                ..QueryCtx::basic(inbound)
-            };
-            match Box::pin(self.dns_exchange_ctx(&query, &ctx)).await {
+        for (qtype, result, used) in [a_result, aaaa_result] {
+            match result {
                 Ok(resp) => {
                     for rr in &resp.answers {
                         if let Some(ip) = rr.ip() {
@@ -1803,15 +2196,15 @@ impl Engine {
                 Err(e) => {
                     // dns/client.go Lookup: a failed family does not
                     // mask the other, but when nothing resolves the
-                    // underlying exchange error is the diagnosis
-                    // (previously ipv4_only swallowed it into a bare
-                    // "no addresses", hiding bootstrap failures).
+                    // underlying exchange error is the diagnosis.
+                    // Name the actual server the exchange reached
+                    // (rule routing hides it otherwise).
                     self.log(
                         common::LogLevel::Warn,
                         format!(
                             "dns: lookup {domain} type {} via {} failed: {e}",
                             if qtype == TYPE_A { "A" } else { "AAAA" },
-                            server.unwrap_or("<routing>")
+                            used.as_deref().or(server).unwrap_or("<no server reached>")
                         ),
                     );
                     last_err = Some(e);
@@ -1863,16 +2256,8 @@ fn rand_id() -> u16 {
 }
 
 pub fn parse_duration(s: &str) -> Option<Duration> {
-    // Go duration subset: "300ms", "5s", "3m", "1h", plain seconds.
-    let s = s.trim();
-    for (suffix, mult) in [("ms", 0.001f64), ("s", 1.0), ("m", 60.0), ("h", 3600.0)] {
-        if let Some(num) = s.strip_suffix(suffix) {
-            if let Ok(v) = num.parse::<f64>() {
-                return Some(Duration::from_secs_f64(v * mult));
-            }
-        }
-    }
-    s.parse::<f64>().ok().map(Duration::from_secs_f64)
+    // Single central parser (option): Go units plus d/w/y.
+    option::parse_duration(s)
 }
 
 /// UDP exchange; destination is the configured server address
@@ -2308,7 +2693,7 @@ impl Engine {
         if state.servers.is_empty() {
             return Err(msg("dhcp: empty DNS servers from response"));
         }
-        let timeout = ctx.timeout.unwrap_or_else(|| self.dns_timeout());
+        let timeout = self.ctx_remaining(ctx);
         // dhcp_shared.go exchangeWithTransports + ExchangeNames:
         // search-domain candidates for single-label names, each
         // tried with attempts=2 sequential rounds over the
@@ -2336,7 +2721,13 @@ impl Engine {
                             self.udp_exchange_detour(detour, addr, &fanout, timeout, ctx.inbound)
                                 .await
                         }
-                        None => udp_exchange(addr, &fanout, timeout).await,
+                        None => {
+                            common::with_dialer_options(
+                                common::DialerOptions::default(),
+                                udp_exchange(addr, &fanout, timeout),
+                            )
+                            .await
+                        }
                     };
                     match result {
                         Ok(resp) => {
@@ -2576,7 +2967,7 @@ impl Engine {
         timeout: Duration,
         inbound: &str,
     ) -> Result<Message, CoreError> {
-        let leaf = self.resolve_group(detour, 0)?;
+        let leaf = self.resolve_group_network(detour, 0, "udp")?;
         let dst = common::UdpAddr::new(addr.ip().to_string(), addr.port());
         let conn = Box::pin(self.listen_packet_leaf(&leaf, &dst, inbound, 0)).await?;
         conn.send_to(&query.encode(), &dst).await?;
@@ -3320,6 +3711,27 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fakeip_allocation_wraps_inside_range_and_evicts() {
+        let mut state = FakeIpState::default();
+        let base = u32::from(Ipv4Addr::new(198, 18, 0, 0)) as u128;
+        // /30: offsets 1..=3, then wrap reusing .1.
+        let a = state.allocate("a.test", TYPE_A, base, 30, 32);
+        let b = state.allocate("b.test", TYPE_A, base, 30, 32);
+        let c = state.allocate("c.test", TYPE_A, base, 30, 32);
+        assert_eq!(a, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert_eq!(b, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)));
+        assert_eq!(c, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3)));
+        // Existing mapping is stable.
+        assert_eq!(state.allocate("b.test", TYPE_A, base, 30, 32), b);
+        let d = state.allocate("d.test", TYPE_A, base, 30, 32);
+        assert_eq!(d, a, "wrap must stay inside the range");
+        assert_eq!(state.by_ip.get(&d).map(String::as_str), Some("d.test"));
+        assert!(!state
+            .by_domain
+            .contains_key(&("a.test".to_string(), TYPE_A)));
+    }
 
     #[test]
     fn wire_roundtrip_and_compression() {

@@ -581,9 +581,11 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
     let obj = obj_of(v, "dns server")?;
     let ty = get_str(obj, "type").unwrap_or_default();
     let tag = tag_of(obj, index);
-    // Remote DNS servers embed DialerOptions (option/dns.go);
-    // detour/domain_resolver/domain_strategy are honored, the
-    // rest error explicitly when set (collect_unimpl).
+    // Remote DNS servers embed DialerOptions (option/dns.go):
+    // detour/domain_resolver plus the dialer socket fields
+    // (bind_interface, network_type, routing_mark, ...) are
+    // honored via parse_dialer_options into RemoteDns.dialer,
+    // same keys as an outbound's dialer.
     let mut remote_keys = vec![
         "type",
         "tag",
@@ -591,10 +593,9 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
         "server_port",
         "detour",
         "domain_resolver",
-        "domain_strategy",
         "tls",
     ];
-    remote_keys.extend(DIALER_UNIMPL);
+    remote_keys.extend(DIALER_EXTRA_KEYS);
     let kind = match ty.as_str() {
         "" | "legacy" => {
             return Err(invalid(

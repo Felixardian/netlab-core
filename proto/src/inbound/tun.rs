@@ -406,6 +406,45 @@ pub fn dns_servfail(query: &[u8]) -> Vec<u8> {
     resp
 }
 
+/// `name type N` label of the first question, for hijack logs.
+fn dns_question_label(query: &[u8]) -> String {
+    if query.len() < 12 || u16::from_be_bytes([query[4], query[5]]) == 0 {
+        return "<no question>".to_string();
+    }
+    let mut labels = Vec::new();
+    let mut pos = 12usize;
+    loop {
+        if pos >= query.len() {
+            return "<bad question>".to_string();
+        }
+        let len = query[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if len > 63 || pos + len > query.len() {
+            return "<bad question>".to_string();
+        }
+        labels.push(String::from_utf8_lossy(&query[pos..pos + len]).into_owned());
+        pos += len;
+    }
+    if pos + 2 > query.len() {
+        return "<bad question>".to_string();
+    }
+    let qtype = u16::from_be_bytes([query[pos], query[pos + 1]]);
+    let qtype = match qtype {
+        1 => "A".to_string(),
+        28 => "AAAA".to_string(),
+        5 => "CNAME".to_string(),
+        16 => "TXT".to_string(),
+        33 => "SRV".to_string(),
+        64 => "SVCB".to_string(),
+        65 => "HTTPS".to_string(),
+        other => format!("type{other}"),
+    };
+    format!("{} {qtype}", labels.join("."))
+}
+
 /// Whether a UDP payload looks like a DNS query (common/sniff
 /// dns packet sniffer shape): header + one question name.
 fn looks_like_dns_query(payload: &[u8]) -> bool {
@@ -944,8 +983,15 @@ async fn handle_packet(
                 let query = dns_payload.to_vec();
                 let (dst_ip, src_ip) = (parsed.dst, parsed.src);
                 tokio::spawn(async move {
+                    // Outer bound aligned with the DNS layer's own
+                    // total deadline (configured dns/action
+                    // timeouts), never below it: the old hardcoded
+                    // 5s cut exchanges the DNS layer would have
+                    // completed within its 10s default.
+                    let bound = engine.dns_hijack_timeout();
+                    let question = dns_question_label(&query);
                     let resp = match tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
+                        bound,
                         engine.dns_exchange_raw(&query, &tag),
                     )
                     .await
@@ -954,14 +1000,18 @@ async fn handle_packet(
                         Ok(Err(error)) => {
                             engine.log(
                                 common::LogLevel::Warn,
-                                format!("tun[{tag}] dns hijack exchange failed: {error}"),
+                                format!(
+                                    "tun[{tag}] dns hijack exchange {question} failed: {error}"
+                                ),
                             );
                             dns_servfail(&query)
                         }
                         Err(_) => {
                             engine.log(
                                 common::LogLevel::Warn,
-                                format!("tun[{tag}] dns hijack exchange timeout"),
+                                format!(
+                                    "tun[{tag}] dns hijack exchange {question} timeout after {bound:?}"
+                                ),
                             );
                             dns_servfail(&query)
                         }

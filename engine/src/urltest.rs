@@ -64,6 +64,10 @@ pub struct UrlTestState {
     latencies: Mutex<HashMap<String, u16>>,
     last_active: Mutex<Instant>,
     checking: AtomicBool,
+    /// Signalled when a check run finishes, so a manual trigger
+    /// during a background run waits for fresh results instead
+    /// of returning the stale (often empty) latency map.
+    check_done: tokio::sync::Notify,
     loop_started: AtomicBool,
 }
 
@@ -113,6 +117,7 @@ impl UrlTestState {
             latencies: Mutex::new(HashMap::new()),
             last_active: Mutex::new(Instant::now()),
             checking: AtomicBool::new(false),
+            check_done: tokio::sync::Notify::new(),
             loop_started: AtomicBool::new(false),
         })
     }
@@ -225,8 +230,26 @@ impl Engine {
             None => return Err(msg(format!("unknown outbound: {group}"))),
         }
         let members = self.group_members(group);
+        let engine = self.clone();
+        let group_owned = group.to_string();
         let results = self
-            .probe_members(&members, "https://www.gstatic.com/generate_204")
+            .probe_members(
+                &members,
+                "https://www.gstatic.com/generate_204",
+                Duration::from_secs(15),
+                &move |member, delay| {
+                    let mut manual = engine.manual_delays.lock().unwrap();
+                    let entry = manual.entry(group_owned.clone()).or_default();
+                    match delay {
+                        Some(delay) => {
+                            entry.insert(member.to_string(), delay);
+                        }
+                        None => {
+                            entry.remove(member);
+                        }
+                    }
+                },
+            )
             .await;
         let delays: HashMap<String, u16> = results
             .into_iter()
@@ -273,10 +296,24 @@ impl Engine {
         state: &Arc<UrlTestState>,
     ) -> Result<HashMap<String, u16>, CoreError> {
         if state.checking.swap(true, Ordering::SeqCst) {
+            // A run is already in flight (background loop): wait
+            // for it and return its fresh results. Returning the
+            // stale map immediately made manual speed tests show
+            // no delays while the real run finished unobserved.
+            loop {
+                let notified = state.check_done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !state.checking.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
             return Ok(state.latencies.lock().unwrap().clone());
         }
         let result = self.urltest_run_inner(group, state).await;
         state.checking.store(false, Ordering::SeqCst);
+        state.check_done.notify_waiters();
         result
     }
 
@@ -289,8 +326,28 @@ impl Engine {
             return Err(msg(format!("{group} is not a urltest group")));
         }
         let members = self.group_members(group);
-        let results = self.probe_members(&members, &state.url).await;
-        // Store successes, delete failed history.
+        let state_cb = state.clone();
+        let results = self
+            .probe_members(
+                &members,
+                &state.url,
+                Duration::from_secs(15),
+                &move |member, delay| {
+                    let mut latencies = state_cb.latencies.lock().unwrap();
+                    match delay {
+                        Some(delay) => {
+                            latencies.insert(member.to_string(), delay);
+                        }
+                        None => {
+                            latencies.remove(member);
+                        }
+                    }
+                },
+            )
+            .await;
+        // Store successes, delete failed history (already
+        // backfilled incrementally; this reconciles members
+        // whose probe task never reported).
         let mut latencies = state.latencies.lock().unwrap();
         for member in &members {
             match results.get(member) {
@@ -337,28 +394,39 @@ impl Engine {
         Ok(snapshot)
     }
 
-    /// Concurrent probes, batch concurrency 10 (urlTestOutbounds).
-    async fn probe_members(
+    /// Concurrent probes at official concurrency 10
+    /// (urlTestOutbounds), but as a continuous semaphore pool,
+    /// not chunk barriers: one member burning its full probe
+    /// timeout must not stall the next chunk, and each result
+    /// is reported through `on_result` as it lands so group
+    /// delays fill in incrementally instead of only after the
+    /// slowest member. Each probe has its own `timeout`; total
+    /// time is bounded by ceil(members/10) * timeout.
+    pub(crate) async fn probe_members(
         self: &Arc<Self>,
         members: &[String],
         url: &str,
+        timeout: Duration,
+        on_result: &(dyn Fn(&str, Option<u16>) + Send + Sync),
     ) -> HashMap<String, Option<u16>> {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(10));
+        let mut set = tokio::task::JoinSet::new();
+        for member in members {
+            let engine = self.clone();
+            let member = member.clone();
+            let url = url.to_string();
+            let semaphore = semaphore.clone();
+            set.spawn(async move {
+                let _permit = semaphore.acquire_owned().await.ok();
+                let delay = engine.probe_timeout(&member, &url, timeout).await.ok();
+                (member, delay)
+            });
+        }
         let mut results: HashMap<String, Option<u16>> = HashMap::new();
-        for chunk in members.chunks(10) {
-            let mut set = tokio::task::JoinSet::new();
-            for member in chunk {
-                let engine = self.clone();
-                let member = member.clone();
-                let url = url.to_string();
-                set.spawn(async move {
-                    let delay = engine.probe(&member, &url).await.ok();
-                    (member, delay)
-                });
-            }
-            while let Some(joined) = set.join_next().await {
-                if let Ok((member, delay)) = joined {
-                    results.insert(member, delay);
-                }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((member, delay)) = joined {
+                on_result(&member, delay);
+                results.insert(member, delay);
             }
         }
         results
@@ -430,10 +498,20 @@ impl Engine {
         state: &Arc<LoadBalanceState>,
     ) -> Result<HashMap<String, u16>, CoreError> {
         if state.checking.swap(true, Ordering::SeqCst) {
+            loop {
+                let notified = state.check_done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !state.checking.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
             return Ok(state.latencies.lock().unwrap().clone());
         }
         let result = self.loadbalance_run_inner(group, state).await;
         state.checking.store(false, Ordering::SeqCst);
+        state.check_done.notify_waiters();
         result
     }
 
@@ -449,7 +527,25 @@ impl Engine {
             return Err(msg(format!("{group} is not a loadbalance group")));
         }
         let members = self.group_members(group);
-        let results = self.probe_members(&members, &state.url).await;
+        let state_cb = state.clone();
+        let results = self
+            .probe_members(
+                &members,
+                &state.url,
+                Duration::from_secs(15),
+                &move |member, delay| {
+                    let mut latencies = state_cb.latencies.lock().unwrap();
+                    match delay {
+                        Some(delay) => {
+                            latencies.insert(member.to_string(), delay);
+                        }
+                        None => {
+                            latencies.remove(member);
+                        }
+                    }
+                },
+            )
+            .await;
         let mut latencies = state.latencies.lock().unwrap();
         for member in &members {
             match results.get(member) {
@@ -576,11 +672,6 @@ impl Engine {
 
     /// common/urltest.URLTest: dial probe host through the member, HEAD
     /// request, any response counts, delay in ms, 15s timeout.
-    async fn probe(self: &Arc<Self>, member: &str, url: &str) -> Result<u16, CoreError> {
-        self.probe_timeout(member, url, Duration::from_secs(15))
-            .await
-    }
-
     pub(crate) async fn probe_timeout(
         self: &Arc<Self>,
         member: &str,
@@ -648,7 +739,9 @@ impl Engine {
         tokio::time::timeout(timeout, probe)
             .await
             .map_err(|_| msg("urltest probe timeout"))??;
-        Ok(start.elapsed().as_millis().min(u16::MAX as u128) as u16)
+        // Floor at 1ms: a 0 delay reads as "untested" in group
+        // UIs and is skipped by the fallback selection scan.
+        Ok((start.elapsed().as_millis().min(u16::MAX as u128) as u16).max(1))
     }
 
     /// Selector persistence for the SBR host interface: export current
@@ -826,6 +919,7 @@ pub struct LoadBalanceState {
     latencies: Mutex<HashMap<String, u16>>,
     last_active: Mutex<Instant>,
     checking: AtomicBool,
+    check_done: tokio::sync::Notify,
     loop_started: AtomicBool,
     rr_index: Mutex<usize>,
     fallback_index: AtomicU32,
@@ -868,6 +962,7 @@ impl LoadBalanceState {
             latencies: Mutex::new(HashMap::new()),
             last_active: Mutex::new(Instant::now()),
             checking: AtomicBool::new(false),
+            check_done: tokio::sync::Notify::new(),
             loop_started: AtomicBool::new(false),
             rr_index: Mutex::new(0),
             fallback_index: AtomicU32::new(0),

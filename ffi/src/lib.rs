@@ -334,6 +334,10 @@ struct ServiceInner {
     mitm_key_pem: Option<String>,
     processing_directory: Option<String>,
     working_directory: Option<String>,
+    /// The exact protector Arc this service installed in the
+    /// process-wide slot; stop clears only its own (a reload's
+    /// new service may already have installed a newer one).
+    installed_protector: Option<common::SocketProtector>,
 }
 
 /// Opaque service handle (libbox `CommandServer`).
@@ -681,24 +685,34 @@ impl ServiceInner {
         }));
     }
 
-    fn install_protector(&self) {
-        match self.callbacks.protect_socket {
-            Some(protect) => {
-                let user_data = self.callbacks.user_data as usize;
-                common::set_socket_protector(Some(Arc::new(move |fd| {
-                    // SAFETY: host callback contract.
-                    let code = unsafe { protect(user_data as *mut c_void, fd) };
-                    if code == 0 {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            format!("host protect_socket failed for fd {fd} (code {code})"),
-                        ))
-                    }
-                })));
-            }
-            None => common::set_socket_protector(None),
+    /// Install this service's protector, remembering the exact
+    /// Arc for ownership-aware clearing. With no callback the
+    /// slot is left alone: another live service's protector must
+    /// not be cleared by this service starting without one.
+    fn install_protector(&mut self) {
+        self.clear_own_protector();
+        if let Some(protect) = self.callbacks.protect_socket {
+            let user_data = self.callbacks.user_data as usize;
+            let protector: common::SocketProtector = Arc::new(move |fd| {
+                // SAFETY: host callback contract.
+                let code = unsafe { protect(user_data as *mut c_void, fd) };
+                if code == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("host protect_socket failed for fd {fd} (code {code})"),
+                    ))
+                }
+            });
+            common::set_socket_protector(Some(protector.clone()));
+            self.installed_protector = Some(protector);
+        }
+    }
+
+    fn clear_own_protector(&mut self) {
+        if let Some(protector) = self.installed_protector.take() {
+            common::clear_socket_protector_if(&protector);
         }
     }
 
@@ -724,6 +738,14 @@ impl ServiceInner {
             .build()
             .map_err(|e| format!("create runtime: {e}"))?;
         self.install_protector();
+        engine.logger().log(
+            common::LogLevel::Info,
+            if self.installed_protector.is_some() {
+                "platform: socket protector registered (host protect_socket)"
+            } else {
+                "platform: no socket protector registered (host gave no protect_socket callback)"
+            },
+        );
         self.refresh_platform_state_locked(&engine);
         let platform = CallbackTunPlatform {
             callbacks: self.callbacks,
@@ -738,7 +760,7 @@ impl ServiceInner {
                 Ok(())
             }
             Err(error) => {
-                common::set_socket_protector(None);
+                self.clear_own_protector();
                 common::set_auto_detect_interface(false);
                 common::set_bind_interface(None);
                 common::set_default_mark(0);
@@ -766,7 +788,7 @@ impl ServiceInner {
         } else {
             self.tun_handles.clear();
         }
-        common::set_socket_protector(None);
+        self.clear_own_protector();
         common::set_auto_detect_interface(false);
         common::set_bind_interface(None);
         common::set_default_mark(0);
@@ -1329,6 +1351,7 @@ pub unsafe extern "C" fn sbffi_service_create(
                 mitm_key_pem: None,
                 processing_directory: None,
                 working_directory: None,
+                installed_protector: None,
             }),
         }));
         SBFFI_OK

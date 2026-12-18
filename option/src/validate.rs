@@ -1,6 +1,17 @@
 use crate::*;
 use std::collections::HashSet;
 
+/// Sorted defined rule-set tags for unknown-reference errors,
+/// so a typo'd reference is locatable from the message alone.
+fn defined_rule_sets(tags: &HashSet<String>) -> String {
+    if tags.is_empty() {
+        return "none in route.rule_set".to_string();
+    }
+    let mut sorted: Vec<&str> = tags.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.join(", ")
+}
+
 pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     let mut inbound_tags = HashSet::new();
     for inbound in &options.inbounds {
@@ -254,7 +265,10 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         }
         for tag in &conditions.rule_set {
             if !rule_set_tags.contains(tag) {
-                problems.push(format!("rule references unknown rule-set: {tag}"));
+                problems.push(format!(
+                    "rule references unknown rule-set: {tag} (defined rule-sets: {})",
+                    defined_rule_sets(rule_set_tags)
+                ));
             }
         }
     }
@@ -474,7 +488,10 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                 }
                 for tag in &conditions.rule_set {
                     if !rule_set_tags.contains(tag) {
-                        problems.push(format!("dns rule references unknown rule-set: {tag}"));
+                        problems.push(format!(
+                            "dns rule references unknown rule-set: {tag} (defined rule-sets: {})",
+                            defined_rule_sets(rule_set_tags)
+                        ));
                     }
                 }
                 action

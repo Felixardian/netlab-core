@@ -160,7 +160,40 @@ impl Default for RuleAction {
     }
 }
 
-pub(crate) fn parse_route(v: &Value) -> Result<Route, ConfigError> {
+/// Parse route, collecting problems instead of aborting the
+/// whole section: one bad field (e.g. a rule-set
+/// update_interval) must not drop every rule-set definition,
+/// which made validation cascade into misleading
+/// "dns rule references unknown rule-set" errors for sets that
+/// are in fact defined. Salvaged rule-sets keep reference
+/// validation accurate; the config still fails on the real
+/// problem(s).
+pub(crate) fn parse_route(v: &Value, problems: &mut Vec<String>) -> Route {
+    match parse_route_inner(v) {
+        Ok(route) => route,
+        Err(error) => {
+            let message = error.to_string();
+            problems.push(message.clone());
+            let mut route = Route::default();
+            if let Some(sets) = v.get("rule_set").and_then(Value::as_array) {
+                for item in sets {
+                    match parse_rule_set(item) {
+                        Ok(set) => route.rule_sets.push(set),
+                        Err(item_error) => {
+                            let item_message = item_error.to_string();
+                            if item_message != message {
+                                problems.push(item_message);
+                            }
+                        }
+                    }
+                }
+            }
+            route
+        }
+    }
+}
+
+fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
     let obj = obj_of(v, "route")?;
     check_keys(
         obj,

@@ -430,3 +430,88 @@ async fn fakeip_cache_not_served_to_real_resolution_and_dial_maps_back() {
     };
     assert!(error.contains("no domain mapping"), "{error}");
 }
+
+/// UDP upstream that counts queries and answers after a delay
+/// (or never, when `answer` is false).
+async fn counting_udp_dns(answer: bool) -> (SocketAddr, Arc<AtomicUsize>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            if !answer {
+                continue;
+            }
+            let query = Message::decode(&buf[..n]).unwrap();
+            let mut resp = query.response_to(0);
+            resp.answers.push(Record::a(
+                &query.questions[0].name,
+                300,
+                Ipv4Addr::new(127, 0, 0, 1),
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let _ = socket.send_to(&resp.encode(), peer).await;
+        }
+    });
+    (addr, count)
+}
+
+#[tokio::test]
+async fn dns_singleflight_and_negative_cache() {
+    // Concurrent identical queries share one upstream exchange.
+    let (upstream, count) = counting_udp_dns(true).await;
+    let json = format!(
+        r#"{{"dns":{{"servers":[{{"type":"udp","tag":"up","server":"127.0.0.1","server_port":{}}}],
+                    "final":"up","strategy":"ipv4_only","timeout":"5s"}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"direct"}}}}"#,
+        upstream.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let (a, b) = tokio::join!(
+        engine.resolve_domain("one.test", None, None, "in", true),
+        engine.resolve_domain("one.test", None, None, "in", true),
+    );
+    assert_eq!(a.unwrap(), vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+    assert_eq!(b.unwrap(), vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "singleflight must coalesce"
+    );
+
+    // A dead upstream: first lookup pays the timeout, the next
+    // identical one fails fast from the negative cache without
+    // another upstream query.
+    let (dead, dead_count) = counting_udp_dns(false).await;
+    let json = format!(
+        r#"{{"dns":{{"servers":[{{"type":"udp","tag":"up","server":"127.0.0.1","server_port":{}}}],
+                    "final":"up","strategy":"ipv4_only","timeout":"400ms"}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"direct"}}}}"#,
+        dead.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    assert!(engine
+        .resolve_domain("dead.test", None, None, "in", true)
+        .await
+        .is_err());
+    let started = std::time::Instant::now();
+    let error = engine
+        .resolve_domain("dead.test", None, None, "in", true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(200),
+        "{error}"
+    );
+    assert!(error.contains("negative cache"), "{error}");
+    assert_eq!(dead_count.load(Ordering::SeqCst), 1);
+}

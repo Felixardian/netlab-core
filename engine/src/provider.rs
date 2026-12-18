@@ -500,24 +500,30 @@ impl Engine {
             .filter(|d| !d.is_zero())
             .unwrap_or(Duration::from_secs(3));
         let nodes = self.provider_nodes(tag);
-        let mut result: HashMap<String, u16> = HashMap::new();
-        for chunk in nodes.chunks(10) {
-            let mut set = tokio::task::JoinSet::new();
-            for node in chunk {
-                let engine = self.clone();
-                let node = node.clone();
-                let url = url.clone();
-                set.spawn(async move {
-                    let delay = engine.probe_timeout(&node, &url, timeout).await.ok();
-                    (node, delay)
-                });
-            }
-            while let Some(joined) = set.join_next().await {
-                if let Ok((node, Some(delay))) = joined {
-                    result.insert(node, delay);
+        // Continuous concurrency-10 pool with incremental
+        // backfill (same as urltest): chunk barriers + end-only
+        // store made large providers show no delays for the
+        // whole run.
+        let engine = self.clone();
+        let tag_owned = tag.to_string();
+        let results = self
+            .probe_members(&nodes, &url, timeout, &move |node, delay| {
+                let mut states = engine.providers_state.lock().unwrap();
+                let health = &mut states.entry(tag_owned.clone()).or_default().health;
+                match delay {
+                    Some(delay) => {
+                        health.insert(node.to_string(), delay);
+                    }
+                    None => {
+                        health.remove(node);
+                    }
                 }
-            }
-        }
+            })
+            .await;
+        let result: HashMap<String, u16> = results
+            .into_iter()
+            .filter_map(|(node, delay)| delay.map(|d| (node, d)))
+            .collect();
         self.providers_state
             .lock()
             .unwrap()

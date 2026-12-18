@@ -54,6 +54,23 @@ pub fn set_socket_protector(protector: Option<SocketProtector>) {
     *protector_slot().lock().unwrap() = protector;
 }
 
+/// Clear the protector slot only if it still holds `protector`
+/// (the exact `Arc` this owner installed). A stopping service
+/// must not clear a newer service's protector when start/stop
+/// overlap during reload. Returns whether the slot was cleared.
+pub fn clear_socket_protector_if(protector: &SocketProtector) -> bool {
+    let mut slot = protector_slot().lock().unwrap();
+    if slot
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, protector))
+    {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
 pub fn socket_protector() -> Option<SocketProtector> {
     protector_slot().lock().unwrap().clone()
 }
@@ -263,15 +280,15 @@ tokio::task_local! {
 }
 
 /// Run `future` with `options` as the egress dialer options.
+/// The scope is unconditional: an empty `options` must clear any
+/// outer task-local (e.g. a DNS remote server or detour leaf with
+/// no dialer fields of its own must not inherit the dialing
+/// node's bind_interface/network_type/routing_mark).
 pub async fn with_dialer_options<F: std::future::Future>(
     options: DialerOptions,
     future: F,
 ) -> F::Output {
-    if options.is_empty() {
-        future.await
-    } else {
-        CURRENT_DIALER.scope(options, future).await
-    }
+    CURRENT_DIALER.scope(options, future).await
 }
 
 pub fn current_dialer_options() -> DialerOptions {
@@ -922,15 +939,22 @@ async fn connect_mptcp(
 /// UDP bind with fd protection before any send/connect, honoring
 /// the current dialer options (bind address/interface/mark/netns).
 pub async fn bind_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+    tokio::net::UdpSocket::from_std(bind_udp_std(addr)?)
+}
+
+/// Synchronous variant returning the std socket (QUIC endpoint
+/// construction): same dialer options + pre-send fd protection
+/// as [`bind_udp`]. The socket is left non-blocking, as quinn
+/// requires.
+pub fn bind_udp_std(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let options = current_dialer_options();
     let bind_addr = options.bind_address(addr).unwrap_or(addr);
     let make = || std::net::UdpSocket::bind(bind_addr);
-    let std_socket = match &options.effective_netns_path() {
+    let socket = match &options.effective_netns_path() {
         Some(path) => in_netns(path, make)?,
         None => make()?,
     };
-    std_socket.set_nonblocking(true)?;
-    let socket = tokio::net::UdpSocket::from_std(std_socket)?;
+    socket.set_nonblocking(true)?;
     let mut effective = options.clone();
     if effective.bind_interface.is_none() {
         if let Some(interface) = options
@@ -1403,5 +1427,25 @@ mod tests {
         set_auto_detect_interface(false);
         set_default_interface(DefaultInterface::default());
         set_socket_protector(None);
+    }
+
+    #[tokio::test]
+    async fn empty_dialer_options_clear_outer_scope() {
+        // A leaf/remote with no dialer fields must not inherit
+        // the outer node's bind_interface/network_type.
+        let outer = DialerOptions {
+            bind_interface: Some("wlan0".into()),
+            network_type: vec!["wifi".into()],
+            ..Default::default()
+        };
+        let seen = with_dialer_options(outer, async {
+            let inner =
+                with_dialer_options(DialerOptions::default(), async { current_dialer_options() })
+                    .await;
+            (inner, current_dialer_options())
+        })
+        .await;
+        assert!(seen.0.is_empty(), "inner scope leaked: {:?}", seen.0);
+        assert_eq!(seen.1.bind_interface.as_deref(), Some("wlan0"));
     }
 }

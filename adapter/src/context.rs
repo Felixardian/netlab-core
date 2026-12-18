@@ -97,6 +97,14 @@ pub trait DialContext: Send + Sync {
         query: &'a [u8],
         inbound: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, CoreError>>;
+    /// Worst-case bound for one hijacked DNS exchange, derived
+    /// from the configured DNS timeout / rule action timeouts.
+    /// The tun hijack outer timeout must be at least this (it
+    /// previously hardcoded 5s, below the 10s default DNS
+    /// timeout, so slow-but-alive exchanges were cut early).
+    fn dns_hijack_timeout(&self) -> Duration {
+        Duration::from_secs(35)
+    }
     /// SBR deep processing (MitM/rewrite/scripts) route-layer
     /// hook (`route/sbr_httpdebug.go`). `prefix` carries bytes
     /// the inbound already read. Returns None when the

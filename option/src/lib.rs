@@ -662,10 +662,7 @@ pub fn parse(input: &str) -> Result<Options, ConfigError> {
         }
     }
     if let Some(route) = obj.get("route") {
-        match parse_route(route) {
-            Ok(v) => options.route = v,
-            Err(e) => problems.push(e.to_string()),
-        }
+        options.route = parse_route(route, &mut problems);
     }
     options.experimental.modules = stored_modules;
     // Legacy domain_strategy synthesizes a strategy-only
@@ -2157,6 +2154,10 @@ pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
     // result must fit. Never panics: negative, non-finite and
     // overflowing inputs return None instead of reaching
     // Duration::from_secs_f64 / `+=`, which panic on those.
+    // Extension beyond Go/official units (ns/us/µs/ms/s/m/h):
+    // d/w/y are accepted because client-generated configs use
+    // them for update_interval ("10d"); d=24h, w=7d, y=365d.
+    // Every duration field in the config goes through here.
     let mut rest = s.trim();
     if rest.is_empty() {
         return None;
@@ -2174,7 +2175,7 @@ pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
         if !value.is_finite() || value < 0.0 {
             return None;
         }
-        let (unit, next) = ["ms", "us", "µs", "μs", "ns", "s", "m", "h"]
+        let (unit, next) = ["ms", "us", "µs", "μs", "ns", "s", "m", "h", "d", "w", "y"]
             .iter()
             .find_map(|u| tail.strip_prefix(u).map(|n| (*u, n)))?;
         let secs = match unit {
@@ -2184,6 +2185,9 @@ pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
             "s" => value,
             "m" => value * 60.0,
             "h" => value * 3600.0,
+            "d" => value * 86_400.0,
+            "w" => value * 604_800.0,
+            "y" => value * 31_536_000.0,
             _ => return None,
         };
         if !secs.is_finite() || secs < 0.0 {
@@ -2224,6 +2228,24 @@ mod tests {
         assert_eq!(parse_duration("0"), Some(Duration::ZERO));
         assert_eq!(parse_duration("1m30s"), Some(Duration::from_secs(90)));
         assert_eq!(parse_duration("1.5s"), Some(Duration::from_millis(1500)));
+        // Client-generated update_interval units beyond Go's.
+        assert_eq!(
+            parse_duration("10d"),
+            Some(Duration::from_secs(10 * 86_400))
+        );
+        assert_eq!(parse_duration("1w"), Some(Duration::from_secs(7 * 86_400)));
+        assert_eq!(
+            parse_duration("1y"),
+            Some(Duration::from_secs(365 * 86_400))
+        );
+        assert_eq!(
+            parse_duration("1d12h"),
+            Some(Duration::from_secs(36 * 3600))
+        );
+        assert_eq!(
+            parse_signed_duration("-10d"),
+            Some(Duration::from_secs(10 * 86_400))
+        );
         // Negative / overflowing / non-finite used to panic inside
         // Duration::from_secs_f64 or the `+=`.
         for bad in [
@@ -2237,6 +2259,9 @@ mod tests {
             "s",
             "5x",
             "5ss",
+            "10dd",
+            "d",
+            "1.5.2d",
         ] {
             assert_eq!(parse_duration(bad), None, "{bad}");
         }
@@ -2495,6 +2520,97 @@ mod tests {
         // Absent/false auto_detect_interface stays off.
         let options = parse(r#"{"outbounds":[{"type":"direct","tag":"d"}]}"#).unwrap();
         assert!(!options.route.auto_detect_interface);
+    }
+
+    #[test]
+    fn dns_rule_rule_set_reference_and_update_interval_days() {
+        // Import shape that failed: remote rule-set with
+        // update_interval "10d" referenced from a DNS rule.
+        // The duration error used to drop the whole route
+        // section, cascading into "dns rule references unknown
+        // rule-set: alibaba" for a defined set.
+        let options = parse(
+            r#"{"dns":{"servers":[{"type":"local","tag":"local"}],
+                       "rules":[{"rule_set":"alibaba","server":"local"}],
+                       "final":"local"},
+                "outbounds":[{"type":"direct","tag":"direct"}],
+                "route":{"rule_set":[{"type":"remote","tag":"alibaba",
+                           "format":"binary","url":"https://example.com/alibaba.srs",
+                           "update_interval":"10d"}],
+                         "final":"direct"}}"#,
+        )
+        .unwrap();
+        assert_eq!(options.route.rule_sets.len(), 1);
+        assert_eq!(options.route.rule_sets[0].tags, vec!["alibaba".to_string()]);
+        // Provider update_interval in days too.
+        parse(
+            r#"{"providers":[{"type":"remote","tag":"p",
+                   "url":"https://example.com/sub","update_interval":"7d"}],
+                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        // A genuinely unknown reference lists the defined tags.
+        let err = parse(
+            r#"{"dns":{"servers":[{"type":"local","tag":"local"}],
+                       "rules":[{"rule_set":"alibaba2","server":"local"}],
+                       "final":"local"},
+                "outbounds":[{"type":"direct","tag":"direct"}],
+                "route":{"rule_set":[{"type":"remote","tag":"alibaba",
+                           "format":"binary","url":"https://example.com/alibaba.srs"}],
+                         "final":"direct"}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("dns rule references unknown rule-set: alibaba2")
+                && err.contains("defined rule-sets: alibaba"),
+            "{err}"
+        );
+        // One bad rule-set item must not cascade: the good set
+        // stays defined for DNS validation, only the real
+        // problem is reported.
+        let err = parse(
+            r#"{"dns":{"servers":[{"type":"local","tag":"local"}],
+                       "rules":[{"rule_set":"alibaba","server":"local"}],
+                       "final":"local"},
+                "outbounds":[{"type":"direct","tag":"direct"}],
+                "route":{"rule_set":[
+                           {"type":"remote","tag":"alibaba","format":"binary",
+                            "url":"https://example.com/alibaba.srs"},
+                           {"type":"remote","tag":"broken","format":"binary",
+                            "url":"https://example.com/broken.srs",
+                            "update_interval":"10x"}],
+                         "final":"direct"}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid update_interval: 10x"), "{err}");
+        assert!(!err.contains("unknown rule-set"), "{err}");
+    }
+
+    #[test]
+    fn remote_dns_server_dialer_socket_fields_parse() {
+        // Remote DNS servers embed DialerOptions: socket fields
+        // parse into RemoteDns.dialer like an outbound's dialer.
+        let options = parse(
+            r#"{"dns":{"servers":[
+                {"type":"https","tag":"doh","server":"1.12.12.12",
+                 "bind_interface":"wlan0","network_type":["wifi"],
+                 "routing_mark":4660,"connect_timeout":"3s"}],
+              "final":"doh"},
+              "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        let crate::DnsServerKind::Https { remote, .. } = &options.dns.servers[0].kind else {
+            panic!("expected https dns server");
+        };
+        assert_eq!(remote.dialer.bind_interface.as_deref(), Some("wlan0"));
+        assert_eq!(remote.dialer.network_type, vec!["wifi".to_string()]);
+        assert_eq!(remote.dialer.routing_mark, 4660);
+        assert_eq!(
+            remote.dialer.connect_timeout,
+            Some(std::time::Duration::from_secs(3))
+        );
     }
 
     #[test]

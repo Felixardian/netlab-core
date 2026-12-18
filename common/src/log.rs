@@ -18,10 +18,10 @@
 //! observable subscription is a bounded in-memory ring the clash
 //! API polls instead of a push channel.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -92,7 +92,17 @@ pub struct Logger {
     /// Host log callback (libbox CommandClientHandler.WriteLogs);
     /// invoked synchronously on the logging thread.
     host_sink: Mutex<Option<LogSink>>,
+    /// Warn rate limiting: identical warn messages emit at most
+    /// once per window; repeats are counted and reported as a
+    /// suppressed suffix on the next emission (deviation from
+    /// upstream, which logs every occurrence — a dead DNS/detour
+    /// otherwise floods the log with the same warning per query).
+    /// Info/error and above are never rate limited.
+    warn_seen: Mutex<HashMap<String, (Instant, u64)>>,
 }
+
+const WARN_RATE_WINDOW: Duration = Duration::from_secs(10);
+const WARN_RATE_CAPACITY: usize = 256;
 
 const RING_CAPACITY: usize = 1024;
 
@@ -132,6 +142,7 @@ impl Logger {
             sink: Mutex::new(sink),
             ring: Mutex::new(VecDeque::new()),
             host_sink: Mutex::new(None),
+            warn_seen: Mutex::new(HashMap::new()),
         })
     }
 
@@ -146,6 +157,7 @@ impl Logger {
             sink: Mutex::new(Sink::Capture),
             ring: Mutex::new(VecDeque::new()),
             host_sink: Mutex::new(None),
+            warn_seen: Mutex::new(HashMap::new()),
         }
     }
 
@@ -168,6 +180,14 @@ impl Logger {
             return;
         }
         let message = message.into();
+        let message = if level == Level::Warn {
+            match self.rate_limit_warn(message) {
+                Some(message) => message,
+                None => return,
+            }
+        } else {
+            message
+        };
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -201,6 +221,37 @@ impl Logger {
             }
             Sink::Capture => {}
         }
+    }
+
+    /// `None` suppresses this repeat; an emission after repeats
+    /// carries the suppressed count as a suffix.
+    fn rate_limit_warn(&self, message: String) -> Option<String> {
+        let now = Instant::now();
+        let mut seen = self.warn_seen.lock().unwrap();
+        if let Some((last, suppressed)) = seen.get_mut(&message) {
+            if now.duration_since(*last) < WARN_RATE_WINDOW {
+                *suppressed += 1;
+                return None;
+            }
+            let count = *suppressed;
+            *last = now;
+            *suppressed = 0;
+            return Some(if count > 0 {
+                format!("{message} (suppressed {count} similar warnings in the last 10s)")
+            } else {
+                message
+            });
+        }
+        if seen.len() >= WARN_RATE_CAPACITY {
+            seen.retain(|_, (last, _)| now.duration_since(*last) < WARN_RATE_WINDOW);
+            if seen.len() >= WARN_RATE_CAPACITY {
+                // Distinct-message flood: emit unrated rather
+                // than grow the table without bound.
+                return Some(message);
+            }
+        }
+        seen.insert(message.clone(), (now, 0));
+        Some(message)
     }
 
     fn format(&self, level: Level, message: &str, at: u64) -> String {
@@ -281,6 +332,35 @@ mod tests {
         assert_eq!(entries[0].message, "shown");
         assert_eq!(Level::parse("warning"), Some(Level::Warn));
         assert_eq!(Level::parse("bogus"), None);
+    }
+
+    #[test]
+    fn identical_warns_are_rate_limited_but_errors_are_not() {
+        let logger = Logger::capture(Level::Trace);
+        for _ in 0..5 {
+            logger.log(Level::Warn, "dns hijack exchange timeout");
+        }
+        logger.log(Level::Warn, "a different warning");
+        for _ in 0..3 {
+            logger.log(Level::Error, "boom");
+        }
+        for _ in 0..2 {
+            logger.log(Level::Info, "started");
+        }
+        let entries = logger.entries();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.message == "dns hijack exchange timeout")
+                .count(),
+            1
+        );
+        assert_eq!(
+            entries.iter().filter(|e| e.level == Level::Error).count(),
+            3
+        );
+        assert_eq!(entries.iter().filter(|e| e.level == Level::Info).count(), 2);
+        assert_eq!(entries.len(), 1 + 1 + 3 + 2);
     }
 
     #[test]

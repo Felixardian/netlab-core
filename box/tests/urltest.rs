@@ -500,3 +500,44 @@ async fn urltest_check_selector_group_probes_members() {
     engine.select("sel", "direct").unwrap();
     assert!(engine.urltest_check("direct").await.is_err());
 }
+
+/// Delays backfill incrementally: a fast member shows its delay
+/// while slow members are still probing, instead of only after
+/// the whole run (the "speed test shows no delays" report).
+#[tokio::test]
+async fn urltest_delays_backfill_incrementally() {
+    let probe = probe_server().await;
+    let slow = slow_socks_server(Duration::from_secs(3)).await;
+    let json = format!(
+        r#"{{"outbounds":[
+            {{"type":"urltest","tag":"auto","outbounds":["direct","slow"],
+              "url":"http://127.0.0.1:{}/","interval":"1h","idle_timeout":"2h"}},
+            {{"type":"socks","tag":"slow","server":"127.0.0.1","server_port":{}}},
+            {{"type":"direct","tag":"direct"}}],
+           "route":{{"final":"auto"}}}}"#,
+        probe.port(),
+        slow.port()
+    );
+    let engine = engine(&json);
+    let checking = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.urltest_check("auto").await })
+    };
+    // Direct must appear well before the 3s slow member lands.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        if engine.urltest_latencies("auto").contains_key("direct") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "direct delay not backfilled incrementally: {:?}",
+            engine.urltest_latencies("auto")
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let delays = checking.await.unwrap().unwrap();
+    assert!(delays.contains_key("direct"), "{delays:?}");
+    assert!(delays.contains_key("slow"), "{delays:?}");
+    assert!(delays.values().all(|d| *d >= 1), "{delays:?}");
+}

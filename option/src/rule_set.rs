@@ -729,7 +729,11 @@ pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
                     parse_duration(s)
                         .ok_or_else(|| invalid(format!("invalid update_interval: {s}")))?,
                 ),
-                Some(Value::Number(n)) => n.as_f64().map(std::time::Duration::from_secs_f64),
+                Some(Value::Number(n)) => Some(
+                    n.as_f64()
+                        .and_then(|v| std::time::Duration::try_from_secs_f64(v).ok())
+                        .ok_or_else(|| invalid(format!("invalid update_interval: {n}")))?,
+                ),
                 _ => None,
             };
             let format = resolve_format(format, &url)?;
