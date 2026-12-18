@@ -835,7 +835,7 @@ async fn tls_vless_server() -> (u16, Vec<u8>, String, String) {
     let key_pem = cert.key_pair.serialize_pem();
     let key_der =
         rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -2015,7 +2015,7 @@ async fn quic_transport_real_udp() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let key_der =
         rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -2996,7 +2996,7 @@ async fn tls_client_certificate() {
         rustls::pki_types::PrivateKeyDer::try_from(server_cert.key_pair.serialize_der()).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(client_cert.cert.der().clone()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
         provider.clone(),

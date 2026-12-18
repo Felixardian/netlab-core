@@ -665,7 +665,7 @@ async fn ech_accept(
         .ok_or_else(|| msg("tls: failed to parse key"))?;
     let key = rustls::pki_types::PrivateKeyDer::try_from(key_der)
         .map_err(|e| msg(format!("tls: parse key: {e}")))?;
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .map_err(|e| msg(format!("tls: key pair: {e}")))?;
     let offered_schemes: Vec<rustls::SignatureScheme> = hello_u16_list(&inner, 13)
         .into_iter()

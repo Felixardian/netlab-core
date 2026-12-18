@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 async fn https_origin() -> SocketAddr {
     let cert = rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -118,7 +118,7 @@ async fn https_get(
     roots
         .add(rustls::pki_types::CertificateDer::from(ca_der.to_vec()))
         .map_err(|e| e.to_string())?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -889,7 +889,7 @@ async fn mitm_raw_tcp_stream_script_real_chain() {
     // Origin: TLS with custom ALPN, echo.
     let cert = rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -941,7 +941,7 @@ async fn mitm_raw_tcp_stream_script_real_chain() {
     roots
         .add(rustls::pki_types::CertificateDer::from(ca.cert_der.clone()))
         .unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -1086,7 +1086,7 @@ fn quic_client_endpoint(
     roots
         .add(rustls::pki_types::CertificateDer::from(ca_der.to_vec()))
         .unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

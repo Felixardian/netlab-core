@@ -1897,7 +1897,7 @@ fn read_pem_source(lines: &[String], path: &str) -> Result<Option<String>, CoreE
 }
 
 fn client_tls_config(tls: &OpenVpnTlsOptions) -> Result<Arc<rustls::ClientConfig>, CoreError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(rustls::DEFAULT_VERSIONS)
         .map_err(|e| msg(format!("openvpn tls: {e}")))?;
@@ -1967,7 +1967,7 @@ fn server_tls_config(tls: &OpenVpnTlsOptions) -> Result<Arc<rustls::ServerConfig
         .ok_or_else(|| msg("openvpn-server: invalid tls.key"))?;
     let key = rustls::pki_types::PrivateKeyDer::try_from(key_der)
         .map_err(|e| msg(format!("openvpn-server tls key: {e}")))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(rustls::DEFAULT_VERSIONS)
         .map_err(|e| msg(format!("openvpn tls: {e}")))?;

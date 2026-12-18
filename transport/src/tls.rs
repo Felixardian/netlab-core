@@ -634,7 +634,7 @@ impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
         verify_signature_with_webpki(message, cert, dss)
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -647,15 +647,15 @@ fn verify_signature_with_webpki(
 ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
     use rustls::SignatureScheme as S;
     let alg: &dyn rustls::pki_types::SignatureVerificationAlgorithm = match dss.scheme {
-        S::ECDSA_NISTP256_SHA256 => webpki::ring::ECDSA_P256_SHA256,
-        S::ECDSA_NISTP384_SHA384 => webpki::ring::ECDSA_P384_SHA384,
-        S::RSA_PSS_SHA256 => webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
-        S::RSA_PSS_SHA384 => webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
-        S::RSA_PSS_SHA512 => webpki::ring::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
-        S::RSA_PKCS1_SHA256 => webpki::ring::RSA_PKCS1_2048_8192_SHA256,
-        S::RSA_PKCS1_SHA384 => webpki::ring::RSA_PKCS1_2048_8192_SHA384,
-        S::RSA_PKCS1_SHA512 => webpki::ring::RSA_PKCS1_2048_8192_SHA512,
-        S::ED25519 => webpki::ring::ED25519,
+        S::ECDSA_NISTP256_SHA256 => webpki::aws_lc_rs::ECDSA_P256_SHA256,
+        S::ECDSA_NISTP384_SHA384 => webpki::aws_lc_rs::ECDSA_P384_SHA384,
+        S::RSA_PSS_SHA256 => webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        S::RSA_PSS_SHA384 => webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        S::RSA_PSS_SHA512 => webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+        S::RSA_PKCS1_SHA256 => webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA256,
+        S::RSA_PKCS1_SHA384 => webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA384,
+        S::RSA_PKCS1_SHA512 => webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA512,
+        S::ED25519 => webpki::aws_lc_rs::ED25519,
         other => {
             return Err(rustls::Error::General(format!(
                 "unsupported signature scheme {other:?}"
@@ -680,7 +680,7 @@ pub fn tls_client_config(
         ));
     }
     let ech_list = ech_config_list(tls)?;
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     if !tls.cipher_suites.is_empty() {
         // Go cipher_suites names (tls.CipherSuites()); TLS 1.3
         // suites are always enabled in Go and rustls.
@@ -693,22 +693,22 @@ pub fn tls_client_config(
         for name in &tls.cipher_suites {
             let suite = match name.as_str() {
                 "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => {
-                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
                 }
                 "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => {
-                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
                 }
                 "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => {
-                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
                 }
                 "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => {
-                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
                 }
                 "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => {
-                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
                 }
                 "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => {
-                    rustls::crypto::ring::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
                 }
                 other => return Err(msg(format!("tls: unknown cipher_suite: {other}"))),
             };
@@ -723,9 +723,9 @@ pub fn tls_client_config(
         let mut unsupported = Vec::new();
         for curve in &tls.curve_preferences {
             match curve.to_ascii_uppercase().as_str() {
-                "X25519" => groups.push(rustls::crypto::ring::kx_group::X25519),
-                "P256" => groups.push(rustls::crypto::ring::kx_group::SECP256R1),
-                "P384" => groups.push(rustls::crypto::ring::kx_group::SECP384R1),
+                "X25519" => groups.push(rustls::crypto::aws_lc_rs::kx_group::X25519),
+                "P256" => groups.push(rustls::crypto::aws_lc_rs::kx_group::SECP256R1),
+                "P384" => groups.push(rustls::crypto::aws_lc_rs::kx_group::SECP384R1),
                 other => unsupported.push(other.to_string()),
             }
         }
@@ -909,7 +909,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -958,7 +958,7 @@ pub fn tls_server_config(
             (_, "1.2") => vec![&rustls::version::TLS12],
             _ => vec![&rustls::version::TLS13, &rustls::version::TLS12],
         };
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     if !tls.cipher_suites.is_empty() {
         // Go cipher suite names -> rustls suites (TLS1.3 suites
         // are not selectable in Go either; unknown names error).
@@ -1054,7 +1054,7 @@ pub fn tls_server_config(
             other => return Err(msg(format!("tls: unknown client_authentication: {other}"))),
         }
     };
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .map_err(|e| msg(format!("tls: key pair: {e}")))?;
     let certified = Arc::new(rustls::sign::CertifiedKey::new(chain, signing_key));
     let mut config = builder.with_cert_resolver(Arc::new(SniCertResolver {
@@ -1226,7 +1226,7 @@ impl rustls::server::danger::ClientCertVerifier for ClientPinVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
@@ -1240,12 +1240,12 @@ impl rustls::server::danger::ClientCertVerifier for ClientPinVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

@@ -388,7 +388,7 @@ impl Authority {
         let cert = params
             .signed_by(&leaf_key, &self.issuer, &self.issuer_key)
             .map_err(|e| msg(format!("MITM leaf: {e}")))?;
-        let signing_key = rustls::crypto::ring::sign::any_ecdsa_type(
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(
             &rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
         )
         .map_err(|e| msg(format!("MITM leaf key: {e}")))?;
@@ -3607,7 +3607,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

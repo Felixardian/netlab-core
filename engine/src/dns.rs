@@ -1929,7 +1929,7 @@ impl Engine {
             }
         }
         let addr = self.remote_addr(remote, default_port, ctx).await?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = if remote.tls_insecure {
             rustls::ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])
@@ -2511,7 +2511,7 @@ async fn tls_connect(
     stream: crate::BoxStream,
     remote: &RemoteDns,
 ) -> Result<tokio_rustls::client::TlsStream<crate::BoxStream>, CoreError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = if remote.tls_insecure {
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
