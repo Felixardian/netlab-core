@@ -46,7 +46,7 @@ ml-kem = "0.3"
 num-bigint = "0.4"
 argon2 = "0.6"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
-boa_engine = { version = "0.22", default-features = false }
+rquickjs = { version = "0.14", default-features = false, features = ["std"] }
 crypto_box = "0.9"
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp"] }
 brotli = { version = "9", default-features = false, features = ["std"] }

@@ -44,13 +44,18 @@
 //! - `route/sbr_httpdebug.go` (route layer hands routed TCP
 //!   connections to the processing engine with a dial closure).
 //!
-//! JS engine choice: boa_engine (pure Rust). rquickjs would need
-//! the NDK C toolchain at build time and ships a C engine;
-//! deno_core embeds V8 (tens of MB, no practical
-//! aarch64-linux-android build). Boa cross-compiles to
-//! aarch64-linux-android with rustc alone, at the cost of slower
-//! execution and a smaller language surface than goja/V8.
-//! Default features are off (no Temporal/Intl) to bound size.
+//! JS engine choice: rquickjs (QuickJS) through its synchronous
+//! API only (`std` feature; no futures/loader/macro/parallel).
+//! Each invocation owns a fresh Runtime+Context on its dedicated
+//! script thread, mirroring goja's per-invocation runtime in
+//! `script.go`; $httpClient IO still runs on worker threads and
+//! callbacks/timers/microtask jobs are drained on the script
+//! thread's event loop. QuickJS is a C engine, so building needs
+//! a C compiler for the target (the NDK/zig toolchain already
+//! used for Android builds) where boa needed rustc alone; in
+//! return execution is much faster and the language surface is
+//! closer to goja. The QuickJS interrupt handler enforces the
+//! script timeout during JS execution, like goja's Interrupt.
 //!
 //! MitM h3/QUIC interception (`mitm.h3`: quinn server endpoint
 //! over the UDP session, h3 requests through the same exchange
@@ -61,10 +66,11 @@
 //! pumped through TCP stream scripts) are ported.
 //! Deviations / not yet ported (explicit, listed at startup when
 //! configured):
-//! Surge profile-line rule syntax,
-//! script
-//! timeout abandons the thread after the deadline (boa
-//! loop-iteration limit bounds runaway loops; goja interrupts).
+//! Surge profile-line rule syntax. Script timeout interrupts
+//! JS execution at the deadline (QuickJS interrupt handler,
+//! like goja); a script blocked in one native call, or still
+//! waiting on timers/$httpClient past the deadline, is
+//! abandoned by the caller thread instead.
 //! Long-tail deviations: jq runs on jaq, not gojq (no module/
 //! import loaders, `input`/`inputs`/`$ENV` get no data, regex
 //! functions use the Rust regex engine, float formatting and
@@ -2434,7 +2440,7 @@ fn local_response(status: u16, headers: Vec<(String, String)>, body: Vec<u8>) ->
     }
 }
 
-// ================= script engine (boa) =================
+// ================= script engine (rquickjs) =================
 
 #[derive(Debug, Default)]
 pub struct ScriptResult {
@@ -2539,37 +2545,86 @@ struct TimerState {
     interval: bool,
 }
 
-thread_local! {
-    static SCRIPT_HOST: std::cell::RefCell<Option<Arc<ScriptHost>>> =
-        const { std::cell::RefCell::new(None) };
+/// Register one native function as a global. The closure
+/// captures its own `Arc<ScriptHost>` clone, so no thread-local
+/// host lookup is needed; the function value lives in the
+/// invocation's QuickJS context on the script thread.
+fn register_native<'js, P, F>(ctx: &rquickjs::Ctx<'js>, name: &str, func: F) -> rquickjs::Result<()>
+where
+    F: rquickjs::function::IntoJsFunc<'js, P> + 'js,
+{
+    let function = rquickjs::Function::new(ctx.clone(), func)?.with_name(name)?;
+    ctx.globals().set(name, function)
 }
 
-fn script_host() -> Option<Arc<ScriptHost>> {
-    SCRIPT_HOST.with(|cell| cell.borrow().clone())
+/// Render a QuickJS error with the thrown value recovered
+/// (rquickjs `Error::Exception` alone carries no message).
+fn js_error_text(ctx: &rquickjs::Ctx<'_>, error: rquickjs::Error) -> String {
+    match rquickjs::CaughtError::from_error(ctx, error) {
+        rquickjs::CaughtError::Exception(exception) => exception.to_string(),
+        rquickjs::CaughtError::Value(value) => format!("{value:?}"),
+        rquickjs::CaughtError::Error(error) => error.to_string(),
+    }
 }
 
-fn js_string_arg(args: &[boa_engine::JsValue], index: usize) -> String {
-    args.get(index)
-        .and_then(|v| v.as_string())
-        .map(|s| s.to_std_string_escaped())
-        .unwrap_or_default()
+/// Evaluate one script segment in the invocation context.
+/// Each segment takes the context lock only for the eval itself,
+/// so the event loop never holds it while waiting on timers or
+/// $httpClient workers.
+fn eval_js(context: &rquickjs::Context, source: &str) -> Result<(), String> {
+    context.with(|ctx| {
+        ctx.eval::<(), _>(source)
+            .map_err(|error| js_error_text(&ctx, error))
+    })
 }
 
-fn register_native(
-    context: &mut boa_engine::Context,
-    name: &'static str,
-    length: usize,
-    func: fn(
-        &boa_engine::JsValue,
-        &[boa_engine::JsValue],
-        &mut boa_engine::Context,
-    ) -> boa_engine::JsResult<boa_engine::JsValue>,
-) {
-    let _ = context.register_global_callable(
-        boa_engine::JsString::from(name),
-        length,
-        boa_engine::NativeFunction::from_copy_closure(func),
-    );
+/// Drain pending QuickJS jobs (Promise/microtask queue) between
+/// event-loop turns, as goja's event loop does. Stops once
+/// $done has been called: the $done sentinel rejects the
+/// current promise chain, and no further user code should run.
+/// A job exception is returned, not swallowed.
+fn drain_js_jobs(runtime: &rquickjs::Runtime, host: &Arc<ScriptHost>) -> Result<(), String> {
+    loop {
+        if host.done.lock().unwrap().is_some() {
+            return Ok(());
+        }
+        match runtime.execute_pending_job() {
+            Ok(true) => continue,
+            Ok(false) => return Ok(()),
+            Err(job) => {
+                let text = job.0.with(|ctx| {
+                    let value = ctx.catch();
+                    match value
+                        .as_object()
+                        .and_then(|object| rquickjs::Exception::from_object(object.clone()))
+                    {
+                        Some(exception) => exception.to_string(),
+                        None => format!("{value:?}"),
+                    }
+                });
+                return Err(text);
+            }
+        }
+    }
+}
+
+/// Evaluate a segment, then drain microtasks. Microtasks run
+/// even when the segment threw (a queued job may still call
+/// $done, which takes precedence over the segment error, the
+/// same precedence timers/$httpClient callbacks already had);
+/// the segment error itself stays primary over a job error.
+fn eval_and_drain(
+    runtime: &rquickjs::Runtime,
+    context: &rquickjs::Context,
+    host: &Arc<ScriptHost>,
+    source: &str,
+) -> Result<(), String> {
+    let outcome = eval_js(context, source);
+    let drained = drain_js_jobs(runtime, host);
+    match outcome {
+        Err(error) => Err(error),
+        Ok(()) => drained,
+    }
 }
 
 const SCRIPT_PRELUDE: &str = r#"
@@ -2597,10 +2652,10 @@ function __sb_done_transform(v){
 }
 globalThis.$done=function(v){__sb_done(JSON.stringify(__sb_done_transform(v)));throw {__sb_done_sentinel:true};};
 globalThis.$persistentStore={
-  read:function(key){return __sb_store_read(key===undefined?null:String(key));},
+  read:function(key){var v=__sb_store_read(key===undefined?undefined:String(key));return v===undefined?null:v;},
   write:function(value,key){
-    var data=(value===undefined||value===null)?null:(typeof value==="string"?value:(typeof value==="object"?JSON.stringify(value):String(value)));
-    return __sb_store_write(data,key===undefined?null:String(key));
+    var data=(value===undefined||value===null)?undefined:(typeof value==="string"?value:(typeof value==="object"?JSON.stringify(value):String(value)));
+    return __sb_store_write(data,key===undefined?undefined:String(key));
   }
 };
 globalThis.$notification={post:function(title,subtitle,body,extra){
@@ -2612,7 +2667,7 @@ globalThis.$notification={post:function(title,subtitle,body,extra){
 globalThis.$utils={ungzip:function(data){
   if(!(data instanceof Uint8Array))return null;
   var out=__sb_ungzip(__sb_b64encode(data));
-  return out===null?null:__sb_b64decode(out);
+  return out==null?null:__sb_b64decode(out);
 }};
 globalThis.console={};
 ["log","info","warn","error","debug"].forEach(function(level){
@@ -2713,8 +2768,10 @@ impl Processing {
         String::from_utf8(data).map_err(|_| msg("script resource is not UTF-8"))
     }
 
-    /// Run one script invocation on a dedicated thread (boa
-    /// Context is not Send). `dial` routes $httpClient through
+    /// Run one script invocation on a dedicated thread (the
+    /// QuickJS Runtime/Context are created and used only there;
+    /// the synchronous rquickjs API has no parallel feature).
+    /// `dial` routes $httpClient through
     /// the engine outbound graph.
     pub fn run_script(
         &self,
@@ -2815,157 +2872,182 @@ fn run_script_thread(
     invocation: ScriptInvocation,
     host: Arc<ScriptHost>,
 ) -> Result<ScriptResult, CoreError> {
-    SCRIPT_HOST.with(|cell| *cell.borrow_mut() = Some(host.clone()));
-    let mut context = boa_engine::Context::default();
+    let runtime = rquickjs::Runtime::new()
+        .map_err(|error| msg(format!("{}: create JS runtime: {error}", invocation.label)))?;
+    // goja Interrupt semantics: JS execution is interrupted at
+    // the invocation deadline instead of abandoning a spinning
+    // thread. Waiting on timers/$httpClient is still bounded by
+    // the caller's recv_timeout in run_script.
+    let interrupted = Arc::new(AtomicBool::new(false));
+    if invocation.timeout_ms > 0 {
+        let deadline =
+            std::time::Instant::now() + Duration::from_millis(invocation.timeout_ms as u64);
+        let flag = interrupted.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            if std::time::Instant::now() >= deadline {
+                flag.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        })));
+    }
+    let context = rquickjs::Context::full(&runtime)
+        .map_err(|error| msg(format!("{}: create JS context: {error}", invocation.label)))?;
     context
-        .runtime_limits_mut()
-        .set_loop_iteration_limit(100_000_000);
-    register_native(&mut context, "__sb_done", 1, |_, args, _| {
-        if let Some(host) = script_host() {
-            let text = js_string_arg(args, 0);
-            *host.done.lock().unwrap() =
-                Some(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null));
-        }
-        Ok(boa_engine::JsValue::undefined())
-    });
-    register_native(&mut context, "__sb_log", 2, |_, args, _| {
-        if let Some(host) = script_host() {
-            host.logs
-                .lock()
-                .unwrap()
-                .push((js_string_arg(args, 0), js_string_arg(args, 1)));
-        }
-        Ok(boa_engine::JsValue::undefined())
-    });
-    register_native(&mut context, "__sb_store_read", 1, |_, args, _| {
-        let Some(host) = script_host() else {
-            return Ok(boa_engine::JsValue::null());
-        };
-        let key = if args.first().is_some_and(|v| v.is_null_or_undefined()) {
-            host.default_key.clone()
-        } else {
-            js_string_arg(args, 0)
-        };
-        let full = format!("{}\u{1}{key}", host.namespace);
-        let value = host.store.lock().unwrap().get(&full).cloned();
-        match value {
-            Some(value) => Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
-                value.as_str(),
-            ))),
-            None => Ok(boa_engine::JsValue::null()),
-        }
-    });
-    register_native(&mut context, "__sb_store_write", 2, |_, args, _| {
-        let Some(host) = script_host() else {
-            return Ok(boa_engine::JsValue::from(false));
-        };
-        let key = if args.get(1).is_some_and(|v| v.is_null_or_undefined()) {
-            host.default_key.clone()
-        } else {
-            js_string_arg(args, 1)
-        };
-        let full = format!("{}\u{1}{key}", host.namespace);
-        let mut store = host.store.lock().unwrap();
-        if args.first().is_some_and(|v| v.is_null_or_undefined()) {
-            store.remove(&full);
-        } else {
-            store.insert(full, js_string_arg(args, 0));
-        }
-        Ok(boa_engine::JsValue::from(true))
-    });
-    register_native(&mut context, "__sb_notify", 1, |_, args, _| {
-        if let Some(host) = script_host() {
-            let value: serde_json::Value =
-                serde_json::from_str(&js_string_arg(args, 0)).unwrap_or_default();
-            let get = |key: &str| {
-                value
-                    .get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string()
+        .with(|ctx| -> Result<(), String> {
+            let register = |name: &str, result: rquickjs::Result<()>| {
+                result.map_err(|error| format!("register {name}: {error}"))
             };
-            host.notifications.lock().unwrap().push((
-                get("title"),
-                get("subtitle"),
-                get("body"),
-                get("url"),
-            ));
-            host.logs.lock().unwrap().push((
-                "info".into(),
-                format!(
-                    "[notification] {}",
-                    [get("title"), get("subtitle"), get("body")]
-                        .into_iter()
-                        .filter(|s| !s.trim().is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ")
+            let h = host.clone();
+            register(
+                "__sb_done",
+                register_native(&ctx, "__sb_done", move |text: String| {
+                    *h.done.lock().unwrap() =
+                        Some(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null));
+                }),
+            )?;
+            let h = host.clone();
+            register(
+                "__sb_log",
+                register_native(&ctx, "__sb_log", move |level: String, message: String| {
+                    h.logs.lock().unwrap().push((level, message));
+                }),
+            )?;
+            let h = host.clone();
+            register(
+                "__sb_store_read",
+                register_native(
+                    &ctx,
+                    "__sb_store_read",
+                    move |key: Option<String>| -> Option<String> {
+                        let key = key.unwrap_or_else(|| h.default_key.clone());
+                        let full = format!("{}\u{1}{key}", h.namespace);
+                        h.store.lock().unwrap().get(&full).cloned()
+                    },
                 ),
-            ));
-        }
-        Ok(boa_engine::JsValue::undefined())
-    });
-    register_native(&mut context, "__sb_ungzip", 1, |_, args, _| {
-        let Some(data) = option::base64_decode_strict(&js_string_arg(args, 0)) else {
-            return Ok(boa_engine::JsValue::null());
-        };
-        let mut decoder = flate2::read::GzDecoder::new(&data[..]);
-        let mut out = Vec::new();
-        if decoder.read_to_end(&mut out).is_err() {
-            return Ok(boa_engine::JsValue::null());
-        }
-        Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
-            base64_encode(&out).as_str(),
-        )))
-    });
-    register_native(&mut context, "__sb_http", 3, |_, args, _| {
-        // Async $httpClient: a worker thread does the IO, the
-        // callback returns to this script thread's event loop
-        // (script_http.go semantics).
-        if let Some(host) = script_host() {
-            let method = js_string_arg(args, 0);
-            let options: serde_json::Value =
-                serde_json::from_str(&js_string_arg(args, 1)).unwrap_or_default();
-            let id = args.get(2).and_then(|v| v.as_number()).unwrap_or(0.0) as u64;
-            host.http_pending.fetch_add(1, Ordering::Relaxed);
-            std::thread::spawn(move || {
-                let result = script_http(&host, &method, &options);
-                host.http_pending.fetch_sub(1, Ordering::Relaxed);
-                if let Some(tx) = host.http_tx.lock().unwrap().clone() {
-                    let _ = tx.send((id, result));
-                }
-            });
-        }
-        Ok(boa_engine::JsValue::undefined())
-    });
-    register_native(&mut context, "__sb_timer", 2, |_, args, _| {
-        let Some(host) = script_host() else {
-            return Ok(boa_engine::JsValue::from(0));
-        };
-        let delay = (args
-            .first()
-            .and_then(|v| v.as_number())
-            .unwrap_or(0.0)
-            .max(0.0) as u64)
-            .max(1);
-        let interval = args.get(1).and_then(|v| v.as_boolean()).unwrap_or(false);
-        let mut next = host.next_timer.lock().unwrap();
-        let id = *next;
-        *next += 1;
-        host.timers.lock().unwrap().push(TimerState {
-            id,
-            due: std::time::Instant::now() + Duration::from_millis(delay),
-            delay_ms: delay,
-            interval,
-        });
-        Ok(boa_engine::JsValue::from(id as u32))
-    });
-    register_native(&mut context, "__sb_clear_timer", 1, |_, args, _| {
-        if let Some(host) = script_host() {
-            let id = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as u64;
-            host.timers.lock().unwrap().retain(|t| t.id != id);
-        }
-        Ok(boa_engine::JsValue::undefined())
-    });
+            )?;
+            let h = host.clone();
+            register(
+                "__sb_store_write",
+                register_native(
+                    &ctx,
+                    "__sb_store_write",
+                    move |data: Option<String>, key: Option<String>| -> bool {
+                        let key = key.unwrap_or_else(|| h.default_key.clone());
+                        let full = format!("{}\u{1}{key}", h.namespace);
+                        let mut store = h.store.lock().unwrap();
+                        match data {
+                            None => {
+                                store.remove(&full);
+                            }
+                            Some(data) => {
+                                store.insert(full, data);
+                            }
+                        }
+                        true
+                    },
+                ),
+            )?;
+            let h = host.clone();
+            register(
+                "__sb_notify",
+                register_native(&ctx, "__sb_notify", move |text: String| {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                    let get = |key: &str| {
+                        value
+                            .get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    h.notifications.lock().unwrap().push((
+                        get("title"),
+                        get("subtitle"),
+                        get("body"),
+                        get("url"),
+                    ));
+                    h.logs.lock().unwrap().push((
+                        "info".into(),
+                        format!(
+                            "[notification] {}",
+                            [get("title"), get("subtitle"), get("body")]
+                                .into_iter()
+                                .filter(|s| !s.trim().is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" \u{b7} ")
+                        ),
+                    ));
+                }),
+            )?;
+            register(
+                "__sb_ungzip",
+                register_native(&ctx, "__sb_ungzip", |text: String| -> Option<String> {
+                    let data = option::base64_decode_strict(&text)?;
+                    let mut decoder = flate2::read::GzDecoder::new(&data[..]);
+                    let mut out = Vec::new();
+                    decoder.read_to_end(&mut out).ok()?;
+                    Some(base64_encode(&out))
+                }),
+            )?;
+            let h = host.clone();
+            register(
+                "__sb_http",
+                register_native(
+                    &ctx,
+                    "__sb_http",
+                    move |method: String, options: String, id: f64| {
+                        // Async $httpClient: a worker thread does
+                        // the IO, the callback returns to this
+                        // script thread's event loop
+                        // (script_http.go semantics).
+                        let options: serde_json::Value =
+                            serde_json::from_str(&options).unwrap_or_default();
+                        let id = id as u64;
+                        let host = h.clone();
+                        host.http_pending.fetch_add(1, Ordering::Relaxed);
+                        std::thread::spawn(move || {
+                            let result = script_http(&host, &method, &options);
+                            host.http_pending.fetch_sub(1, Ordering::Relaxed);
+                            if let Some(tx) = host.http_tx.lock().unwrap().clone() {
+                                let _ = tx.send((id, result));
+                            }
+                        });
+                    },
+                ),
+            )?;
+            let h = host.clone();
+            register(
+                "__sb_timer",
+                register_native(
+                    &ctx,
+                    "__sb_timer",
+                    move |delay: f64, interval: bool| -> u32 {
+                        let delay = (delay.max(0.0) as u64).max(1);
+                        let mut next = h.next_timer.lock().unwrap();
+                        let id = *next;
+                        *next += 1;
+                        h.timers.lock().unwrap().push(TimerState {
+                            id,
+                            due: std::time::Instant::now() + Duration::from_millis(delay),
+                            delay_ms: delay,
+                            interval,
+                        });
+                        id as u32
+                    },
+                ),
+            )?;
+            let h = host.clone();
+            register(
+                "__sb_clear_timer",
+                register_native(&ctx, "__sb_clear_timer", move |id: f64| {
+                    let id = id as u64;
+                    h.timers.lock().unwrap().retain(|t| t.id != id);
+                }),
+            )?;
+            Ok(())
+        })
+        .map_err(|error| msg(format!("{}: {error}", invocation.label)))?;
 
     // Globals ($environment/$script/$network/$argument/$request/
     // $response + extras), mirroring script.go executeScript.
@@ -3043,20 +3125,17 @@ fn run_script_thread(
          if(globalThis.$message&&$message.body&&typeof $message.body==='object'&&$message.body.__sb_b64)$message.body=__sb_b64decode($message.body.__sb_b64);",
         serde_json::Value::Object(globals)
     );
-    let eval = |context: &mut boa_engine::Context, source: &str| {
-        context.eval(boa_engine::Source::from_bytes(source))
-    };
-    if let Err(e) = eval(&mut context, SCRIPT_PRELUDE) {
+    if let Err(e) = eval_js(&context, SCRIPT_PRELUDE) {
         return Err(msg(format!("{}: prelude: {e}", invocation.label)));
     }
-    if let Err(e) = eval(&mut context, &setup) {
+    if let Err(e) = eval_js(&context, &setup) {
         return Err(msg(format!("{}: setup: {e}", invocation.label)));
     }
     // HTTP completions return on this channel; timers and
     // callbacks share one event loop on the script thread.
     let (http_tx, http_rx) = std::sync::mpsc::channel::<(u64, serde_json::Value)>();
     *host.http_tx.lock().unwrap() = Some(http_tx);
-    let mut outcome = eval(&mut context, &invocation.source);
+    let mut outcome = eval_and_drain(&runtime, &context, &host, &invocation.source);
     while host.done.lock().unwrap().is_none() {
         let now = std::time::Instant::now();
         let next_due = host.timers.lock().unwrap().iter().map(|t| t.due).min();
@@ -3075,7 +3154,7 @@ fn run_script_thread(
                         "__sb_http_callback({id}, {})",
                         serde_json::Value::String(result.to_string())
                     );
-                    outcome = eval(&mut context, &call);
+                    outcome = eval_and_drain(&runtime, &context, &host, &call);
                     continue;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -3112,7 +3191,7 @@ fn run_script_thread(
             let Some((id, delay_ms, interval)) = due_timer else {
                 break;
             };
-            outcome = eval(&mut context, &format!("__sb_run_timer({id})"));
+            outcome = eval_and_drain(&runtime, &context, &host, &format!("__sb_run_timer({id})"));
             if interval {
                 let mut timers = host.timers.lock().unwrap();
                 if let Some(timer) = timers.iter_mut().find(|t| t.id == id) {
@@ -3124,8 +3203,12 @@ fn run_script_thread(
     let done = host.done.lock().unwrap().clone();
     match done {
         Some(value) => decode_script_result(&value, &invocation),
+        None if interrupted.load(Ordering::Relaxed) => Err(msg(format!(
+            "{}: script timed out after {}ms",
+            invocation.label, invocation.timeout_ms
+        ))),
         None => match outcome {
-            Ok(_) => Err(msg(format!(
+            Ok(()) => Err(msg(format!(
                 "{}: script must call $done()",
                 invocation.label
             ))),
@@ -6118,5 +6201,94 @@ mod content_encoding_tests {
             .collect();
         let decoded = decode_one_encoding(&frame, "zstd", 1 << 20).unwrap();
         assert_eq!(decoded, b"hello zstd world, hello zstd world");
+    }
+}
+
+#[cfg(test)]
+mod script_engine_tests {
+    use super::*;
+
+    fn run(source: &str, timeout_ms: i64, requires_body: bool) -> Result<ScriptResult, CoreError> {
+        let host = Arc::new(ScriptHost {
+            store: Arc::new(Mutex::new(HashMap::new())),
+            namespace: "test".into(),
+            default_key: "default".into(),
+            notifications: Arc::new(Mutex::new(Vec::new())),
+            logs: Arc::new(Mutex::new(Vec::new())),
+            http_policy: None,
+            http_requests: Mutex::new(0),
+            dial: None,
+            skip_verify: false,
+            done: Mutex::new(None),
+            timers: Mutex::new(Vec::new()),
+            next_timer: Mutex::new(1),
+            http_tx: Mutex::new(None),
+            http_pending: AtomicU64::new(0),
+            cookies: Arc::new(Mutex::new(HashMap::new())),
+        });
+        run_script_thread(
+            ScriptInvocation {
+                label: "test".into(),
+                kind: "generic".into(),
+                source: source.into(),
+                argument: String::new(),
+                timeout_ms,
+                binary_body: false,
+                request: None,
+                response: None,
+                requires_body,
+                full_headers: false,
+                http_client: None,
+                storage_namespace: "test".into(),
+                storage_key: "default".into(),
+                extra_globals: Vec::new(),
+                network: serde_json::json!({}),
+                stream: false,
+            },
+            host,
+        )
+    }
+
+    #[test]
+    fn promise_store_and_timer() {
+        run(
+            "$persistentStore.write('v', 'k');\
+             Promise.resolve().then(() => {\
+               if ($persistentStore.read('k') !== 'v') throw new Error('store');\
+               if ($persistentStore.read('missing') !== null) throw new Error('null');\
+               setTimeout(() => $done({}), 1);\
+             });",
+            5000,
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn async_await_done_body() {
+        let result = run(
+            "(async () => { await Promise.resolve(); $done({body: 'ok'}); })();",
+            5000,
+            true,
+        )
+        .unwrap();
+        assert_eq!(result.body.as_deref(), Some(b"ok".as_slice()));
+    }
+
+    #[test]
+    fn error_and_missing_done_surface() {
+        let error = run("throw new Error('boom');", 5000, false).unwrap_err();
+        assert!(error.to_string().contains("boom"), "{error}");
+        let error = run("1 + 1;", 5000, false).unwrap_err();
+        assert!(error.to_string().contains("must call $done()"), "{error}");
+    }
+
+    #[test]
+    fn runaway_script_is_interrupted_at_timeout() {
+        let error = run("while (true) {}", 100, false).unwrap_err();
+        assert!(
+            error.to_string().contains("script timed out after 100ms"),
+            "{error}"
+        );
     }
 }
