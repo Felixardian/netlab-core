@@ -323,15 +323,43 @@ impl UdpSessions {
                                 }
                             }
                         }
-                        self.spawn_reply_loop(key, session.clone());
+                        self.spawn_reply_loop(
+                            SessionKey {
+                                inbound: key.inbound.clone(),
+                                src: key.src,
+                                dst_ip: key.dst_ip,
+                                dst_port: key.dst_port,
+                            },
+                            session.clone(),
+                        );
                         session
                     }
                 }
             }
         };
         session.sent.lock().unwrap().record(dst);
-        session.touch();
-        session.conn.send_to(payload, dst).await
+        match session.conn.send_to(payload, dst).await {
+            Ok(()) => {
+                session.touch();
+                Ok(())
+            }
+            Err(e) => {
+                // A failed send means the packet conn is dead
+                // (session torn down, stream FIN): evict instead
+                // of touching, or retransmits keep a blackhole
+                // session alive forever (official packet copy
+                // ends the session on write error).
+                session.close();
+                let mut map = self.map.lock().unwrap();
+                if map
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &session))
+                {
+                    map.remove(&key);
+                }
+                Err(e)
+            }
+        }
     }
 
     fn spawn_reply_loop(self: &Arc<Self>, key: SessionKey, session: Arc<UdpSession>) {
@@ -452,6 +480,54 @@ mod tests {
         assert_eq!(payload, b"good");
         // Idle expiry removes the session.
         tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(sessions.count(), 0);
+    }
+    #[tokio::test]
+    async fn send_failure_evicts_session() {
+        let sessions = Arc::new(UdpSessions::new());
+        let (conn, _reply_inject, sent_rx) = channel_pair();
+        let conn = std::sync::Mutex::new(Some(conn));
+        let (reply_tx, _reply_rx) = mpsc::channel(16);
+        let src: (IpAddr, u16) = ("10.0.0.2".parse().unwrap(), 12345);
+        let dst = UdpAddr::new("8.8.8.8", 53);
+        let make = |conn: &std::sync::Mutex<Option<PacketConn>>| {
+            let conn = conn.lock().unwrap().take().unwrap();
+            || async move { Ok(conn) }
+        };
+        sessions
+            .forward(
+                "tun-in",
+                src,
+                &dst,
+                b"one",
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(reply_tx.clone()),
+                make(&conn),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sessions.count(), 1);
+        // Kill the packet conn's send side: the next forward
+        // must fail AND evict, not keep a blackhole session.
+        drop(sent_rx);
+        let result = sessions
+            .forward(
+                "tun-in",
+                src,
+                &dst,
+                b"two",
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(reply_tx.clone()),
+                || async { Err(msg("must reuse session")) },
+            )
+            .await;
+        assert!(result.is_err());
         assert_eq!(sessions.count(), 0);
     }
 }

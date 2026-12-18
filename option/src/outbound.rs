@@ -1076,15 +1076,21 @@ pub(crate) fn parse_outbound_tagged(
                     "Host header and path are not allowed at the same time",
                 ));
             }
+            // del_host (SBR extension) is an HTTP/1 request-line
+            // shaping option like path/Host: it resolves version
+            // 0 to 1 and is an explicit error with version >= 2
+            // instead of being silently ignored on h2/h3.
             let resolved = if version != 0 {
                 version
-            } else if !path.is_empty() || host_header {
+            } else if !path.is_empty() || host_header || del_host {
                 1
             } else {
                 2
             };
-            if resolved >= 2 && (!path.is_empty() || host_header) {
-                return Err(invalid("path and Host header are only supported by HTTP/1"));
+            if resolved >= 2 && (!path.is_empty() || host_header || del_host) {
+                return Err(invalid(
+                    "path, Host header and del_host are only supported by HTTP/1",
+                ));
             }
             let tls = parse_tls(obj, "http outbound")?;
             let tls_enabled = tls.as_ref().is_some_and(|t| t.enabled);

@@ -66,14 +66,21 @@ use transport::quic::{varint_decode, varint_encode, SalamanderSocket};
 
 const MBPS_TO_BPS: u64 = 125_000; // sing-quic hysteria/protocol.go
 
+/// UDP session senders by session id, tagged with the owning
+/// connection's stable id.
+type UdpSessionMap = Arc<Mutex<HashMap<u32, (usize, mpsc::Sender<QuicUdpMessage>)>>>;
+
 /// Per-outbound cached QUIC connection (official clients keep one
 /// connection and multiplex streams over it).
 pub use transport::quic::{salamander_decode as _sd, salamander_encode as _se};
 pub struct QuicCache {
     established: tokio::sync::Mutex<Option<Established>>,
     tls_config: std::sync::Mutex<Option<Arc<rustls::ClientConfig>>>,
-    /// UDP sessions by session id (hy2 u32 / tuic u16 widened).
-    udp_sessions: Arc<Mutex<HashMap<u32, mpsc::Sender<QuicUdpMessage>>>>,
+    /// UDP sessions by session id (hy2 u32 / tuic u16 widened),
+    /// tagged with the owning connection's stable id so a dead
+    /// connection's datagram loop cannot clear sessions that a
+    /// newer connection registered.
+    udp_sessions: UdpSessionMap,
     next_udp_session: AtomicU32,
     /// Hysteria-UDP auth response header (hy2 only).
     hy2_udp_enabled: Mutex<bool>,
@@ -236,7 +243,14 @@ async fn connect(
     cache: &Arc<QuicCache>,
     p: &DialParams<'_>,
     inbound: &str,
-) -> Result<(quinn::Endpoint, quinn::Connection), CoreError> {
+) -> Result<
+    (
+        quinn::Endpoint,
+        quinn::Connection,
+        Option<quinn::ZeroRttAccepted>,
+    ),
+    CoreError,
+> {
     let resolver = p
         .domain_resolver
         .or(engine.options().route.default_domain_resolver.as_ref());
@@ -301,18 +315,33 @@ async fn connect(
         };
         // Official hy2 uses DialEarly; tuic only with
         // zero_rtt_handshake. into_0rtt falls back when no session
-        // ticket is available yet.
-        let conn = if p.early_data {
-            match connecting.into_0rtt() {
-                Ok((conn, _accepted)) => Ok(conn),
-                Err(connecting) => connecting.await.map_err(|e| msg(format!("quic: {e}"))),
+        // ticket is available yet. The ZeroRttAccepted future is
+        // returned: quinn does not resend rejected 0-RTT stream
+        // data (quic-go does), so callers that authenticate on
+        // the early connection must retry once on rejection.
+        // A blackholed handshake (wrong obfs password, dead
+        // hop port, dropped UDP) fails in 10s per address
+        // instead of waiting out the 30s idle timeout.
+        let handshake = async {
+            if p.early_data {
+                match connecting.into_0rtt() {
+                    Ok((conn, accepted)) => Ok((conn, Some(accepted))),
+                    Err(connecting) => connecting
+                        .await
+                        .map(|conn| (conn, None))
+                        .map_err(|e| msg(format!("quic: {e}"))),
+                }
+            } else {
+                connecting
+                    .await
+                    .map(|conn| (conn, None))
+                    .map_err(|e| msg(format!("quic: {e}")))
             }
-        } else {
-            connecting.await.map_err(|e| msg(format!("quic: {e}")))
         };
-        match conn {
-            Ok(conn) => return Ok((endpoint, conn)),
-            Err(e) => last_err = e,
+        match tokio::time::timeout(Duration::from_secs(10), handshake).await {
+            Ok(Ok((conn, accepted))) => return Ok((endpoint, conn, accepted)),
+            Ok(Err(e)) => last_err = e,
+            Err(_) => last_err = msg(format!("quic: handshake timeout to {remote}")),
         }
     }
     Err(last_err)
@@ -690,7 +719,7 @@ async fn hysteria2_conn(
         hy2_defaults: true,
         early_data: true,
     };
-    let (endpoint, conn) = if let Some(realm) = params.realm {
+    let (endpoint, conn, zero_rtt_accepted) = if let Some(realm) = params.realm {
         if params.detour.is_some() {
             return Err(msg(
                 "hysteria2 realm with dialer detour is unimplemented (official ListenPacket rides the detour; no stable local address for STUN/punch here)",
@@ -737,9 +766,12 @@ async fn hysteria2_conn(
         let connecting = endpoint
             .connect_with(client_config, realm_dial.peer, &server_name)
             .map_err(|e| msg(format!("quic connect: {e}")))?;
-        let conn = match connecting.into_0rtt() {
-            Ok((conn, _accepted)) => conn,
-            Err(connecting) => connecting.await.map_err(|e| msg(format!("quic: {e}")))?,
+        let (conn, accepted) = match connecting.into_0rtt() {
+            Ok((conn, accepted)) => (conn, Some(accepted)),
+            Err(connecting) => (
+                connecting.await.map_err(|e| msg(format!("quic: {e}")))?,
+                None,
+            ),
         };
         // Keep the port mapping alive for the connection.
         if let Some(mapper) = realm_dial.port_mapper {
@@ -749,11 +781,29 @@ async fn hysteria2_conn(
                 let _ = mapper.close().await;
             });
         }
-        (endpoint, conn)
+        (endpoint, conn, accepted)
     } else {
         connect(engine, cache, &dial, inbound).await?
     };
-    let (send, udp_enabled) = hysteria2_auth(&conn, params).await?;
+    let (send, udp_enabled) = match hysteria2_auth(&conn, params).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            // Auth sent as 0-RTT early data is discarded when
+            // the server rejects 0-RTT (restart, expired ticket,
+            // hop landing elsewhere); the connection itself is
+            // now 1-RTT, so authenticate once more on it. The
+            // server never saw the first attempt.
+            let rejected = match zero_rtt_accepted {
+                Some(accepted) => !accepted.await,
+                None => false,
+            };
+            if rejected {
+                hysteria2_auth(&conn, params).await?
+            } else {
+                return Err(e);
+            }
+        }
+    };
     *cache.hy2_udp_enabled.lock().unwrap() = udp_enabled;
     if udp_enabled {
         spawn_datagram_loop(cache, conn.clone(), QuicUdpKind::Hysteria2);
@@ -773,9 +823,12 @@ pub async fn hysteria2_dial(
     target: &Target,
 ) -> Result<BoxStream, CoreError> {
     let conn = hysteria2_conn(engine, cache, params, &target.inbound).await?;
-    let (mut send, recv) = conn
-        .open_bi()
+    // A silently dead cached connection (network switch, NAT
+    // expiry) must fail the dial in bounded time, not at the
+    // 30s idle timeout.
+    let (mut send, recv) = tokio::time::timeout(Duration::from_secs(10), conn.open_bi())
         .await
+        .map_err(|_| msg("hysteria2 open stream: timeout"))?
         .map_err(|e| msg(format!("hysteria2 open stream: {e}")))?;
     // sing-quic hysteria2/internal/protocol/proxy.go WriteTCPRequest.
     let address = if target.host.contains(':') && !target.host.starts_with('[') {
@@ -790,8 +843,9 @@ pub async fn hysteria2_dial(
     request.extend_from_slice(address.as_bytes());
     varint_encode(padding.len() as u64, &mut request);
     request.extend_from_slice(padding.as_bytes());
-    send.write_all(&request)
+    tokio::time::timeout(Duration::from_secs(10), send.write_all(&request))
         .await
+        .map_err(|_| msg("hysteria2 write TCP request: timeout"))?
         .map_err(|e| msg(format!("hysteria2 write TCP request: {e}")))?;
     Ok(Box::pin(QuicStream::new(send, recv, true)))
 }
@@ -905,7 +959,7 @@ async fn tuic_conn(
         hy2_defaults: false,
         early_data: params.zero_rtt_handshake,
     };
-    let (endpoint, conn) = connect(engine, cache, &dial, inbound).await?;
+    let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound).await?;
     tuic_handshake(&conn, params);
     spawn_datagram_loop(cache, conn.clone(), QuicUdpKind::Tuic);
     spawn_tuic_uni_loop(cache, conn.clone());
@@ -1211,12 +1265,12 @@ pub fn tuic_udp_unpack(data: &[u8]) -> Result<(u16, QuicUdpMessage), CoreError> 
     ))
 }
 
-fn dispatch_udp(
-    cache_sessions: &Arc<Mutex<HashMap<u32, mpsc::Sender<QuicUdpMessage>>>>,
-    session_id: u32,
-    message: QuicUdpMessage,
-) {
-    let sender = cache_sessions.lock().unwrap().get(&session_id).cloned();
+fn dispatch_udp(cache_sessions: &UdpSessionMap, session_id: u32, message: QuicUdpMessage) {
+    let sender = cache_sessions
+        .lock()
+        .unwrap()
+        .get(&session_id)
+        .map(|(_, tx)| tx.clone());
     if let Some(sender) = sender {
         let _ = sender.try_send(message);
     }
@@ -1247,7 +1301,13 @@ fn spawn_datagram_loop(cache: &Arc<QuicCache>, conn: quinn::Connection, kind: Qu
                 }
             }
         }
-        sessions.lock().unwrap().clear();
+        // Only this connection's sessions end with it; a newer
+        // connection may already have registered its own.
+        let stable_id = conn.stable_id();
+        sessions
+            .lock()
+            .unwrap()
+            .retain(|_, (owner, _)| *owner != stable_id);
     });
 }
 
@@ -1271,7 +1331,17 @@ struct FragItem {
     fragments: Vec<Option<Vec<u8>>>,
     destination: UdpAddr,
     count: usize,
+    bytes: usize,
+    created: std::time::Instant,
 }
+
+/// Reassembly bounds: packet_id is u16 and wraps, so stale
+/// fragments must expire instead of splicing into a later
+/// packet with the same id; entry count and total size are
+/// capped (official receivers bound reassembly state too).
+const DEFRAG_TTL: Duration = Duration::from_secs(5);
+const DEFRAG_MAX_ENTRIES: usize = 128;
+const DEFRAG_MAX_BYTES: usize = 65535;
 
 /// One hy2/tuic UDP session (sing-quic udpPacketConn).
 pub struct QuicUdpSession {
@@ -1282,7 +1352,7 @@ pub struct QuicUdpSession {
     udp_stream: bool,
     rx: tokio::sync::Mutex<mpsc::Receiver<QuicUdpMessage>>,
     defrag: Mutex<HashMap<u16, FragItem>>,
-    sessions: Arc<Mutex<HashMap<u32, mpsc::Sender<QuicUdpMessage>>>>,
+    sessions: UdpSessionMap,
 }
 
 impl Drop for QuicUdpSession {
@@ -1313,7 +1383,11 @@ impl QuicUdpSession {
     ) -> Arc<Self> {
         let session_id = cache.next_udp_session.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(64);
-        cache.udp_sessions.lock().unwrap().insert(session_id, tx);
+        cache
+            .udp_sessions
+            .lock()
+            .unwrap()
+            .insert(session_id, (conn.stable_id(), tx));
         Arc::new(Self {
             conn,
             kind,
@@ -1463,20 +1537,33 @@ impl QuicUdpSession {
                 continue;
             }
             let mut defrag = self.defrag.lock().unwrap();
+            defrag.retain(|_, item| item.created.elapsed() < DEFRAG_TTL);
+            if !defrag.contains_key(&message.packet_id) && defrag.len() >= DEFRAG_MAX_ENTRIES {
+                continue;
+            }
             let item = defrag.entry(message.packet_id).or_insert_with(|| FragItem {
                 fragments: vec![None; message.fragment_total as usize],
                 destination: message.destination.clone(),
                 count: 0,
+                bytes: 0,
+                created: std::time::Instant::now(),
             });
             if item.fragments.len() != message.fragment_total as usize {
                 item.fragments = vec![None; message.fragment_total as usize];
                 item.destination = message.destination.clone();
                 item.count = 0;
+                item.bytes = 0;
+                item.created = std::time::Instant::now();
             }
             if message.fragment_id == 0 {
                 item.destination = message.destination.clone();
             }
             if item.fragments[message.fragment_id as usize].is_none() {
+                item.bytes += message.data.len();
+                if item.bytes > DEFRAG_MAX_BYTES {
+                    defrag.remove(&message.packet_id);
+                    continue;
+                }
                 item.fragments[message.fragment_id as usize] = Some(message.data);
                 item.count += 1;
             }
@@ -1675,7 +1762,7 @@ async fn hysteria1_conn(
         hy2_defaults: true,
         early_data: false,
     };
-    let (endpoint, conn) = connect(engine, cache, &dial, inbound).await?;
+    let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound).await?;
     // Control stream: ClientHello -> ServerHello (10s timeout,
     // protocol.go ProtocolTimeout).
     let handshake = async {
@@ -1794,7 +1881,11 @@ pub async fn hysteria1_listen_packet(
     // Hold stream: server closing it ends the session
     // (client.go ListenPacket hold goroutine).
     let (tx, rx) = mpsc::channel(64);
-    cache.udp_sessions.lock().unwrap().insert(session_id, tx);
+    cache
+        .udp_sessions
+        .lock()
+        .unwrap()
+        .insert(session_id, (conn.stable_id(), tx));
     let sessions = cache.udp_sessions.clone();
     tokio::spawn(async move {
         let mut buf = [0u8; 1024];
@@ -1866,7 +1957,7 @@ pub async fn naive_quic_dial(
             hy2_defaults: false,
             early_data: false,
         };
-        let (endpoint, conn) = connect(engine, cache, &dial, &target.inbound).await?;
+        let (endpoint, conn, _accepted) = connect(engine, cache, &dial, &target.inbound).await?;
         let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
             .await
             .map_err(|e| msg(format!("naive http3: {e}")))?;
@@ -1942,7 +2033,7 @@ pub async fn http3_open(
             hy2_defaults: false,
             early_data: true,
         };
-        let (endpoint, conn) = connect(engine, cache, &dial, inbound)
+        let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound)
             .await
             .map_err(Http3OpenError::Unavailable)?;
         let mut builder = h3::client::builder();

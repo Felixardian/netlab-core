@@ -18,8 +18,12 @@
 //! dialRaw option bits: none+UDP gets chunk-stream length framing).
 //! Deviations (explicit): multiplex unimplemented (config layer
 //! errors); header padding bytes are zero (official leaves buffer
-//! contents); chunk write size 15000 as official WriteChunkSize, so a
-//! single UDP packet over 15000 bytes errors instead of splitting.
+//! contents); chunk write size 15000 as official WriteChunkSize
+//! (TCP/XUDP stream data is split into 15000-byte chunks; a single
+//! plain UDP packet over 15000 bytes errors instead of splitting);
+//! the response header must arrive within 30s of dial (official
+//! early-conn reads it on first Read under the caller's ctx only),
+//! so a blackholed server fails instead of hanging the reader.
 
 use crate::outbound::protocol::vmess_addr_pub;
 use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
@@ -462,45 +466,62 @@ pub async fn vmess_open(
         let mut counter: u16 = 0;
         let mut length_counter: u16 = 0;
         while let Some(data) = out_rx.recv().await {
-            let frame: Vec<u8> = match sec {
-                SEC_NONE => {
-                    if option & OPT_CHUNK_STREAM != 0 {
-                        // chunk_stream.go ChunkStreamWriter.
-                        let mut framed = (data.len() as u16).to_be_bytes().to_vec();
-                        framed.extend_from_slice(&data);
-                        framed
-                    } else {
-                        data
-                    }
-                }
-                SEC_LEGACY => {
-                    let mut inner = fnv1a(&data).to_be_bytes().to_vec();
-                    inner.extend_from_slice(&data);
-                    let mut framed = (inner.len() as u16).to_be_bytes().to_vec();
-                    framed.extend_from_slice(&inner);
-                    cfb.apply(&mut framed);
-                    framed
-                }
-                _ => {
-                    let kind = if sec == SEC_AES {
-                        AeadKind::Aes
-                    } else {
-                        AeadKind::ChaCha
-                    };
-                    let ct = aead_encrypt(&kind, &request_key, &request_nonce, counter, &data);
-                    counter = counter.wrapping_add(1);
-                    frame_chunk(
-                        &kind,
-                        &request_key,
-                        &request_nonce,
-                        option,
-                        &mut shake,
-                        &mut length_counter,
-                        ct,
-                    )
-                }
+            // Official chunk writer splits stream data at
+            // WriteChunkSize (15000); plain UDP keeps one packet
+            // per chunk (oversize rejected by the caller). Without
+            // splitting, an XUDP frame near 64KiB overflowed the
+            // u16 chunk length and desynced the whole session.
+            let pieces: Vec<&[u8]> = if command == COMMAND_UDP {
+                vec![&data[..]]
+            } else {
+                data.chunks(15000).collect()
             };
-            if wr.write_all(&frame).await.is_err() {
+            let mut write_failed = false;
+            for data in pieces {
+                let frame: Vec<u8> = match sec {
+                    SEC_NONE => {
+                        if option & OPT_CHUNK_STREAM != 0 {
+                            // chunk_stream.go ChunkStreamWriter.
+                            let mut framed = (data.len() as u16).to_be_bytes().to_vec();
+                            framed.extend_from_slice(data);
+                            framed
+                        } else {
+                            data.to_vec()
+                        }
+                    }
+                    SEC_LEGACY => {
+                        let mut inner = fnv1a(data).to_be_bytes().to_vec();
+                        inner.extend_from_slice(data);
+                        let mut framed = (inner.len() as u16).to_be_bytes().to_vec();
+                        framed.extend_from_slice(&inner);
+                        cfb.apply(&mut framed);
+                        framed
+                    }
+                    _ => {
+                        let kind = if sec == SEC_AES {
+                            AeadKind::Aes
+                        } else {
+                            AeadKind::ChaCha
+                        };
+                        let ct = aead_encrypt(&kind, &request_key, &request_nonce, counter, data);
+                        counter = counter.wrapping_add(1);
+                        frame_chunk(
+                            &kind,
+                            &request_key,
+                            &request_nonce,
+                            option,
+                            &mut shake,
+                            &mut length_counter,
+                            ct,
+                        )
+                    }
+                };
+                if wr.write_all(&frame).await.is_err() {
+                    write_failed = true;
+                    break;
+                }
+            }
+            if write_failed {
                 break;
             }
         }
@@ -517,55 +538,66 @@ pub async fn vmess_open(
             let n = sha2::Sha256::digest(request_nonce);
             (k[..16].try_into().unwrap(), n[..16].try_into().unwrap())
         };
-        let mut cfb: Option<AesCfb> = None;
-        if alter {
-            let mut state = AesCfb::new(&resp_key, &resp_nonce, false);
-            let mut head = [0u8; 4];
-            if rd.read_exact(&mut head).await.is_err() {
-                return;
-            }
-            state.apply(&mut head);
-            if head[0] != response_header {
-                return;
-            }
-            let cmd_len = head[3] as usize;
-            if cmd_len > 0 {
-                let mut skip = vec![0u8; cmd_len];
-                if rd.read_exact(&mut skip).await.is_err() {
-                    return;
+        // Response-header phase under a deadline (see module
+        // deviations): returns the legacy CFB state when the
+        // data plane needs it, None on any header failure.
+        let header_phase = async {
+            let mut cfb: Option<AesCfb> = None;
+            if alter {
+                let mut state = AesCfb::new(&resp_key, &resp_nonce, false);
+                let mut head = [0u8; 4];
+                rd.read_exact(&mut head).await.ok()?;
+                state.apply(&mut head);
+                if head[0] != response_header {
+                    return None;
+                }
+                let cmd_len = head[3] as usize;
+                if cmd_len > 0 {
+                    let mut skip = vec![0u8; cmd_len];
+                    rd.read_exact(&mut skip).await.ok()?;
+                    // Command bytes are inside the CFB stream;
+                    // skipping them without applying desyncs
+                    // every following chunk (client.go
+                    // readResponse decrypts them).
+                    state.apply(&mut skip);
+                }
+                cfb = Some(state);
+            } else {
+                // AEAD response header.
+                let len_key = kdf(&resp_key, "AEAD Resp Header Len Key", &[]);
+                let len_nonce = kdf(&resp_nonce, "AEAD Resp Header Len IV", &[]);
+                let mut len_ct = [0u8; 18];
+                rd.read_exact(&mut len_ct).await.ok()?;
+                let len_pt = aes_gcm::Aes128Gcm::new((&len_key[..16]).into())
+                    .decrypt((&len_nonce[..12]).into(), &len_ct[..])
+                    .ok()?;
+                let header_len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+                if header_len < 4 {
+                    return None;
+                }
+                let head_key = kdf(&resp_key, "AEAD Resp Header Key", &[]);
+                let head_nonce = kdf(&resp_nonce, "AEAD Resp Header IV", &[]);
+                let mut head_ct = vec![0u8; header_len + 16];
+                rd.read_exact(&mut head_ct).await.ok()?;
+                let head_pt = aes_gcm::Aes128Gcm::new((&head_key[..16]).into())
+                    .decrypt((&head_nonce[..12]).into(), &head_ct[..])
+                    .ok()?;
+                // client.go readResponse validates the echoed
+                // response_header byte.
+                if head_pt.first() != Some(&response_header) {
+                    return None;
+                }
+                if sec == SEC_LEGACY {
+                    cfb = Some(AesCfb::new(&resp_key, &resp_nonce, false));
                 }
             }
-            cfb = Some(state);
-        } else {
-            // AEAD response header.
-            let len_key = kdf(&resp_key, "AEAD Resp Header Len Key", &[]);
-            let len_nonce = kdf(&resp_nonce, "AEAD Resp Header Len IV", &[]);
-            let mut len_ct = [0u8; 18];
-            if rd.read_exact(&mut len_ct).await.is_err() {
-                return;
-            }
-            let Ok(len_pt) = aes_gcm::Aes128Gcm::new((&len_key[..16]).into())
-                .decrypt((&len_nonce[..12]).into(), &len_ct[..])
-            else {
-                return;
+            Some(cfb)
+        };
+        let mut cfb =
+            match tokio::time::timeout(std::time::Duration::from_secs(30), header_phase).await {
+                Ok(Some(cfb)) => cfb,
+                _ => return,
             };
-            let header_len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
-            let head_key = kdf(&resp_key, "AEAD Resp Header Key", &[]);
-            let head_nonce = kdf(&resp_nonce, "AEAD Resp Header IV", &[]);
-            let mut head_ct = vec![0u8; header_len + 16];
-            if rd.read_exact(&mut head_ct).await.is_err() {
-                return;
-            }
-            if aes_gcm::Aes128Gcm::new((&head_key[..16]).into())
-                .decrypt((&head_nonce[..12]).into(), &head_ct[..])
-                .is_err()
-            {
-                return;
-            }
-            if sec == SEC_LEGACY {
-                cfb = Some(AesCfb::new(&resp_key, &resp_nonce, false));
-            }
-        }
 
         if sec == SEC_NONE && option & OPT_CHUNK_STREAM == 0 {
             let mut buf = [0u8; 16384];

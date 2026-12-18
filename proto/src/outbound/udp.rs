@@ -808,6 +808,10 @@ impl adapter::PacketConnection for UotPacketConn {
             if payload.len() > u16::MAX as usize {
                 return Err(msg("uot: packet too large"));
             }
+            // Header take under the write lock: concurrent
+            // first packets must not let a headerless frame
+            // reach the wire before the request header.
+            let mut write = self.write.lock().await;
             let mut frame = Vec::new();
             if let Some(header) = self.pending_header.lock().await.take() {
                 frame.extend_from_slice(&header);
@@ -815,7 +819,6 @@ impl adapter::PacketConnection for UotPacketConn {
             frame.extend_from_slice(&uot_addr_encode(dst)?);
             frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
             frame.extend_from_slice(payload);
-            let mut write = self.write.lock().await;
             write.write_all(&frame).await?;
             Ok(())
         })
@@ -881,6 +884,9 @@ pub struct XudpChannel {
     pub read: tokio::sync::Mutex<XudpChannelRead>,
     pub destination: UdpAddr,
     pub first: AtomicBool,
+    /// Serializes first-flag swap + channel send so the "new"
+    /// frame is enqueued before any "keep" frame.
+    pub send_lock: tokio::sync::Mutex<()>,
 }
 
 pub struct XudpChannelRead {
@@ -979,9 +985,11 @@ impl PacketConnKind {
                 Ok(())
             }
             PacketConnKind::Xudp(xudp) => {
+                // first-flag swap under the write lock so the
+                // "new" frame cannot be overtaken by a "keep".
+                let mut write = xudp.write.lock().await;
                 let first = xudp.first.swap(false, Ordering::SeqCst);
                 let frame = xudp_encode(first, dst, payload)?;
-                let mut write = xudp.write.lock().await;
                 write.write_all(&frame).await?;
                 Ok(())
             }
@@ -990,6 +998,8 @@ impl PacketConnKind {
                     return Err(msg("trojan udp: packet too large"));
                 }
                 // transport/trojan/protocol.go WritePacket.
+                // Header take under the write lock (see UoT).
+                let mut write = trojan.write.lock().await;
                 let mut frame = Vec::new();
                 if let Some(header) = trojan.pending_header.lock().await.take() {
                     frame.extend_from_slice(&header);
@@ -998,7 +1008,6 @@ impl PacketConnKind {
                 frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
                 frame.extend_from_slice(b"\r\n");
                 frame.extend_from_slice(payload);
-                let mut write = trojan.write.lock().await;
                 write.write_all(&frame).await?;
                 Ok(())
             }
@@ -1008,6 +1017,8 @@ impl PacketConnKind {
                 }
                 // sing common/uot/conn.go encodePacket (not connect:
                 // AddrParser address + u16 length + payload).
+                // Header take under the write lock (see UoT).
+                let mut write = uot.write.lock().await;
                 let mut frame = Vec::new();
                 if let Some(header) = uot.pending_header.lock().await.take() {
                     frame.extend_from_slice(&header);
@@ -1015,7 +1026,6 @@ impl PacketConnKind {
                 frame.extend_from_slice(&uot_addr_encode(dst)?);
                 frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
                 frame.extend_from_slice(payload);
-                let mut write = uot.write.lock().await;
                 write.write_all(&frame).await?;
                 Ok(())
             }
@@ -1030,6 +1040,7 @@ impl PacketConnKind {
                     .map_err(|_| msg("vmess udp: session closed"))
             }
             PacketConnKind::XudpChannel(xudp) => {
+                let _guard = xudp.send_lock.lock().await;
                 let first = xudp.first.swap(false, Ordering::SeqCst);
                 let frame = xudp_encode(first, dst, payload)?;
                 xudp.tx

@@ -172,6 +172,10 @@ pub struct HttpParams<'a> {
     pub del_host: bool,
 }
 
+/// Dial deadline for HTTP proxy handshakes (official dial ctx
+/// constant.TCPTimeout).
+const HTTP_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// HTTP/1 CONNECT (transport/http/client.go connect).
 pub async fn http_connect_dial(
     mut stream: BoxStream,
@@ -217,57 +221,39 @@ pub async fn http_connect_dial(
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("\r\n");
-    stream
-        .write_all(request.as_bytes())
+    // Official dial ctx carries constant.TCPTimeout (15s): a
+    // proxy that accepts TCP but never answers CONNECT must
+    // fail the dial instead of hanging it forever.
+    let deadline = tokio::time::Instant::now() + HTTP_DIAL_TIMEOUT;
+    tokio::time::timeout_at(deadline, stream.write_all(request.as_bytes()))
         .await
+        .map_err(|_| msg("write request: timeout"))?
         .map_err(|e| msg(format!("write request: {e}")))?;
-
-    // Read response headers; keep any bytes past them.
+    // Skip informational 1xx heads (100/103) like Go
+    // http.ReadResponse; 101 is not a valid CONNECT reply.
     let mut buf: Vec<u8> = Vec::new();
-    let mut byte = [0u8; 1];
-    let header_end = loop {
-        if buf.len() > 64 * 1024 {
-            return Err(msg("read response: headers too large"));
+    let status_code = loop {
+        let (status, _headers) =
+            tokio::time::timeout_at(deadline, read_http1_head(&mut stream, &mut buf))
+                .await
+                .map_err(|_| msg("read response: timeout"))??;
+        if (100..200).contains(&status) && status != 101 {
+            continue;
         }
-        let n = stream
-            .read(&mut byte)
-            .await
-            .map_err(|e| msg(format!("read response: {e}")))?;
-        if n == 0 {
-            return Err(msg("read response: unexpected EOF"));
-        }
-        buf.push(byte[0]);
-        if buf.ends_with(b"\r\n\r\n") {
-            break buf.len();
-        }
+        break status;
     };
-    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-    let status_line = head.lines().next().unwrap_or_default().to_string();
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| msg(format!("read response: invalid status line: {status_line}")))?;
     // transport/http/client.go statusError.
     match status_code {
         200 => {}
         407 => return Err(msg("authentication required")),
         405 => return Err(msg("method not allowed")),
-        _ => {
-            let status = status_line
-                .split_once(' ')
-                .map(|(_, rest)| rest)
-                .unwrap_or(&status_line)
-                .to_string();
-            return Err(msg(format!("unexpected status: {status}")));
-        }
+        _ => return Err(msg(format!("unexpected status: {status_code}"))),
     }
-    let leftover: std::collections::VecDeque<u8> = buf[header_end..].iter().copied().collect();
-    if leftover.is_empty() {
+    if buf.is_empty() {
         Ok(stream)
     } else {
         Ok(Box::pin(PrefixedStream {
-            prefix: leftover,
+            prefix: buf.into(),
             inner: stream,
         }))
     }
@@ -336,6 +322,7 @@ impl HttpClientParams {
         if self.version != 0 {
             self.version
         } else if !self.path.is_empty()
+            || self.del_host
             || self
                 .headers
                 .iter()
@@ -403,6 +390,10 @@ enum HttpOpenKind {
 
 enum H2OpenError {
     Unsupported,
+    /// ready()/response exceeded the dial deadline; a cached
+    /// session is retried fresh once, otherwise it is a dial
+    /// error (not an ALPN-mismatch fallback signal).
+    Timeout,
     ExtendedConnectUnsupported,
     Status(CoreError),
     Other(CoreError),
@@ -609,6 +600,9 @@ impl HttpClient {
                         }
                     }
                     Err(H2OpenError::Other(e)) | Err(H2OpenError::Status(e)) => return Err(e),
+                    Err(H2OpenError::Timeout) => {
+                        return Err(msg("HTTP/2 CONNECT: timeout"));
+                    }
                 }
             }
         } else if resolved >= 2 && !fallback {
@@ -643,6 +637,13 @@ impl HttpClient {
                 Err(H2OpenError::Status(e)) => {
                     self.flags.lock().unwrap().h2_verified = true;
                     return Err(H2OpenError::Status(e));
+                }
+                Err(H2OpenError::Timeout) if cached && attempt == 0 => {
+                    *self.h2.lock().await = None;
+                    continue;
+                }
+                Err(H2OpenError::Timeout) => {
+                    return Err(H2OpenError::Other(msg("HTTP/2 CONNECT: timeout")));
                 }
                 Err(H2OpenError::Other(e)) if cached && attempt == 0 => {
                     let _ = e;
@@ -735,16 +736,16 @@ impl HttpClient {
                 .extensions_mut()
                 .insert(h2::ext::Protocol::from_static("connect-udp"));
         }
-        let mut ready = send_request
-            .clone()
-            .ready()
+        let mut ready = tokio::time::timeout(HTTP_DIAL_TIMEOUT, send_request.clone().ready())
             .await
+            .map_err(|_| H2OpenError::Timeout)?
             .map_err(|e| H2OpenError::Other(msg(format!("HTTP/2 CONNECT: {e}"))))?;
         let (response, send_stream) = ready
             .send_request(request, false)
             .map_err(|e| H2OpenError::Other(msg(format!("HTTP/2 CONNECT: {e}"))))?;
-        let response = response
+        let response = tokio::time::timeout(HTTP_DIAL_TIMEOUT, response)
             .await
+            .map_err(|_| H2OpenError::Timeout)?
             .map_err(|e| H2OpenError::Other(msg(format!("HTTP/2 CONNECT: {e}"))))?;
         if response.status() != http::StatusCode::OK {
             return Err(H2OpenError::Status(http_status_error(response.status())));
@@ -778,7 +779,9 @@ impl HttpClient {
                     .map(|(_, v)| v.as_str())
                     .unwrap_or(&self.params.authority);
                 let mut request = format!("GET {path} HTTP/1.1\r\n");
-                request.push_str(&format!("Host: {host_header}\r\n"));
+                if !self.params.del_host {
+                    request.push_str(&format!("Host: {host_header}\r\n"));
+                }
                 request.push_str("Connection: Upgrade\r\n");
                 request.push_str("Upgrade: connect-udp\r\n");
                 request.push_str("Capsule-Protocol: ?1\r\n");
@@ -792,11 +795,16 @@ impl HttpClient {
                     request.push_str(&format!("{name}: {value}\r\n"));
                 }
                 request.push_str("\r\n");
-                stream
-                    .write_all(request.as_bytes())
+                let deadline = tokio::time::Instant::now() + HTTP_DIAL_TIMEOUT;
+                tokio::time::timeout_at(deadline, stream.write_all(request.as_bytes()))
                     .await
+                    .map_err(|_| msg("write request: timeout"))?
                     .map_err(|e| msg(format!("write request: {e}")))?;
-                let (status, headers, leftover) = read_http1_head(&mut stream).await?;
+                let mut leftover: Vec<u8> = Vec::new();
+                let (status, headers) =
+                    tokio::time::timeout_at(deadline, read_http1_head(&mut stream, &mut leftover))
+                        .await
+                        .map_err(|_| msg("read response: timeout"))??;
                 if status != 101 {
                     return Err(http_status_error(
                         http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_GATEWAY),
@@ -822,16 +830,20 @@ impl HttpClient {
     }
 }
 
-/// Read an HTTP/1 response head; returns status, headers and
-/// bytes read past the head.
+/// Read one HTTP/1 response head from `buf` + stream; bytes
+/// past the head stay in `buf` for the caller (tunnel data or
+/// the next 1xx head). Bare-LF heads are accepted like Go
+/// textproto (some simple gateways answer with `\n\n`).
 async fn read_http1_head(
     stream: &mut BoxStream,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), CoreError> {
-    let mut buf: Vec<u8> = Vec::new();
+    buf: &mut Vec<u8>,
+) -> Result<(u16, Vec<(String, String)>), CoreError> {
     let mut chunk = [0u8; 4096];
     let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+        let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+        let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2);
+        if let Some(end) = [crlf, lf].into_iter().flatten().min() {
+            break end;
         }
         if buf.len() > 64 * 1024 {
             return Err(msg("read response: headers too large"));
@@ -846,8 +858,14 @@ async fn read_http1_head(
         buf.extend_from_slice(&chunk[..n]);
     };
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    buf.drain(..header_end);
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or_default().to_string();
+    if !status_line.starts_with("HTTP/") {
+        return Err(msg(format!(
+            "read response: invalid status line: {status_line}"
+        )));
+    }
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -859,7 +877,7 @@ async fn read_http1_head(
             Some((name.trim().to_string(), value.trim().to_string()))
         })
         .collect();
-    Ok((status, headers, buf[header_end..].to_vec()))
+    Ok((status, headers))
 }
 
 /// Bridge an h2 request/response body pair to a duplex byte
@@ -2360,5 +2378,60 @@ mod ss_stream_tests {
             assert_eq!(got_dst.port, 53, "{method}");
             assert_eq!(payload, b"hello", "{method}");
         }
+    }
+    fn http_params(del_host: bool) -> HttpClientParams {
+        HttpClientParams {
+            username: String::new(),
+            password: String::new(),
+            path: String::new(),
+            headers: Vec::new(),
+            version: 0,
+            disable_version_fallback: false,
+            del_host,
+            authority: "proxy.example:8080".into(),
+            tls_enabled: true,
+            quic: Default::default(),
+        }
+    }
+
+    #[test]
+    fn del_host_resolves_to_http1() {
+        assert_eq!(http_params(true).resolved_version(), 1);
+        assert_eq!(http_params(false).resolved_version(), 2);
+    }
+
+    #[tokio::test]
+    async fn connect_skips_1xx_and_accepts_bare_lf() {
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let _ = server_side.read(&mut buf).await;
+            // 103 head, then a bare-LF 200 head with tunnel bytes.
+            server_side
+                .write_all(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\n\nhello")
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let params = HttpParams {
+            username: "",
+            password: "",
+            path: "",
+            headers: &[],
+            del_host: false,
+        };
+        let target = Target {
+            host: "example.com".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: "in".into(),
+            meta: Default::default(),
+        };
+        let mut stream = http_connect_dial(Box::pin(client_side), &params, &target)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 5];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
     }
 }

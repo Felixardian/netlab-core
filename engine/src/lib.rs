@@ -3164,6 +3164,7 @@ impl Engine {
                                     }),
                                     destination: dst.clone(),
                                     first: std::sync::atomic::AtomicBool::new(true),
+                                    send_lock: tokio::sync::Mutex::new(()),
                                 },
                             )),
                         ))
