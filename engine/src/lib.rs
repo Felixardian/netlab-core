@@ -1124,14 +1124,17 @@ impl Engine {
                     )
                     .await?
                 };
-                let mut last_err = msg("direct: no addresses");
-                for ip in ips {
-                    match common::connect_tcp(std::net::SocketAddr::new(ip, target.port)).await {
-                        Ok(stream) => return Ok(Box::pin(stream)),
-                        Err(e) => last_err = e.into(),
-                    }
+                let addrs: Vec<std::net::SocketAddr> = ips
+                    .iter()
+                    .map(|ip| std::net::SocketAddr::new(*ip, target.port))
+                    .collect();
+                // Race addresses (staggered): serial connects
+                // burned 5s per blackholed IP and starved
+                // urltest probes of their budget.
+                match common::connect_tcp_any(&addrs).await {
+                    Ok(stream) => Ok(Box::pin(stream)),
+                    Err(e) => Err(msg(format!("direct: {e}"))),
                 }
-                Err(last_err)
             }
             Some(OutboundKind::Block) => Err(msg("blocked by block outbound")),
             Some(OutboundKind::Pass) => Err(msg("pass outbound cannot dial")),
@@ -2403,14 +2406,16 @@ impl Engine {
                 true,
             )
             .await?;
-        let mut last_err = msg("server did not resolve");
-        for ip in ips {
-            match common::connect_tcp(std::net::SocketAddr::new(ip, server_port)).await {
-                Ok(stream) => return Ok(Box::pin(stream)),
-                Err(e) => last_err = e.into(),
-            }
+        let addrs: Vec<std::net::SocketAddr> = ips
+            .iter()
+            .map(|ip| std::net::SocketAddr::new(*ip, server_port))
+            .collect();
+        // Race addresses (staggered) instead of serial 5s
+        // timeouts per blackholed IP (see connect_tcp_any).
+        match common::connect_tcp_any(&addrs).await {
+            Ok(stream) => Ok(Box::pin(stream)),
+            Err(e) => Err(msg(format!("connect {server}:{server_port}: {e}"))),
         }
-        Err(last_err)
     }
 
     /// Open a routed UDP packet connection to `target`
@@ -3791,7 +3796,15 @@ impl Engine {
             common::LogLevel::Info,
             format!("startup stage endpoints: {}ms", stage.elapsed().as_millis()),
         );
-        self.urltest_touch();
+        // urltest initial checks are PostStart upstream (box.go
+        // postStart stage, after inbounds): touching here spawned
+        // probes that dialed outbounds before the TUN interface
+        // was established, racing VpnService.establish(). A probe
+        // socket created in that window can be routed into the
+        // TUN and blackholed; for session-pooling outbounds
+        // (anytls) the dead session was then pooled and reused
+        // for real traffic, so anytls stayed broken while
+        // fresh-dial protocols (vless/direct) worked.
         let tun_tags: Vec<&str> = self
             .options
             .inbounds
@@ -3826,7 +3839,25 @@ impl Engine {
                 }
             }
         }
-        let addrs = self.start_all_inbounds().await?;
+        let addrs = match self.start_all_inbounds().await {
+            Ok(addrs) => addrs,
+            Err(error) => {
+                // TUN is already established at this point; shut
+                // its stack down explicitly instead of dropping
+                // the handles (drop neither aborts the task nor
+                // closes the host fd channel, so a failed start
+                // left a live TUN data plane behind a Stopped UI
+                // and the next start fought the old interface).
+                for (_, handle) in tun_handles.drain() {
+                    handle.shutdown().await;
+                }
+                return Err(error);
+            }
+        };
+        // PostStart: urltest/loadbalance initial checks, now
+        // that TUN + inbounds are up and egress protect() applies
+        // to an established VPN.
+        self.urltest_touch();
         // Official box.go logs started only after every stage
         // (services/endpoints/inbounds) is bound; readiness
         // probes key on this line.
@@ -3861,18 +3892,32 @@ impl Engine {
         self: &Arc<Self>,
         platform: &dyn adapter::TunPlatform,
     ) -> Result<HashMap<String, proto::inbound::tun::TunHandle>, CoreError> {
-        let mut handles = HashMap::new();
+        let mut handles: HashMap<String, proto::inbound::tun::TunHandle> = HashMap::new();
         for inbound in &self.options.inbounds {
             if let InboundKind::Tun(options) = &inbound.kind {
-                let channel = platform.open_tun(&inbound.tag, options)?;
-                let ctx: Arc<dyn DialContext> = self.clone();
-                let handle = proto::inbound::tun::start_tun_host_applied(
-                    ctx,
-                    &inbound.tag,
-                    (**options).clone(),
-                    channel,
-                )
-                .await?;
+                let started = async {
+                    let channel = platform.open_tun(&inbound.tag, options)?;
+                    let ctx: Arc<dyn DialContext> = self.clone();
+                    proto::inbound::tun::start_tun_host_applied(
+                        ctx,
+                        &inbound.tag,
+                        (**options).clone(),
+                        channel,
+                    )
+                    .await
+                }
+                .await;
+                let handle = match started {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        // Partial start: shut down the TUNs that
+                        // did come up (see start_with_platform).
+                        for (_, handle) in handles.drain() {
+                            handle.shutdown().await;
+                        }
+                        return Err(error);
+                    }
+                };
                 handles.insert(inbound.tag.clone(), handle);
             }
         }
@@ -4099,29 +4144,22 @@ impl DialContext for Engine {
                             true,
                         )
                         .await?;
-                    let mut last_error = None;
-                    for ip in ips {
-                        // connect_tcp, not TcpStream::connect:
-                        // egress protection (Android
-                        // VpnService.protect) must run before
-                        // the SYN, else it loops into the tun.
-                        match common::connect_tcp(std::net::SocketAddr::new(ip, target.port)).await
-                        {
-                            Ok(stream) => {
-                                let _ = stream.set_nodelay(true);
-                                return Ok(Box::pin(stream) as BoxStream);
-                            }
-                            Err(e) => last_error = Some(e),
+                    let addrs: Vec<std::net::SocketAddr> = ips
+                        .iter()
+                        .map(|ip| std::net::SocketAddr::new(*ip, target.port))
+                        .collect();
+                    // connect_tcp_any, not TcpStream::connect:
+                    // egress protection (Android
+                    // VpnService.protect) must run before each
+                    // SYN, else it loops into the tun; addresses
+                    // race staggered instead of serial 5s waits.
+                    match common::connect_tcp_any(&addrs).await {
+                        Ok(stream) => {
+                            let _ = stream.set_nodelay(true);
+                            Ok(Box::pin(stream) as BoxStream)
                         }
+                        Err(e) => Err(msg(format!("dial {}:{}: {e}", target.host, target.port))),
                     }
-                    Err(msg(format!(
-                        "dial {}:{}: {}",
-                        target.host,
-                        target.port,
-                        last_error
-                            .map(|e| e.to_string())
-                            .unwrap_or_else(|| "no addresses".into())
-                    )))
                 }
             }
         })

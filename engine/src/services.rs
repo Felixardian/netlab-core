@@ -71,7 +71,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
@@ -1450,7 +1450,7 @@ impl Engine {
             return Ok(());
         };
         self.start_external_ui_download(&api);
-        let listener = TcpListener::bind(&controller)
+        let listener = common::bind_tcp_listener_str(&controller)
             .await
             .map_err(|e| msg(format!("external controller listen error: {e}")))?;
         let addr = listener.local_addr()?;
@@ -1757,16 +1757,25 @@ impl Engine {
                 } else if let Some(rest) = path.strip_prefix("/providers/proxies/") {
                     self.handle_provider(&mut stream, api, &request, rest).await;
                 } else if let Some(rest) = path.strip_prefix("/group/") {
-                    // /group/{name} and /group/{name}/delay (panels).
-                    let name = rest.split('/').next().unwrap_or_default();
-                    if self.outbound_type_name(name).is_none() {
+                    // /group/{name} and /group/{name}/delay
+                    // (panels). The name is everything before a
+                    // trailing /delay, not the first path segment:
+                    // group/node tags may contain '/' (arriving
+                    // percent-encoded, decoded with the path), and
+                    // splitting on it 404'd those groups.
+                    if let Some(name) = rest.strip_suffix("/delay") {
+                        if self.outbound_type_name(name).is_none() {
+                            self.respond_error(&mut stream, api, 404, "Resource not found")
+                                .await;
+                        } else {
+                            self.handle_group_delay(&mut stream, api, &request, name)
+                                .await;
+                        }
+                    } else if self.outbound_type_name(rest).is_none() {
                         self.respond_error(&mut stream, api, 404, "Resource not found")
                             .await;
-                    } else if rest.ends_with("/delay") {
-                        self.handle_proxy(&mut stream, api, &request, &format!("{name}/delay"))
-                            .await;
                     } else {
-                        let info = self.proxy_info_json(name).unwrap_or(Value::Null);
+                        let info = self.proxy_info_json(rest).unwrap_or(Value::Null);
                         self.respond_json(&mut stream, api, 200, info).await;
                     }
                 } else if let Some(rest) = path.strip_prefix("/proxies/") {
@@ -1931,6 +1940,49 @@ impl Engine {
         json!({"proxies": proxies})
     }
 
+    /// proxies.go delay query: `timeout` (ms, required) and
+    /// `url` (default the generate_204 link). The panel's url
+    /// is used as given — panels commonly configure an http://
+    /// test url to skip the TLS handshake, and silently
+    /// rewriting it to https made probes slower and fail on
+    /// nodes that pass plain HTTP fine.
+    fn delay_params(request: &Request) -> Option<(String, u64)> {
+        let timeout_ms: u64 = request.query.get("timeout").and_then(|v| v.parse().ok())?;
+        let url = request
+            .query
+            .get("url")
+            .filter(|u| !u.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into());
+        Some((url, timeout_ms))
+    }
+
+    /// proxies.go getGroupDelay: probe every member, respond
+    /// with the member -> delay map (reachable members only).
+    async fn handle_group_delay(
+        self: &Arc<Self>,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        request: &Request,
+        name: &str,
+    ) {
+        let Some((url, timeout_ms)) = Self::delay_params(request) else {
+            self.respond_error(stream, api, 400, "Body invalid").await;
+            return;
+        };
+        match self
+            .group_delay_check(name, &url, Duration::from_millis(timeout_ms))
+            .await
+        {
+            Ok(delays) => {
+                self.respond_json(stream, api, 200, json!(delays)).await;
+            }
+            Err(e) => {
+                self.respond_error(stream, api, 503, &e.to_string()).await;
+            }
+        }
+    }
+
     async fn handle_proxy(
         self: &Arc<Self>,
         stream: &mut TcpStream,
@@ -1938,9 +1990,22 @@ impl Engine {
         request: &Request,
         rest: &str,
     ) {
-        let (name, sub) = match rest.split_once('/') {
-            Some((name, sub)) => (name, Some(sub)),
-            None => (rest, None),
+        // Tags may contain '/' (percent-encoded in the request,
+        // decoded with the path): prefer a whole-rest known tag,
+        // then a known tag before a trailing /delay, over
+        // splitting at the first '/'.
+        let (name, sub) = if self.outbound_type_name(rest).is_some() {
+            (rest, None)
+        } else if let Some(name) = rest
+            .strip_suffix("/delay")
+            .filter(|name| self.outbound_type_name(name).is_some())
+        {
+            (name, Some("delay"))
+        } else {
+            match rest.split_once('/') {
+                Some((name, sub)) => (name, Some(sub)),
+                None => (rest, None),
+            }
         };
         if self.outbound_type_name(name).is_none() {
             self.respond_error(stream, api, 404, "Resource not found")
@@ -1976,21 +2041,10 @@ impl Engine {
             }
             ("GET", Some("delay")) => {
                 // proxies.go getProxyDelay.
-                let timeout_ms: u64 =
-                    match request.query.get("timeout").and_then(|v| v.parse().ok()) {
-                        Some(timeout) => timeout,
-                        None => {
-                            self.respond_error(stream, api, 400, "Body invalid").await;
-                            return;
-                        }
-                    };
-                let mut url = request.query.get("url").cloned().unwrap_or_default();
-                if url.starts_with("http://") {
-                    url.clear();
-                }
-                if url.is_empty() {
-                    url = "https://www.gstatic.com/generate_204".into();
-                }
+                let Some((url, timeout_ms)) = Self::delay_params(request) else {
+                    self.respond_error(stream, api, 400, "Body invalid").await;
+                    return;
+                };
                 let started = Instant::now();
                 match self
                     .probe_timeout(name, &url, Duration::from_millis(timeout_ms))
@@ -2006,11 +2060,24 @@ impl Engine {
                         self.respond_json(stream, api, 200, json!({"delay": delay}))
                             .await;
                     }
-                    Err(_) if started.elapsed() >= Duration::from_millis(timeout_ms) => {
-                        self.respond_error(stream, api, 504, "Timeout").await;
-                    }
-                    Err(e) => {
-                        self.respond_error(stream, api, 503, &e.to_string()).await;
+                    Err(error) => {
+                        // A failed probe must not leave a stale
+                        // success in history: panels render the
+                        // node alive with the old delay.
+                        self.log(
+                            LogLevel::Warn,
+                            format!("urltest probe {name} failed: {error}"),
+                        );
+                        if let Some(entry) = self.manual_delays.lock().unwrap().get_mut("__clash__")
+                        {
+                            entry.remove(name);
+                        }
+                        if started.elapsed() >= Duration::from_millis(timeout_ms) {
+                            self.respond_error(stream, api, 504, "Timeout").await;
+                        } else {
+                            self.respond_error(stream, api, 503, &error.to_string())
+                                .await;
+                        }
                     }
                 }
             }
@@ -2828,7 +2895,7 @@ impl Engine {
         let Some(listen) = &api.listen else {
             return Ok(());
         };
-        let listener = TcpListener::bind(listen)
+        let listener = common::bind_tcp_listener_str(listen)
             .await
             .map_err(|e| msg(format!("v2ray_api listen {listen}: {e}")))?;
         self.service_addrs

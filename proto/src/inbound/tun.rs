@@ -101,17 +101,53 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> PacketChannel {
         Err(_) => return host,
     };
     std::thread::spawn(move || {
+        use std::os::fd::AsRawFd;
         let mut buf = vec![0u8; 65535];
+        // Poll with a timeout instead of one blocking read: on
+        // stop the tun task is aborted and the host channel ends
+        // drop, but a reader blocked in read() on an idle VPN fd
+        // never noticed, leaking the thread and keeping the dup
+        // fd (and thus the VPN interface) alive across every
+        // reload/restart. tx.is_closed() is the stop signal.
         loop {
+            if tx.is_closed() {
+                break;
+            }
+            let mut pfd = libc::pollfd {
+                fd: read_half.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: pfd is a valid pollfd for the owned fd.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                continue;
+            }
+            if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                && pfd.revents & libc::POLLIN == 0
+            {
+                break;
+            }
             match read_half.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => {
                     if tx.blocking_send(buf[..n].to_vec()).is_err() {
                         break;
                     }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
+        // Dropping read_half closes the kernel's dup of the VPN
+        // fd; the host closes its original separately.
     });
     std::thread::spawn(move || {
         while let Some(packet) = rx.blocking_recv() {
@@ -1197,6 +1233,31 @@ mod dns_hijack_tests {
         assert_eq!(&resp[4..6], &[0, 1], "qdcount kept");
         assert_eq!(&resp[12..], &query()[12..], "question kept");
         assert!(dns_servfail(&[0u8; 4]).is_empty());
+    }
+
+    #[test]
+    fn fd_reader_exits_and_closes_fd_after_host_channel_drops() {
+        use std::os::fd::IntoRawFd;
+        // Idle socketpair end as a stand-in TUN fd: no packet
+        // ever arrives, so a blocking-read reader would leak.
+        let (peer, kernel_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let host = super::packet_channel_from_fd(kernel_end.into_raw_fd());
+        drop(host);
+        // Reader polls tx.is_closed() every 200ms, then drops
+        // its fd; the peer then observes EOF on write side
+        // shutdown check via a read timeout returning 0/error
+        // once both kernel halves are gone. Writer thread exits
+        // when host tx drops, reader when host rx drops.
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut peer = peer;
+        let mut buf = [0u8; 1];
+        use std::io::Read;
+        match peer.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => panic!("unexpected {n} bytes from idle fd channel"),
+            Err(error) => panic!("fd not closed after host drop: {error}"),
+        }
     }
 
     #[test]

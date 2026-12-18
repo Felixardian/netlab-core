@@ -40,3 +40,4 @@ russh = { workspace = true }
 webpki-roots = { workspace = true }
 argon2 = { workspace = true }
 h2 = { workspace = true }
+libc = "0.2"

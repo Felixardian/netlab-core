@@ -1016,3 +1016,27 @@ async fn hysteria2_detour_over_shadowsocks_udp_relay() {
     .expect("hy2 detour echo timed out");
     assert_eq!(reply, b"hello hy2 detour");
 }
+
+#[tokio::test]
+async fn tproxy_unprivileged_start_error_names_inbound() {
+    // Regression (mixed+tproxy debug config, no tun): startup
+    // died with a bare "Operation not permitted (os error 1)"
+    // and no indication the tproxy inbound was the cause.
+    // IP_TRANSPARENT needs CAP_NET_ADMIN; in a privileged
+    // environment the bind succeeds and there is nothing to
+    // assert.
+    let options = option::parse(
+        r#"{"inbounds":[
+              {"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0},
+              {"type":"tproxy","tag":"tproxy-in","listen":"127.0.0.1","listen_port":0}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+    let engine = Engine::new(options);
+    if let Err(error) = engine.start_inbounds().await {
+        let text = error.to_string();
+        assert!(text.contains("tproxy-in"), "{text}");
+        assert!(text.contains("tproxy"), "{text}");
+        assert!(text.contains("CAP_NET_ADMIN"), "{text}");
+    }
+}

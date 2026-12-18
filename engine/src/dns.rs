@@ -375,6 +375,32 @@ type CacheKey = (String, String, u16);
 type FlightKey = (String, String, u16, Option<String>);
 type FlightResult = Result<Message, String>;
 
+/// Removes a singleflight leader's inflight entry when the
+/// leader future is dropped (probe/dial timeout cancelling the
+/// exchange). Without this the entry leaked forever: the dead
+/// broadcast sender stayed in the map, every later query for
+/// that name/qtype subscribed to a closed channel and failed
+/// instantly with "leader dropped" until restart — one timed
+/// out speed-test probe permanently broke resolution of that
+/// node server domain.
+struct FlightGuard {
+    engine: std::sync::Arc<crate::Engine>,
+    key: FlightKey,
+    sender: tokio::sync::broadcast::Sender<FlightResult>,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        let mut inflight = self.engine.dns_state.inflight.lock().unwrap();
+        if inflight
+            .get(&self.key)
+            .is_some_and(|current| current.same_channel(&self.sender))
+        {
+            inflight.remove(&self.key);
+        }
+    }
+}
+
 /// Short negative-cache window for remote exchange failures /
 /// SERVFAIL (see module deviations).
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -398,7 +424,18 @@ pub struct DnsState {
     /// Query-only ECH config lists per query name with expiry
     /// (common/tls/ech.go echClientState).
     ech: Mutex<HashMap<String, (Instant, Vec<u8>)>>,
+    /// Idle DoH connections per server identity, reused across
+    /// queries (dns/transport/https.go uses an http.Transport
+    /// with keep-alive pooling). Dialing a fresh TCP+TLS (often
+    /// through a detour proxy node) for every query made each
+    /// cold node-domain resolution in a speed test pay two
+    /// extra handshakes (A and AAAA), serially before the node
+    /// dial itself, and flooded the detour with 20 concurrent
+    /// handshakes at probe concurrency 10.
+    doh_pool: Mutex<HashMap<String, Vec<(Instant, DohStream)>>>,
 }
+
+type DohStream = tokio_rustls::client::TlsStream<crate::BoxStream>;
 
 #[derive(Clone)]
 struct DhcpState {
@@ -507,6 +544,7 @@ impl DnsState {
             reverse: Mutex::new(HashMap::new()),
             dhcp: Mutex::new(HashMap::new()),
             ech: Mutex::new(HashMap::new()),
+            doh_pool: Mutex::new(HashMap::new()),
         }
     }
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
@@ -527,6 +565,14 @@ impl DnsState {
     pub fn clear_cache(&self) {
         self.cache.lock().unwrap().clear();
         self.negative.lock().unwrap().clear();
+        // Also drop singleflight entries: a leader cancelled
+        // before the guard existed (or racing clear) must not
+        // poison later queries. Live leaders still deliver to
+        // their existing followers via the sender itself.
+        self.inflight.lock().unwrap().clear();
+        // Pooled DoH connections may ride a detour selection
+        // that the mode switch just invalidated.
+        self.doh_pool.lock().unwrap().clear();
     }
 
     /// clash_api POST /cache/fakeip/flush.
@@ -1093,64 +1139,82 @@ impl Engine {
             Follower(tokio::sync::broadcast::Receiver<FlightResult>),
             Solo,
         }
-        let flight = if remote {
-            let mut inflight = self.dns_state.inflight.lock().unwrap();
-            match inflight.get(&flight_key) {
-                Some(sender) => Flight::Follower(sender.subscribe()),
-                None => {
-                    let (sender, _) = tokio::sync::broadcast::channel(1);
-                    inflight.insert(flight_key.clone(), sender.clone());
-                    Flight::Leader(sender)
+        // Follower retry: if the leader is cancelled (its
+        // caller's timeout) the broadcast closes without a
+        // result; retry and become / follow a fresh leader
+        // instead of failing this query for someone else's
+        // cancellation.
+        for _attempt in 0..3 {
+            let flight = if remote {
+                let mut inflight = self.dns_state.inflight.lock().unwrap();
+                match inflight.get(&flight_key) {
+                    Some(sender) => Flight::Follower(sender.subscribe()),
+                    None => {
+                        let (sender, _) = tokio::sync::broadcast::channel(1);
+                        inflight.insert(flight_key.clone(), sender.clone());
+                        Flight::Leader(sender)
+                    }
+                }
+            } else {
+                Flight::Solo
+            };
+            if let Flight::Follower(mut receiver) = flight {
+                // Share the leader's upstream exchange; our own
+                // deadline still bounds the wait.
+                match tokio::time::timeout_at(deadline, receiver.recv()).await {
+                    Ok(Ok(Ok(mut resp))) => {
+                        resp.id = query.id;
+                        return Ok(resp);
+                    }
+                    Ok(Ok(Err(error))) => return Err(msg(error)),
+                    // Leader cancelled: loop and retry as / behind
+                    // a fresh leader (guard removed its entry).
+                    Ok(Err(_)) => continue,
+                    Err(_) => return Err(msg(format!("dns: exchange via {tag} timeout"))),
                 }
             }
-        } else {
-            Flight::Solo
-        };
-        if let Flight::Follower(mut receiver) = flight {
-            // Share the leader's upstream exchange; our own
-            // deadline still bounds the wait.
-            return match tokio::time::timeout_at(deadline, receiver.recv()).await {
-                Ok(Ok(Ok(mut resp))) => {
-                    resp.id = query.id;
-                    Ok(resp)
-                }
-                Ok(Ok(Err(error))) => Err(msg(error)),
-                Ok(Err(_)) => Err(msg(format!(
-                    "dns: exchange via {tag} aborted (singleflight leader dropped)"
-                ))),
-                Err(_) => Err(msg(format!("dns: exchange via {tag} timeout"))),
-            };
-        }
-        let result = Box::pin(
-            self.exchange_via_upstream(query, tag, server, ctx, &key, cacheable, deadline),
-        )
-        .await;
-        if remote && cacheable {
-            let negative = match &result {
-                Err(error) => Some(Err(error.to_string())),
-                Ok(resp) if resp.rcode() == 2 => Some(Ok(resp.clone())),
+            let _flight_guard = match &flight {
+                Flight::Leader(sender) => Some(FlightGuard {
+                    engine: self.clone(),
+                    key: flight_key.clone(),
+                    sender: sender.clone(),
+                }),
                 _ => None,
             };
-            if let Some(negative) = negative {
-                let mut table = self.dns_state.negative.lock().unwrap();
-                if table.len() >= 4096 {
-                    table.retain(|_, (until, _)| *until > Instant::now());
+            let result = Box::pin(
+                self.exchange_via_upstream(query, tag, server, ctx, &key, cacheable, deadline),
+            )
+            .await;
+            if remote && cacheable {
+                let negative = match &result {
+                    Err(error) => Some(Err(error.to_string())),
+                    Ok(resp) if resp.rcode() == 2 => Some(Ok(resp.clone())),
+                    _ => None,
+                };
+                if let Some(negative) = negative {
+                    let mut table = self.dns_state.negative.lock().unwrap();
+                    if table.len() >= 4096 {
+                        table.retain(|_, (until, _)| *until > Instant::now());
+                    }
+                    table.insert(
+                        flight_key.clone(),
+                        (Instant::now() + NEGATIVE_CACHE_TTL, negative),
+                    );
                 }
-                table.insert(
-                    flight_key.clone(),
-                    (Instant::now() + NEGATIVE_CACHE_TTL, negative),
-                );
             }
+            if let Flight::Leader(sender) = flight {
+                self.dns_state.inflight.lock().unwrap().remove(&flight_key);
+                let shared: FlightResult = match &result {
+                    Ok(resp) => Ok(resp.clone()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let _ = sender.send(shared);
+            }
+            return result;
         }
-        if let Flight::Leader(sender) = flight {
-            self.dns_state.inflight.lock().unwrap().remove(&flight_key);
-            let shared: FlightResult = match &result {
-                Ok(resp) => Ok(resp.clone()),
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = sender.send(shared);
-        }
-        result
+        Err(msg(format!(
+            "dns: exchange via {tag} aborted (singleflight leader dropped)"
+        )))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1550,10 +1614,6 @@ impl Engine {
         // dns/transport/https.go: default path /dns-query, method POST.
         let path = path.unwrap_or("/dns-query");
         let method = method.unwrap_or("POST");
-        let stream = self.dial_remote(remote, 443, ctx).await?;
-        let mut tls = tokio::time::timeout(self.ctx_remaining(ctx), tls_connect(stream, remote))
-            .await
-            .map_err(|_| msg("dns: tls handshake timeout"))??;
         let host = remote
             .tls_server_name
             .clone()
@@ -1574,11 +1634,84 @@ impl Engine {
         for (k, v) in headers {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
-        req.push_str("Connection: close\r\n\r\n");
-        tls.write_all(req.as_bytes()).await?;
+        // Keep-alive + pool (see DnsState::doh_pool): a fresh
+        // TCP+TLS per query, often through a detour node, was a
+        // serial handshake pair (A + AAAA) before every cold
+        // node dial in a speed test.
+        req.push_str("Connection: keep-alive\r\n\r\n");
+        let mut request = req.into_bytes();
         if method != "GET" {
-            tls.write_all(&body).await?;
+            request.extend_from_slice(&body);
         }
+        let pool_key = format!(
+            "{}:{}:{}:{}:{}",
+            remote.server,
+            remote.server_port.unwrap_or(443),
+            remote.detour.as_deref().unwrap_or(""),
+            host,
+            remote.tls_insecure
+        );
+        // One retry on a fresh connection when a pooled
+        // connection turns out stale (server closed it while
+        // idle): the failure must not surface as a DNS error
+        // (and negative-cache the name).
+        for attempt in 0..2 {
+            let pooled = if attempt == 0 {
+                let mut pool = self.dns_state.doh_pool.lock().unwrap();
+                pool.get_mut(&pool_key).and_then(|idle| {
+                    while let Some((since, stream)) = idle.pop() {
+                        if since.elapsed() < Duration::from_secs(60) {
+                            return Some(stream);
+                        }
+                    }
+                    None
+                })
+            } else {
+                None
+            };
+            let from_pool = pooled.is_some();
+            let mut tls = match pooled {
+                Some(stream) => stream,
+                None => {
+                    let stream = self.dial_remote(remote, 443, ctx).await?;
+                    tokio::time::timeout(self.ctx_remaining(ctx), tls_connect(stream, remote))
+                        .await
+                        .map_err(|_| msg("dns: tls handshake timeout"))??
+                }
+            };
+            match self.https_round_trip(&mut tls, &request, ctx).await {
+                Ok((message, reusable)) => {
+                    if reusable {
+                        let mut pool = self.dns_state.doh_pool.lock().unwrap();
+                        let idle = pool.entry(pool_key).or_default();
+                        if idle.len() < 4 {
+                            idle.push((Instant::now(), tls));
+                        }
+                    }
+                    return Ok(message);
+                }
+                Err(error) => {
+                    if from_pool && attempt == 0 {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Err(msg("dns: https exchange failed"))
+    }
+
+    /// One HTTP/1.1 request/response on a DoH connection.
+    /// Returns the message and whether the connection may be
+    /// pooled (framed response fully consumed, server did not
+    /// ask to close).
+    async fn https_round_trip(
+        self: &Arc<Self>,
+        tls: &mut DohStream,
+        request: &[u8],
+        ctx: &QueryCtx<'_>,
+    ) -> Result<(Message, bool), CoreError> {
+        tls.write_all(request).await?;
         // Read the HTTP response by framing, not to EOF: DoH
         // servers (e.g. Tencent 1.12.12.12) close without TLS
         // close_notify, and rustls read_to_end then errors with
@@ -1590,6 +1723,7 @@ impl Engine {
         let read_deadline = ctx
             .deadline
             .unwrap_or_else(|| tokio::time::Instant::now() + self.ctx_remaining(ctx));
+        let mut eof = false;
         loop {
             if http_response_complete(&raw) {
                 break;
@@ -1597,12 +1731,16 @@ impl Engine {
             let mut chunk = [0u8; 8192];
             match tokio::time::timeout_at(read_deadline, tls.read(&mut chunk)).await {
                 Err(_) => return Err(msg("dns: https timeout")),
-                Ok(Ok(0)) => break,
+                Ok(Ok(0)) => {
+                    eof = true;
+                    break;
+                }
                 Ok(Ok(n)) => raw.extend_from_slice(&chunk[..n]),
                 Ok(Err(e)) => {
                     if raw.is_empty() {
                         return Err(e.into());
                     }
+                    eof = true;
                     break;
                 }
             }
@@ -1621,13 +1759,23 @@ impl Engine {
                 head.lines().next().unwrap_or("")
             )));
         }
+        let lower = head.to_ascii_lowercase();
+        // Pool only when the framed body was consumed exactly:
+        // trailing bytes would corrupt the next response.
+        let exact = match head.lines().find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse::<usize>().ok())
+        }) {
+            Some(Some(len)) => raw.len() == split + 4 + len,
+            _ => lower.contains("transfer-encoding: chunked"),
+        };
+        let reusable =
+            !eof && exact && http_response_complete(&raw) && !lower.contains("connection: close");
         let mut body = &raw[split + 4..];
-        if head
-            .to_ascii_lowercase()
-            .contains("transfer-encoding: chunked")
-        {
+        if lower.contains("transfer-encoding: chunked") {
             let decoded = decode_chunked(body);
-            return Message::decode(&decoded);
+            return Ok((Message::decode(&decoded)?, reusable));
         }
         if let Some(len) = head
             .lines()
@@ -1640,7 +1788,7 @@ impl Engine {
         {
             body = &body[..len.min(body.len())];
         }
-        Message::decode(body)
+        Ok((Message::decode(body)?, reusable))
     }
 
     /// DNS over QUIC (dns/transport/quic/quic.go): ALPN "doq",
@@ -2181,23 +2329,66 @@ impl Engine {
         };
         // Boxed: join! would inline both exchange futures into
         // this frame, doubling its poll stack on dial chains.
-        let (a_result, aaaa_result) = tokio::join!(
-            Box::pin(lookup(TYPE_A, want4)),
-            Box::pin(lookup(TYPE_AAAA, want6))
-        );
+        //
+        // Family race (deviation from dns/client.go Lookup,
+        // which waits for both families): once one family
+        // returns usable addresses the other only gets a short
+        // grace window. Waiting for both meant a hung/poisoned
+        // AAAA exchange burned the full 10s DNS timeout on
+        // every dial even with A already in hand, which ate
+        // most of a urltest probe's 15s budget and made cold
+        // nodes untestable. Dropping the losing exchange is
+        // safe: the singleflight guard cleans its entry and
+        // followers retry.
+        type LookupResult = (u16, Result<Message, CoreError>, Option<String>);
+        let mut a_fut = Box::pin(lookup(TYPE_A, want4));
+        let mut aaaa_fut = Box::pin(lookup(TYPE_AAAA, want6));
+        let mut results: Vec<LookupResult> = Vec::new();
+        let usable = |result: &LookupResult| -> bool {
+            match &result.1 {
+                Ok(resp) => resp.answers.iter().any(|rr| {
+                    rr.ip()
+                        .is_some_and(|ip| !(skip_fakeip && self.is_fakeip_ip(ip)))
+                }),
+                Err(_) => false,
+            }
+        };
+        let first = tokio::select! {
+            result = &mut a_fut => result,
+            result = &mut aaaa_fut => result,
+        };
+        let first_qtype = first.0;
+        let first_usable = usable(&first);
+        results.push(first);
+        let other = if first_qtype == TYPE_A {
+            &mut aaaa_fut
+        } else {
+            &mut a_fut
+        };
+        if first_usable {
+            // 50ms, not 300ms: the grace is paid on every cold
+            // dial whose second family is slower, and with DoH
+            // the AAAA exchange is a second TCP+TLS handshake
+            // that routinely lags A by more than the grace —
+            // 300ms of pure waiting per node in a speed test.
+            // The preferred family is already in hand and the
+            // connect races its addresses; the other family is
+            // only a fallback.
+            if let Ok(result) = tokio::time::timeout(Duration::from_millis(50), other).await {
+                results.push(result);
+            }
+        } else {
+            results.push(other.await);
+        }
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
         let mut last_err: Option<CoreError> = None;
-        for (qtype, result, used) in [a_result, aaaa_result] {
+        for (qtype, result, used) in results {
             match result {
                 Ok(resp) => {
                     for rr in &resp.answers {
                         if let Some(ip) = rr.ip() {
                             if skip_fakeip && self.is_fakeip_ip(ip) {
-                                // Defense in depth: a fake
-                                // address from any path (cache,
-                                // predefined, hosts) is not a
-                                // dialable real address.
                                 continue;
                             }
                             match ip {
@@ -2208,11 +2399,6 @@ impl Engine {
                     }
                 }
                 Err(e) => {
-                    // dns/client.go Lookup: a failed family does not
-                    // mask the other, but when nothing resolves the
-                    // underlying exchange error is the diagnosis.
-                    // Name the actual server the exchange reached
-                    // (rule routing hides it otherwise).
                     self.log(
                         common::LogLevel::Warn,
                         format!(

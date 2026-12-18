@@ -860,3 +860,77 @@ async fn selector_provider_member_selection_restored() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Clash panel group speed test: GET /group/{name}/delay must
+/// probe every member and return a member -> delay map, and
+/// tags containing '/' (percent-encoded by panels) must route.
+/// Regression: it probed only the selected leaf, returned
+/// {"delay": n}, and split names at the first '/', so panel
+/// group tests showed no delay for (almost) every node.
+#[tokio::test]
+async fn clash_group_delay_returns_member_map() {
+    // Probe target answering HEAD with 204.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    let config = r#"{
+      "log": {"disabled": true},
+      "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}],
+      "outbounds": [
+        {"type": "direct", "tag": "di/rect"},
+        {"type": "block", "tag": "block"},
+        {"type": "selector", "tag": "sel/ect", "outbounds": ["di/rect", "block"],
+         "default": "di/rect"}
+      ],
+      "route": {"final": "sel/ect"},
+      "experimental": {"clash_api": {"external_controller": "127.0.0.1:0"}}
+    }"#;
+    let engine = Engine::new(option::parse(config).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api bound");
+    let url = format!("http%3A%2F%2F127.0.0.1%3A{}%2F", probe.port());
+    let (status, body) = http(
+        api,
+        "GET",
+        &format!("/group/sel%2Fect/delay?url={url}&timeout=5000"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let delays: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(delays["di/rect"].as_u64().is_some_and(|d| d >= 1), "{body}");
+    assert!(delays.get("block").is_none(), "{body}");
+    assert!(delays.get("delay").is_none(), "{body}");
+    // History backfilled for panels + app group view.
+    let (status, body) = http(api, "GET", "/proxies/di%2Frect", None, None).await;
+    assert_eq!(status, 200, "{body}");
+    let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(info["history"][0]["delay"], delays["di/rect"], "{body}");
+    let groups = engine.groups_info();
+    let sel = groups.iter().find(|g| g.tag == "sel/ect").unwrap();
+    assert!(sel.delays.contains_key("di/rect"), "{:?}", sel.delays);
+    // Single-node delay with a slash tag also routes.
+    let (status, body) = http(
+        api,
+        "GET",
+        &format!("/proxies/di%2Frect/delay?url={url}&timeout=5000"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let single: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(single["delay"].as_u64().is_some_and(|d| d >= 1), "{body}");
+}

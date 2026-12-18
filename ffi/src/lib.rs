@@ -321,6 +321,37 @@ fn call_buffer_callback(
     Err("host callback buffer size keeps growing".to_string())
 }
 
+/// Wait (bounded) until every held listen address can be bound
+/// again. Tokio multi-thread runtime shutdown signals workers but
+/// drops their tasks/sockets asynchronously; without this, stop
+/// returned while clash_api/inbound listeners were still bound
+/// and the immediate reload/restart failed with Address already
+/// in use against its own previous instance. Probing binds and
+/// immediately closes; SO_REUSEADDR is not set on the probe, and
+/// a just-closed listener leaves no TIME_WAIT, so a successful
+/// probe means the port is really free. Both TCP and UDP are
+/// probed because listen_addrs does not record the protocol
+/// (the unused protocol binds trivially).
+fn wait_listen_ports_free(addrs: &[std::net::SocketAddr], budget: Duration) {
+    let deadline = std::time::Instant::now() + budget;
+    for addr in addrs {
+        if addr.port() == 0 {
+            continue;
+        }
+        loop {
+            let tcp_free = std::net::TcpListener::bind(addr).is_ok();
+            let udp_free = std::net::UdpSocket::bind(addr).is_ok();
+            if tcp_free && udp_free {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 struct ServiceInner {
     config: String,
     callbacks: SbPlatformCallbacks,
@@ -773,7 +804,14 @@ impl ServiceInner {
                 common::set_auto_detect_interface(false);
                 common::set_bind_interface(None);
                 common::set_default_mark(0);
+                // A start that failed after binding clash_api/TUN
+                // (e.g. a later inbound failed) must release the
+                // controller port before returning, or the next
+                // start attempt fails Address already in use
+                // against this half-started instance.
+                let held: Vec<std::net::SocketAddr> = engine.clash_api_addr().into_iter().collect();
                 runtime.shutdown_timeout(Duration::from_secs(3));
+                wait_listen_ports_free(&held, Duration::from_secs(2));
                 // A failed start leaves a half-started engine;
                 // drop it so the next start is clean (libbox
                 // StartOrReloadService builds a new instance).
@@ -788,6 +826,21 @@ impl ServiceInner {
         // hard budget so the host UI thread calling stop never
         // waits on stuck connections/downloads/tasks.
         let stop_stage = std::time::Instant::now();
+        // Listener addresses this instance held (clash_api 9090 +
+        // inbound listeners). Runtime shutdown only signals the
+        // workers; their tasks (and sockets) are dropped
+        // asynchronously, so a reload/restart binding the same
+        // ports immediately after stop returned raced its own
+        // previous instance and failed Address already in use.
+        let mut held_addrs: Vec<std::net::SocketAddr> =
+            self.listen_addrs.values().copied().collect();
+        if let Some(addr) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.clash_api_addr())
+        {
+            held_addrs.push(addr);
+        }
         if let Some(runtime) = self.runtime.take() {
             let handles: Vec<_> = self.tun_handles.drain().map(|(_, handle)| handle).collect();
             if !handles.is_empty() {
@@ -801,6 +854,7 @@ impl ServiceInner {
                 });
             }
             runtime.shutdown_timeout(Duration::from_secs(2));
+            wait_listen_ports_free(&held_addrs, Duration::from_secs(2));
         } else {
             self.tun_handles.clear();
         }

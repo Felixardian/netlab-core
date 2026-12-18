@@ -706,8 +706,16 @@ pub async fn start_client(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let mut endpoint =
-        quinn::Endpoint::client(bind).map_err(|e| msg(format!("masque-client: {e}")))?;
+    let runtime = quinn::default_runtime().ok_or_else(|| msg("masque-client: no runtime"))?;
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
+            common::bind_udp(bind).await?,
+        ))),
+        runtime,
+    )
+    .map_err(|e| msg(format!("masque-client: {e}")))?;
     endpoint.set_default_client_config(client_config);
     let server_name = tls
         .server_name
@@ -906,8 +914,15 @@ pub async fn start_server(
         ));
         server_config.transport_config(Arc::new(transport_config()));
         Some(
-            quinn::Endpoint::server(server_config, bind)
-                .map_err(|e| msg(format!("masque-server listen: {e}")))?,
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                Some(server_config),
+                Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
+                    common::bind_udp_listener(bind, &common::DialerOptions::default()).await?,
+                ))),
+                quinn::default_runtime().ok_or_else(|| msg("masque-server: no runtime"))?,
+            )
+            .map_err(|e| msg(format!("masque-server listen: {e}")))?,
         )
     } else {
         None
@@ -920,7 +935,7 @@ pub async fn start_server(
             ))
         })?;
         Some(
-            tokio::net::TcpListener::bind(tcp_bind)
+            common::bind_tcp_listener(tcp_bind, &common::DialerOptions::default())
                 .await
                 .map_err(|e| msg(format!("masque-server tcp listen: {e}")))?,
         )
@@ -1268,7 +1283,7 @@ async fn start_client_http2(
         ))
     })?;
     let addr = SocketAddr::new(ip, options.server_port);
-    let tcp = tokio::net::TcpStream::connect(addr)
+    let tcp = common::connect_tcp(addr)
         .await
         .map_err(|e| msg(format!("masque-client connect: {e}")))?;
     let mut tls = options.tls.clone().unwrap_or_default();
@@ -1835,7 +1850,7 @@ async fn start_client_http1(
         ))
     })?;
     let addr = SocketAddr::new(ip, options.server_port);
-    let tcp = tokio::net::TcpStream::connect(addr)
+    let tcp = common::connect_tcp(addr)
         .await
         .map_err(|e| msg(format!("masque-client connect: {e}")))?;
     let mut tls = options.tls.clone().unwrap_or_default();

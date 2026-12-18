@@ -48,7 +48,33 @@ impl Engine {
             if matches!(inbound.kind, InboundKind::Tun(_)) {
                 continue;
             }
-            let addr = self.start_inbound(inbound).await?;
+            // Name the failing inbound: a bare OS error
+            // ("Operation not permitted") gave no clue which
+            // of mixed/tproxy/... killed startup. tproxy
+            // needs IP_TRANSPARENT (CAP_NET_ADMIN/root); an
+            // unprivileged Android app process cannot bind it,
+            // so say so instead of looking like a kernel hang.
+            let addr = self.start_inbound(inbound).await.map_err(|error| {
+                let listen = inbound
+                    .listen()
+                    .map(|listen| {
+                        let (host, port) = listen.tcp_bind();
+                        format!(" listen {host}:{port}")
+                    })
+                    .unwrap_or_default();
+                let hint = if matches!(inbound.kind, InboundKind::TProxy { .. })
+                    && error.to_string().contains("os error 1")
+                {
+                    "; tproxy requires CAP_NET_ADMIN/root (IP_TRANSPARENT), which an unprivileged app process does not have — remove the tproxy inbound or run privileged"
+                } else {
+                    ""
+                };
+                msg(format!(
+                    "start inbound[{}] ({}){listen}: {error}{hint}",
+                    inbound.tag,
+                    inbound.kind.type_name()
+                ))
+            })?;
             if let Some(addr) = addr {
                 addrs.insert(inbound.tag.clone(), addr);
             }

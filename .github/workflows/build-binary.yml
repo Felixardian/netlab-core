@@ -4,6 +4,17 @@ on:
 concurrency:
   group: build-binary-${{ github.ref }}
   cancel-in-progress: true
+# Cross builds go through cargo-zigbuild (pinned zig +
+# cargo-zigbuild): it wires CC/CXX/linker/rustflags for musl
+# targets correctly, including ring/zstd/sqlite C deps. The
+# previous hand-rolled zig-cc wrapper broke cc-rs compiler
+# detection and passed --allow-multiple-definition, which
+# zig's linker rejects.
+env:
+  ZIG_VERSION: 0.13.0
+  ZIG_SHA256: d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea
+  CARGO_ZIGBUILD_VERSION: 0.19.8
+  CARGO_ZIGBUILD_SHA256: f7fe3a25727e5b58e1b1d7fb8119a845675d441276214039cd1c2e3e49376180
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,12 +25,8 @@ jobs:
         include:
           - target: aarch64-unknown-linux-musl
             artifact: sing-box-linux-arm64
-            cc: /tmp/zig-cc
-            cxx: /tmp/zig-cxx
           - target: x86_64-unknown-linux-musl
             artifact: sing-box-linux-x86_64
-            cc: musl-gcc
-            cxx: musl-g++
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -48,33 +55,25 @@ jobs:
         with:
           shared-key: build-binary-${{ matrix.target }}
           cache-targets: false
-      - name: Install musl cross toolchain
+      - name: Install pinned zig + cargo-zigbuild
         run: |
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-            # musl.cc downloads are unreliable; zig cc bundles the
-            # musl libc headers and cross-links aarch64-musl.
-            curl -fL --retry 3 -o /tmp/zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
-            tar xJf /tmp/zig.tar.xz -C /tmp
-            cp tools/zig-cc.sh /tmp/zig-cc
-            cp tools/zig-cc.sh /tmp/zig-cxx
-            chmod +x /tmp/zig-cc /tmp/zig-cxx
-          else
-            sudo apt-get update && sudo apt-get install -y musl-tools
-          fi
+          curl -fL --retry 3 -o /tmp/zig.tar.xz \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+          echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -
+          tar xJf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-linux-x86_64-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          curl -fL --retry 3 -o /tmp/cargo-zigbuild.tar.gz \
+            "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${CARGO_ZIGBUILD_VERSION}/cargo-zigbuild-v${CARGO_ZIGBUILD_VERSION}.x86_64-unknown-linux-musl.tar.gz"
+          echo "${CARGO_ZIGBUILD_SHA256}  /tmp/cargo-zigbuild.tar.gz" | sha256sum -c -
+          tar xzf /tmp/cargo-zigbuild.tar.gz -C "$HOME/.cargo/bin"
+          zig version
+          cargo-zigbuild --version
       - name: Build
-        env:
-          CC_aarch64_unknown_linux_musl: ${{ matrix.cc }}
-          CXX_aarch64_unknown_linux_musl: ${{ matrix.cxx }}
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.cc }}
-          CC_x86_64_unknown_linux_musl: ${{ matrix.cc }}
-          CXX_x86_64_unknown_linux_musl: ${{ matrix.cxx }}
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.cc }}
-        run: cargo build --release --target ${{ matrix.target }} --bin sing-box
+        run: cargo zigbuild --release --target ${{ matrix.target }} --bin sing-box
       - name: Package
         run: |
           cp target/${{ matrix.target }}/release/sing-box ${{ matrix.artifact }}
-          ${{ matrix.cc }} -dumpmachine || true
-          strip ${{ matrix.artifact }} 2>/dev/null || /tmp/zig-linux-x86_64-0.13.0/zig objcopy --strip-all ${{ matrix.artifact }} 2>/dev/null || true
+          zig objcopy --strip-all ${{ matrix.artifact }} || true
           file ${{ matrix.artifact }}; sha256sum ${{ matrix.artifact }}; ls -la ${{ matrix.artifact }}
       - uses: actions/upload-artifact@v4
         with:

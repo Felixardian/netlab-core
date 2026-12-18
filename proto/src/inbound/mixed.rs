@@ -22,7 +22,6 @@ use common::{msg, socks_udp_decode, socks_udp_encode, BoxStream, CoreError, Targ
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
 
 /// Mixed inbound: first byte 0x05 = SOCKS5, otherwise HTTP
 /// (`protocol/mixed/inbound.go`).
@@ -275,7 +274,13 @@ async fn handle_socks5_udp_associate(
     udp_timeout: std::time::Duration,
     local: SocketAddr,
 ) -> Result<(), CoreError> {
-    let socket = Arc::new(UdpSocket::bind((local.ip(), 0)).await?);
+    let socket = Arc::new(
+        common::bind_udp_listener(
+            SocketAddr::new(local.ip(), 0),
+            &common::DialerOptions::default(),
+        )
+        .await?,
+    );
     let bound = socket.local_addr()?;
     // Reply with the relay bind address (unspecified listen IPs
     // are reported as-is; clients on the same host substitute the

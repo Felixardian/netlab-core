@@ -920,7 +920,21 @@ pub async fn quic_transport_dial(
             )
             .map_err(|e| msg(format!("quic transport: {e}")))?
         }
-        None => quinn::Endpoint::client(bind).map_err(|e| msg(format!("quic transport: {e}")))?,
+        None => {
+            // Endpoint::client would create its own unprotected
+            // UDP socket (loops into TUN); supply a factory socket.
+            let runtime =
+                quinn::default_runtime().ok_or_else(|| msg("quic transport: no runtime"))?;
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                std::sync::Arc::new(crate::quic::UdpSocketWrapper(std::sync::Arc::new(
+                    common::bind_udp(bind).await?,
+                ))),
+                runtime,
+            )
+            .map_err(|e| msg(format!("quic transport: {e}")))?
+        }
     };
     endpoint.set_default_client_config(client_config);
     let server_name = tls

@@ -56,7 +56,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
 
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
@@ -274,7 +273,7 @@ where
 {
     let listen = service.listen.clone().unwrap_or_default();
     let (host, port) = listen.tcp_bind();
-    let listener = TcpListener::bind((host.as_str(), port))
+    let listener = common::bind_tcp_listener_str(&format!("{host}:{port}"))
         .await
         .map_err(|e| {
             msg(format!(
@@ -886,7 +885,7 @@ async fn start_resolved(engine: &Arc<Engine>, service: &option::Service) -> Resu
     let listen = service.listen.clone().unwrap_or_default();
     let (host, port) = listen.udp_bind();
     let socket = Arc::new(
-        UdpSocket::bind((host.as_str(), port))
+        common::bind_udp_listener_host(&host, port)
             .await
             .map_err(|e| msg(format!("resolved listen error: {e}")))?,
     );
@@ -2396,7 +2395,7 @@ async fn start_derp(engine: &Arc<Engine>, service: &option::Service) -> Result<(
     if service.stun_enabled {
         let listen = service.stun_listen.clone().unwrap_or_default();
         let (host, port) = listen.udp_bind();
-        let socket = UdpSocket::bind((host.as_str(), port))
+        let socket = common::bind_udp_listener_host(&host, port)
             .await
             .map_err(|e| msg(format!("derp stun listen error: {e}")))?;
         tokio::spawn(async move {

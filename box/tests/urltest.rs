@@ -541,3 +541,40 @@ async fn urltest_delays_backfill_incrementally() {
     assert!(delays.contains_key("slow"), "{delays:?}");
     assert!(delays.values().all(|d| *d >= 1), "{delays:?}");
 }
+
+/// Clash group delay (getGroupDelay): every member is probed,
+/// the result is a member -> delay map, and history backfills
+/// the app group view + clash per-node delays. Regression: the
+/// endpoint probed only the selected leaf and returned the
+/// single-proxy {"delay": n} shape, so panel group speed tests
+/// recorded no delay for any member.
+#[tokio::test]
+async fn group_delay_check_probes_all_members_and_backfills() {
+    let probe = probe_server().await;
+    let json = r#"{"outbounds":[
+            {"type":"selector","tag":"sel","outbounds":["direct","block"],
+              "default":"direct"},
+            {"type":"direct","tag":"direct"},
+            {"type":"block","tag":"block"}],
+           "route":{"final":"sel"}}"#
+        .to_string();
+    let engine = engine(&json);
+    let delays = engine
+        .group_delay_check(
+            "sel",
+            &format!("http://127.0.0.1:{}/", probe.port()),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(delays.contains_key("direct"), "{delays:?}");
+    assert!(!delays.contains_key("block"), "{delays:?}");
+    let groups = engine.groups_info();
+    let sel = groups.iter().find(|g| g.tag == "sel").unwrap();
+    assert_eq!(sel.delays, delays);
+    assert_eq!(engine.manual_delays("__clash__"), delays);
+    assert!(engine
+        .group_delay_check("direct", "http://127.0.0.1/", Duration::from_secs(1))
+        .await
+        .is_err());
+}

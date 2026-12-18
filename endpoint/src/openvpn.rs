@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
 
 const PING_PAYLOAD: [u8; 16] = [
@@ -2143,7 +2143,7 @@ pub async fn start_client(
             "0.0.0.0:0".parse().unwrap()
         };
         let socket = Arc::new(
-            UdpSocket::bind(bind)
+            common::bind_udp(bind)
                 .await
                 .map_err(|e| msg(format!("openvpn-client bind: {e}")))?,
         );
@@ -2356,7 +2356,10 @@ pub async fn start_server(
         };
         let (bind_host, bind_port) = options.listen.udp_bind();
         if network.starts_with("tcp") {
-            let listener = TcpListener::bind(format!("{bind_host}:{bind_port}"))
+            let bind_addr: SocketAddr = format!("{bind_host}:{bind_port}")
+                .parse()
+                .map_err(|_| msg("openvpn-server: invalid listen address"))?;
+            let listener = common::bind_tcp_listener(bind_addr, &common::DialerOptions::default())
                 .await
                 .map_err(|e| msg(format!("openvpn-server listen: {e}")))?;
             let sessions = sessions.clone();
@@ -2392,7 +2395,7 @@ pub async fn start_server(
                 .parse()
                 .map_err(|_| msg(format!("openvpn-server endpoint {tag}: invalid listen")))?;
             let socket = Arc::new(
-                UdpSocket::bind(bind)
+                common::bind_udp_listener(bind, &common::DialerOptions::default())
                     .await
                     .map_err(|e| msg(format!("openvpn-server bind: {e}")))?,
             );
@@ -2535,7 +2538,10 @@ pub async fn start_server(
     };
 
     if network.starts_with("tcp") {
-        let listener = TcpListener::bind(format!("{bind_host}:{bind_port}"))
+        let bind_addr: SocketAddr = format!("{bind_host}:{bind_port}")
+            .parse()
+            .map_err(|_| msg("openvpn-server: invalid listen address"))?;
+        let listener = common::bind_tcp_listener(bind_addr, &common::DialerOptions::default())
             .await
             .map_err(|e| msg(format!("openvpn-server listen: {e}")))?;
         tokio::spawn(async move {
@@ -2549,7 +2555,7 @@ pub async fn start_server(
             .parse()
             .map_err(|_| msg(format!("openvpn-server endpoint {tag}: invalid listen")))?;
         let socket = Arc::new(
-            UdpSocket::bind(bind)
+            common::bind_udp_listener(bind, &common::DialerOptions::default())
                 .await
                 .map_err(|e| msg(format!("openvpn-server bind: {e}")))?,
         );

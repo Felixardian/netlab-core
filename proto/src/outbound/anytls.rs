@@ -16,14 +16,26 @@
 //! instead of a background timer; UDP/UoT not implemented (no UDP
 //! data plane in this core yet).
 //!
-//! Session liveness (principle as in meow-rs / clash-rs anytls
-//! clients, implemented independently): close() tears down the
-//! underlying connection (reader task aborted, writer shut down),
-//! a stream-open watchdog (3s, from the second stream on a
-//! session, as sing-anytls session.go) kills a session whose SYN
-//! is never SYNACKed, and an idle session is heartbeat-probed
-//! (CMD_HEART_REQ) so a silently dead session is closed instead
-//! of being reused from the idle pool.
+//! Session liveness: close() tears down the underlying
+//! connection (reader task aborted, writer shut down). The
+//! stream-open watchdog follows sing-anytls session.go
+//! OpenStream/recvLoop: one session timer (synDone), armed
+//! before the SYN write from the second stream on a v>=2
+//! session, reset by a newer stream open. Deviation
+//! (explicit): official recvLoop cancels the timer only on
+//! cmdSYNACK; here ANY inbound frame header disarms it. A
+//! server that announces v=2 in ServerSettings but never
+//! sends a success SYNACK (only error SYNACKs with a payload,
+//! answering success with PSH data instead) otherwise gets
+//! every healthy reused session killed 3s after its second
+//! stream opens — the rusttest.7 anytls "no network"
+//! regression, first build carrying the watchdog. Any frame
+//! proves the session is alive, which is all the watchdog
+//! exists to check. An idle session is additionally
+//! heartbeat-probed (CMD_HEART_REQ, principle as in meow-rs /
+//! clash-rs anytls clients; official client does not probe)
+//! so a silently dead session is closed instead of being
+//! reused from the idle pool.
 
 use common::socksaddr;
 use common::{msg, BoxStream, CoreError, Target};
@@ -211,7 +223,7 @@ impl AnyTlsClient {
         }
         *idle = kept;
         while let Some((_, session)) = idle.pop() {
-            if session.is_dead() {
+            if session.is_dead() || !session.ever_received.load(Ordering::SeqCst) {
                 // Closed, or heartbeat overdue: tear the
                 // underlying connection down and never reuse.
                 session.close();
@@ -223,7 +235,16 @@ impl AnyTlsClient {
     }
 
     fn release(&self, session: Arc<Session>) {
-        if session.is_dead() {
+        // Never pool a session that has not received a single
+        // frame: open_stream returns without waiting for SYNACK,
+        // so a blackholed/auth-rejected first connection looks
+        // like a successful dial until the caller times out and
+        // closes the stream. Pooling it poisoned every later
+        // dial (each reused the same dead session and hung),
+        // while fresh-dial protocols kept working. A healthy
+        // peer always sends something (SERVER_SETTINGS, SYNACK,
+        // PSH, HEART_RESP) before a stream completes.
+        if session.is_dead() || !session.ever_received.load(Ordering::SeqCst) {
             session.close();
             return;
         }
@@ -256,7 +277,10 @@ impl AnyTlsClient {
             last_recv: Mutex::new(Instant::now()),
             heart_pending_since: Mutex::new(None),
             peer_version: AtomicU32::new(0),
+            ever_received: AtomicBool::new(false),
             syn_watchdog_ms: AtomicU64::new(3_000),
+            open_watchdog_gen: AtomicU64::new(0),
+            open_watchdog_armed: AtomicBool::new(false),
             heart_interval_ms: AtomicU64::new(self.params.idle_check_interval.as_millis() as u64),
             heart_deadline_ms: AtomicU64::new(5_000),
         });
@@ -308,8 +332,6 @@ fn frame_header(cmd: u8, stream_id: u32, len: usize) -> Vec<u8> {
 
 struct StreamEntry {
     tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
-    /// Set when the peer SYNACKs this stream (success or error).
-    synacked: Arc<AtomicBool>,
 }
 
 pub struct Session {
@@ -331,7 +353,16 @@ pub struct Session {
     /// Protocol version from CMD_SERVER_SETTINGS (0 = not yet
     /// received; v1 servers never send it and never SYNACK).
     peer_version: AtomicU32,
+    /// Any frame ever received from the peer; gates idle-pool
+    /// reuse in `AnyTlsClient::release`.
+    ever_received: AtomicBool,
     syn_watchdog_ms: AtomicU64,
+    /// sing-anytls session.go openTimeout: single timer per
+    /// session. Generation invalidates a pending timer when it
+    /// is reset by a newer stream or disarmed by any inbound
+    /// frame.
+    open_watchdog_gen: AtomicU64,
+    open_watchdog_armed: AtomicBool,
     heart_interval_ms: AtomicU64,
     heart_deadline_ms: AtomicU64,
 }
@@ -339,6 +370,28 @@ pub struct Session {
 impl Session {
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+    fn arm_open_watchdog(self: &Arc<Self>, stream_id: u32) {
+        if stream_id < 2 || self.peer_version.load(Ordering::SeqCst) < 2 {
+            return;
+        }
+        let generation = self.open_watchdog_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.open_watchdog_armed.store(true, Ordering::SeqCst);
+        let session = self.clone();
+        let watchdog = Duration::from_millis(self.syn_watchdog_ms.load(Ordering::SeqCst));
+        tokio::spawn(async move {
+            tokio::time::sleep(watchdog).await;
+            if session.open_watchdog_armed.load(Ordering::SeqCst)
+                && session.open_watchdog_gen.load(Ordering::SeqCst) == generation
+            {
+                session.close();
+            }
+        });
+    }
+    fn disarm_open_watchdog(&self) {
+        if self.open_watchdog_armed.swap(false, Ordering::SeqCst) {
+            self.open_watchdog_gen.fetch_add(1, Ordering::SeqCst);
+        }
     }
     /// Closed, or an idle heartbeat went unanswered past its
     /// deadline (silently dead peer: NAT timeout, server restart
@@ -495,7 +548,6 @@ impl Session {
         }
         let stream_id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
-        let synacked = Arc::new(AtomicBool::new(false));
         {
             // Recheck closed under the streams lock: close()
             // swaps closed then drains, so an insert racing the
@@ -506,42 +558,27 @@ impl Session {
             if self.is_closed() {
                 return Err(msg("anytls: session closed"));
             }
-            streams.insert(
-                stream_id,
-                StreamEntry {
-                    tx,
-                    synacked: synacked.clone(),
-                },
-            );
+            streams.insert(stream_id, StreamEntry { tx });
         }
+        // Stream-open watchdog (sing-anytls session.go
+        // OpenStream): sid >= 2 && peerVersion >= 2, armed
+        // BEFORE the SYN write so a fast SYNACK/PSH cannot be
+        // disarmed-then-rearmed into a 3s-later kill of a
+        // healthy session. One timer per session, reset by
+        // each newer stream open, disarmed by any inbound
+        // frame header in read_loop (deviation, see module
+        // docs). v1 servers never SYNACK, so arming there
+        // would kill every reused session.
+        self.arm_open_watchdog(stream_id);
         // stream.go writeRequestLocked: SYN + PSH(socksaddr).
         let addr = socksaddr(&target.host, target.port);
         let mut request = frame_header(CMD_SYN, stream_id, 0);
         request.extend_from_slice(&frame_header(CMD_PSH, stream_id, addr.len()));
         request.extend_from_slice(&addr);
         if let Err(e) = self.write_locked_data(request).await {
+            self.disarm_open_watchdog();
             self.streams.lock().unwrap().remove(&stream_id);
             return Err(e);
-        }
-        // SYN watchdog (sing-anytls session.go: sid >= 2 &&
-        // peerVersion >= 2): a reused idle session may be
-        // silently dead, so if this SYN is not SYNACKed in time
-        // the whole session is torn down instead of blackholing
-        // the stream. v1 servers never SYNACK, so arming the
-        // watchdog there would kill every reused session. A
-        // stream that already finished (removed) does not
-        // condemn the session.
-        if stream_id > 1 && self.peer_version.load(Ordering::SeqCst) >= 2 {
-            let session = self.clone();
-            let watchdog = Duration::from_millis(self.syn_watchdog_ms.load(Ordering::SeqCst));
-            tokio::spawn(async move {
-                tokio::time::sleep(watchdog).await;
-                if !synacked.load(Ordering::SeqCst)
-                    && session.streams.lock().unwrap().contains_key(&stream_id)
-                {
-                    session.close();
-                }
-            });
         }
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
@@ -593,6 +630,12 @@ impl Session {
         loop {
             let mut header = [0u8; FRAME_OVERHEAD];
             rd.read_exact(&mut header).await?;
+            // Any frame from the peer proves the session is
+            // alive and disarms the stream-open watchdog
+            // (deviation from official recvLoop, which cancels
+            // only on cmdSYNACK; servers that never send a
+            // success SYNACK answer with PSH instead).
+            self.disarm_open_watchdog();
             let cmd = header[0];
             let stream_id = u32::from_be_bytes(header[1..5].try_into().unwrap());
             let length = u16::from_be_bytes(header[5..7].try_into().unwrap()) as usize;
@@ -605,6 +648,7 @@ impl Session {
             // HEART_RESP must not disable probing forever).
             *self.last_recv.lock().unwrap() = Instant::now();
             *self.heart_pending_since.lock().unwrap() = None;
+            self.ever_received.store(true, Ordering::SeqCst);
             match cmd {
                 CMD_PSH => {
                     if length == 0 {
@@ -627,9 +671,6 @@ impl Session {
                     self.client.release(self.clone());
                 }
                 CMD_SYNACK => {
-                    if let Some(entry) = self.streams.lock().unwrap().get(&stream_id) {
-                        entry.synacked.store(true, Ordering::SeqCst);
-                    }
                     if length > 0 {
                         if let Some(entry) = self.streams.lock().unwrap().remove(&stream_id) {
                             let _ = entry.tx.send(None);
@@ -805,6 +846,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn psh_without_synack_disarms_watchdog() {
+        // Regression: a v2 server that never sends a success
+        // SYNACK answers the second stream with PSH data. The
+        // old per-stream SYNACK-only watchdog killed the
+        // healthy reused session 3s later (anytls "no network"
+        // on rusttest.7). Any inbound frame now disarms it
+        // (explicit deviation from official SYNACK-only).
+        let client = client();
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        session.syn_watchdog_ms.store(100, Ordering::SeqCst);
+        session.peer_version.store(2, Ordering::SeqCst);
+        let _first = session.open_stream(&target()).await.unwrap();
+        let mut second = session.open_stream(&target()).await.unwrap();
+        let mut frame = frame_header(CMD_PSH, 2, 2);
+        frame.extend_from_slice(b"hi");
+        server_side.write_all(&frame).await.unwrap();
+        let mut buf = [0u8; 2];
+        second.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!session.is_closed());
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn watchdog_rearms_for_next_stream_after_disarm() {
+        // Disarming must not disable the watchdog for good: a
+        // later stream on a session that then goes silent is
+        // still torn down (official synDone is re-created per
+        // OpenStream).
+        let client = client();
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        session.syn_watchdog_ms.store(100, Ordering::SeqCst);
+        session.peer_version.store(2, Ordering::SeqCst);
+        let _first = session.open_stream(&target()).await.unwrap();
+        let _second = session.open_stream(&target()).await.unwrap();
+        server_side
+            .write_all(&frame_header(CMD_SYNACK, 2, 0))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!session.is_closed());
+        let _third = session.open_stream(&target()).await.unwrap();
+        wait_until(|| session.is_closed()).await;
+    }
+
+    #[tokio::test]
     async fn v1_peer_without_synack_not_watchdog_killed() {
         // v1 servers send no ServerSettings and never SYNACK:
         // the second stream must not arm the watchdog.
@@ -839,6 +929,8 @@ mod tests {
         let session = client.new_session(Box::pin(client_side));
         session.heart_interval_ms.store(100, Ordering::SeqCst);
         session.heart_deadline_ms.store(200, Ordering::SeqCst);
+        // Session proved liveness earlier, then went silent.
+        session.ever_received.store(true, Ordering::SeqCst);
         client.release(session.clone());
         // Silent peer: probe goes unanswered, session is closed
         // and take_idle never hands it out again.
@@ -853,6 +945,7 @@ mod tests {
         let session = client.new_session(Box::pin(client_side));
         session.heart_interval_ms.store(100, Ordering::SeqCst);
         session.heart_deadline_ms.store(500, Ordering::SeqCst);
+        session.ever_received.store(true, Ordering::SeqCst);
         // Peer answers heartbeats (and drains probe bytes).
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
@@ -879,5 +972,21 @@ mod tests {
         let reused = client.take_idle().expect("live idle session reused");
         assert!(Arc::ptr_eq(&reused, &session));
         session.close();
+    }
+
+    #[tokio::test]
+    async fn session_without_any_received_frame_not_pooled() {
+        // Blackholed first connection (e.g. dialed while the VPN
+        // was still establishing): stream opens locally, peer
+        // never sends a frame, caller times out and closes.
+        // Releasing must close the session instead of pooling
+        // it, or every later dial reuses the dead session.
+        let client = client();
+        let (client_side, _server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        let _stream = session.open_stream(&target()).await.unwrap();
+        client.release(session.clone());
+        assert!(session.is_closed());
+        assert!(client.take_idle().is_none());
     }
 }

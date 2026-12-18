@@ -11,6 +11,25 @@
 //! connects. UDP egress binds first and protects before any send
 //! ([`bind_udp`]).
 //!
+//! Unified egress socket factory — every outbound socket in the
+//! kernel (proxy dials, DNS, urltest/speed-test, provider/rule-set
+//! downloads, QUIC, endpoints, side connections such as the
+//! shadowtls handshake server and UPnP/NAT-PMP gateway probes)
+//! must be created through one of:
+//! [`connect_tcp`] / [`connect_tcp_any`] / [`connect_tcp_resolved`]
+//! / [`connect_tcp_std`] (TCP, protect before connect),
+//! [`bind_udp`] / [`bind_udp_std`] (UDP egress with dialer
+//! options, protect before send, non-blocking), or
+//! [`bind_udp_exact`] / [`bind_udp_exact_std`] (caller-chosen UDP
+//! bind, protect before send, non-blocking). Raw
+//! `TcpStream::connect` / `UdpSocket::bind` / `quinn::Endpoint::client`
+//! outside this module are leaks: they connect/send unprotected
+//! and loop into the TUN. Inbound listeners use
+//! [`bind_tcp_listener`] / [`bind_udp_listener`] instead (no
+//! protect: they face clients, not the VPN egress), as do the
+//! loopback script-relay pair and the ffi port-free probe, which
+//! never send off-host.
+//!
 //! The registry is process-wide, like libbox's single registered
 //! platform interface per process. The ffi layer installs the host
 //! callback on service start and clears it on stop.
@@ -550,6 +569,56 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<tokio::net::TcpStream> 
     connect_tcp_with(addr, &options).await
 }
 
+/// Connect to the first reachable address, racing later
+/// addresses after a short stagger (Go `net.Dialer` Happy
+/// Eyeballs fallback delay, 300ms). Trying addresses strictly
+/// serially meant each blackholed IP burned the full 5s
+/// connect timeout before the next was attempted: a node
+/// domain resolving to several addresses (some blocked/dead)
+/// exhausted a urltest probe's whole budget before reaching a
+/// working address, so reachable nodes tested as dead. Every
+/// attempt still goes through [`connect_tcp`], so each socket
+/// is protected before its SYN. The current dialer options are
+/// captured and re-applied inside each spawned attempt (the
+/// task-local does not cross `spawn`).
+pub async fn connect_tcp_any(addrs: &[SocketAddr]) -> io::Result<tokio::net::TcpStream> {
+    match addrs {
+        [] => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no addresses to connect to",
+        )),
+        [only] => connect_tcp(*only).await,
+        _ => {
+            let options = current_dialer_options();
+            let mut set = tokio::task::JoinSet::new();
+            for (index, addr) in addrs.iter().enumerate() {
+                let addr = *addr;
+                let options = options.clone();
+                set.spawn(async move {
+                    if index > 0 {
+                        tokio::time::sleep(Duration::from_millis(300 * index as u64)).await;
+                    }
+                    with_dialer_options(options, connect_tcp(addr)).await
+                });
+            }
+            let mut last_err = None;
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok(stream)) => {
+                        set.abort_all();
+                        return Ok(stream);
+                    }
+                    Ok(Err(error)) => last_err = Some(error),
+                    Err(_) => {}
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "no addresses to connect to")
+            }))
+        }
+    }
+}
+
 /// Blocking TCP connect for synchronous callers (script
 /// $httpClient, UI direct probe): same pre-connect egress
 /// protection as [`connect_tcp`]. `TcpStream::connect_timeout`
@@ -580,6 +649,7 @@ pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::n
         }
     }
     apply_dialer_options(stream.as_raw_fd(), &options, true)?;
+    stream.set_nodelay(true)?;
     protect_fd(stream.as_raw_fd())?;
     stream.set_nonblocking(true)?;
     let (storage, len) = sockaddr_storage(addr);
@@ -728,6 +798,12 @@ async fn connect_tcp_with(
             socket.bind(bind)?;
         }
         apply_dialer_options(raw_fd(&socket), options, true)?;
+        // Go net.Dialer defaults TCP_NODELAY on; without it the
+        // small handshake writes (TLS ClientHello, vless header,
+        // inner ClientHello, HEAD) stall on Nagle + delayed ACK
+        // at every stage, adding 40-200ms per round trip to
+        // dials and urltest probes.
+        socket.set_nodelay(true)?;
         protect_fd(raw_fd(&socket))?;
         socket.connect(addr).await
     };
@@ -825,6 +901,7 @@ async fn connect_mptcp(
     };
     use std::os::fd::AsRawFd;
     apply_dialer_options(stream.as_raw_fd(), options, true)?;
+    stream.set_nodelay(true)?;
     protect_fd(stream.as_raw_fd())?;
     stream.set_nonblocking(true)?;
     let connect_result = {
@@ -936,10 +1013,43 @@ async fn connect_mptcp(
     ))
 }
 
+/// TCP connect to a host name through the same factory as
+/// [`connect_tcp`]: resolve first (system resolver; callers with
+/// an engine DNS layer resolve there and call [`connect_tcp_any`]
+/// directly), then protect-before-connect per address. Side
+/// connections (shadowtls handshake server, UPnP gateway, ...)
+/// must use this instead of `TcpStream::connect((host, port))`,
+/// which resolves AND connects with no fd protection, looping
+/// into the TUN on Android.
+pub async fn connect_tcp_resolved(host: &str, port: u16) -> io::Result<tokio::net::TcpStream> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return connect_tcp(SocketAddr::new(ip, port)).await;
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    connect_tcp_any(&addrs).await
+}
+
 /// UDP bind with fd protection before any send/connect, honoring
 /// the current dialer options (bind address/interface/mark/netns).
 pub async fn bind_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
     tokio::net::UdpSocket::from_std(bind_udp_std(addr)?)
+}
+
+/// UDP bind at exactly `addr` (no dialer bind-address override)
+/// with fd protection before any send, left non-blocking.
+/// For caller-chosen binds (QUIC server/realm/endpoint sockets,
+/// gateway probes) that still egress and therefore must be
+/// protected, but must not be moved by dialer options.
+pub fn bind_udp_exact_std(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind(addr)?;
+    protect_fd(raw_fd(&socket))?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// Async variant of [`bind_udp_exact_std`].
+pub async fn bind_udp_exact(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+    tokio::net::UdpSocket::from_std(bind_udp_exact_std(addr)?)
 }
 
 /// Synchronous variant returning the std socket (QUIC endpoint
@@ -1093,6 +1203,45 @@ pub async fn bind_tcp_listener(
     apply_dialer_options(raw_fd(&socket), options, true)?;
     socket.bind(addr)?;
     socket.listen(1024)
+}
+
+/// TCP listener from a config listen string ("127.0.0.1:9090",
+/// ":9090", "localhost:9090") through the factory: resolve,
+/// then [`bind_tcp_listener`] per address. Service listeners
+/// (clash_api/v2ray_api/derp/...) use this instead of raw
+/// `TcpListener::bind`.
+pub async fn bind_tcp_listener_str(listen: &str) -> io::Result<tokio::net::TcpListener> {
+    let (host, port) = crate::addr::split_host_port(listen, 0);
+    let host = if host.is_empty() { "0.0.0.0" } else { &host };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return bind_tcp_listener(SocketAddr::new(ip, port), &DialerOptions::default()).await;
+    }
+    let mut last_err = io::Error::new(io::ErrorKind::NotFound, "listen host did not resolve");
+    for addr in tokio::net::lookup_host((host, port)).await? {
+        match bind_tcp_listener(addr, &DialerOptions::default()).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) => last_err = error,
+        }
+    }
+    Err(last_err)
+}
+
+/// UDP listener from a config host/port through the factory
+/// (resolved service, derp STUN, ...). Listener-facing: no
+/// protect, like [`bind_udp_listener`].
+pub async fn bind_udp_listener_host(host: &str, port: u16) -> io::Result<tokio::net::UdpSocket> {
+    let host = if host.is_empty() { "0.0.0.0" } else { host };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return bind_udp_listener(SocketAddr::new(ip, port), &DialerOptions::default()).await;
+    }
+    let mut last_err = io::Error::new(io::ErrorKind::NotFound, "listen host did not resolve");
+    for addr in tokio::net::lookup_host((host, port)).await? {
+        match bind_udp_listener(addr, &DialerOptions::default()).await {
+            Ok(socket) => return Ok(socket),
+            Err(error) => last_err = error,
+        }
+    }
+    Err(last_err)
 }
 
 /// Bind a UDP listener honoring listen options.
@@ -1427,6 +1576,25 @@ mod tests {
         set_auto_detect_interface(false);
         set_default_interface(DefaultInterface::default());
         set_socket_protector(None);
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_any_races_past_blackholed_first_address() {
+        // Regression: serial per-IP connects burned the full 5s
+        // connect timeout on a blackholed first address, so a
+        // urltest probe died before reaching a working address.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = listener.local_addr().unwrap();
+        let blackhole: SocketAddr = "10.255.255.1:65000".parse().unwrap();
+        let started = std::time::Instant::now();
+        let stream = connect_tcp_any(&[blackhole, good]).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), good);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(connect_tcp_any(&[]).await.is_err());
     }
 
     #[tokio::test]

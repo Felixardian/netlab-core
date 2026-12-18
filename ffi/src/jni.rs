@@ -163,7 +163,14 @@ fn registry() -> &'static StdMutex<HashMap<i64, usize>> {
 
 impl JniCallbacks {
     fn with_env<R>(&self, body: impl FnOnce(&mut JNIEnv, &JObject) -> Option<R>) -> Option<R> {
-        let mut env = match self.vm.attach_current_thread() {
+        // Daemon attach: callbacks (protectSocket on every TCP/UDP
+        // dial) run on the kernel's 4 tokio workers; the scoped
+        // attach_current_thread detached after every call, and
+        // attach/detach is expensive enough to stall dials under
+        // urltest bursts. Daemon-attached workers stay attached
+        // and detach automatically on thread exit (runtime is
+        // recreated per start/stop).
+        let mut env = match self.vm.attach_current_thread_as_daemon() {
             Ok(env) => env,
             Err(error) => {
                 eprintln!("sing-box jni: attach_current_thread failed: {error}");

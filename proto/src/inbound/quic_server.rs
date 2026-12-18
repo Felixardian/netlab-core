@@ -95,9 +95,7 @@ pub async fn quic_endpoint(
             key: password.as_bytes().to_vec(),
         }),
         (None, None) => {
-            let socket = std::net::UdpSocket::bind(bind)?;
-            common::protect_std_udp(&socket)?;
-            socket.set_nonblocking(true)?;
+            let socket = common::bind_udp_exact_std(bind)?;
             Arc::new(crate::outbound::quic::StdUdpSocket(
                 tokio::net::UdpSocket::from_std(socket)?,
             ))

@@ -199,11 +199,28 @@ impl Engine {
                     .or_else(|| members.first().cloned()),
                 _ => members.first().cloned(),
             };
-            let delays = if group_type == "urltest" {
-                self.urltest_latencies(&outbound.tag)
-            } else {
-                self.manual_delays(&outbound.tag)
-            };
+            // Merge every delay source, not just this group's
+            // own: a member probed via the clash API (single or
+            // group delay), another group, or provider health
+            // check otherwise showed no delay in the app UI even
+            // though a fresh result existed.
+            let mut delays = self.manual_delays(&outbound.tag);
+            delays.extend(self.urltest_latencies(&outbound.tag));
+            delays.extend(self.loadbalance_latencies(&outbound.tag));
+            let clash = self.manual_delays("__clash__");
+            for member in &members {
+                if let Some(delay) = clash.get(member) {
+                    delays.insert(member.clone(), *delay);
+                }
+            }
+            for provider in &self.options.providers {
+                for (node, delay) in self.provider_health(&provider.tag) {
+                    if members.contains(&node) {
+                        delays.entry(node).or_insert(delay);
+                    }
+                }
+            }
+            delays.retain(|member, _| members.contains(member));
             out.push(GroupInfo {
                 tag: outbound.tag.clone(),
                 group_type: group_type.to_string(),

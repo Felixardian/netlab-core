@@ -328,9 +328,7 @@ pub async fn realm_dial(
 }
 
 async fn bind_family(addr: SocketAddr) -> Result<Arc<tokio::net::UdpSocket>, CoreError> {
-    let socket = std::net::UdpSocket::bind(addr)?;
-    common::protect_std_udp(&socket)?;
-    socket.set_nonblocking(true)?;
+    let socket = common::bind_udp_exact_std(addr)?;
     Ok(Arc::new(tokio::net::UdpSocket::from_std(socket)?))
 }
 

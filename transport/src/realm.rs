@@ -1359,7 +1359,7 @@ async fn natpmp_request(
     request: &[u8],
     timeout: Duration,
 ) -> Result<Vec<u8>, CoreError> {
-    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let socket = common::bind_udp_exact("0.0.0.0:0".parse().unwrap()).await?;
     socket
         .send_to(request, SocketAddr::new(gateway.into(), 5351))
         .await?;
@@ -1549,7 +1549,7 @@ fn local_ipv4_for(_host: &str) -> Option<std::net::Ipv4Addr> {
     // is overkill — callers pass through add_mapping where the
     // gateway usually accepts the requesting host. Fall back
     // to the socket local addr trick.
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    let socket = common::bind_udp_exact_std("0.0.0.0:0".parse().unwrap()).ok()?;
     socket.connect("8.8.8.8:80").ok()?;
     match socket.local_addr().ok()?.ip() {
         std::net::IpAddr::V4(v4) => Some(v4),
@@ -1571,7 +1571,7 @@ async fn discover_gateway(timeout: Duration) -> Result<Gateway, CoreError> {
 }
 
 async fn discover_upnp(timeout: Duration) -> Result<Gateway, CoreError> {
-    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let socket = common::bind_udp_exact("0.0.0.0:0".parse().unwrap()).await?;
     let search = "M-SEARCH * HTTP/1.1\r\n\
                   HOST: 239.255.255.250:1900\r\n\
                   MAN: \"ssdp:discover\"\r\n\
@@ -1605,12 +1605,9 @@ async fn discover_upnp(timeout: Duration) -> Result<Gateway, CoreError> {
 
 async fn fetch_upnp_description(location: &str, timeout: Duration) -> Result<Gateway, CoreError> {
     let (host, port, path) = parse_http_url(location)?;
-    let mut stream = tokio::time::timeout(
-        timeout,
-        tokio::net::TcpStream::connect((host.as_str(), port)),
-    )
-    .await
-    .map_err(|_| msg("upnp: description timeout"))??;
+    let mut stream = tokio::time::timeout(timeout, common::connect_tcp_resolved(&host, port))
+        .await
+        .map_err(|_| msg("upnp: description timeout"))??;
     let request =
         format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
@@ -1688,7 +1685,7 @@ async fn soap_call(
          s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
          <s:Body><u:{action} xmlns:u=\"{service_type}\">{args}</u:{action}></s:Body></s:Envelope>"
     );
-    let mut stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port)))
+    let mut stream = tokio::time::timeout(timeout, common::connect_tcp_resolved(host, port))
         .await
         .map_err(|_| msg("upnp: soap timeout"))??;
     let request = format!(

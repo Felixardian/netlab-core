@@ -229,37 +229,15 @@ impl Engine {
             Some(_) => return Err(msg(format!("{group} is not a group"))),
             None => return Err(msg(format!("unknown outbound: {group}"))),
         }
-        let members = self.group_members(group);
-        let engine = self.clone();
-        let group_owned = group.to_string();
-        let results = self
-            .probe_members(
-                &members,
-                "https://www.gstatic.com/generate_204",
-                Duration::from_secs(15),
-                &move |member, delay| {
-                    let mut manual = engine.manual_delays.lock().unwrap();
-                    let entry = manual.entry(group_owned.clone()).or_default();
-                    match delay {
-                        Some(delay) => {
-                            entry.insert(member.to_string(), delay);
-                        }
-                        None => {
-                            entry.remove(member);
-                        }
-                    }
-                },
-            )
-            .await;
-        let delays: HashMap<String, u16> = results
-            .into_iter()
-            .filter_map(|(member, delay)| delay.map(|d| (member, d)))
-            .collect();
-        self.manual_delays
-            .lock()
-            .unwrap()
-            .insert(group.to_string(), delays.clone());
-        Ok(delays)
+        // Same probe + history backfill as the clash group
+        // delay endpoint, with the official default link and
+        // TCPTimeout (common/urltest/urltest.go).
+        self.group_delay_check(
+            group,
+            "https://www.gstatic.com/generate_204",
+            Duration::from_secs(15),
+        )
+        .await
     }
 
     pub fn manual_delays(&self, group: &str) -> HashMap<String, u16> {
@@ -411,14 +389,32 @@ impl Engine {
     ) -> HashMap<String, Option<u16>> {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(10));
         let mut set = tokio::task::JoinSet::new();
-        for member in members {
+        // A member listed twice (direct tag + provider node, or
+        // two providers carrying the same node) must not burn
+        // two of the ten probe slots on the same dial.
+        let mut seen = std::collections::HashSet::new();
+        for member in members.iter().filter(|m| seen.insert(m.as_str())) {
             let engine = self.clone();
             let member = member.clone();
             let url = url.to_string();
             let semaphore = semaphore.clone();
             set.spawn(async move {
                 let _permit = semaphore.acquire_owned().await.ok();
-                let delay = engine.probe_timeout(&member, &url, timeout).await.ok();
+                // Log the failure reason: silently dropping it
+                // made "many nodes cannot be speed-tested"
+                // undiagnosable from the device log (DNS,
+                // connect, TLS and handshake failures all
+                // looked identical — no delay).
+                let delay = match engine.probe_timeout(&member, &url, timeout).await {
+                    Ok(delay) => Some(delay),
+                    Err(error) => {
+                        engine.log(
+                            common::LogLevel::Warn,
+                            format!("urltest probe {member} failed: {error}"),
+                        );
+                        None
+                    }
+                };
                 (member, delay)
             });
         }
@@ -430,6 +426,81 @@ impl Engine {
             }
         }
         results
+    }
+
+    /// Clash API `GET /group/{name}/delay`
+    /// (experimental/clashapi/proxies.go getGroupDelay): probe
+    /// every member of the group concurrently with the panel's
+    /// url/timeout and return member -> delay ms for reachable
+    /// members. Results backfill every history surface as they
+    /// land (manual group delays for the app UI, the clash
+    /// per-node history, and urltest/loadbalance latencies), so
+    /// panels and the app show the same numbers. Probing only
+    /// the group's currently selected leaf and returning
+    /// `{"delay": n}` (the single-proxy shape) made panel group
+    /// speed tests record nothing for any member.
+    pub async fn group_delay_check(
+        self: &Arc<Self>,
+        group: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<HashMap<String, u16>, CoreError> {
+        match self.kind_clone(group) {
+            Some(
+                OutboundKind::Selector { .. }
+                | OutboundKind::UrlTest { .. }
+                | OutboundKind::LoadBalance { .. },
+            ) => {}
+            Some(_) => return Err(msg(format!("{group} is not a group"))),
+            None => return Err(msg(format!("unknown outbound: {group}"))),
+        }
+        let members = self.group_members(group);
+        let engine = self.clone();
+        let group_owned = group.to_string();
+        let results = self
+            .probe_members(&members, url, timeout, &move |member, delay| {
+                {
+                    let mut manual = engine.manual_delays.lock().unwrap();
+                    for key in [group_owned.as_str(), "__clash__"] {
+                        let entry = manual.entry(key.to_string()).or_default();
+                        match delay {
+                            Some(delay) => {
+                                entry.insert(member.to_string(), delay);
+                            }
+                            None => {
+                                entry.remove(member);
+                            }
+                        }
+                    }
+                }
+                if let Some(state) = engine.urltest.get(&group_owned) {
+                    let mut latencies = state.latencies.lock().unwrap();
+                    match delay {
+                        Some(delay) => {
+                            latencies.insert(member.to_string(), delay);
+                        }
+                        None => {
+                            latencies.remove(member);
+                        }
+                    }
+                }
+                if let Some(state) = engine.loadbalance.get(&group_owned) {
+                    let mut latencies = state.latencies.lock().unwrap();
+                    match delay {
+                        Some(delay) => {
+                            latencies.insert(member.to_string(), delay);
+                        }
+                        None => {
+                            latencies.remove(member);
+                        }
+                    }
+                }
+            })
+            .await;
+        Ok(results
+            .into_iter()
+            .filter_map(|(member, delay)| delay.map(|d| (member, d)))
+            .collect())
     }
 
     // ---- loadbalance (protocol/group/loadbalance.go) ----
@@ -701,7 +772,11 @@ impl Engine {
         };
         let start = Instant::now();
         let probe = async {
+            // Phase marks (dial incl. node DNS + node handshake,
+            // inner TLS, HEAD) so a 2-3s delay can be attributed
+            // from the device log instead of guessed at.
             let mut stream = self.dial_leaf(&leaf, &target, 0).await?;
+            let dial_ms = start.elapsed().as_millis();
             if scheme == "https" {
                 let tls = TlsOptions {
                     enabled: true,
@@ -710,6 +785,7 @@ impl Engine {
                 };
                 stream = transport::tls::tls_wrap(stream, &tls, &host).await?;
             }
+            let tls_ms = start.elapsed().as_millis() - dial_ms;
             let host_header = if port == default_port {
                 host.clone()
             } else {
@@ -734,11 +810,21 @@ impl Engine {
             if !buf.starts_with(b"HTTP/") {
                 return Err(msg("urltest probe: not an HTTP response"));
             }
-            Ok::<(), CoreError>(())
+            Ok::<(u128, u128), CoreError>((dial_ms, tls_ms))
         };
-        tokio::time::timeout(timeout, probe)
+        let (dial_ms, tls_ms) = tokio::time::timeout(timeout, probe)
             .await
             .map_err(|_| msg("urltest probe timeout"))??;
+        let total_ms = start.elapsed().as_millis();
+        if total_ms >= 1000 {
+            self.log(
+                common::LogLevel::Info,
+                format!(
+                    "urltest probe {member} delay {total_ms}ms (dial {dial_ms}ms, tls {tls_ms}ms, head {}ms)",
+                    total_ms - dial_ms - tls_ms
+                ),
+            );
+        }
         // Floor at 1ms: a 0 delay reads as "untested" in group
         // UIs and is skipped by the fallback selection scan.
         Ok((start.elapsed().as_millis().min(u16::MAX as u128) as u16).max(1))

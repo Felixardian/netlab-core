@@ -1726,10 +1726,10 @@ pub async fn serve_shadowsocks_udp_destinations(
                     *seen = std::time::Instant::now();
                     relay.clone()
                 } else {
-                    let Ok(relay) = tokio::net::UdpSocket::bind(if source.is_ipv6() {
-                        "[::]:0"
+                    let Ok(relay) = common::bind_udp(if source.is_ipv6() {
+                        "[::]:0".parse().unwrap()
                     } else {
-                        "0.0.0.0:0"
+                        "0.0.0.0:0".parse().unwrap()
                     })
                     .await
                     else {

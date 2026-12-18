@@ -1101,7 +1101,7 @@ pub async fn start_client(
         "0.0.0.0:0".parse().unwrap()
     };
     let socket = Arc::new(
-        UdpSocket::bind(bind)
+        common::bind_udp(bind)
             .await
             .map_err(|e| msg(format!("ikev2-client bind: {e}")))?,
     );
@@ -1558,7 +1558,7 @@ pub async fn start_server(
         ))
     })?;
     let socket = Arc::new(
-        UdpSocket::bind(bind)
+        common::bind_udp_listener(bind, &common::DialerOptions::default())
             .await
             .map_err(|e| msg(format!("ikev2-server bind: {e}")))?,
     );
