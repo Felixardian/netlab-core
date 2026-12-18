@@ -529,6 +529,14 @@ impl DnsState {
         self.negative.lock().unwrap().clear();
     }
 
+    /// clash_api POST /cache/fakeip/flush.
+    pub fn flush_fakeip(&self) {
+        let mut state = self.fakeip.lock().unwrap();
+        state.by_domain.clear();
+        state.by_ip.clear();
+        state.order.clear();
+    }
+
     /// Restore persisted fakeip mappings (cache_file store_fakeip,
     /// experimental/cachefile/fakeip.go).
     /// Returns how many mappings were restored.

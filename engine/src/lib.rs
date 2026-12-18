@@ -3765,10 +3765,32 @@ impl Engine {
         common::set_auto_detect_interface(self.options.route.auto_detect_interface);
         common::set_bind_interface(self.options.route.default_interface.clone());
         common::set_default_mark(self.options.route.default_mark);
+        // Stage timing: "startup stuck" reports need to name the
+        // stage instead of guessing between downloads/endpoints.
+        let stage = std::time::Instant::now();
         self.start_services().await?;
+        self.log(
+            common::LogLevel::Info,
+            format!("startup stage services: {}ms", stage.elapsed().as_millis()),
+        );
+        let stage = std::time::Instant::now();
         self.start_rule_sets().await?;
+        self.log(
+            common::LogLevel::Info,
+            format!("startup stage rule-sets: {}ms", stage.elapsed().as_millis()),
+        );
+        let stage = std::time::Instant::now();
         self.start_providers().await?;
+        self.log(
+            common::LogLevel::Info,
+            format!("startup stage providers: {}ms", stage.elapsed().as_millis()),
+        );
+        let stage = std::time::Instant::now();
         self.start_endpoints().await?;
+        self.log(
+            common::LogLevel::Info,
+            format!("startup stage endpoints: {}ms", stage.elapsed().as_millis()),
+        );
         self.urltest_touch();
         let tun_tags: Vec<&str> = self
             .options

@@ -750,7 +750,16 @@ impl ServiceInner {
         let platform = CallbackTunPlatform {
             callbacks: self.callbacks,
         };
+        let start_stage = std::time::Instant::now();
         let result = runtime.block_on(engine.start_with_platform(Some(&platform)));
+        engine.logger().log(
+            common::LogLevel::Info,
+            format!(
+                "ffi start total: {}ms ({})",
+                start_stage.elapsed().as_millis(),
+                if result.is_ok() { "ok" } else { "failed" }
+            ),
+        );
         match result {
             Ok((addrs, tun_handles)) => {
                 self.listen_addrs = addrs;
@@ -775,16 +784,23 @@ impl ServiceInner {
     }
 
     fn stop(&mut self) {
+        // Bounded stop: tun shutdown + runtime drain share a
+        // hard budget so the host UI thread calling stop never
+        // waits on stuck connections/downloads/tasks.
+        let stop_stage = std::time::Instant::now();
         if let Some(runtime) = self.runtime.take() {
             let handles: Vec<_> = self.tun_handles.drain().map(|(_, handle)| handle).collect();
             if !handles.is_empty() {
                 runtime.block_on(async move {
-                    for handle in handles {
-                        handle.shutdown().await;
-                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+                        for handle in handles {
+                            handle.shutdown().await;
+                        }
+                    })
+                    .await;
                 });
             }
-            runtime.shutdown_timeout(Duration::from_secs(3));
+            runtime.shutdown_timeout(Duration::from_secs(2));
         } else {
             self.tun_handles.clear();
         }
@@ -795,6 +811,12 @@ impl ServiceInner {
         common::set_default_interface(common::DefaultInterface::default());
         self.listen_addrs.clear();
         self.started_at = None;
+        if let Some(engine) = &self.engine {
+            engine.logger().log(
+                common::LogLevel::Info,
+                format!("ffi stop total: {}ms", stop_stage.elapsed().as_millis()),
+            );
+        }
         // CloseService destroys the instance; selections persist
         // only through cache_file (upstream behavior).
         self.engine = None;

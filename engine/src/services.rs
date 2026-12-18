@@ -1699,6 +1699,18 @@ impl Engine {
                         .await;
                 }
             }
+            ("GET", "/providers/rules") => {
+                let value = self.rule_providers_json();
+                self.respond_json(&mut stream, api, 200, value).await;
+            }
+            ("GET", "/dns/query") => {
+                self.handle_dns_query(&mut stream, api, &request).await;
+            }
+            ("POST", "/cache/fakeip/flush") => {
+                self.dns_state.flush_fakeip();
+                self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                    .await;
+            }
             ("GET", "/providers/proxies") => {
                 let value = self.providers_json();
                 self.respond_json(&mut stream, api, 200, value).await;
@@ -1728,7 +1740,10 @@ impl Engine {
                 self.stream_logs(&mut stream, api, &request).await;
             }
             _ => {
-                if let Some(rest) = path.strip_prefix("/providers/proxies/") {
+                if let Some(rest) = path.strip_prefix("/providers/rules/") {
+                    self.handle_rule_provider(&mut stream, api, &request, rest)
+                        .await;
+                } else if let Some(rest) = path.strip_prefix("/providers/proxies/") {
                     self.handle_provider(&mut stream, api, &request, rest).await;
                 } else if let Some(rest) = path.strip_prefix("/group/") {
                     // /group/{name} and /group/{name}/delay (panels).
@@ -1810,11 +1825,21 @@ impl Engine {
 
     fn proxy_info_json(&self, tag: &str) -> Option<Value> {
         let type_name = self.outbound_type_name(tag)?;
+        // Panels render delay from history[-1].delay; an always
+        // empty history made every node look untested in the web
+        // UI even after urltest/manual checks completed.
+        let history = match self.known_delay(tag) {
+            Some(delay) => json!([{
+                "time": jiff::Timestamp::now().to_string(),
+                "delay": delay,
+            }]),
+            None => json!([]),
+        };
         let mut info = json!({
             "type": type_name,
             "name": tag,
             "udp": self.member_supports_network(tag, "udp"),
-            "history": [],
+            "history": history,
             "alive": true,
             "extra": {},
         });
@@ -1961,6 +1986,12 @@ impl Engine {
                     .await
                 {
                     Ok(delay) => {
+                        self.manual_delays
+                            .lock()
+                            .unwrap()
+                            .entry("__clash__".to_string())
+                            .or_default()
+                            .insert(name.to_string(), delay);
                         self.respond_json(stream, api, 200, json!({"delay": delay}))
                             .await;
                     }
@@ -1979,21 +2010,109 @@ impl Engine {
         }
     }
 
+    /// Last known delay for a node from any source: manual
+    /// checks, urltest/loadbalance groups, provider health.
+    fn known_delay(&self, tag: &str) -> Option<u16> {
+        if let Some(delay) = self
+            .manual_delays
+            .lock()
+            .unwrap()
+            .values()
+            .find_map(|group| group.get(tag).copied())
+        {
+            return Some(delay);
+        }
+        for outbound in &self.options.outbounds {
+            if let Some(delay) = self
+                .urltest_latencies(&outbound.tag)
+                .get(tag)
+                .copied()
+                .or_else(|| self.loadbalance_latencies(&outbound.tag).get(tag).copied())
+            {
+                return Some(delay);
+            }
+        }
+        for provider in &self.options.providers {
+            if let Some(delay) = self.provider_health(&provider.tag).get(tag).copied() {
+                return Some(delay);
+            }
+        }
+        None
+    }
+
     fn rules_json(&self) -> Value {
-        // rules.go getRules shape; payload is a compact summary
-        // (deviation: not upstream rule String()).
-        let rules: Vec<Value> = self
+        // rules.go getRules shape. Panels key rendering/filtering
+        // on clash rule type names; the previous lowercase
+        // "default"/"logical" types rendered as a blank rules
+        // page. Derive the dominant condition's clash type.
+        fn clash_type(c: &option::Conditions) -> (&'static str, String) {
+            let join = |v: &[String]| v.join(",");
+            if !c.rule_set.is_empty() {
+                ("RuleSet", join(&c.rule_set))
+            } else if !c.domain_suffix.is_empty() {
+                ("DomainSuffix", join(&c.domain_suffix))
+            } else if !c.domain.is_empty() {
+                ("Domain", join(&c.domain))
+            } else if !c.domain_keyword.is_empty() {
+                ("DomainKeyword", join(&c.domain_keyword))
+            } else if !c.domain_regex.is_empty() {
+                ("DomainRegex", join(&c.domain_regex))
+            } else if !c.ip_cidr.is_empty() {
+                ("IPCIDR", join(&c.ip_cidr))
+            } else if !c.source_ip_cidr.is_empty() {
+                ("SrcIPCIDR", join(&c.source_ip_cidr))
+            } else if !c.port.is_empty() || !c.port_range.is_empty() {
+                let mut parts: Vec<String> = c.port.iter().map(u16::to_string).collect();
+                parts.extend(c.port_range.iter().cloned());
+                ("DstPort", parts.join(","))
+            } else if !c.source_port.is_empty() || !c.source_port_range.is_empty() {
+                let mut parts: Vec<String> = c.source_port.iter().map(u16::to_string).collect();
+                parts.extend(c.source_port_range.iter().cloned());
+                ("SrcPort", parts.join(","))
+            } else if !c.process_name.is_empty() {
+                ("ProcessName", join(&c.process_name))
+            } else if !c.package_name.is_empty() {
+                ("PackageName", join(&c.package_name))
+            } else if !c.protocol.is_empty() {
+                ("Protocol", join(&c.protocol))
+            } else if !c.network.is_empty() {
+                ("Network", join(&c.network))
+            } else if !c.inbound.is_empty() {
+                ("InName", join(&c.inbound))
+            } else if !c.clash_mode.is_empty() {
+                ("ClashMode", join(&c.clash_mode))
+            } else {
+                ("Match", summarize_conditions(c))
+            }
+        }
+        let mut rules: Vec<Value> = self
             .options
             .route
             .rules
             .iter()
             .map(|rule| {
                 let (type_name, payload) = match rule {
-                    option::Rule::Default { conditions, .. } => {
-                        ("default", summarize_conditions(conditions))
-                    }
+                    option::Rule::Default { conditions, .. } => clash_type(conditions),
                     option::Rule::Logical { mode, rules, .. } => {
-                        ("logical", format!("{mode}({} rules)", rules.len()))
+                        let inner = rules
+                            .iter()
+                            .map(|r| match r {
+                                option::Rule::Default { conditions, .. } => {
+                                    let (t, p) = clash_type(conditions);
+                                    format!("{t},{p}")
+                                }
+                                option::Rule::Logical { .. } => "logical".to_string(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join("),(");
+                        (
+                            if mode.eq_ignore_ascii_case("or") {
+                                "OR"
+                            } else {
+                                "AND"
+                            },
+                            format!("(({inner}))"),
+                        )
                     }
                 };
                 let proxy = match rule.action() {
@@ -2004,10 +2123,176 @@ impl Engine {
                     option::RuleAction::HijackDns => "hijack-dns".into(),
                     option::RuleAction::Resolve { .. } => "resolve".into(),
                 };
-                json!({"type": type_name, "payload": payload, "proxy": proxy, "size": -1})
+                json!({
+                    "type": type_name,
+                    "payload": payload,
+                    "proxy": proxy,
+                    "size": -1,
+                    "extra": {"disabled": false, "hitCount": 0, "hitAt": ""},
+                })
             })
             .collect();
+        if let Some(final_outbound) = &self.options.route.final_outbound {
+            rules.push(json!({
+                "type": "Match",
+                "payload": "",
+                "proxy": final_outbound,
+                "size": -1,
+                "extra": {"disabled": false, "hitCount": 0, "hitAt": ""},
+            }));
+        }
         json!({"rules": rules})
+    }
+
+    /// /providers/rules: rule-sets as clash rule providers
+    /// (panels fetch this on the rules page; a 404 blanked it).
+    fn rule_providers_json(&self) -> Value {
+        let mut providers = Map::new();
+        for set in &self.options.route.rule_sets {
+            let (vehicle, behavior, format) = match &set.kind {
+                option::RuleSetKind::Remote { format, .. } => {
+                    ("HTTP", "classical", format.as_str())
+                }
+                option::RuleSetKind::Local { format, .. } => ("File", "classical", format.as_str()),
+                option::RuleSetKind::Inline { .. } => ("Compatible", "classical", "source"),
+            };
+            for tag in &set.tags {
+                let updated = self
+                    .rule_set_last_updated(tag)
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                providers.insert(
+                    tag.clone(),
+                    json!({
+                        "name": tag,
+                        "type": "Rule",
+                        "vehicleType": vehicle,
+                        "behavior": behavior,
+                        "format": format,
+                        "ruleCount": self.rule_set_rule_count(tag),
+                        "updatedAt": jiff::Timestamp::from_second(updated)
+                            .map(|t| t.to_string())
+                            .unwrap_or_default(),
+                    }),
+                );
+            }
+        }
+        json!({"providers": providers})
+    }
+
+    async fn handle_rule_provider(
+        self: &Arc<Self>,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        request: &Request,
+        rest: &str,
+    ) {
+        let name = rest.split('/').next().unwrap_or_default();
+        let exists = self
+            .options
+            .route
+            .rule_sets
+            .iter()
+            .any(|s| s.tags.iter().any(|t| t == name));
+        if !exists {
+            self.respond_error(stream, api, 404, "Resource not found")
+                .await;
+            return;
+        }
+        match request.method.as_str() {
+            "GET" => {
+                let value = self
+                    .rule_providers_json()
+                    .get("providers")
+                    .and_then(|p| p.get(name))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                self.respond_json(stream, api, 200, value).await;
+            }
+            "PUT" => match self.refresh_rule_set(name).await {
+                Ok(()) => self.respond(stream, api, 204, "text/plain", b"", "").await,
+                Err(e) => self.respond_error(stream, api, 503, &e.to_string()).await,
+            },
+            _ => {
+                self.respond_error(stream, api, 404, "Resource not found")
+                    .await;
+            }
+        }
+    }
+
+    /// GET /dns/query?name=&type= (clash dns.go shape).
+    async fn handle_dns_query(
+        self: &Arc<Self>,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        request: &Request,
+    ) {
+        let Some(name) = request.query.get("name").filter(|n| !n.is_empty()) else {
+            self.respond_error(stream, api, 400, "Body invalid").await;
+            return;
+        };
+        let qtype = match request
+            .query
+            .get("type")
+            .map(|t| t.to_ascii_uppercase())
+            .as_deref()
+        {
+            Some("AAAA") => 28,
+            Some("CNAME") => 5,
+            Some("MX") => 15,
+            Some("TXT") => 16,
+            Some("NS") => 2,
+            Some("SOA") => 6,
+            Some("SRV") => 33,
+            Some("HTTPS") => 65,
+            Some(other) => other.parse().unwrap_or(1),
+            None => 1,
+        };
+        let query = crate::dns::Message::query(0, name, qtype);
+        match self.dns_exchange(&query, "").await {
+            Ok(response) => {
+                let answers: Vec<Value> = response
+                    .answers
+                    .iter()
+                    .map(|record| {
+                        let data = match record.ip() {
+                            Some(ip) => ip.to_string(),
+                            None => record
+                                .rdata
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<String>(),
+                        };
+                        json!({
+                            "name": record.name,
+                            "type": record.rtype,
+                            "TTL": record.ttl,
+                            "data": data,
+                        })
+                    })
+                    .collect();
+                self.respond_json(
+                    stream,
+                    api,
+                    200,
+                    json!({
+                        "Status": response.flags & 0x000f,
+                        "TC": response.flags & 0x0200 != 0,
+                        "RD": response.flags & 0x0100 != 0,
+                        "RA": response.flags & 0x0080 != 0,
+                        "AD": false,
+                        "CD": false,
+                        "Question": [{"Name": name, "type": qtype}],
+                        "Answer": answers,
+                    }),
+                )
+                .await;
+            }
+            Err(e) => {
+                self.respond_error(stream, api, 503, &e.to_string()).await;
+            }
+        }
     }
 
     fn connections_json(&self) -> Value {

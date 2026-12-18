@@ -105,6 +105,20 @@ impl QuicCache {
     }
 }
 
+impl QuicCache {
+    fn evict(&self, conn: &quinn::Connection) {
+        if let Ok(mut guard) = self.established.try_lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|e| e.conn.stable_id() == conn.stable_id())
+            {
+                *guard = None;
+            }
+        }
+        conn.close(0u32.into(), b"evicted");
+    }
+}
+
 impl Default for QuicCache {
     fn default() -> Self {
         Self::new()
@@ -365,9 +379,11 @@ async fn make_endpoint(
             Arc::new(transport::quic::PacketConnSocket::new(packet, local))
         }
         None => {
-            let socket = std::net::UdpSocket::bind(local)?;
-            common::protect_std_udp(&socket)?;
-            socket.set_nonblocking(true)?;
+            // Dialer options (bind_interface / network_type /
+            // routing_mark) + protect: a bare bind+protect left
+            // hy2/tuic egress on the wrong interface whenever the
+            // node or route pinned one.
+            let socket = common::bind_udp_std(local)?;
             Arc::new(StdUdpSocket(tokio::net::UdpSocket::from_std(socket)?))
         }
     };
@@ -825,11 +841,20 @@ pub async fn hysteria2_dial(
     let conn = hysteria2_conn(engine, cache, params, &target.inbound).await?;
     // A silently dead cached connection (network switch, NAT
     // expiry) must fail the dial in bounded time, not at the
-    // 30s idle timeout.
-    let (mut send, recv) = tokio::time::timeout(Duration::from_secs(10), conn.open_bi())
-        .await
-        .map_err(|_| msg("hysteria2 open stream: timeout"))?
-        .map_err(|e| msg(format!("hysteria2 open stream: {e}")))?;
+    // 30s idle timeout, and must be evicted so the next dial
+    // reconnects instead of reusing the corpse.
+    let (mut send, recv) = match tokio::time::timeout(Duration::from_secs(10), conn.open_bi()).await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            cache.evict(&conn);
+            return Err(msg(format!("hysteria2 open stream: {e}")));
+        }
+        Err(_) => {
+            cache.evict(&conn);
+            return Err(msg("hysteria2 open stream: timeout"));
+        }
+    };
     // sing-quic hysteria2/internal/protocol/proxy.go WriteTCPRequest.
     let address = if target.host.contains(':') && !target.host.starts_with('[') {
         format!("[{}]:{}", target.host, target.port)

@@ -369,3 +369,46 @@ async fn route_resolve_match_only_enables_ip_rule() {
     assert_eq!(socks5_domain(proxy, "echo.test", echo.port()).await, 0x00);
     assert_ne!(socks5_domain(proxy, "other.test", echo.port()).await, 0x00);
 }
+
+/// Cached remote rule-set: startup must not synchronously
+/// revalidate through a dead URL (cached-but-stuck report).
+#[tokio::test]
+async fn cached_remote_rule_set_startup_does_not_block() {
+    let dir = std::env::temp_dir().join(format!("sbrs-cached-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache_path = dir.join("cached.json");
+    std::fs::write(
+        &cache_path,
+        r#"{"version":3,"rules":[{"domain_suffix":"cached.test"}]}"#,
+    )
+    .unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+    let json = format!(
+        r#"{{
+          "outbounds": [{{"type":"direct","tag":"direct"}}],
+          "route": {{
+            "rule_set": [
+              {{"type":"remote","tag":"cached-set","format":"source",
+                "url":"http://{closed_addr}/list.json",
+                "path":"{}","update_interval":"10d"}}
+            ],
+            "rules": [{{"rule_set":"cached-set","outbound":"direct"}}],
+            "final": "direct"
+          }}
+        }}"#,
+        cache_path.display()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let started = std::time::Instant::now();
+    engine.start_inbounds().await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "startup blocked on cached rule-set revalidation: {:?}",
+        started.elapsed()
+    );
+    assert!(engine.rule_set_loaded("cached-set"));
+    assert_eq!(engine.rule_set_rule_count("cached-set"), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

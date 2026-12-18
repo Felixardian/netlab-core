@@ -83,8 +83,22 @@ impl Engine {
                     }
                 }
                 RuleSetKind::Remote { .. } => {
+                    // Initial loads run concurrently: serial fetches
+                    // through a dead detour stacked one HTTP timeout
+                    // per set before inbounds even bound.
+                    let mut joins = Vec::new();
                     for tag in &set.tags {
-                        self.load_remote_rule_set_initial(tag).await?;
+                        let engine = self.clone();
+                        let tag = tag.clone();
+                        joins.push(tokio::spawn(async move {
+                            engine.load_remote_rule_set_initial(&tag).await
+                        }));
+                    }
+                    for join in joins {
+                        join.await
+                            .map_err(|e| msg(format!("initial rule-set task: {e}")))??;
+                    }
+                    for tag in &set.tags {
                         self.spawn_remote_rule_set_updater(tag.clone());
                     }
                 }
@@ -199,14 +213,41 @@ impl Engine {
                 }
             }
         }
-        match self.refresh_rule_set(tag).await {
-            Ok(()) => Ok(()),
-            Err(e) if seeded => {
-                let _ = e;
-                Ok(())
+        if seeded {
+            // Cached rules are usable immediately; a synchronous
+            // revalidation here made every restart wait on the
+            // download detour/DNS even with a fresh cache (the
+            // "cached but startup still stuck" report). Refresh
+            // in the background only when older than the update
+            // interval; the periodic updater covers the rest.
+            let interval = match &kind {
+                RuleSetKind::Remote {
+                    update_interval, ..
+                } => update_interval
+                    .filter(|d| !d.is_zero())
+                    .unwrap_or(std::time::Duration::from_secs(24 * 3600)),
+                _ => std::time::Duration::from_secs(24 * 3600),
+            };
+            let age = self
+                .rule_set_last_updated(tag)
+                .and_then(|t| t.elapsed().ok());
+            if age.is_none_or(|age| age >= interval) {
+                let engine = self.clone();
+                let tag = tag.to_string();
+                tokio::spawn(async move {
+                    if let Err(error) = engine.refresh_rule_set(&tag).await {
+                        engine.log(
+                            common::LogLevel::Warn,
+                            format!("rule-set {tag} background refresh failed: {error}"),
+                        );
+                    }
+                });
             }
-            Err(e) => Err(msg(format!("initial rule-set: {tag}: {e}"))),
+            return Ok(());
         }
+        self.refresh_rule_set(tag)
+            .await
+            .map_err(|e| msg(format!("initial rule-set: {tag}: {e}")))
     }
 
     fn spawn_remote_rule_set_updater(self: &Arc<Self>, tag: String) {

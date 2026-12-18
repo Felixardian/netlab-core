@@ -369,16 +369,37 @@ impl Engine {
                         )));
                     }
                     let mut loaded_from_cache = false;
+                    let mut cache_age: Option<Duration> = None;
                     if let Some(cache_path) = path {
                         if let Ok(content) = std::fs::read_to_string(cache_path) {
                             loaded_from_cache =
                                 self.load_cached_remote(&provider.tag, &content).is_ok();
+                            cache_age = std::fs::metadata(cache_path)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.elapsed().ok());
                         }
                     }
                     if !loaded_from_cache {
                         self.fetch_remote(&provider.tag).await.map_err(|e| {
                             msg(format!("initial outbound provider: {}: {e}", provider.tag))
                         })?;
+                    } else if normalize_update_interval(update_interval.as_deref())
+                        .is_some_and(|interval| cache_age.is_none_or(|age| age >= interval))
+                    {
+                        // Stale cache: usable now, refresh behind
+                        // startup instead of waiting for the first
+                        // interval tick.
+                        let engine = self.clone();
+                        let tag = provider.tag.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = engine.fetch_remote(&tag).await {
+                                engine.log(
+                                    common::LogLevel::Warn,
+                                    format!("provider {tag} background refresh failed: {error}"),
+                                );
+                            }
+                        });
                     }
                     if let Some(interval) = normalize_update_interval(update_interval.as_deref()) {
                         let engine = self.clone();
