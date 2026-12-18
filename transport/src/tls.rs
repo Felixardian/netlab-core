@@ -1,9 +1,16 @@
 //! Outbound TLS client (official: `common/tls/` std_client.go,
 //! utls_client.go, reality_client.go, ech.go; option/tls.go).
 //!
-//! Dispatch like official NewClient: reality -> hand-written
-//! TLS 1.3 (tls13.rs, uTLS required), utls -> hand-written TLS 1.3
-//! with fingerprint-shaped ClientHello, otherwise rustls.
+//! Dispatch like official NewClient (`select_client_path`,
+//! explicit): reality/Vision -> hand-written TLS 1.3 (tls13.rs,
+//! uTLS required for reality), utls -> hand-written TLS 1.3 with
+//! fingerprint-shaped ClientHello, otherwise rustls. Phase0
+//! spike exception: with feature `boring-utls` (default off),
+//! utls fingerprint exactly chrome/edge with no Vision/REALITY/
+//! ECH and no roots/pins/client-cert/cipher/curve overrides goes
+//! to BoringSSL via tokio-boring (boring_utls.rs); stock boring
+//! cannot do REALITY, so reality and every other fingerprint
+//! stay hand-written.
 //! ECH handshake runs through rustls with our HPKE suites
 //! (hpke.rs, DHKEM-X25519); query-only ECH (no config/config_path)
 //! fetches the ECHConfigList from a DNS HTTPS record through the
@@ -320,19 +327,21 @@ pub async fn tls_wrap(
     let resolved_tls = resolve_ech_query(tls, server).await?;
     let tls = resolved_tls.as_ref().unwrap_or(tls);
     let stream = maybe_fragment(stream, tls);
+    let path = select_client_path(tls, common::current_vision_splice().is_some());
     let handshake = async {
-        if (tls.reality.as_ref().is_some_and(|r| r.enabled)
-            || tls.utls.as_ref().is_some_and(|u| u.enabled)
-            // Vision splice needs the hand-written record layer
-            // (rustls cannot hand raw records over mid-stream).
-            || common::current_vision_splice().is_some())
-            && !tls.ech.as_ref().is_some_and(|e| e.enabled)
-        {
-            let roots = custom_roots(tls)?;
-            let client = client_cert(tls)?;
-            crate::tls13::dial_tls13(stream, tls, server, &roots, client.as_ref()).await
-        } else {
-            rustls_wrap(stream, tls, server).await
+        match path {
+            #[cfg(feature = "boring-utls")]
+            TlsClientPath::BoringUtls => crate::boring_utls::dial_boring(stream, tls, server).await,
+            #[cfg(not(feature = "boring-utls"))]
+            TlsClientPath::BoringUtls => {
+                unreachable!("select_client_path never picks boring without the feature")
+            }
+            TlsClientPath::Handwritten => {
+                let roots = custom_roots(tls)?;
+                let client = client_cert(tls)?;
+                crate::tls13::dial_tls13(stream, tls, server, &roots, client.as_ref()).await
+            }
+            TlsClientPath::Rustls => rustls_wrap(stream, tls, server).await,
         }
     };
     match timeout {
@@ -341,6 +350,72 @@ pub async fn tls_wrap(
             .map_err(|_| msg("tls: handshake timeout"))?,
         None => handshake.await,
     }
+}
+
+/// Outbound TLS client implementation selected for one dial.
+/// Selection is explicit and total: every combination lands on
+/// exactly one path, and the boring Phase0 path is reachable
+/// only under the conditions in `select_client_path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TlsClientPath {
+    /// BoringSSL via tokio-boring (feature `boring-utls`).
+    BoringUtls,
+    /// Hand-written TLS 1.3 (tls13.rs): REALITY, Vision splice,
+    /// and every uTLS fingerprint boring does not take.
+    Handwritten,
+    /// rustls: plain TLS and ECH.
+    Rustls,
+}
+
+/// Fields the boring Phase0 path does not honor; when any is
+/// set, chrome/edge stays hand-written instead of silently
+/// dropping it. (insecure/alpn/server_name/disable_sni/
+/// min/max_version 1.2-1.3/fragment are honored there.)
+fn boring_eligible(tls: &TlsOptions) -> bool {
+    tls.certificate.is_empty()
+        && tls.certificate_path.is_empty()
+        && tls.certificate_sha256.is_empty()
+        && tls.certificate_public_key_sha256.is_empty()
+        && tls.client_certificate.is_empty()
+        && tls.client_certificate_path.is_empty()
+        && tls.client_key.is_empty()
+        && tls.client_key_path.is_empty()
+        && tls.cipher_suites.is_empty()
+        && tls.curve_preferences.is_empty()
+        && matches!(tls.min_version.as_str(), "" | "1.2" | "1.3")
+        && matches!(tls.max_version.as_str(), "" | "1.2" | "1.3")
+        && tls
+            .alpn
+            .iter()
+            .all(|proto| !proto.is_empty() && proto.len() <= 255)
+}
+
+fn select_client_path(tls: &TlsOptions, vision_splice: bool) -> TlsClientPath {
+    // ECH runs through rustls (fingerprint shape lost, existing
+    // deviation), ahead of every other consideration.
+    if tls.ech.as_ref().is_some_and(|e| e.enabled) {
+        return TlsClientPath::Rustls;
+    }
+    // REALITY and the Vision splice need the hand-written record
+    // layer; stock boring can do neither (boring_utls.rs).
+    if tls.reality.as_ref().is_some_and(|r| r.enabled) || vision_splice {
+        return TlsClientPath::Handwritten;
+    }
+    if tls.utls.as_ref().is_some_and(|u| u.enabled) {
+        let fingerprint = tls
+            .utls
+            .as_ref()
+            .map(|u| u.fingerprint.as_str())
+            .unwrap_or_default();
+        if cfg!(feature = "boring-utls")
+            && matches!(fingerprint, "chrome" | "edge")
+            && boring_eligible(tls)
+        {
+            return TlsClientPath::BoringUtls;
+        }
+        return TlsClientPath::Handwritten;
+    }
+    TlsClientPath::Rustls
 }
 
 fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
@@ -1283,4 +1358,72 @@ fn extract_spki(cert: &[u8]) -> Option<&[u8]> {
     }
     let (_, _, end) = read_tlv(cert, offset)?;
     cert.get(offset..end)
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    fn utls(fingerprint: &str) -> TlsOptions {
+        TlsOptions {
+            utls: Some(option::UtlsOptions {
+                enabled: true,
+                fingerprint: fingerprint.into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn select_client_path_is_explicit() {
+        use TlsClientPath::*;
+        // Plain TLS and ECH: rustls.
+        assert_eq!(select_client_path(&TlsOptions::default(), false), Rustls);
+        let mut tls = utls("chrome");
+        tls.ech = Some(option::EchOptions {
+            enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(select_client_path(&tls, false), Rustls);
+        // Vision splice: hand-written even for chrome, and even
+        // without uTLS.
+        assert_eq!(select_client_path(&utls("chrome"), true), Handwritten);
+        assert_eq!(
+            select_client_path(&TlsOptions::default(), true),
+            Handwritten
+        );
+        // REALITY: hand-written (stock boring cannot do it).
+        let mut tls = utls("chrome");
+        tls.reality = Some(option::RealityOptions {
+            enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(select_client_path(&tls, false), Handwritten);
+        // Other fingerprints and the empty default: hand-written.
+        for fingerprint in ["firefox", "safari", "chrome_pq", "random", ""] {
+            assert_eq!(
+                select_client_path(&utls(fingerprint), false),
+                Handwritten,
+                "{fingerprint}"
+            );
+        }
+        // Fields boring Phase0 does not honor keep chrome
+        // hand-written rather than being dropped.
+        let mut tls = utls("chrome");
+        tls.certificate_sha256 = vec!["pin".into()];
+        assert_eq!(select_client_path(&tls, false), Handwritten);
+        let mut tls = utls("edge");
+        tls.cipher_suites = vec!["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into()];
+        assert_eq!(select_client_path(&tls, false), Handwritten);
+        // chrome/edge without Vision: boring iff the feature is
+        // compiled in, hand-written otherwise (default build is
+        // byte-for-byte the previous behavior).
+        let expected = if cfg!(feature = "boring-utls") {
+            BoringUtls
+        } else {
+            Handwritten
+        };
+        assert_eq!(select_client_path(&utls("chrome"), false), expected);
+        assert_eq!(select_client_path(&utls("edge"), false), expected);
+    }
 }

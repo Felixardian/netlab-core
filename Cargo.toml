@@ -60,3 +60,11 @@ x509-parser = "0.16"
 arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "static-sqlite"] }
 tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio", "rustls"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always", "tz-fat"] }
+# Phase0 spike (transport feature `boring-utls`, default off):
+# BoringSSL-backed Chrome/Edge uTLS shape. Pinned exactly; stock
+# boring cannot do REALITY (see transport/src/boring_utls.rs).
+boring = "=5.6.1"
+tokio-boring = "=5.6.1"
+# Direct pin only: boring 5.6.1 accepts boring-sys <6, which
+# would drift the bundled BoringSSL past the pinned release.
+boring-sys = "=5.6.1"
