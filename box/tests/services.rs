@@ -461,7 +461,7 @@ async fn unimplemented_services_listed_at_startup() {
       ],
       "certificate_providers": [{"type": "acme", "tag": "acme", "domain": ["example.com"]}],
       "http_clients": [{"tag": "hc"}],
-      "network_namespaces": [{"tag": "ns", "path": "/run/netns/ns"}],
+      "network_namespaces": [{"tag": "ns", "path": "/proc/self/ns/net"}],
       "experimental": {
         "v2ray_api": {"listen": "127.0.0.1:8080"},
         "debug": {"listen": "127.0.0.1:6060"},
@@ -483,7 +483,9 @@ async fn unimplemented_services_listed_at_startup() {
         "certificate_provider acme[acme]",
         // http_clients[hc] is implemented for downloads now;
         // an unused client does not block startup.
-        "network_namespace default[ns]",
+        // network_namespaces default[ns] is implemented now
+        // (common/netns manager; /proc/self/ns/net stat-checks
+        // at Initialize and does not block startup).
         // experimental.v2ray_api StatsService is implemented now.
         "experimental.debug",
         "experimental.observability",

@@ -115,7 +115,7 @@ async fn inline_local_remote_rule_sets_route() {
             "rule_set": [
               {{"type":"inline","tag":"inline-set","rules":[{{"domain_suffix":"inline.test"}}]}},
               {{"type":"local","tag":"local-set","path":"{}"}},
-              {{"type":"remote","tag":"remote-set","url":"http://{http_addr}/geo.srs","update_interval":"1h"}}
+              {{"type":"remote","tag":"remote-set","url":"http://{http_addr}/geo.srs","update_interval":"1h","download_detour":"direct"}}
             ],
             "rules": [
               {{"rule_set":["inline-set","local-set","remote-set"],"outbound":"direct"}}

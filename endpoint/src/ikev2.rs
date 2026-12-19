@@ -1558,7 +1558,7 @@ pub async fn start_server(
         ))
     })?;
     let socket = Arc::new(
-        common::bind_udp_listener(bind, &common::DialerOptions::default())
+        common::bind_udp_listener(bind, &options.listen.dialer)
             .await
             .map_err(|e| msg(format!("ikev2-server bind: {e}")))?,
     );

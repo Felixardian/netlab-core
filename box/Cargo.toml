@@ -27,6 +27,9 @@ endpoint = { path = "../endpoint", package = "sing-box-endpoint" }
 engine = { path = "../engine", package = "sing-box-engine" }
 tokio = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 boringtun = { workspace = true }
 russh = { workspace = true }

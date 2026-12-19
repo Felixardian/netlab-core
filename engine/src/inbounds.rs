@@ -107,15 +107,18 @@ impl Engine {
                 let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
                     .parse()
                     .map_err(|_| msg("hysteria inbound: bad listen address"))?;
-                let endpoint = quic_server::quic_endpoint(
-                    bind,
-                    tls,
-                    &["hysteria"],
-                    quic,
-                    None,
-                    (!obfs.is_empty()).then_some(obfs.as_str()),
-                    "",
-                    None,
+                let endpoint = common::with_dialer_options(
+                    listen.dialer.clone(),
+                    quic_server::quic_endpoint(
+                        bind,
+                        tls,
+                        &["hysteria"],
+                        quic,
+                        None,
+                        (!obfs.is_empty()).then_some(obfs.as_str()),
+                        "",
+                        None,
+                    ),
                 )
                 .await?;
                 let addr = endpoint.local_addr().ok();
@@ -176,7 +179,13 @@ impl Engine {
                     // loop deregisters only on process exit
                     // (deviation; session expires by TTL).
                     Some(realm) => {
-                        let socket = Arc::new(common::bind_udp(bind).await?);
+                        let socket = Arc::new(
+                            common::with_dialer_options(
+                                listen.dialer.clone(),
+                                common::bind_udp(bind),
+                            )
+                            .await?,
+                        );
                         let demux = transport::realm::RealmDemux::new(64);
                         let demuxed: Arc<dyn quinn::AsyncUdpSocket> =
                             Arc::new(transport::realm::RealmSocket {
@@ -205,15 +214,18 @@ impl Engine {
                         endpoint
                     }
                     None => {
-                        quic_server::quic_endpoint(
-                            bind,
-                            tls,
-                            &["h3"],
-                            quic,
-                            obfs,
-                            None,
-                            congestion,
-                            gecko,
+                        common::with_dialer_options(
+                            listen.dialer.clone(),
+                            quic_server::quic_endpoint(
+                                bind,
+                                tls,
+                                &["h3"],
+                                quic,
+                                obfs,
+                                None,
+                                congestion,
+                                gecko,
+                            ),
                         )
                         .await?
                     }
@@ -245,15 +257,18 @@ impl Engine {
                 let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
                     .parse()
                     .map_err(|_| msg("tuic inbound: bad listen address"))?;
-                let endpoint = quic_server::quic_endpoint(
-                    bind,
-                    tls,
-                    &["h3"],
-                    quic,
-                    None,
-                    None,
-                    congestion_control,
-                    None,
+                let endpoint = common::with_dialer_options(
+                    listen.dialer.clone(),
+                    quic_server::quic_endpoint(
+                        bind,
+                        tls,
+                        &["h3"],
+                        quic,
+                        None,
+                        None,
+                        congestion_control,
+                        None,
+                    ),
                 )
                 .await?;
                 let addr = endpoint.local_addr().ok();
@@ -285,15 +300,18 @@ impl Engine {
                         format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
                             .parse()
                             .map_err(|_| msg("naive inbound: bad listen address"))?;
-                    let endpoint = quic_server::quic_endpoint(
-                        bind,
-                        tls,
-                        &["h3"],
-                        &option::QuicOptions::default(),
-                        None,
-                        None,
-                        quic_congestion_control,
-                        None,
+                    let endpoint = common::with_dialer_options(
+                        listen.dialer.clone(),
+                        quic_server::quic_endpoint(
+                            bind,
+                            tls,
+                            &["h3"],
+                            &option::QuicOptions::default(),
+                            None,
+                            None,
+                            quic_congestion_control,
+                            None,
+                        ),
                     )
                     .await?;
                     addr = endpoint.local_addr().ok();
@@ -322,15 +340,18 @@ impl Engine {
                 let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
                     .parse()
                     .map_err(|_| msg("http inbound: bad listen address"))?;
-                let endpoint = quic_server::quic_endpoint(
-                    bind,
-                    tls,
-                    &["h3"],
-                    &option::QuicOptions::default(),
-                    None,
-                    None,
-                    "",
-                    None,
+                let endpoint = common::with_dialer_options(
+                    listen.dialer.clone(),
+                    quic_server::quic_endpoint(
+                        bind,
+                        tls,
+                        &["h3"],
+                        &option::QuicOptions::default(),
+                        None,
+                        None,
+                        "",
+                        None,
+                    ),
                 )
                 .await?;
                 let mut addr = endpoint.local_addr().ok();
@@ -471,15 +492,18 @@ impl Engine {
                     idle_timeout: Some("300s".to_string()),
                     ..Default::default()
                 };
-                let endpoint = quic_server::quic_endpoint(
-                    bind,
-                    tls,
-                    &["h3"],
-                    &quic,
-                    None,
-                    None,
-                    &congestion,
-                    None,
+                let endpoint = common::with_dialer_options(
+                    listen.dialer.clone(),
+                    quic_server::quic_endpoint(
+                        bind,
+                        tls,
+                        &["h3"],
+                        &quic,
+                        None,
+                        None,
+                        &congestion,
+                        None,
+                    ),
                 )
                 .await?;
                 let addr = endpoint.local_addr().ok();
@@ -561,15 +585,18 @@ impl Engine {
                 let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
                     .parse()
                     .map_err(|_| msg("quic transport inbound: bad listen address"))?;
-                let endpoint = quic_server::quic_endpoint(
-                    bind,
-                    tls,
-                    &["h3"],
-                    &option::QuicOptions::default(),
-                    None,
-                    None,
-                    "",
-                    None,
+                let endpoint = common::with_dialer_options(
+                    listen.dialer.clone(),
+                    quic_server::quic_endpoint(
+                        bind,
+                        tls,
+                        &["h3"],
+                        &option::QuicOptions::default(),
+                        None,
+                        None,
+                        "",
+                        None,
+                    ),
                 )
                 .await?;
                 let addr = endpoint.local_addr().ok();
@@ -632,11 +659,12 @@ impl Engine {
         let bind: SocketAddr = format!("{host}:{port}")
             .parse()
             .map_err(|_| msg("tproxy inbound: bad listen address"))?;
-        let socket = Arc::new(common::bind_tproxy_udp(bind)?);
+        let socket = Arc::new(common::bind_tproxy_udp(bind, &listen.dialer)?);
         let addr = socket.local_addr()?;
         let engine = self.clone();
         let tag = inbound.tag.clone();
         let udp_timeout = listen.udp_timeout_duration();
+        let listen_dialer = listen.dialer.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             loop {
@@ -653,13 +681,14 @@ impl Engine {
                 let payload = buf[..n].to_vec();
                 let engine = engine.clone();
                 let tag = tag.clone();
+                let listen_dialer = listen_dialer.clone();
                 tokio::spawn(async move {
                     let (reply_tx, mut reply_rx) =
                         tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(64);
                     // Write-back from the original destination.
                     let engine_log = engine.clone();
                     tokio::spawn(async move {
-                        let writeback = common::bind_tproxy_writeback(original);
+                        let writeback = common::bind_tproxy_writeback(original, &listen_dialer);
                         while let Some((_src, data)) = reply_rx.recv().await {
                             match &writeback {
                                 Ok(socket) => {
@@ -700,7 +729,7 @@ impl Engine {
         let (host, port) = listen.tcp_bind();
         let bind = SocketAddr::new(host.parse().unwrap(), port);
         let listener = if matches!(inbound.kind, InboundKind::TProxy { .. }) {
-            common::bind_tproxy_tcp(bind)?
+            common::bind_tproxy_tcp(bind, &listen.dialer)?
         } else {
             common::bind_tcp_listener(bind, &listen.dialer).await?
         };

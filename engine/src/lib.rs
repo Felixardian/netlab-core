@@ -27,6 +27,7 @@ pub mod http_client;
 pub mod inbounds;
 #[cfg(target_os = "linux")]
 pub mod linux_tun;
+pub mod netns;
 pub mod processing;
 pub mod provider;
 pub mod route;
@@ -105,6 +106,13 @@ pub struct Engine {
     pub(crate) wg_clients: tokio::sync::Mutex<HashMap<String, Arc<dyn adapter::Endpoint>>>,
     pub(crate) logger: Arc<common::Logger>,
     pub(crate) logger_error: Mutex<Option<String>>,
+    /// common/netns manager state: construction error
+    /// (box.New), holder command (`sing-box run` only),
+    /// created unshare holders, Initialize-stage latch.
+    pub(crate) netns_error: Mutex<Option<String>>,
+    pub(crate) netns_holder_args: Mutex<Vec<String>>,
+    pub(crate) netns_holders: Mutex<Vec<netns::NetnsHolder>>,
+    pub(crate) netns_started: Mutex<bool>,
     pub(crate) clash_mode: Mutex<String>,
     pub(crate) mode_list: Vec<String>,
     pub(crate) cache_file: Mutex<Option<Arc<services::CacheFile>>>,
@@ -354,6 +362,9 @@ impl Engine {
         // route/DNS rule clash_mode conditions.
         let (clash_mode, mode_list) = Self::initial_clash_mode(&options);
         let processing = processing::Processing::new(&options);
+        // box.New: netns manager construction validates declared
+        // namespaces and publishes the ResolvePath table.
+        let netns_error = netns::construct_network_namespaces(&options);
         let engine = Arc::new(Self {
             weak: Mutex::new(std::sync::Weak::new()),
             geo_db: Mutex::new(geo::GeoDb::load(
@@ -399,6 +410,10 @@ impl Engine {
             wg_clients: tokio::sync::Mutex::new(HashMap::new()),
             logger,
             logger_error: Mutex::new(logger_error),
+            netns_error: Mutex::new(netns_error),
+            netns_holder_args: Mutex::new(Vec::new()),
+            netns_holders: Mutex::new(Vec::new()),
+            netns_started: Mutex::new(false),
             clash_mode: Mutex::new(clash_mode),
             mode_list,
             cache_file: Mutex::new(None),
@@ -822,9 +837,9 @@ impl Engine {
             } else {
                 common::DialerOptions::default()
             };
-        if dialer.netns_path.is_none() && dialer.netns_pid_file.is_none() {
-            let _ = option::resolve_dialer_netns(&mut dialer, &self.options.network_namespaces);
-        }
+        // `netns` references resolve at socket creation through
+        // the manager's ResolvePath table (common::resolve_netns);
+        // nothing to pre-resolve here.
         let route = &self.options.route;
         if dialer.network_strategy.is_none() {
             dialer.network_strategy = route.default_network_strategy.clone();
@@ -4149,8 +4164,14 @@ impl Engine {
         let ctx: Arc<dyn DialContext> = self.clone();
         let node: Arc<dyn adapter::Endpoint> = match &endpoint.kind {
             option::EndpointKind::WireGuard(options) => {
-                endpoint::wireguard::start_endpoint(ctx, tag.to_string(), (**options).clone())
-                    .await?
+                // The transport UDP socket is created through the
+                // endpoint dialer options (netns/bind/mark),
+                // protocol/wireguard/endpoint.go ListenPacket.
+                common::with_dialer_options(
+                    endpoint.dialer.clone(),
+                    endpoint::wireguard::start_endpoint(ctx, tag.to_string(), (**options).clone()),
+                )
+                .await?
             }
             option::EndpointKind::MasqueClient(options) => {
                 endpoint::masque::start_client(ctx, tag.to_string(), (**options).clone()).await?

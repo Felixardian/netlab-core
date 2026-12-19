@@ -853,7 +853,9 @@ pub struct NetworkNamespace {
     /// "default" (empty in JSON) or "unshare".
     pub ns_type: String,
     pub tag: String,
+    /// default: system namespace name or absolute path.
     pub path: Option<String>,
+    /// unshare: optional file the holder pid is written to.
     pub pid_file: Option<String>,
 }
 
@@ -868,16 +870,57 @@ pub(crate) fn parse_network_namespace(v: &Value) -> Result<NetworkNamespace, Con
     let mut allowed: Vec<&str> = vec!["type", "tag"];
     allowed.extend_from_slice(deep);
     check_keys(obj, &allowed, "network_namespaces[]")?;
-    let tag = get_str(obj, "tag").unwrap_or_default();
-    if tag.is_empty() {
-        return Err(invalid("network_namespaces[]: missing tag"));
-    }
+    // Tag/path presence is NOT a decode error upstream: it is
+    // validated by the manager constructor at box.New
+    // (common/netns NewManager), see validate_network_namespaces.
     Ok(NetworkNamespace {
         ns_type: ns_type.to_string(),
-        tag,
-        path: get_str(obj, "path"),
-        pid_file: get_str(obj, "pid_file"),
+        tag: get_str(obj, "tag").unwrap_or_default(),
+        path: get_str(obj, "path").filter(|v| !v.is_empty()),
+        pid_file: get_str(obj, "pid_file").filter(|v| !v.is_empty()),
     })
+}
+
+/// `common/netns` NewManager construction validation (box.New,
+/// before Start): on non-Linux any declared namespace fails
+/// immediately (manager_stub.go; Android included — the Linux
+/// manager is GOOS=linux only); on Linux, in declaration order,
+/// missing tag, duplicated tag, and a default namespace
+/// without path fail with the upstream texts.
+pub fn validate_network_namespaces(namespaces: &[NetworkNamespace]) -> Result<(), String> {
+    validate_network_namespaces_on(namespaces, cfg!(target_os = "linux"))
+}
+
+pub(crate) fn validate_network_namespaces_on(
+    namespaces: &[NetworkNamespace],
+    linux: bool,
+) -> Result<(), String> {
+    if !linux {
+        if namespaces.is_empty() {
+            return Ok(());
+        }
+        return Err("network namespaces are only supported on Linux".to_string());
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for namespace in namespaces {
+        if namespace.tag.is_empty() {
+            return Err("network namespace: missing tag".to_string());
+        }
+        if seen.contains(&namespace.tag.as_str()) {
+            return Err(format!(
+                "network namespace: duplicated tag: {}",
+                namespace.tag
+            ));
+        }
+        seen.push(&namespace.tag);
+        if namespace.ns_type == "default" && namespace.path.is_none() {
+            return Err(format!(
+                "network namespace[{}]: missing path",
+                namespace.tag
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// ListenOptions fields (`option/inbound.go`).
@@ -1642,4 +1685,58 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
         out.modules = crate::processing::parse_modules(v)?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod netns_tests {
+    use super::*;
+
+    fn namespace(ns_type: &str, tag: &str, path: Option<&str>) -> NetworkNamespace {
+        NetworkNamespace {
+            ns_type: ns_type.to_string(),
+            tag: tag.to_string(),
+            path: path.map(str::to_string),
+            pid_file: None,
+        }
+    }
+
+    #[test]
+    fn manager_construction_validation() {
+        // common/netns NewManager texts and order.
+        assert_eq!(
+            validate_network_namespaces_on(&[namespace("default", "", Some("/x"))], true)
+                .unwrap_err(),
+            "network namespace: missing tag"
+        );
+        assert_eq!(
+            validate_network_namespaces_on(
+                &[
+                    namespace("unshare", "a", None),
+                    namespace("default", "a", Some("/x")),
+                ],
+                true
+            )
+            .unwrap_err(),
+            "network namespace: duplicated tag: a"
+        );
+        assert_eq!(
+            validate_network_namespaces_on(&[namespace("default", "a", None)], true).unwrap_err(),
+            "network namespace[a]: missing path"
+        );
+        assert!(validate_network_namespaces_on(
+            &[
+                namespace("default", "a", Some("system-name")),
+                namespace("unshare", "b", None),
+            ],
+            true
+        )
+        .is_ok());
+        // manager_stub.go: any declaration fails off Linux
+        // (Android included), empty is fine.
+        assert_eq!(
+            validate_network_namespaces_on(&[namespace("unshare", "a", None)], false).unwrap_err(),
+            "network namespaces are only supported on Linux"
+        );
+        assert!(validate_network_namespaces_on(&[], false).is_ok());
+    }
 }

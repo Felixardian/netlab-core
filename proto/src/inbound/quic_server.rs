@@ -104,10 +104,11 @@ pub async fn quic_endpoint(
             key: password.as_bytes().to_vec(),
         }),
         (None, None) => {
-            let socket = common::bind_udp_exact_std(bind)?;
-            Arc::new(crate::outbound::quic::StdUdpSocket(
-                tokio::net::UdpSocket::from_std(socket)?,
-            ))
+            // Listener socket: honor the listen options the
+            // caller scoped (netns/bind_interface/mark), like
+            // common/listener ListenPacket; no egress protect.
+            let socket = common::bind_udp_listener(bind, &common::current_dialer_options()).await?;
+            Arc::new(crate::outbound::quic::StdUdpSocket(socket))
         }
     };
     quic_endpoint_with_socket(socket, server_config)

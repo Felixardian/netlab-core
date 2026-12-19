@@ -918,7 +918,7 @@ pub async fn start_server(
                 quinn::EndpointConfig::default(),
                 Some(server_config),
                 Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
-                    common::bind_udp_listener(bind, &common::DialerOptions::default()).await?,
+                    common::bind_udp_listener(bind, &options.listen.dialer).await?,
                 ))),
                 quinn::default_runtime().ok_or_else(|| msg("masque-server: no runtime"))?,
             )
@@ -935,7 +935,7 @@ pub async fn start_server(
             ))
         })?;
         Some(
-            common::bind_tcp_listener(tcp_bind, &common::DialerOptions::default())
+            common::bind_tcp_listener(tcp_bind, &options.listen.dialer)
                 .await
                 .map_err(|e| msg(format!("masque-server tcp listen: {e}")))?,
         )

@@ -737,60 +737,12 @@ pub fn parse(input: &str) -> Result<Options, ConfigError> {
             }
         }
     }
-    {
-        let namespaces = options.network_namespaces.clone();
-        let mut resolve = |dialer: &mut common::DialerOptions| {
-            if let Err(e) = resolve_dialer_netns(dialer, &namespaces) {
-                problems.push(e.to_string());
-            }
-        };
-        for outbound in &mut options.outbounds {
-            resolve(&mut outbound.dialer);
-        }
-        for endpoint in &mut options.endpoints {
-            resolve(&mut endpoint.dialer);
-        }
-        for client in &mut options.http_clients {
-            resolve(&mut client.dialer);
-        }
-        resolve(&mut options.ntp.dialer);
-        for server in &mut options.dns.servers {
-            let remote = match &mut server.kind {
-                DnsServerKind::Udp(r)
-                | DnsServerKind::Tcp(r)
-                | DnsServerKind::Tls(r)
-                | DnsServerKind::Quic(r)
-                | DnsServerKind::Https { remote: r, .. }
-                | DnsServerKind::H3 { remote: r, .. } => Some(r),
-                _ => None,
-            };
-            if let Some(remote) = remote {
-                resolve(&mut remote.dialer);
-            }
-        }
-        for provider in &mut options.providers {
-            match &mut provider.kind {
-                ProviderKind::Remote {
-                    http_client,
-                    overrides,
-                    ..
-                } => {
-                    resolve(&mut overrides.dialer_options);
-                    if let Some(HttpClientRef::Inline(client)) = http_client {
-                        resolve(&mut client.dialer);
-                    }
-                }
-                ProviderKind::Local { overrides, .. } => {
-                    resolve(&mut overrides.dialer_options);
-                }
-                ProviderKind::Inline { outbounds, .. } => {
-                    for outbound in outbounds {
-                        resolve(&mut outbound.dialer);
-                    }
-                }
-            }
-        }
-    }
+    // Dialer/listen `netns` references are not resolved (or
+    // checked against network_namespaces[]) at decode time:
+    // upstream ResolvePath passes undeclared names/paths through
+    // to the system namespace, and a declared unshare namespace
+    // has no path until the manager creates it at Start
+    // (common/netns manager_linux.go).
     validate(&options, &mut problems);
     if problems.is_empty() {
         Ok(options)
@@ -1163,7 +1115,7 @@ pub fn parse_dialer_options(
         };
     }
     out.reuse_addr = get_bool(obj, "reuse_addr");
-    out.netns_tag = get_str(obj, "netns").filter(|v| !v.is_empty());
+    out.netns = get_str(obj, "netns").filter(|v| !v.is_empty());
     for (key, slot) in [
         ("connect_timeout", &mut out.connect_timeout),
         ("tcp_keep_alive", &mut out.tcp_keep_alive),
@@ -1233,23 +1185,6 @@ pub(crate) fn parse_fwmark(text: &str) -> Option<u32> {
     } else {
         text.parse().ok()
     }
-}
-
-/// Resolve a dialer netns tag against network_namespaces[]
-/// (option/netns.go): default -> path, unshare -> pid_file.
-pub fn resolve_dialer_netns(
-    dialer: &mut common::DialerOptions,
-    namespaces: &[NetworkNamespace],
-) -> Result<(), ConfigError> {
-    if let Some(tag) = dialer.netns_tag.clone() {
-        let namespace = namespaces
-            .iter()
-            .find(|n| n.tag == tag)
-            .ok_or_else(|| invalid(format!("network namespace not found: {tag}")))?;
-        dialer.netns_path = namespace.path.clone();
-        dialer.netns_pid_file = namespace.pid_file.clone();
-    }
-    Ok(())
 }
 
 pub(crate) fn server_of(

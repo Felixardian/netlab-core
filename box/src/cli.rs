@@ -17,9 +17,11 @@
 //! (exit 0), SIGHUP reloads (check first; a failed check keeps
 //! the old instance running). Each generation runs on its own
 //! tokio runtime; shutdown drops it with a timeout so listeners
-//! release their ports before a reload rebinds. Deviations:
-//! no user-namespace re-exec (cmd_run_userns), no sudo file
-//! ownership handling, close monitor is a plain timeout.
+//! release their ports before a reload rebinds. Unshare network
+//! namespaces re-exec through a user namespace when unprivileged
+//! (cmd_run_userns_linux.go) and spawn the hidden `netns-holder`
+//! command as holder (cmd_netns_holder.go). Deviations: no sudo
+//! file ownership handling, close monitor is a plain timeout.
 //!
 //! Subcommand coverage vs official: run/check/format/merge/
 //! version, generate {uuid,rand,wg-keypair,reality-keypair,
@@ -50,6 +52,10 @@ struct Global {
     configs: Vec<String>,
     directories: Vec<String>,
     working_dir: String,
+    /// cwd at process start (cmd_run_userns initialDir): the
+    /// user-namespace child re-runs with the same args from
+    /// here, so a relative -D resolves once, not twice.
+    initial_dir: PathBuf,
 }
 
 struct Entry {
@@ -182,13 +188,29 @@ fn merged_value(entries: &[Entry]) -> Result<Value, String> {
 }
 
 fn read_merged_options(global: &Global) -> Result<option::Options, String> {
+    Ok(read_merged_options_with_stdin(global)?.0)
+}
+
+/// Also returns the stdin config content, if any, so the
+/// user-namespace re-exec can feed it to the child
+/// (cmd_run_userns_linux.go optionsList stdin entry).
+fn read_merged_options_with_stdin(
+    global: &Global,
+) -> Result<(option::Options, Option<String>), String> {
     let entries = read_entries(global)?;
+    let stdin = entries
+        .iter()
+        .find(|entry| entry.path == "stdin")
+        .map(|entry| entry.content.clone());
     if entries.len() == 1 {
-        return option::parse(&entries[0].content)
-            .map_err(|e| format!("decode config at {}: {e}", entries[0].path));
+        let options = option::parse(&entries[0].content)
+            .map_err(|e| format!("decode config at {}: {e}", entries[0].path))?;
+        return Ok((options, stdin));
     }
     let merged = merged_value(&entries)?;
-    option::parse(&merged.to_string()).map_err(|e| format!("unmarshal merged config: {e}"))
+    let options =
+        option::parse(&merged.to_string()).map_err(|e| format!("unmarshal merged config: {e}"))?;
+    Ok((options, stdin))
 }
 
 fn pretty(value: &Value) -> String {
@@ -201,9 +223,13 @@ fn cmd_check(global: &Global) -> ExitCode {
     match read_merged_options(global) {
         Ok(options) => {
             // Official check constructs box.New then closes it:
-            // construction-time validation beyond parsing.
-            let _engine = engine::Engine::new(options);
-            ExitCode::SUCCESS
+            // construction-time validation beyond parsing
+            // (e.g. the netns manager, common/netns NewManager).
+            let engine = engine::Engine::new(options);
+            match engine.construction_error() {
+                Some(error) => fatal(&error),
+                None => ExitCode::SUCCESS,
+            }
         }
         Err(e) => fatal(&e),
     }
@@ -283,6 +309,12 @@ fn run_generation(options: option::Options) -> Result<RunSignal, String> {
         .map_err(|e| e.to_string())?;
     let result = runtime.block_on(async move {
         let engine = engine::Engine::new(options);
+        // cmd_run.go create(): only `sing-box run` supplies the
+        // unshare holder command.
+        engine.set_netns_holder_args(vec![
+            "/proc/self/exe".to_string(),
+            "netns-holder".to_string(),
+        ]);
         // Desktop Linux: built-in TUN platform (/dev/net/tun +
         // iproute2 auto_route); other platforms need a host
         // open_tun callback and error explicitly without one.
@@ -332,10 +364,27 @@ async fn wait_signal(engine: &std::sync::Arc<engine::Engine>) -> RunSignal {
 }
 
 fn cmd_run(global: &Global) -> ExitCode {
+    // cmd_run.go run(): read once, enter a user namespace first
+    // when an unshare namespace needs one, then the generation
+    // loop (reload re-reads; the child already has CAP_SYS_ADMIN
+    // in its user namespace, so it never re-execs again).
+    let (options, stdin_content) = match read_merged_options_with_stdin(global) {
+        Ok(pair) => pair,
+        Err(e) => return fatal(&e),
+    };
+    if let Err(e) =
+        run_in_user_namespace_if_needed(&options, stdin_content.as_deref(), &global.initial_dir)
+    {
+        return fatal(&e);
+    }
+    let mut first_options = Some(options);
     loop {
-        let options = match read_merged_options(global) {
-            Ok(o) => o,
-            Err(e) => return fatal(&e),
+        let options = match first_options.take() {
+            Some(options) => options,
+            None => match read_merged_options(global) {
+                Ok(o) => o,
+                Err(e) => return fatal(&e),
+            },
         };
         match run_generation(options) {
             Ok(RunSignal::Close) => return ExitCode::SUCCESS,
@@ -354,6 +403,232 @@ fn cmd_run(global: &Global) -> ExitCode {
             Err(e) => return fatal(&e),
         }
     }
+}
+
+/// Hidden `netns-holder` command (cmd_netns_holder.go +
+/// common/netns Hold): ignore termination signals and hold the
+/// created network namespace open until stdin closes.
+fn cmd_netns_holder() -> ExitCode {
+    #[cfg(unix)]
+    // SAFETY: installing SIG_IGN dispositions.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+    let mut buffer = [0u8; 1];
+    loop {
+        match std::io::stdin().read(&mut buffer) {
+            Ok(0) | Err(_) => return ExitCode::SUCCESS,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// cmd_run_userns_linux.go runInUserNamespaceIfNeeded: an
+/// unshare namespace needs CAP_SYS_ADMIN; without it (and with
+/// no other capabilities, which a user namespace would drop),
+/// re-exec this process in a rootless user namespace with the
+/// ambient capabilities the holder setup needs, forward
+/// signals, and exit with the child's status. Returns Ok only
+/// when no re-exec is needed.
+#[cfg(target_os = "linux")]
+fn run_in_user_namespace_if_needed(
+    options: &option::Options,
+    stdin_content: Option<&str>,
+    initial_dir: &Path,
+) -> Result<(), String> {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    if !options
+        .network_namespaces
+        .iter()
+        .any(|namespace| namespace.ns_type == "unshare")
+    {
+        return Ok(());
+    }
+    // capget (linux/capability.h): version 3, two data words.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const CAP_NET_BIND_SERVICE: u32 = 10;
+    const CAP_NET_ADMIN: u32 = 12;
+    const CAP_NET_RAW: u32 = 13;
+    const CAP_SYS_ADMIN: u32 = 21;
+    let mut header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapData::default(); 2];
+    // SAFETY: header/data are live capability structs.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_capget,
+            &mut header as *mut CapHeader,
+            data.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "get capabilities: {}",
+            common::format_os_error(&std::io::Error::last_os_error())
+        ));
+    }
+    if data[0].effective & (1 << CAP_SYS_ADMIN) != 0 {
+        return Ok(());
+    }
+    if data[0].effective != 0 || data[1].effective != 0 {
+        return Err(
+            "unshare network namespace requires CAP_SYS_ADMIN when running with other capabilities, as the rootless user namespace drops them"
+                .to_string(),
+        );
+    }
+    // SAFETY: geteuid/getegid have no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let setgroups_path = std::ffi::CString::new("/proc/self/setgroups").unwrap();
+    let setgroups_value = std::ffi::CString::new("deny").unwrap();
+    let uid_map_path = std::ffi::CString::new("/proc/self/uid_map").unwrap();
+    let uid_map_value = std::ffi::CString::new(format!("{euid} {euid} 1")).unwrap();
+    let gid_map_path = std::ffi::CString::new("/proc/self/gid_map").unwrap();
+    let gid_map_value = std::ffi::CString::new(format!("{egid} {egid} 1")).unwrap();
+    let ambient = [
+        CAP_SYS_ADMIN,
+        CAP_NET_ADMIN,
+        CAP_NET_RAW,
+        CAP_NET_BIND_SERVICE,
+    ];
+    let ambient_mask: u32 = ambient.iter().fold(0, |mask, cap| mask | (1 << cap));
+    let mut command = std::process::Command::new("/proc/self/exe");
+    command
+        .args(std::env::args_os().skip(1))
+        .current_dir(initial_dir)
+        .stdin(if stdin_content.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::inherit()
+        })
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    if let Some(argv0) = std::env::args_os().next() {
+        command.arg0(argv0);
+    }
+    // SAFETY: between fork and exec only plain syscalls on
+    // pre-built C strings: create the user namespace, map the
+    // current uid/gid onto themselves, raise the ambient
+    // capabilities, own process group, die with the parent.
+    unsafe {
+        command.pre_exec(move || {
+            let write_file = |path: &std::ffi::CStr, value: &std::ffi::CStr| {
+                let fd = libc::open(path.as_ptr(), libc::O_WRONLY);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let bytes = value.to_bytes();
+                let written = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
+                let error = std::io::Error::last_os_error();
+                libc::close(fd);
+                if written < 0 {
+                    return Err(error);
+                }
+                Ok(())
+            };
+            if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            write_file(&setgroups_path, &setgroups_value)?;
+            write_file(&uid_map_path, &uid_map_value)?;
+            write_file(&gid_map_path, &gid_map_value)?;
+            let mut header = CapHeader {
+                version: LINUX_CAPABILITY_VERSION_3,
+                pid: 0,
+            };
+            let mut data = [
+                CapData {
+                    effective: ambient_mask,
+                    permitted: ambient_mask,
+                    inheritable: ambient_mask,
+                },
+                CapData::default(),
+            ];
+            if libc::syscall(
+                libc::SYS_capset,
+                &mut header as *mut CapHeader,
+                data.as_mut_ptr(),
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            for cap in ambient {
+                // PR_CAP_AMBIENT / PR_CAP_AMBIENT_RAISE.
+                if libc::prctl(47, 2, cap as libc::c_ulong, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // PR_SET_PDEATHSIG.
+            if libc::prctl(1, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().map_err(|e| {
+        format!(
+            "create user namespace for unshare network namespace (is unprivileged user namespace creation allowed by the kernel?): fork/exec /proc/self/exe: {}",
+            common::format_os_error(&e)
+        )
+    })?;
+    if let Some(content) = stdin_content {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(content.as_bytes());
+        }
+    }
+    // Forward termination signals to the child.
+    static CHILD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    extern "C" fn forward(signal: i32) {
+        let pid = CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
+        if pid > 0 {
+            // SAFETY: kill with a recorded child pid.
+            unsafe { libc::kill(pid, signal) };
+        }
+    }
+    CHILD_PID.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: installing the forwarding handler.
+    unsafe {
+        libc::signal(libc::SIGINT, forward as *const () as usize);
+        libc::signal(libc::SIGTERM, forward as *const () as usize);
+        libc::signal(libc::SIGHUP, forward as *const () as usize);
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait user namespace child: {}", common::format_os_error(&e)))?;
+    if let Some(signal) = status.signal() {
+        std::process::exit(128 + signal);
+    }
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_in_user_namespace_if_needed(
+    _options: &option::Options,
+    _stdin_content: Option<&str>,
+    _initial_dir: &Path,
+) -> Result<(), String> {
+    // cmd_run_userns_other.go: no-op; declared namespaces fail
+    // at manager construction off Linux.
+    Ok(())
 }
 
 fn random_bytes(len: usize) -> Vec<u8> {
@@ -802,7 +1077,10 @@ fn cmd_rule_set(args: &[String]) -> ExitCode {
 }
 
 pub fn main_entry(args: Vec<String>) -> ExitCode {
-    let mut global = Global::default();
+    let mut global = Global {
+        initial_dir: std::env::current_dir().unwrap_or_default(),
+        ..Global::default()
+    };
     let mut rest: Vec<String> = Vec::new();
     let mut iter = args.into_iter().peekable();
     // Global flags may appear before or after the subcommand
@@ -855,6 +1133,8 @@ pub fn main_entry(args: Vec<String>) -> ExitCode {
     };
     let args = &rest[1..];
     match command {
+        // Hidden holder command (cmd_netns_holder.go).
+        "netns-holder" => cmd_netns_holder(),
         "run" => cmd_run(&global),
         "check" => cmd_check(&global),
         "format" => cmd_format(&global, args.iter().any(|a| a == "-w" || a == "--write")),

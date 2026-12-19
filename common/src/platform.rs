@@ -249,9 +249,13 @@ pub struct DialerOptions {
     pub protect_path: Option<String>,
     pub routing_mark: u32,
     pub reuse_addr: bool,
-    pub netns_path: Option<String>,
-    pub netns_tag: Option<String>,
-    pub netns_pid_file: Option<String>,
+    /// `netns` reference (option/outbound.go DialerOptions /
+    /// option/inbound.go ListenOptions): a declared
+    /// network_namespaces tag, or an undeclared system namespace
+    /// name/path passed through unchanged (common/netns
+    /// Manager.ResolvePath). Resolved at socket creation, since
+    /// an unshare namespace only has a path after it is created.
+    pub netns: Option<String>,
     pub connect_timeout: Option<Duration>,
     pub tcp_fast_open: bool,
     pub tcp_multi_path: bool,
@@ -271,18 +275,11 @@ impl DialerOptions {
     pub fn is_empty(&self) -> bool {
         *self == DialerOptions::default()
     }
+    /// Resolved namespace path for the `netns` reference, if set
+    /// (common/netns ResolvePath + listener GetFromName: a
+    /// relative name lives under /run/netns).
     pub fn effective_netns_path(&self) -> Option<String> {
-        if let Some(path) = &self.netns_path {
-            return Some(path.clone());
-        }
-        if let Some(pid_file) = &self.netns_pid_file {
-            if let Ok(text) = std::fs::read_to_string(pid_file) {
-                if let Ok(pid) = text.trim().parse::<i32>() {
-                    return Some(format!("/proc/{pid}/ns/net"));
-                }
-            }
-        }
-        None
+        self.netns.as_deref().map(resolve_netns_path)
     }
     fn bind_address(&self, addr: SocketAddr) -> Option<SocketAddr> {
         let ip = if addr.is_ipv6() {
@@ -291,6 +288,68 @@ impl DialerOptions {
             self.inet4_bind_address
         }?;
         Some(SocketAddr::new(ip, 0))
+    }
+}
+
+/// Declared network namespaces (common/netns Manager.paths):
+/// tag -> path, with an unshare namespace mapping to "" until it
+/// is created at start, then to /proc/<holder pid>/ns/net.
+/// Process-wide like the other platform registries in this
+/// module (one box per process, libbox model); the engine
+/// installs it at construction (box.New) and updates unshare
+/// entries when the manager starts.
+fn netns_paths_slot() -> &'static Mutex<std::collections::HashMap<String, String>> {
+    static SLOT: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn set_network_namespace_paths(paths: std::collections::HashMap<String, String>) {
+    *netns_paths_slot().lock().unwrap() = paths;
+}
+
+pub fn update_network_namespace_path(tag: &str, path: String) {
+    netns_paths_slot()
+        .lock()
+        .unwrap()
+        .insert(tag.to_string(), path);
+}
+
+/// common/netns Manager.ResolvePath: a declared tag with a
+/// non-empty path resolves to that path; anything else (an
+/// undeclared system namespace name/path, or an unshare tag
+/// before creation) passes through unchanged.
+pub fn resolve_netns(name_or_path: &str) -> String {
+    match netns_paths_slot().lock().unwrap().get(name_or_path) {
+        Some(path) if !path.is_empty() => path.clone(),
+        _ => name_or_path.to_string(),
+    }
+}
+
+/// ResolvePath plus the listener's GetFromName rule
+/// (common/listener listenNetworkNamespaceThread): a relative
+/// name is a system namespace under /run/netns, an absolute
+/// path is used as-is.
+pub fn resolve_netns_path(name_or_path: &str) -> String {
+    let resolved = resolve_netns(name_or_path);
+    if resolved.starts_with('/') {
+        resolved
+    } else {
+        format!("/run/netns/{resolved}")
+    }
+}
+
+/// Go-style OS error text (lowercase strerror, no Rust
+/// "(os error N)" suffix) for upstream-verbatim messages.
+pub fn format_os_error(error: &io::Error) -> String {
+    let text = error.to_string();
+    let text = match text.rfind(" (os error ") {
+        Some(index) if text.ends_with(')') => &text[..index],
+        _ => &text,
+    };
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
     }
 }
 
@@ -497,32 +556,66 @@ fn protect_path_send(_fd: i32, _path: &str) -> io::Result<()> {
     ))
 }
 
-/// Create a socket inside the named network namespace, restoring
-/// the current namespace afterwards (Linux setns).
+/// Create a socket inside the referenced network namespace
+/// (common/listener ListenNetworkNamespace): resolve the
+/// reference through the declared namespaces, then setns on a
+/// dedicated thread that exits afterwards — the socket keeps
+/// the namespace it was created in, and no pooled (tokio
+/// worker) thread is ever left in a foreign namespace, matching
+/// upstream's LockOSThread goroutine that never unlocks.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn in_netns<T>(path: &str, create: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+fn in_netns<T: Send>(
+    name_or_path: &str,
+    create: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
     use std::os::fd::AsRawFd;
-    let current = std::fs::File::open("/proc/self/ns/net")?;
-    let target = std::fs::File::open(path)?;
-    // SAFETY: both fds are namespace handles.
-    if unsafe { libc::setns(target.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let result = create();
-    // SAFETY: restore original namespace on this thread.
-    let restore = unsafe { libc::setns(current.as_raw_fd(), libc::CLONE_NEWNET) };
-    if restore != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    result
+    let resolved = resolve_netns(name_or_path);
+    let path = resolve_netns_path(name_or_path);
+    let target = std::fs::File::open(&path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("get netns {resolved}: {}", format_os_error(&e)),
+        )
+    })?;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || -> io::Result<T> {
+                // SAFETY: target fd is a namespace handle.
+                if unsafe { libc::setns(target.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                    let e = io::Error::last_os_error();
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("set netns to {resolved}: {}", format_os_error(&e)),
+                    ));
+                }
+                create()
+            })
+            .join()
+            .map_err(|_| io::Error::other("netns socket creation thread panicked"))?
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn in_netns<T>(_path: &str, _create: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+fn in_netns<T: Send>(
+    _name_or_path: &str,
+    _create: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "`netns` is only supported on Linux/Android",
+        "`netns` is only supported on Linux",
     ))
+}
+
+/// Run `create` inside the namespace referenced by `options`,
+/// or directly when no `netns` is set.
+fn with_netns<T: Send>(
+    options: &DialerOptions,
+    create: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
+    match &options.netns {
+        Some(name_or_path) => in_netns(name_or_path, create),
+        None => create(),
+    }
 }
 
 /// Apply egress control to `fd`: route.default_mark (SO_MARK),
@@ -632,14 +725,17 @@ pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::n
     } else {
         libc::AF_INET
     };
-    // SAFETY: plain socket creation; fd owned by the stream.
-    let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd just created and owned here.
-    let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
     let options = current_dialer_options();
+    let stream = with_netns(&options, move || {
+        // SAFETY: plain socket creation; fd owned by the stream.
+        let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd just created and owned here.
+        Ok(unsafe { std::net::TcpStream::from_raw_fd(fd) })
+    })?;
+    let fd = stream.as_raw_fd();
     if let Some(bind) = options.bind_address(addr) {
         // Best-effort parity with connect_tcp_with's bind.
         let (storage, len) = sockaddr_storage(bind);
@@ -701,7 +797,10 @@ pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::n
 pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::net::TcpStream> {
     // No pre-connect fd control ported here; the protector
     // callback is the Android/Linux mechanism above.
-    std::net::TcpStream::connect_timeout(&addr, timeout)
+    let options = current_dialer_options();
+    with_netns(&options, move || {
+        std::net::TcpStream::connect_timeout(&addr, timeout)
+    })
 }
 
 async fn connect_tcp_network_types(
@@ -790,10 +889,7 @@ async fn connect_tcp_with(
                 tokio::net::TcpSocket::new_v4()
             }
         };
-        let socket = match &options.effective_netns_path() {
-            Some(path) => in_netns(path, make_socket)?,
-            None => make_socket()?,
-        };
+        let socket = with_netns(options, make_socket)?;
         if let Some(bind) = options.bind_address(addr) {
             socket.bind(bind)?;
         }
@@ -895,10 +991,7 @@ async fn connect_mptcp(
         // SAFETY: fd just created and owned here.
         Ok(unsafe { std::net::TcpStream::from_raw_fd(fd) })
     };
-    let stream = match &options.effective_netns_path() {
-        Some(path) => in_netns(path, make)?,
-        None => make()?,
-    };
+    let stream = with_netns(options, make)?;
     use std::os::fd::AsRawFd;
     apply_dialer_options(stream.as_raw_fd(), options, true)?;
     stream.set_nodelay(true)?;
@@ -1060,10 +1153,7 @@ pub fn bind_udp_std(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let options = current_dialer_options();
     let bind_addr = options.bind_address(addr).unwrap_or(addr);
     let make = || std::net::UdpSocket::bind(bind_addr);
-    let socket = match &options.effective_netns_path() {
-        Some(path) => in_netns(path, make)?,
-        None => make()?,
-    };
+    let socket = with_netns(&options, make)?;
     socket.set_nonblocking(true)?;
     let mut effective = options.clone();
     if effective.bind_interface.is_none() {
@@ -1182,10 +1272,7 @@ pub async fn bind_tcp_listener(
         return tokio::net::TcpListener::bind(addr).await;
     }
     if options.tcp_multi_path {
-        let listener = match options.effective_netns_path() {
-            Some(path) => in_netns(&path, make)?,
-            None => make()?,
-        };
+        let listener = with_netns(options, make)?;
         listener.set_nonblocking(true)?;
         return tokio::net::TcpListener::from_std(listener);
     }
@@ -1196,10 +1283,7 @@ pub async fn bind_tcp_listener(
             tokio::net::TcpSocket::new_v4()
         }
     };
-    let socket = match options.effective_netns_path() {
-        Some(path) => in_netns(&path, make_socket)?,
-        None => make_socket()?,
-    };
+    let socket = with_netns(options, make_socket)?;
     apply_dialer_options(raw_fd(&socket), options, true)?;
     socket.bind(addr)?;
     socket.listen(1024)
@@ -1253,10 +1337,7 @@ pub async fn bind_udp_listener(
         return tokio::net::UdpSocket::bind(addr).await;
     }
     let make = || std::net::UdpSocket::bind(addr);
-    let std_socket = match options.effective_netns_path() {
-        Some(path) => in_netns(&path, make)?,
-        None => make()?,
-    };
+    let std_socket = with_netns(options, make)?;
     apply_dialer_options(raw_fd(&std_socket), options, false)?;
     std_socket.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(std_socket)
@@ -1335,7 +1416,15 @@ fn set_tproxy_options(fd: i32, is_ipv6: bool, is_udp: bool) -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn bind_tproxy_tcp(addr: SocketAddr) -> io::Result<tokio::net::TcpListener> {
+pub fn bind_tproxy_tcp(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::TcpListener> {
+    with_netns(options, move || bind_tproxy_tcp_in(addr))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bind_tproxy_tcp_in(addr: SocketAddr) -> io::Result<tokio::net::TcpListener> {
     use std::os::fd::FromRawFd;
     let domain = if addr.is_ipv6() {
         libc::AF_INET6
@@ -1361,7 +1450,10 @@ pub fn bind_tproxy_tcp(addr: SocketAddr) -> io::Result<tokio::net::TcpListener> 
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn bind_tproxy_tcp(_addr: SocketAddr) -> io::Result<tokio::net::TcpListener> {
+pub fn bind_tproxy_tcp(
+    _addr: SocketAddr,
+    _options: &DialerOptions,
+) -> io::Result<tokio::net::TcpListener> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "tproxy inbound (IP_TRANSPARENT) is only supported on Linux/Android",
@@ -1369,7 +1461,15 @@ pub fn bind_tproxy_tcp(_addr: SocketAddr) -> io::Result<tokio::net::TcpListener>
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn bind_tproxy_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+pub fn bind_tproxy_udp(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::UdpSocket> {
+    with_netns(options, move || bind_tproxy_udp_in(addr))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bind_tproxy_udp_in(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
     use std::os::fd::FromRawFd;
     let domain = if addr.is_ipv6() {
         libc::AF_INET6
@@ -1395,7 +1495,10 @@ pub fn bind_tproxy_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn bind_tproxy_udp(_addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+pub fn bind_tproxy_udp(
+    _addr: SocketAddr,
+    _options: &DialerOptions,
+) -> io::Result<tokio::net::UdpSocket> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "tproxy inbound (IP_TRANSPARENT) is only supported on Linux/Android",
@@ -1406,7 +1509,15 @@ pub fn bind_tproxy_udp(_addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
 /// bound to the original destination so replies appear to
 /// come from it (redir.TProxyWriteBack).
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn bind_tproxy_writeback(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+pub fn bind_tproxy_writeback(
+    addr: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::UdpSocket> {
+    with_netns(options, move || bind_tproxy_writeback_in(addr))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bind_tproxy_writeback_in(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
     use std::os::fd::FromRawFd;
     let domain = if addr.is_ipv6() {
         libc::AF_INET6
@@ -1437,7 +1548,10 @@ pub fn bind_tproxy_writeback(addr: SocketAddr) -> io::Result<tokio::net::UdpSock
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn bind_tproxy_writeback(_addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+pub fn bind_tproxy_writeback(
+    _addr: SocketAddr,
+    _options: &DialerOptions,
+) -> io::Result<tokio::net::UdpSocket> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "tproxy inbound (IP_TRANSPARENT) is only supported on Linux/Android",

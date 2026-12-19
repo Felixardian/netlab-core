@@ -219,3 +219,104 @@ unsafe fn libc_kill(pid: i32, sig: i32) {
     }
     kill(pid, sig);
 }
+
+#[test]
+fn check_network_namespace_construction_errors() {
+    // common/netns NewManager: box.New construction errors
+    // surface in `check` with upstream texts.
+    let dir = tmpdir("netns-check");
+    for (name, config, expected) in [
+        (
+            "missing-tag",
+            r#"{"network_namespaces":[{"path":"/proc/self/ns/net"}]}"#,
+            "network namespace: missing tag",
+        ),
+        (
+            "dup",
+            r#"{"network_namespaces":[{"tag":"a","path":"/proc/self/ns/net"},{"type":"unshare","tag":"a"}]}"#,
+            "network namespace: duplicated tag: a",
+        ),
+        (
+            "missing-path",
+            r#"{"network_namespaces":[{"tag":"a"}]}"#,
+            "network namespace[a]: missing path",
+        ),
+    ] {
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        let (code, _, err) = run_cli(&["check", "-c", "config.json"], &dir);
+        assert_eq!(code, 1, "{name}: {err}");
+        assert!(err.contains(expected), "{name}: {err}");
+    }
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"network_namespaces":[{"tag":"a","path":"/proc/self/ns/net"}]}"#,
+    )
+    .unwrap();
+    let (code, _, err) = run_cli(&["check", "-c", "config.json"], &dir);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_unshare_network_namespace() {
+    // `sing-box run` with an unshare namespace: rootless runs
+    // re-exec through a user namespace (cmd_run_userns), the
+    // holder is created, pid_file written, inbound binds in the
+    // new namespace; SIGTERM exits 0 and removes the pid file.
+    // Where user-namespace creation is disallowed the process
+    // must fail explicitly instead of running without netns.
+    let dir = tmpdir("netns-run");
+    let pid_file = dir.join("holder.pid");
+    let config = format!(
+        r#"{{"log":{{"level":"info"}},"network_namespaces":[{{"type":"unshare","tag":"u","pid_file":"{}"}}],"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0,"netns":"u"}}],"outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+        pid_file.display()
+    );
+    std::fs::write(dir.join("config.json"), &config).unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "-c", "config.json"])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let pid = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                break Some(pid);
+            }
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_ne!(status.code(), Some(0), "exited 0 without creating netns");
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            assert!(
+                err.contains("network namespace")
+                    || err.contains("user namespace")
+                    || err.contains("unshare"),
+                "explicit netns failure expected, got: {err}"
+            );
+            break None;
+        }
+        assert!(Instant::now() < deadline, "holder pid file never appeared");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(pid) = pid {
+        let holder_ns = std::fs::read_link(format!("/proc/{pid}/ns/net")).unwrap();
+        let self_ns = std::fs::read_link("/proc/self/ns/net").unwrap();
+        assert_ne!(holder_ns, self_ns);
+        unsafe { libc_kill(child.id() as i32, 15) };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(0));
+                break;
+            }
+            assert!(Instant::now() < deadline, "did not exit on SIGTERM");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!pid_file.exists(), "pid file removed on close");
+    }
+}

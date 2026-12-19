@@ -623,12 +623,9 @@ impl Engine {
         // start (start_http_client_manager); other clients are
         // lazy and an unused one never blocks startup
         // (upstream lazy manager).
-        for ns in &options.network_namespaces {
-            bad.push(format!(
-                "network_namespace {}[{}] unimplemented",
-                ns.ns_type, ns.tag
-            ));
-        }
+        // network_namespaces: the manager is constructed in
+        // Engine::new and started at the Initialize stage of
+        // start_services (common/netns); nothing to reject here.
         // certificate store (system/mozilla/chrome/none +
         // custom roots/directories, hot reload) is
         // implemented in transport::cert_store and installed
@@ -692,6 +689,11 @@ impl Engine {
         }
         // log factory Start: open file output, flush pending.
         self.logger.start().map_err(msg)?;
+        // Internal services Initialize stage: the netns manager
+        // stat-checks default namespaces and creates unshare
+        // namespaces before anything dials or listens
+        // (box.go startInternalServices(StartStateInitialize)).
+        self.start_network_namespaces()?;
         // box.go: certificate store construction (eager load
         // for non-system/custom/Android) fails startup on a
         // bad pool; installed for every TLS client dial.

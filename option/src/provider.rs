@@ -644,7 +644,7 @@ pub fn apply_provider_overrides(
                 "protect_path" => d.protect_path = o.protect_path.clone(),
                 "routing_mark" => d.routing_mark = o.routing_mark,
                 "reuse_addr" => d.reuse_addr = o.reuse_addr,
-                "netns" => d.netns_tag = o.netns_tag.clone(),
+                "netns" => d.netns = o.netns.clone(),
                 "connect_timeout" => d.connect_timeout = o.connect_timeout,
                 "tcp_fast_open" => d.tcp_fast_open = o.tcp_fast_open,
                 "tcp_multi_path" => d.tcp_multi_path = o.tcp_multi_path,
