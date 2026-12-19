@@ -420,9 +420,12 @@ fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
             0,
             0,
         ),
+        // ICMP identifier is the selector on both sides
+        // (sing-tun flow_nat.go): forward key and reverse key
+        // both carry it as the port.
         PROTO_ICMPV4 | PROTO_ICMPV6 if payload.len() >= 8 => (
             u16::from_be_bytes([payload[4], payload[5]]),
-            0,
+            u16::from_be_bytes([payload[4], payload[5]]),
             0,
             payload[0],
         ),

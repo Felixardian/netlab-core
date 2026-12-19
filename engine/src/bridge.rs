@@ -841,7 +841,8 @@ mod linux {
                 args.extend(spec.iter().map(|s| s.as_str()));
                 args.extend(["table", table.as_str()]);
                 let refs: Vec<&str> = args.to_vec();
-                if ip(&refs).is_err() {
+                if let Err(error) = ip(&refs) {
+                    eprintln!("bridge: egress route {} failed: {error}", spec.join(" "));
                     // Default route failed: install fallback.
                     let fallback = if self.bound_interface.is_empty() {
                         "unreachable"
