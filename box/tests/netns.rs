@@ -84,7 +84,19 @@ async fn default_namespace_stat_and_listen() {
       "outbounds": [{"type": "direct", "tag": "direct", "netns": "selfns"}]
     }"#;
     let engine = Engine::new(option::parse(config).unwrap());
-    let addrs = engine.start_inbounds().await.unwrap();
+    // setns needs CAP_SYS_ADMIN; unprivileged CI gets an explicit
+    // EPERM naming the resolved path (never a silent fallback).
+    let addrs = match engine.start_inbounds().await {
+        Ok(addrs) => addrs,
+        Err(err) => {
+            assert!(
+                err.to_string()
+                    .contains("set netns to /proc/self/ns/net: operation not permitted"),
+                "{err}"
+            );
+            return;
+        }
+    };
     let addr = addrs["in"];
     // SOCKS5 handshake through the netns-bound inbound, dialing
     // back to itself via the netns direct outbound is overkill;
