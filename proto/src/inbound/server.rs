@@ -1629,7 +1629,16 @@ pub async fn accept_transport_handler(
             host, path, method, ..
         }) => transport::stream::http_serve(stream, host, path, method, handler).await,
         Some(option::Transport::XHttp(options)) => {
-            transport::xhttp::xhttp_serve(stream, options, handler, negotiated_alpn).await
+            // Boxed: xhttp_serve's future is ~70KB; inlining it
+            // inflates every dispatch_conn future (vless/vmess/
+            // trojan arms) and overflows the stack in debug.
+            Box::pin(transport::xhttp::xhttp_serve(
+                stream,
+                options,
+                handler,
+                negotiated_alpn,
+            ))
+            .await
         }
         _ => {
             let stream = accept_transport(stream, transport).await?;

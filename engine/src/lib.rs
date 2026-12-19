@@ -2619,8 +2619,16 @@ impl Engine {
                     }
                     None => None,
                 };
-                transport::xhttp::xhttp_dial(options, server, reality, upload_dial, download_dial)
-                    .await
+                // Boxed like xhttp_serve: keep the large xhttp
+                // future out of dial_transport_stream/dial_leaf.
+                Box::pin(transport::xhttp::xhttp_dial(
+                    options,
+                    server,
+                    reality,
+                    upload_dial,
+                    download_dial,
+                ))
+                .await
             }
             _ => {
                 let stream = self
