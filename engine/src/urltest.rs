@@ -123,6 +123,75 @@ impl UrlTestState {
     }
 }
 
+/// Desensitized member descriptor for diagnostics: protocol /
+/// flow / transport only, plus a short hash so the same member
+/// can be correlated across log lines without printing its
+/// name (node names, domains and addresses must not leak into
+/// exported logs).
+fn transport_name(transport: Option<&option::Transport>) -> String {
+    transport
+        .map(|t| {
+            format!("{t:?}")
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("tcp")
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_else(|| "tcp".to_string())
+}
+
+pub(crate) fn member_descriptor(engine: &Engine, member: &str) -> String {
+    let leaf = engine
+        .resolve_group(member, 0)
+        .unwrap_or_else(|_| member.to_string());
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in leaf.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let kind = engine.kind_clone(&leaf);
+    let descriptor = match &kind {
+        Some(OutboundKind::Vless {
+            flow,
+            transport,
+            tls,
+            ..
+        }) => format!(
+            "vless flow={} transport={} reality={}",
+            flow.as_deref().unwrap_or("none"),
+            transport_name(transport.as_ref()),
+            tls.as_ref()
+                .is_some_and(|t| t.reality.as_ref().is_some_and(|r| r.enabled))
+        ),
+        Some(OutboundKind::AnyTls { .. }) => "anytls".to_string(),
+        Some(OutboundKind::Hysteria2 { .. }) => "hysteria2".to_string(),
+        Some(OutboundKind::Vmess { transport, .. }) => {
+            format!("vmess transport={}", transport_name(transport.as_ref()))
+        }
+        Some(other) => {
+            let debug = format!("{other:?}");
+            debug
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("unknown")
+                .to_ascii_lowercase()
+        }
+        None => "unknown".to_string(),
+    };
+    format!("{descriptor} member#{:08x}", hash & 0xffff_ffff)
+}
+
+/// Phase + error class from a probe error, without the raw
+/// error text (which embeds domains/addresses).
+pub(crate) fn probe_error_summary(error: &str) -> String {
+    let phase = ["dial", "tls", "head"]
+        .iter()
+        .find(|phase| error.starts_with(&format!("{phase}:")))
+        .copied()
+        .unwrap_or("probe");
+    format!("phase={phase} class={}", crate::dns::error_class(error))
+}
+
 impl Engine {
     pub(crate) fn build_urltest_states(
         options: &option::Options,
@@ -405,26 +474,50 @@ impl Engine {
                 // undiagnosable from the device log (DNS,
                 // connect, TLS and handshake failures all
                 // looked identical — no delay).
-                let delay = match engine.probe_timeout(&member, &url, timeout).await {
-                    Ok(delay) => Some(delay),
+                let (delay, failure) = match engine.probe_timeout(&member, &url, timeout).await {
+                    Ok(delay) => (Some(delay), None),
                     Err(error) => {
+                        let descriptor = member_descriptor(&engine, &member);
+                        let summary = probe_error_summary(&error.to_string());
                         engine.log(
                             common::LogLevel::Warn,
-                            format!("urltest probe {member} failed: {error}"),
+                            format!("urltest probe failed {descriptor} {summary}"),
                         );
-                        None
+                        (None, Some(summary))
                     }
                 };
-                (member, delay)
+                (member, delay, failure)
             });
         }
         let mut results: HashMap<String, Option<u16>> = HashMap::new();
+        let mut failures: HashMap<String, usize> = HashMap::new();
         while let Some(joined) = set.join_next().await {
-            if let Ok((member, delay)) = joined {
+            if let Ok((member, delay, failure)) = joined {
+                if let Some(failure) = failure {
+                    *failures.entry(failure).or_default() += 1;
+                }
                 on_result(&member, delay);
                 results.insert(member, delay);
             }
         }
+        // Batch summary so success rate and failure classes are
+        // visible without counting lines (desensitized).
+        let ok = results.values().filter(|delay| delay.is_some()).count();
+        let mut classes: Vec<String> = failures
+            .iter()
+            .map(|(summary, count)| format!("{summary} x{count}"))
+            .collect();
+        classes.sort();
+        self.log(
+            common::LogLevel::Info,
+            format!(
+                "urltest batch done total={} ok={} failed={} {}",
+                results.len(),
+                ok,
+                results.len() - ok,
+                classes.join(", ")
+            ),
+        );
         results
     }
 
@@ -860,10 +953,20 @@ impl Engine {
                         && retryable
                         && timeout.saturating_sub(start.elapsed()) > Duration::from_millis(500)
                     {
+                        let vision = self
+                            .vision_diags
+                            .lock()
+                            .unwrap()
+                            .get(&leaf)
+                            .map(|splice| splice.diag_summary())
+                            .unwrap_or_default();
                         self.log(
                             common::LogLevel::Warn,
                             format!(
-                                "urltest probe {member} failed: {error}; retrying with a fresh dial"
+                                "urltest probe retry {} {} elapsed_ms={} {vision}",
+                                member_descriptor(self, member),
+                                probe_error_summary(&error.to_string()),
+                                start.elapsed().as_millis()
                             ),
                         );
                         continue;
@@ -878,7 +981,8 @@ impl Engine {
             self.log(
                 common::LogLevel::Info,
                 format!(
-                    "urltest probe {member} delay {total_ms}ms (dial {dial_ms}ms, tls {tls_ms}ms, head {}ms)",
+                    "urltest probe slow {} delay {total_ms}ms (dial {dial_ms}ms, tls {tls_ms}ms, head {}ms)",
+                    member_descriptor(self, member),
                     total_ms.saturating_sub(dial_ms + tls_ms)
                 ),
             );

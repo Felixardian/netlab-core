@@ -766,7 +766,7 @@ impl ServiceInner {
 
     fn start(&mut self) -> Result<(), String> {
         if self.started_at.is_some() {
-            return Err("service is already started".to_string());
+            return Err("startup stage pre-start: service is already started".to_string());
         }
         // libbox SetupOptions.WorkingPath (filemanager.BasePath):
         // relative cache paths (./source/*.json provider/rule-set
@@ -774,17 +774,29 @@ impl ServiceInner {
         // is "/", so without this every relative cache save fails.
         if let Some(directory) = &self.working_directory {
             std::fs::create_dir_all(directory)
-                .map_err(|e| format!("create working directory {directory}: {e}"))?;
+                .map_err(|e| format!("startup stage working-directory: create failed: {e}"))?;
             std::env::set_current_dir(directory)
-                .map_err(|e| format!("set working directory {directory}: {e}"))?;
+                .map_err(|e| format!("startup stage working-directory: set failed: {e}"))?;
         }
-        let engine = self.ensure_engine()?;
+        let engine = self
+            .ensure_engine()
+            .map_err(|e| format!("startup stage engine-create: {e}"))?;
+        engine.logger().log(
+            common::LogLevel::Info,
+            format!(
+                "startup pre-start ok config_bytes={} working_directory={} protect_callback={} open_tun_callback={}",
+                self.config.len(),
+                self.working_directory.is_some(),
+                self.callbacks.protect_socket.is_some(),
+                self.callbacks.open_tun.is_some()
+            ),
+        );
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .thread_name("singbox-ffi")
             .build()
-            .map_err(|e| format!("create runtime: {e}"))?;
+            .map_err(|e| format!("startup stage runtime: create failed: {e}"))?;
         self.install_protector();
         engine.logger().log(
             common::LogLevel::Info,

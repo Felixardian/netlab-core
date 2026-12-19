@@ -68,6 +68,9 @@ pub struct Engine {
     group_connections: Mutex<HashMap<String, Vec<GroupConnection>>>,
     pub(crate) dns_state: dns::DnsState,
     anytls_clients: Mutex<HashMap<String, Arc<anytls::AnyTlsClient>>>,
+    /// Last Vision splice per outbound tag, for desensitized
+    /// urltest failure diagnostics (xtls/cipher/command state).
+    pub(crate) vision_diags: Mutex<HashMap<String, Arc<common::VisionSplice>>>,
     mux_clients: Mutex<HashMap<String, Arc<transport::mux::MuxClient>>>,
     vless_encryption:
         Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessEncryption>>>>,
@@ -361,6 +364,7 @@ impl Engine {
             group_connections: Mutex::new(HashMap::new()),
             dns_state: dns::DnsState::new(),
             anytls_clients: Mutex::new(HashMap::new()),
+            vision_diags: Mutex::new(HashMap::new()),
             mux_clients: Mutex::new(HashMap::new()),
             vless_encryption: Mutex::new(HashMap::new()),
             ssh_clients: Mutex::new(HashMap::new()),
@@ -1354,6 +1358,12 @@ impl Engine {
                     && transport.is_none()
                     && encryption.as_deref().is_none_or(|e| e.is_empty()))
                 .then(common::VisionSplice::new);
+                if let Some(splice) = &splice {
+                    self.vision_diags
+                        .lock()
+                        .unwrap()
+                        .insert(tag.to_string(), splice.clone());
+                }
                 // Boxed: the splice-scoped future otherwise
                 // inflates dial_leaf_inner's state machine and
                 // detour chains overflow the stack.
@@ -3832,6 +3842,36 @@ impl Engine {
     /// is supplied; without a platform they error explicitly
     /// listing the host-owned fields. Returns mixed listen
     /// addresses and tun handles (host keeps them for shutdown).
+    /// Desensitized startup stage log: stage, elapsed, result
+    /// and error class only. Raw startup errors embed tags,
+    /// listen addresses, provider/rule-set URLs and paths, so
+    /// they stay in the returned error for the host UI, not in
+    /// exported logs.
+    fn log_startup_stage(
+        &self,
+        stage: &str,
+        started: std::time::Instant,
+        result: &Result<(), CoreError>,
+    ) {
+        match result {
+            Ok(()) => self.log(
+                common::LogLevel::Info,
+                format!(
+                    "startup stage {stage}: ok {}ms",
+                    started.elapsed().as_millis()
+                ),
+            ),
+            Err(error) => self.log(
+                common::LogLevel::Error,
+                format!(
+                    "startup stage {stage}: FAILED {}ms class={}",
+                    started.elapsed().as_millis(),
+                    dns::error_class(&error.to_string())
+                ),
+            ),
+        }
+    }
+
     pub async fn start_with_platform(
         self: &Arc<Self>,
         platform: Option<&dyn adapter::TunPlatform>,
@@ -3849,14 +3889,29 @@ impl Engine {
         common::set_auto_detect_interface(self.options.route.auto_detect_interface);
         common::set_bind_interface(self.options.route.default_interface.clone());
         common::set_default_mark(self.options.route.default_mark);
-        // Stage timing: "startup stuck" reports need to name the
-        // stage instead of guessing between downloads/endpoints.
-        let stage = std::time::Instant::now();
-        self.start_services().await?;
+        // Desensitized config summary + stage timing: "startup
+        // stuck/failed" reports need the stage and shape, not
+        // tags, servers or subscription URLs.
         self.log(
             common::LogLevel::Info,
-            format!("startup stage services: {}ms", stage.elapsed().as_millis()),
+            format!(
+                "startup begin inbounds={} outbounds={} endpoints={} providers={} services={} dns_servers={} dns_rules={} route_rules={} rule_sets={} platform={}",
+                self.options.inbounds.len(),
+                self.options.outbounds.len(),
+                self.options.endpoints.len(),
+                self.options.providers.len(),
+                self.options.services.len(),
+                self.options.dns.servers.len(),
+                self.options.dns.rules.len(),
+                self.options.route.rules.len(),
+                self.options.route.rule_sets.len(),
+                if platform.is_some() { "host" } else { "none" }
+            ),
         );
+        let stage = std::time::Instant::now();
+        let result = self.start_services().await;
+        self.log_startup_stage("services", stage, &result);
+        result?;
         // Providers before rule-sets: a remote rule-set's
         // download_detour is commonly a selector over provider
         // nodes (use_all_providers). Starting rule-sets first
@@ -3868,23 +3923,17 @@ impl Engine {
         // killed startup even though the intended proxy node
         // was available in the provider cache.
         let stage = std::time::Instant::now();
-        self.start_providers().await?;
-        self.log(
-            common::LogLevel::Info,
-            format!("startup stage providers: {}ms", stage.elapsed().as_millis()),
-        );
+        let result = self.start_providers().await;
+        self.log_startup_stage("providers", stage, &result);
+        result?;
         let stage = std::time::Instant::now();
-        self.start_rule_sets().await?;
-        self.log(
-            common::LogLevel::Info,
-            format!("startup stage rule-sets: {}ms", stage.elapsed().as_millis()),
-        );
+        let result = self.start_rule_sets().await;
+        self.log_startup_stage("rule-sets", stage, &result);
+        result?;
         let stage = std::time::Instant::now();
-        self.start_endpoints().await?;
-        self.log(
-            common::LogLevel::Info,
-            format!("startup stage endpoints: {}ms", stage.elapsed().as_millis()),
-        );
+        let result = self.start_endpoints().await;
+        self.log_startup_stage("endpoints", stage, &result);
+        result?;
         // urltest initial checks are PostStart upstream (box.go
         // postStart stage, after inbounds): touching here spawned
         // probes that dialed outbounds before the TUN interface
@@ -3916,11 +3965,30 @@ impl Engine {
             );
         }
         if !tun_tags.is_empty() {
+            let stage = std::time::Instant::now();
+            self.log(
+                common::LogLevel::Info,
+                format!("startup stage tun: begin count={}", tun_tags.len()),
+            );
             match platform {
                 Some(platform) => {
-                    tun_handles = self.start_tun_with_platform(platform).await?;
+                    let result = self.start_tun_with_platform(platform).await;
+                    match result {
+                        Ok(handles) => {
+                            tun_handles = handles;
+                            self.log_startup_stage("tun", stage, &Ok(()));
+                        }
+                        Err(error) => {
+                            self.log_startup_stage("tun", stage, &Err(msg(error.to_string())));
+                            return Err(error);
+                        }
+                    }
                 }
                 None => {
+                    self.log(
+                        common::LogLevel::Error,
+                        "startup stage tun: FAILED class=no-platform".to_string(),
+                    );
                     return Err(msg(format!(
                         "tun inbound(s) {} require a host platform open_tun callback (libbox PlatformInterface.OpenTun): auto_route/strict_route/package filters are host-owned",
                         tun_tags.join(", ")
@@ -3928,9 +3996,14 @@ impl Engine {
                 }
             }
         }
+        let stage = std::time::Instant::now();
         let addrs = match self.start_all_inbounds().await {
-            Ok(addrs) => addrs,
+            Ok(addrs) => {
+                self.log_startup_stage("inbounds", stage, &Ok(()));
+                addrs
+            }
             Err(error) => {
+                self.log_startup_stage("inbounds", stage, &Err(msg(error.to_string())));
                 // TUN is already established at this point; shut
                 // its stack down explicitly instead of dropping
                 // the handles (drop neither aborts the task nor

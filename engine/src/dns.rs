@@ -33,6 +33,12 @@
 //! SERVFAIL are negative-cached for 5s (behavior not verified
 //! against official; local/fakeip/hosts servers are excluded);
 //! DNS server
+//! detour circuit breaker (single in-flight probe per detour,
+//! 15s cooldown after dial/TLS/UDP failure, waiters fail fast
+//! instead of each paying the full exchange deadline) is a
+//! deviation from official, which dials per exchange with only
+//! the dialer/DNS timeouts (`dns/transport/*.go`,
+//! `common/dialer`); DNS server
 //! given as domain requires a domain_resolver or detour; EDNS
 //! subset is OPT + ECS only. dhcp/mdns interface enumeration
 //! reads /sys/class/net + /proc/net/if_inet6 (Linux/Android);
@@ -456,12 +462,99 @@ pub struct DnsState {
     /// dial itself, and flooded the detour with 20 concurrent
     /// handshakes at probe concurrency 10.
     doh_pool: Mutex<HashMap<String, Vec<(Instant, DohStream)>>>,
-    /// Recent detour-dial failures per resolved leaf tag, for
-    /// fail-fast cooldown (see dial_remote): a detour chain
-    /// through a dead hop (e.g. a LAN proxy only reachable on
-    /// cellular) otherwise charged every DNS query the full
-    /// connect timeout, twice per group exchange.
-    detour_failures: Mutex<HashMap<String, (Instant, String)>>,
+    /// Detour circuit breakers keyed by detour+network (see
+    /// DetourGuard): a dead hop (e.g. a LAN proxy only
+    /// reachable on cellular) otherwise charged every DNS
+    /// query the full connect timeout, and concurrent queries
+    /// for different names all dialed it at once because the
+    /// old cooldown was only written after a dial returned.
+    detour_breakers: Arc<Mutex<HashMap<String, DetourBreaker>>>,
+}
+
+/// Cooldown after a detour dial/TLS/UDP failure. Longer than
+/// the 5s negative cache: with a single-probe gate the TTL
+/// only sets probe frequency, and a 5s window measured from
+/// failure completion was missed by any client retrying
+/// slower than timeout+5s.
+const DETOUR_COOLDOWN: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct DetourBreaker {
+    /// Failed leaves under this detour (group rotation must
+    /// not bypass the breaker; a healthy leaf can still probe).
+    failed: HashMap<String, (Instant, String)>,
+    /// One dial/TLS probe in flight for this detour; other
+    /// queries wait for its verdict instead of stampeding.
+    probing: bool,
+}
+
+/// RAII detour probe: dropping (including cancellation)
+/// clears the probing flag without recording a failure, so a
+/// caller-side timeout cannot poison a healthy detour.
+struct DetourGuard {
+    breakers: Arc<Mutex<HashMap<String, DetourBreaker>>>,
+    key: String,
+    leaf: String,
+    probing: bool,
+}
+
+impl DetourGuard {
+    fn success(&mut self) {
+        let mut table = self.breakers.lock().unwrap();
+        if let Some(state) = table.get_mut(&self.key) {
+            state.failed.remove(&self.leaf);
+            if self.probing {
+                state.probing = false;
+                self.probing = false;
+            }
+        }
+    }
+    fn failure(&mut self, error: &str) {
+        let mut table = self.breakers.lock().unwrap();
+        let state = table.entry(self.key.clone()).or_default();
+        state
+            .failed
+            .insert(self.leaf.clone(), (Instant::now(), error.to_string()));
+        if self.probing {
+            state.probing = false;
+            self.probing = false;
+        }
+    }
+}
+
+impl Drop for DetourGuard {
+    fn drop(&mut self) {
+        if self.probing {
+            if let Some(state) = self.breakers.lock().unwrap().get_mut(&self.key) {
+                state.probing = false;
+            }
+        }
+    }
+}
+
+/// Error class for desensitized diagnostics: never log raw
+/// errors here, they embed node names, domains and addresses.
+pub(crate) fn error_class(error: &str) -> &'static str {
+    let e = error.to_ascii_lowercase();
+    if e.contains("cannot decrypt") {
+        "tls-decrypt"
+    } else if e.contains("timeout") || e.contains("timed out") {
+        "timeout"
+    } else if e.contains("connection refused") {
+        "refused"
+    } else if e.contains("no route") || e.contains("unreachable") {
+        "unreachable"
+    } else if e.contains("eof") {
+        "eof"
+    } else if e.contains("certificate") || e.contains("tls") {
+        "tls"
+    } else if e.contains("dns") || e.contains("resolve") || e.contains("no such host") {
+        "dns"
+    } else if e.contains("cooldown") || e.contains("circuit") {
+        "detour-cooldown"
+    } else {
+        "other"
+    }
 }
 
 type DohStream = tokio_rustls::client::TlsStream<crate::BoxStream>;
@@ -574,7 +667,7 @@ impl DnsState {
             dhcp: Mutex::new(HashMap::new()),
             ech: Mutex::new(HashMap::new()),
             doh_pool: Mutex::new(HashMap::new()),
-            detour_failures: Mutex::new(HashMap::new()),
+            detour_breakers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
@@ -603,7 +696,7 @@ impl DnsState {
         // Pooled DoH connections may ride a detour selection
         // that the mode switch just invalidated.
         self.doh_pool.lock().unwrap().clear();
-        self.detour_failures.lock().unwrap().clear();
+        self.detour_breakers.lock().unwrap().clear();
     }
 
     /// clash_api POST /cache/fakeip/flush.
@@ -1402,11 +1495,29 @@ impl Engine {
                 tcp_exchange(&mut stream, query, timeout).await
             }
             DnsServerKind::Tls(remote) => {
-                let stream = self.dial_remote(remote, 853, ctx).await?;
-                let mut tls =
-                    tokio::time::timeout(self.ctx_remaining(ctx), tls_connect(stream, remote))
-                        .await
-                        .map_err(|_| msg("dns: tls handshake timeout"))??;
+                let (stream, mut guard) = self.dial_remote_guarded(remote, 853, ctx).await?;
+                let tls = tokio::time::timeout(
+                    self.ctx_remaining(ctx)
+                        .saturating_sub(Duration::from_millis(50)),
+                    tls_connect(stream, remote),
+                )
+                .await
+                .map_err(|_| msg("dns: tls handshake timeout"))
+                .and_then(|result| result);
+                let mut tls = match tls {
+                    Ok(tls) => {
+                        if let Some(guard) = &mut guard {
+                            guard.success();
+                        }
+                        tls
+                    }
+                    Err(error) => {
+                        if let Some(guard) = &mut guard {
+                            guard.failure(&error.to_string());
+                        }
+                        return Err(error);
+                    }
+                };
                 tcp_exchange(&mut tls, query, timeout).await
             }
             DnsServerKind::Https {
@@ -1593,12 +1704,111 @@ impl Engine {
             })
     }
 
+    /// Acquire the detour circuit breaker for one dial probe.
+    /// Concurrent queries for different names used to all dial
+    /// a dead detour at once (singleflight is per name/qtype,
+    /// the old cooldown was written only after a dial
+    /// returned). Now one probe dials; waiters share its
+    /// verdict: success lets them dial, failure fails them
+    /// fast for DETOUR_COOLDOWN. Diagnostics are desensitized
+    /// (network + error class only, no tags/domains/addresses).
+    async fn detour_acquire(
+        &self,
+        detour: &str,
+        leaf: &str,
+        network: &'static str,
+        wait_budget: Duration,
+    ) -> Result<DetourGuard, CoreError> {
+        let key = format!("{detour}\0{network}");
+        let wait_deadline = Instant::now() + wait_budget;
+        let mut waited = false;
+        loop {
+            {
+                let mut table = self.dns_state.detour_breakers.lock().unwrap();
+                let state = table.entry(key.clone()).or_default();
+                if let Some((at, error)) = state.failed.get(leaf) {
+                    if at.elapsed() < DETOUR_COOLDOWN {
+                        let class = error_class(error);
+                        drop(table);
+                        self.log(
+                            common::LogLevel::Warn,
+                            format!(
+                                "dns detour circuit open network={network} class={class} cooldown_ms={} waited={waited}",
+                                DETOUR_COOLDOWN.as_millis()
+                            ),
+                        );
+                        return Err(msg(format!(
+                            "detour circuit open ({network}, {class}, cooldown)"
+                        )));
+                    }
+                }
+                if !state.probing {
+                    state.probing = true;
+                    return Ok(DetourGuard {
+                        breakers: self.dns_state.detour_breakers.clone(),
+                        key,
+                        leaf: leaf.to_string(),
+                        probing: true,
+                    });
+                }
+            }
+            if Instant::now() >= wait_deadline {
+                self.log(
+                    common::LogLevel::Warn,
+                    format!("dns detour probe wait timeout network={network}"),
+                );
+                return Err(msg(format!(
+                    "detour circuit probe in progress ({network}, timeout)"
+                )));
+            }
+            waited = true;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn detour_record_failure(&self, detour: &str, leaf: &str, network: &'static str, error: &str) {
+        let key = format!("{detour}\0{network}");
+        let mut table = self.dns_state.detour_breakers.lock().unwrap();
+        table
+            .entry(key)
+            .or_default()
+            .failed
+            .insert(leaf.to_string(), (Instant::now(), error.to_string()));
+        drop(table);
+        self.log(
+            common::LogLevel::Warn,
+            format!(
+                "dns detour circuit recorded network={network} class={} cooldown_ms={}",
+                error_class(error),
+                DETOUR_COOLDOWN.as_millis()
+            ),
+        );
+    }
+
     async fn dial_remote(
         self: &Arc<Self>,
         remote: &RemoteDns,
         default_port: u16,
         ctx: &QueryCtx<'_>,
     ) -> Result<crate::BoxStream, CoreError> {
+        let (stream, mut guard) = self.dial_remote_guarded(remote, default_port, ctx).await?;
+        if let Some(guard) = &mut guard {
+            guard.success();
+        }
+        Ok(stream)
+    }
+
+    /// Dial a remote DNS server, holding the detour breaker
+    /// probe until the caller confirms the next stage (TLS
+    /// handshake for https/tls transports): a detour that
+    /// accepts CONNECT then blackholes TLS must trip the
+    /// breaker, not clear it on dial success.
+    async fn dial_remote_guarded(
+        self: &Arc<Self>,
+        remote: &RemoteDns,
+        default_port: u16,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<(crate::BoxStream, Option<DetourGuard>), CoreError> {
         let port = remote.server_port.unwrap_or(default_port);
         let target = Target {
             host: remote.server.clone(),
@@ -1609,50 +1819,38 @@ impl Engine {
         };
         if let Some(detour) = &remote.detour {
             let leaf = self.resolve_group(detour, 0)?;
-            // Fail-fast cooldown: when this leaf's dial just
-            // failed (dead detour hop, e.g. a LAN proxy only
-            // reachable on cellular while on Wi-Fi), every
-            // query — and every group member sharing the leaf —
-            // otherwise pays the full connect timeout again
-            // before failing, stalling hijacked DNS for the
-            // whole exchange deadline. Replay the recent error
-            // for a short window (aligned with the negative
-            // cache TTL); a selection change resolves to a
-            // different leaf and bypasses it, and clear_cache
-            // (mode switch / network change) resets it.
-            if let Some((at, error)) = self
-                .dns_state
-                .detour_failures
-                .lock()
-                .unwrap()
-                .get(&leaf)
-                .cloned()
-            {
-                if at.elapsed() < NEGATIVE_CACHE_TTL {
-                    return Err(msg(format!(
-                        "detour {leaf} -> {}:{port}: {error} (detour cooldown)",
-                        remote.server
-                    )));
-                }
-            }
+            let mut guard = self
+                .detour_acquire(
+                    detour,
+                    &leaf,
+                    "tcp",
+                    self.ctx_remaining(ctx)
+                        .saturating_sub(Duration::from_millis(50)),
+                )
+                .await?;
+            // Inner timeout fires before the exchange deadline
+            // so the failure is recorded instead of the outer
+            // timeout dropping this future first.
             let result = tokio::time::timeout(
-                self.ctx_remaining(ctx),
+                self.ctx_remaining(ctx)
+                    .saturating_sub(Duration::from_millis(50)),
                 Box::pin(self.dial_leaf(&leaf, &target, 0)),
             )
             .await
             .map_err(|_| msg("dns connect timeout".to_string()))
             .and_then(|result| result.map_err(|e| msg(e.to_string())));
             return match result {
-                Ok(stream) => {
-                    self.dns_state.detour_failures.lock().unwrap().remove(&leaf);
-                    Ok(stream)
-                }
+                Ok(stream) => Ok((stream, Some(guard))),
                 Err(error) => {
-                    self.dns_state
-                        .detour_failures
-                        .lock()
-                        .unwrap()
-                        .insert(leaf.clone(), (Instant::now(), error.to_string()));
+                    guard.failure(&error.to_string());
+                    self.log(
+                        common::LogLevel::Warn,
+                        format!(
+                            "dns detour dial failed network=tcp class={} cooldown_ms={}",
+                            error_class(&error.to_string()),
+                            DETOUR_COOLDOWN.as_millis()
+                        ),
+                    );
                     Err(msg(format!(
                         "detour {leaf} -> {}:{port}: {error}",
                         remote.server
@@ -1668,7 +1866,7 @@ impl Engine {
         .await
         .map_err(|_| msg(format!("dns: connect {}:{port} timeout", remote.server)))?
         .map_err(|e| msg(format!("{}:{port}: {e}", remote.server)))?;
-        Ok(Box::pin(stream))
+        Ok((Box::pin(stream), None))
     }
 
     async fn https_exchange(
@@ -1712,11 +1910,19 @@ impl Engine {
         if method != "GET" {
             request.extend_from_slice(&body);
         }
+        // Pool key includes the resolved leaf: a selector
+        // switch must not reuse the previous leaf's connection.
+        let pool_leaf = remote
+            .detour
+            .as_deref()
+            .and_then(|detour| self.resolve_group(detour, 0).ok())
+            .unwrap_or_default();
         let pool_key = format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}",
             remote.server,
             remote.server_port.unwrap_or(443),
             remote.detour.as_deref().unwrap_or(""),
+            pool_leaf,
             host,
             remote.tls_insecure
         );
@@ -1742,10 +1948,29 @@ impl Engine {
             let mut tls = match pooled {
                 Some(stream) => stream,
                 None => {
-                    let stream = self.dial_remote(remote, 443, ctx).await?;
-                    tokio::time::timeout(self.ctx_remaining(ctx), tls_connect(stream, remote))
-                        .await
-                        .map_err(|_| msg("dns: tls handshake timeout"))??
+                    let (stream, mut guard) = self.dial_remote_guarded(remote, 443, ctx).await?;
+                    let tls = tokio::time::timeout(
+                        self.ctx_remaining(ctx)
+                            .saturating_sub(Duration::from_millis(50)),
+                        tls_connect(stream, remote),
+                    )
+                    .await
+                    .map_err(|_| msg("dns: tls handshake timeout"))
+                    .and_then(|result| result);
+                    match tls {
+                        Ok(tls) => {
+                            if let Some(guard) = &mut guard {
+                                guard.success();
+                            }
+                            tls
+                        }
+                        Err(error) => {
+                            if let Some(guard) = &mut guard {
+                                guard.failure(&error.to_string());
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
             };
             match self.https_round_trip(&mut tls, &request, ctx).await {
@@ -1776,6 +2001,23 @@ impl Engine {
                 }
                 Err(error) => {
                     if from_pool && attempt == 0 {
+                        // A pooled connection that stalls (not a
+                        // clean idle close) means the detour
+                        // path died: drain the rest of the pool
+                        // so each query does not burn one, and
+                        // trip the breaker so the fresh retry
+                        // fails fast instead of paying again.
+                        if error_class(&error.to_string()) == "timeout" {
+                            self.dns_state.doh_pool.lock().unwrap().remove(&pool_key);
+                            if let Some(detour) = &remote.detour {
+                                self.detour_record_failure(
+                                    detour,
+                                    &pool_leaf,
+                                    "tcp",
+                                    &error.to_string(),
+                                );
+                            }
+                        }
                         continue;
                     }
                     return Err(error);
@@ -3324,24 +3566,40 @@ impl Engine {
         inbound: &str,
     ) -> Result<Message, CoreError> {
         let leaf = self.resolve_group_network(detour, 0, "udp")?;
-        let dst = common::UdpAddr::new(addr.ip().to_string(), addr.port());
-        let conn = Box::pin(self.listen_packet_leaf(&leaf, &dst, inbound, 0)).await?;
-        conn.send_to(&query.encode(), &dst).await?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(msg("dns: udp timeout"));
-            }
-            let (_src, payload) = tokio::time::timeout(remaining, conn.recv_from())
-                .await
-                .map_err(|_| msg("dns: udp timeout"))??;
-            if let Ok(resp) = Message::decode(&payload) {
-                if resp.id == query.id {
-                    return Ok(resp);
+        let mut guard = self
+            .detour_acquire(
+                detour,
+                &leaf,
+                "udp",
+                timeout.saturating_sub(Duration::from_millis(50)),
+            )
+            .await?;
+        let result = async {
+            let dst = common::UdpAddr::new(addr.ip().to_string(), addr.port());
+            let conn = Box::pin(self.listen_packet_leaf(&leaf, &dst, inbound, 0)).await?;
+            conn.send_to(&query.encode(), &dst).await?;
+            let deadline = Instant::now() + timeout.saturating_sub(Duration::from_millis(50));
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(msg("dns: udp timeout"));
+                }
+                let (_src, payload) = tokio::time::timeout(remaining, conn.recv_from())
+                    .await
+                    .map_err(|_| msg("dns: udp timeout"))??;
+                if let Ok(resp) = Message::decode(&payload) {
+                    if resp.id == query.id {
+                        return Ok(resp);
+                    }
                 }
             }
         }
+        .await;
+        match &result {
+            Ok(_) => guard.success(),
+            Err(error) => guard.failure(&error.to_string()),
+        }
+        result
     }
 
     // ---- mdns (dns/transport/mdns) ----

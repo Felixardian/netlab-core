@@ -2115,7 +2115,11 @@ impl Engine {
                         // node alive with the old delay.
                         self.log(
                             LogLevel::Warn,
-                            format!("urltest probe {name} failed: {error}"),
+                            format!(
+                                "urltest probe failed {} {}",
+                                crate::urltest::member_descriptor(self, name),
+                                crate::urltest::probe_error_summary(&error.to_string())
+                            ),
                         );
                         if let Some(entry) = self.manual_delays.lock().unwrap().get_mut("__clash__")
                         {

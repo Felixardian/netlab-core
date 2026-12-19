@@ -604,3 +604,70 @@ async fn dns_resolve_domain_chases_bare_cname() {
         .to_string();
     assert!(error.contains("CNAME loop"), "{error}");
 }
+
+#[tokio::test]
+async fn dns_detour_breaker_single_probe_then_fast_fail() {
+    // Blackhole HTTP proxy: accepts, never answers CONNECT.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let counter = accepts.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _stream = stream;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+        }
+    });
+    let json = format!(
+        r#"{{
+          "dns": {{
+            "servers": [{{"type":"https","tag":"doh","server":"127.0.0.1","server_port":443,"detour":"lan"}}],
+            "final": "doh",
+            "timeout": "600ms"
+          }},
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"http","tag":"lan","server":"127.0.0.1","server_port":{}}}
+          ],
+          "route": {{"final": "direct"}}
+        }}"#,
+        proxy_addr.port()
+    );
+    let engine = Arc::new(Engine::new(option::parse(&json).unwrap()));
+    // Concurrent queries for different names: only one probe
+    // may dial the dead detour; the rest share its verdict.
+    let started = std::time::Instant::now();
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let engine = engine.clone();
+        tasks.push(tokio::spawn(async move {
+            engine
+                .dns_exchange(&Message::query(i, &format!("n{i}.test"), TYPE_A), "in")
+                .await
+                .map_err(|e| e.to_string())
+        }));
+    }
+    for task in tasks {
+        assert!(task.await.unwrap().is_err());
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "concurrent first wave must dial the dead detour once"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    // Within cooldown: fast fail, no new dial.
+    let started = std::time::Instant::now();
+    let error = engine
+        .dns_exchange(&Message::query(99, "later.test", TYPE_A), "in")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("circuit"), "unexpected error: {error}");
+    assert!(started.elapsed() < std::time::Duration::from_millis(300));
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+}

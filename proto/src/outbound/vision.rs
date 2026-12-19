@@ -3,8 +3,8 @@
 //!
 //! Padding format: first block prefixed with the user UUID, then
 //! blocks of [command u8][content len u16 BE][padding len u16 BE]
-//! [content][padding]. Commands: 0 continue, 1 padding-direct,
-//! 2 padding-end. Write side filters the first 8 packets for
+//! [content][padding]. Commands: 0 continue, 1 padding-end,
+//! 2 padding-direct. Write side filters the first 8 packets for
 //! inner TLS (ClientHello / ServerHello, TLS 1.3 supported
 //! versions) like filterTLS; padding length: content < 900 and
 //! inner TLS -> pad to 900+rand(500), else rand(256). Content is
@@ -41,68 +41,145 @@ const CHUNK: usize = 8192;
 
 #[derive(Default)]
 struct Filter {
-    packets_left: i32,
+    /// Separate counters per direction: a shared counter was
+    /// drained by both sides, so small handshake fragments
+    /// could exhaust filtering before the ServerHello was
+    /// parsed and XTLS never enabled (uplink then sent
+    /// padding-end to a server that had spliced direct,
+    /// surfacing as inner-TLS decrypt failure at HEAD).
+    read_packets_left: i32,
+    write_packets_left: i32,
     is_tls: bool,
     is_tls12_or_above: bool,
     enable_xtls: bool,
-    remaining_server_hello: i32,
     cipher: u16,
+    /// Reassembled ServerHello record: padding-block content
+    /// fragments are arbitrary, so the cipher offset and the
+    /// supported_versions extension may straddle fragments.
+    /// Parsing only the first fragment (and requiring >=79
+    /// bytes in it) missed both in that case.
+    server_hello: Vec<u8>,
+    server_hello_expected: usize,
+    server_hello_done: bool,
 }
 
 impl Filter {
     fn new() -> Self {
         Self {
-            packets_left: 8,
-            remaining_server_hello: -1,
+            read_packets_left: 8,
+            write_packets_left: 8,
             ..Default::default()
         }
     }
-    /// vision.go filterTLS (single buffer).
-    fn filter(&mut self, buffer: &[u8]) {
-        if self.packets_left <= 0 {
+
+    fn packets_left(&self) -> i32 {
+        self.write_packets_left
+    }
+
+    /// vision.go filterTLS, write direction (ClientHello).
+    fn filter_write(&mut self, buffer: &[u8]) {
+        if self.write_packets_left <= 0 {
             return;
         }
-        self.packets_left -= 1;
-        if buffer.len() > 6 {
-            if buffer[0] == 22 && buffer[1] == 3 && buffer[2] == 3 {
-                self.is_tls = true;
-                if buffer[5] == 2 {
-                    self.is_tls12_or_above = true;
-                    self.remaining_server_hello =
-                        (((buffer[3] as i32) << 8) | buffer[4] as i32) + 5;
-                    if buffer.len() >= 79 && self.remaining_server_hello >= 79 {
-                        let session_id_len = buffer[43] as usize;
-                        if buffer.len() >= 43 + session_id_len + 3 {
-                            self.cipher = u16::from_be_bytes([
-                                buffer[43 + session_id_len + 1],
-                                buffer[43 + session_id_len + 2],
-                            ]);
-                        }
-                    }
+        self.write_packets_left -= 1;
+        if buffer.len() > 6
+            && buffer[0] == 22
+            && buffer[1] == 3
+            && (buffer[2] == 3 || buffer[5] == 1)
+        {
+            self.is_tls = true;
+        }
+    }
+
+    /// vision.go filterTLS, read direction (ServerHello).
+    /// A ServerHello is always parsed until complete, even if
+    /// the packet budget ran out on earlier fragments.
+    fn filter_read(&mut self, buffer: &[u8]) {
+        if self.server_hello_expected > 0 && !self.server_hello_done {
+            let want = self.server_hello_expected - self.server_hello.len();
+            let take = want.min(buffer.len());
+            self.server_hello.extend_from_slice(&buffer[..take]);
+            self.parse_server_hello();
+            return;
+        }
+        if self.server_hello_done {
+            return;
+        }
+        let is_server_hello = buffer.len() > 6
+            && buffer[0] == 22
+            && buffer[1] == 3
+            && buffer[2] == 3
+            && buffer[5] == 2;
+        if !is_server_hello {
+            if self.read_packets_left > 0 {
+                self.read_packets_left -= 1;
+                if buffer.len() > 6 && buffer[0] == 22 && buffer[1] == 3 {
+                    self.is_tls = true;
                 }
-            } else if buffer[0] == 22 && buffer[1] == 3 && buffer[5] == 1 {
-                self.is_tls = true;
+            }
+            return;
+        }
+        self.is_tls = true;
+        self.is_tls12_or_above = true;
+        self.server_hello_expected = (((buffer[3] as usize) << 8) | buffer[4] as usize) + 5;
+        let take = self.server_hello_expected.min(buffer.len());
+        self.server_hello.extend_from_slice(&buffer[..take]);
+        self.parse_server_hello();
+    }
+
+    fn parse_server_hello(&mut self) {
+        let buffer = &self.server_hello;
+        // Cipher sits after version+random+session id; parse as
+        // soon as those bytes have arrived, whatever the
+        // fragment size (the old >=79-in-first-fragment rule
+        // missed short session ids and split records).
+        if self.cipher == 0 && buffer.len() > 43 {
+            let session_id_len = buffer[43] as usize;
+            if buffer.len() >= 44 + session_id_len + 2 {
+                self.cipher =
+                    u16::from_be_bytes([buffer[44 + session_id_len], buffer[45 + session_id_len]]);
             }
         }
-        if self.remaining_server_hello > 0 {
-            let end = (self.remaining_server_hello as usize).min(buffer.len());
-            self.remaining_server_hello -= end as i32;
-            // tls13SupportedVersions = 00 2b 00 02 03 04
-            if buffer[..end]
-                .windows(6)
-                .any(|w| w == [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04])
-            {
-                if [0x1301, 0x1302, 0x1303].contains(&self.cipher) {
-                    self.enable_xtls = true;
-                }
-                self.packets_left = 0;
-            } else if self.remaining_server_hello == 0 {
-                self.packets_left = 0;
-            }
+        // tls13SupportedVersions = 00 2b 00 02 03 04, searched
+        // in the reassembled record so a split across padding
+        // fragments still matches.
+        if buffer
+            .windows(6)
+            .any(|w| w == [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04])
+            && [0x1301, 0x1302, 0x1303].contains(&self.cipher)
+        {
+            self.enable_xtls = true;
+        }
+        if self.server_hello.len() >= self.server_hello_expected {
+            self.server_hello_done = true;
+            self.read_packets_left = 0;
         }
     }
 }
 
+/// Whether `data` contains an inner TLS application-data
+/// record anywhere, not only at offset 0: the inner TLS stack
+/// may coalesce CCS + Finished, or ClientHello + CCS +
+/// Finished, into one write, and checking only the first
+/// record missed the padding-direct transition.
+fn contains_app_data(data: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos + 5 <= data.len() {
+        let record_type = data[pos];
+        if data[pos + 1] != 3 {
+            return false;
+        }
+        if record_type == 23 {
+            return true;
+        }
+        if record_type != 20 && record_type != 21 && record_type != 22 {
+            return false;
+        }
+        let len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
+        pos += 5 + len;
+    }
+    false
+}
 fn padding_block(uuid: Option<&[u8; 16]>, command: u8, content: &[u8], is_tls: bool) -> Vec<u8> {
     let rand = transport::tls13::rand_bytes(2);
     let padding_len = if content.len() < 900 && is_tls {
@@ -167,9 +244,18 @@ fn wrap_vless(
                     }
                     let (is_tls, is_tls12, enable_xtls, packets_left) = {
                         let mut f = write_filter.lock().unwrap();
-                        f.filter(data);
-                        (f.is_tls, f.is_tls12_or_above, f.enable_xtls, f.packets_left)
+                        f.filter_write(data);
+                        (
+                            f.is_tls,
+                            f.is_tls12_or_above,
+                            f.enable_xtls,
+                            f.packets_left(),
+                        )
                     };
+                    if let Some(splice) = &splice_write {
+                        let f = write_filter.lock().unwrap();
+                        splice.set_diag(f.enable_xtls, f.cipher, f.server_hello_done);
+                    }
                     // vision.go Write: the first inner
                     // application-data record ends padding —
                     // commandPaddingDirect when XTLS is
@@ -180,8 +266,7 @@ fn wrap_vless(
                     // needs the splice handover; without it
                     // (server side, transports) end padding
                     // inside the outer TLS instead.
-                    let is_app_data =
-                        data.len() > 6 && data[0] == 23 && data[1] == 3 && data[2] == 3;
+                    let is_app_data = contains_app_data(data);
                     let command = if is_tls && is_app_data {
                         if enable_xtls && splice_write.is_some() {
                             COMMAND_DIRECT
@@ -193,6 +278,11 @@ fn wrap_vless(
                     } else {
                         COMMAND_CONTINUE
                     };
+                    if command != COMMAND_CONTINUE {
+                        if let Some(splice) = &splice_write {
+                            splice.set_diag_uplink_command(command);
+                        }
+                    }
                     let block = padding_block(write_uuid.as_ref(), command, data, is_tls);
                     write_uuid = None;
                     if wr.write_all(&block).await.is_err() {
@@ -349,7 +439,10 @@ fn wrap_vless(
                     let data: Vec<u8> = pending.drain(..take).collect();
                     {
                         let mut f = filter.lock().unwrap();
-                        f.filter(&data);
+                        f.filter_read(&data);
+                        if let Some(splice) = &splice {
+                            splice.set_diag(f.enable_xtls, f.cipher, f.server_hello_done);
+                        }
                     }
                     if app_wr.write_all(&data).await.is_err() {
                         break 'outer;
@@ -481,6 +574,38 @@ mod tests {
         // No TLS 1.3 ServerHello seen: first application data
         // ends padding inside the outer TLS (vision.go Write).
         assert_eq!(commands, vec![COMMAND_CONTINUE, COMMAND_END]);
+    }
+
+    #[test]
+    fn filter_reassembles_split_server_hello() {
+        // ServerHello split into tiny fragments (cipher and
+        // supported_versions straddling fragments) must still
+        // enable XTLS; the old first-fragment parse missed it.
+        let mut hello = vec![22u8, 3, 3, 0, 0, 2, 0, 0, 0, 3, 3];
+        hello.resize(43, 0);
+        hello.push(0); // session id len 0
+        hello.extend_from_slice(&[0x13, 0x02]); // cipher
+        hello.push(0);
+        hello.extend_from_slice(&6u16.to_be_bytes());
+        hello.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        let record_len = (hello.len() - 5) as u16;
+        hello[3..5].copy_from_slice(&record_len.to_be_bytes());
+        let mut filter = Filter::new();
+        for chunk in hello.chunks(7) {
+            filter.filter_read(chunk);
+        }
+        assert!(filter.enable_xtls, "split ServerHello must enable xtls");
+        assert_eq!(filter.cipher, 0x1302);
+        assert!(filter.server_hello_done);
+    }
+
+    #[test]
+    fn contains_app_data_scans_coalesced_records() {
+        // CCS + application-data coalesced in one write.
+        let data = [20u8, 3, 3, 0, 1, 1, 23, 3, 3, 0, 4, 1, 2, 3, 4];
+        assert!(contains_app_data(&data));
+        let hello_only = [22u8, 3, 1, 0, 4, 1, 0, 0, 0];
+        assert!(!contains_app_data(&hello_only));
     }
 
     #[tokio::test]

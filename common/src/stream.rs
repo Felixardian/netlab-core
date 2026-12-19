@@ -41,6 +41,16 @@ pub struct VisionSplice {
     raw_write: AtomicBool,
     write_acked_bytes: AtomicU64,
     write_ack_notify: Notify,
+    /// Desensitized diagnostics (no addresses/names): whether
+    /// the inner ServerHello enabled XTLS, its cipher, and
+    /// which padding command the uplink ended with
+    /// (0 none, 1 end, 2 direct). Logged on urltest failure
+    /// so a decrypt failure can be attributed to the splice
+    /// state instead of guessed.
+    diag_enable_xtls: AtomicBool,
+    diag_cipher: std::sync::atomic::AtomicU16,
+    diag_uplink_command: std::sync::atomic::AtomicU8,
+    diag_server_hello_seen: AtomicBool,
 }
 
 impl VisionSplice {
@@ -52,6 +62,30 @@ impl VisionSplice {
     pub fn set_raw_read(&self) {
         self.raw_read.store(true, Ordering::SeqCst);
         self.ack_notify.notify_waiters();
+    }
+    pub fn set_diag(&self, enable_xtls: bool, cipher: u16, server_hello_seen: bool) {
+        self.diag_enable_xtls.store(enable_xtls, Ordering::SeqCst);
+        if cipher != 0 {
+            self.diag_cipher.store(cipher, Ordering::SeqCst);
+        }
+        if server_hello_seen {
+            self.diag_server_hello_seen.store(true, Ordering::SeqCst);
+        }
+    }
+    pub fn set_diag_uplink_command(&self, command: u8) {
+        self.diag_uplink_command.store(command, Ordering::SeqCst);
+    }
+    /// One-line desensitized splice state for failure logs.
+    pub fn diag_summary(&self) -> String {
+        format!(
+            "vision xtls={} cipher={:#06x} server_hello={} uplink_cmd={} raw_read={} raw_write={}",
+            self.diag_enable_xtls.load(Ordering::SeqCst),
+            self.diag_cipher.load(Ordering::SeqCst),
+            self.diag_server_hello_seen.load(Ordering::SeqCst),
+            self.diag_uplink_command.load(Ordering::SeqCst),
+            self.raw_read(),
+            self.raw_write()
+        )
     }
     pub fn raw_read(&self) -> bool {
         self.raw_read.load(Ordering::SeqCst)
