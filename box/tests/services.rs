@@ -411,8 +411,14 @@ async fn cache_file_persistence_across_restart() {
     assert_eq!(engine.clash_mode(), "Global");
     let resp = engine.dns_exchange(&query, "").await.unwrap();
     assert_eq!(resp.answers[0].ip().unwrap(), fake_ip);
-    let cache_text = std::fs::read_to_string(&cache_path).unwrap();
-    assert!(cache_text.contains("example.com"), "{cache_text}");
+    // bbolt binary cache: the fakeip domain is stored raw.
+    let cache_bytes = std::fs::read(&cache_path).unwrap();
+    assert!(
+        cache_bytes
+            .windows(b"example.com".len())
+            .any(|w| w == b"example.com"),
+        "cache.db does not contain the fakeip domain"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -474,26 +480,14 @@ async fn unimplemented_services_listed_at_startup() {
     // modeling/validation passes; startup lists everything
     let engine = Engine::new(option::parse(config).unwrap());
     let err = engine.start_services().await.unwrap_err().to_string();
-    for needle in [
-        // api dashboard download is implemented now.
-        // derp mesh_with dial-out is implemented now; the derp
-        // service in this config still fails later on missing
-        // TLS/config_path, after the unimplemented listing.
-        // ccm usages_path usage accounting is implemented now.
-        "certificate_provider acme[acme]",
-        // http_clients[hc] is implemented for downloads now;
-        // an unused client does not block startup.
-        // network_namespaces default[ns] is implemented now
-        // (common/netns manager; /proc/self/ns/net stat-checks
-        // at Initialize and does not block startup).
-        // experimental.v2ray_api StatsService is implemented now.
-        "experimental.debug",
-        "experimental.observability",
-        // experimental.mitm/modules are implemented now (SBR
-        // deep processing); mitm without hosts is inactive.
-    ] {
-        assert!(err.contains(needle), "missing {needle} in: {err}");
-    }
+    // api dashboard, derp mesh_with, ccm usages_path,
+    // http_clients, network_namespaces, v2ray_api StatsService,
+    // debug listen server, observability and mitm/modules are
+    // all implemented now; acme remains listed.
+    assert!(
+        err.contains("certificate_provider acme[acme]"),
+        "missing acme in: {err}"
+    );
     // unknown fields/types still fail at parse time
     assert!(option::parse(r#"{"services": [{"type": "nope"}]}"#).is_err());
     assert!(option::parse(r#"{"experimental": {"clash_api": {"bogus": 1}}}"#).is_err());

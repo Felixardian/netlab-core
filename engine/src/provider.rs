@@ -31,8 +31,10 @@
 //! Deviations (explicit): node replacement is atomic per provider (a
 //! subscription with an unported node type fails the whole update and
 //! old nodes are kept; SBR retains per-node), local watching polls the
-//! file instead of fsnotify, `initial_path` errors because there is no
-//! cache_file layer yet, provider endpoints are unimplemented
+//! file instead of fsnotify, remote caching follows remote.go
+//! loadCacheFile (cache_file outbound_provider SavedBinary with
+//! urlHash guard, path file MD5 validation, initial_path seed),
+//! provider endpoints are unimplemented
 //! (Clash wireguard/tailscale/masque proxies skipped with a counted
 //! log note; unknown Clash types likewise, SBR skips silently), health-check results are exposed per
 //! provider instead of a shared history storage, default User-Agent is
@@ -355,28 +357,110 @@ impl Engine {
                     self.spawn_health_loop(provider.tag.clone(), health_check.clone());
                 }
                 ProviderKind::Remote {
+                    url,
                     path,
                     initial_path,
                     update_interval,
                     health_check,
                     ..
                 } => {
-                    if initial_path.is_some() {
-                        return Err(msg(format!(
-                            "provider/remote[{}]: provider initial_path requires cache_file (unimplemented)",
-                            provider.tag
-                        )));
+                    if path.is_some() && initial_path.is_some() {
+                        return Err(msg("provider path and initial_path are mutually exclusive"));
                     }
+                    if initial_path.is_some() && self.cache_file().is_none() {
+                        return Err(msg("provider initial_path requires cache_file"));
+                    }
+                    // remote.go loadCacheFile.
+                    let url_hash = crate::services::sha256_hash(url.as_bytes());
+                    let saved = self
+                        .cache_file()
+                        .and_then(|cache| cache.load_subscription(&provider.tag))
+                        .filter(|saved| {
+                            if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
+                                self.log(
+                                    common::LogLevel::Info,
+                                    "cached outbound provider was downloaded from another URL, will refetch",
+                                );
+                                false
+                            } else {
+                                true
+                            }
+                        });
                     let mut loaded_from_cache = false;
                     let mut cache_age: Option<Duration> = None;
                     if let Some(cache_path) = path {
                         if let Ok(content) = std::fs::read_to_string(cache_path) {
+                            let valid = match &saved {
+                                Some(saved) => {
+                                    crate::services::md5_hash(content.as_bytes()) == saved.hash
+                                }
+                                None => true,
+                            };
+                            if !valid {
+                                self.log(
+                                    common::LogLevel::Warn,
+                                    "load outbound provider cache file failed: validation failed",
+                                );
+                            } else {
+                                loaded_from_cache =
+                                    self.load_cached_remote(&provider.tag, &content).is_ok();
+                                cache_age = std::fs::metadata(cache_path)
+                                    .and_then(|m| m.modified())
+                                    .ok()
+                                    .and_then(|t| t.elapsed().ok());
+                            }
+                        }
+                    } else if let Some(saved) = &saved {
+                        if !saved.content.is_empty() {
+                            let content = String::from_utf8_lossy(&saved.content).into_owned();
                             loaded_from_cache =
                                 self.load_cached_remote(&provider.tag, &content).is_ok();
-                            cache_age = std::fs::metadata(cache_path)
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .and_then(|t| t.elapsed().ok());
+                            cache_age = (saved.last_updated_unix > 0).then(|| {
+                                Duration::from_secs(
+                                    (std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs() as i64)
+                                        .unwrap_or(0)
+                                        - saved.last_updated_unix)
+                                        .max(0) as u64,
+                                )
+                            });
+                        }
+                    }
+                    if loaded_from_cache {
+                        if let Some(saved) = &saved {
+                            let mut states = self.providers_state.lock().unwrap();
+                            let state = states.entry(provider.tag.clone()).or_default();
+                            if !saved.last_etag.is_empty() {
+                                state.etag = saved.last_etag.clone();
+                            }
+                            if saved.last_updated_unix > 0 {
+                                state.updated_at = Some(
+                                    std::time::UNIX_EPOCH
+                                        + Duration::from_secs(saved.last_updated_unix as u64),
+                                );
+                            }
+                        }
+                    } else if let Some(seed) = initial_path {
+                        match std::fs::read_to_string(seed)
+                            .map_err(|e| e.to_string())
+                            .and_then(|content| {
+                                self.load_cached_remote(&provider.tag, &content)
+                                    .map_err(|e| e.to_string())
+                            }) {
+                            Ok(()) => {
+                                loaded_from_cache = true;
+                                cache_age = std::fs::metadata(seed)
+                                    .and_then(|m| m.modified())
+                                    .ok()
+                                    .and_then(|t| t.elapsed().ok());
+                            }
+                            Err(error) => {
+                                self.log(
+                                    common::LogLevel::Warn,
+                                    format!("load outbound provider initial path failed: {error}"),
+                                );
+                            }
                         }
                     }
                     if !loaded_from_cache {
@@ -623,12 +707,26 @@ impl Engine {
         let client = self.resolve_http_client(http_client, download_detour)?;
         let response = self.http_get(url, user_agent, &etag, &client).await?;
         if response.status == 304 {
-            let mut states = self.providers_state.lock().unwrap();
-            let state = states.entry(tag.to_string()).or_default();
-            if response.subscription.is_some() {
-                state.subscription = response.subscription;
+            let now = SystemTime::now();
+            let now_unix = now
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            {
+                let mut states = self.providers_state.lock().unwrap();
+                let state = states.entry(tag.to_string()).or_default();
+                if response.subscription.is_some() {
+                    state.subscription = response.subscription;
+                }
+                state.updated_at = Some(now);
             }
-            state.updated_at = Some(SystemTime::now());
+            if let Some(cache) = self.cache_file() {
+                if let Some(mut saved) = cache.load_subscription(tag) {
+                    saved.last_updated_unix = now_unix;
+                    saved.url_hash = crate::services::sha256_hash(url.as_bytes()).to_vec();
+                    cache.save_subscription(tag, &saved);
+                }
+            }
             return Ok(());
         }
         if response.status != 200 {
@@ -651,16 +749,17 @@ impl Engine {
             }
             state.updated_at = Some(SystemTime::now());
         }
+        // remote.go saveCacheFile: raw header + info line +
+        // content, to the path file and/or cache_file record.
+        let mut cached = String::from("# sing-box-provider-raw: v1\n");
+        if let Some(info) = info {
+            cached.push_str(&format!(
+                "# upload={}; download={}; total={}; expire={};\n",
+                info.upload, info.download, info.total, info.expire
+            ));
+        }
+        cached.push_str(body);
         if let Some(cache_path) = cache_path {
-            // remote.go saveCacheFile: raw header + info line + content.
-            let mut cached = String::from("# sing-box-provider-raw: v1\n");
-            if let Some(info) = info {
-                cached.push_str(&format!(
-                    "# upload={}; download={}; total={}; expire={};\n",
-                    info.upload, info.download, info.total, info.expire
-                ));
-            }
-            cached.push_str(body);
             if let Some(parent) = std::path::Path::new(cache_path).parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent).map_err(|e| {
@@ -668,8 +767,32 @@ impl Engine {
                     })?;
                 }
             }
-            std::fs::write(cache_path, cached)
+            std::fs::write(cache_path, &cached)
                 .map_err(|e| msg(format!("save outbound provider cache file: {e}")))?;
+        }
+        if let Some(cache) = self.cache_file() {
+            let now_unix = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            cache.save_subscription(
+                tag,
+                &crate::services::SavedBinary {
+                    hash: if cache_path.is_some() {
+                        crate::services::md5_hash(cached.as_bytes())
+                    } else {
+                        [0; 16]
+                    },
+                    content: if cache_path.is_some() {
+                        Vec::new()
+                    } else {
+                        cached.into_bytes()
+                    },
+                    last_updated_unix: now_unix,
+                    last_etag: response.etag.clone(),
+                    url_hash: crate::services::sha256_hash(url.as_bytes()).to_vec(),
+                },
+            );
         }
         Ok(())
     }

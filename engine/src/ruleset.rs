@@ -9,9 +9,11 @@
 //! and `route/rule/rule_item_*.go` matching semantics, plus
 //! `route/rule/rule_item_rule_set.go` (match-source semantics).
 //!
-//! Deviations (explicit): no cache_file layer — remote caching uses
-//! the SBR `path` field as a plain file (content + `.etag` sidecar);
-//! without `path`, remote sets live in memory only. Local file
+//! Remote caching follows rule_set_remote.go loadCacheFile: the
+//! cache_file rule_set bucket stores a SavedBinary (content, or
+//! MD5 hash when `path` holds the file), urlHash guards against
+//! URL changes, and initial_path seeds only when the cache is
+//! empty. Local file
 //! watching is 1s mtime polling (official: fsnotify). Update failure
 //! keeps previous rules (official logs and keeps serving). Initial
 //! remote fetch failure is non-fatal (official rule_set_remote.go
@@ -190,6 +192,7 @@ impl Engine {
             .rule_set_def(tag)
             .ok_or_else(|| msg(format!("unknown rule-set: {tag}")))?;
         let RuleSetKind::Remote {
+            url,
             path,
             initial_path,
             format,
@@ -198,27 +201,115 @@ impl Engine {
         else {
             return Err(msg(format!("rule-set {tag} is not remote")));
         };
-        // SBR cache path / official initial_path: load from file
-        // first; fetch failure afterwards is non-fatal.
-        let seed_path = path
-            .as_ref()
-            .or(initial_path.as_ref())
-            .map(|p| p.replace("{tag}", tag));
+        if path.is_some() && initial_path.is_some() {
+            return Err(msg("rule-set path and initial_path are mutually exclusive"));
+        }
+        if initial_path.is_some() && self.cache_file().is_none() {
+            return Err(msg("rule-set initial_path requires cache_file"));
+        }
+        // rule_set_remote.go loadCacheFile.
+        let url = url.replace("{tag}", tag);
+        let url_hash = crate::services::sha256_hash(url.as_bytes());
         let mut seeded = false;
-        if let Some(seed) = &seed_path {
-            if let Ok(content) = std::fs::read(seed) {
-                if let Ok(rules) = Self::parse_rule_set_content(format, &content) {
-                    let etag = std::fs::read_to_string(format!("{seed}.etag")).unwrap_or_default();
+        let saved = self
+            .cache_file()
+            .and_then(|cache| cache.load_rule_set(tag))
+            .filter(|saved| {
+                if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
+                    self.log(
+                        common::LogLevel::Info,
+                        "cached rule-set was downloaded from another URL, will refetch",
+                    );
+                    false
+                } else {
+                    true
+                }
+            });
+        if let Some(path) = path.as_ref().map(|p| p.replace("{tag}", tag)) {
+            if let Ok(content) = std::fs::read(&path) {
+                let valid = match &saved {
+                    Some(saved) => crate::services::md5_hash(&content) == saved.hash,
+                    None => true,
+                };
+                if !valid {
+                    self.log(
+                        common::LogLevel::Warn,
+                        "load rule-set cache file failed: validation failed",
+                    );
+                } else if let Ok(rules) = Self::parse_rule_set_content(format, &content) {
+                    let etag = saved
+                        .as_ref()
+                        .map(|saved| saved.last_etag.clone())
+                        .filter(|etag| !etag.is_empty())
+                        .unwrap_or_else(|| {
+                            std::fs::read_to_string(format!("{path}.etag")).unwrap_or_default()
+                        });
+                    let last_updated = saved
+                        .as_ref()
+                        .map(|saved| saved.last_updated_unix)
+                        .filter(|unix| *unix > 0)
+                        .map(|unix| {
+                            std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix as u64)
+                        })
+                        .or_else(|| std::fs::metadata(&path).and_then(|m| m.modified()).ok());
                     self.rule_sets_state.lock().unwrap().insert(
                         tag.to_string(),
                         RuleSetState {
                             rules,
                             etag,
                             loaded: true,
-                            last_updated: std::fs::metadata(seed).and_then(|m| m.modified()).ok(),
+                            last_updated,
                         },
                     );
                     seeded = true;
+                }
+            }
+        } else if let Some(saved) = &saved {
+            if !saved.content.is_empty() {
+                if let Ok(rules) = Self::parse_rule_set_content(format, &saved.content) {
+                    self.rule_sets_state.lock().unwrap().insert(
+                        tag.to_string(),
+                        RuleSetState {
+                            rules,
+                            etag: saved.last_etag.clone(),
+                            loaded: true,
+                            last_updated: (saved.last_updated_unix > 0).then(|| {
+                                std::time::UNIX_EPOCH
+                                    + std::time::Duration::from_secs(saved.last_updated_unix as u64)
+                            }),
+                        },
+                    );
+                    seeded = true;
+                }
+            }
+        }
+        if !seeded {
+            if let Some(seed) = initial_path.as_ref().map(|p| p.replace("{tag}", tag)) {
+                match std::fs::read(&seed)
+                    .map_err(|e| e.to_string())
+                    .and_then(|content| {
+                        Self::parse_rule_set_content(format, &content).map_err(|e| e.to_string())
+                    }) {
+                    Ok(rules) => {
+                        self.rule_sets_state.lock().unwrap().insert(
+                            tag.to_string(),
+                            RuleSetState {
+                                rules,
+                                etag: String::new(),
+                                loaded: true,
+                                last_updated: std::fs::metadata(&seed)
+                                    .and_then(|m| m.modified())
+                                    .ok(),
+                            },
+                        );
+                        seeded = true;
+                    }
+                    Err(error) => {
+                        self.log(
+                            common::LogLevel::Warn,
+                            format!("load rule-set initial path failed: {error}"),
+                        );
+                    }
                 }
             }
         }
@@ -376,6 +467,22 @@ impl Engine {
             .unwrap_or_default();
         let response = self.http_get(&url, None, &etag, &client).await?;
         if response.status == 304 {
+            // fetch: refresh lastUpdated and re-save the
+            // cache record, keeping content/hash.
+            let now = std::time::SystemTime::now();
+            if let Some(cache) = self.cache_file() {
+                if let Some(mut saved) = cache.load_rule_set(tag) {
+                    saved.last_updated_unix = now
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    saved.url_hash = crate::services::sha256_hash(url.as_bytes()).to_vec();
+                    cache.save_rule_set(tag, &saved);
+                }
+            }
+            if let Some(state) = self.rule_sets_state.lock().unwrap().get_mut(tag) {
+                state.last_updated = Some(now);
+            }
             return Ok(());
         }
         if response.status != 200 {
@@ -394,6 +501,30 @@ impl Engine {
             if !response.etag.is_empty() {
                 let _ = std::fs::write(format!("{cache}.etag"), &response.etag);
             }
+        }
+        if let Some(cache) = self.cache_file() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            cache.save_rule_set(
+                tag,
+                &crate::services::SavedBinary {
+                    hash: if path.is_some() {
+                        crate::services::md5_hash(&response.body)
+                    } else {
+                        [0; 16]
+                    },
+                    content: if path.is_some() {
+                        Vec::new()
+                    } else {
+                        response.body.clone()
+                    },
+                    last_updated_unix: now,
+                    last_etag: response.etag.clone(),
+                    url_hash: crate::services::sha256_hash(url.as_bytes()).to_vec(),
+                },
+            );
         }
         self.rule_sets_state.lock().unwrap().insert(
             tag.to_string(),

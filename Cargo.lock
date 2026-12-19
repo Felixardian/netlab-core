@@ -5245,6 +5245,7 @@ dependencies = [
  "jaq-std",
  "jiff 0.2.46",
  "libc",
+ "md-5",
  "quinn",
  "rcgen",
  "regex",

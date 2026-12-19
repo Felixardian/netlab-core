@@ -557,6 +557,10 @@ impl ServiceInner {
                 .set_store_directory(directory)
                 .map_err(|e| e.to_string())?;
         }
+        // libbox host: a platform interface is present, so
+        // clash API /restart stays unmounted (clashapi
+        // server.go PlatformInterface check).
+        engine.set_platform_host(true);
         self.install_hooks(&engine);
         self.install_local_dns(&engine);
         engine

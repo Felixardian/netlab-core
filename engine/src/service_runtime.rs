@@ -4620,7 +4620,7 @@ async fn api_dispatch(
         }
         "SetGroupExpand" => {
             // SetGroupExpandRequest{groupTag=1, isExpand=2};
-            // official persists to cache_file, here process-local.
+            // persisted to cache_file group_expand bucket.
             let mut group = String::new();
             let mut expand = false;
             let mut reader = pw::Reader::new(request);
@@ -4633,6 +4633,7 @@ async fn api_dispatch(
                     _ => {}
                 }
             }
+            engine.store_group_expand(&group, expand);
             api_group_expand_map()
                 .lock()
                 .unwrap()
@@ -4911,6 +4912,7 @@ fn api_groups_message(engine: &Engine) -> Vec<u8> {
             .unwrap()
             .get(&(engine as *const Engine as usize, tag.clone()))
             .copied()
+            .or_else(|| engine.load_group_expand(&tag))
             .unwrap_or(false);
         pw::boolean(&mut group, 5, expand);
         for item in items {
@@ -7047,6 +7049,21 @@ async fn handle_api(engine: Arc<Engine>, mut stream: BoxStream, service: Arc<opt
             (framed, "application/grpc-web+proto")
         };
         write_http_response(&mut stream, 200, out_type, &out_body, &cors).await;
+        return;
+    }
+    // service/api/server.go: observability handler mounted
+    // at /observability/v1 with Bearer secret auth.
+    if request.path == "/observability/v1" || request.path.starts_with("/observability/v1/") {
+        engine
+            .handle_observability_api(
+                &mut stream,
+                service.secret.as_deref(),
+                &request.method,
+                &request.path,
+                &request.query,
+                request.header("authorization"),
+            )
+            .await;
         return;
     }
     // Dashboard static files (service/api/dashboard.go):

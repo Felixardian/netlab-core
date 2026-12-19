@@ -1462,13 +1462,32 @@ pub struct ObservabilityOptions {
     pub expose_sensitive: bool,
 }
 
+/// `option/debug.go` DebugOptions. The Go runtime knobs
+/// (gc_percent/max_stack/max_threads/panic_on_fault/trace_back/
+/// memory_limit) have no Rust runtime equivalent: they are
+/// modeled and accepted, applied as far as this kernel can
+/// (see engine services debug handling), never silently
+/// dropped at parse time. `oom_killer` presence is rejected
+/// at startup with the upstream text (debug.go
+/// checkDebugOptions).
+#[derive(Debug, Clone, Default)]
+pub struct DebugOptions {
+    pub listen: Option<String>,
+    pub gc_percent: Option<i64>,
+    pub max_stack: Option<i64>,
+    pub max_threads: Option<i64>,
+    pub panic_on_fault: Option<bool>,
+    pub trace_back: Option<String>,
+    pub memory_limit: Option<u64>,
+    pub oom_killer: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExperimentalOptions {
     pub cache_file: Option<CacheFileOptions>,
     pub clash_api: Option<ClashApiOptions>,
     pub v2ray_api: Option<V2RayApiOptions>,
-    /// DebugOptions present with any field set (Go runtime knobs).
-    pub debug_set: bool,
+    pub debug: Option<DebugOptions>,
     pub observability: Option<ObservabilityOptions>,
     pub http_rewrite: Option<crate::RewriteOptions>,
     pub mitm: Option<crate::MitmOptions>,
@@ -1641,7 +1660,23 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
             ],
             "experimental.debug",
         )?;
-        out.debug_set = !debug.is_empty();
+        let memory_limit = match debug.get("memory_limit") {
+            None => None,
+            Some(v) => Some(
+                parse_memory_bytes(v)
+                    .ok_or_else(|| invalid("experimental.debug: invalid memory_limit"))?,
+            ),
+        };
+        out.debug = Some(DebugOptions {
+            listen: get_str(debug, "listen").filter(|s| !s.is_empty()),
+            gc_percent: debug.get("gc_percent").and_then(Value::as_i64),
+            max_stack: debug.get("max_stack").and_then(Value::as_i64),
+            max_threads: debug.get("max_threads").and_then(Value::as_i64),
+            panic_on_fault: debug.get("panic_on_fault").and_then(Value::as_bool),
+            trace_back: get_str(debug, "trace_back").filter(|s| !s.is_empty()),
+            memory_limit,
+            oom_killer: debug.get("oom_killer").and_then(Value::as_bool),
+        });
     }
     if let Some(v) = obj.get("observability") {
         let obs = obj_of(v, "experimental.observability")?;
@@ -1656,6 +1691,13 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
             ],
             "experimental.observability",
         )?;
+        if let Some(ttl) = get_str(obs, "recent_ttl") {
+            if parse_duration(&ttl).is_none() {
+                return Err(invalid(format!(
+                    "experimental.observability: invalid recent_ttl: {ttl}"
+                )));
+            }
+        }
         out.observability = Some(ObservabilityOptions {
             enabled: get_bool(obs, "enabled"),
             recent_connections: obs

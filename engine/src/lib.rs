@@ -20,6 +20,7 @@
 //! Deviation (explicit): detours pre-resolved outside dial_leaf
 //! in dns.rs/provider.rs do not register for interruption.
 
+pub mod bbolt;
 pub mod dns;
 pub mod geo;
 pub mod host;
@@ -247,6 +248,21 @@ pub struct Engine {
     /// by usbip-server service tag.
     pub(crate) usbip_dynamic: Mutex<HashMap<String, Arc<service_runtime::UsbipDynamicHost>>>,
     pub(crate) started_at: u64,
+    /// experimental.observability state, constructed at
+    /// start_services when enabled (observability.New).
+    pub(crate) observability: Mutex<Option<Arc<services::ObservabilityState>>>,
+    /// Host platform interface present (libbox ffi): clash
+    /// API /restart is not mounted then (clashapi/server.go
+    /// PlatformInterface check).
+    pub(crate) platform_host: AtomicBool,
+    pub(crate) restart_in_progress: AtomicBool,
+    /// clash_api external UI download state (server.go
+    /// lastEtag/lastUpdated + updateAccess).
+    pub(crate) external_ui_state: Mutex<services::ExternalUiState>,
+    pub(crate) external_ui_lock: tokio::sync::Mutex<()>,
+    /// Closed connections retained for observability recent
+    /// queries (trafficcontrol closedConnections).
+    pub(crate) recent_connections: Mutex<std::collections::VecDeque<Arc<services::ConnectionInfo>>>,
 }
 
 // ---- group connection interruption (common/interrupt) ----
@@ -325,6 +341,12 @@ where
         )));
     }
     Ok(EXCHANGE_DIAL_DEPTH.scope(depth + 1, future).await)
+}
+
+pub(crate) fn group_chain_snapshot() -> Vec<String> {
+    GROUP_CHAIN
+        .try_with(|chain| chain.lock().unwrap().0.clone())
+        .unwrap_or_default()
 }
 
 pub(crate) fn record_group_chain(tag: &str) {
@@ -697,6 +719,12 @@ impl Engine {
             endpoint_status: Mutex::new(HashMap::new()),
             usbip_dynamic: Mutex::new(HashMap::new()),
             started_at: service_runtime::unix_now(),
+            observability: Mutex::new(None),
+            platform_host: AtomicBool::new(false),
+            restart_in_progress: AtomicBool::new(false),
+            external_ui_state: Mutex::new(services::ExternalUiState::default()),
+            external_ui_lock: tokio::sync::Mutex::new(()),
+            recent_connections: Mutex::new(std::collections::VecDeque::new()),
         });
         *engine.weak.lock().unwrap() = Arc::downgrade(&engine);
         // Inline providers hold their nodes from construction
@@ -730,7 +758,7 @@ impl Engine {
             match rule {
                 option::Rule::Default { conditions, .. } => {
                     for mode in &conditions.clash_mode {
-                        if !out.iter().any(|m| m.eq_ignore_ascii_case(mode)) {
+                        if !mode.is_empty() {
                             out.push(mode.clone());
                         }
                     }
@@ -742,15 +770,11 @@ impl Engine {
                 }
             }
         }
-        let mut mode_list: Vec<String> = Vec::new();
-        for rule in &options.route.rules {
-            collect(rule, &mut mode_list);
-        }
         fn collect_dns(rule: &option::DnsRule, out: &mut Vec<String>) {
             match rule {
                 option::DnsRule::Default { conditions, .. } => {
                     for mode in &conditions.clash_mode {
-                        if !out.iter().any(|m| m.eq_ignore_ascii_case(mode)) {
+                        if !mode.is_empty() {
                             out.push(mode.clone());
                         }
                     }
@@ -762,22 +786,53 @@ impl Engine {
                 }
             }
         }
-        for rule in &options.dns.rules {
-            collect_dns(rule, &mut mode_list);
+        // clashmode/mode_list.go CalculateModeList: route
+        // rules then DNS rules, exact-string dedupe, custom
+        // modes sorted, predefined Rule/Global/Direct (when
+        // present) last in that order.
+        let mut clash_modes: Vec<String> = Vec::new();
+        for rule in &options.route.rules {
+            collect(rule, &mut clash_modes);
         }
+        for rule in &options.dns.rules {
+            collect_dns(rule, &mut clash_modes);
+        }
+        let mut uniq: Vec<String> = Vec::new();
+        for mode in clash_modes {
+            if !uniq.contains(&mode) {
+                uniq.push(mode);
+            }
+        }
+        const PREDEFINED: [&str; 3] = ["Rule", "Global", "Direct"];
+        let mut mode_list: Vec<String> = uniq
+            .iter()
+            .filter(|mode| !PREDEFINED.contains(&mode.as_str()))
+            .cloned()
+            .collect();
+        mode_list.sort();
+        for mode in PREDEFINED {
+            if uniq.iter().any(|m| m == mode) {
+                mode_list.push(mode.to_string());
+            }
+        }
+        // clashmode/manager.go NewManager.
         let default_mode = options
             .experimental
             .clash_api
             .as_ref()
             .and_then(|api| api.default_mode.clone())
+            .filter(|mode| !mode.is_empty())
             .unwrap_or_else(|| "Rule".to_string());
-        if !mode_list
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&default_mode))
-        {
+        if !mode_list.contains(&default_mode) {
             mode_list.insert(0, default_mode.clone());
         }
         (default_mode, mode_list)
+    }
+
+    /// Mark a host platform interface (libbox): clash API
+    /// /restart is not mounted for platform hosts.
+    pub fn set_platform_host(&self, present: bool) {
+        self.platform_host.store(present, Ordering::Relaxed);
     }
 
     pub fn select(&self, group: &str, member: &str) -> Result<(), CoreError> {
@@ -1365,7 +1420,7 @@ impl Engine {
                     );
                     error
                 })?;
-                Ok(self.track_connection(stream, target, &leaf))
+                Ok(self.track_connection(stream, target, &leaf, plan.matched_rule))
             }
             RouteDecision::Reject { .. } => {
                 self.log(
@@ -3028,7 +3083,7 @@ impl Engine {
                     );
                     error
                 })?;
-                Ok(self.track_packet_connection(conn, &udp_target, &leaf))
+                Ok(self.track_packet_connection(conn, &udp_target, &leaf, plan.matched_rule))
             }
             RouteDecision::Reject { .. } => {
                 self.log(

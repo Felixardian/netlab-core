@@ -63,6 +63,7 @@ impl Engine {
             resolve: None,
             options: Default::default(),
             bypass: false,
+            matched_rule: None,
         };
         // Apply a matched action's route options to the plan and
         // the working destination.
@@ -93,6 +94,7 @@ impl Engine {
             match rule.action() {
                 RuleAction::Reject { method, no_drop } => {
                     let method = self.reject_effective_method("route", index, *method, *no_drop);
+                    plan.matched_rule = Some(index);
                     plan.decision = Some(RouteDecision::Reject {
                         method,
                         no_drop: *no_drop,
@@ -100,6 +102,7 @@ impl Engine {
                     return Ok(plan);
                 }
                 RuleAction::HijackDns => {
+                    plan.matched_rule = Some(index);
                     plan.decision = Some(RouteDecision::HijackDns);
                     return Ok(plan);
                 }
@@ -130,6 +133,7 @@ impl Engine {
                     Some(outbound) => {
                         apply_options(&mut plan, &mut target, options);
                         let leaf = self.resolve_group_network(outbound, 0, &target.network)?;
+                        plan.matched_rule = Some(index);
                         plan.decision = Some(RouteDecision::Outbound(leaf));
                         return Ok(plan);
                     }
@@ -193,6 +197,7 @@ impl Engine {
                     }
                     apply_options(&mut plan, &mut target, options);
                     let leaf = self.resolve_group_network(outbound, 0, &target.network)?;
+                    plan.matched_rule = Some(index);
                     plan.decision = Some(RouteDecision::Outbound(leaf));
                     return Ok(plan);
                 }

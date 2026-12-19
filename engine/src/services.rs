@@ -22,38 +22,52 @@
 //!   option::service and rejected here at startup, all listed.
 //!
 //! Deviations:
-//! - Cache file format is JSON, not upstream bbolt; an upstream
-//!   cache.db cannot be read (and vice versa). Writes are atomic
-//!   tmp+rename on every mutation (flush_interval only adds a
-//!   periodic re-save; buffer_size is rejected as unimplemented).
-//! - store_rdrc is honored as store_dns (upstream deprecated it
-//!   in favor of store_dns); rdrc_timeout is not applied.
+//! - Cache file is the official bbolt layout (crate::bbolt);
+//!   a cache.db written by the official kernel is readable
+//!   here and vice versa. Whole-tree atomic rewrite instead
+//!   of in-place bbolt transactions, and no lifetime file
+//!   lock (see bbolt module docs). A pre-bbolt JSON cache.db
+//!   from this kernel is migrated into the bucket shape.
+//!   store_rdrc is its own channel (rdrc2 bucket,
+//!   rdrc_timeout, deprecated warning); the only upstream
+//!   consumer is the DNS response-checker path
+//!   (dns/client.go LoadRDRC/SaveRDRCAsync), which this
+//!   kernel does not have, so entries are stored/cleaned
+//!   but never consulted.
 //! - Clash API: websocket upgrade for /traffic, /logs,
 //!   /connections and /memory (panels connect over ws with
-//!   ?token= auth), plain HTTP streaming otherwise; /providers
-//!   and /group subsets for panels; /script, /profile, /cache,
-//!   /dns extensions are not ported and return 404; rule payloads are
-//!   a compact condition summary, not upstream rule String();
-//!   connection objects carry the fields we track (no process
-//!   info); UDP sessions are connection-tracked like TCP.
+//!   ?token= auth), plain HTTP streaming otherwise.
+//!   /script and /profile/tracing replicate the upstream
+//!   stubs (400 not implemented / 204 / 404). PUT /gc and
+//!   /debug/pprof are unreachable upstream too
+//!   (setupMetaAPI mounts them on a discarded router), so
+//!   they 404 here as well. PUT /configs reload is not
+//!   mounted (no ConfigChecker in this kernel), matching
+//!   upstream without one: chi answers 405 there, this
+//!   handler 404s unknown method+path pairs.
 //! - External UI (experimental/clashapi/server.go +
-//!   option/experimental.go ClashAPIOptions): when
-//!   `external_ui` names a missing/empty directory the UI zip
-//!   is downloaded in the background (default
-//!   MetaCubeX/Yacd-meta gh-pages.zip when
-//!   `external_ui_download_url` is empty, through
-//!   `external_ui_http_client` or the legacy
-//!   `external_ui_download_detour` outbound), extracted with
-//!   single-top-directory trim, and served statically at /ui/
-//!   without auth (upstream mounts it outside the auth group
-//!   too). A non-empty user directory is never overwritten; a
-//!   managed directory (`.etag` + `.external-ui-url` markers)
-//!   is re-downloaded when the configured URL changes, and
-//!   periodically when the SBR `external_ui_update_interval`
-//!   is set. Download failure only logs a warning and never
-//!   blocks startup (deviation: upstream downloads during
-//!   Start; backgrounding keeps a dead download URL from
-//!   stalling the VPN, the UI appears once fetched).
+//!   server_resources.go): checkAndDownload runs
+//!   synchronously before the listener binds (download
+//!   failure only logs, as upstream), update interval
+//!   clamps to >= 1h, etag/lastUpdated/urlHash persist in
+//!   cache_file when enabled (`.etag`/`.external-ui-url`
+//!   markers remain as the no-cache fallback), and
+//!   external_ui_http_client + external_ui_download_detour
+//!   together fail startup with the upstream text. The
+//!   download keeps a 300s cap upstream does not have, so
+//!   a hung UI host cannot stall startup forever.
+//! - experimental.debug: listen serves /debug/gc,
+//!   /debug/memory and /debug/pprof (index + cmdline real;
+//!   profile/symbol/trace and named profiles answer 501 —
+//!   Go pprof formats have no Rust equivalent). The Go
+//!   runtime knobs are accepted and logged, not applied.
+//!   oom_killer presence fails startup (upstream text).
+//! - experimental.observability: full HTTP surface under
+//!   clash_api /observability/v1. Memory/goroutine figures
+//!   are process equivalents (RSS, OS thread count), not Go
+//!   runtime stats. Closed-connection retention defaults
+//!   (1000, no TTL) match trafficcontrol; observability
+//!   overrides limit/TTL as upstream.
 //! - NTP (sing `common/ntp` service.go/message.go/ntp.go,
 //!   wiring in `box.go`): server defaults to time.apple.com,
 //!   port 0 to 123, interval <= 0 to 30m; the first sync blocks
@@ -113,6 +127,27 @@ pub struct ConnectionInfo {
     pub upload: Arc<AtomicU64>,
     pub download: Arc<AtomicU64>,
     pub(crate) closed: Arc<AtomicBool>,
+    // trafficcontrol.TrackerMetadata fields for clash_api
+    // /connections and observability.
+    pub inbound_type: String,
+    pub source_ip: Option<std::net::IpAddr>,
+    pub source_port: Option<u16>,
+    pub destination_ip: Option<std::net::IpAddr>,
+    pub domain: String,
+    pub sniff_host: String,
+    pub process_path: String,
+    pub package_name: String,
+    pub user: String,
+    pub user_id: Option<i32>,
+    pub source_mac: String,
+    pub source_hostname: String,
+    pub outbound_type: String,
+    pub chain: Vec<String>,
+    /// `<rule> => <action>` or None for final.
+    pub rule: Option<String>,
+    pub start_unix_ms: u64,
+    /// 0 while open.
+    pub closed_unix_ms: AtomicU64,
 }
 
 /// NTP sync state (official sing `common/ntp` TimeService).
@@ -129,113 +164,447 @@ pub struct NtpStatus {
     pub last_error: Option<String>,
 }
 
-/// JSON cache file (see module deviation note).
+/// clash_api external UI download state (server.go
+/// lastEtag/lastUpdated).
+#[derive(Default)]
+pub struct ExternalUiState {
+    pub last_etag: String,
+    pub last_updated_unix: i64,
+}
+
+/// adapter.FakeIPMetadata decoded: (inet4 range, inet6
+/// range, inet4 current, inet6 current).
+type FakeIpMetadata = (
+    Option<(u128, u32)>,
+    Option<(u128, u32)>,
+    Option<u128>,
+    Option<u128>,
+);
+
+/// One saved binary record (adapter/experimental.go
+/// SavedBinary + the SBR branch envelope in
+/// experimental/cachefile/saved_binary.go; Hash is MD5,
+/// common/hash).
+#[derive(Debug, Clone, Default)]
+pub struct SavedBinary {
+    pub hash: [u8; 16],
+    pub content: Vec<u8>,
+    pub last_updated_unix: i64,
+    pub last_etag: String,
+    pub url_hash: Vec<u8>,
+}
+
+fn write_uvarint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn read_uvarint(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0;
+    loop {
+        let byte = *data.get(*pos)?;
+        *pos += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+}
+
+impl SavedBinary {
+    /// adapter.SavedBinary.MarshalBinary (version 2).
+    fn marshal(&self) -> Vec<u8> {
+        let mut out = vec![2u8];
+        write_uvarint(&mut out, self.content.len() as u64);
+        out.extend_from_slice(&self.content);
+        out.extend_from_slice(&self.last_updated_unix.to_be_bytes());
+        write_uvarint(&mut out, self.last_etag.len() as u64);
+        out.extend_from_slice(self.last_etag.as_bytes());
+        write_uvarint(&mut out, self.url_hash.len() as u64);
+        out.extend_from_slice(&self.url_hash);
+        out
+    }
+
+    fn unmarshal(data: &[u8]) -> Option<SavedBinary> {
+        let version = *data.first()?;
+        if version != 1 && version != 2 {
+            return None;
+        }
+        let mut pos = 1;
+        let content_len = read_uvarint(data, &mut pos)? as usize;
+        let content = data.get(pos..pos + content_len)?.to_vec();
+        pos += content_len;
+        let last_updated_unix = i64::from_be_bytes(data.get(pos..pos + 8)?.try_into().ok()?);
+        pos += 8;
+        let etag_len = read_uvarint(data, &mut pos)? as usize;
+        let last_etag = String::from_utf8_lossy(data.get(pos..pos + etag_len)?).into_owned();
+        pos += etag_len;
+        let url_hash = if version >= 2 {
+            let hash_len = read_uvarint(data, &mut pos)? as usize;
+            let hash = data.get(pos..pos + hash_len)?.to_vec();
+            pos += hash_len;
+            hash
+        } else {
+            Vec::new()
+        };
+        let _ = pos;
+        Some(SavedBinary {
+            hash: [0; 16],
+            content,
+            last_updated_unix,
+            last_etag,
+            url_hash,
+        })
+    }
+}
+
+pub(crate) fn md5_hash(data: &[u8]) -> [u8; 16] {
+    use md5::Digest;
+    md5::Md5::digest(data).into()
+}
+
+pub(crate) fn sha256_hash(data: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).into()
+}
+
+const BRANCH_MAGIC: &[u8] = b"\x00reF1nd:SavedBinary\x00";
+
+fn marshal_branch_binary(value: &SavedBinary) -> Vec<u8> {
+    let payload = value.marshal();
+    let mut out = BRANCH_MAGIC.to_vec();
+    out.push(1);
+    write_uvarint(&mut out, payload.len() as u64);
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&value.hash);
+    out
+}
+
+fn unmarshal_branch_binary(data: &[u8]) -> Option<SavedBinary> {
+    let rest = data.strip_prefix(BRANCH_MAGIC)?;
+    if rest.first() != Some(&1) {
+        return None;
+    }
+    let mut pos = 1;
+    let length = read_uvarint(rest, &mut pos)? as usize;
+    if rest.len() - pos != length + 16 {
+        return None;
+    }
+    let mut value = SavedBinary::unmarshal(&rest[pos..pos + length])?;
+    value.hash = rest[pos + length..].try_into().ok()?;
+    Some(value)
+}
+
+type DnsCacheKey3 = (String, String, u16);
+
+#[derive(Default)]
+struct PendingWrites {
+    dns_cache: HashMap<DnsCacheKey3, Vec<u8>>,
+    rdrc: HashMap<DnsCacheKey3, u64>,
+    count: usize,
+    size: i64,
+}
+
+struct CacheState {
+    root: crate::bbolt::Bucket,
+    txid: u64,
+    pending: PendingWrites,
+    writing: Option<PendingWrites>,
+    /// FakeIP ranges from config (base, prefix, is_v6) for
+    /// metadata; set once at start_cache_file.
+    fakeip_range4: Option<(u128, u32)>,
+    fakeip_range6: Option<(u128, u32)>,
+    /// Last allocated offsets, mirroring dns FakeIpState
+    /// counters so metadata current addresses stay truthful
+    /// even when store_fakeip snapshots race.
+    fakeip_next4: u32,
+    fakeip_next6: u128,
+}
+
+/// cache_file on the official bbolt layout
+/// (experimental/cachefile/*.go; see crate::bbolt for the
+/// file format and its deviations). Bucket names and
+/// namespacing follow cache.go: selected/group_expand/
+/// rule_set/external_ui/ref1nd{rule_set,outbound_provider}/
+/// rdrc2/dns_cache live under the cache_id namespace bucket
+/// (`0x00` + cache_id) when set; clash_mode is a top-level
+/// bucket keyed by `default` or the namespace key; the
+/// fakeip_* buckets are always top-level.
 pub struct CacheFile {
     path: String,
     cache_id: String,
     pub store_fakeip: bool,
     pub store_dns: bool,
-    state: Mutex<Value>,
-    /// Engine logger: persistence failures must reach the host
-    /// log, not stderr (invisible on Android).
+    pub store_rdrc: bool,
+    rdrc_timeout: Duration,
+    buffer_size: i64,
+    flush_interval: Duration,
+    state: Mutex<CacheState>,
+    /// Serializes flush() like official flushAccess.
+    flush_lock: Mutex<()>,
+    /// Wakeup for the pending flush loop (buffer full or
+    /// flush_interval timer armed by the first pending entry).
+    flush_notify: tokio::sync::Notify,
     logger: Arc<Logger>,
 }
 
+const BUCKET_SELECTED: &[u8] = b"selected";
+const BUCKET_EXPAND: &[u8] = b"group_expand";
+const BUCKET_MODE: &[u8] = b"clash_mode";
+const BUCKET_RULE_SET: &[u8] = b"rule_set";
+const BUCKET_EXTERNAL_UI: &[u8] = b"external_ui";
+const BUCKET_BRANCH: &[u8] = b"ref1nd";
+const BUCKET_OUTBOUND_PROVIDER: &[u8] = b"outbound_provider";
+const BUCKET_RDRC: &[u8] = b"rdrc2";
+const BUCKET_DNS_CACHE: &[u8] = b"dns_cache";
+const BUCKET_FAKEIP: &[u8] = b"fakeip_address";
+const BUCKET_FAKEIP_DOMAIN4: &[u8] = b"fakeip_domain4";
+const BUCKET_FAKEIP_DOMAIN6: &[u8] = b"fakeip_domain6";
+const KEY_FAKEIP_METADATA: &[u8] = b"fakeip_metadata";
+const BUCKET_NAME_LIST: &[&[u8]] = &[
+    BUCKET_SELECTED,
+    BUCKET_EXPAND,
+    BUCKET_MODE,
+    BUCKET_RULE_SET,
+    BUCKET_EXTERNAL_UI,
+    BUCKET_BRANCH,
+    BUCKET_RDRC,
+    BUCKET_DNS_CACHE,
+];
+
 impl CacheFile {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         path: String,
         cache_id: String,
         store_fakeip: bool,
         store_dns: bool,
+        store_rdrc: bool,
+        rdrc_timeout: Duration,
+        buffer_size: u64,
+        flush_interval: Duration,
         logger: Arc<Logger>,
     ) -> Result<CacheFile, CoreError> {
-        let state = match std::fs::read_to_string(&path) {
-            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
-                .map_err(|e| msg(format!("cache_file {path}: invalid cache file: {e}")))?,
-            _ => json!({"version": 1, "namespaces": {}}),
-        };
+        // cache.go start(): open-or-create, corrupt database
+        // (ErrInvalid/ErrChecksum/ErrVersionMismatch or a
+        // failed tx.Check) is deleted and recreated empty.
+        let mut root = crate::bbolt::Bucket::default();
+        match std::fs::read(&path) {
+            Ok(bytes) if !bytes.is_empty() => {
+                if bytes.first() == Some(&b'{') {
+                    // Pre-bbolt JSON cache.db written by this
+                    // kernel: migrate namespaces into the
+                    // official bucket shape instead of wiping
+                    // selections/mode/fakeip on upgrade.
+                    match migrate_legacy_json(&bytes) {
+                        Some(migrated) => {
+                            logger.log(
+                                LogLevel::Info,
+                                "cache_file: migrated legacy JSON cache to bbolt format",
+                            );
+                            root = migrated;
+                        }
+                        None => {
+                            logger.log(
+                                LogLevel::Error,
+                                "database corrupted: invalid legacy cache: resetting",
+                            );
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                } else {
+                    match crate::bbolt::parse(&bytes) {
+                        Ok(parsed) => root = parsed,
+                        Err(error) => {
+                            logger.log(
+                                LogLevel::Error,
+                                format!("database corrupted: {error}: resetting"),
+                            );
+                            std::fs::remove_file(&path).map_err(|e| {
+                                msg(format!("cache_file {path}: reset database: {e}"))
+                            })?;
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(msg(format!("cache_file {path}: {e}"))),
+        }
+        // cache.go start() unknown-bucket cleanup. The
+        // namespaced branch upstream deletes the namespace
+        // bucket itself when it finds an unknown sub-bucket
+        // (b.DeleteBucket(name) with the outer name); that
+        // wipes every namespaced bucket, so it is not
+        // replicated — unknown sub-buckets are deleted
+        // individually instead (stated deviation).
+        let top_keys: Vec<Vec<u8>> = root.entries.keys().cloned().collect();
+        for name in top_keys {
+            if name.first() == Some(&0) {
+                if let Some(crate::bbolt::Entry::Bucket(namespace)) = root.entries.get_mut(&name) {
+                    namespace
+                        .entries
+                        .retain(|key, _| BUCKET_NAME_LIST.contains(&key.as_slice()));
+                }
+            } else if !BUCKET_NAME_LIST.contains(&name.as_slice()) && !name.starts_with(b"fakeip_")
+            {
+                root.entries.remove(&name);
+            }
+        }
         Ok(CacheFile {
             path,
             cache_id,
             store_fakeip,
             store_dns,
-            state: Mutex::new(state),
+            store_rdrc,
+            rdrc_timeout,
+            buffer_size: if buffer_size == 0 {
+                1024 * 1024
+            } else {
+                buffer_size as i64
+            },
+            flush_interval,
+            state: Mutex::new(CacheState {
+                root,
+                txid: 0,
+                pending: PendingWrites::default(),
+                writing: None,
+                fakeip_range4: None,
+                fakeip_range6: None,
+                fakeip_next4: 0,
+                fakeip_next6: 0,
+            }),
+            flush_lock: Mutex::new(()),
+            flush_notify: tokio::sync::Notify::new(),
             logger,
         })
     }
 
-    fn namespace<'a>(&self, root: &'a mut Value) -> &'a mut Map<String, Value> {
-        // A cache file written by another version (or corrupted)
-        // must never panic a select/store path: reset non-object
-        // levels to empty objects.
-        if !root.is_object() {
-            *root = json!({});
+    fn namespace_key(&self) -> Option<Vec<u8>> {
+        if self.cache_id.is_empty() {
+            None
+        } else {
+            let mut key = vec![0u8];
+            key.extend_from_slice(self.cache_id.as_bytes());
+            Some(key)
         }
-        let namespaces = root
-            .as_object_mut()
-            .unwrap()
-            .entry("namespaces")
-            .or_insert_with(|| json!({}));
-        if !namespaces.is_object() {
-            *namespaces = json!({});
-        }
-        let namespace = namespaces
-            .as_object_mut()
-            .unwrap()
-            .entry(self.cache_id.clone())
-            .or_insert_with(|| json!({}));
-        if !namespace.is_object() {
-            *namespace = json!({});
-        }
-        namespace.as_object_mut().unwrap()
     }
 
-    fn save(&self, root: &Value) -> Result<(), CoreError> {
+    /// cache.go bucket(): namespaced lookup, no creation.
+    fn bucket<'a>(
+        &self,
+        root: &'a crate::bbolt::Bucket,
+        key: &[u8],
+    ) -> Option<&'a crate::bbolt::Bucket> {
+        match self.namespace_key() {
+            None => root.bucket(key),
+            Some(namespace) => root.bucket(&namespace)?.bucket(key),
+        }
+    }
+
+    /// cache.go createBucket().
+    fn create_bucket<'a>(
+        &self,
+        root: &'a mut crate::bbolt::Bucket,
+        key: &[u8],
+    ) -> &'a mut crate::bbolt::Bucket {
+        match self.namespace_key() {
+            None => root.bucket_mut(key),
+            Some(namespace) => root.bucket_mut(&namespace).bucket_mut(key),
+        }
+    }
+
+    fn delete_bucket(&self, root: &mut crate::bbolt::Bucket, key: &[u8]) {
+        match self.namespace_key() {
+            None => root.delete_bucket(key),
+            Some(namespace) => {
+                if let Some(crate::bbolt::Entry::Bucket(bucket)) = root.entries.get_mut(&namespace)
+                {
+                    bucket.delete_bucket(key);
+                }
+            }
+        }
+    }
+
+    fn save_locked(&self, state: &mut CacheState) -> Result<(), CoreError> {
         if let Some(parent) = std::path::Path::new(&self.path).parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
             }
         }
+        state.txid += 1;
+        let bytes = crate::bbolt::serialize(&state.root, state.txid);
         let tmp = format!("{}.tmp", self.path);
-        let text = serde_json::to_string(root).map_err(|e| msg(e.to_string()))?;
-        std::fs::write(&tmp, text)
+        std::fs::write(&tmp, bytes)
             .and_then(|_| std::fs::rename(&tmp, &self.path))
             .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))
     }
 
-    fn mutate(&self, f: impl FnOnce(&mut Map<String, Value>)) {
-        let mut root = self.state.lock().unwrap();
-        f(self.namespace(&mut root));
-        if let Err(e) = self.save(&root) {
+    /// Mutate the bucket tree and persist (official batch()).
+    fn mutate(&self, f: impl FnOnce(&Self, &mut crate::bbolt::Bucket)) {
+        let mut state = self.state.lock().unwrap();
+        f(self, &mut state.root);
+        if let Err(e) = self.save_locked(&mut state) {
             self.logger
                 .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
         }
     }
 
-    fn read<T>(&self, f: impl FnOnce(&Map<String, Value>) -> T) -> T {
-        let mut root = self.state.lock().unwrap();
-        f(self.namespace(&mut root))
+    fn read<T>(&self, f: impl FnOnce(&Self, &crate::bbolt::Bucket) -> T) -> T {
+        let state = self.state.lock().unwrap();
+        f(self, &state.root)
     }
 
     pub fn load_mode(&self) -> Option<String> {
-        self.read(|ns| ns.get("mode").and_then(Value::as_str).map(str::to_string))
+        self.read(|cache, root| {
+            let bucket = root.bucket(BUCKET_MODE)?;
+            let key = cache.namespace_key().unwrap_or_else(|| b"default".to_vec());
+            bucket
+                .get(&key)
+                .map(|value| String::from_utf8_lossy(value).into_owned())
+                .filter(|mode| !mode.is_empty())
+        })
     }
 
     pub fn store_mode(&self, mode: &str) {
         let mode = mode.to_string();
-        self.mutate(|ns| {
-            ns.insert("mode".into(), json!(mode));
+        self.mutate(|cache, root| {
+            let key = cache.namespace_key().unwrap_or_else(|| b"default".to_vec());
+            root.bucket_mut(BUCKET_MODE).put(key, mode.into_bytes());
         });
     }
 
     pub fn load_selected(&self) -> HashMap<String, String> {
-        self.read(|ns| {
-            ns.get("selected")
-                .and_then(Value::as_object)
-                .map(|obj| {
-                    obj.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+        self.read(|cache, root| {
+            cache
+                .bucket(root, BUCKET_SELECTED)
+                .map(|bucket| {
+                    bucket
+                        .entries
+                        .iter()
+                        .filter_map(|(k, v)| match v {
+                            crate::bbolt::Entry::Value(value) if !value.is_empty() => Some((
+                                String::from_utf8_lossy(k).into_owned(),
+                                String::from_utf8_lossy(value).into_owned(),
+                            )),
+                            _ => None,
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
@@ -244,133 +613,923 @@ impl CacheFile {
 
     pub fn store_selected(&self, group: &str, member: &str) {
         let (group, member) = (group.to_string(), member.to_string());
-        self.mutate(|ns| {
-            let selected = ns.entry("selected").or_insert_with(|| json!({}));
-            if !selected.is_object() {
-                *selected = json!({});
-            }
-            selected
-                .as_object_mut()
-                .unwrap()
-                .insert(group, json!(member));
+        self.mutate(|cache, root| {
+            cache
+                .create_bucket(root, BUCKET_SELECTED)
+                .put(group.into_bytes(), member.into_bytes());
         });
     }
 
-    pub fn load_fakeip(&self) -> (HashMap<String, String>, u32, u128) {
-        self.read(|ns| {
-            let map = ns
-                .get("fakeip")
-                .and_then(Value::as_object)
-                .map(|obj| {
-                    obj.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let next4 = ns.get("fakeip_next4").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let next6 = ns
-                .get("fakeip_next6")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            (map, next4, next6)
+    /// cache.go LoadGroupExpand: (isExpand, loaded).
+    pub fn load_group_expand(&self, group: &str) -> (bool, bool) {
+        self.read(|cache, root| {
+            match cache
+                .bucket(root, BUCKET_EXPAND)
+                .and_then(|bucket| bucket.get(group.as_bytes()))
+            {
+                Some([value]) => (*value == 1, true),
+                _ => (false, false),
+            }
         })
+    }
+
+    pub fn store_group_expand(&self, group: &str, expand: bool) {
+        let group = group.to_string();
+        self.mutate(|cache, root| {
+            cache
+                .create_bucket(root, BUCKET_EXPAND)
+                .put(group.into_bytes(), vec![u8::from(expand)]);
+        });
+    }
+
+    fn load_branch_binary(&self, kind: &[u8], tag: &str, legacy: bool) -> Option<SavedBinary> {
+        self.read(|cache, root| {
+            if let Some(data) = cache
+                .bucket(root, BUCKET_BRANCH)
+                .and_then(|namespace| namespace.bucket(kind))
+                .and_then(|bucket| bucket.get(tag.as_bytes()))
+            {
+                // A corrupt new record must not resurrect an
+                // old record (saved_binary.go).
+                return unmarshal_branch_binary(data);
+            }
+            if !legacy {
+                return None;
+            }
+            let data = cache.bucket(root, kind)?.get(tag.as_bytes())?;
+            if data.is_empty() || (data[0] != 1 && data[0] != 2) {
+                return None;
+            }
+            let mut value = SavedBinary::unmarshal(data)?;
+            if !value.content.is_empty() {
+                value.hash = md5_hash(&value.content);
+            }
+            Some(value)
+        })
+    }
+
+    fn save_branch_binary(&self, kind: &[u8], tag: &str, value: &SavedBinary) {
+        let data = marshal_branch_binary(value);
+        let tag = tag.to_string();
+        let kind = kind.to_vec();
+        self.mutate(|cache, root| {
+            cache
+                .create_bucket(root, BUCKET_BRANCH)
+                .bucket_mut(&kind)
+                .put(tag.into_bytes(), data);
+        });
+    }
+
+    pub fn load_rule_set(&self, tag: &str) -> Option<SavedBinary> {
+        self.load_branch_binary(BUCKET_RULE_SET, tag, true)
+    }
+
+    pub fn save_rule_set(&self, tag: &str, value: &SavedBinary) {
+        self.save_branch_binary(BUCKET_RULE_SET, tag, value);
+    }
+
+    pub fn load_subscription(&self, tag: &str) -> Option<SavedBinary> {
+        self.load_branch_binary(BUCKET_OUTBOUND_PROVIDER, tag, false)
+    }
+
+    pub fn save_subscription(&self, tag: &str, value: &SavedBinary) {
+        self.save_branch_binary(BUCKET_OUTBOUND_PROVIDER, tag, value);
+    }
+
+    pub fn load_external_ui(&self, tag: &str) -> Option<SavedBinary> {
+        self.read(|cache, root| {
+            let data = cache
+                .bucket(root, BUCKET_EXTERNAL_UI)?
+                .get(tag.as_bytes())?;
+            if data.is_empty() {
+                return None;
+            }
+            SavedBinary::unmarshal(data)
+        })
+    }
+
+    pub fn save_external_ui(&self, tag: &str, value: &SavedBinary) {
+        let data = value.marshal();
+        let tag = tag.to_string();
+        self.mutate(|cache, root| {
+            cache
+                .create_bucket(root, BUCKET_EXTERNAL_UI)
+                .put(tag.into_bytes(), data);
+        });
+    }
+
+    // ---- fakeip (experimental/cachefile/fakeip.go) ----
+
+    pub fn set_fakeip_ranges(&self, range4: Option<(u128, u32)>, range6: Option<(u128, u32)>) {
+        let mut state = self.state.lock().unwrap();
+        state.fakeip_range4 = range4;
+        state.fakeip_range6 = range6;
+    }
+
+    fn fakeip_metadata_bytes(state: &CacheState) -> Vec<u8> {
+        // adapter/fakeip_metadata.go: four length-prefixed
+        // netip Prefix/Addr MarshalBinary values. Prefix =
+        // addr bytes + bits byte; invalid = empty.
+        fn prefix(range: Option<(u128, u32)>, v6: bool) -> Vec<u8> {
+            match range {
+                None => Vec::new(),
+                Some((base, bits)) => {
+                    let mut out = if v6 {
+                        base.to_be_bytes().to_vec()
+                    } else {
+                        (base as u32).to_be_bytes().to_vec()
+                    };
+                    out.push(bits as u8);
+                    out
+                }
+            }
+        }
+        fn current(range: Option<(u128, u32)>, next: u128, v6: bool) -> Vec<u8> {
+            match range {
+                None => Vec::new(),
+                Some((base, _)) => {
+                    // Official pool current starts at
+                    // network+1 before any allocation.
+                    let value = base + next.max(1);
+                    if v6 {
+                        value.to_be_bytes().to_vec()
+                    } else {
+                        (value as u32).to_be_bytes().to_vec()
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for part in [
+            prefix(state.fakeip_range4, false),
+            prefix(state.fakeip_range6, true),
+            current(state.fakeip_range4, state.fakeip_next4 as u128, false),
+            current(state.fakeip_range6, state.fakeip_next6, true),
+        ] {
+            out.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            out.extend_from_slice(&part);
+        }
+        out
+    }
+
+    fn parse_fakeip_metadata(data: &[u8]) -> Option<FakeIpMetadata> {
+        let mut pos = 0;
+        let mut parts: Vec<&[u8]> = Vec::new();
+        for _ in 0..4 {
+            let len = u16::from_be_bytes(data.get(pos..pos + 2)?.try_into().ok()?) as usize;
+            pos += 2;
+            parts.push(data.get(pos..pos + len)?);
+            pos += len;
+        }
+        fn prefix(part: &[u8]) -> Option<Option<(u128, u32)>> {
+            match part.len() {
+                0 => Some(None),
+                5 => Some(Some((
+                    u32::from_be_bytes(part[..4].try_into().ok()?) as u128,
+                    u32::from(part[4]),
+                ))),
+                17 => Some(Some((
+                    u128::from_be_bytes(part[..16].try_into().ok()?),
+                    u32::from(part[16]),
+                ))),
+                _ => None,
+            }
+        }
+        fn addr(part: &[u8]) -> Option<Option<u128>> {
+            match part.len() {
+                0 => Some(None),
+                4 => Some(Some(u32::from_be_bytes(part.try_into().ok()?) as u128)),
+                16 => Some(Some(u128::from_be_bytes(part.try_into().ok()?))),
+                _ => None,
+            }
+        }
+        Some((
+            prefix(parts[0])?,
+            prefix(parts[1])?,
+            addr(parts[2])?,
+            addr(parts[3])?,
+        ))
+    }
+
+    /// Load persisted fakeip mappings in the dns snapshot
+    /// shape (`domain#4`/`domain#6` -> ip, next offsets).
+    /// Official store Start: metadata ranges must match the
+    /// configured ranges or storage is reset (mappings
+    /// wiped). A legacy-migrated file carries synthesized
+    /// metadata only when ranges were known at migration;
+    /// see migrate_legacy_json.
+    pub fn load_fakeip(&self) -> (HashMap<String, String>, u32, u128) {
+        let mut state = self.state.lock().unwrap();
+        let metadata = state
+            .root
+            .bucket(BUCKET_FAKEIP)
+            .and_then(|bucket| bucket.get(KEY_FAKEIP_METADATA))
+            .and_then(Self::parse_fakeip_metadata);
+        let ranges_match = match &metadata {
+            Some((range4, range6, _, _)) => {
+                *range4 == state.fakeip_range4 && *range6 == state.fakeip_range6
+            }
+            None => false,
+        };
+        if !ranges_match {
+            // dns/transport/fakeip/store.go Start resetPools +
+            // FakeIPReset. Only when a fakeip range is
+            // configured at all; with no fakeip server the
+            // buckets are left untouched.
+            if state.fakeip_range4.is_some() || state.fakeip_range6.is_some() {
+                state.root.delete_bucket(BUCKET_FAKEIP);
+                state.root.delete_bucket(BUCKET_FAKEIP_DOMAIN4);
+                state.root.delete_bucket(BUCKET_FAKEIP_DOMAIN6);
+                state.fakeip_next4 = 0;
+                state.fakeip_next6 = 0;
+                if let Err(e) = self.save_locked(&mut state) {
+                    self.logger
+                        .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+                }
+            }
+            return (HashMap::new(), 0, 0);
+        }
+        let (_, _, current4, current6) = metadata.unwrap();
+        let next4 = match (state.fakeip_range4, current4) {
+            (Some((base, _)), Some(current)) => {
+                current.saturating_sub(base).min(u32::MAX as u128) as u32
+            }
+            _ => 0,
+        };
+        let next6 = match (state.fakeip_range6, current6) {
+            (Some((base, _)), Some(current)) => current.saturating_sub(base),
+            _ => 0,
+        };
+        state.fakeip_next4 = state.fakeip_next4.max(next4);
+        state.fakeip_next6 = state.fakeip_next6.max(next6);
+        // loadFakeIP: domain buckets only count when the
+        // address bucket agrees.
+        let mut map = HashMap::new();
+        if let Some(address_bucket) = state.root.bucket(BUCKET_FAKEIP) {
+            for (bucket_name, suffix, v6) in [
+                (BUCKET_FAKEIP_DOMAIN4, "4", false),
+                (BUCKET_FAKEIP_DOMAIN6, "6", true),
+            ] {
+                if let Some(domain_bucket) = state.root.bucket(bucket_name) {
+                    for (domain, entry) in &domain_bucket.entries {
+                        let crate::bbolt::Entry::Value(address) = entry else {
+                            continue;
+                        };
+                        if address.len() != if v6 { 16 } else { 4 } || domain.is_empty() {
+                            continue;
+                        }
+                        if address_bucket.get(address) == Some(domain.as_slice()) {
+                            let ip: std::net::IpAddr = if v6 {
+                                std::net::Ipv6Addr::from(
+                                    <[u8; 16]>::try_from(address.as_slice()).unwrap(),
+                                )
+                                .into()
+                            } else {
+                                std::net::Ipv4Addr::from(
+                                    <[u8; 4]>::try_from(address.as_slice()).unwrap(),
+                                )
+                                .into()
+                            };
+                            map.insert(
+                                format!("{}#{suffix}", String::from_utf8_lossy(domain)),
+                                ip.to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        (map, state.fakeip_next4, state.fakeip_next6)
     }
 
     pub fn store_fakeip(&self, map: &HashMap<String, String>, next4: u32, next6: u128) {
         // Merge, never replace: exchange_fakeip snapshots and
         // stores on every query from concurrent tasks, so an
-        // older snapshot can land after a newer one. Replacing
-        // the whole map with that stale snapshot dropped the
-        // newest mappings from cache.db; after a restart those
-        // fake addresses had no domain mapping ("fakeip ...
-        // has no domain mapping") while the OS/app DNS cache
-        // still held them. Counters likewise only move forward
-        // so a stale store cannot rewind allocation onto an
-        // address another domain already owns.
-        let entries: Vec<(String, Value)> =
-            map.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-        self.mutate(|ns| {
-            let fakeip = ns.entry("fakeip".to_string()).or_insert_with(|| json!({}));
-            if !fakeip.is_object() {
-                *fakeip = json!({});
-            }
-            let fakeip = fakeip.as_object_mut().unwrap();
-            for (key, value) in entries {
-                // An address reallocated to a new domain must
-                // not keep its previous owner in the merged
-                // map, or restore would claim one IP for two
-                // domains and reverse-map to the wrong one.
-                fakeip.retain(|existing_key, existing_value| {
-                    existing_key == &key || existing_value != &value
-                });
-                fakeip.insert(key, value);
-            }
-            let stored_next4 = ns.get("fakeip_next4").and_then(Value::as_u64).unwrap_or(0) as u32;
-            ns.insert("fakeip_next4".into(), json!(stored_next4.max(next4)));
-            let stored_next6: u128 = ns
-                .get("fakeip_next6")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            ns.insert(
-                "fakeip_next6".into(),
-                json!(stored_next6.max(next6).to_string()),
-            );
-        });
+        // older snapshot can land after a newer one. Counters
+        // only move forward. Each entry goes through the
+        // official putFakeIP bidirectional dedupe.
+        let entries: Vec<(String, String)> =
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut state = self.state.lock().unwrap();
+        state.fakeip_next4 = state.fakeip_next4.max(next4);
+        state.fakeip_next6 = state.fakeip_next6.max(next6);
+        for (key, ip_text) in entries {
+            let Ok(ip) = ip_text.parse::<std::net::IpAddr>() else {
+                continue;
+            };
+            let domain = match key.rsplit_once('#') {
+                Some((domain, "4" | "6")) => domain.to_string(),
+                _ => key,
+            };
+            put_fakeip(&mut state.root, ip, &domain);
+        }
+        let metadata = Self::fakeip_metadata_bytes(&state);
+        state
+            .root
+            .bucket_mut(BUCKET_FAKEIP)
+            .put(KEY_FAKEIP_METADATA.to_vec(), metadata);
+        if let Err(e) = self.save_locked(&mut state) {
+            self.logger
+                .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+        }
     }
 
-    /// clash_api fakeip flush: drop persisted mappings too, or
-    /// the merge in store_fakeip would resurrect them on the
-    /// next query. Allocation counters keep moving forward so
-    /// flushed addresses are not immediately reused.
+    /// clash_api fakeip flush (FakeIPReset): drop the three
+    /// buckets including metadata. The in-memory allocation
+    /// counters also restart (dns flush_fakeip), matching
+    /// official Store.Reset.
     pub fn clear_fakeip(&self) {
-        self.mutate(|ns| {
-            ns.insert("fakeip".into(), json!({}));
-        });
+        let mut state = self.state.lock().unwrap();
+        state.root.delete_bucket(BUCKET_FAKEIP);
+        state.root.delete_bucket(BUCKET_FAKEIP_DOMAIN4);
+        state.root.delete_bucket(BUCKET_FAKEIP_DOMAIN6);
+        state.fakeip_next4 = 0;
+        state.fakeip_next6 = 0;
+        if let Err(e) = self.save_locked(&mut state) {
+            self.logger
+                .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+        }
     }
 
-    /// (key, expire_unix, raw message hex)
-    pub fn load_dns(&self) -> Vec<(String, u64, String)> {
-        self.read(|ns| {
-            ns.get("dns")
-                .and_then(Value::as_object)
-                .map(|obj| {
-                    obj.iter()
-                        .filter_map(|(k, v)| {
-                            Some((
-                                k.clone(),
-                                v.get("expire")?.as_u64()?,
-                                v.get("message")?.as_str()?.to_string(),
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+    // ---- dns_cache / rdrc pending writes (pending.go) ----
+
+    fn enqueue_locked(&self, state: &mut CacheState, added: bool, size_delta: i64) {
+        if added {
+            state.pending.count += 1;
+            if state.pending.count == 1 && !self.flush_interval.is_zero() {
+                self.flush_notify.notify_one();
+            }
+        }
+        state.pending.size += size_delta;
+        if state.pending.size >= self.buffer_size {
+            self.flush_notify.notify_one();
+        }
+    }
+
+    /// SaveDNSCacheAsync: queue only; flush by buffer_size /
+    /// flush_interval / explicit flush().
+    pub fn store_dns_entry(
+        &self,
+        transport: &str,
+        qname: &str,
+        qtype: u16,
+        expire_unix: u64,
+        raw_message: &[u8],
+    ) {
+        let mut value = Vec::with_capacity(8 + raw_message.len());
+        value.extend_from_slice(&expire_unix.to_be_bytes());
+        value.extend_from_slice(raw_message);
+        let key = (transport.to_string(), qname.to_string(), qtype);
+        let mut state = self.state.lock().unwrap();
+        let old_len = state
+            .pending
+            .dns_cache
+            .get(&key)
+            .map(|old| old.len() as i64);
+        let size_delta = value.len() as i64 - old_len.unwrap_or(0)
+            + if old_len.is_none() {
+                qname.len() as i64
+            } else {
+                0
+            };
+        state.pending.dns_cache.insert(key, value);
+        self.enqueue_locked(&mut state, old_len.is_none(), size_delta);
+    }
+
+    /// LoadDNSCache: pending/writing first, then the bucket.
+    pub fn load_dns_entry(
+        &self,
+        transport: &str,
+        qname: &str,
+        qtype: u16,
+    ) -> Option<(Vec<u8>, u64)> {
+        let key = (transport.to_string(), qname.to_string(), qtype);
+        let state = self.state.lock().unwrap();
+        let pending_value = state
+            .pending
+            .dns_cache
+            .get(&key)
+            .or_else(|| {
+                state
+                    .writing
+                    .as_ref()
+                    .and_then(|writing| writing.dns_cache.get(&key))
+            })
+            .cloned();
+        let value = match pending_value {
+            Some(value) => Some(value),
+            None => self
+                .bucket(&state.root, BUCKET_DNS_CACHE)
+                .and_then(|bucket| bucket.bucket(transport.as_bytes()))
+                .and_then(|bucket| bucket.get(&dns_cache_key_bytes(qname, qtype)))
+                .map(|value| value.to_vec()),
+        }?;
+        if value.len() < 8 {
+            return None;
+        }
+        let expire = u64::from_be_bytes(value[..8].try_into().ok()?);
+        Some((value[8..].to_vec(), expire))
+    }
+
+    /// All persisted dns_cache entries for startup restore:
+    /// (transport bucket name, qname, qtype, expire, raw).
+    pub fn load_dns(&self) -> Vec<(String, String, u16, u64, Vec<u8>)> {
+        self.read(|cache, root| {
+            let mut out = Vec::new();
+            if let Some(bucket) = cache.bucket(root, BUCKET_DNS_CACHE) {
+                for (transport, entry) in &bucket.entries {
+                    let crate::bbolt::Entry::Bucket(transport_bucket) = entry else {
+                        continue;
+                    };
+                    for (key, entry) in &transport_bucket.entries {
+                        let crate::bbolt::Entry::Value(value) = entry else {
+                            continue;
+                        };
+                        if key.len() < 2 || value.len() < 8 {
+                            continue;
+                        }
+                        let qtype = u16::from_be_bytes([key[0], key[1]]);
+                        let qname = String::from_utf8_lossy(&key[2..]).into_owned();
+                        let expire = u64::from_be_bytes(value[..8].try_into().unwrap());
+                        out.push((
+                            String::from_utf8_lossy(transport).into_owned(),
+                            qname,
+                            qtype,
+                            expire,
+                            value[8..].to_vec(),
+                        ));
+                    }
+                }
+            }
+            out
         })
     }
 
-    pub fn store_dns_entry(&self, key: &str, expire_unix: u64, message_hex: &str) {
-        let (key, message_hex) = (key.to_string(), message_hex.to_string());
-        self.mutate(|ns| {
-            let dns = ns.entry("dns").or_insert_with(|| json!({}));
-            if !dns.is_object() {
-                *dns = json!({});
+    /// ClearDNSCache (clash_api /cache/dns/flush reaches this
+    /// through dnsRouter.ClearCache upstream).
+    pub fn clear_dns_cache(&self) {
+        let _flush_guard = self.flush_lock.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let drained: Vec<_> = state.pending.dns_cache.drain().collect();
+        for (key, entry) in drained {
+            state.pending.count -= 1;
+            state.pending.size -= (key.1.len() + entry.len()) as i64;
+        }
+        self.delete_bucket(&mut state.root, BUCKET_DNS_CACHE);
+        if let Err(e) = self.save_locked(&mut state) {
+            self.logger
+                .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+        }
+    }
+
+    /// SaveRDRCAsync (rdrc.go queueRDRC).
+    pub fn store_rdrc(&self, transport: &str, qname: &str, qtype: u16) {
+        let key = (transport.to_string(), qname.to_string(), qtype);
+        let expire = unix_now() + self.rdrc_timeout.as_secs();
+        let mut state = self.state.lock().unwrap();
+        let loaded = state.pending.rdrc.contains_key(&key);
+        state.pending.rdrc.insert(key, expire);
+        if !loaded {
+            self.enqueue_locked(&mut state, true, qname.len() as i64);
+        }
+    }
+
+    /// LoadRDRC: rejected while the entry is unexpired.
+    pub fn load_rdrc(&self, transport: &str, qname: &str, qtype: u16) -> bool {
+        let key = (transport.to_string(), qname.to_string(), qtype);
+        let now = unix_now();
+        let state = self.state.lock().unwrap();
+        if let Some(expire) = state.pending.rdrc.get(&key).or_else(|| {
+            state
+                .writing
+                .as_ref()
+                .and_then(|writing| writing.rdrc.get(&key))
+        }) {
+            if now < *expire {
+                return true;
             }
-            dns.as_object_mut()
-                .unwrap()
-                .insert(key, json!({"expire": expire_unix, "message": message_hex}));
+        }
+        match self
+            .bucket(&state.root, BUCKET_RDRC)
+            .and_then(|bucket| bucket.bucket(transport.as_bytes()))
+            .and_then(|bucket| bucket.get(&dns_cache_key_bytes(qname, qtype)))
+        {
+            Some(content) if content.len() >= 8 => {
+                now < u64::from_be_bytes(content[..8].try_into().unwrap())
+            }
+            _ => false,
+        }
+    }
+
+    fn clear_rdrc(&self) {
+        let _flush_guard = self.flush_lock.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        for key in state.pending.rdrc.keys().cloned().collect::<Vec<_>>() {
+            state.pending.count -= 1;
+            state.pending.size -= key.1.len() as i64;
+        }
+        state.pending.rdrc.clear();
+        self.delete_bucket(&mut state.root, BUCKET_RDRC);
+        if let Err(e) = self.save_locked(&mut state) {
+            self.logger.log(LogLevel::Warn, format!("clear RDRC: {e}"));
+        }
+    }
+
+    /// cleanupDNSCache / cleanupRDRC: drop expired (and
+    /// malformed) entries and empty transport buckets.
+    fn cleanup_bucket(&self, bucket_name: &[u8], optimistic: Duration) {
+        let now = unix_now();
+        self.mutate(|cache, root| {
+            let Some(bucket) = (match cache.namespace_key() {
+                None => root.entries.get_mut(bucket_name),
+                Some(namespace) => root
+                    .entries
+                    .get_mut(&namespace)
+                    .and_then(|entry| match entry {
+                        crate::bbolt::Entry::Bucket(ns) => ns.entries.get_mut(bucket_name),
+                        _ => None,
+                    }),
+            }) else {
+                return;
+            };
+            let crate::bbolt::Entry::Bucket(bucket) = bucket else {
+                return;
+            };
+            let mut empty_transports = Vec::new();
+            for (transport, entry) in bucket.entries.iter_mut() {
+                let crate::bbolt::Entry::Bucket(transport_bucket) = entry else {
+                    continue;
+                };
+                transport_bucket.entries.retain(|_, entry| match entry {
+                    crate::bbolt::Entry::Value(value) => {
+                        if value.len() < 8 {
+                            return false;
+                        }
+                        let expire = u64::from_be_bytes(value[..8].try_into().unwrap());
+                        now <= expire + optimistic.as_secs()
+                    }
+                    crate::bbolt::Entry::Bucket(_) => true,
+                });
+                if transport_bucket.entries.is_empty() {
+                    empty_transports.push(transport.clone());
+                }
+            }
+            for transport in empty_transports {
+                bucket.entries.remove(&transport);
+            }
         });
     }
 
+    /// pending.go Flush: write pending dns/rdrc entries;
+    /// on failure they return to pending.
     pub fn flush(&self) {
-        let root = self.state.lock().unwrap();
-        let _ = self.save(&root);
+        let _flush_guard = self.flush_lock.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if state.pending.count == 0 {
+            return;
+        }
+        let writing = std::mem::take(&mut state.pending);
+        for (key, value) in &writing.dns_cache {
+            let (transport, qname, qtype) = key;
+            self.create_bucket(&mut state.root, BUCKET_DNS_CACHE)
+                .bucket_mut(transport.as_bytes())
+                .put(dns_cache_key_bytes(qname, *qtype), value.clone());
+        }
+        for (key, expire) in &writing.rdrc {
+            let (transport, qname, qtype) = key;
+            self.create_bucket(&mut state.root, BUCKET_RDRC)
+                .bucket_mut(transport.as_bytes())
+                .put(
+                    dns_cache_key_bytes(qname, *qtype),
+                    expire.to_be_bytes().to_vec(),
+                );
+        }
+        if let Err(e) = self.save_locked(&mut state) {
+            self.logger.log(LogLevel::Warn, format!("save cache: {e}"));
+            // Entries go back to pending (pending.go Flush).
+            let was_empty = state.pending.count == 0;
+            for (key, entry) in writing.dns_cache {
+                if !state.pending.dns_cache.contains_key(&key) {
+                    state.pending.size += (key.1.len() + entry.len()) as i64;
+                    state.pending.count += 1;
+                    state.pending.dns_cache.insert(key, entry);
+                }
+            }
+            for (key, expire) in writing.rdrc {
+                if !state.pending.rdrc.contains_key(&key) {
+                    state.pending.size += key.1.len() as i64;
+                    state.pending.count += 1;
+                    state.pending.rdrc.insert(key, expire);
+                }
+            }
+            if was_empty && state.pending.count > 0 && !self.flush_interval.is_zero() {
+                self.flush_notify.notify_one();
+            }
+        }
+    }
+
+    /// Background pending flush loop (pending.go loopFlush):
+    /// buffer_size signal flushes immediately; the first
+    /// pending entry arms a flush_interval timer. Spawned by
+    /// start_cache_file; exits when the cache is dropped.
+    pub fn spawn_flush_loop(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(cache) = weak.upgrade() else {
+                    return;
+                };
+                // Wait for a signal, but re-check periodically
+                // so a dropped cache ends the loop.
+                let notified = cache.flush_notify.notified();
+                tokio::pin!(notified);
+                let signaled = tokio::select! {
+                    _ = &mut notified => true,
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => false,
+                };
+                if !signaled {
+                    continue;
+                }
+                // flush_interval timer: the first pending
+                // entry arms it; a buffer-full signal flushes
+                // without waiting. Distinguish by size.
+                let (count, size) = {
+                    let state = cache.state.lock().unwrap();
+                    (state.pending.count, state.pending.size)
+                };
+                if count > 0 && size < cache.buffer_size && !cache.flush_interval.is_zero() {
+                    tokio::time::sleep(cache.flush_interval).await;
+                }
+                if let Some(cache) = weak.upgrade() {
+                    cache.flush();
+                }
+            }
+        });
+    }
+
+    /// startCacheCleanup (cache.go): store_dns clears rdrc
+    /// and periodically cleans dns_cache; store_rdrc alone
+    /// periodically cleans rdrc. Optimistic timeout /
+    /// disable-expire are DNS-client settings this kernel
+    /// does not model yet, so cleanup uses expire as-is.
+    pub fn start_cache_cleanup(self: &Arc<Self>) {
+        if self.store_dns {
+            self.clear_rdrc();
+            self.cleanup_bucket(BUCKET_DNS_CACHE, Duration::ZERO);
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    let Some(cache) = weak.upgrade() else {
+                        return;
+                    };
+                    cache.cleanup_bucket(BUCKET_DNS_CACHE, Duration::ZERO);
+                }
+            });
+        } else if self.store_rdrc {
+            self.cleanup_bucket(BUCKET_RDRC, Duration::ZERO);
+            let interval = (self.rdrc_timeout / 2).max(Duration::from_secs(1));
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    let Some(cache) = weak.upgrade() else {
+                        return;
+                    };
+                    cache.cleanup_bucket(BUCKET_RDRC, Duration::ZERO);
+                }
+            });
+        }
     }
 }
 
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn dns_cache_key_bytes(qname: &str, qtype: u16) -> Vec<u8> {
+    let mut key = Vec::with_capacity(2 + qname.len());
+    key.extend_from_slice(&qtype.to_be_bytes());
+    key.extend_from_slice(qname.as_bytes());
+    key
+}
+
+/// fakeip.go putFakeIP bidirectional dedupe.
+fn put_fakeip(root: &mut crate::bbolt::Bucket, ip: std::net::IpAddr, domain: &str) {
+    let address_bytes: Vec<u8> = match ip {
+        std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+        std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    let domain_bucket_name = if ip.is_ipv4() {
+        BUCKET_FAKEIP_DOMAIN4
+    } else {
+        BUCKET_FAKEIP_DOMAIN6
+    };
+    let old_domain = root
+        .bucket(BUCKET_FAKEIP)
+        .and_then(|bucket| bucket.get(&address_bytes))
+        .map(|value| value.to_vec());
+    if let Some(old_domain) = old_domain {
+        if old_domain != domain.as_bytes()
+            && root
+                .bucket(domain_bucket_name)
+                .and_then(|bucket| bucket.get(&old_domain))
+                == Some(address_bytes.as_slice())
+        {
+            root.bucket_mut(domain_bucket_name).delete(&old_domain);
+        }
+    }
+    let old_address = root
+        .bucket(domain_bucket_name)
+        .and_then(|bucket| bucket.get(domain.as_bytes()))
+        .map(|value| value.to_vec());
+    if let Some(old_address) = old_address {
+        if old_address != address_bytes {
+            root.bucket_mut(BUCKET_FAKEIP).delete(&old_address);
+        }
+    }
+    root.bucket_mut(BUCKET_FAKEIP)
+        .put(address_bytes.clone(), domain.as_bytes().to_vec());
+    root.bucket_mut(domain_bucket_name)
+        .put(domain.as_bytes().to_vec(), address_bytes);
+}
+
+/// Migrate a pre-bbolt JSON cache.db (this kernel's old
+/// format: {version, namespaces:{cache_id:{mode, selected,
+/// fakeip, fakeip_next4/6, dns}}}) into the official bucket
+/// shape. FakeIP metadata is synthesized with zero ranges
+/// here; load_fakeip then resets mappings unless ranges
+/// match, so migrated fakeip entries are preserved only
+/// when the caller stamps real ranges before loading —
+/// start_cache_file does that via stamp_migrated_fakeip.
+fn migrate_legacy_json(bytes: &[u8]) -> Option<crate::bbolt::Bucket> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let namespaces = value.get("namespaces")?.as_object()?;
+    let mut root = crate::bbolt::Bucket::default();
+    for (cache_id, namespace) in namespaces {
+        let Some(namespace) = namespace.as_object() else {
+            continue;
+        };
+        let ns_key: Option<Vec<u8>> = if cache_id.is_empty() {
+            None
+        } else {
+            let mut key = vec![0u8];
+            key.extend_from_slice(cache_id.as_bytes());
+            Some(key)
+        };
+        if let Some(mode) = namespace.get("mode").and_then(Value::as_str) {
+            let key = ns_key.clone().unwrap_or_else(|| b"default".to_vec());
+            root.bucket_mut(BUCKET_MODE)
+                .put(key, mode.as_bytes().to_vec());
+        }
+        // Selected/dns go under the namespace bucket when set.
+        let target: &mut crate::bbolt::Bucket = match &ns_key {
+            None => &mut root,
+            Some(key) => root.bucket_mut(key),
+        };
+        if let Some(selected) = namespace.get("selected").and_then(Value::as_object) {
+            let bucket = target.bucket_mut(BUCKET_SELECTED);
+            for (group, member) in selected {
+                if let Some(member) = member.as_str() {
+                    bucket.put(group.as_bytes().to_vec(), member.as_bytes().to_vec());
+                }
+            }
+        }
+        if let Some(dns) = namespace.get("dns").and_then(Value::as_object) {
+            for (key, entry) in dns {
+                let (Some(expire), Some(hex)) = (
+                    entry.get("expire").and_then(Value::as_u64),
+                    entry.get("message").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let Some(raw) = hex_decode(hex) else {
+                    continue;
+                };
+                // Old persistent key: v2\ntransport\nname\n
+                // qtype\nqclass\nsubnet\nenvironment or legacy
+                // transport\nname\nqtype.
+                let parts: Vec<&str> = key.split('\n').collect();
+                let (transport, name, qtype, subnet, environment) = match parts.as_slice() {
+                    ["v2", transport, name, qtype, _qclass, subnet, environment] => {
+                        (*transport, *name, *qtype, *subnet, *environment)
+                    }
+                    [transport, name, qtype] if !transport.is_empty() => {
+                        (*transport, *name, *qtype, "", "0")
+                    }
+                    _ => continue,
+                };
+                let Ok(qtype) = qtype.parse::<u16>() else {
+                    continue;
+                };
+                // dns/client.go persistentName.
+                let mut bucket_name = transport.to_string();
+                if !subnet.is_empty() {
+                    bucket_name.push('\x00');
+                    bucket_name.push_str(subnet);
+                }
+                if let Ok(environment) = environment.parse::<u64>() {
+                    if environment != 0 {
+                        bucket_name.push('\x01');
+                        bucket_name.push_str(&to_base36(environment));
+                    }
+                }
+                let qname = if name.ends_with('.') {
+                    name.to_string()
+                } else {
+                    format!("{name}.")
+                };
+                let mut value = expire.to_be_bytes().to_vec();
+                value.extend_from_slice(&raw);
+                target
+                    .bucket_mut(BUCKET_DNS_CACHE)
+                    .bucket_mut(bucket_name.as_bytes())
+                    .put(dns_cache_key_bytes(&qname, qtype), value);
+            }
+        }
+        if let Some(fakeip) = namespace.get("fakeip").and_then(Value::as_object) {
+            for (key, ip_text) in fakeip {
+                let Some(ip_text) = ip_text.as_str() else {
+                    continue;
+                };
+                let Ok(ip) = ip_text.parse::<std::net::IpAddr>() else {
+                    continue;
+                };
+                let domain = match key.rsplit_once('#') {
+                    Some((domain, "4" | "6")) => domain,
+                    _ => key.as_str(),
+                };
+                put_fakeip(&mut root, ip, domain);
+            }
+            // Counters ride along in a marker the loader
+            // stamps into real metadata (see
+            // stamp_migrated_fakeip); without ranges the
+            // official reset rule applies on first load.
+            let next4 = namespace
+                .get("fakeip_next4")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let next6 = namespace
+                .get("fakeip_next6")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u128>().ok())
+                .unwrap_or(0);
+            root.bucket_mut(BUCKET_FAKEIP).put(
+                b"fakeip_legacy_next".to_vec(),
+                format!("{next4}:{next6}").into_bytes(),
+            );
+        }
+    }
+    Some(root)
+}
+
+pub(crate) fn to_base36(mut value: u64) -> String {
+    if value == 0 {
+        return "0".to_string();
+    }
+    let mut digits = Vec::new();
+    while value > 0 {
+        let digit = (value % 36) as u8;
+        digits.push(if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        });
+        value /= 36;
+    }
+    digits.reverse();
+    String::from_utf8(digits).unwrap()
+}
+
+impl CacheFile {
+    /// After legacy migration, stamp fakeip metadata with
+    /// the configured ranges + migrated counters so the
+    /// official range-match rule keeps the mappings. No-op
+    /// for native bbolt files (no legacy marker).
+    pub fn stamp_migrated_fakeip(&self) {
+        let mut state = self.state.lock().unwrap();
+        let marker = state
+            .root
+            .bucket(BUCKET_FAKEIP)
+            .and_then(|bucket| bucket.get(b"fakeip_legacy_next"))
+            .map(|value| String::from_utf8_lossy(value).into_owned());
+        let Some(marker) = marker else {
+            return;
+        };
+        if let Some((next4, next6)) = marker.split_once(':') {
+            state.fakeip_next4 = next4.parse().unwrap_or(0);
+            state.fakeip_next6 = next6.parse().unwrap_or(0);
+        }
+        state
+            .root
+            .bucket_mut(BUCKET_FAKEIP)
+            .delete(b"fakeip_legacy_next");
+        let metadata = Self::fakeip_metadata_bytes(&state);
+        state
+            .root
+            .bucket_mut(BUCKET_FAKEIP)
+            .put(KEY_FAKEIP_METADATA.to_vec(), metadata);
+        if let Err(e) = self.save_locked(&mut state) {
+            self.logger
+                .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+        }
+    }
 }
 
 pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
@@ -636,9 +1795,33 @@ impl Engine {
         // are all implemented in start_ntp (sing common/ntp);
         // nothing to reject here.
         let exp = &options.experimental;
-        if let Some(cache) = &exp.cache_file {
-            if cache.enabled && cache.buffer_size.is_some_and(|n| n > 0) {
-                bad.push("experimental.cache_file.buffer_size unimplemented".into());
+        // cache_file (bbolt buckets + pending buffer_size/
+        // flush_interval), debug, observability and
+        // urltest_unified_delay are implemented below.
+        if let Some(debug) = &exp.debug {
+            if debug.oom_killer.is_some() {
+                // debug.go checkDebugOptions.
+                bad.push(
+                    "legacy oom_killer in debug options is removed, use oom-killer service instead"
+                        .into(),
+                );
+            }
+        }
+        if let Some(obs) = &exp.observability {
+            if obs.enabled {
+                // observability.New validation texts.
+                if obs.recent_connections > 100000 {
+                    bad.push(
+                        "create observability service: observability recent_connections must not exceed 100000"
+                            .into(),
+                    );
+                }
+                if obs.top_k_size > 1000 {
+                    bad.push(
+                        "create observability service: observability top_k_size must not exceed 1000"
+                            .into(),
+                    );
+                }
             }
         }
         if let Some(api) = &exp.clash_api {
@@ -655,12 +1838,6 @@ impl Engine {
             // clash API (and its UI) is simply not served,
             // as upstream only constructs the server then.
         }
-        if exp.debug_set {
-            bad.push("experimental.debug unimplemented".into());
-        }
-        if exp.observability.as_ref().is_some_and(|o| o.enabled) {
-            bad.push("experimental.observability unimplemented".into());
-        }
         // SBR deep processing (mitm/http_rewrite/scripts/modules)
         // runs in engine::processing; compile problems and a
         // missing CA fail startup listing all of them.
@@ -669,9 +1846,6 @@ impl Engine {
         }
         if exp.mitm.as_ref().is_some_and(|mitm| mitm.active()) && self.processing.ca().is_none() {
             bad.push("MITM needs a generated CA: set one via the host interface first".into());
-        }
-        if exp.urltest_unified_delay {
-            bad.push("experimental.urltest_unified_delay unimplemented".into());
         }
         bad
     }
@@ -717,7 +1891,9 @@ impl Engine {
         // common/httpclient manager Start: resolve (validate)
         // the default http client before anything downloads.
         self.start_http_client_manager()?;
+        self.start_observability();
         self.start_cache_file()?;
+        self.start_debug_http().await?;
         self.ensure_geo_databases().await?;
         self.start_service_runtimes().await?;
         if self.options.experimental.clash_api.is_some() {
@@ -837,13 +2013,33 @@ impl Engine {
         Ok(())
     }
 
-    fn start_cache_file(&self) -> Result<(), CoreError> {
-        let has_fakeip = self
-            .options
-            .dns
-            .servers
-            .iter()
-            .any(|s| matches!(s.kind, option::DnsServerKind::FakeIp { .. }));
+    fn start_cache_file(self: &Arc<Self>) -> Result<(), CoreError> {
+        let mut fakeip_range4 = None;
+        let mut fakeip_range6 = None;
+        let mut has_fakeip = false;
+        for server in &self.options.dns.servers {
+            if let option::DnsServerKind::FakeIp {
+                inet4_range,
+                inet6_range,
+            } = &server.kind
+            {
+                has_fakeip = true;
+                if fakeip_range4.is_none() {
+                    fakeip_range4 = inet4_range
+                        .as_deref()
+                        .and_then(option::parse_cidr)
+                        .filter(|(_, _, v6)| !v6)
+                        .map(|(base, prefix, _)| (base, prefix));
+                }
+                if fakeip_range6.is_none() {
+                    fakeip_range6 = inet6_range
+                        .as_deref()
+                        .and_then(option::parse_cidr)
+                        .filter(|(_, _, v6)| *v6)
+                        .map(|(base, prefix, _)| (base, prefix));
+                }
+            }
+        }
         let Some(options) = &self.options.experimental.cache_file else {
             if has_fakeip {
                 self.log(
@@ -868,16 +2064,43 @@ impl Engine {
                 "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
             );
         }
-        // experimental/cachefile/cache.go New: default path cache.db.
+        // experimental/cachefile/cache.go New: default path
+        // cache.db, buffer_size 0 -> 1MiB, store_rdrc
+        // deprecated with rdrc_timeout default 7d.
         let path = options.path.clone().unwrap_or_else(|| "cache.db".into());
+        let rdrc_timeout = if options.store_rdrc {
+            self.log(
+                LogLevel::Warn,
+                "`store_rdrc` cache file option is deprecated in sing-box 1.14.0 and will be removed in sing-box 1.16.0, use `store_dns` instead",
+            );
+            options
+                .rdrc_timeout
+                .as_deref()
+                .and_then(option::parse_duration)
+                .filter(|d| !d.is_zero())
+                .unwrap_or(Duration::from_secs(7 * 24 * 3600))
+        } else {
+            Duration::ZERO
+        };
         let cache = Arc::new(CacheFile::open(
             path,
             options.cache_id.clone().unwrap_or_default(),
             options.store_fakeip,
-            options.store_dns || options.store_rdrc,
+            options.store_dns,
+            options.store_rdrc,
+            rdrc_timeout,
+            options.buffer_size.unwrap_or(0),
+            options
+                .flush_interval
+                .as_deref()
+                .and_then(option::parse_duration)
+                .unwrap_or(Duration::ZERO),
             self.logger.clone(),
         )?);
-        // clashmode Manager.Start: restore mode if still listed.
+        cache.set_fakeip_ranges(fakeip_range4, fakeip_range6);
+        cache.stamp_migrated_fakeip();
+        // clashmode Manager.Start: restore mode if still
+        // listed (case-insensitive, cached spelling kept).
         if let Some(mode) = cache.load_mode() {
             if self.mode_list.iter().any(|m| m.eq_ignore_ascii_case(&mode)) {
                 *self.clash_mode.lock().unwrap() = mode;
@@ -903,8 +2126,6 @@ impl Engine {
                     restored.len()
                 ),
             );
-        }
-        if !restored.is_empty() {
             self.selections.lock().unwrap().extend(restored);
         }
         if cache.store_fakeip {
@@ -917,21 +2138,15 @@ impl Engine {
         }
         if cache.store_dns {
             let now = unix_now();
-            for (key, expire, hex) in cache.load_dns() {
+            for (bucket, qname, qtype, expire, raw) in cache.load_dns() {
                 if expire <= now {
                     continue;
                 }
-                let Some(raw) = hex_decode(&hex) else {
-                    continue;
-                };
                 let Ok(message) = crate::dns::Message::decode(&raw) else {
                     continue;
                 };
-                // Key carries transport/name/qtype/qclass/
-                // client-subnet/environment (dns/client.go
-                // dnsCacheKey); legacy keys restore with
-                // defaults, unattributable ones are dropped.
-                let Some(key) = crate::dns::parse_persistent_cache_key(&key) else {
+                let Some(key) = crate::dns::parse_persistent_cache_key(&bucket, &qname, qtype)
+                else {
                     continue;
                 };
                 self.dns_state.restore_dns_cache(
@@ -942,41 +2157,53 @@ impl Engine {
                 );
             }
         }
-        if let Some(interval) = options
-            .flush_interval
-            .as_deref()
-            .and_then(option::parse_duration)
-            .filter(|d| !d.is_zero())
-        {
-            let cache = cache.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(interval);
-                loop {
-                    tick.tick().await;
-                    cache.flush();
-                }
-            });
-        }
+        cache.spawn_flush_loop();
+        cache.start_cache_cleanup();
         *self.cache_file.lock().unwrap() = Some(cache);
         Ok(())
     }
 
-    /// Wrap a dialed stream with traffic counting + connection
-    /// tracking (official trafficcontrol.Manager tracker).
-    pub(crate) fn track_connection(
-        self: &Arc<Self>,
-        stream: BoxStream,
+    fn new_connection_info(
+        &self,
         target: &Target,
+        network: &str,
         leaf: &str,
-    ) -> BoxStream {
+        matched_rule: Option<usize>,
+    ) -> Arc<ConnectionInfo> {
         let id = format!(
             "{:016x}",
             self.connection_seq.fetch_add(1, Ordering::Relaxed) + 1
         );
-        let info = Arc::new(ConnectionInfo {
-            id: id.clone(),
+        let inbound_type = self
+            .options
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.tag == target.inbound)
+            .map(|inbound| inbound.type_name().to_string())
+            .unwrap_or_default();
+        // trafficcontrol Chain: groups resolved during the
+        // dial, leaf last (route/route.go OutboundChain).
+        let mut chain = crate::group_chain_snapshot();
+        if chain.last().map(String::as_str) != Some(leaf) {
+            chain.push(leaf.to_string());
+        }
+        let rule = matched_rule.and_then(|index| {
+            self.options.route.rules.get(index).map(|rule| {
+                format!(
+                    "{} => {}",
+                    rule_string(rule),
+                    route_action_string(rule.action())
+                )
+            })
+        });
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Arc::new(ConnectionInfo {
+            id,
             inbound: target.inbound.clone(),
-            network: target.network.clone(),
+            network: network.to_string(),
             host: target.host.clone(),
             destination_port: target.port,
             source: target
@@ -987,17 +2214,137 @@ impl Engine {
                     None => ip.to_string(),
                 }),
             outbound: leaf.to_string(),
-            start_unix: unix_now(),
+            start_unix: now_ms / 1000,
             upload: Arc::new(AtomicU64::new(0)),
             download: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
-        });
+            inbound_type,
+            source_ip: target.meta.source_ip,
+            source_port: target.meta.source_port,
+            destination_ip: target
+                .meta
+                .destination_ips
+                .first()
+                .copied()
+                .or_else(|| target.host.parse().ok()),
+            domain: if target.host.parse::<std::net::IpAddr>().is_ok() {
+                target.meta.sniffed_domain.clone().unwrap_or_default()
+            } else {
+                target.host.clone()
+            },
+            sniff_host: target.meta.sniffed_domain.clone().unwrap_or_default(),
+            process_path: target.meta.process_path.clone().unwrap_or_default(),
+            package_name: target.meta.package_name.clone().unwrap_or_default(),
+            user: target
+                .meta
+                .user
+                .clone()
+                .or_else(|| target.meta.auth_user.clone())
+                .unwrap_or_default(),
+            user_id: target.meta.user_id,
+            source_mac: target.meta.source_mac_address.clone().unwrap_or_default(),
+            source_hostname: target.meta.source_hostname.clone().unwrap_or_default(),
+            outbound_type: self
+                .outbound_type_name(leaf)
+                .map(|name| name.to_ascii_lowercase())
+                .unwrap_or_default(),
+            chain,
+            rule,
+            start_unix_ms: now_ms,
+            closed_unix_ms: AtomicU64::new(0),
+        })
+    }
+
+    /// Register a tracked connection: active table,
+    /// observability open event/statistics, and the extra
+    /// counters (v2ray stats + observability outbound bytes).
+    fn register_connection(
+        &self,
+        info: &Arc<ConnectionInfo>,
+        target: &Target,
+        leaf: &str,
+    ) -> (Vec<Arc<AtomicU64>>, Vec<Arc<AtomicU64>>) {
         self.connections
             .lock()
             .unwrap()
-            .insert(id.clone(), info.clone());
+            .insert(info.id.clone(), info.clone());
+        let (mut extra_up, mut extra_down) = self.stats_counters_for(target, leaf);
+        if let Some(observability) = self.observability_state() {
+            let (up, down) = observability.connection_opened(info);
+            extra_up.push(up);
+            extra_down.push(down);
+        }
+        (extra_up, extra_down)
+    }
+
+    fn unregister_connection(&self, info: &Arc<ConnectionInfo>) {
+        self.connections.lock().unwrap().remove(&info.id);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        info.closed_unix_ms.store(now_ms.max(1), Ordering::Relaxed);
+        // trafficcontrol closed-connection retention: default
+        // limit 1000 with no TTL; observability overrides
+        // both (manager.go Start). Retained even without
+        // observability so enabling it later in the same
+        // process is not required for recent history.
+        let (limit, ttl) = match self.observability_state() {
+            Some(observability) => (observability.recent_limit, Some(observability.recent_ttl)),
+            None => (1000, None),
+        };
+        {
+            let mut recent = self.recent_connections.lock().unwrap();
+            recent.push_back(info.clone());
+            if let Some(ttl) = ttl {
+                let cutoff = now_ms.saturating_sub(ttl.as_millis() as u64);
+                while recent
+                    .front()
+                    .is_some_and(|old| old.closed_unix_ms.load(Ordering::Relaxed) < cutoff)
+                {
+                    recent.pop_front();
+                }
+            }
+            while recent.len() > limit {
+                recent.pop_front();
+            }
+        }
+        if let Some(observability) = self.observability_state() {
+            observability.connection_closed(info);
+        }
+    }
+
+    /// daemon SetGroupExpand persistence (cache_file
+    /// group_expand bucket).
+    pub(crate) fn store_group_expand(&self, group: &str, expand: bool) {
+        if let Some(cache) = self.cache_file() {
+            cache.store_group_expand(group, expand);
+        }
+    }
+
+    pub(crate) fn load_group_expand(&self, group: &str) -> Option<bool> {
+        let cache = self.cache_file()?;
+        let (expand, loaded) = cache.load_group_expand(group);
+        loaded.then_some(expand)
+    }
+
+    pub(crate) fn observability_state(&self) -> Option<Arc<ObservabilityState>> {
+        self.observability.lock().unwrap().clone()
+    }
+
+    /// Wrap a dialed stream with traffic counting + connection
+    /// tracking (official trafficcontrol.Manager tracker).
+    pub(crate) fn track_connection(
+        self: &Arc<Self>,
+        stream: BoxStream,
+        target: &Target,
+        leaf: &str,
+        matched_rule: Option<usize>,
+    ) -> BoxStream {
+        let info = self.new_connection_info(target, &target.network, leaf, matched_rule);
+        let (extra_up, extra_down) = self.register_connection(&info, target, leaf);
         let weak = Arc::downgrade(self);
-        let (extra_up, extra_down) = self.stats_counters_for(target, leaf);
+        let info_on_drop = info.clone();
         Box::pin(CountingStream {
             inner: stream,
             upload: info.upload.clone(),
@@ -1009,15 +2356,16 @@ impl Engine {
             closed: info.closed.clone(),
             on_drop: Some(Box::new(move || {
                 if let Some(engine) = weak.upgrade() {
-                    engine.connections.lock().unwrap().remove(&id);
+                    engine.unregister_connection(&info_on_drop);
                 }
             })),
         })
     }
 
-    /// v2ray_api counters for one connection, honoring the
-    /// stats inbounds/outbounds/users allow-lists (empty list =
-    /// all, upstream experimental/v2rayapi stats config).
+    /// v2ray_api counters for one connection
+    /// (experimental/v2rayapi/stats.go RoutedConnection):
+    /// a category counts only when its tag is non-empty and
+    /// listed; empty allow-lists count nothing.
     fn stats_counters_for(
         &self,
         target: &Target,
@@ -1030,14 +2378,14 @@ impl Engine {
             return (Vec::new(), Vec::new());
         }
         let mut names = Vec::new();
-        if api.stats_inbounds.is_empty() || api.stats_inbounds.contains(&target.inbound) {
+        if !target.inbound.is_empty() && api.stats_inbounds.contains(&target.inbound) {
             names.push(format!("inbound>>>{}", target.inbound));
         }
-        if api.stats_outbounds.is_empty() || api.stats_outbounds.iter().any(|t| t == leaf) {
+        if !leaf.is_empty() && api.stats_outbounds.iter().any(|t| t == leaf) {
             names.push(format!("outbound>>>{leaf}"));
         }
         if let Some(user) = &target.meta.auth_user {
-            if api.stats_users.is_empty() || api.stats_users.contains(user) {
+            if !user.is_empty() && api.stats_users.contains(user) {
                 names.push(format!("user>>>{user}"));
             }
         }
@@ -1060,36 +2408,12 @@ impl Engine {
         conn: adapter::PacketConn,
         target: &Target,
         leaf: &str,
+        matched_rule: Option<usize>,
     ) -> adapter::PacketConn {
-        let id = format!(
-            "{:016x}",
-            self.connection_seq.fetch_add(1, Ordering::Relaxed) + 1
-        );
-        let info = Arc::new(ConnectionInfo {
-            id: id.clone(),
-            inbound: target.inbound.clone(),
-            network: "udp".into(),
-            host: target.host.clone(),
-            destination_port: target.port,
-            source: target
-                .meta
-                .source_ip
-                .map(|ip| match target.meta.source_port {
-                    Some(port) => format!("{ip}:{port}"),
-                    None => ip.to_string(),
-                }),
-            outbound: leaf.to_string(),
-            start_unix: unix_now(),
-            upload: Arc::new(AtomicU64::new(0)),
-            download: Arc::new(AtomicU64::new(0)),
-            closed: Arc::new(AtomicBool::new(false)),
-        });
-        self.connections
-            .lock()
-            .unwrap()
-            .insert(id.clone(), info.clone());
+        let info = self.new_connection_info(target, "udp", leaf, matched_rule);
+        let (extra_up, extra_down) = self.register_connection(&info, target, leaf);
         let weak = Arc::downgrade(self);
-        let (extra_up, extra_down) = self.stats_counters_for(target, leaf);
+        let info_on_drop = info.clone();
         Arc::new(CountingPacket {
             inner: conn,
             upload: info.upload.clone(),
@@ -1101,7 +2425,7 @@ impl Engine {
             closed: info.closed.clone(),
             on_drop: Mutex::new(Some(Box::new(move || {
                 if let Some(engine) = weak.upgrade() {
-                    engine.connections.lock().unwrap().remove(&id);
+                    engine.unregister_connection(&info_on_drop);
                 }
             }))),
         })
@@ -1637,77 +2961,150 @@ impl Engine {
         stream.write_all(head.as_bytes()).await.is_ok() && stream.flush().await.is_ok()
     }
 
-    /// Background external UI download/update (see module docs).
-    /// Never blocks or fails startup: every failure is a warning.
-    fn start_external_ui_download(self: &Arc<Self>, api: &option::ClashApiOptions) {
+    /// clashapi/server.go StartStateStarted external UI:
+    /// restore etag/lastUpdated from cache_file, synchronous
+    /// checkAndDownload before listening (failure only logs),
+    /// then the update loop when an interval is set.
+    async fn start_external_ui(self: &Arc<Self>, api: &option::ClashApiOptions) {
         let Some(dir) = api.external_ui.clone() else {
             return;
         };
-        if api.external_ui_http_client.is_some() && api.external_ui_download_detour.is_some() {
-            // option/experimental.go: the two cannot be combined
-            // upstream; prefer the http client instead of
-            // refusing to start.
+        let url = api
+            .external_ui_download_url
+            .clone()
+            .unwrap_or_else(|| DEFAULT_EXTERNAL_UI_URL.to_string());
+        let url_hash = sha256_hash(url.as_bytes());
+        let mut force_update = false;
+        if let Some(cache) = self.cache_file() {
+            if let Some(saved) = cache.load_external_ui("ExternalUI") {
+                if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
+                    self.log(
+                        LogLevel::Info,
+                        "cached external UI was downloaded from another URL, will refetch",
+                    );
+                    force_update = true;
+                } else {
+                    let mut state = self.external_ui_state.lock().unwrap();
+                    state.last_updated_unix = saved.last_updated_unix;
+                    state.last_etag = saved.last_etag;
+                }
+            }
+        }
+        if let Err(error) = self
+            .check_and_download_external_ui(api, &dir, &url, force_update)
+            .await
+        {
             self.log(
-                LogLevel::Warn,
-                "experimental.clash_api: external_ui_http_client and external_ui_download_detour are both set, using external_ui_http_client",
+                LogLevel::Error,
+                format!("download external UI error: {error}"),
             );
         }
+        // server.go NewServer: interval clamps to >= 1h.
         let interval = api
             .external_ui_update_interval
             .as_deref()
             .and_then(option::parse_duration)
-            .filter(|d| !d.is_zero());
-        let engine = self.clone();
-        let api = api.clone();
-        tokio::spawn(async move {
-            let url = api
-                .external_ui_download_url
-                .clone()
-                .unwrap_or_else(|| DEFAULT_EXTERNAL_UI_URL.to_string());
-            if external_ui_needs_download(&dir, &url) {
-                if let Err(error) = engine.fetch_external_ui(&api, &dir, &url).await {
-                    engine.log(
-                        LogLevel::Warn,
-                        format!("external UI download failed: {error}"),
-                    );
-                }
-            }
-            if let Some(interval) = interval {
-                loop {
-                    tokio::time::sleep(interval).await;
-                    if let Err(error) = engine.fetch_external_ui(&api, &dir, &url).await {
+            .filter(|d| !d.is_zero())
+            .map(|d| d.max(Duration::from_secs(3600)));
+        if let Some(interval) = interval {
+            let engine = self.clone();
+            let api = api.clone();
+            tokio::spawn(async move {
+                // loopUpdate: overdue at start updates once
+                // immediately, then on the ticker.
+                let last_updated = engine.external_ui_state.lock().unwrap().last_updated_unix;
+                if unix_now() as i64 - last_updated > interval.as_secs() as i64 {
+                    if let Err(error) = engine
+                        .check_and_download_external_ui(&api, &dir, &url, true)
+                        .await
+                    {
                         engine.log(
-                            LogLevel::Warn,
-                            format!("external UI update failed: {error}"),
+                            LogLevel::Error,
+                            format!("download external UI error: {error}"),
                         );
                     }
                 }
-            }
-        });
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if let Err(error) = engine
+                        .check_and_download_external_ui(&api, &dir, &url, true)
+                        .await
+                    {
+                        engine.log(
+                            LogLevel::Error,
+                            format!("download external UI error: {error}"),
+                        );
+                    }
+                }
+            });
+        }
     }
 
-    async fn fetch_external_ui(
+    /// server_resources.go checkAndDownloadExternalUIContext.
+    async fn check_and_download_external_ui(
+        self: &Arc<Self>,
+        api: &option::ClashApiOptions,
+        dir: &str,
+        url: &str,
+        update: bool,
+    ) -> Result<(), CoreError> {
+        let _guard = self.external_ui_lock.lock().await;
+        let entries = std::fs::read_dir(dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        if entries == 0 {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        {
+            let mut state = self.external_ui_state.lock().unwrap();
+            if entries != 0 && state.last_updated_unix == 0 {
+                state.last_updated_unix = std::fs::metadata(dir)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+            }
+        }
+        // No-cache fallback markers: a managed directory
+        // fetched from another URL refetches (cache_file
+        // urlHash covers this upstream when enabled).
+        let url_changed =
+            std::fs::read_to_string(std::path::Path::new(dir).join(".external-ui-url"))
+                .is_ok_and(|previous| previous.trim() != url);
+        if entries == 0 || update || url_changed {
+            if entries == 0 {
+                self.external_ui_state.lock().unwrap().last_etag.clear();
+            }
+            self.download_external_ui(api, dir, url).await?;
+        }
+        Ok(())
+    }
+
+    /// server_resources.go downloadExternalUIContext.
+    async fn download_external_ui(
         self: &Arc<Self>,
         api: &option::ClashApiOptions,
         dir: &str,
         url: &str,
     ) -> Result<(), CoreError> {
-        self.log(
-            LogLevel::Info,
-            format!("downloading external UI from URL: {url}"),
-        );
+        self.log(LogLevel::Info, "downloading external UI");
         let client = self.resolve_http_client(
             &api.external_ui_http_client,
             api.external_ui_download_detour.as_deref(),
         )?;
-        // Conditional re-download only when content is present;
-        // an empty directory must not accept a 304.
-        let etag = if external_ui_has_content(dir) {
-            std::fs::read_to_string(std::path::Path::new(dir).join(".etag"))
-                .map(|text| text.trim().to_string())
-                .unwrap_or_default()
-        } else {
-            String::new()
+        let etag = {
+            let state = self.external_ui_state.lock().unwrap();
+            if !state.last_etag.is_empty() {
+                state.last_etag.clone()
+            } else if external_ui_has_content(dir) {
+                // No-cache fallback marker.
+                std::fs::read_to_string(std::path::Path::new(dir).join(".etag"))
+                    .map(|text| text.trim().to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
         };
         let response = tokio::time::timeout(
             Duration::from_secs(300),
@@ -1715,15 +3112,25 @@ impl Engine {
         )
         .await
         .map_err(|_| msg("external UI download timeout"))??;
+        let url_hash = sha256_hash(url.as_bytes());
         match response.status {
             200 => {}
             304 => {
-                self.log(LogLevel::Info, "external UI not modified");
+                let now = unix_now() as i64;
+                self.external_ui_state.lock().unwrap().last_updated_unix = now;
+                if let Some(cache) = self.cache_file() {
+                    if let Some(mut saved) = cache.load_external_ui("ExternalUI") {
+                        saved.last_updated_unix = now;
+                        saved.url_hash = url_hash.to_vec();
+                        cache.save_external_ui("ExternalUI", &saved);
+                    }
+                }
+                self.log(LogLevel::Info, "update external UI: not modified");
                 return Ok(());
             }
             other => {
                 return Err(msg(format!(
-                    "unexpected status: {other} {}",
+                    "download external UI failed: {other} {}",
                     response.reason
                 )))
             }
@@ -1734,12 +3141,26 @@ impl Engine {
             &response.etag,
             "external UI",
         )?;
-        // Managed-directory marker: a later URL change triggers
-        // a re-download (cache_file enabled upstream; here the
-        // marker lives with the UI itself). User-provided
-        // directories have no marker and are never overwritten.
         let _ = std::fs::write(std::path::Path::new(dir).join(".external-ui-url"), url);
-        self.log(LogLevel::Info, "external UI downloaded");
+        let now = unix_now() as i64;
+        {
+            let mut state = self.external_ui_state.lock().unwrap();
+            state.last_etag = response.etag.clone();
+            state.last_updated_unix = now;
+        }
+        if let Some(cache) = self.cache_file() {
+            cache.save_external_ui(
+                "ExternalUI",
+                &SavedBinary {
+                    hash: [0; 16],
+                    content: Vec::new(),
+                    last_updated_unix: now,
+                    last_etag: response.etag,
+                    url_hash: url_hash.to_vec(),
+                },
+            );
+        }
+        self.log(LogLevel::Info, "updated external UI");
         Ok(())
     }
 
@@ -1761,7 +3182,17 @@ impl Engine {
             }
             return Ok(());
         };
-        self.start_external_ui_download(&api);
+        if api.external_ui.is_some()
+            && api.external_ui_http_client.is_some()
+            && api.external_ui_download_detour.is_some()
+        {
+            // server_resources.go resolveExternalUITransport,
+            // wrapped by StartStateStart.
+            return Err(msg(
+                "create external UI http client: external_ui_http_client conflicts with deprecated external_ui_download_detour field",
+            ));
+        }
+        self.start_external_ui(&api).await;
         let listener = common::bind_tcp_listener_str(&controller)
             .await
             .map_err(|e| msg(format!("external controller listen error: {e}")))?;
@@ -1800,9 +3231,9 @@ impl Engine {
         headers
     }
 
-    async fn respond(
+    async fn respond<W: tokio::io::AsyncWrite + Unpin>(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut W,
         api: &option::ClashApiOptions,
         status: u16,
         content_type: &str,
@@ -1820,9 +3251,9 @@ impl Engine {
         let _ = stream.flush().await;
     }
 
-    async fn respond_json(
+    async fn respond_json<W: tokio::io::AsyncWrite + Unpin>(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut W,
         api: &option::ClashApiOptions,
         status: u16,
         value: Value,
@@ -1832,9 +3263,9 @@ impl Engine {
             .await;
     }
 
-    async fn respond_error(
+    async fn respond_error<W: tokio::io::AsyncWrite + Unpin>(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut W,
         api: &option::ClashApiOptions,
         status: u16,
         message: &str,
@@ -1876,17 +3307,22 @@ impl Engine {
         }
         // authentication() in server.go.
         if let Some(secret) = &api.secret {
-            let authorized = match request.headers.get("authorization") {
-                Some(header) => header
-                    .split_once(' ')
-                    .is_some_and(|(bearer, token)| bearer == "Bearer" && token == secret),
-                None => {
-                    request
-                        .headers
-                        .get("upgrade")
-                        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-                        && request.query.get("token") == Some(secret)
-                }
+            // server.go authentication: websocket upgrade with
+            // a non-empty token query checks the token,
+            // everything else checks the Bearer header.
+            let token = request.query.get("token").filter(|t| !t.is_empty());
+            let websocket = request
+                .headers
+                .get("upgrade")
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+            let authorized = if websocket && token.is_some() {
+                token == Some(secret)
+            } else {
+                request
+                    .headers
+                    .get("authorization")
+                    .and_then(|header| header.split_once(' '))
+                    .is_some_and(|(bearer, value)| bearer == "Bearer" && value == secret)
             };
             if !authorized {
                 self.respond_error(&mut stream, api, 401, "Unauthorized")
@@ -1947,15 +3383,15 @@ impl Engine {
                         "socks-port": 0,
                         "redir-port": 0,
                         "tproxy-port": 0,
-                        "mixed-port": self.mixed_port(),
-                        "allow-lan": false,
+                        "mixed-port": 0,
+                        "allow-lan": true,
                         "bind-address": "*",
                         "mode": self.clash_mode(),
                         "mode-list": self.mode_list,
+                        "modes": self.mode_list,
                         "log-level": level.name(),
                         "ipv6": false,
-                        "authentication": [],
-                        "tun": {"enable": self.options.inbounds.iter().any(|i| matches!(i.kind, option::InboundKind::Tun(_)))},
+                        "tun": null,
                     }),
                 )
                 .await;
@@ -1975,11 +3411,6 @@ impl Engine {
                         .await;
                 }
             },
-            ("PUT", "/configs") => {
-                // configs.go updateConfigs is a no-op upstream.
-                self.respond(&mut stream, api, 204, "text/plain", b"", "")
-                    .await;
-            }
             ("GET", "/proxies") => {
                 let value = self.proxies_json();
                 self.respond_json(&mut stream, api, 200, value).await;
@@ -2002,6 +3433,18 @@ impl Engine {
             }
             ("GET", "/connections") => {
                 if self.websocket_upgrade(&mut stream, api, &request).await {
+                    // api_meta.go getConnections: interval query
+                    // in milliseconds, default 1000.
+                    let interval = match request.query.get("interval") {
+                        None => Some(1000u64),
+                        Some(text) => text.parse::<u64>().ok().filter(|v| *v > 0),
+                    };
+                    let Some(interval) = interval else {
+                        let frame = websocket_frame(br#"{"message":"invalid interval"}"#);
+                        let _ = stream.write_all(&frame).await;
+                        let _ = stream.flush().await;
+                        return;
+                    };
                     loop {
                         let frame = websocket_frame(
                             serde_json::to_string(&self.connections_json())
@@ -2012,7 +3455,7 @@ impl Engine {
                         {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        tokio::time::sleep(Duration::from_millis(interval)).await;
                     }
                 } else {
                     let value = self.connections_json();
@@ -2020,18 +3463,44 @@ impl Engine {
                 }
             }
             ("GET", "/memory") => {
+                // api_meta.go getMemory: one frame per second,
+                // the first frame reports inuse 0.
                 if self.websocket_upgrade(&mut stream, api, &request).await {
+                    let mut first = true;
                     loop {
-                        let frame = websocket_frame(br#"{"inuse":0,"oslimit":0}"#);
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let inuse = if first { 0 } else { process_memory_bytes() };
+                        first = false;
+                        let frame = websocket_frame(
+                            format!("{{\"inuse\":{inuse},\"oslimit\":0}}").as_bytes(),
+                        );
                         if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err()
                         {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 } else {
-                    self.respond_json(&mut stream, api, 200, json!({"inuse": 0, "oslimit": 0}))
-                        .await;
+                    // Chunked JSON lines, same cadence.
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n{}Connection: close\r\n\r\n",
+                        self.cors_headers(api)
+                    );
+                    if stream.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut first = true;
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let inuse = if first { 0 } else { process_memory_bytes() };
+                        first = false;
+                        let line = format!("{{\"inuse\":{inuse},\"oslimit\":0}}\n");
+                        let chunk = format!("{:x}\r\n{line}\r\n", line.len());
+                        if stream.write_all(chunk.as_bytes()).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
             }
             ("GET", "/providers/rules") => {
@@ -2049,6 +3518,85 @@ impl Engine {
                     }
                 }
                 self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                    .await;
+            }
+            ("POST", "/cache/dns/flush") => {
+                // api_meta.go flushDNS + cache_file dns bucket.
+                self.dns_state.clear_cache();
+                if let Some(cache_file) = self.cache_file() {
+                    cache_file.clear_dns_cache();
+                }
+                self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                    .await;
+            }
+            ("POST", "/upgrade/ui") => {
+                // api_meta.go upgradeUI.
+                match &api.external_ui {
+                    None => {
+                        self.respond_error(&mut stream, api, 404, "external UI not enabled")
+                            .await;
+                    }
+                    Some(dir) => {
+                        self.log(LogLevel::Info, "upgrading external UI");
+                        let url = api
+                            .external_ui_download_url
+                            .clone()
+                            .unwrap_or_else(|| DEFAULT_EXTERNAL_UI_URL.to_string());
+                        match self
+                            .check_and_download_external_ui(api, dir, &url, true)
+                            .await
+                        {
+                            Ok(()) => {
+                                self.respond_json(&mut stream, api, 200, json!({"status": "ok"}))
+                                    .await;
+                            }
+                            Err(error) => {
+                                self.log(LogLevel::Error, format!("upgrade external UI: {error}"));
+                                self.respond_error(&mut stream, api, 500, &error.to_string())
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+            ("POST", "/script") => {
+                // script.go: upstream stub.
+                self.respond_error(&mut stream, api, 400, "not implemented")
+                    .await;
+            }
+            ("PATCH", "/script") => {
+                self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                    .await;
+            }
+            ("GET", "/profile/tracing") => {
+                // profile.go: upstream stub.
+                self.respond_error(&mut stream, api, 404, "Resource not found")
+                    .await;
+            }
+            ("POST", "/restart") => {
+                // api_meta.go restart: not mounted with a
+                // platform interface (libbox host).
+                if self.platform_host.load(Ordering::Relaxed) {
+                    self.respond_error(&mut stream, api, 404, "Resource not found")
+                        .await;
+                } else if self.restart_in_progress.swap(true, Ordering::Relaxed) {
+                    self.respond_error(&mut stream, api, 409, "restart already in progress")
+                        .await;
+                } else {
+                    self.respond_json(&mut stream, api, 200, json!({"status": "ok"}))
+                        .await;
+                    let _ = stream.flush().await;
+                    self.log(LogLevel::Info, "sing-box restarting");
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        restart_process();
+                    });
+                }
+            }
+            (method, path)
+                if path == "/observability/v1" || path.starts_with("/observability/v1/") =>
+            {
+                self.handle_observability(&mut stream, api, method, path, &request)
                     .await;
             }
             ("GET", "/providers/proxies") => {
@@ -2126,17 +3674,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    fn mixed_port(&self) -> u16 {
-        self.options
-            .inbounds
-            .iter()
-            .find_map(|inbound| match &inbound.kind {
-                option::InboundKind::Mixed { listen, .. } => Some(listen.listen_port),
-                _ => None,
-            })
-            .unwrap_or(0)
     }
 
     fn outbound_type_name(&self, tag: &str) -> Option<&'static str> {
@@ -2445,168 +3982,814 @@ impl Engine {
         None
     }
 
-    fn rules_json(&self) -> Value {
-        // rules.go getRules shape. Panels key rendering/filtering
-        // on clash rule type names; the previous lowercase
-        // "default"/"logical" types rendered as a blank rules
-        // page. Derive the dominant condition's clash type.
-        fn clash_type(c: &option::Conditions) -> (&'static str, String) {
-            let join = |v: &[String]| v.join(",");
-            if !c.rule_set.is_empty() {
-                ("RuleSet", join(&c.rule_set))
-            } else if !c.domain_suffix.is_empty() {
-                ("DomainSuffix", join(&c.domain_suffix))
-            } else if !c.domain.is_empty() {
-                ("Domain", join(&c.domain))
-            } else if !c.domain_keyword.is_empty() {
-                ("DomainKeyword", join(&c.domain_keyword))
-            } else if !c.domain_regex.is_empty() {
-                ("DomainRegex", join(&c.domain_regex))
-            } else if !c.ip_cidr.is_empty() {
-                ("IPCIDR", join(&c.ip_cidr))
-            } else if !c.source_ip_cidr.is_empty() {
-                ("SrcIPCIDR", join(&c.source_ip_cidr))
-            } else if !c.port.is_empty() || !c.port_range.is_empty() {
-                let mut parts: Vec<String> = c.port.iter().map(u16::to_string).collect();
-                parts.extend(c.port_range.iter().cloned());
-                ("DstPort", parts.join(","))
-            } else if !c.source_port.is_empty() || !c.source_port_range.is_empty() {
-                let mut parts: Vec<String> = c.source_port.iter().map(u16::to_string).collect();
-                parts.extend(c.source_port_range.iter().cloned());
-                ("SrcPort", parts.join(","))
-            } else if !c.process_name.is_empty() {
-                ("ProcessName", join(&c.process_name))
-            } else if !c.package_name.is_empty() {
-                ("PackageName", join(&c.package_name))
-            } else if !c.protocol.is_empty() {
-                ("Protocol", join(&c.protocol))
-            } else if !c.network.is_empty() {
-                ("Network", join(&c.network))
-            } else if !c.inbound.is_empty() {
-                ("InName", join(&c.inbound))
-            } else if !c.clash_mode.is_empty() {
-                ("ClashMode", join(&c.clash_mode))
-            } else {
-                ("Match", summarize_conditions(c))
+    /// experimental/observability http.go, mounted at
+    /// /observability/v1 inside clash_api.
+    pub(crate) async fn handle_observability_api(
+        self: &Arc<Self>,
+        stream: &mut common::BoxStream,
+        secret: Option<&str>,
+        method: &str,
+        path: &str,
+        query: &HashMap<String, String>,
+        authorization: Option<&str>,
+    ) {
+        // service/api/server.go authenticateObservability.
+        if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
+            if authorization != Some(&format!("Bearer {secret}")) {
+                let body = br#"{"error":{"code":"unauthorized","message":"unauthorized"}}
+"#;
+                let head = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+                return;
             }
         }
-        // experimental/clashapi/rules.go getRules: DNS rules
-        // first, then route rules.
-        let mut rules: Vec<Value> = self
-            .options
-            .dns
-            .rules
+        let api = option::ClashApiOptions::default();
+        let request = Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: query.clone(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        self.handle_observability(stream, &api, method, path, &request)
+            .await;
+    }
+
+    async fn handle_observability<W: tokio::io::AsyncWrite + Unpin>(
+        self: &Arc<Self>,
+        stream: &mut W,
+        api: &option::ClashApiOptions,
+        method: &str,
+        path: &str,
+        request: &Request,
+    ) {
+        let started = Instant::now();
+        let Some(state) = self.observability_state() else {
+            self.respond_error(stream, api, 404, "Resource not found")
+                .await;
+            return;
+        };
+        let sub = path
+            .trim_start_matches("/observability/v1")
+            .trim_end_matches('/');
+        let endpoint = match sub {
+            "" => "root",
+            "/capabilities" => "capabilities",
+            "/metrics" => "metrics",
+            "/status" => "status",
+            "/connections/active" => "connections/active",
+            "/connections/recent" => "connections/recent",
+            "/top" => "top",
+            "/events" => "events",
+            _ => "unknown",
+        };
+        if method != "GET" {
+            let body = obs_error_body("method_not_allowed", "method not allowed", None, None);
+            state.observe_api(endpoint, 405, body.len(), started.elapsed());
+            self.respond(
+                stream,
+                api,
+                405,
+                "application/json",
+                &body,
+                "Allow: GET\r\n",
+            )
+            .await;
+            return;
+        }
+        let allowed: &[&str] = match sub {
+            "/connections/active" => &["cursor", "limit"],
+            "/connections/recent" => &["cursor", "limit", "window"],
+            "/top" => &["dimension", "limit", "window"],
+            "/events" => &["heartbeat"],
+            _ => &[],
+        };
+        for key in request.query.keys() {
+            if !allowed.contains(&key.as_str()) {
+                let body = obs_error_body(
+                    "unknown_query_parameter",
+                    &format!("unsupported query parameter: {key}"),
+                    Some(key),
+                    None,
+                );
+                state.observe_api(endpoint, 400, body.len(), started.elapsed());
+                self.respond(stream, api, 400, "application/json", &body, "")
+                    .await;
+                return;
+            }
+        }
+        let result: Result<(u16, &'static str, Vec<u8>), ObsHttpError> = match sub {
+            "" => Ok((
+                200,
+                "application/json",
+                serde_json::to_vec(&json!({
+                    "name": "sing-box observability API",
+                    "version": 1,
+                    "endpoints": ["capabilities", "metrics", "status", "connections/active", "connections/recent", "events", "top"],
+                }))
+                .unwrap_or_default(),
+            )),
+            "/capabilities" => Ok((
+                200,
+                "application/json",
+                serde_json::to_vec(&json!({
+                    "apiVersion": 1,
+                    "endpoints": ["capabilities", "metrics", "status", "connections/active", "connections/recent", "events", "top"],
+                    "topDimensions": ["network", "inbound", "outbound", "rule", "domain", "destination_ip", "source", "process", "user"],
+                    "sensitiveDimensions": ["rule", "domain", "destination_ip", "source", "process", "user"],
+                    "exposeSensitive": state.expose_sensitive,
+                    "recentLimit": state.recent_limit,
+                    "recentTTL": go_duration_string(state.recent_ttl),
+                    "topKLimit": state.top_k,
+                    "activePageLimit": 500,
+                    "cursorPagination": true,
+                    "eventReplay": false,
+                }))
+                .unwrap_or_default(),
+            )),
+            "/status" => Ok((
+                200,
+                "application/json",
+                serde_json::to_vec(&self.observability_status(&state)).unwrap_or_default(),
+            )),
+            "/metrics" => Ok((
+                200,
+                "text/plain; version=0.0.4; charset=utf-8",
+                self.observability_metrics(&state).into_bytes(),
+            )),
+            "/connections/active" => self
+                .observability_connections_page(&state, request, false)
+                .map(|value| (200, "application/json", serde_json::to_vec(&value).unwrap_or_default())),
+            "/connections/recent" => self
+                .observability_connections_page(&state, request, true)
+                .map(|value| (200, "application/json", serde_json::to_vec(&value).unwrap_or_default())),
+            "/top" => self
+                .observability_top(&state, request)
+                .map(|value| (200, "application/json", serde_json::to_vec(&value).unwrap_or_default())),
+            "/events" => {
+                self.observability_events(stream, api, &state, request, started)
+                    .await;
+                return;
+            }
+            _ => Err(ObsHttpError {
+                status: 404,
+                code: "not_found",
+                message: "resource not found".into(),
+                parameter: None,
+                maximum: None,
+            }),
+        };
+        match result {
+            Ok((status, content_type, body)) => {
+                state.observe_api(endpoint, status, body.len(), started.elapsed());
+                self.respond(stream, api, status, content_type, &body, "")
+                    .await;
+            }
+            Err(error) => {
+                let body = obs_error_body(
+                    error.code,
+                    &error.message,
+                    error.parameter.as_deref(),
+                    error.maximum.as_deref(),
+                );
+                state.observe_api(endpoint, error.status, body.len(), started.elapsed());
+                self.respond(stream, api, error.status, "application/json", &body, "")
+                    .await;
+            }
+        }
+    }
+
+    fn observability_status(&self, state: &ObservabilityState) -> Value {
+        let (up, down) = self.traffic_totals();
+        json!({
+            "version": concat!("sing-box-rust ", env!("CARGO_PKG_VERSION")),
+            "uptimeSeconds": state.started_at.elapsed().as_secs_f64(),
+            "memoryBytes": process_memory_bytes(),
+            "goroutines": process_thread_count(),
+            "activeConnections": self.connections.lock().unwrap().len(),
+            "recentConnections": self.recent_in_window(state.recent_ttl).len(),
+            "connectionsTotal": state.connections_total.load(Ordering::Relaxed),
+            "uploadBytesTotal": up,
+            "downloadBytesTotal": down,
+            "recentConnectionLimit": state.recent_limit,
+            "recentTTL": go_duration_string(state.recent_ttl),
+            "topKSize": state.top_k,
+            "exposeSensitive": state.expose_sensitive,
+        })
+    }
+
+    fn recent_in_window(&self, window: Duration) -> Vec<Arc<ConnectionInfo>> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let cutoff = now_ms.saturating_sub(window.as_millis() as u64);
+        let recent = self.recent_connections.lock().unwrap();
+        let mut out = Vec::new();
+        for info in recent.iter().rev() {
+            if info.closed_unix_ms.load(Ordering::Relaxed) < cutoff {
+                break;
+            }
+            out.push(info.clone());
+        }
+        out
+    }
+
+    fn observability_connections_page(
+        &self,
+        state: &ObservabilityState,
+        request: &Request,
+        recent: bool,
+    ) -> Result<Value, ObsHttpError> {
+        let (default_limit, max_limit) = if recent {
+            (state.recent_limit.min(100), state.recent_limit)
+        } else {
+            (100, 500)
+        };
+        let limit = parse_obs_limit(request, default_limit, max_limit)?;
+        let cursor = parse_obs_cursor(request)?;
+        let mut infos: Vec<Arc<ConnectionInfo>> = if recent {
+            let window = parse_obs_window(request, state.recent_ttl)?;
+            self.recent_in_window(window)
+        } else {
+            self.connections.lock().unwrap().values().cloned().collect()
+        };
+        let key = |info: &ConnectionInfo| {
+            if recent {
+                info.closed_unix_ms.load(Ordering::Relaxed)
+            } else {
+                info.start_unix_ms
+            }
+        };
+        infos.sort_by(|a, b| key(b).cmp(&key(a)).then_with(|| b.id.cmp(&a.id)));
+        let total = infos.len();
+        if let Some((cursor_ms, cursor_id)) = &cursor {
+            infos.retain(|info| {
+                let item_ms = key(info);
+                item_ms < *cursor_ms || (item_ms == *cursor_ms && info.id < *cursor_id)
+            });
+        }
+        let has_more = infos.len() > limit;
+        let page: Vec<&Arc<ConnectionInfo>> = infos.iter().take(limit).collect();
+        let mut out = Map::new();
+        out.insert(
+            "data".into(),
+            Value::Array(
+                page.iter()
+                    .map(|info| state.connection_json(info))
+                    .collect(),
+            ),
+        );
+        out.insert("total".into(), json!(total));
+        if has_more {
+            if let Some(last) = page.last() {
+                out.insert(
+                    "nextCursor".into(),
+                    json!(encode_obs_cursor(key(last), &last.id)),
+                );
+            }
+        }
+        out.insert("hasMore".into(), json!(has_more));
+        Ok(Value::Object(out))
+    }
+
+    fn observability_top(
+        &self,
+        state: &ObservabilityState,
+        request: &Request,
+    ) -> Result<Value, ObsHttpError> {
+        let dimension = request
+            .query
+            .get("dimension")
+            .map(String::as_str)
+            .unwrap_or("outbound");
+        const DIMENSIONS: [&str; 9] = [
+            "network",
+            "inbound",
+            "outbound",
+            "rule",
+            "domain",
+            "destination_ip",
+            "source",
+            "process",
+            "user",
+        ];
+        const SENSITIVE: [&str; 6] = [
+            "rule",
+            "domain",
+            "destination_ip",
+            "source",
+            "process",
+            "user",
+        ];
+        if !DIMENSIONS.contains(&dimension) {
+            return Err(ObsHttpError::invalid(
+                "dimension",
+                format!("unsupported dimension: {dimension}"),
+                None,
+            ));
+        }
+        if SENSITIVE.contains(&dimension) && !state.expose_sensitive {
+            return Err(ObsHttpError::invalid(
+                "dimension",
+                "sensitive dimensions are disabled".into(),
+                None,
+            ));
+        }
+        let limit = parse_obs_limit(request, state.top_k, state.top_k)?;
+        let window = parse_obs_window(request, state.recent_ttl)?;
+        let mut totals: HashMap<String, (u64, u64, u64)> = HashMap::new();
+        for info in self.recent_in_window(window) {
+            let value = match dimension {
+                "network" => info.network.clone(),
+                "inbound" => inbound_name(&info),
+                "outbound" => outbound_chain_name(&info),
+                "rule" => info.rule.clone().unwrap_or_else(|| "final".into()),
+                "domain" => info.domain.clone(),
+                "destination_ip" => info
+                    .destination_ip
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default(),
+                "source" => {
+                    if !info.source_hostname.is_empty() {
+                        info.source_hostname.clone()
+                    } else {
+                        info.source_ip.map(|ip| ip.to_string()).unwrap_or_default()
+                    }
+                }
+                "process" => {
+                    if !info.process_path.is_empty() {
+                        info.process_path.clone()
+                    } else {
+                        info.package_name.clone()
+                    }
+                }
+                "user" => info.user.clone(),
+                _ => String::new(),
+            };
+            if value.is_empty() {
+                continue;
+            }
+            let entry = totals.entry(value).or_insert((0, 0, 0));
+            entry.0 += 1;
+            entry.1 += info.upload.load(Ordering::Relaxed);
+            entry.2 += info.download.load(Ordering::Relaxed);
+        }
+        let total = totals.len();
+        let mut rows: Vec<(String, u64, u64, u64)> = totals
+            .into_iter()
+            .map(|(value, (count, up, down))| (value, count, up, down))
+            .collect();
+        rows.sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)).then_with(|| a.0.cmp(&b.0)));
+        let data: Vec<Value> = rows
             .iter()
-            .enumerate()
-            .map(|(index, rule)| {
-                let (type_name, payload) = match rule {
-                    option::DnsRule::Default { conditions, .. } => clash_type(conditions),
-                    option::DnsRule::Logical { mode, .. } => (
-                        if mode.eq_ignore_ascii_case("or") {
-                            "OR"
-                        } else {
-                            "AND"
-                        },
-                        String::new(),
-                    ),
-                };
-                let proxy = match rule.action() {
-                    option::DnsAction::Route { server, .. } => {
-                        server.clone().unwrap_or_else(|| "route".into())
-                    }
-                    option::DnsAction::Evaluate { server, .. } => {
-                        server.clone().unwrap_or_else(|| "evaluate".into())
-                    }
-                    option::DnsAction::Respond => "respond".into(),
-                    option::DnsAction::RouteOptions { .. } => "route-options".into(),
-                    option::DnsAction::Reject { .. } => "reject".into(),
-                    option::DnsAction::Predefined { .. } => "predefined".into(),
-                };
-                let disabled = self.dns_rule_disabled(index);
+            .take(limit)
+            .map(|(value, count, up, down)| {
                 json!({
-                    "type": type_name,
-                    "payload": payload,
-                    "proxy": proxy,
-                    "size": -1,
-                    "disabled": disabled,
-                    "uuid": self.dns_rule_uuids.get(index).cloned().unwrap_or_default(),
-                    "extra": {"disabled": disabled, "hitCount": 0, "hitAt": ""},
+                    "value": value,
+                    "connections": count,
+                    "upload": up,
+                    "download": down,
+                    "total": up + down,
                 })
             })
             .collect();
-        rules.extend(
-            self.options
-                .route
-                .rules
-                .iter()
-                .enumerate()
-                .map(|(index, rule)| {
-                    let (type_name, payload) = match rule {
-                        option::Rule::Default { conditions, .. } => clash_type(conditions),
-                        option::Rule::Logical { mode, rules, .. } => {
-                            let inner = rules
-                                .iter()
-                                .map(|r| match r {
-                                    option::Rule::Default { conditions, .. } => {
-                                        let (t, p) = clash_type(conditions);
-                                        format!("{t},{p}")
-                                    }
-                                    option::Rule::Logical { .. } => "logical".to_string(),
-                                })
-                                .collect::<Vec<_>>()
-                                .join("),(");
-                            (
-                                if mode.eq_ignore_ascii_case("or") {
-                                    "OR"
-                                } else {
-                                    "AND"
-                                },
-                                format!("(({inner}))"),
-                            )
-                        }
-                    };
-                    let proxy = match rule.action() {
-                        option::RuleAction::Route { outbound, .. } => outbound.clone(),
-                        option::RuleAction::Bypass { outbound, .. } => {
-                            outbound.clone().unwrap_or_else(|| "bypass".into())
-                        }
-                        option::RuleAction::RouteOptions { .. } => "route-options".into(),
-                        option::RuleAction::Sniff { .. } => "sniff".into(),
-                        option::RuleAction::SniffOverrideDestination => {
-                            "sniff-override-destination".into()
-                        }
-                        option::RuleAction::Reject { .. } => "reject".into(),
-                        option::RuleAction::HijackDns => "hijack-dns".into(),
-                        option::RuleAction::Resolve { .. } => "resolve".into(),
-                    };
-                    // experimental/clashapi/rules.go Rule{Disabled,UUID}
-                    // plus the panel "extra" shape.
-                    let disabled = self.rule_disabled(index);
-                    json!({
-                        "type": type_name,
-                        "payload": payload,
-                        "proxy": proxy,
-                        "size": -1,
-                        "disabled": disabled,
-                        "uuid": self.rule_uuids.get(index).cloned().unwrap_or_default(),
-                        "extra": {"disabled": disabled, "hitCount": 0, "hitAt": ""},
-                    })
-                }),
-        );
-        // Default outbound is always present upstream
-        // (adapter/outbound/manager.go Initialize).
-        rules.push(json!({
-            "type": "Match",
-            "payload": "",
-            "proxy": self.default_outbound_tag(),
-            "size": -1,
-            "extra": {"disabled": false, "hitCount": 0, "hitAt": ""},
-        }));
-        json!({"rules": rules})
+        Ok(json!({
+            "dimension": dimension,
+            "window": go_duration_string(window),
+            "data": data,
+            "total": total,
+        }))
     }
 
-    /// /providers/rules: rule-sets as clash rule providers
-    /// (panels fetch this on the rules page; a 404 blanked it).
+    async fn observability_events<W: tokio::io::AsyncWrite + Unpin>(
+        self: &Arc<Self>,
+        stream: &mut W,
+        api: &option::ClashApiOptions,
+        state: &Arc<ObservabilityState>,
+        request: &Request,
+        started: Instant,
+    ) {
+        let heartbeat = match request.query.get("heartbeat") {
+            None => Duration::from_secs(15),
+            Some(text) => match option::parse_duration(text) {
+                Some(duration)
+                    if duration >= Duration::from_secs(1)
+                        && duration <= Duration::from_secs(60) =>
+                {
+                    duration
+                }
+                _ => {
+                    let body = obs_error_body(
+                        "invalid_query_parameter",
+                        "heartbeat must be between 1s and 1m",
+                        Some("heartbeat"),
+                        Some("1m"),
+                    );
+                    state.observe_api("events", 400, body.len(), started.elapsed());
+                    self.respond(stream, api, 400, "application/json", &body, "")
+                        .await;
+                    return;
+                }
+            },
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<ObsEvent>();
+        state.subscribers.lock().unwrap().push(sender);
+        state.sse_subscribers.fetch_add(1, Ordering::Relaxed);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n{}Transfer-Encoding: chunked\r\n\r\n",
+            self.cors_headers(api)
+        );
+        let mut bytes = 0usize;
+        let write_chunk = |chunk: &str| format!("{:x}\r\n{chunk}\r\n", chunk.len());
+        let mut sequence = 0u64;
+        if stream.write_all(head.as_bytes()).await.is_ok() {
+            let retry = "retry: 3000\n\n";
+            bytes += retry.len();
+            let _ = stream.write_all(write_chunk(retry).as_bytes()).await;
+            let _ = stream.flush().await;
+            loop {
+                tokio::select! {
+                    event = receiver.recv() => {
+                        let Some(event) = event else { break };
+                        sequence += 1;
+                        state.sse_events.fetch_add(1, Ordering::Relaxed);
+                        let data = serde_json::to_string(&state.connection_json(&event.info))
+                            .unwrap_or_default();
+                        let frame = format!("id: {sequence}\nevent: {}\ndata: {data}\n\n", event.kind);
+                        bytes += frame.len();
+                        if stream.write_all(write_chunk(&frame).as_bytes()).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(heartbeat) => {
+                        let frame = ": keepalive\n\n";
+                        bytes += frame.len();
+                        if stream.write_all(write_chunk(frame).as_bytes()).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        state.sse_subscribers.fetch_sub(1, Ordering::Relaxed);
+        state.observe_api("events", 200, bytes, started.elapsed());
+    }
+
+    fn observability_metrics(&self, state: &ObservabilityState) -> String {
+        let (up, down) = self.traffic_totals();
+        let mut out = String::new();
+        let mut series = |help: &str, name: &str, kind: &str, lines: Vec<String>| {
+            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+            for line in lines {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        };
+        series(
+            "Build information for the running sing-box instance.",
+            "singbox_build_info",
+            "gauge",
+            vec![format!(
+                "singbox_build_info{{version=\"{}\",go_version=\"rust\",os=\"{}\",arch=\"{}\"}} 1",
+                concat!("sing-box-rust ", env!("CARGO_PKG_VERSION")),
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )],
+        );
+        series(
+            "Time since the observability service started.",
+            "singbox_uptime_seconds",
+            "gauge",
+            vec![format!(
+                "singbox_uptime_seconds {:.3}",
+                state.started_at.elapsed().as_secs_f64()
+            )],
+        );
+        series(
+            "Memory obtained from the OS and currently retained by the Go runtime.",
+            "singbox_memory_bytes",
+            "gauge",
+            vec![format!("singbox_memory_bytes {}", process_memory_bytes())],
+        );
+        series(
+            "Current number of goroutines.",
+            "singbox_goroutines",
+            "gauge",
+            vec![format!("singbox_goroutines {}", process_thread_count())],
+        );
+        series(
+            "Current number of active tracked connections.",
+            "singbox_connections_active",
+            "gauge",
+            vec![format!(
+                "singbox_connections_active {}",
+                self.connections.lock().unwrap().len()
+            )],
+        );
+        series(
+            "Tracked connections opened since the observability service started.",
+            "singbox_connections_total",
+            "counter",
+            vec![format!(
+                "singbox_connections_total {}",
+                state.connections_total.load(Ordering::Relaxed)
+            )],
+        );
+        series(
+            "Bytes uploaded since sing-box started.",
+            "singbox_traffic_upload_bytes_total",
+            "counter",
+            vec![format!("singbox_traffic_upload_bytes_total {up}")],
+        );
+        series(
+            "Bytes downloaded since sing-box started.",
+            "singbox_traffic_download_bytes_total",
+            "counter",
+            vec![format!("singbox_traffic_download_bytes_total {down}")],
+        );
+        series(
+            "Closed connections currently retained in memory.",
+            "singbox_recent_connections",
+            "gauge",
+            vec![format!(
+                "singbox_recent_connections {}",
+                self.recent_in_window(state.recent_ttl).len()
+            )],
+        );
+        series(
+            "Configured maximum number of closed connections retained in memory.",
+            "singbox_recent_connections_capacity",
+            "gauge",
+            vec![format!(
+                "singbox_recent_connections_capacity {}",
+                state.recent_limit
+            )],
+        );
+        let mut outbound: Vec<(String, Arc<OutboundStats>)> = state
+            .outbound_stats
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, stats)| (name.clone(), stats.clone()))
+            .collect();
+        outbound.sort_by(|a, b| a.0.cmp(&b.0));
+        let label = |name: &str| prom_escape(name);
+        series(
+            "Current active connections grouped by outbound chain.",
+            "singbox_outbound_connections_active",
+            "gauge",
+            outbound
+                .iter()
+                .map(|(name, stats)| {
+                    format!(
+                        "singbox_outbound_connections_active{{outbound=\"{}\"}} {}",
+                        label(name),
+                        stats.active.load(Ordering::Relaxed)
+                    )
+                })
+                .collect(),
+        );
+        series(
+            "Connections opened since observability started grouped by outbound chain.",
+            "singbox_outbound_connections_total",
+            "counter",
+            outbound
+                .iter()
+                .map(|(name, stats)| {
+                    format!(
+                        "singbox_outbound_connections_total{{outbound=\"{}\"}} {}",
+                        label(name),
+                        stats.total.load(Ordering::Relaxed)
+                    )
+                })
+                .collect(),
+        );
+        series(
+            "Bytes uploaded grouped by outbound chain.",
+            "singbox_outbound_upload_bytes_total",
+            "counter",
+            outbound
+                .iter()
+                .map(|(name, stats)| {
+                    format!(
+                        "singbox_outbound_upload_bytes_total{{outbound=\"{}\"}} {}",
+                        label(name),
+                        stats.upload.load(Ordering::Relaxed)
+                    )
+                })
+                .collect(),
+        );
+        series(
+            "Bytes downloaded grouped by outbound chain.",
+            "singbox_outbound_download_bytes_total",
+            "counter",
+            outbound
+                .iter()
+                .map(|(name, stats)| {
+                    format!(
+                        "singbox_outbound_download_bytes_total{{outbound=\"{}\"}} {}",
+                        label(name),
+                        stats.download.load(Ordering::Relaxed)
+                    )
+                })
+                .collect(),
+        );
+        for kind in ["network", "inbound"] {
+            let mut rows: Vec<(String, Arc<DimensionStats>)> = state
+                .dimension_stats
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((row_kind, name), _)| row_kind == kind && !name.is_empty())
+                .map(|((_, name), stats)| (name.clone(), stats.clone()))
+                .collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            series(
+                &format!("Current active connections grouped by {kind}."),
+                &format!("singbox_{kind}_connections_active"),
+                "gauge",
+                rows.iter()
+                    .map(|(name, stats)| {
+                        format!(
+                            "singbox_{kind}_connections_active{{{kind}=\"{}\"}} {}",
+                            label(name),
+                            stats.active.load(Ordering::Relaxed)
+                        )
+                    })
+                    .collect(),
+            );
+            series(
+                &format!("Connections opened since observability started grouped by {kind}."),
+                &format!("singbox_{kind}_connections_total"),
+                "counter",
+                rows.iter()
+                    .map(|(name, stats)| {
+                        format!(
+                            "singbox_{kind}_connections_total{{{kind}=\"{}\"}} {}",
+                            label(name),
+                            stats.total.load(Ordering::Relaxed)
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        let mut delays: Vec<(String, u16)> = Vec::new();
+        for members in self.manual_delays.lock().unwrap().values() {
+            for (tag, delay) in members {
+                delays.push((tag.clone(), *delay));
+            }
+        }
+        delays.sort();
+        delays.dedup();
+        series(
+            "Latest URL test delay for an outbound.",
+            "singbox_outbound_urltest_delay_milliseconds",
+            "gauge",
+            delays
+                .iter()
+                .map(|(tag, delay)| {
+                    format!(
+                        "singbox_outbound_urltest_delay_milliseconds{{outbound=\"{}\"}} {delay}",
+                        label(tag)
+                    )
+                })
+                .collect(),
+        );
+        series(
+            "Unix timestamp of the latest outbound URL test.",
+            "singbox_outbound_urltest_timestamp_seconds",
+            "gauge",
+            Vec::new(),
+        );
+        let mut api_rows: Vec<_> = state
+            .api_metrics
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), *value))
+            .collect();
+        api_rows.sort();
+        series(
+            "Observability API requests grouped by endpoint and HTTP status.",
+            "singbox_observability_http_requests_total",
+            "counter",
+            api_rows
+                .iter()
+                .map(|((endpoint, status), (count, _, _))| {
+                    format!(
+                        "singbox_observability_http_requests_total{{endpoint=\"{}\",status=\"{status}\"}} {count}",
+                        label(endpoint)
+                    )
+                })
+                .collect(),
+        );
+        series(
+            "Observability API response bytes grouped by endpoint and HTTP status.",
+            "singbox_observability_http_response_bytes_total",
+            "counter",
+            api_rows
+                .iter()
+                .map(|((endpoint, status), (_, bytes, _))| {
+                    format!(
+                        "singbox_observability_http_response_bytes_total{{endpoint=\"{}\",status=\"{status}\"}} {bytes}",
+                        label(endpoint)
+                    )
+                })
+                .collect(),
+        );
+        series(
+            "Total observability API request duration grouped by endpoint and HTTP status.",
+            "singbox_observability_http_request_duration_seconds_total",
+            "counter",
+            api_rows
+                .iter()
+                .map(|((endpoint, status), (_, _, duration))| {
+                    format!(
+                        "singbox_observability_http_request_duration_seconds_total{{endpoint=\"{}\",status=\"{status}\"}} {:.6}",
+                        label(endpoint),
+                        duration.as_secs_f64()
+                    )
+                })
+                .collect(),
+        );
+        series(
+            "Current observability event stream subscribers.",
+            "singbox_observability_sse_subscribers",
+            "gauge",
+            vec![format!(
+                "singbox_observability_sse_subscribers {}",
+                state.sse_subscribers.load(Ordering::Relaxed)
+            )],
+        );
+        series(
+            "Connection events sent to observability event stream subscribers.",
+            "singbox_observability_sse_events_total",
+            "counter",
+            vec![format!(
+                "singbox_observability_sse_events_total {}",
+                state.sse_events.load(Ordering::Relaxed)
+            )],
+        );
+        out
+    }
+
+    fn rules_json(&self) -> Value {
+        // experimental/clashapi/rules.go getRules: DNS rules
+        // first, then route rules; type is the rule kind
+        // (default/logical), payload the rule String, proxy
+        // the action String. disabled/uuid are omitempty.
+        let mut rules: Vec<Value> = Vec::new();
+        for (index, rule) in self.options.dns.rules.iter().enumerate() {
+            let mut entry = Map::new();
+            entry.insert(
+                "type".into(),
+                json!(match rule {
+                    option::DnsRule::Default { .. } => "default",
+                    option::DnsRule::Logical { .. } => "logical",
+                }),
+            );
+            entry.insert("payload".into(), json!(dns_rule_string(rule)));
+            entry.insert("proxy".into(), json!(dns_action_string(rule.action())));
+            if self.dns_rule_disabled(index) {
+                entry.insert("disabled".into(), json!(true));
+            }
+            if let Some(uuid) = self.dns_rule_uuids.get(index).filter(|u| !u.is_empty()) {
+                entry.insert("uuid".into(), json!(uuid));
+            }
+            rules.push(Value::Object(entry));
+        }
+        for (index, rule) in self.options.route.rules.iter().enumerate() {
+            let mut entry = Map::new();
+            entry.insert(
+                "type".into(),
+                json!(match rule {
+                    option::Rule::Default { .. } => "default",
+                    option::Rule::Logical { .. } => "logical",
+                }),
+            );
+            entry.insert("payload".into(), json!(rule_string(rule)));
+            entry.insert("proxy".into(), json!(route_action_string(rule.action())));
+            if self.rule_disabled(index) {
+                entry.insert("disabled".into(), json!(true));
+            }
+            if let Some(uuid) = self.rule_uuids.get(index).filter(|u| !u.is_empty()) {
+                entry.insert("uuid".into(), json!(uuid));
+            }
+            rules.push(Value::Object(entry));
+        }
+        json!({ "rules": rules })
+    }
+
     fn rule_providers_json(&self) -> Value {
         let mut providers = Map::new();
         for set in &self.options.route.rule_sets {
@@ -2757,41 +4940,55 @@ impl Engine {
     }
 
     fn connections_json(&self) -> Value {
-        // connections.go connectionsSnapshot shape (subset fields).
+        // connections.go connectionsSnapshot: dns outbound
+        // connections are filtered out.
         let (up, down) = self.traffic_totals();
         let connections: Vec<Value> = self
             .connections
             .lock()
             .unwrap()
             .values()
+            .filter(|info| info.outbound_type != "dns")
             .map(|info| {
+                let process_path = if !info.process_path.is_empty() {
+                    info.process_path.clone()
+                } else if !info.package_name.is_empty() {
+                    info.package_name.clone()
+                } else {
+                    String::new()
+                };
+                let process_path = if !process_path.is_empty() {
+                    if !info.user.is_empty() {
+                        format!("{process_path} ({})", info.user)
+                    } else if let Some(uid) = info.user_id.filter(|uid| *uid >= 0) {
+                        format!("{process_path} ({uid})")
+                    } else {
+                        process_path
+                    }
+                } else if let Some(uid) = info.user_id.filter(|uid| *uid >= 0) {
+                    uid.to_string()
+                } else {
+                    String::new()
+                };
                 json!({
                     "id": info.id,
                     "metadata": {
                         "network": info.network,
-                        "type": info.inbound,
-                        "sourceIP": info.source.as_deref().and_then(|s| s.rsplit_once(':').map(|(ip, _)| ip.to_string())).unwrap_or_default(),
-                        "sourcePort": info.source.as_deref().and_then(|s| s.rsplit_once(':').map(|(_, port)| port.to_string())).unwrap_or_default(),
-                        "destinationIP": if info.host.parse::<std::net::IpAddr>().is_ok() { info.host.clone() } else { String::new() },
+                        "type": inbound_name(info),
+                        "sourceIP": info.source_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                        "destinationIP": info.destination_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                        "sourcePort": info.source_port.map(|port| port.to_string()).unwrap_or_default(),
                         "destinationPort": info.destination_port.to_string(),
-                        "inboundIP": "",
-                        "inboundPort": "",
-                        "inboundName": info.inbound,
-                        "inboundUser": "",
-                        "host": info.host,
+                        "host": if !info.domain.is_empty() { info.domain.clone() } else { info.host.clone() },
+                        "sniffHost": info.sniff_host,
                         "dnsMode": "normal",
-                        "uid": 0,
-                        "process": "",
-                        "processPath": "",
-                        "remoteDestination": "",
-                        "dscp": 0,
-                        "sniffHost": "",
+                        "processPath": process_path,
                     },
                     "upload": info.upload.load(Ordering::Relaxed),
                     "download": info.download.load(Ordering::Relaxed),
-                    "start": jiff::Timestamp::from_second(info.start_unix as i64).map(|t| t.to_string()).unwrap_or_default(),
-                    "chains": [info.outbound],
-                    "rule": "",
+                    "start": rfc3339_ms(info.start_unix_ms),
+                    "chains": if info.chain.is_empty() { vec![info.outbound.clone()] } else { info.chain.clone() },
+                    "rule": info.rule.clone().unwrap_or_else(|| "final".into()),
                     "rulePayload": "",
                 })
             })
@@ -2800,7 +4997,7 @@ impl Engine {
             "downloadTotal": down,
             "uploadTotal": up,
             "connections": connections,
-            "memory": 0,
+            "memory": process_memory_bytes(),
         })
     }
 
@@ -2895,6 +5092,8 @@ impl Engine {
         }
         let (mut last_up, mut last_down) = self.traffic_totals();
         loop {
+            // server.go traffic(): first frame after one tick.
+            tokio::time::sleep(Duration::from_secs(1)).await;
             let (up, down) = self.traffic_totals();
             let line = format!(
                 "{{\"up\":{},\"down\":{}}}",
@@ -2911,7 +5110,6 @@ impl Engine {
             if stream.write_all(&payload).await.is_err() || stream.flush().await.is_err() {
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
@@ -3092,50 +5290,544 @@ fn external_ui_has_content(dir: &str) -> bool {
     })
 }
 
-/// Download when the directory is missing/empty (upstream), or
-/// when a managed directory was fetched from a different URL.
-fn external_ui_needs_download(dir: &str, url: &str) -> bool {
-    if !external_ui_has_content(dir) {
-        return true;
-    }
-    match std::fs::read_to_string(std::path::Path::new(dir).join(".external-ui-url")) {
-        Ok(previous) => previous.trim() != url,
-        Err(_) => false,
+#[derive(Debug)]
+struct ObsHttpError {
+    status: u16,
+    code: &'static str,
+    message: String,
+    parameter: Option<String>,
+    maximum: Option<String>,
+}
+
+impl ObsHttpError {
+    fn invalid(parameter: &str, message: String, maximum: Option<String>) -> ObsHttpError {
+        ObsHttpError {
+            status: 400,
+            code: "invalid_query_parameter",
+            message,
+            parameter: Some(parameter.to_string()),
+            maximum,
+        }
     }
 }
 
-fn summarize_conditions(conditions: &option::Conditions) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let mut push = |name: &str, values: &[String]| {
-        if !values.is_empty() {
-            parts.push(format!("{name}={}", values.join(",")));
+fn obs_error_body(
+    code: &str,
+    message: &str,
+    parameter: Option<&str>,
+    maximum: Option<&str>,
+) -> Vec<u8> {
+    let mut error = Map::new();
+    error.insert("code".into(), json!(code));
+    error.insert("message".into(), json!(message));
+    if let Some(parameter) = parameter {
+        error.insert("parameter".into(), json!(parameter));
+    }
+    if let Some(maximum) = maximum {
+        error.insert("maximum".into(), json!(maximum));
+    }
+    serde_json::to_vec(&json!({ "error": error })).unwrap_or_default()
+}
+
+fn parse_obs_limit(
+    request: &Request,
+    default: usize,
+    maximum: usize,
+) -> Result<usize, ObsHttpError> {
+    match request.query.get("limit") {
+        None => Ok(default),
+        Some(text) => match text.parse::<usize>() {
+            Ok(limit) if limit >= 1 && limit <= maximum => Ok(limit),
+            _ => Err(ObsHttpError::invalid(
+                "limit",
+                format!("limit must be between 1 and {maximum}"),
+                Some(maximum.to_string()),
+            )),
+        },
+    }
+}
+
+fn parse_obs_window(request: &Request, recent_ttl: Duration) -> Result<Duration, ObsHttpError> {
+    match request.query.get("window") {
+        None => Ok(recent_ttl),
+        Some(text) => match option::parse_duration(text) {
+            Some(window) if !window.is_zero() && window <= recent_ttl => Ok(window),
+            _ => Err(ObsHttpError::invalid(
+                "window",
+                "window must be positive and no greater than recent_ttl".into(),
+                Some(go_duration_string(recent_ttl)),
+            )),
+        },
+    }
+}
+
+fn encode_obs_cursor(unix_ms: u64, id: &str) -> String {
+    let payload = format!("{{\"t\":\"{}\",\"i\":\"{}\"}}", rfc3339_ms(unix_ms), id);
+    base64_raw_url_encode(payload.as_bytes())
+}
+
+fn parse_obs_cursor(request: &Request) -> Result<Option<(u64, String)>, ObsHttpError> {
+    let Some(text) = request.query.get("cursor") else {
+        return Ok(None);
+    };
+    let invalid = || ObsHttpError::invalid("cursor", "invalid cursor".into(), None);
+    let decoded = base64_raw_url_decode(text).ok_or_else(invalid)?;
+    let value: Value = serde_json::from_slice(&decoded).map_err(|_| invalid())?;
+    let time = value.get("t").and_then(Value::as_str).ok_or_else(invalid)?;
+    let id = value.get("i").and_then(Value::as_str).ok_or_else(invalid)?;
+    let timestamp: jiff::Timestamp = time.parse().map_err(|_| invalid())?;
+    Ok(Some((timestamp.as_millisecond() as u64, id.to_string())))
+}
+
+fn prom_escape(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace(
+            '\n', "\
+",
+        )
+        .replace('"', "\\\"")
+}
+
+// ---- rule String() descriptions (route/rule) ----
+
+/// rule_item_*.go Description: single value `name=value`,
+/// multiple `name=[a b c]`, truncated past three.
+fn item_description(name: &str, values: &[String]) -> Option<String> {
+    match values.len() {
+        0 => None,
+        1 => Some(format!("{name}={}", values[0])),
+        2..=3 => Some(format!("{name}=[{}]", values.join(" "))),
+        _ => Some(format!("{name}=[{}...]", values[..3].join(" "))),
+    }
+}
+
+fn numbers_description<T: std::fmt::Display>(name: &str, values: &[T]) -> Option<String> {
+    let values: Vec<String> = values.iter().map(ToString::to_string).collect();
+    item_description(name, &values)
+}
+
+/// rule_default.go allItems order.
+fn conditions_description(c: &option::Conditions) -> String {
+    let mut items: Vec<String> = Vec::new();
+    let mut push = |item: Option<String>| {
+        if let Some(item) = item {
+            items.push(item);
         }
     };
-    push("inbound", &conditions.inbound);
-    push("network", &conditions.network);
-    push("domain", &conditions.domain);
-    push("domain_suffix", &conditions.domain_suffix);
-    push("domain_keyword", &conditions.domain_keyword);
-    push("domain_regex", &conditions.domain_regex);
-    push("ip_cidr", &conditions.ip_cidr);
-    push("source_ip_cidr", &conditions.source_ip_cidr);
-    push("clash_mode", &conditions.clash_mode);
-    push("rule_set", &conditions.rule_set);
-    if !conditions.port.is_empty() {
-        parts.push(format!(
-            "port={}",
-            conditions
-                .port
-                .iter()
-                .map(u16::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
+    push(item_description("inbound", &c.inbound));
+    if let Some(version) = c.ip_version {
+        push(Some(format!("ip_version={version}")));
+    }
+    push(item_description("network", &c.network));
+    push(item_description("auth_user", &c.auth_user));
+    push(item_description("protocol", &c.protocol));
+    push(item_description("client", &c.client));
+    // DomainItem merges domain and domain_suffix descriptions.
+    let domain = item_description("domain", &c.domain);
+    let domain_suffix = item_description("domain_suffix", &c.domain_suffix);
+    match (domain, domain_suffix) {
+        (Some(domain), Some(suffix)) => push(Some(format!("{domain} {suffix}"))),
+        (domain, suffix) => {
+            push(domain);
+            push(suffix);
+        }
+    }
+    push(item_description("domain_keyword", &c.domain_keyword));
+    push(item_description("domain_regex", &c.domain_regex));
+    if c.domain_is_ech {
+        push(Some("domain_is_ech=true".into()));
+    }
+    push(item_description("source_ip_cidr", &c.source_ip_cidr));
+    if c.source_ip_is_private {
+        push(Some("source_ip_is_private=true".into()));
+    }
+    push(item_description("ip_cidr", &c.ip_cidr));
+    if c.ip_is_private {
+        push(Some("ip_is_private=true".into()));
+    }
+    push(numbers_description("source_port", &c.source_port));
+    push(item_description("source_port_range", &c.source_port_range));
+    push(numbers_description("port", &c.port));
+    push(item_description("port_range", &c.port_range));
+    push(item_description("process_name", &c.process_name));
+    push(item_description("process_path", &c.process_path));
+    push(item_description(
+        "process_path_regex",
+        &c.process_path_regex,
+    ));
+    push(item_description("package_name", &c.package_name));
+    push(item_description(
+        "package_name_regex",
+        &c.package_name_regex,
+    ));
+    push(item_description("user", &c.user));
+    push(numbers_description("user_id", &c.user_id));
+    push(item_description("clash_mode", &c.clash_mode));
+    push(item_description("network_type", &c.network_type));
+    if c.network_is_expensive {
+        push(Some("network_is_expensive=true".into()));
+    }
+    if c.network_is_constrained {
+        // Upstream description also reads "expensive"
+        // (rule_item_network_constrained.go).
+        push(Some("network_is_expensive=true".into()));
+    }
+    push(item_description("wifi_ssid", &c.wifi_ssid));
+    push(item_description("wifi_bssid", &c.wifi_bssid));
+    for (key, values) in &c.interface_address {
+        push(item_description(
+            &format!("interface_address[{key}]"),
+            values,
         ));
     }
-    if conditions.invert {
-        parts.push("invert".into());
+    for (key, values) in &c.network_interface_address {
+        push(item_description(
+            &format!("network_interface_address[{key}]"),
+            values,
+        ));
     }
-    parts.join(" ")
+    push(item_description(
+        "default_interface_address",
+        &c.default_interface_address,
+    ));
+    push(item_description(
+        "source_mac_address",
+        &c.source_mac_address,
+    ));
+    push(item_description("source_hostname", &c.source_hostname));
+    push(item_description("preferred_by", &c.preferred_by));
+    for (key, values) in &c.dns_server_address {
+        push(item_description(
+            &format!("dns_server_address[{key}]"),
+            values,
+        ));
+    }
+    for (key, values) in &c.dns_search_domain {
+        push(item_description(
+            &format!("dns_search_domain[{key}]"),
+            values,
+        ));
+    }
+    push(item_description("rule_set", &c.rule_set));
+    if c.rule_set_ip_cidr_match_source {
+        push(Some("rule_set_ip_cidr_match_source=true".into()));
+    }
+    push(numbers_description("query_type", &c.query_type));
+    if !c.adguard_domain.is_empty() {
+        push(Some("adguard_domain_rules".into()));
+    }
+    let joined = items.join(" ");
+    if c.invert {
+        format!("!({joined})")
+    } else {
+        joined
+    }
+}
+
+fn rule_string(rule: &option::Rule) -> String {
+    match rule {
+        option::Rule::Default { conditions, .. } => conditions_description(conditions),
+        option::Rule::Logical {
+            mode,
+            rules,
+            invert,
+            ..
+        } => {
+            let separator = if mode.eq_ignore_ascii_case("or") {
+                " || "
+            } else {
+                " && "
+            };
+            let joined = rules
+                .iter()
+                .map(rule_string)
+                .collect::<Vec<_>>()
+                .join(separator);
+            if *invert {
+                format!("!({joined})")
+            } else {
+                joined
+            }
+        }
+    }
+}
+
+fn dns_rule_string(rule: &option::DnsRule) -> String {
+    match rule {
+        option::DnsRule::Default {
+            conditions,
+            response,
+            ..
+        } => {
+            let mut description = conditions_description(conditions);
+            if response.is_enabled() {
+                let tag = response.tag().unwrap_or_default();
+                if !description.is_empty() {
+                    description.push(' ');
+                }
+                description.push_str(&format!("match_response={tag}"));
+            }
+            description
+        }
+        option::DnsRule::Logical {
+            mode,
+            rules,
+            invert,
+            ..
+        } => {
+            let separator = if mode.eq_ignore_ascii_case("or") {
+                " || "
+            } else {
+                " && "
+            };
+            let joined = rules
+                .iter()
+                .map(dns_rule_string)
+                .collect::<Vec<_>>()
+                .join(separator);
+            if *invert {
+                format!("!({joined})")
+            } else {
+                joined
+            }
+        }
+    }
+}
+
+/// rule_action.go RuleActionRouteOptions.Descriptions.
+fn route_options_descriptions(options: &option::RouteOptionsFields) -> Vec<String> {
+    let mut descriptions = Vec::new();
+    if let Some(address) = &options.override_address {
+        descriptions.push(format!("override-address={address}"));
+    }
+    if options.override_port > 0 {
+        descriptions.push(format!("override-port={}", options.override_port));
+    }
+    if let Some(strategy) = &options.network_strategy {
+        descriptions.push(format!("network-strategy={strategy}"));
+    }
+    if let Some(delay) = options.fallback_delay.filter(|d| !d.is_zero()) {
+        descriptions.push(format!("fallback-delay={}", go_duration_string(delay)));
+    }
+    if options.udp_disable_domain_unmapping {
+        descriptions.push("udp-disable-domain-unmapping".into());
+    }
+    if options.udp_connect {
+        descriptions.push("udp-connect".into());
+    }
+    if options.udp_timeout.is_some_and(|d| !d.is_zero()) {
+        descriptions.push("udp-timeout".into());
+    }
+    if options.tls_fragment {
+        descriptions.push("tls-fragment".into());
+    }
+    if let Some(delay) = options.tls_fragment_fallback_delay.filter(|d| !d.is_zero()) {
+        descriptions.push(format!(
+            "tls-fragment-fallback-delay={}",
+            go_duration_string(delay)
+        ));
+    }
+    if options.tls_record_fragment {
+        descriptions.push("tls-record-fragment".into());
+    }
+    if let Some(spoof) = &options.tls_spoof {
+        descriptions.push(format!("tls-spoof={spoof}"));
+        descriptions.push(format!(
+            "tls-spoof-method={}",
+            options.tls_spoof_method.as_deref().unwrap_or_default()
+        ));
+    }
+    descriptions
+}
+
+fn route_action_string(action: &option::RuleAction) -> String {
+    match action {
+        option::RuleAction::Route { outbound, options } => {
+            let mut descriptions = vec![outbound.clone()];
+            descriptions.extend(route_options_descriptions(options));
+            format!("route({})", descriptions.join(","))
+        }
+        option::RuleAction::RouteOptions { options } => format!(
+            "route-options({})",
+            route_options_descriptions(options).join(",")
+        ),
+        option::RuleAction::Bypass { outbound, options } => match outbound {
+            None => "bypass()".into(),
+            Some(outbound) => {
+                let mut descriptions = vec![outbound.clone()];
+                descriptions.extend(route_options_descriptions(options));
+                format!("bypass({})", descriptions.join(","))
+            }
+        },
+        option::RuleAction::Sniff { sniffers, timeout } => {
+            let timeout = timeout
+                .as_deref()
+                .and_then(option::parse_duration)
+                .filter(|d| !d.is_zero());
+            match (sniffers.is_empty(), timeout) {
+                (true, None) => "sniff".into(),
+                (false, None) => format!("sniff({})", sniffers.join(",")),
+                (true, Some(timeout)) => format!("sniff({})", go_duration_string(timeout)),
+                (false, Some(timeout)) => format!(
+                    "sniff({},{})",
+                    sniffers.join(","),
+                    go_duration_string(timeout)
+                ),
+            }
+        }
+        option::RuleAction::SniffOverrideDestination => "sniff-override-destination".into(),
+        option::RuleAction::Reject { method, .. } => match method {
+            option::RejectMethod::Default => "reject".into(),
+            method => format!("reject({})", method.as_str()),
+        },
+        option::RuleAction::HijackDns => "hijack-dns".into(),
+        option::RuleAction::Resolve {
+            server,
+            timeout,
+            strategy,
+            disable_cache,
+            disable_optimistic_cache,
+            rewrite_ttl,
+            client_subnet,
+            match_only,
+        } => {
+            let mut options = Vec::new();
+            if let Some(server) = server {
+                options.push(server.clone());
+            }
+            if let Some(strategy) = strategy {
+                options.push(strategy.clone());
+            }
+            if *disable_cache {
+                options.push("disable_cache".into());
+            }
+            if *disable_optimistic_cache {
+                options.push("disable_optimistic_cache".into());
+            }
+            if let Some(ttl) = rewrite_ttl {
+                options.push(format!("rewrite_ttl={ttl}"));
+            }
+            if let Some(timeout) = timeout
+                .as_deref()
+                .and_then(option::parse_duration)
+                .filter(|d| !d.is_zero())
+            {
+                options.push(format!("timeout={}", go_duration_string(timeout)));
+            }
+            if let Some(subnet) = client_subnet {
+                options.push(format!("client_subnet={subnet}"));
+            }
+            if *match_only {
+                options.push("match_only".into());
+            }
+            format!("resolve({})", options.join(","))
+        }
+    }
+}
+
+fn dns_options_descriptions(options: &option::DnsActionOptions) -> Vec<String> {
+    let mut descriptions = Vec::new();
+    if options.disable_cache {
+        descriptions.push("disable-cache".into());
+    }
+    if options.disable_optimistic_cache {
+        descriptions.push("disable-optimistic-cache".into());
+    }
+    if let Some(ttl) = options.rewrite_ttl {
+        descriptions.push(format!("rewrite-ttl={ttl}"));
+    }
+    if let Some(timeout) = options
+        .timeout
+        .as_deref()
+        .and_then(option::parse_duration)
+        .filter(|d| !d.is_zero())
+    {
+        descriptions.push(format!("timeout={}", go_duration_string(timeout)));
+    }
+    if let Some(subnet) = &options.client_subnet {
+        descriptions.push(format!("client-subnet={subnet}"));
+    }
+    if options.remove_client_subnet {
+        descriptions.push("remove-client-subnet".into());
+    }
+    descriptions
+}
+
+fn dns_action_string(action: &option::DnsAction) -> String {
+    match action {
+        option::DnsAction::Route {
+            server,
+            speculative,
+            options,
+        } => {
+            let mut descriptions = vec![server.clone().unwrap_or_default()];
+            if *speculative {
+                descriptions.push("speculative".into());
+            }
+            descriptions.extend(dns_options_descriptions(options));
+            format!("route({})", descriptions.join(","))
+        }
+        option::DnsAction::Evaluate {
+            server,
+            speculative,
+            options,
+            ..
+        } => {
+            let mut descriptions = vec![server.clone().unwrap_or_default()];
+            if *speculative {
+                descriptions.push("speculative".into());
+            }
+            descriptions.extend(dns_options_descriptions(options));
+            format!("evaluate({})", descriptions.join(","))
+        }
+        option::DnsAction::Respond => "respond".into(),
+        option::DnsAction::RouteOptions { options } => format!(
+            "route-options({})",
+            dns_options_descriptions(options).join(",")
+        ),
+        option::DnsAction::Reject { method, .. } => match method {
+            option::RejectMethod::Default => "reject".into(),
+            method => format!("reject({})", method.as_str()),
+        },
+        option::DnsAction::Predefined {
+            rcode,
+            answer,
+            ns,
+            extra,
+        } => {
+            let mut options = vec![rcode.map(|c| c.to_string()).unwrap_or_default()];
+            options.extend(answer.iter().cloned());
+            options.extend(ns.iter().cloned());
+            options.extend(extra.iter().cloned());
+            format!("predefined({})", options.join(","))
+        }
+    }
+}
+
+/// api_meta.go restart: re-exec self with the same args/env
+/// (Windows: spawn + exit).
+fn restart_process() {
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .args(std::env::args_os().skip(1))
+                .spawn();
+        }
+        std::process::exit(0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .args(std::env::args_os().skip(1))
+                .exec();
+        }
+        std::process::exit(1);
+    }
+    #[cfg(not(any(unix, windows)))]
+    std::process::exit(1);
 }
 
 // ---- experimental.v2ray_api StatsService (gRPC h2c) ----
@@ -3238,6 +5930,19 @@ fn proto_fields(body: &[u8]) -> Vec<(u64, u64, Vec<u8>)> {
     out
 }
 
+/// gRPC grpc-message percent-encoding.
+fn grpc_message_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if (0x20..=0x7e).contains(&byte) && byte != b'%' {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn stat_message(name: &str, value: i64) -> Vec<u8> {
     let mut stat = Vec::new();
     proto_string(&mut stat, 1, name);
@@ -3253,23 +5958,6 @@ impl Engine {
             .entry(name.to_string())
             .or_insert_with(|| Arc::new(AtomicU64::new(0)))
             .clone()
-    }
-
-    fn stats_snapshot(&self, reset: bool) -> Vec<(String, i64)> {
-        let counters = self.stats_counters.lock().unwrap();
-        let mut out: Vec<(String, i64)> = counters
-            .iter()
-            .map(|(name, counter)| {
-                let value = if reset {
-                    counter.swap(0, Ordering::Relaxed)
-                } else {
-                    counter.load(Ordering::Relaxed)
-                };
-                (name.clone(), value as i64)
-            })
-            .collect();
-        out.sort();
-        out
     }
 
     async fn start_v2ray_api(self: &Arc<Self>) -> Result<(), CoreError> {
@@ -3320,7 +6008,7 @@ impl Engine {
             } else {
                 &[]
             };
-            let (status, payload) = self.v2ray_api_dispatch(&path, message);
+            let (status, message_text, payload) = self.v2ray_api_dispatch(&path, message);
             let response = http::Response::builder()
                 .status(200)
                 .header("content-type", "application/grpc")
@@ -3337,12 +6025,23 @@ impl Engine {
             }
             let mut trailers = http::HeaderMap::new();
             trailers.insert("grpc-status", status.to_string().parse().unwrap());
+            if let Some(text) = message_text {
+                if let Ok(value) = grpc_message_encode(&text).parse() {
+                    trailers.insert("grpc-message", value);
+                }
+            }
             let _ = send.send_trailers(trailers);
         }
         Ok(())
     }
 
-    fn v2ray_api_dispatch(&self, path: &str, message: &[u8]) -> (u32, Option<Vec<u8>>) {
+    /// experimental/v2rayapi/stats.go. Errors carry gRPC
+    /// status Unknown (2) with the upstream message text.
+    fn v2ray_api_dispatch(
+        &self,
+        path: &str,
+        message: &[u8],
+    ) -> (u32, Option<String>, Option<Vec<u8>>) {
         let fields = proto_fields(message);
         let get_string = |field: u64| {
             fields
@@ -3350,6 +6049,13 @@ impl Engine {
                 .find(|(f, w, _)| *f == field && *w == 2)
                 .map(|(_, _, v)| String::from_utf8_lossy(v).into_owned())
                 .unwrap_or_default()
+        };
+        let get_strings = |field: u64| {
+            fields
+                .iter()
+                .filter(|(f, w, _)| *f == field && *w == 2)
+                .map(|(_, _, v)| String::from_utf8_lossy(v).into_owned())
+                .collect::<Vec<_>>()
         };
         let get_bool = |field: u64| {
             fields
@@ -3361,7 +6067,10 @@ impl Engine {
             "/v2ray.core.app.stats.command.StatsService/GetStats" => {
                 let name = get_string(1);
                 let reset = get_bool(2);
-                let counter = self.stat_counter(&name);
+                let counter = self.stats_counters.lock().unwrap().get(&name).cloned();
+                let Some(counter) = counter else {
+                    return (2, Some(format!("{name} not found.")), None);
+                };
                 let value = if reset {
                     counter.swap(0, Ordering::Relaxed)
                 } else {
@@ -3369,42 +6078,784 @@ impl Engine {
                 };
                 let mut out = Vec::new();
                 proto_message(&mut out, 1, &stat_message(&name, value as i64));
-                (0, Some(out))
+                (0, None, Some(out))
             }
             "/v2ray.core.app.stats.command.StatsService/QueryStats" => {
-                let pattern = get_string(1);
+                // pattern (1) is deprecated and ignored;
+                // patterns (3) with regexp flag (4).
                 let reset = get_bool(2);
-                let regexp = get_bool(3);
-                let matcher = if regexp {
-                    regex::Regex::new(&pattern).ok()
-                } else {
-                    None
-                };
-                let mut out = Vec::new();
-                for (name, value) in self.stats_snapshot(reset) {
-                    let matched = match &matcher {
-                        Some(regex) => regex.is_match(&name),
-                        None => pattern.is_empty() || name.contains(&pattern),
-                    };
-                    if matched {
-                        proto_message(&mut out, 1, &stat_message(&name, value));
+                let patterns = get_strings(3);
+                let use_regexp = get_bool(4);
+                let mut matchers: Vec<Option<regex::Regex>> = Vec::new();
+                if use_regexp {
+                    for pattern in &patterns {
+                        match regex::Regex::new(pattern) {
+                            Ok(regex) => matchers.push(Some(regex)),
+                            Err(error) => {
+                                return (2, Some(error.to_string()), None);
+                            }
+                        }
                     }
                 }
-                (0, Some(out))
+                let counters: Vec<(String, Arc<AtomicU64>)> = {
+                    let counters = self.stats_counters.lock().unwrap();
+                    let mut rows: Vec<_> = counters
+                        .iter()
+                        .map(|(name, counter)| (name.clone(), counter.clone()))
+                        .collect();
+                    rows.sort_by(|a, b| a.0.cmp(&b.0));
+                    rows
+                };
+                let mut out = Vec::new();
+                for (name, counter) in counters {
+                    // A counter matched by several patterns is
+                    // reported once per match; with reset each
+                    // match swaps, so later matches read 0
+                    // (stats.go QueryStats).
+                    let hits = if patterns.is_empty() {
+                        1
+                    } else if use_regexp {
+                        matchers
+                            .iter()
+                            .filter(|matcher| matcher.as_ref().is_some_and(|re| re.is_match(&name)))
+                            .count()
+                    } else {
+                        patterns
+                            .iter()
+                            .filter(|pattern| name.contains(pattern.as_str()))
+                            .count()
+                    };
+                    for _ in 0..hits {
+                        let value = if reset {
+                            counter.swap(0, Ordering::Relaxed)
+                        } else {
+                            counter.load(Ordering::Relaxed)
+                        };
+                        proto_message(&mut out, 1, &stat_message(&name, value as i64));
+                    }
+                }
+                (0, None, Some(out))
             }
             "/v2ray.core.app.stats.command.StatsService/GetSysStats" => {
+                // Go runtime figures mapped to process
+                // equivalents: NumGoroutine=threads,
+                // Alloc=RSS, Sys=virtual size, the rest 0.
                 let mut out = Vec::new();
-                // NumGoroutine/NumGC/Alloc/... are Go runtime
-                // figures; report uptime and zeros elsewhere.
+                proto_int64(&mut out, 1, process_thread_count() as i64);
+                proto_int64(&mut out, 2, 0);
+                proto_int64(&mut out, 3, process_memory_bytes() as i64);
+                proto_int64(&mut out, 4, process_memory_bytes() as i64);
+                proto_int64(&mut out, 5, process_virtual_bytes() as i64);
+                proto_int64(&mut out, 6, 0);
+                proto_int64(&mut out, 7, 0);
+                proto_int64(&mut out, 8, 0);
+                proto_int64(&mut out, 9, 0);
                 proto_int64(
                     &mut out,
                     10,
                     unix_now().saturating_sub(self.started_at) as i64,
                 );
-                (0, Some(out))
+                (0, None, Some(out))
             }
-            _ => (12, None), // UNIMPLEMENTED
+            _ => (12, None, None), // UNIMPLEMENTED
         }
+    }
+}
+
+// ---- process figures (Go runtime equivalents) ----
+
+/// In-use memory figure for clash_api /memory, observability
+/// status/metrics and debug /debug/memory. Upstream reports
+/// Go MemStats (StackInuse+HeapInuse+HeapIdle-HeapReleased);
+/// this kernel reports resident set size instead (stated
+/// deviation, same order of magnitude for panels).
+pub(crate) fn process_memory_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Ok(kb) = rest.trim().trim_end_matches("kB").trim().parse::<u64>() {
+                        return kb * 1024;
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Virtual memory size (v2ray GetSysStats Sys equivalent).
+pub(crate) fn process_virtual_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmSize:") {
+                    if let Ok(kb) = rest.trim().trim_end_matches("kB").trim().parse::<u64>() {
+                        return kb * 1024;
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        process_memory_bytes()
+    }
+}
+
+/// OS thread count (NumGoroutine equivalent).
+pub(crate) fn process_thread_count() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Threads:") {
+                    if let Ok(count) = rest.trim().parse::<u64>() {
+                        return count;
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// debug.FreeOSMemory equivalent: return free heap pages to
+/// the OS where the allocator supports it.
+pub(crate) fn free_os_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// Go time.Duration.String().
+pub(crate) fn go_duration_string(duration: Duration) -> String {
+    let nanos = duration.as_nanos();
+    if nanos == 0 {
+        return "0s".to_string();
+    }
+    if nanos < 1000 {
+        return format!("{nanos}ns");
+    }
+    if nanos < 1_000_000 {
+        return format!("{}µs", trim_fraction(nanos, 1000));
+    }
+    if nanos < 1_000_000_000 {
+        return format!("{}ms", trim_fraction(nanos, 1_000_000));
+    }
+    let total_seconds = nanos / 1_000_000_000;
+    let fraction = nanos % 1_000_000_000;
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds % 3600) / 60;
+    let seconds = total_seconds % 60;
+    let seconds_text = if fraction == 0 {
+        format!("{seconds}s")
+    } else {
+        let mut frac = format!("{fraction:09}");
+        while frac.ends_with('0') {
+            frac.pop();
+        }
+        format!("{seconds}.{frac}s")
+    };
+    if hours > 0 {
+        format!("{hours}h{minutes}m{seconds_text}")
+    } else if minutes > 0 {
+        format!("{minutes}m{seconds_text}")
+    } else {
+        seconds_text
+    }
+}
+
+fn trim_fraction(nanos: u128, unit: u128) -> String {
+    let whole = nanos / unit;
+    let fraction = nanos % unit;
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let digits = unit.to_string().len() - 1;
+    let mut frac = format!("{fraction:0digits$}");
+    while frac.ends_with('0') {
+        frac.pop();
+    }
+    format!("{whole}.{frac}")
+}
+
+/// Format unix milliseconds as RFC3339 (Go time.Time JSON).
+pub(crate) fn rfc3339_ms(unix_ms: u64) -> String {
+    jiff::Timestamp::from_millisecond(unix_ms as i64)
+        .map(|t| t.to_string())
+        .unwrap_or_default()
+}
+
+fn base64_raw_url_encode(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+fn base64_raw_url_decode(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        let mut n = 0u32;
+        for (i, byte) in chunk.iter().enumerate() {
+            n |= value(*byte)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+// ---- experimental.observability ----
+
+type ApiMetricsMap = HashMap<(String, u16), (u64, u64, Duration)>;
+
+pub struct ObservabilityState {
+    pub recent_limit: usize,
+    pub recent_ttl: Duration,
+    top_k: usize,
+    expose_sensitive: bool,
+    started_at: Instant,
+    connections_total: AtomicU64,
+    outbound_stats: Mutex<HashMap<String, Arc<OutboundStats>>>,
+    dimension_stats: Mutex<HashMap<(String, String), Arc<DimensionStats>>>,
+    api_metrics: Mutex<ApiMetricsMap>,
+    sse_subscribers: std::sync::atomic::AtomicI64,
+    sse_events: AtomicU64,
+    subscribers: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<ObsEvent>>>,
+}
+
+struct OutboundStats {
+    total: AtomicU64,
+    active: std::sync::atomic::AtomicI64,
+    upload: Arc<AtomicU64>,
+    download: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct DimensionStats {
+    total: AtomicU64,
+    active: std::sync::atomic::AtomicI64,
+}
+
+#[derive(Clone)]
+struct ObsEvent {
+    kind: &'static str,
+    info: Arc<ConnectionInfo>,
+}
+
+fn outbound_chain_name(info: &ConnectionInfo) -> String {
+    if !info.chain.is_empty() {
+        info.chain.join(" > ")
+    } else if !info.outbound.is_empty() {
+        info.outbound.clone()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+fn inbound_name(info: &ConnectionInfo) -> String {
+    if info.inbound.is_empty() {
+        info.inbound_type.clone()
+    } else if info.inbound_type.is_empty() {
+        info.inbound.clone()
+    } else {
+        format!("{}/{}", info.inbound_type, info.inbound)
+    }
+}
+
+impl ObservabilityState {
+    fn new(options: &option::ObservabilityOptions) -> ObservabilityState {
+        // observability.New defaults (validation of the
+        // maxima happens in unimplemented_services).
+        ObservabilityState {
+            recent_limit: if options.recent_connections <= 0 {
+                1000
+            } else {
+                options.recent_connections as usize
+            },
+            recent_ttl: options
+                .recent_ttl
+                .as_deref()
+                .and_then(option::parse_duration)
+                .filter(|d| !d.is_zero())
+                .unwrap_or(Duration::from_secs(30 * 60)),
+            top_k: if options.top_k_size <= 0 {
+                100
+            } else {
+                options.top_k_size as usize
+            },
+            expose_sensitive: options.expose_sensitive,
+            started_at: Instant::now(),
+            connections_total: AtomicU64::new(0),
+            outbound_stats: Mutex::new(HashMap::new()),
+            dimension_stats: Mutex::new(HashMap::new()),
+            api_metrics: Mutex::new(HashMap::new()),
+            sse_subscribers: std::sync::atomic::AtomicI64::new(0),
+            sse_events: AtomicU64::new(0),
+            subscribers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn outbound_stats(&self, name: &str) -> Arc<OutboundStats> {
+        self.outbound_stats
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                Arc::new(OutboundStats {
+                    total: AtomicU64::new(0),
+                    active: std::sync::atomic::AtomicI64::new(0),
+                    upload: Arc::new(AtomicU64::new(0)),
+                    download: Arc::new(AtomicU64::new(0)),
+                })
+            })
+            .clone()
+    }
+
+    fn dimension_stats(&self, kind: &str, name: &str) -> Arc<DimensionStats> {
+        self.dimension_stats
+            .lock()
+            .unwrap()
+            .entry((kind.to_string(), name.to_string()))
+            .or_insert_with(|| Arc::new(DimensionStats::default()))
+            .clone()
+    }
+
+    fn connection_opened(&self, info: &Arc<ConnectionInfo>) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
+        self.connections_total.fetch_add(1, Ordering::Relaxed);
+        let stats = self.outbound_stats(&outbound_chain_name(info));
+        stats.total.fetch_add(1, Ordering::Relaxed);
+        stats.active.fetch_add(1, Ordering::Relaxed);
+        for (kind, name) in [
+            ("network", info.network.clone()),
+            ("inbound", inbound_name(info)),
+        ] {
+            let stats = self.dimension_stats(kind, &name);
+            stats.total.fetch_add(1, Ordering::Relaxed);
+            stats.active.fetch_add(1, Ordering::Relaxed);
+        }
+        self.publish(ObsEvent {
+            kind: "open",
+            info: info.clone(),
+        });
+        (stats.upload.clone(), stats.download.clone())
+    }
+
+    fn connection_closed(&self, info: &Arc<ConnectionInfo>) {
+        self.outbound_stats(&outbound_chain_name(info))
+            .active
+            .fetch_sub(1, Ordering::Relaxed);
+        for (kind, name) in [
+            ("network", info.network.clone()),
+            ("inbound", inbound_name(info)),
+        ] {
+            self.dimension_stats(kind, &name)
+                .active
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+        self.publish(ObsEvent {
+            kind: "close",
+            info: info.clone(),
+        });
+    }
+
+    fn publish(&self, event: ObsEvent) {
+        let mut subscribers = self.subscribers.lock().unwrap();
+        subscribers.retain(|sender| sender.send(event.clone()).is_ok());
+    }
+
+    fn observe_api(&self, endpoint: &str, status: u16, bytes: usize, duration: Duration) {
+        let mut metrics = self.api_metrics.lock().unwrap();
+        let entry = metrics
+            .entry((endpoint.to_string(), status))
+            .or_insert((0, 0, Duration::ZERO));
+        entry.0 += 1;
+        entry.1 += bytes as u64;
+        entry.2 += duration;
+    }
+
+    /// observability/manager.go connectionFromMetadata.
+    fn connection_json(&self, info: &ConnectionInfo) -> Value {
+        let mut out = Map::new();
+        out.insert("id".into(), json!(info.id));
+        out.insert("network".into(), json!(info.network));
+        let inbound = inbound_name(info);
+        if !inbound.is_empty() {
+            out.insert("inbound".into(), json!(inbound));
+        }
+        if self.expose_sensitive {
+            if let Some(ip) = info.source_ip {
+                out.insert("sourceIP".into(), json!(ip.to_string()));
+            }
+            if let Some(port) = info.source_port.filter(|port| *port != 0) {
+                out.insert("sourcePort".into(), json!(port));
+            }
+            if !info.source_mac.is_empty() {
+                out.insert("sourceMAC".into(), json!(info.source_mac));
+            }
+            if !info.source_hostname.is_empty() {
+                out.insert("sourceHostname".into(), json!(info.source_hostname));
+            }
+            if let Some(ip) = info.destination_ip {
+                out.insert("destinationIP".into(), json!(ip.to_string()));
+            }
+        }
+        if info.destination_port != 0 {
+            out.insert("destinationPort".into(), json!(info.destination_port));
+        }
+        if self.expose_sensitive {
+            if !info.domain.is_empty() {
+                out.insert("domain".into(), json!(info.domain));
+            }
+            let process = if !info.process_path.is_empty() {
+                info.process_path.clone()
+            } else {
+                info.package_name.clone()
+            };
+            if !process.is_empty() {
+                out.insert("process".into(), json!(process));
+            }
+            if !info.user.is_empty() {
+                out.insert("user".into(), json!(info.user));
+            }
+        }
+        if !info.outbound.is_empty() {
+            out.insert("outbound".into(), json!(info.outbound));
+        }
+        if !info.outbound_type.is_empty() {
+            out.insert("outboundType".into(), json!(info.outbound_type));
+        }
+        if !info.chain.is_empty() {
+            out.insert("chain".into(), json!(info.chain));
+        }
+        if self.expose_sensitive {
+            out.insert(
+                "rule".into(),
+                json!(info.rule.clone().unwrap_or_else(|| "final".into())),
+            );
+        }
+        out.insert("startedAt".into(), json!(rfc3339_ms(info.start_unix_ms)));
+        let closed = info.closed_unix_ms.load(Ordering::Relaxed);
+        if closed != 0 {
+            out.insert("closedAt".into(), json!(rfc3339_ms(closed)));
+        }
+        out.insert("upload".into(), json!(info.upload.load(Ordering::Relaxed)));
+        out.insert(
+            "download".into(),
+            json!(info.download.load(Ordering::Relaxed)),
+        );
+        Value::Object(out)
+    }
+}
+
+impl Engine {
+    fn start_observability(&self) {
+        let Some(options) = &self.options.experimental.observability else {
+            return;
+        };
+        if !options.enabled {
+            return;
+        }
+        let state = Arc::new(ObservabilityState::new(options));
+        self.log(
+            LogLevel::Info,
+            format!(
+                "observability started with {} recent connections in memory",
+                state.recent_limit
+            ),
+        );
+        *self.observability.lock().unwrap() = Some(state);
+    }
+
+    /// experimental.debug listen server (debug_http.go).
+    async fn start_debug_http(self: &Arc<Self>) -> Result<(), CoreError> {
+        let Some(debug) = &self.options.experimental.debug else {
+            return Ok(());
+        };
+        // applyDebugOptions: Go runtime knobs have no Rust
+        // equivalent; record them in the log instead of
+        // pretending they took effect.
+        let mut knobs = Vec::new();
+        if let Some(value) = debug.gc_percent {
+            knobs.push(format!("gc_percent={value}"));
+        }
+        if let Some(value) = debug.max_stack {
+            knobs.push(format!("max_stack={value}"));
+        }
+        if let Some(value) = debug.max_threads {
+            knobs.push(format!("max_threads={value}"));
+        }
+        if let Some(value) = debug.panic_on_fault {
+            knobs.push(format!("panic_on_fault={value}"));
+        }
+        if let Some(value) = &debug.trace_back {
+            knobs.push(format!("trace_back={value}"));
+        }
+        if let Some(value) = debug.memory_limit {
+            knobs.push(format!("memory_limit={value}"));
+        }
+        if !knobs.is_empty() {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "experimental.debug Go runtime options have no effect in this kernel: {}",
+                    knobs.join(", ")
+                ),
+            );
+        }
+        let Some(listen) = &debug.listen else {
+            return Ok(());
+        };
+        let listener = common::bind_tcp_listener_str(listen)
+            .await
+            .map_err(|e| msg(format!("listen debug HTTP server: {e}")))?;
+        let addr = listener.local_addr()?;
+        self.service_addrs
+            .lock()
+            .unwrap()
+            .insert("debug".to_string(), addr);
+        self.log(
+            LogLevel::Info,
+            format!("debug HTTP server listening at {addr}"),
+        );
+        let engine = self.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let engine = engine.clone();
+                tokio::spawn(async move {
+                    engine.handle_debug_http(stream).await;
+                });
+            }
+        });
+        Ok(())
+    }
+
+    async fn handle_debug_http(self: &Arc<Self>, mut stream: TcpStream) {
+        let Some(request) = read_request(&mut stream).await else {
+            return;
+        };
+        let respond = |status: u16, content_type: &'static str, body: Vec<u8>| {
+            let head = format!(
+                "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                status_text(status),
+                body.len()
+            );
+            (head, body)
+        };
+        let (head, body) = match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/debug/gc") => {
+                tokio::task::spawn_blocking(free_os_memory);
+                respond(204, "text/plain", Vec::new())
+            }
+            ("GET", "/debug/memory") => {
+                // debug_http.go: heap/stack/idle formatted
+                // memory strings, goroutines, rss. RSS is the
+                // only real figure here; heap carries it.
+                let rss = process_memory_bytes();
+                let body = format!(
+                    "{{\n  \"heap\": \"{}\",\n  \"stack\": \"{}\",\n  \"idle\": \"{}\",\n  \"goroutines\": {},\n  \"rss\": \"{}\"\n}}\n",
+                    format_memory_bytes(rss),
+                    format_memory_bytes(0),
+                    format_memory_bytes(0),
+                    process_thread_count(),
+                    format_memory_bytes(rss),
+                );
+                respond(200, "application/json", body.into_bytes())
+            }
+            ("GET", "/debug/pprof") => {
+                let head = "HTTP/1.1 301 Moved Permanently\r\nLocation: /debug/pprof/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string();
+                (head, Vec::new())
+            }
+            ("GET", path) if path.starts_with("/debug/pprof/") => {
+                let (status, content_type, body) =
+                    pprof_response(path.trim_start_matches("/debug/pprof/"));
+                respond(status, content_type, body)
+            }
+            _ => respond(
+                404,
+                "text/plain; charset=utf-8",
+                b"404 page not found\n".to_vec(),
+            ),
+        };
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(&body).await;
+        let _ = stream.flush().await;
+    }
+}
+
+/// sing common/byteformats FormatMemoryBytes.
+fn format_memory_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+/// net/http/pprof equivalents: index and cmdline are real;
+/// Go profile formats (heap/goroutine/profile/trace/symbol)
+/// have no Rust equivalent and answer 501 explicitly.
+fn pprof_response(name: &str) -> (u16, &'static str, Vec<u8>) {
+    match name {
+        "" => (
+            200,
+            "text/html; charset=utf-8",
+            b"<!DOCTYPE html>\n<html><head><title>/debug/pprof/</title></head><body>\n/debug/pprof/\n<br>\nTypes of profiles available:\n<table>\n<tr><td>cmdline</td></tr>\n</table>\n<p>Go pprof profile formats are not available in this Rust kernel; heap/goroutine/profile/trace/symbol return 501.</p>\n</body></html>\n".to_vec(),
+        ),
+        "cmdline" => {
+            let args: Vec<String> = std::env::args().collect();
+            (200, "text/plain; charset=utf-8", args.join("\x00").into_bytes())
+        }
+        "allocs" | "block" | "goroutine" | "heap" | "mutex" | "threadcreate" | "profile"
+        | "symbol" | "trace" => (
+            501,
+            "text/plain; charset=utf-8",
+            format!("pprof profile {name} is not available in this Rust kernel\n").into_bytes(),
+        ),
+        _ => (
+            404,
+            "text/plain; charset=utf-8",
+            b"404 page not found\n".to_vec(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod experimental_tests {
+    use super::*;
+
+    #[test]
+    fn go_duration_formatting() {
+        assert_eq!(go_duration_string(Duration::ZERO), "0s");
+        assert_eq!(go_duration_string(Duration::from_secs(90)), "1m30s");
+        assert_eq!(go_duration_string(Duration::from_secs(3600)), "1h0m0s");
+        assert_eq!(go_duration_string(Duration::from_millis(1500)), "1.5s");
+        assert_eq!(go_duration_string(Duration::from_secs(30 * 60)), "30m0s");
+    }
+
+    #[test]
+    fn observability_cursor_roundtrip() {
+        let cursor = encode_obs_cursor(1_700_000_000_123, "abc");
+        let request = Request {
+            method: "GET".into(),
+            path: "/".into(),
+            query: HashMap::from([("cursor".to_string(), cursor)]),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let (ms, id) = parse_obs_cursor(&request).unwrap().unwrap();
+        assert_eq!(ms, 1_700_000_000_123);
+        assert_eq!(id, "abc");
+    }
+
+    #[test]
+    fn v2ray_stats_allowlist_and_query_semantics() {
+        // stats.go: empty allow-lists count nothing.
+        let options = option::parse(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+                "experimental":{"v2ray_api":{"listen":"127.0.0.1:0",
+                "stats":{"enabled":true,"outbounds":["direct"]}}}}"#,
+        )
+        .unwrap();
+        let engine = Engine::new(options);
+        let target = Target {
+            host: "example.com".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: "in".into(),
+            meta: Default::default(),
+        };
+        let (up, _) = engine.stats_counters_for(&target, "direct");
+        assert_eq!(up.len(), 1);
+        let (up, _) = engine.stats_counters_for(&target, "block");
+        assert!(up.is_empty());
+
+        // GetStats unknown name errors like upstream.
+        let mut message = Vec::new();
+        proto_string(&mut message, 1, "outbound>>>nope>>>traffic>>>uplink");
+        let (status, text, _) = engine.v2ray_api_dispatch(
+            "/v2ray.core.app.stats.command.StatsService/GetStats",
+            &message,
+        );
+        assert_eq!(status, 2);
+        assert_eq!(
+            text.as_deref(),
+            Some("outbound>>>nope>>>traffic>>>uplink not found.")
+        );
+
+        // QueryStats: patterns field 3, duplicate pattern hits
+        // duplicate the counter.
+        engine
+            .stat_counter("outbound>>>direct>>>traffic>>>uplink")
+            .store(7, Ordering::Relaxed);
+        let mut message = Vec::new();
+        proto_string(&mut message, 3, "direct");
+        proto_string(&mut message, 3, "uplink");
+        let (status, _, payload) = engine.v2ray_api_dispatch(
+            "/v2ray.core.app.stats.command.StatsService/QueryStats",
+            &message,
+        );
+        assert_eq!(status, 0);
+        let payload = payload.unwrap();
+        let fields = proto_fields(&payload);
+        // uplink counter matched twice, downlink once.
+        assert_eq!(fields.len(), 3);
     }
 }
 

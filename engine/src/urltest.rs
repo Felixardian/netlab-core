@@ -873,8 +873,11 @@ impl Engine {
         // fresh; a deterministic failure still reports, now
         // with the phase that failed (dial/tls/head) instead of
         // a bare decrypt error.
+        // common/urltest unified delay: second HEAD on the
+        // same connection, delay counts only the second leg.
+        let unified = self.options.experimental.urltest_unified_delay;
         let mut attempt = 0;
-        let (dial_ms, tls_ms) = loop {
+        let (dial_ms, tls_ms, unified_ms) = loop {
             attempt += 1;
             let attempt_start = Instant::now();
             let probe = async {
@@ -912,34 +915,56 @@ impl Engine {
                 } else {
                     format!("{host}:{port}")
                 };
-                let req = format!(
-                    "HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
-                );
-                stream
-                    .write_all(req.as_bytes())
-                    .await
-                    .map_err(|e| msg(format!("head: {e}")))?;
-                // Any HTTP response head counts (redirects not
-                // followed).
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 1024];
-                loop {
-                    let n = stream
-                        .read(&mut chunk)
+                let req = if unified {
+                    format!("HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\n\r\n")
+                } else {
+                    format!(
+                        "HEAD {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                async fn head_round_trip(
+                    stream: &mut common::BoxStream,
+                    req: &str,
+                ) -> Result<(), CoreError> {
+                    stream
+                        .write_all(req.as_bytes())
                         .await
                         .map_err(|e| msg(format!("head: {e}")))?;
-                    if n == 0 {
-                        break;
+                    // Any HTTP response head counts (redirects
+                    // not followed).
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = stream
+                            .read(&mut chunk)
+                            .await
+                            .map_err(|e| msg(format!("head: {e}")))?;
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
+                            break;
+                        }
                     }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
-                        break;
+                    if !buf.starts_with(b"HTTP/") {
+                        return Err(msg("urltest probe: not an HTTP response"));
                     }
+                    Ok(())
                 }
-                if !buf.starts_with(b"HTTP/") {
-                    return Err(msg("urltest probe: not an HTTP response"));
-                }
-                Ok::<(u128, u128), CoreError>((dial_ms, tls_ms))
+                head_round_trip(&mut stream, &req).await?;
+                // Unified delay: a failed second leg keeps the
+                // first measurement (urltest.go).
+                let unified_ms = if unified {
+                    let second_start = Instant::now();
+                    match head_round_trip(&mut stream, &req).await {
+                        Ok(()) => Some(second_start.elapsed().as_millis()),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                Ok::<(u128, u128, Option<u128>), CoreError>((dial_ms, tls_ms, unified_ms))
             };
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -989,7 +1014,8 @@ impl Engine {
         }
         // Floor at 1ms: a 0 delay reads as "untested" in group
         // UIs and is skipped by the fallback selection scan.
-        Ok((start.elapsed().as_millis().min(u16::MAX as u128) as u16).max(1))
+        let delay_ms = unified_ms.unwrap_or_else(|| start.elapsed().as_millis());
+        Ok((delay_ms.min(u16::MAX as u128) as u16).max(1))
     }
 
     /// Selector persistence for the SBR host interface: export current

@@ -470,50 +470,79 @@ pub(crate) struct CacheKey {
 }
 
 impl CacheKey {
-    /// Persistent form for the cache_file store_dns bucket
-    /// (dns/client.go dnsCacheKey.persistentName carries the
-    /// tag/subnet/environment; name/qtype are bucket keys
-    /// there, folded into this string here).
-    fn persistent_key(&self) -> String {
-        format!(
-            "v2\n{}\n{}\n{}\n{}\n{}\n{}",
-            self.transport,
-            self.name,
-            self.qtype,
-            self.qclass,
-            self.client_subnet.as_deref().unwrap_or_default(),
-            self.environment
-        )
+    /// dns/client.go dnsCacheKey.persistentName: transport
+    /// tag, then `\x00` + client subnet and `\x01` +
+    /// environment in base36 when present. This is the
+    /// dns_cache transport bucket name; qname/qtype are the
+    /// entry key inside it. Qclass is not persisted upstream
+    /// (restored entries are class IN).
+    fn persistent_name(&self) -> String {
+        let mut name = self.transport.clone();
+        if let Some(subnet) = &self.client_subnet {
+            name.push('\x00');
+            name.push_str(subnet);
+        }
+        if self.environment != 0 {
+            name.push('\x01');
+            name.push_str(&crate::services::to_base36(self.environment));
+        }
+        name
+    }
+
+    fn persistent_qname(&self) -> String {
+        // miekg dns.Question.Name is an FQDN with trailing dot.
+        if self.name.ends_with('.') {
+            self.name.clone()
+        } else {
+            format!("{}.", self.name)
+        }
     }
 }
 
-/// Inverse of `CacheKey::persistent_key`. Legacy
-/// `server\nname\nqtype` entries restore as qclass IN with no
-/// subnet/environment, except the empty-server form written
-/// when `independent_cache` was off: those answers are not
-/// attributable to a transport and are dropped instead of
-/// being served cross-server.
-pub(crate) fn parse_persistent_cache_key(key: &str) -> Option<CacheKey> {
-    let parts: Vec<&str> = key.split('\n').collect();
-    match parts.as_slice() {
-        ["v2", transport, name, qtype, qclass, subnet, environment] => Some(CacheKey {
-            transport: (*transport).to_string(),
-            name: (*name).to_string(),
-            qtype: qtype.parse().ok()?,
-            qclass: qclass.parse().ok()?,
-            client_subnet: (!subnet.is_empty()).then(|| (*subnet).to_string()),
-            environment: environment.parse().ok()?,
-        }),
-        [transport, name, qtype] if !transport.is_empty() => Some(CacheKey {
-            transport: (*transport).to_string(),
-            name: (*name).to_string(),
-            qtype: qtype.parse().ok()?,
-            qclass: 1,
-            client_subnet: None,
-            environment: 0,
-        }),
-        _ => None,
+/// Inverse of `CacheKey::persistent_name` plus the entry
+/// qname/qtype, for startup restore of the dns_cache bucket.
+pub(crate) fn parse_persistent_cache_key(
+    bucket: &str,
+    qname: &str,
+    qtype: u16,
+) -> Option<CacheKey> {
+    let (transport, rest) = match bucket.split_once('\x00') {
+        Some((transport, rest)) => (transport, Some(rest)),
+        None => match bucket.split_once('\x01') {
+            Some((transport, environment)) => {
+                return Some(CacheKey {
+                    transport: transport.to_string(),
+                    name: qname.trim_end_matches('.').to_string(),
+                    qtype,
+                    qclass: 1,
+                    client_subnet: None,
+                    environment: u64::from_str_radix(environment, 36).ok()?,
+                });
+            }
+            None => (bucket, None),
+        },
+    };
+    if transport.is_empty() {
+        return None;
     }
+    let (client_subnet, environment) = match rest {
+        None => (None, 0),
+        Some(rest) => match rest.split_once('\x01') {
+            Some((subnet, environment)) => (
+                Some(subnet.to_string()),
+                u64::from_str_radix(environment, 36).ok()?,
+            ),
+            None => (Some(rest.to_string()), 0),
+        },
+    };
+    Some(CacheKey {
+        transport: transport.to_string(),
+        name: qname.trim_end_matches('.').to_string(),
+        qtype,
+        qclass: 1,
+        client_subnet,
+        environment,
+    })
 }
 
 /// dns/client.go NewClient: cache capacity floor is 1024,
@@ -3401,9 +3430,11 @@ impl Engine {
                 if let Some(cache_file) = self.cache_file() {
                     if cache_file.store_dns {
                         cache_file.store_dns_entry(
-                            &store_key.persistent_key(),
+                            &store_key.persistent_name(),
+                            &store_key.persistent_qname(),
+                            store_key.qtype,
                             crate::services::unix_now() + u64::from(time_to_live),
-                            &crate::services::hex_encode(&resp.encode()),
+                            &resp.encode(),
                         );
                     }
                 }
@@ -7022,22 +7053,32 @@ mod tests {
         let mut other = base.clone();
         other.environment = 7;
         assert_ne!(base, other);
-        // Persistent roundtrip keeps every component.
+        // Persistent roundtrip (dns/client.go
+        // persistentName): subnet/environment survive, qclass
+        // is not persisted upstream and restores as IN.
         let mut full = base.clone();
         full.qclass = 3;
         full.client_subnet = Some("2001:db8::/32".into());
         full.environment = 42;
-        assert_eq!(
-            parse_persistent_cache_key(&full.persistent_key()),
-            Some(full)
-        );
-        // Legacy keys: named server restores with defaults,
-        // the empty-server (independent_cache off) form drops.
-        let legacy = parse_persistent_cache_key("a\nexample.com\n28").unwrap();
-        assert_eq!(legacy.transport, "a");
-        assert_eq!(legacy.qtype, 28);
-        assert_eq!(legacy.qclass, 1);
-        assert_eq!(parse_persistent_cache_key("\nexample.com\n1"), None);
+        let restored = parse_persistent_cache_key(
+            &full.persistent_name(),
+            &full.persistent_qname(),
+            full.qtype,
+        )
+        .unwrap();
+        assert_eq!(restored.transport, full.transport);
+        assert_eq!(restored.name, full.name);
+        assert_eq!(restored.qtype, full.qtype);
+        assert_eq!(restored.qclass, 1);
+        assert_eq!(restored.client_subnet, full.client_subnet);
+        assert_eq!(restored.environment, full.environment);
+        // Plain bucket name restores with defaults; the
+        // empty-transport form drops.
+        let plain = parse_persistent_cache_key("a", "example.com.", 28).unwrap();
+        assert_eq!(plain.transport, "a");
+        assert_eq!(plain.name, "example.com");
+        assert_eq!(plain.qtype, 28);
+        assert_eq!(parse_persistent_cache_key("", "example.com.", 1), None);
     }
 
     #[test]

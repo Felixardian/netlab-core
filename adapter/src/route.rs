@@ -75,6 +75,10 @@ pub struct RoutePlan {
     /// the smoltcp stack cannot honor (no raw egress), so this is
     /// informational for callers/logging.
     pub bypass: bool,
+    /// Index of the route rule that produced the terminal
+    /// decision (trafficcontrol TrackerMetadata.Rule); None
+    /// for the final/default outbound.
+    pub matched_rule: Option<usize>,
 }
 
 impl RoutePlan {
@@ -87,6 +91,7 @@ impl RoutePlan {
             resolve: None,
             options: Default::default(),
             bypass: false,
+            matched_rule: None,
         }
     }
     /// Apply collected override to a target (route-options /
