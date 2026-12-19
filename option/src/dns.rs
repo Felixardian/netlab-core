@@ -249,7 +249,9 @@ pub(crate) fn parse_domain_resolver(v: &Value) -> Result<DomainResolver, ConfigE
     let client_subnet = parse_client_subnet(obj, "domain_resolver")?;
     let timeout = get_str(obj, "timeout");
     if let Some(v) = &timeout {
-        if parse_duration(v).is_none() {
+        // badoption.Duration (Go time.ParseDuration): negative
+        // values parse; only malformed input errors.
+        if parse_signed_duration(v).is_none() {
             return Err(invalid(format!("domain_resolver: invalid timeout: {v}")));
         }
     }
@@ -399,17 +401,30 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
             check_keys(optimistic, &["enabled", "timeout"], "dns.optimistic")?;
             let timeout = get_str(optimistic, "timeout");
             if let Some(t) = &timeout {
-                if parse_duration(t).is_none() {
+                if parse_signed_duration(t).is_none() {
                     return Err(invalid(format!("dns.optimistic: invalid timeout: {t}")));
                 }
             }
             (get_bool(optimistic, "enabled"), timeout)
         }
     };
+    // dns.timeout is badoption.Duration: malformed input is a
+    // parse error (official unmarshal), negative parses and
+    // expires immediately at exchange time; 0/unset means the
+    // 10s default (constant/timeout.go DNSTimeout, applied in
+    // engine dns_timeout).
+    let timeout = get_str(obj, "timeout");
+    if let Some(t) = &timeout {
+        if parse_signed_duration(t).is_none() {
+            return Err(invalid(format!("dns: invalid timeout: {t}")));
+        }
+    }
     let mut dns = DnsOptions {
-        final_server: get_str(obj, "final"),
+        // RawDNSOptions.Final "" is unset: the first server is
+        // the default (dns/transport_manager.go Create).
+        final_server: get_str(obj, "final").filter(|s| !s.is_empty()),
         strategy: check_strategy(get_str(obj, "strategy"))?,
-        timeout: get_str(obj, "timeout"),
+        timeout,
         disable_cache: get_bool(obj, "disable_cache"),
         independent_cache: get_bool(obj, "independent_cache"),
         cache_capacity: obj
@@ -422,7 +437,7 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
         optimistic_timeout,
         client_subnet: parse_client_subnet(obj, "dns")?,
         default_reject_rcode: match obj.get("default_reject_rcode") {
-            Some(v) => Some(rcode_code(v)?),
+            Some(v) => reject_rcode_code(v)?,
             None => None,
         },
         allow_resolver_discovery: get_bool(obj, "allow_resolver_discovery"),
@@ -463,19 +478,32 @@ pub(crate) fn parse_remote_dns(
     let (mut tls_server_name, mut tls_insecure) = (None, false);
     if let Some(tls) = obj.get("tls") {
         let tls = obj_of(tls, "dns server tls")?;
+        // RESIDUAL (stage-1 D5): official tls/https/quic/h3
+        // servers take the full option.OutboundTLSOptions
+        // (alpn, certificate*, ech, utls, reality, ...); only
+        // enabled/server_name/insecure are modeled here, every
+        // other sub-field errors explicitly instead of being
+        // silently dropped. Full TLS sub-field support is a
+        // later batch.
         check_keys(
             tls,
             &["enabled", "server_name", "insecure"],
             "dns server tls",
         )
         .map_err(|e| invalid(format!("{what}: {e}")))?;
-        tls_server_name = get_str(tls, "server_name");
+        tls_server_name = get_str(tls, "server_name").filter(|s| !s.is_empty());
         tls_insecure = get_bool(tls, "insecure");
     }
     collect_unimpl(obj, what, &[])?;
     Ok(RemoteDns {
-        server: get_str(obj, "server").ok_or_else(|| invalid(format!("{what} missing server")))?,
-        server_port: get_u16(obj, "server_port"),
+        // Official transports reject an empty server address at
+        // startup ("invalid server address", dns/transport/*.go).
+        server: get_str(obj, "server")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid(format!("{what} missing server")))?,
+        // server_port 0 is unset: each transport substitutes
+        // its default port (53/853/443, dns/transport/*.go).
+        server_port: get_u16(obj, "server_port").filter(|port| *port != 0),
         detour: get_str(obj, "detour"),
         domain_resolver: opt_resolver(obj)?,
         tls_server_name,
@@ -618,7 +646,9 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
             let mut keys = remote_keys.to_vec();
             keys.extend(["path", "method", "headers"]);
             check_keys(obj, &keys, "https dns server")?;
-            let method = get_str(obj, "method");
+            // Empty method/path are unset: POST and /dns-query
+            // (dns/transport/https.go, quic/http3.go).
+            let method = get_str(obj, "method").filter(|m| !m.is_empty());
             if let Some(m) = &method {
                 if m != "POST" && m != "GET" {
                     return Err(invalid(format!("https dns server method {m} unimplemented")));
@@ -643,7 +673,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
             }
             DnsServerKind::Https {
                 remote: parse_remote_dns(obj, "https dns server")?,
-                path: get_str(obj, "path"),
+                path: get_str(obj, "path").filter(|p| !p.is_empty()),
                 method,
                 headers,
             }
@@ -656,7 +686,9 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
             let mut keys = remote_keys.to_vec();
             keys.extend(["path", "method", "headers"]);
             check_keys(obj, &keys, "h3 dns server")?;
-            let method = get_str(obj, "method");
+            // Empty method/path are unset: POST and /dns-query
+            // (dns/transport/https.go, quic/http3.go).
+            let method = get_str(obj, "method").filter(|m| !m.is_empty());
             if let Some(m) = &method {
                 if m != "POST" && m != "GET" {
                     return Err(invalid(format!("h3 dns server method {m} unimplemented")));
@@ -681,7 +713,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
             }
             DnsServerKind::H3 {
                 remote: parse_remote_dns(obj, "h3 dns server")?,
-                path: get_str(obj, "path"),
+                path: get_str(obj, "path").filter(|p| !p.is_empty()),
                 method,
                 headers,
             }
@@ -816,26 +848,76 @@ pub(crate) fn query_type_code(v: &Value) -> Result<u16, ConfigError> {
     }
 }
 
+/// miekg/dns StringToRcode (RcodeToString reversed, plus the
+/// NOTIMPL alias): the full name surface official accepts in
+/// option/dns_record.go. Names are matched case-insensitively
+/// here (official map lookup is exact-case).
+fn rcode_name_code(name: &str) -> Option<u16> {
+    Some(match name.to_ascii_uppercase().as_str() {
+        "NOERROR" => 0,
+        "FORMERR" => 1,
+        "SERVFAIL" => 2,
+        "NXDOMAIN" => 3,
+        "NOTIMP" | "NOTIMPL" => 4,
+        "REFUSED" => 5,
+        "YXDOMAIN" => 6,
+        "YXRRSET" => 7,
+        "NXRRSET" => 8,
+        "NOTAUTH" => 9,
+        "NOTZONE" => 10,
+        "DSOTYPENI" => 11,
+        "BADSIG" => 16,
+        "BADKEY" => 17,
+        "BADTIME" => 18,
+        "BADMODE" => 19,
+        "BADNAME" => 20,
+        "BADALG" => 21,
+        "BADTRUNC" => 22,
+        "BADCOOKIE" => 23,
+        _ => return None,
+    })
+}
+
+/// option/dns_record.go DNSRCode (predefined action): a name
+/// or an integer. Official parses any int and the wire format
+/// carries 12 bits (header low 4 + EDNS extended 8), so values
+/// outside 0..=0xFFF error here instead of truncating.
 pub(crate) fn rcode_code(v: &Value) -> Result<u16, ConfigError> {
-    if let Some(n) = v.as_u64() {
-        return u16::try_from(n).map_err(|_| invalid("rcode out of range"));
+    if let Some(n) = v.as_i64() {
+        return u16::try_from(n)
+            .ok()
+            .filter(|n| *n <= 0x0fff)
+            .ok_or_else(|| invalid(format!("invalid rcode: {n}")));
     }
-    // dns/rcode.go names.
-    match v.as_str().unwrap_or("").to_ascii_uppercase().as_str() {
-        "NOERROR" => Ok(0),
-        "FORMERR" => Ok(1),
-        "SERVFAIL" => Ok(2),
-        "NXDOMAIN" => Ok(3),
-        "NOTIMP" => Ok(4),
-        "REFUSED" => Ok(5),
-        other => Err(invalid(format!("unknown rcode: {other}"))),
+    let name = v.as_str().unwrap_or("");
+    rcode_name_code(name).ok_or_else(|| invalid(format!("unknown rcode: {name}")))
+}
+
+/// option/dns_record.go DNSRejectRCode (reject action rcode,
+/// dns.default_reject_rcode): -1 and "" mean unset (fall back
+/// to default_reject_rcode, then REFUSED); integers are
+/// bounded to -1..=0xFFF.
+pub(crate) fn reject_rcode_code(v: &Value) -> Result<Option<u16>, ConfigError> {
+    if let Some(n) = v.as_i64() {
+        return match n {
+            -1 => Ok(None),
+            0..=0x0fff => Ok(Some(n as u16)),
+            _ => Err(invalid(format!("invalid rcode: {n}"))),
+        };
     }
+    let name = v.as_str().unwrap_or("");
+    if name.is_empty() {
+        return Ok(None);
+    }
+    rcode_name_code(name)
+        .map(Some)
+        .ok_or_else(|| invalid(format!("unknown rcode: {name}")))
 }
 
 fn parse_dns_action_options(obj: &Map<String, Value>) -> Result<DnsActionOptions, ConfigError> {
     let timeout = get_str(obj, "timeout");
     if let Some(v) = &timeout {
-        if parse_duration(v).is_none() {
+        if parse_signed_duration(v).is_none() {
             return Err(invalid(format!("dns rule action: invalid timeout: {v}")));
         }
     }
@@ -886,12 +968,14 @@ pub(crate) fn parse_dns_action(
     }
     match action.as_deref() {
         None | Some("route") => Ok(DnsAction::Route {
-            server: get_str(obj, "server"),
+            // Empty server is unset: the default server answers
+            // (dns/router.go validateRuleActionServers skips "").
+            server: get_str(obj, "server").filter(|s| !s.is_empty()),
             speculative: get_bool(obj, "speculative"),
             options: parse_dns_action_options(obj)?,
         }),
         Some("evaluate") => Ok(DnsAction::Evaluate {
-            server: get_str(obj, "server"),
+            server: get_str(obj, "server").filter(|s| !s.is_empty()),
             tag: get_str(obj, "tag").filter(|s| !s.is_empty()),
             speculative: get_bool(obj, "speculative"),
             options: parse_dns_action_options(obj)?,
@@ -927,7 +1011,7 @@ pub(crate) fn parse_dns_action(
                 method,
                 no_drop,
                 rcode: match obj.get("rcode") {
-                    Some(v) => Some(rcode_code(v)?),
+                    Some(v) => reject_rcode_code(v)?,
                     None => None,
                 },
             })
@@ -1017,5 +1101,179 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
             })
         }
         other => Err(invalid(format!("unknown dns rule type: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{parse, DnsAction, DnsRule, DnsServerKind};
+
+    fn dns_of(config: &str) -> crate::DnsOptions {
+        parse(config).unwrap().dns
+    }
+
+    #[test]
+    fn empty_final_and_rule_server_are_unset() {
+        // Stage-1 D1: "" final/server mean default, not an
+        // unknown-reference error.
+        let dns = dns_of(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "final":"",
+                "rules":[{"domain":["example.com"],"server":""}]}}"#,
+        );
+        assert_eq!(dns.final_server, None);
+        match &dns.rules[0] {
+            DnsRule::Default { action, .. } => match action {
+                DnsAction::Route { server, .. } => assert_eq!(*server, None),
+                other => panic!("unexpected action {other:?}"),
+            },
+            other => panic!("unexpected rule {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fakeip_default_and_multiple_fakeip_rejected() {
+        // Stage-1 D2 (dns/transport_manager.go Create).
+        let err = parse(
+            r#"{"dns":{"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}]}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("default server cannot be fakeip"), "{err}");
+        let err = parse(
+            r#"{"dns":{"servers":[
+                {"type":"udp","tag":"a","server":"1.1.1.1"},
+                {"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}],
+                "final":"fake"}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("default server cannot be fakeip"), "{err}");
+        let err = parse(
+            r#"{"dns":{"servers":[
+                {"type":"udp","tag":"a","server":"1.1.1.1"},
+                {"type":"fakeip","tag":"f1","inet4_range":"198.18.0.0/15"},
+                {"type":"fakeip","tag":"f2","inet4_range":"198.19.0.0/15"}],
+                "final":"a"}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("multiple fakeip server are not supported"),
+            "{err}"
+        );
+        // One non-default fakeip server is fine.
+        dns_of(
+            r#"{"dns":{"servers":[
+                {"type":"udp","tag":"a","server":"1.1.1.1"},
+                {"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}],
+                "final":"a"}}"#,
+        );
+    }
+
+    #[test]
+    fn server_port_zero_is_unset() {
+        // Stage-1 D3: 0 selects the transport default port.
+        let dns = dns_of(
+            r#"{"dns":{"servers":[
+                {"type":"tls","tag":"a","server":"1.1.1.1","server_port":0},
+                {"type":"udp","tag":"b","server":"1.1.1.1","server_port":5353}]}}"#,
+        );
+        match &dns.servers[0].kind {
+            DnsServerKind::Tls(remote) => assert_eq!(remote.server_port, None),
+            other => panic!("unexpected kind {other:?}"),
+        }
+        match &dns.servers[1].kind {
+            DnsServerKind::Udp(remote) => assert_eq!(remote.server_port, Some(5353)),
+            other => panic!("unexpected kind {other:?}"),
+        }
+    }
+
+    #[test]
+    fn https_empty_method_and_path_are_unset() {
+        // Stage-1 D4: defaults POST /dns-query apply.
+        let dns = dns_of(
+            r#"{"dns":{"servers":[{"type":"https","tag":"a","server":"1.1.1.1",
+                "method":"","path":""}]}}"#,
+        );
+        match &dns.servers[0].kind {
+            DnsServerKind::Https { path, method, .. } => {
+                assert_eq!(*path, None);
+                assert_eq!(*method, None);
+            }
+            other => panic!("unexpected kind {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dns_timeout_validation() {
+        // Stage-1 D10: malformed errors, negative and 0 parse.
+        let err = parse(r#"{"dns":{"timeout":"bogus"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid timeout"), "{err}");
+        assert_eq!(
+            dns_of(r#"{"dns":{"timeout":"-5s"}}"#).timeout.as_deref(),
+            Some("-5s")
+        );
+        assert_eq!(
+            dns_of(r#"{"dns":{"timeout":"0s"}}"#).timeout.as_deref(),
+            Some("0s")
+        );
+        // Action timeouts follow the same duration rules.
+        dns_of(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "rules":[{"domain":["example.com"],"server":"a","timeout":"-1s"}]}}"#,
+        );
+        assert!(parse(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "rules":[{"domain":["example.com"],"server":"a","timeout":"bogus"}]}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn reject_rcode_surface() {
+        // Stage-1 D23 (option/dns_record.go DNSRejectRCode).
+        assert_eq!(
+            dns_of(r#"{"dns":{"default_reject_rcode":""}}"#).default_reject_rcode,
+            None
+        );
+        assert_eq!(
+            dns_of(r#"{"dns":{"default_reject_rcode":-1}}"#).default_reject_rcode,
+            None
+        );
+        assert_eq!(
+            dns_of(r#"{"dns":{"default_reject_rcode":"BADCOOKIE"}}"#).default_reject_rcode,
+            Some(23)
+        );
+        assert_eq!(
+            dns_of(r#"{"dns":{"default_reject_rcode":4095}}"#).default_reject_rcode,
+            Some(4095)
+        );
+        assert!(parse(r#"{"dns":{"default_reject_rcode":4096}}"#).is_err());
+        assert!(parse(r#"{"dns":{"default_reject_rcode":-2}}"#).is_err());
+        assert!(parse(r#"{"dns":{"default_reject_rcode":"NO_SUCH_RCODE"}}"#).is_err());
+        // Full name surface on the reject action and predefined.
+        let dns = dns_of(
+            r#"{"dns":{"rules":[{"domain":["a.example"],"action":"reject","rcode":"YXDOMAIN"}]}}"#,
+        );
+        match &dns.rules[0] {
+            DnsRule::Default { action, .. } => match action {
+                DnsAction::Reject { rcode, .. } => assert_eq!(*rcode, Some(6)),
+                other => panic!("unexpected action {other:?}"),
+            },
+            other => panic!("unexpected rule {other:?}"),
+        }
+        let dns = dns_of(
+            r#"{"dns":{"rules":[{"domain":["a.example"],"action":"predefined","rcode":"NOTZONE"}]}}"#,
+        );
+        match &dns.rules[0] {
+            DnsRule::Default { action, .. } => match action {
+                DnsAction::Predefined { rcode, .. } => assert_eq!(*rcode, Some(10)),
+                other => panic!("unexpected action {other:?}"),
+            },
+            other => panic!("unexpected rule {other:?}"),
+        }
     }
 }

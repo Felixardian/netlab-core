@@ -142,11 +142,13 @@ impl Record {
     }
 }
 
-/// EDNS OPT subset (RFC 6891): udp size, version, flags
-/// (DO bit etc.), options (ECS = 8).
+/// EDNS OPT subset (RFC 6891): udp size, extended rcode
+/// (TTL top byte), version, flags (DO bit etc.), options
+/// (ECS = 8).
 #[derive(Debug, Clone, Default)]
 pub struct Edns {
     pub udp_size: u16,
+    pub extended_rcode: u8,
     pub version: u8,
     pub flags: u16,
     pub options: Vec<(u16, Vec<u8>)>,
@@ -187,8 +189,13 @@ impl Message {
             answers: Vec::new(),
             authority: Vec::new(),
             additional: Vec::new(),
+            // Rcodes above 0xF ride the EDNS extended-rcode
+            // byte when the query carried OPT (miekg/dns pack);
+            // callers downgrade instead when it did not
+            // (dns/router.go dnsRejectResponse).
             edns: self.edns.as_ref().map(|e| Edns {
                 udp_size: e.udp_size.max(512),
+                extended_rcode: (rcode >> 4) as u8,
                 version: 0,
                 flags: e.flags & 0x8000,
                 options: Vec::new(),
@@ -196,7 +203,11 @@ impl Message {
         }
     }
     pub fn rcode(&self) -> u16 {
-        self.flags & 0x000f
+        let extended = self
+            .edns
+            .as_ref()
+            .map_or(0, |e| u16::from(e.extended_rcode) << 4);
+        extended | (self.flags & 0x000f)
     }
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(512);
@@ -232,7 +243,9 @@ impl Message {
             out.push(0); // root name
             out.extend_from_slice(&41u16.to_be_bytes()); // OPT
             out.extend_from_slice(&edns.udp_size.max(512).to_be_bytes());
-            let ttl = ((edns.version as u32) << 16) | edns.flags as u32;
+            let ttl = ((edns.extended_rcode as u32) << 24)
+                | ((edns.version as u32) << 16)
+                | edns.flags as u32;
             out.extend_from_slice(&ttl.to_be_bytes());
             let options_len: usize = edns.options.iter().map(|(_, v)| 4 + v.len()).sum();
             out.extend_from_slice(&(options_len as u16).to_be_bytes());
@@ -328,6 +341,7 @@ impl Message {
                 }
                 edns = Some(Edns {
                     udp_size: rr.class,
+                    extended_rcode: (rr.ttl >> 24) as u8,
                     version: (rr.ttl >> 16) as u8,
                     flags: (rr.ttl & 0xffff) as u16,
                     options,
@@ -817,10 +831,15 @@ impl<'a> QueryCtx<'a> {
             remove_client_subnet: self.remove_client_subnet || options.remove_client_subnet,
             disable_optimistic_cache: self.disable_optimistic_cache
                 || options.disable_optimistic_cache,
+            // dns/router.go applyDNSRouteOptions: an action
+            // timeout overrides only when > 0; 0/negative keep
+            // the inherited (dns) timeout.
             timeout: options
                 .timeout
                 .as_deref()
-                .and_then(parse_duration)
+                .and_then(parse_signed_timeout)
+                .filter(|(negative, magnitude)| !negative && !magnitude.is_zero())
+                .map(|(_, magnitude)| magnitude)
                 .or(self.timeout),
             deadline: self.deadline,
             used_server: self.used_server.clone(),
@@ -845,12 +864,22 @@ impl<'a> QueryCtx<'a> {
 
 impl Engine {
     pub fn dns_timeout(&self) -> Duration {
-        self.options
+        // dns/client.go: timeout 0/unset becomes DNSTimeout
+        // (10s, constant/timeout.go); a negative timeout stays
+        // negative, so context.WithTimeout expires at once —
+        // represented here as ZERO (distinct from the 0->10s
+        // default above).
+        match self
+            .options
             .dns
             .timeout
             .as_deref()
-            .and_then(parse_duration)
-            .unwrap_or(Duration::from_secs(10))
+            .and_then(parse_signed_timeout)
+        {
+            Some((true, _)) => Duration::ZERO,
+            Some((false, magnitude)) if !magnitude.is_zero() => magnitude,
+            _ => Duration::from_secs(10),
+        }
     }
 
     /// Remaining budget of an exchange: the shared deadline
@@ -890,9 +919,9 @@ impl Engine {
                 DnsAction::RouteOptions { options } => Some(options),
                 _ => None,
             };
-            if let Some(timeout) = options
+            if let Some((false, timeout)) = options
                 .and_then(|o| o.timeout.as_deref())
-                .and_then(parse_duration)
+                .and_then(parse_signed_timeout)
             {
                 *base = (*base).max(timeout);
             }
@@ -1013,11 +1042,17 @@ impl Engine {
                     if method == option::RejectMethod::Drop {
                         return Err(msg("dns: query dropped by reject rule"));
                     }
-                    // dns/router.go: default reject replies REFUSED
-                    // (or the configured rcode).
-                    return Ok(query.response_to(
-                        rcode.or(self.options.dns.default_reject_rcode).unwrap_or(5),
-                    ));
+                    // dns/router.go dnsRejectResponse: default
+                    // reject replies REFUSED (or the configured
+                    // rcode); without EDNS in the query an
+                    // extended rcode (> 0xF) downgrades to
+                    // REFUSED, with EDNS it rides the OPT
+                    // extended-rcode byte (response_to).
+                    let mut rcode = rcode.or(self.options.dns.default_reject_rcode).unwrap_or(5);
+                    if query.edns.is_none() && rcode > 0x0f {
+                        rcode = 5;
+                    }
+                    return Ok(query.response_to(rcode));
                 }
                 DnsAction::Predefined {
                     rcode,
@@ -1174,13 +1209,20 @@ impl Engine {
                 // bounded by the optimistic timeout window.
                 let optimistic = self.options.dns.optimistic && !ctx.disable_optimistic_cache;
                 if optimistic {
-                    let window = self
+                    // dns/router.go: optimistic timeout
+                    // 0/unset becomes 3 days; negative disables
+                    // the stale window (client.go checks > 0).
+                    let window = match self
                         .options
                         .dns
                         .optimistic_timeout
                         .as_deref()
-                        .and_then(parse_duration)
-                        .unwrap_or(Duration::from_secs(3 * 24 * 3600));
+                        .and_then(parse_signed_timeout)
+                    {
+                        Some((true, _)) => Duration::ZERO,
+                        Some((false, magnitude)) if !magnitude.is_zero() => magnitude,
+                        _ => Duration::from_secs(3 * 24 * 3600),
+                    };
                     if Instant::now() < expiry + window {
                         let engine = self.clone();
                         let refresh_query = query.clone();
@@ -1471,7 +1513,7 @@ impl Engine {
                             msg(format!(
                                 "detour {detour} -> {}:{}: {e}",
                                 remote.server,
-                                remote.server_port.unwrap_or(53)
+                                remote.server_port.filter(|port| *port != 0).unwrap_or(53)
                             ))
                         })?,
                     None => {
@@ -1499,7 +1541,7 @@ impl Engine {
                 let tls = tokio::time::timeout(
                     self.ctx_remaining(ctx)
                         .saturating_sub(Duration::from_millis(50)),
-                    tls_connect(stream, remote),
+                    tls_connect(stream, remote, &[]),
                 )
                 .await
                 .map_err(|_| msg("dns: tls handshake timeout"))
@@ -1678,7 +1720,10 @@ impl Engine {
         default_port: u16,
         ctx: &QueryCtx<'_>,
     ) -> Result<SocketAddr, CoreError> {
-        let port = remote.server_port.unwrap_or(default_port);
+        let port = remote
+            .server_port
+            .filter(|port| *port != 0)
+            .unwrap_or(default_port);
         if let Ok(ip) = remote.server.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, port));
         }
@@ -1809,7 +1854,10 @@ impl Engine {
         default_port: u16,
         ctx: &QueryCtx<'_>,
     ) -> Result<(crate::BoxStream, Option<DetourGuard>), CoreError> {
-        let port = remote.server_port.unwrap_or(default_port);
+        let port = remote
+            .server_port
+            .filter(|port| *port != 0)
+            .unwrap_or(default_port);
         let target = Target {
             host: remote.server.clone(),
             port,
@@ -1878,9 +1926,10 @@ impl Engine {
         headers: &[(String, String)],
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
-        // dns/transport/https.go: default path /dns-query, method POST.
-        let path = path.unwrap_or("/dns-query");
-        let method = method.unwrap_or("POST");
+        // dns/transport/https.go: empty path/method are unset,
+        // defaulting to /dns-query and POST.
+        let path = path.filter(|p| !p.is_empty()).unwrap_or("/dns-query");
+        let method = method.filter(|m| !m.is_empty()).unwrap_or("POST");
         let host = remote
             .tls_server_name
             .clone()
@@ -1920,7 +1969,7 @@ impl Engine {
         let pool_key = format!(
             "{}:{}:{}:{}:{}:{}",
             remote.server,
-            remote.server_port.unwrap_or(443),
+            remote.server_port.filter(|port| *port != 0).unwrap_or(443),
             remote.detour.as_deref().unwrap_or(""),
             pool_leaf,
             host,
@@ -1952,7 +2001,7 @@ impl Engine {
                     let tls = tokio::time::timeout(
                         self.ctx_remaining(ctx)
                             .saturating_sub(Duration::from_millis(50)),
-                        tls_connect(stream, remote),
+                        tls_connect(stream, remote, &[b"http/1.1"]),
                     )
                     .await
                     .map_err(|_| msg("dns: tls handshake timeout"))
@@ -2167,8 +2216,8 @@ impl Engine {
     ) -> Result<Message, CoreError> {
         let timeout = self.ctx_remaining(ctx);
         let conn = self.quic_connect(remote, 443, "h3", ctx).await?;
-        let path = path.unwrap_or("/dns-query");
-        let method = method.unwrap_or("POST");
+        let path = path.filter(|p| !p.is_empty()).unwrap_or("/dns-query");
+        let method = method.filter(|m| !m.is_empty()).unwrap_or("POST");
         let host = remote
             .tls_server_name
             .clone()
@@ -2828,7 +2877,9 @@ impl Engine {
 fn ecs_option(subnet: &str) -> Option<Vec<u8>> {
     let (addr, prefix) = match subnet.split_once('/') {
         Some((addr, prefix)) => (addr, prefix.parse::<u8>().ok()?),
-        None => (subnet, if subnet.contains(':') { 56 } else { 24 }),
+        // badoption.Prefixable: a bare IP is a host prefix
+        // (/32 or /128), not a /24 or /56 network.
+        None => (subnet, if subnet.contains(':') { 128 } else { 32 }),
     };
     let ip: IpAddr = addr.parse().ok()?;
     let (family, bytes): (u16, Vec<u8>) = match ip {
@@ -2856,6 +2907,16 @@ fn rand_id() -> u16 {
 pub fn parse_duration(s: &str) -> Option<Duration> {
     // Single central parser (option): Go units plus d/w/y.
     option::parse_duration(s)
+}
+
+/// Signed badoption.Duration for DNS timeout fields: official
+/// accepts negative values (Go time.ParseDuration). Returns
+/// (is_negative, magnitude); malformed input was already
+/// rejected at option parse time.
+fn parse_signed_timeout(s: &str) -> Option<(bool, Duration)> {
+    let trimmed = s.trim();
+    let magnitude = option::parse_signed_duration(trimmed)?;
+    Some((trimmed.starts_with('-') && !magnitude.is_zero(), magnitude))
 }
 
 /// UDP exchange; destination is the configured server address
@@ -2908,6 +2969,7 @@ where
 async fn tls_connect(
     stream: crate::BoxStream,
     remote: &RemoteDns,
+    alpn_protocols: &[&[u8]],
 ) -> Result<tokio_rustls::client::TlsStream<crate::BoxStream>, CoreError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = if remote.tls_insecure {
@@ -2926,7 +2988,11 @@ async fn tls_connect(
             .with_root_certificates(roots)
             .with_no_client_auth()
     };
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // dns/transport/tls.go sets no ALPN for DoT (only a
+    // user-configured tls.alpn, not yet modeled — stage-1 D5
+    // residual); DoH passes http/1.1 (https.go defaults to
+    // h2+http/1.1, this client speaks HTTP/1.1 only).
+    config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let server_name = remote
         .tls_server_name
@@ -3795,9 +3861,21 @@ impl Engine {
             rewrite_ttl: effective.and_then(|r| r.rewrite_ttl),
             client_subnet: effective.and_then(|r| r.client_subnet.clone()),
             disable_optimistic_cache: effective.is_some_and(|r| r.disable_optimistic_cache),
+            // DomainResolveOptions timeout: 0 inherits the
+            // dns timeout, negative expires immediately
+            // (dns/client.go exchange timeout handling).
             timeout: effective
                 .and_then(|r| r.timeout.as_deref())
-                .and_then(parse_duration),
+                .and_then(parse_signed_timeout)
+                .and_then(|(negative, magnitude)| {
+                    if negative {
+                        Some(Duration::ZERO)
+                    } else if magnitude.is_zero() {
+                        None
+                    } else {
+                        Some(magnitude)
+                    }
+                }),
             ..QueryCtx::basic(inbound)
         };
         let response = Box::pin(self.dns_exchange_ctx(&query, &ctx))
@@ -4582,5 +4660,54 @@ mod tests {
         assert!(parse_svcb_ech(&[0, 0, 0]).is_none());
         assert!(parse_svcb_ech(&[0, 1, 0, 0, 1, 0, 0]).is_none());
         assert!(parse_svcb_ech(&[0, 1]).is_none());
+    }
+
+    #[test]
+    fn ecs_bare_ip_is_host_prefix() {
+        // Stage-1 D21: bare client_subnet IP encodes /32 or
+        // /128 (badoption.Prefixable), explicit CIDR unchanged.
+        assert_eq!(
+            ecs_option("1.2.3.4").unwrap(),
+            vec![0, 1, 32, 0, 1, 2, 3, 4]
+        );
+        let v6 = ecs_option("2001:db8::1").unwrap();
+        assert_eq!(&v6[..4], &[0, 2, 128, 0]);
+        assert_eq!(v6.len(), 4 + 16);
+        assert_eq!(
+            ecs_option("1.2.3.0/24").unwrap(),
+            vec![0, 1, 24, 0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn extended_rcode_roundtrip_with_edns() {
+        // Stage-1 D23: rcode > 0xF rides the OPT extended
+        // byte when the query carried EDNS.
+        let mut query = Message::query(7, "example.com", TYPE_A);
+        query.edns = Some(Edns {
+            udp_size: 1232,
+            ..Default::default()
+        });
+        let decoded = Message::decode(&query.response_to(23).encode()).unwrap();
+        assert_eq!(decoded.rcode(), 23);
+        // Without EDNS only the low 4 bits exist on the wire;
+        // the reject path downgrades to REFUSED before this.
+        let plain = Message::query(7, "example.com", TYPE_A);
+        let decoded = Message::decode(&plain.response_to(5).encode()).unwrap();
+        assert_eq!(decoded.rcode(), 5);
+        assert!(decoded.edns.is_none());
+    }
+
+    #[test]
+    fn signed_timeout_parsing() {
+        // Stage-1 D10: negative parses as negative, zero is
+        // not negative (0 means the 10s default upstream).
+        assert_eq!(
+            parse_signed_timeout("-5s"),
+            Some((true, Duration::from_secs(5)))
+        );
+        assert_eq!(parse_signed_timeout("0s"), Some((false, Duration::ZERO)));
+        assert_eq!(parse_signed_timeout("-0s"), Some((false, Duration::ZERO)));
+        assert_eq!(parse_signed_timeout("bogus"), None);
     }
 }
