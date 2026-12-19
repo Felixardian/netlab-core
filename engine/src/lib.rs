@@ -326,11 +326,18 @@ impl Engine {
         let loadbalance = Self::build_loadbalance_states(&options);
         // log/log.go New: build logger from log options; a bad
         // output path fails startup (start_services), not silently.
+        let observable = options
+            .experimental
+            .clash_api
+            .as_ref()
+            .is_some_and(|api| api.external_controller.is_some())
+            || options.services.iter().any(|svc| svc.service_type == "api");
         let (logger, logger_error) = match common::Logger::new(
             options.log.disabled,
             options.log.level.as_deref(),
             options.log.output.as_deref(),
             options.log.timestamp,
+            observable,
         ) {
             Ok(logger) => (Arc::new(logger), None),
             Err(e) => (

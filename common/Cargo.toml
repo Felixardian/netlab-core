@@ -12,5 +12,5 @@ path = "src/lib.rs"
 tokio = { workspace = true }
 thiserror = { workspace = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

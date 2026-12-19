@@ -662,6 +662,8 @@ impl Engine {
         if let Some(error) = self.logger_error.lock().unwrap().clone() {
             return Err(msg(error));
         }
+        // log factory Start: open file output, flush pending.
+        self.logger.start().map_err(msg)?;
         let bad = self.unimplemented_services();
         if !bad.is_empty() {
             return Err(msg(format!(
@@ -2612,8 +2614,9 @@ impl Engine {
                 return;
             }
         }
-        // Deviation: replay the ring buffer, then follow.
-        let mut sent = 0usize;
+        // Observable subscription is live-only upstream: entries
+        // from before this subscription are not replayed.
+        let mut sent = self.logger.entries_since(level, 0).len();
         loop {
             let entries = self.logger.entries_since(level, 0);
             if entries.len() < sent {

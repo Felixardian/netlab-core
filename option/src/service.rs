@@ -50,7 +50,7 @@ use crate::{
 use serde_json::{Map, Value};
 
 /// `option/options.go` LogOptions. Level names: `log/level.go`
-/// ParseLevel (empty = trace upstream, `log/log.go` New).
+/// ParseLevel (empty = info upstream, `log/log.go` New).
 #[derive(Debug, Clone, Default)]
 pub struct LogOptions {
     pub disabled: bool,
@@ -66,6 +66,14 @@ pub const LOG_LEVELS: &[&str] = &[
 pub(crate) fn parse_log(v: &Value) -> Result<LogOptions, ConfigError> {
     let obj = obj_of(v, "log")?;
     check_keys(obj, &["disabled", "level", "output", "timestamp"], "log")?;
+    if get_bool(obj, "disabled") {
+        // log/log.go New: disabled returns the NOP factory before
+        // parsing level or opening output.
+        return Ok(LogOptions {
+            disabled: true,
+            ..Default::default()
+        });
+    }
     let level = get_str(obj, "level").filter(|s| !s.is_empty());
     if let Some(level) = &level {
         if !LOG_LEVELS.contains(&level.as_str()) {
@@ -74,7 +82,7 @@ pub(crate) fn parse_log(v: &Value) -> Result<LogOptions, ConfigError> {
         }
     }
     Ok(LogOptions {
-        disabled: get_bool(obj, "disabled"),
+        disabled: false,
         level,
         output: get_str(obj, "output").filter(|s| !s.is_empty()),
         timestamp: get_bool(obj, "timestamp"),
