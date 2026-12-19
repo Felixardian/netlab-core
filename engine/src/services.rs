@@ -610,7 +610,9 @@ impl Engine {
         let options = &self.options;
         let mut bad: Vec<String> = Vec::new();
         for service in &options.services {
-            bad.extend(crate::service_runtime::service_unimplemented(service));
+            bad.extend(crate::service_runtime::service_unimplemented(
+                options, service,
+            ));
         }
         for provider in &options.certificate_providers {
             // Deep fields were validated/defaulted in option

@@ -5,17 +5,29 @@
 //!   gRPC-Web (HTTP/1.1) + native gRPC over h2 (h2c preface
 //!   mux) + dashboard static files + CORS + Bearer secret;
 //!   unary and server-streaming Subscribe* methods plus the
-//!   grpc-websockets bridge (`service/api/web_bridge*.go`).
-//!   Endpoint-status subscribes with a configured endpoint
-//!   (openconnect/openvpn/ikev2) and the bidi/test streams
-//!   (tailscale ssh/taildrop send, usb provide, network
-//!   quality / STUN tests) return gRPC Unimplemented.
-//! - resolved (`service/resolved`): DNS listener (UDP+TCP,
-//!   default 127.0.0.53:53) forwarding into the DNS router.
-//!   The D-Bus `org.freedesktop.resolve1` registration is a
-//!   Linux platform integration and is not ported (logged).
+//!   grpc-websockets bridge (`service/api/web_bridge*.go`),
+//!   endpoint-status subscribes (openconnect/openvpn/ikev2,
+//!   from engine-recorded transitions), STUN and
+//!   network-quality tests, ProvideUSBDevices bidi (h2 and
+//!   websocket; gRPC-Web carries a single message).
+//!   Tailscale/taildrop methods resolve the endpoint with the
+//!   official errors, then return Unimplemented (tsnet not
+//!   ported). Deviations: Status.goroutines is 0,
+//!   GroupItem.urlTestTime omitted, Group.isExpand is
+//!   process-local, SubscribeServiceStatus only reports
+//!   STARTED, tunnelInfo.dns empty (negotiated DNS not
+//!   retained), network-quality is a simplified single-flow
+//!   measurement reporting Low accuracy.
+//! - resolved (`service/resolved`): DNS listener (UDP+TCP)
+//!   forwarding into the DNS router, plus the D-Bus
+//!   `org.freedesktop.resolve1` Manager registration on the
+//!   Linux system bus (minimal wire implementation; Android
+//!   has no system bus and runs DNS-only, logged).
 //! - ssm-api (`service/ssmapi`): user CRUD + traffic stats over
-//!   HTTP, wired to managed shadowsocks inbounds.
+//!   HTTP, wired to managed shadowsocks inbounds, cache file
+//!   in the official format. HTTP services (ssm/realm/derp/
+//!   ccm/ocm) answer both HTTP/1.1 and h2 (h2c preface / TLS
+//!   ALPN) through a bridge to the HTTP/1.1 handlers.
 //! - derp (`service/derp`, tailscale `derp`/`derpserver`):
 //!   frame relay (ServerKey/ClientInfo/ServerInfo/SendPacket/
 //!   RecvPacket/PeerGone/PeerPresent/Ping/Pong/KeepAlive/
@@ -23,30 +35,43 @@
 //!   mesh key), probe/bootstrap-dns/home/robots/generate_204,
 //!   STUN binding responder, mesh dial-out (`mesh_with`:
 //!   WatchConns + packet forwarders, reconnect loop).
-//!   verify_client_endpoint/inbound require tailscale/tailcat
-//!   and fail startup listing them; verify_client_key and
-//!   verify_client_url (admission POST) are enforced.
+//!   verify_client_endpoint/inbound validate with the
+//!   official errors; a real tailscale/tailcat peer fails
+//!   startup explicitly (runtime not ported).
+//!   verify_client_key and verify_client_url (admission
+//!   POST) are enforced.
 //! - hysteria-realm (`protocol/hysteria2/realm_server.go`):
-//!   full HTTP API incl. SSE events and punch connect flow.
-//!   Served over HTTP/1.1 (official uses h2 when TLS is on).
-//! - oom-killer (`service/oomkiller`): memory_limit / available
-//!   pressure monitoring on Linux/Android (/proc), closing
-//!   tracked connections on trigger. Recorder/promote and the
-//!   iOS network-extension policy are not ported.
+//!   full HTTP API incl. SSE events and punch connect flow,
+//!   over HTTP/1.1 and h2.
+//! - oom-killer (`service/oomkiller`): adaptive timer with
+//!   official thresholds/growth-rate trigger/reset
+//!   suppression, memory_limit / available / iOS
+//!   network-extension (host flag) policies, host-driven
+//!   Recorder (oom_draft timeline/events, promote/report).
 //! - usbip-server/client (`service/usbip`, sing-usbip
 //!   `protocol.go`): OP_REQ_DEVLIST/OP_REQ_IMPORT wire
 //!   protocol; default provider enumerates
-//!   /sys/bus/usb/devices on Linux. URB forwarding to real
-//!   devices and client VHCI attach are not ported: import
-//!   returns DeviceError, the client logs matched devices
-//!   without attaching.
+//!   /sys/bus/usb/devices on Linux (real-device URB
+//!   forwarding not ported, import returns DeviceError);
+//!   dynamic provider devices arrive via ProvideUSBDevices
+//!   and import forwards URBs to the provider; the client
+//!   VHCI-attaches matched devices on Linux direct
+//!   connections.
 //! - ccm/ocm (SBR `service/ccm`, `service/ocm`): credential
-//!   loading (incl. OAuth refresh), user Bearer auth, reverse
-//!   proxy with Authorization injection, usage accounting
-//!   (`usages_path`, `service/ccm/service_usage.go` +
+//!   loading at Start (incl. OAuth refresh with persistence),
+//!   user Bearer auth, reverse proxy with Authorization
+//!   injection, usage accounting (`usages_path`,
+//!   `service/ccm/service_usage.go` +
 //!   `service/ocm/service_usage.go` pricing/combination/cost
-//!   file format) and the ocm
-//!   websocket relay (`service/ocm/service_websocket.go`).
+//!   file format) and the ocm websocket relay
+//!   (`service/ocm/service_websocket.go`).
+//!
+//! Service listen detour is accepted and ignored, matching
+//! upstream (services serve their listener directly).
+//! No build-tag gating: every service type registers on
+//! every platform (superset of upstream `with_*` tags);
+//! platform-restricted services fail at start where upstream
+//! would not compile them in.
 
 use crate::Engine;
 use common::{msg, BoxStream, CoreError, LogLevel};
@@ -62,6 +87,59 @@ pub(crate) fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Minimal RFC3339 <-> unix conversion for ocm
+/// last_refresh (Go time.Time JSON).
+pub(crate) fn rfc3339_to_unix(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<i64> { text.get(range)?.parse().ok() };
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    // Days since epoch (Howard Hinnant civil algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let mut unix = days * 86400 + hour * 3600 + minute * 60 + second;
+    let rest = &text[19..];
+    if let Some(offset) = rest.strip_prefix(|c| c == '+' || c == '-') {
+        let sign = if rest.starts_with('+') { 1 } else { -1 };
+        let parts: Vec<&str> = offset.split(':').collect();
+        if parts.len() == 2 {
+            let oh: i64 = parts[0].parse().ok()?;
+            let om: i64 = parts[1].get(..2)?.parse().ok()?;
+            unix -= sign * (oh * 3600 + om * 60);
+        }
+    }
+    Some(unix)
+}
+
+pub(crate) fn unix_to_rfc3339(unix: i64) -> String {
+    let days = unix.div_euclid(86400);
+    let secs = unix.rem_euclid(86400);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
@@ -271,6 +349,40 @@ where
     F: Fn(Arc<Engine>, BoxStream, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    serve_tcp_inner(engine, service, default_alpn, false, handler).await
+}
+
+/// Like `serve_tcp`, but HTTP/2 connections (TLS ALPN h2 or
+/// h2c prior knowledge) are bridged to the HTTP/1.1 handler.
+/// Upstream these services run on Go's http.Server, which
+/// serves h2 automatically when TLS negotiates it
+/// (service/ssmapi, service/derp, service/ccm, service/ocm,
+/// protocol/hysteria2 realm); advertising h2 in ALPN without
+/// speaking it broke h2 clients.
+pub(crate) async fn serve_tcp_http<F, Fut>(
+    engine: &Arc<Engine>,
+    service: &option::Service,
+    default_alpn: &[&str],
+    handler: F,
+) -> Result<SocketAddr, CoreError>
+where
+    F: Fn(Arc<Engine>, BoxStream, SocketAddr) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    serve_tcp_inner(engine, service, default_alpn, true, handler).await
+}
+
+async fn serve_tcp_inner<F, Fut>(
+    engine: &Arc<Engine>,
+    service: &option::Service,
+    default_alpn: &[&str],
+    http_h2: bool,
+    handler: F,
+) -> Result<SocketAddr, CoreError>
+where
+    F: Fn(Arc<Engine>, BoxStream, SocketAddr) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     let listen = service.listen.clone().unwrap_or_default();
     let (host, port) = listen.tcp_bind();
     let listener = common::bind_tcp_listener_str(&format!("{host}:{port}"))
@@ -301,13 +413,339 @@ where
                 let alpn_refs: Vec<&str> = alpn.iter().map(String::as_str).collect();
                 let stream: BoxStream = Box::pin(stream);
                 match proto::inbound::server::accept_tls_optional(stream, &tls, &alpn_refs).await {
-                    Ok(stream) => handler(engine, stream, source).await,
+                    Ok(stream) => {
+                        if http_h2 {
+                            handle_http_mux(engine, stream, handler, source).await;
+                        } else {
+                            handler(engine, stream, source).await;
+                        }
+                    }
                     Err(e) => eprintln!("service tls accept error: {e}"),
                 }
             });
         }
     });
     Ok(addr)
+}
+
+/// Peek the h2 client preface; HTTP/2 goes to the bridge,
+/// HTTP/1.1 to the handler directly.
+async fn handle_http_mux<F, Fut>(
+    engine: Arc<Engine>,
+    mut stream: BoxStream,
+    handler: Arc<F>,
+    source: SocketAddr,
+) where
+    F: Fn(Arc<Engine>, BoxStream, SocketAddr) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let mut prefix = Vec::new();
+    let mut chunk = [0u8; 24];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => prefix.extend_from_slice(&chunk[..n]),
+        }
+        if prefix.len() >= PREFACE.len() || !PREFACE.starts_with(&prefix) {
+            break;
+        }
+    }
+    if prefix.starts_with(PREFACE) {
+        handle_http_h2_bridge(
+            engine,
+            PrefixStream {
+                prefix: std::io::Cursor::new(prefix),
+                inner: stream,
+            },
+            handler,
+            source,
+        )
+        .await;
+    } else {
+        let stream: BoxStream = Box::pin(PrefixStream {
+            prefix: std::io::Cursor::new(prefix),
+            inner: stream,
+        });
+        handler(engine, stream, source).await;
+    }
+}
+
+/// HTTP/2 server bridging each request to the HTTP/1.1
+/// handler over an in-memory duplex: the request is replayed
+/// as HTTP/1.1, the handler's response (content-length,
+/// chunked, or close-delimited streaming such as SSE) is
+/// forwarded as h2 DATA. Connection upgrades (DERP,
+/// websocket) cannot run over h2 upstream either (Go cannot
+/// hijack an h2 stream) and surface as 426.
+async fn handle_http_h2_bridge<F, Fut>(
+    engine: Arc<Engine>,
+    stream: PrefixStream,
+    handler: Arc<F>,
+    source: SocketAddr,
+) where
+    F: Fn(Arc<Engine>, BoxStream, SocketAddr) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Ok(mut connection) = h2::server::handshake(stream).await else {
+        return;
+    };
+    while let Some(request) = connection.accept().await {
+        let Ok((request, respond)) = request else {
+            break;
+        };
+        let engine = engine.clone();
+        let handler = handler.clone();
+        tokio::spawn(async move {
+            handle_http_h2_request(engine, request, respond, handler, source).await;
+        });
+    }
+}
+
+async fn h2_send_data(send: &mut h2::SendStream<bytes::Bytes>, mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        send.reserve_capacity(data.len());
+        let capacity = std::future::poll_fn(|cx| send.poll_capacity(cx)).await;
+        let capacity = match capacity {
+            Some(Ok(capacity)) if capacity > 0 => capacity.min(data.len()),
+            _ => return false,
+        };
+        if send
+            .send_data(bytes::Bytes::copy_from_slice(&data[..capacity]), false)
+            .is_err()
+        {
+            return false;
+        }
+        data = &data[capacity..];
+    }
+    true
+}
+
+async fn handle_http_h2_request<F, Fut>(
+    engine: Arc<Engine>,
+    request: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<bytes::Bytes>,
+    handler: Arc<F>,
+    source: SocketAddr,
+) where
+    F: Fn(Arc<Engine>, BoxStream, SocketAddr) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let method = request.method().to_string();
+    let uri = request.uri().clone();
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".into());
+    let authority = uri.authority().map(|a| a.to_string());
+    let headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_string(), value.to_string()))
+        })
+        .collect();
+    let mut body_stream = request.into_body();
+    let mut body = Vec::new();
+    while let Some(chunk) = body_stream.data().await {
+        let Ok(chunk) = chunk else { return };
+        let _ = body_stream.flow_control().release_capacity(chunk.len());
+        body.extend_from_slice(&chunk);
+        if body.len() > 64 * 1024 * 1024 {
+            let response = http::Response::builder().status(413).body(()).unwrap();
+            if let Ok(mut send) = respond.send_response(response, false) {
+                let _ = send.send_data(bytes::Bytes::from_static(b"request too large\n"), true);
+            }
+            return;
+        }
+    }
+    let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let handler_task = tokio::spawn(handler(engine, Box::pin(server_side), source));
+    let mut head = format!("{method} {path} HTTP/1.1\r\n");
+    if let Some(authority) = &authority {
+        head.push_str(&format!("Host: {authority}\r\n"));
+    }
+    for (name, value) in &headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "content-length" | "connection" | "transfer-encoding" | "te" | "trailer"
+        ) {
+            continue;
+        }
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    if client_side.write_all(head.as_bytes()).await.is_err()
+        || client_side.write_all(&body).await.is_err()
+        || client_side.flush().await.is_err()
+    {
+        handler_task.abort();
+        return;
+    }
+    // Read the handler response head.
+    let mut buffered: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        if let Some(pos) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buffered.len() > 64 * 1024 {
+            handler_task.abort();
+            return;
+        }
+        match client_side.read(&mut chunk).await {
+            Ok(0) | Err(_) => {
+                handler_task.abort();
+                return;
+            }
+            Ok(n) => buffered.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head_text = String::from_utf8_lossy(&buffered[..head_end]).into_owned();
+    let mut lines = head_text.lines();
+    let status: u16 = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(502);
+    if status == 101 {
+        // Upgrade protocols need HTTP/1.1 (see bridge docs).
+        let response = http::Response::builder()
+            .status(426)
+            .header("content-type", "text/plain")
+            .body(())
+            .unwrap();
+        if let Ok(mut send) = respond.send_response(response, false) {
+            let _ = send.send_data(
+                bytes::Bytes::from_static(b"connection upgrade requires HTTP/1.1\n"),
+                true,
+            );
+        }
+        handler_task.abort();
+        return;
+    }
+    let mut builder = http::Response::builder().status(status);
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match name.as_str() {
+            "content-length" => content_length = value.parse().ok(),
+            "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+            "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer" => {}
+            _ => {
+                builder = builder.header(name.as_str(), value);
+            }
+        }
+    }
+    let Ok(mut send) = respond.send_response(builder.body(()).unwrap(), false) else {
+        handler_task.abort();
+        return;
+    };
+    let mut rest = buffered.split_off(head_end);
+    // Forward the body per its framing.
+    if chunked {
+        // Incremental dechunking.
+        let mut pending = rest;
+        'outer: loop {
+            // Read one chunk-size line.
+            let line_end = loop {
+                if let Some(pos) = pending.windows(2).position(|w| w == b"\r\n") {
+                    break pos;
+                }
+                match client_side.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break 'outer,
+                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                }
+            };
+            let size_text = String::from_utf8_lossy(&pending[..line_end]).into_owned();
+            let size = usize::from_str_radix(size_text.trim().split(';').next().unwrap_or(""), 16)
+                .unwrap_or(0);
+            pending.drain(..line_end + 2);
+            if size == 0 {
+                break;
+            }
+            let mut remaining = size;
+            while remaining > 0 {
+                if pending.is_empty() {
+                    match client_side.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break 'outer,
+                        Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                    }
+                    continue;
+                }
+                let take = remaining.min(pending.len());
+                if !h2_send_data(&mut send, &pending[..take]).await {
+                    handler_task.abort();
+                    return;
+                }
+                pending.drain(..take);
+                remaining -= take;
+            }
+            // Consume the trailing CRLF.
+            while pending.len() < 2 {
+                match client_side.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break 'outer,
+                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                }
+            }
+            pending.drain(..2);
+        }
+    } else if let Some(length) = content_length {
+        let mut remaining = length;
+        while remaining > 0 {
+            if rest.is_empty() {
+                match client_side.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => rest.extend_from_slice(&chunk[..n]),
+                }
+                continue;
+            }
+            let take = remaining.min(rest.len());
+            if !h2_send_data(&mut send, &rest[..take]).await {
+                handler_task.abort();
+                return;
+            }
+            rest.drain(..take);
+            remaining -= take;
+        }
+    } else {
+        // Close-delimited (SSE): stream until the handler ends.
+        if !rest.is_empty() && !h2_send_data(&mut send, &rest).await {
+            handler_task.abort();
+            return;
+        }
+        loop {
+            match client_side.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if !h2_send_data(&mut send, &chunk[..n]).await {
+                        handler_task.abort();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let _ = send.send_data(bytes::Bytes::new(), true);
+    handler_task.abort();
 }
 
 // ---- ssm-api (`service/ssmapi`) ----
@@ -532,21 +970,25 @@ fn ssm_user_object(
     with_psk: bool,
 ) -> serde_json::Value {
     let counters = state.counters_for(&user.name).snapshot();
-    // service/ssmapi/user.go UserObject JSON fields.
-    serde_json::json!({
+    // service/ssmapi/api.go UserObject JSON fields
+    // (uPSK is omitempty).
+    let mut object = serde_json::json!({
         "username": user.name,
-        "uPSK": if with_psk { user.password.clone() } else { String::new() },
         "downlinkBytes": counters[1],
         "uplinkBytes": counters[0],
         "downlinkPackets": counters[3],
         "uplinkPackets": counters[2],
         "tcpSessions": counters[4],
         "udpSessions": counters[5],
-    })
+    });
+    if with_psk && !user.password.is_empty() {
+        object["uPSK"] = serde_json::json!(user.password);
+    }
+    object
 }
 
 async fn handle_ssm_api(
-    engine: Arc<Engine>,
+    _engine: Arc<Engine>,
     mut stream: BoxStream,
     routes: Arc<Vec<(String, Arc<SsmState>)>>,
     cache_path: Option<String>,
@@ -679,16 +1121,33 @@ async fn handle_ssm_api(
                         write_http_response(&mut stream, 204, "text/plain", b"", &[]).await;
                     }
                     _ => {
-                        write_http_response(
-                            &mut stream,
-                            404,
-                            "text/plain",
-                            b"404 page not found\n",
-                            &[],
-                        )
-                        .await;
+                        // chi router: known path pattern, wrong
+                        // method is 405; unknown user is 404.
+                        if matches!(request.method.as_str(), "GET" | "PUT" | "DELETE") {
+                            write_http_response(
+                                &mut stream,
+                                404,
+                                "text/plain",
+                                b"404 page not found\n",
+                                &[],
+                            )
+                            .await;
+                        } else {
+                            write_http_response(
+                                &mut stream,
+                                405,
+                                "text/plain",
+                                b"Method Not Allowed\n",
+                                &[],
+                            )
+                            .await;
+                        }
                     }
                 }
+            } else if matches!(rest, "/" | "" | "/users" | "/stats") {
+                // chi router: known path, wrong method.
+                write_http_response(&mut stream, 405, "text/plain", b"Method Not Allowed\n", &[])
+                    .await;
             } else {
                 write_http_response(&mut stream, 404, "text/plain", b"404 page not found\n", &[])
                     .await;
@@ -697,33 +1156,43 @@ async fn handle_ssm_api(
     }
     if save {
         if let Some(path) = &cache_path {
-            ssm_save_cache(&engine, path);
+            ssm_save_cache(&routes, path);
         }
     }
 }
 
-/// service/ssmapi/cache.go Cache JSON shape (endpoints keyed by
-/// inbound tag here; upstream keys by server path — deviation:
-/// our cache is not interchangeable with upstream's).
-fn ssm_save_cache(engine: &Engine, path: &str) {
-    let states = engine.ssm_states.lock().unwrap().clone();
+/// service/ssmapi/cache.go Cache JSON: endpoints keyed by the
+/// servers map key (route prefix), 2-space indent, sorted
+/// maps, zero per-user counters and empty user entries
+/// omitted (encodeCache).
+fn ssm_save_cache(routes: &[(String, Arc<SsmState>)], path: &str) {
     let mut endpoints = serde_json::Map::new();
-    for (tag, state) in &states {
+    let mut sorted_routes: Vec<&(String, Arc<SsmState>)> = routes.iter().collect();
+    sorted_routes.sort_by(|a, b| a.0.cmp(&b.0));
+    for (prefix, state) in sorted_routes {
         let global = state.global.snapshot();
         let mut users = serde_json::Map::new();
         for user in state.current_users() {
-            users.insert(user.name.clone(), serde_json::json!(user.password));
+            if !user.name.is_empty() && !user.password.is_empty() {
+                users.insert(user.name.clone(), serde_json::json!(user.password));
+            }
         }
         let per_user = state.per_user.lock().unwrap();
         let field = |index: usize| {
+            let mut entries: Vec<(&String, u64)> = per_user
+                .iter()
+                .map(|(name, counters)| (name, counters.snapshot()[index]))
+                .filter(|(_, value)| *value > 0)
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
             let mut map = serde_json::Map::new();
-            for (name, counters) in per_user.iter() {
-                map.insert(name.clone(), serde_json::json!(counters.snapshot()[index]));
+            for (name, value) in entries {
+                map.insert(name.clone(), serde_json::json!(value));
             }
             serde_json::Value::Object(map)
         };
         endpoints.insert(
-            tag.clone(),
+            prefix.clone(),
             serde_json::json!({
                 "global_uplink": global[0],
                 "global_downlink": global[1],
@@ -747,23 +1216,38 @@ fn ssm_save_cache(engine: &Engine, path: &str) {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    let _ = std::fs::write(path, serde_json::to_vec(&cache).unwrap_or_default());
+    // saveCache skips the write when unchanged; the periodic
+    // saver relies on that to avoid churn.
+    let encoded = serde_json::to_vec_pretty(&cache).unwrap_or_default();
+    if std::fs::read(path).is_ok_and(|existing| existing == encoded) {
+        return;
+    }
+    let _ = std::fs::write(path, encoded);
 }
 
-fn ssm_load_cache(engine: &Engine, path: &str) {
-    let Ok(raw) = std::fs::read(path) else {
-        return;
+fn ssm_load_cache(engine: &Engine, routes: &[(String, Arc<SsmState>)], path: &str) {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            engine.log(LogLevel::Error, format!("load cache: {e}, saving disabled"));
+            return;
+        }
     };
-    let Ok(cache) = serde_json::from_slice::<serde_json::Value>(&raw) else {
-        engine.log(
-            LogLevel::Warn,
-            "load cache: invalid ssm-api cache, saving disabled",
-        );
+    if raw.is_empty() {
         return;
+    }
+    let cache = match serde_json::from_slice::<serde_json::Value>(&raw) {
+        Ok(cache) => cache,
+        Err(e) => {
+            // loadCache removes a corrupt cache file.
+            let _ = std::fs::remove_file(path);
+            engine.log(LogLevel::Error, format!("load cache: {e}, saving disabled"));
+            return;
+        }
     };
-    let states = engine.ssm_states.lock().unwrap().clone();
-    for (tag, state) in &states {
-        let Some(endpoint) = cache["endpoints"].get(tag) else {
+    for (prefix, state) in routes {
+        let Some(endpoint) = cache["endpoints"].get(prefix) else {
             continue;
         };
         let get = |key: &str| endpoint[key].as_u64().unwrap_or(0);
@@ -784,15 +1268,36 @@ fn ssm_load_cache(engine: &Engine, path: &str) {
                     ..Default::default()
                 })
                 .collect();
-            if !restored.is_empty() {
-                state.set_users(restored);
+            state.set_users(restored);
+        }
+        // Per-user counters restore for every cached user, not
+        // only currently listed ones (typedAtomicInt64Map).
+        let mut names: Vec<String> = state
+            .current_users()
+            .iter()
+            .map(|u| u.name.clone())
+            .collect();
+        for key in [
+            "user_uplink",
+            "user_downlink",
+            "user_uplink_packets",
+            "user_downlink_packets",
+            "user_tcp_sessions",
+            "user_udp_sessions",
+        ] {
+            if let Some(map) = endpoint[key].as_object() {
+                for name in map.keys() {
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
             }
         }
-        for user in state.current_users() {
-            let counters = state.counters_for(&user.name);
+        for name in names {
+            let counters = state.counters_for(&name);
             let get_user = |key: &str| {
                 endpoint[key]
-                    .get(&user.name)
+                    .get(&name)
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0)
             };
@@ -841,22 +1346,22 @@ async fn start_ssm_api(engine: &Arc<Engine>, service: &option::Service) -> Resul
             }
         }
     }
+    let routes = Arc::new(routes);
     if let Some(path) = &service.cache_path {
-        ssm_load_cache(engine, path);
+        ssm_load_cache(engine, &routes, path);
         // service/ssmapi/server.go saves every minute.
-        let engine = engine.clone();
+        let routes = routes.clone();
         let path = path.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             loop {
                 tick.tick().await;
-                ssm_save_cache(&engine, &path);
+                ssm_save_cache(&routes, &path);
             }
         });
     }
-    let routes = Arc::new(routes);
     let cache_path = service.cache_path.clone();
-    serve_tcp(
+    serve_tcp_http(
         engine,
         service,
         &["h2", "http/1.1"],
@@ -875,12 +1380,36 @@ async fn start_ssm_api(engine: &Arc<Engine>, service: &option::Service) -> Resul
 // ---- resolved (`service/resolved`) ----
 
 async fn start_resolved(engine: &Arc<Engine>, service: &option::Service) -> Result<(), CoreError> {
-    // Deviation: the D-Bus org.freedesktop.resolve1 Manager
-    // registration (service/resolved/service.go, Linux only) is
-    // not ported; the DNS listener subset runs cross-platform.
+    // service/resolved/stub.go: non-Linux builds reject the
+    // service at construction. Go's linux build tag includes
+    // Android, so Android keeps the DNS listener (without the
+    // D-Bus registration, which has no system bus there).
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (engine, service);
+        return Err(msg("resolved service is only supported on Linux"));
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        start_resolved_inner(engine, service).await
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn start_resolved_inner(
+    engine: &Arc<Engine>,
+    service: &option::Service,
+) -> Result<(), CoreError> {
+    // service.go Start: register org.freedesktop.resolve1 on
+    // the system bus (failure is a startup error). Android
+    // has no system bus; the DNS listener still runs there
+    // (deviation, logged).
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    start_resolved_dbus(engine, service.tag.clone()).await?;
+    #[cfg(target_os = "android")]
     engine.log(
         LogLevel::Warn,
-        "resolved service: D-Bus resolve1 registration unimplemented, DNS listener only",
+        "resolved service: no system D-Bus on Android, DNS listener only",
     );
     let listen = service.listen.clone().unwrap_or_default();
     let (host, port) = listen.udp_bind();
@@ -955,6 +1484,1345 @@ async fn start_resolved(engine: &Arc<Engine>, service: &option::Service) -> Resu
         }
     })
     .await?;
+    Ok(())
+}
+
+// ---- D-Bus wire protocol (minimal, for resolved) ----
+//
+// Just enough of the D-Bus message bus protocol to register
+// org.freedesktop.resolve1 on the system bus and serve the
+// Manager interface: AUTH EXTERNAL, Hello, RequestName,
+// method calls/replies/errors, introspection. Little-endian
+// sending; both endians accepted on receive.
+
+#[derive(Debug, Clone, PartialEq)]
+enum DbusValue {
+    Byte(u8),
+    Bool(bool),
+    Int16(i16),
+    Uint16(u16),
+    Int32(i32),
+    Uint32(u32),
+    Int64(i64),
+    Uint64(u64),
+    Double(f64),
+    Str(String),
+    ObjectPath(String),
+    Signature(String),
+    Array(Vec<DbusValue>),
+    Struct(Vec<DbusValue>),
+    DictEntry(Box<DbusValue>, Box<DbusValue>),
+    Variant(String, Box<DbusValue>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum DbusType {
+    Byte,
+    Bool,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Int64,
+    Uint64,
+    Double,
+    Str,
+    ObjectPath,
+    Signature,
+    Array(Box<DbusType>),
+    Struct(Vec<DbusType>),
+    DictEntry(Box<DbusType>, Box<DbusType>),
+    Variant,
+}
+
+impl DbusType {
+    fn alignment(&self) -> usize {
+        match self {
+            DbusType::Byte | DbusType::Signature | DbusType::Variant => 1,
+            DbusType::Int16 | DbusType::Uint16 => 2,
+            DbusType::Bool
+            | DbusType::Int32
+            | DbusType::Uint32
+            | DbusType::Str
+            | DbusType::ObjectPath
+            | DbusType::Array(_) => 4,
+            DbusType::Int64
+            | DbusType::Uint64
+            | DbusType::Double
+            | DbusType::Struct(_)
+            | DbusType::DictEntry(_, _) => 8,
+        }
+    }
+}
+
+fn dbus_parse_signature(signature: &str) -> Option<Vec<DbusType>> {
+    let bytes = signature.as_bytes();
+    let mut pos = 0;
+    let mut types = Vec::new();
+    while pos < bytes.len() {
+        types.push(dbus_parse_type(bytes, &mut pos)?);
+    }
+    Some(types)
+}
+
+fn dbus_parse_type(bytes: &[u8], pos: &mut usize) -> Option<DbusType> {
+    let code = *bytes.get(*pos)?;
+    *pos += 1;
+    Some(match code {
+        b'y' => DbusType::Byte,
+        b'b' => DbusType::Bool,
+        b'n' => DbusType::Int16,
+        b'q' => DbusType::Uint16,
+        b'i' => DbusType::Int32,
+        b'u' => DbusType::Uint32,
+        b'x' => DbusType::Int64,
+        b't' => DbusType::Uint64,
+        b'd' => DbusType::Double,
+        b's' => DbusType::Str,
+        b'o' => DbusType::ObjectPath,
+        b'g' => DbusType::Signature,
+        b'v' => DbusType::Variant,
+        b'a' => DbusType::Array(Box::new(dbus_parse_type(bytes, pos)?)),
+        b'(' => {
+            let mut fields = Vec::new();
+            while *bytes.get(*pos)? != b')' {
+                fields.push(dbus_parse_type(bytes, pos)?);
+            }
+            *pos += 1;
+            DbusType::Struct(fields)
+        }
+        b'{' => {
+            let key = dbus_parse_type(bytes, pos)?;
+            let value = dbus_parse_type(bytes, pos)?;
+            if *bytes.get(*pos)? != b'}' {
+                return None;
+            }
+            *pos += 1;
+            DbusType::DictEntry(Box::new(key), Box::new(value))
+        }
+        _ => return None,
+    })
+}
+
+struct DbusWriter {
+    buf: Vec<u8>,
+}
+
+impl DbusWriter {
+    fn align(&mut self, alignment: usize) {
+        while !self.buf.len().is_multiple_of(alignment) {
+            self.buf.push(0);
+        }
+    }
+
+    fn write_value(&mut self, value: &DbusValue, ty: &DbusType) {
+        self.align(ty.alignment());
+        match (value, ty) {
+            (DbusValue::Byte(v), _) => self.buf.push(*v),
+            (DbusValue::Bool(v), _) => self.buf.extend_from_slice(&u32::from(*v).to_le_bytes()),
+            (DbusValue::Int16(v), _) => self.buf.extend_from_slice(&v.to_le_bytes()),
+            (DbusValue::Uint16(v), _) => self.buf.extend_from_slice(&v.to_le_bytes()),
+            (DbusValue::Int32(v), _) => self.buf.extend_from_slice(&v.to_le_bytes()),
+            (DbusValue::Uint32(v), _) => self.buf.extend_from_slice(&v.to_le_bytes()),
+            (DbusValue::Int64(v), _) => self.buf.extend_from_slice(&v.to_le_bytes()),
+            (DbusValue::Uint64(v), _) => self.buf.extend_from_slice(&v.to_le_bytes()),
+            (DbusValue::Double(v), _) => self.buf.extend_from_slice(&v.to_le_bytes()),
+            (DbusValue::Str(v), _) | (DbusValue::ObjectPath(v), _) => {
+                self.buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                self.buf.extend_from_slice(v.as_bytes());
+                self.buf.push(0);
+            }
+            (DbusValue::Signature(v), _) => {
+                self.buf.push(v.len() as u8);
+                self.buf.extend_from_slice(v.as_bytes());
+                self.buf.push(0);
+            }
+            (DbusValue::Array(items), DbusType::Array(elem)) => {
+                // Length excludes alignment padding before the
+                // first element.
+                let length_pos = self.buf.len();
+                self.buf.extend_from_slice(&[0u8; 4]);
+                self.align(elem.alignment());
+                let start = self.buf.len();
+                for item in items {
+                    self.write_value(item, elem);
+                }
+                let length = (self.buf.len() - start) as u32;
+                self.buf[length_pos..length_pos + 4].copy_from_slice(&length.to_le_bytes());
+            }
+            (DbusValue::Struct(fields), DbusType::Struct(types)) => {
+                for (field, field_ty) in fields.iter().zip(types.iter()) {
+                    self.write_value(field, field_ty);
+                }
+            }
+            (DbusValue::DictEntry(key, value), DbusType::DictEntry(key_ty, value_ty)) => {
+                self.write_value(key, key_ty);
+                self.write_value(value, value_ty);
+            }
+            (DbusValue::Variant(signature, inner), DbusType::Variant) => {
+                self.write_value(
+                    &DbusValue::Signature(signature.clone()),
+                    &DbusType::Signature,
+                );
+                if let Some(types) = dbus_parse_signature(signature) {
+                    if let Some(inner_ty) = types.first() {
+                        self.write_value(inner, inner_ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct DbusReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    big_endian: bool,
+}
+
+impl<'a> DbusReader<'a> {
+    fn align(&mut self, alignment: usize) {
+        let rem = self.pos % alignment;
+        if rem != 0 {
+            self.pos += alignment - rem;
+        }
+    }
+
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let slice = self.buf.get(self.pos..self.pos + count)?;
+        self.pos += count;
+        Some(slice)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        let bytes: [u8; 2] = self.take(2)?.try_into().ok()?;
+        Some(if self.big_endian {
+            u16::from_be_bytes(bytes)
+        } else {
+            u16::from_le_bytes(bytes)
+        })
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let bytes: [u8; 4] = self.take(4)?.try_into().ok()?;
+        Some(if self.big_endian {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        })
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        let bytes: [u8; 8] = self.take(8)?.try_into().ok()?;
+        Some(if self.big_endian {
+            u64::from_be_bytes(bytes)
+        } else {
+            u64::from_le_bytes(bytes)
+        })
+    }
+
+    fn read_value(&mut self, ty: &DbusType) -> Option<DbusValue> {
+        self.align(ty.alignment());
+        Some(match ty {
+            DbusType::Byte => DbusValue::Byte(*self.take(1)?.first()?),
+            DbusType::Bool => DbusValue::Bool(self.u32()? != 0),
+            DbusType::Int16 => DbusValue::Int16(self.u16()? as i16),
+            DbusType::Uint16 => DbusValue::Uint16(self.u16()?),
+            DbusType::Int32 => DbusValue::Int32(self.u32()? as i32),
+            DbusType::Uint32 => DbusValue::Uint32(self.u32()?),
+            DbusType::Int64 => DbusValue::Int64(self.u64()? as i64),
+            DbusType::Uint64 => DbusValue::Uint64(self.u64()?),
+            DbusType::Double => DbusValue::Double(f64::from_bits(self.u64()?)),
+            DbusType::Str | DbusType::ObjectPath => {
+                let len = self.u32()? as usize;
+                let bytes = self.take(len)?.to_vec();
+                self.take(1)?; // NUL
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if matches!(ty, DbusType::Str) {
+                    DbusValue::Str(text)
+                } else {
+                    DbusValue::ObjectPath(text)
+                }
+            }
+            DbusType::Signature => {
+                let len = *self.take(1)?.first()? as usize;
+                let bytes = self.take(len)?.to_vec();
+                self.take(1)?;
+                DbusValue::Signature(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            DbusType::Array(elem) => {
+                let len = self.u32()? as usize;
+                self.align(elem.alignment());
+                let end = self.pos + len;
+                let mut items = Vec::new();
+                while self.pos < end {
+                    items.push(self.read_value(elem)?);
+                }
+                self.pos = end;
+                DbusValue::Array(items)
+            }
+            DbusType::Struct(types) => {
+                let mut fields = Vec::new();
+                for field_ty in types {
+                    fields.push(self.read_value(field_ty)?);
+                }
+                DbusValue::Struct(fields)
+            }
+            DbusType::DictEntry(key_ty, value_ty) => {
+                let key = self.read_value(key_ty)?;
+                let value = self.read_value(value_ty)?;
+                DbusValue::DictEntry(Box::new(key), Box::new(value))
+            }
+            DbusType::Variant => {
+                let signature = match self.read_value(&DbusType::Signature)? {
+                    DbusValue::Signature(s) => s,
+                    _ => return None,
+                };
+                let types = dbus_parse_signature(&signature)?;
+                let inner = self.read_value(types.first()?)?;
+                DbusValue::Variant(signature, Box::new(inner))
+            }
+        })
+    }
+}
+
+struct DbusMessage {
+    message_type: u8,
+    serial: u32,
+    path: String,
+    interface: String,
+    member: String,
+    error_name: String,
+    reply_serial: u32,
+    destination: String,
+    sender: String,
+    signature: String,
+    body: Vec<DbusValue>,
+}
+
+fn dbus_encode_message(
+    message_type: u8,
+    serial: u32,
+    fields: &[(u8, &str, DbusValue)],
+    signature: &str,
+    body: &[DbusValue],
+) -> Vec<u8> {
+    let mut header_fields = Vec::new();
+    for (code, field_signature, value) in fields {
+        header_fields.push(DbusValue::Struct(vec![
+            DbusValue::Byte(*code),
+            DbusValue::Variant(field_signature.to_string(), Box::new(value.clone())),
+        ]));
+    }
+    if !signature.is_empty() {
+        header_fields.push(DbusValue::Struct(vec![
+            DbusValue::Byte(8),
+            DbusValue::Variant(
+                "g".into(),
+                Box::new(DbusValue::Signature(signature.to_string())),
+            ),
+        ]));
+    }
+    let mut writer = DbusWriter { buf: Vec::new() };
+    writer.buf.push(b'l');
+    writer.buf.push(message_type);
+    writer.buf.push(0); // flags
+    writer.buf.push(1); // protocol version
+    writer.buf.extend_from_slice(&[0u8; 4]); // body length
+    writer.buf.extend_from_slice(&serial.to_le_bytes());
+    let header_array_ty = DbusType::Array(Box::new(DbusType::Struct(vec![
+        DbusType::Byte,
+        DbusType::Variant,
+    ])));
+    writer.write_value(&DbusValue::Array(header_fields), &header_array_ty);
+    writer.align(8);
+    let body_start = writer.buf.len();
+    if let Some(types) = dbus_parse_signature(signature) {
+        for (value, ty) in body.iter().zip(types.iter()) {
+            writer.write_value(value, ty);
+        }
+    }
+    let body_length = (writer.buf.len() - body_start) as u32;
+    writer.buf[4..8].copy_from_slice(&body_length.to_le_bytes());
+    writer.buf
+}
+
+/// Decode one message from the front of `buf`; returns
+/// (message, consumed) or None when more data is needed.
+fn dbus_decode_message(buf: &[u8]) -> Option<Result<(DbusMessage, usize), String>> {
+    if buf.len() < 16 {
+        return None;
+    }
+    let big_endian = match buf[0] {
+        b'l' => false,
+        b'B' => true,
+        _ => return Some(Err("invalid endian flag".into())),
+    };
+    let read_u32 = |offset: usize| -> u32 {
+        let bytes: [u8; 4] = buf[offset..offset + 4].try_into().unwrap();
+        if big_endian {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        }
+    };
+    let body_length = read_u32(4) as usize;
+    let serial = read_u32(8);
+    let header_length = read_u32(12) as usize;
+    let header_end = 16 + header_length;
+    let body_start = header_end.div_ceil(8) * 8;
+    let total = body_start + body_length;
+    if buf.len() < total {
+        return None;
+    }
+    let mut reader = DbusReader {
+        buf,
+        pos: 12,
+        big_endian,
+    };
+    let header_array_ty = DbusType::Array(Box::new(DbusType::Struct(vec![
+        DbusType::Byte,
+        DbusType::Variant,
+    ])));
+    let fields = match reader.read_value(&header_array_ty) {
+        Some(DbusValue::Array(fields)) => fields,
+        _ => return Some(Err("invalid header fields".into())),
+    };
+    let mut message = DbusMessage {
+        message_type: buf[1],
+        serial,
+        path: String::new(),
+        interface: String::new(),
+        member: String::new(),
+        error_name: String::new(),
+        reply_serial: 0,
+        destination: String::new(),
+        sender: String::new(),
+        signature: String::new(),
+        body: Vec::new(),
+    };
+    for field in fields {
+        let DbusValue::Struct(parts) = field else {
+            continue;
+        };
+        let (Some(DbusValue::Byte(code)), Some(DbusValue::Variant(_, value))) =
+            (parts.first(), parts.get(1))
+        else {
+            continue;
+        };
+        let text = match &**value {
+            DbusValue::Str(s) | DbusValue::ObjectPath(s) | DbusValue::Signature(s) => s.clone(),
+            _ => String::new(),
+        };
+        match code {
+            1 => message.path = text,
+            2 => message.interface = text,
+            3 => message.member = text,
+            4 => message.error_name = text,
+            5 => {
+                if let DbusValue::Uint32(v) = **value {
+                    message.reply_serial = v;
+                }
+            }
+            6 => message.destination = text,
+            7 => message.sender = text,
+            8 => message.signature = text,
+            _ => {}
+        }
+    }
+    if !message.signature.is_empty() && body_length > 0 {
+        let types = match dbus_parse_signature(&message.signature) {
+            Some(types) => types,
+            None => return Some(Err("invalid signature".into())),
+        };
+        // Body offsets are relative to the message start for
+        // alignment; the reader position must start at
+        // body_start in the full buffer.
+        let mut body_reader = DbusReader {
+            buf,
+            pos: body_start,
+            big_endian,
+        };
+        for ty in &types {
+            match body_reader.read_value(ty) {
+                Some(value) => message.body.push(value),
+                None => return Some(Err("invalid body".into())),
+            }
+        }
+    }
+    Some(Ok((message, total)))
+}
+
+// resolve1 Manager over the system bus
+// (`service/resolved/service.go` Start +
+// `service/resolved/resolve1.go`).
+
+#[derive(Default, Clone)]
+struct ResolvedLink {
+    dns: Vec<(i32, Vec<u8>)>,
+    dns_ex: Vec<(i32, Vec<u8>, u16, String)>,
+    domains: Vec<(String, bool)>,
+    default_route: bool,
+    dns_over_tls: bool,
+}
+
+#[derive(Default)]
+struct ResolvedLinks {
+    links: Mutex<HashMap<i32, ResolvedLink>>,
+    default_route_sequence: Mutex<Vec<i32>>,
+}
+
+const RESOLVE1_INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.freedesktop.resolve1.Manager">
+    <method name="ResolveHostname">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+      <arg name="family" type="i" direction="in"/>
+      <arg name="flags" type="t" direction="in"/>
+      <arg name="addresses" type="a(iay)" direction="out"/>
+      <arg name="canonical" type="s" direction="out"/>
+      <arg name="flags" type="t" direction="out"/>
+    </method>
+    <method name="ResolveAddress">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="family" type="i" direction="in"/>
+      <arg name="address" type="ay" direction="in"/>
+      <arg name="flags" type="t" direction="in"/>
+      <arg name="names" type="a(is)" direction="out"/>
+      <arg name="flags" type="t" direction="out"/>
+    </method>
+    <method name="ResolveRecord">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+      <arg name="class" type="q" direction="in"/>
+      <arg name="type" type="q" direction="in"/>
+      <arg name="flags" type="t" direction="in"/>
+      <arg name="records" type="a(iqqay)" direction="out"/>
+      <arg name="flags" type="t" direction="out"/>
+    </method>
+    <method name="ResolveService">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+      <arg name="type" type="s" direction="in"/>
+      <arg name="domain" type="s" direction="in"/>
+      <arg name="family" type="i" direction="in"/>
+      <arg name="flags" type="t" direction="in"/>
+      <arg name="srv" type="a(qqqsa(iay)s)" direction="out"/>
+      <arg name="txt" type="aay" direction="out"/>
+      <arg name="canonical_name" type="s" direction="out"/>
+      <arg name="canonical_type" type="s" direction="out"/>
+      <arg name="canonical_domain" type="s" direction="out"/>
+      <arg name="flags" type="t" direction="out"/>
+    </method>
+    <method name="SetLinkDNS">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="addresses" type="a(iay)" direction="in"/>
+    </method>
+    <method name="SetLinkDNSEx">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="addresses" type="a(iayqs)" direction="in"/>
+    </method>
+    <method name="SetLinkDomains">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="domains" type="a(sb)" direction="in"/>
+    </method>
+    <method name="SetLinkDefaultRoute">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="enable" type="b" direction="in"/>
+    </method>
+    <method name="SetLinkLLMNR">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="mode" type="s" direction="in"/>
+    </method>
+    <method name="SetLinkMulticastDNS">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="mode" type="s" direction="in"/>
+    </method>
+    <method name="SetLinkDNSOverTLS">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="mode" type="s" direction="in"/>
+    </method>
+    <method name="SetLinkDNSSEC">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="mode" type="s" direction="in"/>
+    </method>
+    <method name="SetLinkDNSSECNegativeTrustAnchors">
+      <arg name="ifindex" type="i" direction="in"/>
+      <arg name="names" type="as" direction="in"/>
+    </method>
+    <method name="RevertLink">
+      <arg name="ifindex" type="i" direction="in"/>
+    </method>
+    <method name="RegisterService">
+      <arg name="identifier" type="s" direction="in"/>
+      <arg name="name_template" type="s" direction="in"/>
+      <arg name="type" type="s" direction="in"/>
+      <arg name="port" type="q" direction="in"/>
+      <arg name="priority" type="q" direction="in"/>
+      <arg name="weight" type="q" direction="in"/>
+      <arg name="txt" type="aay" direction="in"/>
+      <arg name="object_path" type="o" direction="out"/>
+    </method>
+    <method name="UnregisterService">
+      <arg name="object_path" type="o" direction="in"/>
+    </method>
+    <method name="ResetStatistics"/>
+    <method name="FlushCaches"/>
+    <method name="ResetServerFeatures"/>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg name="xml" type="s" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Peer">
+    <method name="Ping"/>
+    <method name="GetMachineId">
+      <arg name="machine_uuid" type="s" direction="out"/>
+    </method>
+  </interface>
+</node>
+"#;
+
+fn dbus_arg_i32(body: &[DbusValue], index: usize) -> i32 {
+    match body.get(index) {
+        Some(DbusValue::Int32(v)) => *v,
+        _ => 0,
+    }
+}
+
+fn dbus_arg_string(body: &[DbusValue], index: usize) -> String {
+    match body.get(index) {
+        Some(DbusValue::Str(s)) | Some(DbusValue::ObjectPath(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+fn dbus_arg_bytes(body: &[DbusValue], index: usize) -> Vec<u8> {
+    match body.get(index) {
+        Some(DbusValue::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                DbusValue::Byte(b) => Some(*b),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn dbus_bytes_value(bytes: &[u8]) -> DbusValue {
+    DbusValue::Array(bytes.iter().map(|b| DbusValue::Byte(*b)).collect())
+}
+
+fn dns_rcode_name(rcode: u16) -> &'static str {
+    match rcode {
+        0 => "Success",
+        1 => "FormatError",
+        2 => "ServerFailure",
+        3 => "NameError",
+        4 => "NotImplemented",
+        5 => "Refused",
+        6 => "YXDomain",
+        7 => "YXRRSet",
+        8 => "NXRRSet",
+        9 => "NotAuth",
+        10 => "NotZone",
+        _ => "ServerFailure",
+    }
+}
+
+fn dns_pack_record(record: &crate::dns::Record) -> Vec<u8> {
+    let mut out = Vec::new();
+    for label in record.name.trim_end_matches('.').split('.') {
+        if label.is_empty() {
+            continue;
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&record.rtype.to_be_bytes());
+    out.extend_from_slice(&record.class.to_be_bytes());
+    out.extend_from_slice(&record.ttl.to_be_bytes());
+    out.extend_from_slice(&(record.rdata.len() as u16).to_be_bytes());
+    out.extend_from_slice(&record.rdata);
+    out
+}
+
+fn dns_decode_name_rdata(rdata: &[u8], offset: usize) -> String {
+    let mut labels = Vec::new();
+    let mut pos = offset;
+    while pos < rdata.len() {
+        let len = rdata[pos] as usize;
+        if len == 0 {
+            break;
+        }
+        if len & 0xC0 != 0 || pos + 1 + len > rdata.len() {
+            break;
+        }
+        labels.push(String::from_utf8_lossy(&rdata[pos + 1..pos + 1 + len]).into_owned());
+        pos += 1 + len;
+    }
+    if labels.is_empty() {
+        String::new()
+    } else {
+        format!("{}.", labels.join("."))
+    }
+}
+
+type DbusReply = Result<(String, Vec<DbusValue>), (String, String)>;
+
+fn dbus_failed(message: impl Into<String>) -> (String, String) {
+    ("org.freedesktop.DBus.Error.Failed".into(), message.into())
+}
+
+async fn resolve1_dispatch(
+    engine: &Arc<Engine>,
+    tag: &str,
+    links: &ResolvedLinks,
+    message: &DbusMessage,
+) -> DbusReply {
+    if message.interface == "org.freedesktop.DBus.Introspectable" && message.member == "Introspect"
+    {
+        return Ok((
+            "s".into(),
+            vec![DbusValue::Str(RESOLVE1_INTROSPECTION.into())],
+        ));
+    }
+    if message.interface == "org.freedesktop.DBus.Peer" {
+        return match message.member.as_str() {
+            "Ping" => Ok((String::new(), Vec::new())),
+            "GetMachineId" => Ok((
+                "s".into(),
+                vec![DbusValue::Str(
+                    std::fs::read_to_string("/etc/machine-id")
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                )],
+            )),
+            _ => Err((
+                "org.freedesktop.DBus.Error.UnknownMethod".into(),
+                format!("unknown method {}", message.member),
+            )),
+        };
+    }
+    if message.interface != "org.freedesktop.resolve1.Manager" {
+        return Err((
+            "org.freedesktop.DBus.Error.UnknownInterface".into(),
+            format!("unknown interface {}", message.interface),
+        ));
+    }
+    let body = &message.body;
+    match message.member.as_str() {
+        "ResolveHostname" => {
+            let if_index = dbus_arg_i32(body, 0);
+            let hostname = dbus_arg_string(body, 1);
+            let family = dbus_arg_i32(body, 2);
+            let strategy = match family {
+                2 => Some("ipv4_only"),
+                10 => Some("ipv6_only"),
+                _ => None,
+            };
+            let addresses = engine
+                .resolve_domain(&hostname, None, strategy, tag, true)
+                .await
+                .map_err(|e| dbus_failed(e.to_string()))?;
+            let items = addresses
+                .iter()
+                .map(|ip| {
+                    let (family, bytes) = match ip {
+                        std::net::IpAddr::V4(v4) => (2, v4.octets().to_vec()),
+                        std::net::IpAddr::V6(v6) => (10, v6.octets().to_vec()),
+                    };
+                    DbusValue::Struct(vec![
+                        DbusValue::Int32(if_index),
+                        DbusValue::Int32(family),
+                        dbus_bytes_value(&bytes),
+                    ])
+                })
+                .collect();
+            let canonical = format!("{}.", hostname.trim_end_matches('.'));
+            Ok((
+                "a(iay)st".into(),
+                vec![
+                    DbusValue::Array(items),
+                    DbusValue::Str(canonical),
+                    DbusValue::Uint64(0),
+                ],
+            ))
+        }
+        "ResolveAddress" => {
+            let if_index = dbus_arg_i32(body, 0);
+            let address = dbus_arg_bytes(body, 2);
+            let ip = match address.len() {
+                4 => std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    address[0], address[1], address[2], address[3],
+                )),
+                16 => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&address);
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
+                }
+                _ => return Err(dbus_failed("invalid address")),
+            };
+            let reverse = match ip {
+                std::net::IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    format!("{}.{}.{}.{}.in-addr.arpa", o[3], o[2], o[1], o[0])
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let mut name = String::new();
+                    for byte in v6.octets().iter().rev() {
+                        name.push_str(&format!("{:x}.{:x}.", byte & 0x0f, byte >> 4));
+                    }
+                    format!("{name}ip6.arpa")
+                }
+            };
+            let query = crate::dns::Message::query(0, &reverse, 12);
+            let response = engine
+                .dns_exchange(&query, tag)
+                .await
+                .map_err(|e| dbus_failed(e.to_string()))?;
+            let rcode = response.flags & 0x000f;
+            if rcode != 0 {
+                return Err((
+                    format!(
+                        "org.freedesktop.resolve1.DnsError.{}",
+                        dns_rcode_name(rcode)
+                    ),
+                    dns_rcode_name(rcode).into(),
+                ));
+            }
+            let names = response
+                .answers
+                .iter()
+                .filter(|record| record.rtype == 12)
+                .map(|record| {
+                    DbusValue::Struct(vec![
+                        DbusValue::Int32(if_index),
+                        DbusValue::Str(dns_decode_name_rdata(&record.rdata, 0)),
+                    ])
+                })
+                .collect();
+            Ok((
+                "a(is)t".into(),
+                vec![DbusValue::Array(names), DbusValue::Uint64(0)],
+            ))
+        }
+        "ResolveRecord" => {
+            let if_index = dbus_arg_i32(body, 0);
+            let hostname = dbus_arg_string(body, 1);
+            let q_class = match body.get(2) {
+                Some(DbusValue::Uint16(v)) => *v,
+                _ => 1,
+            };
+            let q_type = match body.get(3) {
+                Some(DbusValue::Uint16(v)) => *v,
+                _ => 0,
+            };
+            let mut query = crate::dns::Message::query(0, &hostname, q_type);
+            if let Some(question) = query.questions.first_mut() {
+                question.qclass = q_class;
+            }
+            let response = engine
+                .dns_exchange(&query, tag)
+                .await
+                .map_err(|e| dbus_failed(e.to_string()))?;
+            let rcode = response.flags & 0x000f;
+            if rcode != 0 {
+                return Err((
+                    format!(
+                        "org.freedesktop.resolve1.DnsError.{}",
+                        dns_rcode_name(rcode)
+                    ),
+                    dns_rcode_name(rcode).into(),
+                ));
+            }
+            let records = response
+                .answers
+                .iter()
+                .map(|record| {
+                    DbusValue::Struct(vec![
+                        DbusValue::Int32(if_index),
+                        DbusValue::Uint16(record.rtype),
+                        DbusValue::Uint16(record.class),
+                        dbus_bytes_value(&dns_pack_record(record)),
+                    ])
+                })
+                .collect();
+            Ok((
+                "a(iqqay)t".into(),
+                vec![DbusValue::Array(records), DbusValue::Uint64(0)],
+            ))
+        }
+        "ResolveService" => {
+            let if_index = dbus_arg_i32(body, 0);
+            let hostname = dbus_arg_string(body, 1);
+            let service_type = dbus_arg_string(body, 2);
+            let domain = dbus_arg_string(body, 3);
+            let family = dbus_arg_i32(body, 4);
+            let mut service_name = hostname.clone();
+            if !hostname.is_empty() && !service_name.ends_with('.') {
+                service_name.push('.');
+            }
+            service_name.push_str(&service_type);
+            if !service_name.ends_with('.') {
+                service_name.push('.');
+            }
+            service_name.push_str(&domain);
+            if !service_name.ends_with('.') {
+                service_name.push('.');
+            }
+            let srv_query = crate::dns::Message::query(0, &service_name, 33);
+            let srv_response = engine
+                .dns_exchange(&srv_query, tag)
+                .await
+                .map_err(|e| dbus_failed(e.to_string()))?;
+            let rcode = srv_response.flags & 0x000f;
+            if rcode != 0 {
+                return Err((
+                    format!(
+                        "org.freedesktop.resolve1.DnsError.{}",
+                        dns_rcode_name(rcode)
+                    ),
+                    dns_rcode_name(rcode).into(),
+                ));
+            }
+            let txt_query = crate::dns::Message::query(0, &service_name, 16);
+            let txt_response = engine
+                .dns_exchange(&txt_query, tag)
+                .await
+                .map_err(|e| dbus_failed(e.to_string()))?;
+            let strategy = match family {
+                2 => Some("ipv4_only"),
+                10 => Some("ipv6_only"),
+                _ => None,
+            };
+            let mut srv_data = Vec::new();
+            for record in srv_response.answers.iter().filter(|r| r.rtype == 33) {
+                if record.rdata.len() < 7 {
+                    continue;
+                }
+                let priority = u16::from_be_bytes([record.rdata[0], record.rdata[1]]);
+                let weight = u16::from_be_bytes([record.rdata[2], record.rdata[3]]);
+                let port = u16::from_be_bytes([record.rdata[4], record.rdata[5]]);
+                let target = dns_decode_name_rdata(&record.rdata, 6);
+                let addresses = engine
+                    .resolve_domain(target.trim_end_matches('.'), None, strategy, tag, true)
+                    .await
+                    .unwrap_or_default();
+                let address_items = addresses
+                    .iter()
+                    .map(|ip| {
+                        let (family, bytes) = match ip {
+                            std::net::IpAddr::V4(v4) => (2, v4.octets().to_vec()),
+                            std::net::IpAddr::V6(v6) => (10, v6.octets().to_vec()),
+                        };
+                        DbusValue::Struct(vec![
+                            DbusValue::Int32(if_index),
+                            DbusValue::Int32(family),
+                            dbus_bytes_value(&bytes),
+                        ])
+                    })
+                    .collect();
+                let cname = srv_response
+                    .answers
+                    .iter()
+                    .find(|r| {
+                        r.rtype == 5 && r.name.trim_end_matches('.') == target.trim_end_matches('.')
+                    })
+                    .map(|r| dns_decode_name_rdata(&r.rdata, 0))
+                    .unwrap_or_default();
+                srv_data.push(DbusValue::Struct(vec![
+                    DbusValue::Uint16(priority),
+                    DbusValue::Uint16(weight),
+                    DbusValue::Uint16(port),
+                    DbusValue::Str(target),
+                    DbusValue::Array(address_items),
+                    DbusValue::Str(cname),
+                ]));
+            }
+            let txt_data = txt_response
+                .answers
+                .iter()
+                .filter(|r| r.rtype == 16)
+                .map(|record| dbus_bytes_value(&dns_pack_record(record)))
+                .collect();
+            Ok((
+                "a(qqqsa(iay)s)aayssst".into(),
+                vec![
+                    DbusValue::Array(srv_data),
+                    DbusValue::Array(txt_data),
+                    DbusValue::Str(format!("{}.", hostname.trim_end_matches('.'))),
+                    DbusValue::Str(format!("{}.", service_type.trim_end_matches('.'))),
+                    DbusValue::Str(format!("{}.", domain.trim_end_matches('.'))),
+                    DbusValue::Uint64(0),
+                ],
+            ))
+        }
+        "SetLinkDNS" => {
+            let if_index = dbus_arg_i32(body, 0);
+            let mut addresses = Vec::new();
+            if let Some(DbusValue::Array(items)) = body.get(1) {
+                for item in items {
+                    if let DbusValue::Struct(parts) = item {
+                        addresses.push((dbus_arg_i32(parts, 0), dbus_arg_bytes(parts, 1)));
+                    }
+                }
+            }
+            links.links.lock().unwrap().entry(if_index).or_default().dns = addresses;
+            Ok((String::new(), Vec::new()))
+        }
+        "SetLinkDNSEx" => {
+            let if_index = dbus_arg_i32(body, 0);
+            let mut addresses = Vec::new();
+            if let Some(DbusValue::Array(items)) = body.get(1) {
+                for item in items {
+                    if let DbusValue::Struct(parts) = item {
+                        addresses.push((
+                            dbus_arg_i32(parts, 0),
+                            dbus_arg_bytes(parts, 1),
+                            match parts.get(2) {
+                                Some(DbusValue::Uint16(v)) => *v,
+                                _ => 0,
+                            },
+                            dbus_arg_string(parts, 3),
+                        ));
+                    }
+                }
+            }
+            links
+                .links
+                .lock()
+                .unwrap()
+                .entry(if_index)
+                .or_default()
+                .dns_ex = addresses;
+            Ok((String::new(), Vec::new()))
+        }
+        "SetLinkDomains" => {
+            let if_index = dbus_arg_i32(body, 0);
+            let mut domains = Vec::new();
+            if let Some(DbusValue::Array(items)) = body.get(1) {
+                for item in items {
+                    if let DbusValue::Struct(parts) = item {
+                        domains.push((
+                            dbus_arg_string(parts, 0),
+                            matches!(parts.get(1), Some(DbusValue::Bool(true))),
+                        ));
+                    }
+                }
+            }
+            links
+                .links
+                .lock()
+                .unwrap()
+                .entry(if_index)
+                .or_default()
+                .domains = domains;
+            Ok((String::new(), Vec::new()))
+        }
+        "SetLinkDefaultRoute" => {
+            let if_index = dbus_arg_i32(body, 0);
+            let enabled = matches!(body.get(1), Some(DbusValue::Bool(true)));
+            links
+                .links
+                .lock()
+                .unwrap()
+                .entry(if_index)
+                .or_default()
+                .default_route = enabled;
+            let mut sequence = links.default_route_sequence.lock().unwrap();
+            sequence.retain(|it| *it != if_index);
+            if enabled {
+                sequence.push(if_index);
+            }
+            Ok((String::new(), Vec::new()))
+        }
+        "SetLinkLLMNR"
+        | "SetLinkMulticastDNS"
+        | "SetLinkDNSSEC"
+        | "SetLinkDNSSECNegativeTrustAnchors"
+        | "ResetStatistics"
+        | "ResetServerFeatures" => Ok((String::new(), Vec::new())),
+        "SetLinkDNSOverTLS" => {
+            let if_index = dbus_arg_i32(body, 0);
+            let mode = dbus_arg_string(body, 1);
+            links
+                .links
+                .lock()
+                .unwrap()
+                .entry(if_index)
+                .or_default()
+                .dns_over_tls = mode == "yes";
+            Ok((String::new(), Vec::new()))
+        }
+        "RevertLink" => {
+            let if_index = dbus_arg_i32(body, 0);
+            links.links.lock().unwrap().remove(&if_index);
+            links
+                .default_route_sequence
+                .lock()
+                .unwrap()
+                .retain(|it| *it != if_index);
+            Ok((String::new(), Vec::new()))
+        }
+        "RegisterService" | "UnregisterService" => {
+            // Official: not implemented.
+            Err(dbus_failed("not implemented"))
+        }
+        "FlushCaches" => {
+            engine.dns_state.clear_cache();
+            Ok((String::new(), Vec::new()))
+        }
+        _ => Err((
+            "org.freedesktop.DBus.Error.UnknownMethod".into(),
+            format!("unknown method {}", message.member),
+        )),
+    }
+}
+
+/// Connect to the system bus, Hello + RequestName
+/// org.freedesktop.resolve1 (service.go Start initialize
+/// stage). Failure is a startup error, like upstream.
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+async fn start_resolved_dbus(engine: &Arc<Engine>, tag: String) -> Result<(), CoreError> {
+    let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS")
+        .unwrap_or_else(|_| "unix:path=/var/run/dbus/system_bus_socket".into());
+    let path = address
+        .split(';')
+        .find_map(|part| part.strip_prefix("unix:path="))
+        .ok_or_else(|| msg(format!("unsupported system bus address: {address}")))?
+        .to_string();
+    let mut stream = tokio::net::UnixStream::connect(&path)
+        .await
+        .map_err(|e| msg(format!("connect system bus: {e}")))?;
+    // AUTH EXTERNAL with the effective uid, hex-encoded.
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let uid_hex: String = uid
+        .to_string()
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    stream
+        .write_all(format!("\0AUTH EXTERNAL {uid_hex}\r\n").as_bytes())
+        .await
+        .map_err(|e| msg(format!("dbus auth: {e}")))?;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream
+            .read(&mut byte)
+            .await
+            .map_err(|e| msg(format!("dbus auth: {e}")))?;
+        if n == 0 {
+            return Err(msg("dbus auth: connection closed"));
+        }
+        line.push(byte[0]);
+        if line.ends_with(b"\r\n") {
+            break;
+        }
+        if line.len() > 4096 {
+            return Err(msg("dbus auth: response too long"));
+        }
+    }
+    let line_text = String::from_utf8_lossy(&line).into_owned();
+    if !line_text.starts_with("OK ") {
+        return Err(msg(format!("dbus auth rejected: {}", line_text.trim())));
+    }
+    stream
+        .write_all(b"BEGIN\r\n")
+        .await
+        .map_err(|e| msg(format!("dbus begin: {e}")))?;
+    let (mut read_half, mut write_half) = stream.into_split();
+    let serial = Arc::new(AtomicU64::new(1));
+    let next_serial = {
+        let serial = serial.clone();
+        move || serial.fetch_add(1, Ordering::Relaxed) as u32
+    };
+    // Hello.
+    let hello_serial = next_serial();
+    let hello = dbus_encode_message(
+        1,
+        hello_serial,
+        &[
+            (
+                1,
+                "o",
+                DbusValue::ObjectPath("/org/freedesktop/DBus".into()),
+            ),
+            (2, "s", DbusValue::Str("org.freedesktop.DBus".into())),
+            (3, "s", DbusValue::Str("Hello".into())),
+            (6, "s", DbusValue::Str("org.freedesktop.DBus".into())),
+        ],
+        "",
+        &[],
+    );
+    write_half
+        .write_all(&hello)
+        .await
+        .map_err(|e| msg(format!("dbus hello: {e}")))?;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let hello_reply = loop {
+        if let Some(result) = dbus_decode_message(&buffer) {
+            let (message, consumed) = result.map_err(msg)?;
+            buffer.drain(..consumed);
+            if message.reply_serial == hello_serial {
+                break message;
+            }
+            continue;
+        }
+        let n = read_half
+            .read(&mut chunk)
+            .await
+            .map_err(|e| msg(format!("dbus hello: {e}")))?;
+        if n == 0 {
+            return Err(msg("dbus hello: connection closed"));
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+    };
+    if hello_reply.message_type == 3 {
+        return Err(msg(format!(
+            "dbus hello failed: {}",
+            hello_reply.error_name
+        )));
+    }
+    // RequestName with DO_NOT_QUEUE (4).
+    let request_serial = next_serial();
+    let request = dbus_encode_message(
+        1,
+        request_serial,
+        &[
+            (
+                1,
+                "o",
+                DbusValue::ObjectPath("/org/freedesktop/DBus".into()),
+            ),
+            (2, "s", DbusValue::Str("org.freedesktop.DBus".into())),
+            (3, "s", DbusValue::Str("RequestName".into())),
+            (6, "s", DbusValue::Str("org.freedesktop.DBus".into())),
+        ],
+        "su",
+        &[
+            DbusValue::Str("org.freedesktop.resolve1".into()),
+            DbusValue::Uint32(4),
+        ],
+    );
+    write_half
+        .write_all(&request)
+        .await
+        .map_err(|e| msg(format!("dbus request name: {e}")))?;
+    let reply = loop {
+        if let Some(result) = dbus_decode_message(&buffer) {
+            let (message, consumed) = result.map_err(msg)?;
+            buffer.drain(..consumed);
+            if message.reply_serial == request_serial {
+                break message;
+            }
+            continue;
+        }
+        let n = read_half
+            .read(&mut chunk)
+            .await
+            .map_err(|e| msg(format!("dbus request name: {e}")))?;
+        if n == 0 {
+            return Err(msg("dbus request name: connection closed"));
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+    };
+    if reply.message_type == 3 {
+        return Err(msg(format!(
+            "dbus request name failed: {}",
+            reply.error_name
+        )));
+    }
+    let reply_code = match reply.body.first() {
+        Some(DbusValue::Uint32(v)) => *v,
+        _ => 0,
+    };
+    match reply_code {
+        1 => {}
+        3 => {
+            return Err(msg(
+                "D-Bus object already exists, maybe real resolved is running",
+            ))
+        }
+        other => return Err(msg(format!("unknown request name reply: {other}"))),
+    }
+    // Serve method calls.
+    let engine = engine.clone();
+    tokio::spawn(async move {
+        let links = Arc::new(ResolvedLinks::default());
+        let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let writer = tokio::spawn(async move {
+            while let Some(frame) = send_rx.recv().await {
+                if write_half.write_all(&frame).await.is_err() {
+                    break;
+                }
+                let _ = write_half.flush().await;
+            }
+        });
+        let mut buffer = buffer;
+        let mut chunk = [0u8; 16384];
+        loop {
+            match dbus_decode_message(&buffer) {
+                Some(Ok((message, consumed))) => {
+                    buffer.drain(..consumed);
+                    if message.message_type != 1 {
+                        continue;
+                    }
+                    let engine = engine.clone();
+                    let tag = tag.clone();
+                    let send_tx = send_tx.clone();
+                    let serial = serial.clone();
+                    let links = links.clone();
+                    tokio::spawn(async move {
+                        let reply = resolve1_dispatch(&engine, &tag, &links, &message).await;
+                        let frame = match reply {
+                            Ok((signature, values)) => dbus_encode_message(
+                                2,
+                                serial.fetch_add(1, Ordering::Relaxed) as u32,
+                                &[
+                                    (5, "u", DbusValue::Uint32(message.serial)),
+                                    (6, "s", DbusValue::Str(message.sender.clone())),
+                                ],
+                                &signature,
+                                &values,
+                            ),
+                            Err((error_name, error_message)) => dbus_encode_message(
+                                3,
+                                serial.fetch_add(1, Ordering::Relaxed) as u32,
+                                &[
+                                    (4, "s", DbusValue::Str(error_name)),
+                                    (5, "u", DbusValue::Uint32(message.serial)),
+                                    (6, "s", DbusValue::Str(message.sender.clone())),
+                                ],
+                                "s",
+                                &[DbusValue::Str(error_message)],
+                            ),
+                        };
+                        let _ = send_tx.send(frame).await;
+                    });
+                }
+                Some(Err(error)) => {
+                    engine.log(LogLevel::Warn, format!("resolved dbus: {error}"));
+                    break;
+                }
+                None => match read_half.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                },
+            }
+        }
+        drop(send_tx);
+        writer.abort();
+    });
     Ok(())
 }
 
@@ -1478,7 +3346,7 @@ async fn start_hysteria_realm(
         user_counts: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
     });
-    serve_tcp(
+    serve_tcp_http(
         engine,
         service,
         &["h2", "http/1.1"],
@@ -2411,7 +4279,7 @@ async fn start_derp(engine: &Arc<Engine>, service: &option::Service) -> Result<(
         });
     }
     let mesh_state = state.clone();
-    serve_tcp(
+    serve_tcp_http(
         engine,
         service,
         &["h2", "http/1.1"],
@@ -2454,6 +4322,10 @@ pub(crate) mod proto_wire {
     pub fn tag(out: &mut Vec<u8>, field: u32, wire: u32) {
         varint(out, ((field as u64) << 3) | wire as u64);
     }
+    pub fn bytes(out: &mut Vec<u8>, field: u32, value: &[u8]) {
+        message(out, field, value);
+    }
+
     pub fn string(out: &mut Vec<u8>, field: u32, value: &str) {
         if value.is_empty() {
             return;
@@ -2461,6 +4333,10 @@ pub(crate) mod proto_wire {
         tag(out, field, 2);
         varint(out, value.len() as u64);
         out.extend_from_slice(value.as_bytes());
+    }
+
+    pub fn uint32(out: &mut Vec<u8>, field: u32, value: u32) {
+        uint64(out, field, u64::from(value));
     }
 
     pub fn uint64(out: &mut Vec<u8>, field: u32, value: u64) {
@@ -2602,6 +4478,70 @@ const GRPC_UNIMPLEMENTED: i32 = 12;
 const GRPC_UNAUTHENTICATED: i32 = 16;
 const GRPC_INVALID_ARGUMENT: i32 = 3;
 
+/// Endpoint runtime status for the api Subscribe*Status
+/// streams (adapter/openconnect.go, openvpn.go, ikev2.go
+/// status shapes). The engine records connecting/connected/
+/// error transitions in endpoint_node; auth-pending never
+/// occurs because auth is config-credential driven here (no
+/// interactive challenge), and negotiated DNS is not retained
+/// by the endpoint stack, so tunnelInfo.dns is empty.
+#[derive(Debug, Clone, Default)]
+pub struct EndpointStatusRecord {
+    pub state: String,
+    pub error: String,
+    pub last_error: String,
+    pub connected_since: u64,
+    /// Address prefixes in netip.Prefix.String form.
+    pub addresses: Vec<String>,
+    pub mtu: u32,
+}
+
+const GRPC_FAILED_PRECONDITION: i32 = 9;
+
+/// daemon resolveEndpoint: NotFound / InvalidArgument with
+/// the official messages.
+fn api_resolve_endpoint(
+    engine: &Engine,
+    tag: &str,
+    endpoint_type: &str,
+    endpoint_name: &str,
+) -> Result<(), (i32, String)> {
+    match engine.options.endpoints.iter().find(|e| e.tag == tag) {
+        None => Err((GRPC_NOT_FOUND_EARLY, format!("endpoint not found: {tag}"))),
+        Some(endpoint) if endpoint.type_name() != endpoint_type => Err((
+            GRPC_INVALID_ARGUMENT,
+            format!("endpoint is not {endpoint_name}: {tag}"),
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// daemon resolveTailscaleProvider (empty tag = first
+/// tailscale endpoint, else "no Tailscale endpoint found").
+fn api_resolve_tailscale_provider(engine: &Engine, tag: &str) -> Result<(), (i32, String)> {
+    if !tag.is_empty() {
+        return api_resolve_endpoint(engine, tag, "tailscale", "Tailscale");
+    }
+    if engine
+        .options
+        .endpoints
+        .iter()
+        .any(|e| e.type_name() == "tailscale")
+    {
+        Ok(())
+    } else {
+        Err((GRPC_NOT_FOUND_EARLY, "no Tailscale endpoint found".into()))
+    }
+}
+
+const GRPC_NOT_FOUND_EARLY: i32 = 5;
+
+fn api_request_endpoint_tag(request: &[u8]) -> String {
+    proto_wire::Reader::new(request)
+        .string_field(1)
+        .unwrap_or_default()
+}
+
 async fn api_dispatch(
     engine: &Arc<Engine>,
     method: &str,
@@ -2715,6 +4655,55 @@ async fn api_dispatch(
             pw::uint64(&mut out, 1, engine.started_at_unix());
             (GRPC_OK, String::new(), out)
         }
+        "SubmitOpenConnectAuthResponse"
+        | "CancelOpenConnectAuthChallenge"
+        | "SubmitOpenVPNChallengeResponse"
+        | "CancelOpenVPNChallenge" => {
+            let (endpoint_type, endpoint_name) = if method.contains("OpenConnect") {
+                ("openconnect", "OpenConnect client")
+            } else {
+                ("openvpn-client", "OpenVPN client")
+            };
+            let tag = api_request_endpoint_tag(request);
+            match api_resolve_endpoint(engine, &tag, endpoint_type, endpoint_name) {
+                Err((code, message)) => (code, message, Vec::new()),
+                // Auth is config-credential driven here; there is
+                // never a pending interactive challenge.
+                Ok(()) => (
+                    GRPC_FAILED_PRECONDITION,
+                    "no pending challenge".into(),
+                    Vec::new(),
+                ),
+            }
+        }
+        "SetTailscaleExitNode"
+        | "TailscaleLogout"
+        | "TailscaleReauthenticate"
+        | "GetTailscaleCertificate"
+        | "MarkTaildropInboxRead"
+        | "DeleteTaildropFile"
+        | "CancelTaildropReceiving" => {
+            let tag = api_request_endpoint_tag(request);
+            let resolved = if matches!(
+                method,
+                "MarkTaildropInboxRead" | "DeleteTaildropFile" | "CancelTaildropReceiving"
+            ) {
+                api_resolve_tailscale_provider(engine, &tag)
+            } else {
+                api_resolve_endpoint(engine, &tag, "tailscale", "Tailscale")
+            };
+            match resolved {
+                Err((code, message)) => (code, message, Vec::new()),
+                Ok(()) => (
+                    GRPC_UNIMPLEMENTED,
+                    format!(
+                        "method {method} unimplemented in sing-box-rust api service: \
+                         tailscale endpoint runtime is not ported (tsnet)"
+                    ),
+                    Vec::new(),
+                ),
+            }
+        }
         _ => (
             GRPC_UNIMPLEMENTED,
             format!("method {method} unimplemented in sing-box-rust api service"),
@@ -2735,12 +4724,8 @@ async fn api_dispatch(
 // Deviations: Status.goroutines is 0 (no Go runtime),
 // GroupItem.urlTestTime is omitted (only delays are kept),
 // Group.isExpand is process-local instead of cache_file
-// persisted, SubscribeServiceStatus only ever reports
-// STARTED (the api service only serves once started), and
-// endpoint-status subscribes for a configured
-// openconnect/openvpn/ikev2/tailscale endpoint return
-// Unimplemented (endpoint runtime state is not exposed to
-// this module) instead of fabricating a state.
+// persisted, and SubscribeServiceStatus only ever reports
+// STARTED (the api service only serves once started).
 
 const GRPC_NOT_FOUND: i32 = 5;
 
@@ -3049,21 +5034,17 @@ fn api_connection_event(
 
 fn api_usbip_status_message(engine: &Engine) -> Vec<u8> {
     use proto_wire as pw;
-    // daemon SubscribeUSBIPServerStatus: one entry per
-    // usbip-server service with its shared devices.
+    // daemon SubscribeUSBIPServerStatus: dynamic usbip-server
+    // services only, with their provided devices.
     let mut out = Vec::new();
     for service in &engine.options.services {
-        if service.service_type != "usbip-server" {
+        if service.service_type != "usbip-server" || service.usbip_provider != "dynamic" {
             continue;
         }
-        let devices = if service.usbip_provider == "dynamic" {
-            Vec::new()
-        } else {
-            usbip_enumerate_sysfs(&service.usbip_devices)
-        };
         let mut server = Vec::new();
         pw::string(&mut server, 1, &service.tag);
-        for device in &devices {
+        for provided in usbip_dynamic_host(engine, &service.tag).list() {
+            let device = &provided.info;
             let mut descriptor = Vec::new();
             pw::string(&mut descriptor, 1, &device.bus_id);
             pw::uint64(&mut descriptor, 2, device.bus_num as u64);
@@ -3084,11 +5065,22 @@ fn api_usbip_status_message(engine: &Engine) -> Vec<u8> {
                 pw::uint64(&mut interface, 3, *protocol as u64);
                 pw::message(&mut descriptor, 13, &interface);
             }
+            if !provided.serial.is_empty() {
+                pw::string(&mut descriptor, 14, &provided.serial);
+            }
+            if !provided.product.is_empty() {
+                pw::string(&mut descriptor, 15, &provided.product);
+            }
             let mut shared = Vec::new();
             pw::message(&mut shared, 1, &descriptor);
             pw::string(&mut shared, 2, &device.bus_id);
-            // backend (4) USB_BACKEND_LINUX_SYSFS, state (5) IDLE.
-            pw::int32(&mut shared, 4, 1);
+            pw::string(&mut shared, 3, &device.bus_id);
+            // backend USB_BACKEND_DYNAMIC=2; state ATTACHED=1
+            // while an import session is forwarding, else IDLE.
+            pw::int32(&mut shared, 4, 2);
+            if provided.attached.load(Ordering::Relaxed) {
+                pw::int32(&mut shared, 5, 1);
+            }
             pw::message(&mut server, 2, &shared);
         }
         pw::message(&mut out, 1, &server);
@@ -3122,6 +5114,1062 @@ fn api_interval(request: &[u8]) -> Duration {
     } else {
         Duration::from_nanos(nanos as u64).max(Duration::from_millis(10))
     }
+}
+
+fn vpn_state_text(state: &str) -> &'static str {
+    // experimental/locale/locale.go VPNStateText (en default;
+    // accept-language locale selection is not ported).
+    match state {
+        "connecting" => "Connecting",
+        "auth-pending" => "Authentication required",
+        "connected" => "Connected",
+        "error" => "Error",
+        _ => "Unknown",
+    }
+}
+
+/// One Subscribe{OpenConnect,OpenVPN,IKEv2}Status update
+/// (daemon/started_service.go subscribeEndpointStatus +
+/// *EndpointStatusToProto). Endpoints that have not started
+/// yet report connecting, like the official client state.
+fn api_endpoint_status_message(engine: &Engine, endpoint_type: &str) -> Vec<u8> {
+    use proto_wire as pw;
+    let mut out = Vec::new();
+    for endpoint in engine
+        .options
+        .endpoints
+        .iter()
+        .filter(|e| e.type_name() == endpoint_type)
+    {
+        let record = engine
+            .endpoint_status
+            .lock()
+            .unwrap()
+            .get(&endpoint.tag)
+            .cloned()
+            .unwrap_or_else(|| EndpointStatusRecord {
+                state: "connecting".into(),
+                ..Default::default()
+            });
+        let mut status = Vec::new();
+        pw::string(&mut status, 1, &endpoint.tag);
+        pw::string(&mut status, 2, &record.state);
+        pw::string(&mut status, 3, vpn_state_text(&record.state));
+        // Field 4 is authChallenge/challenge (openconnect/
+        // openvpn) and error (ikev2); 5 is error (openconnect/
+        // openvpn) and lastError (ikev2); 6 is tunnelInfo.
+        if endpoint_type == "ikev2-client" {
+            if !record.error.is_empty() {
+                pw::string(&mut status, 4, &record.error);
+            }
+            if !record.last_error.is_empty() {
+                pw::string(&mut status, 5, &record.last_error);
+            }
+        } else if !record.error.is_empty() {
+            pw::string(&mut status, 5, &record.error);
+        }
+        if record.state == "connected" {
+            let ipv4: Vec<&String> = record
+                .addresses
+                .iter()
+                .filter(|a| !a.contains(':'))
+                .collect();
+            let ipv6: Vec<&String> = record
+                .addresses
+                .iter()
+                .filter(|a| a.contains(':'))
+                .collect();
+            let mut tunnel = Vec::new();
+            match &endpoint.kind {
+                option::EndpointKind::OpenConnect(options) => {
+                    pw::string(&mut tunnel, 1, &options.server);
+                    pw::string(
+                        &mut tunnel,
+                        2,
+                        if options.flavor.is_empty() {
+                            "anyconnect"
+                        } else {
+                            &options.flavor
+                        },
+                    );
+                    // CSTP-only here (DTLS unimplemented).
+                    pw::string(&mut tunnel, 3, "tcp");
+                    for address in &ipv4 {
+                        pw::string(&mut tunnel, 4, address);
+                    }
+                    for address in &ipv6 {
+                        pw::string(&mut tunnel, 5, address);
+                    }
+                    if record.mtu > 0 {
+                        pw::uint32(&mut tunnel, 7, record.mtu);
+                    }
+                    if record.connected_since > 0 {
+                        pw::int64(&mut tunnel, 8, record.connected_since as i64);
+                    }
+                }
+                option::EndpointKind::OpenVpnClient(options) => {
+                    let server = if !options.server.is_empty() {
+                        options.server.clone()
+                    } else {
+                        options
+                            .servers
+                            .first()
+                            .map(|remote| remote.server.clone())
+                            .unwrap_or_default()
+                    };
+                    pw::string(&mut tunnel, 1, &server);
+                    pw::string(
+                        &mut tunnel,
+                        3,
+                        if options.network.is_empty() {
+                            "udp"
+                        } else {
+                            &options.network
+                        },
+                    );
+                    for address in &ipv4 {
+                        pw::string(&mut tunnel, 4, address);
+                    }
+                    for address in &ipv6 {
+                        pw::string(&mut tunnel, 5, address);
+                    }
+                    if record.mtu > 0 {
+                        pw::uint32(&mut tunnel, 7, record.mtu);
+                    }
+                    if record.connected_since > 0 {
+                        pw::int64(&mut tunnel, 8, record.connected_since as i64);
+                    }
+                    if !options.cipher.is_empty() {
+                        pw::string(&mut tunnel, 9, &options.cipher);
+                    }
+                }
+                option::EndpointKind::IkeV2Client(options) => {
+                    pw::string(&mut tunnel, 1, &options.server);
+                    pw::string(
+                        &mut tunnel,
+                        2,
+                        if options.transport.is_empty() {
+                            "udp"
+                        } else {
+                            &options.transport
+                        },
+                    );
+                    for address in &ipv4 {
+                        pw::string(&mut tunnel, 5, address);
+                    }
+                    for address in &ipv6 {
+                        pw::string(&mut tunnel, 6, address);
+                    }
+                    if record.mtu > 0 {
+                        pw::uint32(&mut tunnel, 8, record.mtu);
+                    }
+                    if record.connected_since > 0 {
+                        pw::int64(&mut tunnel, 9, record.connected_since as i64);
+                    }
+                }
+                _ => {}
+            }
+            pw::message(&mut status, 6, &tunnel);
+        }
+        pw::message(&mut out, 1, &status);
+    }
+    out
+}
+
+// ---- api STUN / network-quality tests (`common/stun`,
+// `common/networkquality`) ----
+
+/// daemon resolveOutbound: empty tag = default outbound
+/// (route.final, else first, else implicit direct).
+fn api_resolve_outbound(engine: &Engine, tag: &str) -> Result<String, (i32, String)> {
+    if !tag.is_empty() {
+        let known = engine.options.outbounds.iter().any(|o| o.tag == tag)
+            || engine.options.endpoints.iter().any(|e| e.tag == tag)
+            || tag == "direct";
+        if known {
+            return Ok(tag.to_string());
+        }
+        return Err((GRPC_NOT_FOUND_EARLY, format!("outbound not found: {tag}")));
+    }
+    Ok(engine
+        .options
+        .route
+        .final_outbound
+        .clone()
+        .or_else(|| engine.options.outbounds.first().map(|o| o.tag.clone()))
+        .unwrap_or_else(|| "direct".into()))
+}
+
+struct StunResponse {
+    external: Option<std::net::SocketAddr>,
+    other: Option<std::net::SocketAddr>,
+}
+
+fn stun_parse_address(data: &[u8], xor_key: Option<&[u8; 16]>) -> Option<std::net::SocketAddr> {
+    if data.len() < 4 {
+        return None;
+    }
+    let family = data[1];
+    let mut port = u16::from_be_bytes([data[2], data[3]]);
+    if xor_key.is_some() {
+        port ^= 0x2112;
+    }
+    match family {
+        0x01 if data.len() >= 8 => {
+            let mut ip = [data[4], data[5], data[6], data[7]];
+            if xor_key.is_some() {
+                let cookie = 0x2112A442u32.to_be_bytes();
+                for i in 0..4 {
+                    ip[i] ^= cookie[i];
+                }
+            }
+            Some(std::net::SocketAddr::from((ip, port)))
+        }
+        0x02 if data.len() >= 20 => {
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&data[4..20]);
+            if let Some(key) = xor_key {
+                for i in 0..16 {
+                    ip[i] ^= key[i];
+                }
+            }
+            Some(std::net::SocketAddr::from((ip, port)))
+        }
+        _ => None,
+    }
+}
+
+fn stun_parse_response(data: &[u8], tx_id: &[u8; 12]) -> Result<StunResponse, String> {
+    if data.len() < 20 {
+        return Err("response too short".into());
+    }
+    let msg_type = u16::from_be_bytes([data[0], data[1]]);
+    if msg_type & 0xC000 != 0 {
+        return Err("invalid STUN message: top 2 bits not zero".into());
+    }
+    if data[4..8] != 0x2112A442u32.to_be_bytes() {
+        return Err("invalid magic cookie".into());
+    }
+    if &data[8..20] != tx_id {
+        return Err("transaction ID mismatch".into());
+    }
+    let msg_len = u16::from_be_bytes([data[2], data[3]]) as usize;
+    if msg_len > data.len() - 20 {
+        return Err("message length exceeds data".into());
+    }
+    let attrs = &data[20..20 + msg_len];
+    if msg_type == 0x0111 {
+        // Binding error response: ERROR-CODE attribute.
+        let mut offset = 0;
+        while offset + 4 <= attrs.len() {
+            let attr_type = u16::from_be_bytes([attrs[offset], attrs[offset + 1]]);
+            let attr_len = u16::from_be_bytes([attrs[offset + 2], attrs[offset + 3]]) as usize;
+            if offset + 4 + attr_len > attrs.len() {
+                break;
+            }
+            if attr_type == 0x0009 && attr_len >= 4 {
+                let value = &attrs[offset + 4..offset + 4 + attr_len];
+                let code = (value[2] & 0x07) as u32 * 100 + value[3] as u32;
+                if attr_len > 4 {
+                    return Err(format!(
+                        "STUN error {code}: {}",
+                        String::from_utf8_lossy(&value[4..])
+                    ));
+                }
+                return Err(format!("STUN error {code}"));
+            }
+            offset += 4 + attr_len + (4 - attr_len % 4) % 4;
+        }
+        return Err("STUN error response".into());
+    }
+    if msg_type != 0x0101 {
+        return Err(format!("unexpected message type: 0x{msg_type:04x}"));
+    }
+    let mut xor_key = [0u8; 16];
+    xor_key[0..4].copy_from_slice(&0x2112A442u32.to_be_bytes());
+    xor_key[4..16].copy_from_slice(tx_id);
+    let mut response = StunResponse {
+        external: None,
+        other: None,
+    };
+    let mut mapped = None;
+    let mut offset = 0;
+    while offset + 4 <= attrs.len() {
+        let attr_type = u16::from_be_bytes([attrs[offset], attrs[offset + 1]]);
+        let attr_len = u16::from_be_bytes([attrs[offset + 2], attrs[offset + 3]]) as usize;
+        if offset + 4 + attr_len > attrs.len() {
+            break;
+        }
+        let value = &attrs[offset + 4..offset + 4 + attr_len];
+        match attr_type {
+            0x0020 => response.external = stun_parse_address(value, Some(&xor_key)),
+            0x0001 => mapped = stun_parse_address(value, None),
+            0x802c => response.other = stun_parse_address(value, None),
+            _ => {}
+        }
+        offset += 4 + attr_len + (4 - attr_len % 4) % 4;
+    }
+    if response.external.is_none() {
+        response.external = mapped;
+    }
+    Ok(response)
+}
+
+fn stun_tx_id() -> [u8; 12] {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ (u64::from(std::process::id()) << 32)
+        ^ n.wrapping_mul(0x9E3779B97F4A7C15);
+    let mut id = [0u8; 12];
+    id[0..8].copy_from_slice(&seed.to_be_bytes());
+    id[8..12].copy_from_slice(&(seed >> 17).to_be_bytes()[4..8]);
+    id
+}
+
+async fn stun_round_trip(
+    conn: &adapter::PacketConn,
+    destination: &common::UdpAddr,
+    change_flags: Option<u8>,
+    rto: Duration,
+) -> Result<(StunResponse, Duration), String> {
+    let tx_id = stun_tx_id();
+    let mut request = Vec::with_capacity(28);
+    request.extend_from_slice(&0x0001u16.to_be_bytes());
+    let attr_len: u16 = if change_flags.is_some() { 8 } else { 0 };
+    request.extend_from_slice(&attr_len.to_be_bytes());
+    request.extend_from_slice(&0x2112A442u32.to_be_bytes());
+    request.extend_from_slice(&tx_id);
+    if let Some(flags) = change_flags {
+        request.extend_from_slice(&0x0003u16.to_be_bytes());
+        request.extend_from_slice(&4u16.to_be_bytes());
+        request.extend_from_slice(&[0, 0, 0, flags]);
+    }
+    let mut current_rto = rto;
+    let mut retransmits = 0;
+    let mut send_time = Instant::now();
+    conn.send_to(&request, destination)
+        .await
+        .map_err(|e| format!("send STUN request: {e}"))?;
+    loop {
+        let deadline = send_time + current_rto;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, conn.recv_from()).await {
+            Err(_) => {
+                if retransmits < 2 {
+                    retransmits += 1;
+                    current_rto *= 2;
+                    send_time = Instant::now();
+                    conn.send_to(&request, destination)
+                        .await
+                        .map_err(|e| format!("retransmit STUN request: {e}"))?;
+                    continue;
+                }
+                return Err("read STUN response: i/o timeout".into());
+            }
+            Ok(Err(e)) => return Err(format!("read STUN response: {e}")),
+            Ok(Ok((_, data))) => {
+                if data.len() < 20
+                    || data[0] & 0xC0 != 0
+                    || data[4..8] != 0x2112A442u32.to_be_bytes()
+                    || data[8..20] != tx_id
+                {
+                    continue;
+                }
+                let latency = send_time.elapsed();
+                let response = stun_parse_response(&data, &tx_id)?;
+                return Ok((response, latency));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stun_progress_message(
+    phase: i32,
+    external: &str,
+    latency_ms: i32,
+    nat_mapping: i32,
+    nat_filtering: i32,
+    is_final: bool,
+    error: &str,
+    nat_type_supported: bool,
+) -> Vec<u8> {
+    use proto_wire as pw;
+    let mut out = Vec::new();
+    pw::int32(&mut out, 1, phase);
+    if !external.is_empty() {
+        pw::string(&mut out, 2, external);
+    }
+    if latency_ms != 0 {
+        pw::int32(&mut out, 3, latency_ms);
+    }
+    if nat_mapping != 0 {
+        pw::int32(&mut out, 4, nat_mapping);
+    }
+    if nat_filtering != 0 {
+        pw::int32(&mut out, 5, nat_filtering);
+    }
+    if is_final {
+        pw::boolean(&mut out, 6, true);
+    }
+    if !error.is_empty() {
+        pw::string(&mut out, 7, error);
+    }
+    if nat_type_supported {
+        pw::boolean(&mut out, 8, true);
+    }
+    out
+}
+
+/// `common/stun` Run over the resolved outbound's packet conn.
+async fn api_stun_test(
+    engine: &Arc<Engine>,
+    request: &[u8],
+    tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> (i32, String) {
+    let mut reader = proto_wire::Reader::new(request);
+    let server_field = reader.string_field(1).unwrap_or_default();
+    let mut reader = proto_wire::Reader::new(request);
+    let outbound_tag = reader.string_field(2).unwrap_or_default();
+    let outbound = match api_resolve_outbound(engine, &outbound_tag) {
+        Ok(tag) => tag,
+        Err((code, message)) => return (code, message),
+    };
+    let server = if server_field.is_empty() {
+        "stun.voipgate.com:3478".to_string()
+    } else {
+        server_field
+    };
+    let (host, port) = match server.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => (
+            host.trim_matches(['[', ']']).to_string(),
+            port.parse().unwrap_or(3478),
+        ),
+        _ => (server.trim_matches(['[', ']']).to_string(), 3478),
+    };
+    let destination = common::UdpAddr::new(host, port);
+    let conn = match engine
+        .listen_packet_leaf(&outbound, &destination, "api", 0)
+        .await
+    {
+        Ok(conn) => conn,
+        Err(e) => {
+            let _ = tx
+                .send(stun_progress_message(
+                    0,
+                    "",
+                    0,
+                    0,
+                    0,
+                    true,
+                    &format!("create UDP socket: {e}"),
+                    false,
+                ))
+                .await;
+            return (GRPC_OK, String::new());
+        }
+    };
+    macro_rules! progress {
+        ($phase:expr, $external:expr, $latency:expr, $mapping:expr, $filtering:expr) => {
+            if tx
+                .send(stun_progress_message(
+                    $phase, $external, $latency, $mapping, $filtering, false, "", false,
+                ))
+                .await
+                .is_err()
+            {
+                return (GRPC_OK, String::new());
+            }
+        };
+    }
+    progress!(0, "", 0, 0, 0);
+    let (response, latency) =
+        match stun_round_trip(&conn, &destination, None, Duration::from_millis(500)).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx
+                    .send(stun_progress_message(
+                        0,
+                        "",
+                        0,
+                        0,
+                        0,
+                        true,
+                        &format!("binding request: {e}"),
+                        false,
+                    ))
+                    .await;
+                return (GRPC_OK, String::new());
+            }
+        };
+    let rto = Duration::from_millis(250).max(latency * 3);
+    let Some(external) = response.external else {
+        let _ = tx
+            .send(stun_progress_message(
+                0,
+                "",
+                0,
+                0,
+                0,
+                true,
+                "no mapped address in response",
+                false,
+            ))
+            .await;
+        return (GRPC_OK, String::new());
+    };
+    let external_text = external.to_string();
+    let latency_ms = latency.as_millis() as i32;
+    progress!(0, &external_text, latency_ms, 0, 0);
+    let Some(other) = response.other else {
+        // No OTHER-ADDRESS: NAT type detection unsupported.
+        progress!(3, &external_text, latency_ms, 0, 0);
+        let _ = tx
+            .send(stun_progress_message(
+                3,
+                &external_text,
+                latency_ms,
+                0,
+                0,
+                true,
+                "",
+                false,
+            ))
+            .await;
+        return (GRPC_OK, String::new());
+    };
+    // NAT mapping (RFC 5780 4.3).
+    progress!(1, &external_text, latency_ms, 0, 0);
+    let mut nat_mapping = 0;
+    let test_ii = common::UdpAddr::new(other.ip().to_string(), port);
+    if let Ok((resp2, _)) = stun_round_trip(&conn, &test_ii, None, rto).await {
+        if let Some(external2) = resp2.external {
+            if external2 == external {
+                nat_mapping = 2;
+            } else {
+                let test_iii = common::UdpAddr::new(other.ip().to_string(), other.port());
+                if let Ok((resp3, _)) = stun_round_trip(&conn, &test_iii, None, rto).await {
+                    if let Some(external3) = resp3.external {
+                        nat_mapping = if external2 == external3 { 3 } else { 4 };
+                    }
+                }
+            }
+        }
+    }
+    progress!(1, &external_text, latency_ms, nat_mapping, 0);
+    // NAT filtering (RFC 5780 4.4).
+    progress!(2, &external_text, latency_ms, nat_mapping, 0);
+    let nat_filtering = if stun_round_trip(&conn, &destination, Some(0x04 | 0x02), rto)
+        .await
+        .is_ok()
+    {
+        1
+    } else if stun_round_trip(&conn, &destination, Some(0x02), rto)
+        .await
+        .is_ok()
+    {
+        2
+    } else {
+        3
+    };
+    progress!(3, &external_text, latency_ms, nat_mapping, nat_filtering);
+    let _ = tx
+        .send(stun_progress_message(
+            3,
+            &external_text,
+            latency_ms,
+            nat_mapping,
+            nat_filtering,
+            true,
+            "",
+            true,
+        ))
+        .await;
+    (GRPC_OK, String::new())
+}
+
+// Simplified network-quality measurement: the official
+// implementation (1416 lines) runs parallel load generators
+// with stability tracking; this runs the same config fetch,
+// idle-latency probe, one download and one upload transfer
+// through the resolved outbound and reports Low accuracy.
+// Capacities are measured bytes/time, RPM is the
+// 60000/idle-latency approximation.
+#[allow(clippy::too_many_arguments)]
+fn nq_progress_message(
+    phase: i32,
+    download_capacity: i64,
+    upload_capacity: i64,
+    download_rpm: i32,
+    upload_rpm: i32,
+    idle_latency_ms: i32,
+    elapsed_ms: i64,
+    is_final: bool,
+    error: &str,
+) -> Vec<u8> {
+    use proto_wire as pw;
+    let mut out = Vec::new();
+    pw::int32(&mut out, 1, phase);
+    if download_capacity != 0 {
+        pw::int64(&mut out, 2, download_capacity);
+    }
+    if upload_capacity != 0 {
+        pw::int64(&mut out, 3, upload_capacity);
+    }
+    if download_rpm != 0 {
+        pw::int32(&mut out, 4, download_rpm);
+    }
+    if upload_rpm != 0 {
+        pw::int32(&mut out, 5, upload_rpm);
+    }
+    if idle_latency_ms != 0 {
+        pw::int32(&mut out, 6, idle_latency_ms);
+    }
+    if elapsed_ms != 0 {
+        pw::int64(&mut out, 7, elapsed_ms);
+    }
+    if is_final {
+        pw::boolean(&mut out, 8, true);
+    }
+    if !error.is_empty() {
+        pw::string(&mut out, 9, error);
+    }
+    // Accuracy fields stay 0 (Low).
+    out
+}
+
+async fn nq_http_transfer(
+    engine: &Arc<Engine>,
+    outbound: &str,
+    url: &str,
+    upload_bytes: usize,
+    byte_cap: usize,
+    time_cap: Duration,
+) -> Result<(usize, Duration), String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("invalid url: {url}"))?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
+            (host.to_string(), port.parse().unwrap_or(443))
+        }
+        _ => (
+            authority.to_string(),
+            if scheme == "https" { 443 } else { 80 },
+        ),
+    };
+    let target = common::Target {
+        host: host.clone(),
+        port,
+        network: "tcp".into(),
+        inbound: "api".into(),
+        meta: Default::default(),
+    };
+    let started = Instant::now();
+    let stream = tokio::time::timeout(time_cap, engine.dial_leaf(outbound, &target, 0))
+        .await
+        .map_err(|_| "dial timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+    let mut stream: BoxStream = if scheme == "https" {
+        let tls = option::TlsOptions {
+            enabled: true,
+            server_name: Some(host.clone()),
+            alpn: vec!["http/1.1".into()],
+            ..Default::default()
+        };
+        let config =
+            transport::tls::tls_client_config(&tls, &host, None).map_err(|e| e.to_string())?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|_| "invalid server name".to_string())?;
+        let stream = tokio::time::timeout(time_cap, connector.connect(server_name, stream))
+            .await
+            .map_err(|_| "tls timeout".to_string())?
+            .map_err(|e| format!("tls: {e}"))?;
+        Box::pin(stream)
+    } else {
+        stream
+    };
+    let method = if upload_bytes > 0 { "POST" } else { "GET" };
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: sing-box\r\nConnection: close\r\n"
+    );
+    if upload_bytes > 0 {
+        head.push_str(&format!(
+            "Content-Length: {upload_bytes}\r\nContent-Type: application/octet-stream\r\n"
+        ));
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    if upload_bytes > 0 {
+        let chunk = vec![0u8; 65536];
+        let mut sent = 0;
+        while sent < upload_bytes {
+            let n = chunk.len().min(upload_bytes - sent);
+            tokio::time::timeout(time_cap, stream.write_all(&chunk[..n]))
+                .await
+                .map_err(|_| "upload timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+            sent += n;
+        }
+    }
+    let _ = stream.flush().await;
+    // Read response (headers + body) until cap/EOF/timeout;
+    // for uploads the counted bytes are the sent body.
+    let mut received = 0usize;
+    let mut body = Vec::new();
+    let mut buf = [0u8; 65536];
+    let deadline = Instant::now() + time_cap;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Err(e)) => {
+                if received == 0 && upload_bytes == 0 {
+                    return Err(e.to_string());
+                }
+                break;
+            }
+            Ok(Ok(n)) => {
+                received += n;
+                if body.len() < 1024 * 1024 {
+                    body.extend_from_slice(&buf[..n]);
+                }
+                if received >= byte_cap {
+                    break;
+                }
+            }
+        }
+    }
+    if upload_bytes > 0 {
+        return Ok((upload_bytes, started.elapsed()));
+    }
+    // Strip headers for the config caller via a marker: the
+    // caller re-fetches small bodies through nq_http_body.
+    let _ = body;
+    Ok((received, started.elapsed()))
+}
+
+async fn nq_http_body(
+    engine: &Arc<Engine>,
+    outbound: &str,
+    url: &str,
+) -> Result<(Vec<u8>, Duration), String> {
+    // Reuse the transfer with a 1MiB cap and re-read is not
+    // possible; do a dedicated small fetch here.
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("invalid url: {url}"))?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
+            (host.to_string(), port.parse().unwrap_or(443))
+        }
+        _ => (
+            authority.to_string(),
+            if scheme == "https" { 443 } else { 80 },
+        ),
+    };
+    let target = common::Target {
+        host: host.clone(),
+        port,
+        network: "tcp".into(),
+        inbound: "api".into(),
+        meta: Default::default(),
+    };
+    let started = Instant::now();
+    let stream = engine
+        .dial_leaf(outbound, &target, 0)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut stream: BoxStream = if scheme == "https" {
+        let tls = option::TlsOptions {
+            enabled: true,
+            server_name: Some(host.clone()),
+            alpn: vec!["http/1.1".into()],
+            ..Default::default()
+        };
+        let config =
+            transport::tls::tls_client_config(&tls, &host, None).map_err(|e| e.to_string())?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|_| "invalid server name".to_string())?;
+        let stream = connector
+            .connect(server_name, stream)
+            .await
+            .map_err(|e| format!("tls: {e}"))?;
+        Box::pin(stream)
+    } else {
+        stream
+    };
+    let head = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: sing-box\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(15), stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Err(e)) => return Err(e.to_string()),
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > 4 * 1024 * 1024 {
+                    break;
+                }
+            }
+        }
+    }
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "invalid http response".to_string())?;
+    let head_text = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let status: u32 = head_text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return Err(format!("unexpected status: {status}"));
+    }
+    let mut body = raw[split + 4..].to_vec();
+    if head_text
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        body = decode_chunked_body(&body);
+    }
+    Ok((body, started.elapsed()))
+}
+
+fn decode_chunked_body(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = data;
+    while let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size_text = String::from_utf8_lossy(&rest[..line_end]).into_owned();
+        let Ok(size) = usize::from_str_radix(size_text.trim().split(';').next().unwrap_or(""), 16)
+        else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        let start = line_end + 2;
+        let end = (start + size).min(rest.len());
+        out.extend_from_slice(&rest[start..end]);
+        if end + 2 > rest.len() {
+            break;
+        }
+        rest = &rest[end + 2..];
+    }
+    out
+}
+
+async fn api_network_quality_test(
+    engine: &Arc<Engine>,
+    request: &[u8],
+    tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> (i32, String) {
+    let mut reader = proto_wire::Reader::new(request);
+    let config_url_field = reader.string_field(1).unwrap_or_default();
+    let mut reader = proto_wire::Reader::new(request);
+    let outbound_tag = reader.string_field(2).unwrap_or_default();
+    let mut reader = proto_wire::Reader::new(request);
+    let max_runtime_seconds = reader.varint_field(4).unwrap_or(0) as i64;
+    let outbound = match api_resolve_outbound(engine, &outbound_tag) {
+        Ok(tag) => tag,
+        Err((code, message)) => return (code, message),
+    };
+    let config_url = if config_url_field.is_empty() {
+        "https://mensura.cdn-apple.com/api/v1/gm/config".to_string()
+    } else {
+        config_url_field
+    };
+    let max_runtime = if max_runtime_seconds > 0 {
+        Duration::from_secs(max_runtime_seconds as u64)
+    } else {
+        Duration::from_secs(20)
+    };
+    let started = Instant::now();
+    macro_rules! fail {
+        ($error:expr) => {{
+            let _ = tx
+                .send(nq_progress_message(
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as i64,
+                    true,
+                    &$error,
+                ))
+                .await;
+            return (GRPC_OK, String::new());
+        }};
+    }
+    let _ = tx
+        .send(nq_progress_message(0, 0, 0, 0, 0, 0, 0, false, ""))
+        .await;
+    let (config_body, _) = match nq_http_body(engine, &outbound, &config_url).await {
+        Ok(v) => v,
+        Err(e) => fail!(format!("fetch config: {e}")),
+    };
+    let config: serde_json::Value = match serde_json::from_slice(&config_body) {
+        Ok(v) => v,
+        Err(e) => fail!(format!("decode config: {e}")),
+    };
+    let urls = &config["urls"];
+    let pick = |keys: &[&str]| -> String {
+        for key in keys {
+            if let Some(url) = urls[*key].as_str().filter(|u| !u.is_empty()) {
+                return url.to_string();
+            }
+        }
+        String::new()
+    };
+    let small_url = pick(&["small_https_download_url", "small_download_url"]);
+    let large_url = pick(&["large_https_download_url", "large_download_url"]);
+    let upload_url = pick(&["https_upload_url", "upload_url"]);
+    if large_url.is_empty() || upload_url.is_empty() {
+        fail!("config missing download/upload urls");
+    }
+    // Idle latency: small download (or config) round trip.
+    let idle_url = if small_url.is_empty() {
+        &config_url
+    } else {
+        &small_url
+    };
+    let idle_latency_ms = match nq_http_transfer(
+        engine,
+        &outbound,
+        idle_url,
+        0,
+        1024 * 1024,
+        Duration::from_secs(10),
+    )
+    .await
+    {
+        Ok((_, elapsed)) => elapsed.as_millis() as i32,
+        Err(e) => fail!(format!("idle latency: {e}")),
+    };
+    let _ = tx
+        .send(nq_progress_message(
+            0,
+            0,
+            0,
+            0,
+            0,
+            idle_latency_ms,
+            started.elapsed().as_millis() as i64,
+            false,
+            "",
+        ))
+        .await;
+    let rpm = if idle_latency_ms > 0 {
+        (60000 / idle_latency_ms).max(1)
+    } else {
+        0
+    };
+    let phase_budget = max_runtime / 2;
+    let (download_bytes, download_elapsed) = match nq_http_transfer(
+        engine,
+        &outbound,
+        &large_url,
+        0,
+        256 * 1024 * 1024,
+        phase_budget,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => fail!(format!("download: {e}")),
+    };
+    let download_capacity = if download_elapsed.as_secs_f64() > 0.0 {
+        (download_bytes as f64 * 8.0 / download_elapsed.as_secs_f64()) as i64
+    } else {
+        0
+    };
+    let _ = tx
+        .send(nq_progress_message(
+            1,
+            download_capacity,
+            0,
+            rpm,
+            0,
+            idle_latency_ms,
+            started.elapsed().as_millis() as i64,
+            false,
+            "",
+        ))
+        .await;
+    let (upload_bytes, upload_elapsed) = match nq_http_transfer(
+        engine,
+        &outbound,
+        &upload_url,
+        32 * 1024 * 1024,
+        usize::MAX,
+        phase_budget,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => fail!(format!("upload: {e}")),
+    };
+    let upload_capacity = if upload_elapsed.as_secs_f64() > 0.0 {
+        (upload_bytes as f64 * 8.0 / upload_elapsed.as_secs_f64()) as i64
+    } else {
+        0
+    };
+    let _ = tx
+        .send(nq_progress_message(
+            2,
+            download_capacity,
+            upload_capacity,
+            rpm,
+            rpm,
+            idle_latency_ms,
+            started.elapsed().as_millis() as i64,
+            false,
+            "",
+        ))
+        .await;
+    let _ = tx
+        .send(nq_progress_message(
+            3,
+            download_capacity,
+            upload_capacity,
+            rpm,
+            rpm,
+            idle_latency_ms,
+            started.elapsed().as_millis() as i64,
+            true,
+            "",
+        ))
+        .await;
+    (GRPC_OK, String::new())
 }
 
 /// Produce one server stream; returns the final gRPC status.
@@ -3356,36 +6404,74 @@ async fn api_stream_produce(
             api_sleep_or_closed(&tx, Duration::from_secs(3600)).await;
             (GRPC_OK, String::new())
         }
-        "SubscribeTailscaleStatus"
-        | "SubscribeTaildropInbox"
-        | "SubscribeOpenConnectStatus"
-        | "SubscribeOpenVPNStatus"
-        | "SubscribeIKEv2Status" => {
+        "SubscribeOpenConnectStatus" | "SubscribeOpenVPNStatus" | "SubscribeIKEv2Status" => {
             let endpoint_type = match method.as_str() {
                 "SubscribeOpenConnectStatus" => "openconnect",
                 "SubscribeOpenVPNStatus" => "openvpn-client",
-                "SubscribeIKEv2Status" => "ikev2-client",
-                _ => "tailscale",
+                _ => "ikev2-client",
             };
+            // Official subscribeEndpointStatus sends the current
+            // status immediately, then on change (poll + dedupe
+            // here; the engine records transitions).
+            let mut last = api_endpoint_status_message(&engine, endpoint_type);
+            send!(last.clone());
+            loop {
+                if !api_sleep_or_closed(&tx, Duration::from_millis(500)).await {
+                    return (GRPC_OK, String::new());
+                }
+                let next = api_endpoint_status_message(&engine, endpoint_type);
+                if next != last {
+                    last = next;
+                    send!(last.clone());
+                }
+            }
+        }
+        "SubscribeTailscaleStatus" | "SubscribeTaildropInbox" => {
             let configured = engine
                 .options
                 .endpoints
                 .iter()
-                .any(|e| e.type_name() == endpoint_type);
+                .any(|e| e.type_name() == "tailscale");
             if configured {
                 return (
                     GRPC_UNIMPLEMENTED,
                     format!(
                         "method {method} unimplemented in sing-box-rust api service: \
-                         {endpoint_type} endpoint runtime state is not exposed"
+                         tailscale endpoint runtime is not ported (tsnet)"
                     ),
                 );
             }
-            // Official subscribeEndpointStatus / taildrop nil
-            // provider: one empty update, then block.
+            // Official taildrop nil provider: one empty update,
+            // then block.
             send!(Vec::new());
             api_sleep_or_closed(&tx, Duration::from_secs(3600)).await;
             (GRPC_OK, String::new())
+        }
+        "ProvideUSBDevices" => {
+            // Reached via gRPC-Web (single request message);
+            // native h2 and the websocket bridge feed the bidi
+            // stream directly.
+            let (client_tx, client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+            if !request.is_empty() {
+                let _ = client_tx.send(request.clone()).await;
+            }
+            drop(client_tx);
+            api_provide_usb_devices(engine.clone(), client_rx, tx.clone()).await
+        }
+        "StartSTUNTest" => return api_stun_test(&engine, &request, &tx).await,
+        "StartNetworkQualityTest" => return api_network_quality_test(&engine, &request, &tx).await,
+        "StartTailscalePing" | "DownloadTaildropFile" => {
+            let tag = api_request_endpoint_tag(&request);
+            match api_resolve_tailscale_provider(&engine, &tag) {
+                Err((code, message)) => (code, message),
+                Ok(()) => (
+                    GRPC_UNIMPLEMENTED,
+                    format!(
+                        "method {method} unimplemented in sing-box-rust api service: \
+                         tailscale endpoint runtime is not ported (tsnet)"
+                    ),
+                ),
+            }
         }
         "Watch" => {
             // grpc.health.v1.Health/Watch: SERVING, then block.
@@ -3639,12 +6725,25 @@ async fn handle_api_websocket(
         )
     } else if api_is_streaming_method(&method) {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-        let producer = tokio::spawn(api_stream_produce(
-            engine.clone(),
-            method.clone(),
-            payload.clone(),
-            tx,
-        ));
+        // ProvideUSBDevices is bidi: client messages keep
+        // arriving as websocket data frames.
+        let mut usb_client_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>> = None;
+        let producer = if method == "ProvideUSBDevices" {
+            let (client_tx, client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+            if !payload.is_empty() {
+                let _ = client_tx.try_send(payload.clone());
+            }
+            usb_client_tx = Some(client_tx);
+            tokio::spawn(api_provide_usb_devices(engine.clone(), client_rx, tx))
+        } else {
+            tokio::spawn(api_stream_produce(
+                engine.clone(),
+                method.clone(),
+                payload.clone(),
+                tx,
+            ))
+        };
+        let mut usb_buffer: Vec<u8> = Vec::new();
         let mut ping = tokio::time::interval(Duration::from_secs(30));
         ping.tick().await;
         let mut client_gone = false;
@@ -3676,6 +6775,36 @@ async fn handle_api_websocket(
                         Some(frame) if frame.opcode == 8 => {
                             client_gone = true;
                             break;
+                        }
+                        Some(frame) if frame.opcode == 2 => {
+                            // Bidi client data (grpc-websockets:
+                            // 0=data, 1=half-close).
+                            match frame.payload.first() {
+                                Some(0) => {
+                                    usb_buffer.extend_from_slice(&frame.payload[1..]);
+                                    loop {
+                                        if usb_buffer.len() < 5 {
+                                            break;
+                                        }
+                                        let len = u32::from_be_bytes(
+                                            usb_buffer[1..5].try_into().unwrap(),
+                                        ) as usize;
+                                        if usb_buffer.len() < 5 + len {
+                                            break;
+                                        }
+                                        let message =
+                                            usb_buffer[5..5 + len].to_vec();
+                                        usb_buffer.drain(..5 + len);
+                                        if let Some(client_tx) = &usb_client_tx {
+                                            let _ = client_tx.try_send(message);
+                                        }
+                                    }
+                                }
+                                Some(1) => {
+                                    usb_client_tx = None;
+                                }
+                                _ => {}
+                            }
                         }
                         Some(_) => {}
                         None => {
@@ -4408,7 +7537,56 @@ async fn handle_api_h2(engine: Arc<Engine>, stream: PrefixStream, service: Arc<o
             let known_service =
                 path.contains("daemon.StartedService") || path.contains("grpc.health.v1.Health");
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-            let producer = if authorized && known_service {
+            let producer = if authorized && known_service && method == "ProvideUSBDevices" {
+                // Bidi: keep reading client messages from the
+                // request body stream.
+                let (client_tx, client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+                if !payload.is_empty() {
+                    let _ = client_tx.try_send(payload.clone());
+                }
+                let mut leftover = raw.clone();
+                if leftover.len() >= 5 {
+                    let len = u32::from_be_bytes(leftover[1..5].try_into().unwrap()) as usize;
+                    if leftover.len() >= 5 + len {
+                        leftover.drain(..5 + len);
+                    } else {
+                        leftover.clear();
+                    }
+                } else {
+                    leftover.clear();
+                }
+                tokio::spawn(async move {
+                    let mut buffer = leftover;
+                    loop {
+                        loop {
+                            if buffer.len() < 5 {
+                                break;
+                            }
+                            let len = u32::from_be_bytes(buffer[1..5].try_into().unwrap()) as usize;
+                            if buffer.len() < 5 + len {
+                                break;
+                            }
+                            let message = buffer[5..5 + len].to_vec();
+                            buffer.drain(..5 + len);
+                            if client_tx.send(message).await.is_err() {
+                                return;
+                            }
+                        }
+                        match body.data().await {
+                            Some(Ok(chunk)) => {
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                                buffer.extend_from_slice(&chunk);
+                            }
+                            _ => return,
+                        }
+                    }
+                });
+                Some(tokio::spawn(api_provide_usb_devices(
+                    engine.clone(),
+                    client_rx,
+                    tx,
+                )))
+            } else if authorized && known_service {
                 Some(tokio::spawn(api_stream_produce(
                     engine.clone(),
                     method.to_string(),
@@ -4555,6 +7733,10 @@ pub struct OomState {
     pub pressure: AtomicU8,
     pub last_usage: AtomicU64,
     pub triggers: AtomicU64,
+    pub recorder: Mutex<Option<Arc<OomRecorder>>>,
+    /// Host flag: running under an Apple network extension
+    /// (policy.go policyModeNetworkExtension, iOS only).
+    pub under_network_extension: AtomicBool,
 }
 
 impl Default for OomState {
@@ -4563,6 +7745,8 @@ impl Default for OomState {
             pressure: AtomicU8::new(0),
             last_usage: AtomicU64::new(0),
             triggers: AtomicU64::new(0),
+            recorder: Mutex::new(None),
+            under_network_extension: AtomicBool::new(false),
         }
     }
 }
@@ -4591,6 +7775,282 @@ pub(crate) fn available_memory_bytes() -> Option<u64> {
     None
 }
 
+/// `service/oomkiller/timer.go` adaptive timer state machine.
+/// Pure (sample + clock in, decision out) so the thresholds,
+/// growth-rate trigger, reset suppression and interval
+/// adaptation are unit-testable without /proc.
+pub struct OomTimer {
+    memory_limit: u64,
+    safety_margin: u64,
+    has_safety_margin: bool,
+    min_interval: Duration,
+    max_interval: Duration,
+    state: u8,
+    current_interval: Duration,
+    baseline: Option<(u64, Instant)>,
+    has_reset: bool,
+    best_usage_since_reset: u64,
+    best_available_since_reset: u64,
+}
+
+pub struct OomDecision {
+    pub state: u8,
+    pub triggered: bool,
+    pub rate_triggered: bool,
+    pub interval: Duration,
+}
+
+impl OomTimer {
+    pub fn new(
+        memory_limit: u64,
+        safety_margin: Option<u64>,
+        min_interval: Duration,
+        max_interval: Duration,
+    ) -> Self {
+        let (safety_margin, has_safety_margin) = match safety_margin {
+            Some(margin) if margin > 0 => (margin, true),
+            _ if memory_limit > 0 => (5 * 1024 * 1024, true),
+            _ => (0, false),
+        };
+        Self {
+            memory_limit,
+            safety_margin,
+            has_safety_margin,
+            min_interval,
+            max_interval,
+            state: 0,
+            current_interval: Duration::ZERO,
+            baseline: None,
+            has_reset: false,
+            best_usage_since_reset: 0,
+            best_available_since_reset: 0,
+        }
+    }
+
+    /// computeLimitThresholds: (trigger, armed, resume).
+    pub fn limit_thresholds(&self) -> (u64, u64, u64) {
+        let trigger_margin = self.safety_margin.min(self.memory_limit);
+        let armed_margin = (trigger_margin * 2).min(self.memory_limit);
+        let resume_margin = (trigger_margin * 4).min(self.memory_limit);
+        (
+            self.memory_limit - trigger_margin,
+            self.memory_limit - armed_margin,
+            self.memory_limit - resume_margin,
+        )
+    }
+
+    /// availableThresholds: trigger margin is the configured
+    /// safety margin, else clamp(usage/4, 32MiB, 128MiB);
+    /// armed 2x, resume 4x (compared against available).
+    pub fn available_thresholds(&self, usage: u64) -> (u64, u64, u64) {
+        let trigger = if self.has_safety_margin {
+            self.safety_margin
+        } else if usage == 0 {
+            32 * 1024 * 1024
+        } else {
+            (usage / 4).clamp(32 * 1024 * 1024, 128 * 1024 * 1024)
+        };
+        (trigger, trigger * 2, trigger * 4)
+    }
+
+    fn next_state(&self, usage: u64, available: Option<u64>) -> u8 {
+        if self.memory_limit > 0 {
+            let (trigger, armed, _) = self.limit_thresholds();
+            if usage >= trigger {
+                2
+            } else if usage >= armed {
+                1
+            } else {
+                0
+            }
+        } else {
+            let Some(available) = available else {
+                return 0;
+            };
+            let (trigger, armed, _) = self.available_thresholds(usage);
+            if available <= trigger {
+                2
+            } else if available <= armed {
+                1
+            } else {
+                0
+            }
+        }
+    }
+
+    fn reset_due(&self, usage: u64, available: Option<u64>) -> bool {
+        if !self.has_reset {
+            return true;
+        }
+        if self.memory_limit > 0 {
+            let (trigger, armed, _) = self.limit_thresholds();
+            usage.saturating_sub(self.best_usage_since_reset) >= trigger - armed
+        } else {
+            let Some(available) = available else {
+                return false;
+            };
+            let (trigger, armed, _) = self.available_thresholds(usage);
+            self.best_available_since_reset.saturating_sub(available) >= armed - trigger
+        }
+    }
+
+    pub fn poll(&mut self, usage: u64, available: Option<u64>, now: Instant) -> OomDecision {
+        if self.baseline.is_none() {
+            self.baseline = Some((usage, now));
+        }
+        self.state = self.next_state(usage, available);
+        if self.has_reset {
+            self.best_usage_since_reset = self.best_usage_since_reset.min(usage);
+            if let Some(available) = available {
+                self.best_available_since_reset = self.best_available_since_reset.max(available);
+            }
+        }
+        if self.state == 0 {
+            if let Some((_, baseline_time)) = self.baseline {
+                if now.duration_since(baseline_time) > self.max_interval {
+                    self.baseline = None;
+                }
+            }
+        }
+        let interval = if self.state != 0 || self.baseline.is_some() {
+            self.current_interval = self.min_interval;
+            self.min_interval
+        } else if self.current_interval.is_zero() {
+            self.current_interval = self.max_interval;
+            self.max_interval
+        } else {
+            self.current_interval = (self.current_interval * 2).min(self.max_interval);
+            self.current_interval
+        };
+        let mut triggered = self.state == 2 && self.reset_due(usage, available);
+        let mut rate_triggered = false;
+        if !triggered && self.memory_limit > 0 && usage < self.memory_limit {
+            if let Some((baseline_usage, baseline_time)) = self.baseline {
+                if usage > baseline_usage {
+                    let elapsed = now.duration_since(baseline_time);
+                    if elapsed >= self.min_interval / 2 && !elapsed.is_zero() {
+                        let growth = usage - baseline_usage;
+                        let rate = growth as f64 / elapsed.as_secs_f64();
+                        let headroom = self.memory_limit - usage;
+                        let seconds_until_limit = headroom as f64 / rate;
+                        let lookahead = (interval * 2).min(Duration::from_secs(1));
+                        if seconds_until_limit < lookahead.as_secs_f64() {
+                            triggered = true;
+                            rate_triggered = true;
+                            self.state = 2;
+                        }
+                    }
+                }
+            }
+        }
+        if triggered {
+            self.has_reset = true;
+            self.best_usage_since_reset = usage;
+            self.best_available_since_reset = available.unwrap_or(0);
+            // Next poll re-baselines (pendingPressureBaseline
+            // is set by the service on reset upstream).
+            self.baseline = None;
+        }
+        OomDecision {
+            state: self.state,
+            triggered,
+            rate_triggered,
+            interval,
+        }
+    }
+}
+
+/// Host-driven OOM recorder (`service/oomkiller/recorder.go`
+/// subset): when the host sets a base path, samples/state
+/// changes/resets append to `oom_draft/{timeline,events}.jsonl`
+/// with `metadata.json`; a pre-existing draft is promoted to
+/// `oom_reports/<unix>` on setup (PromoteDraft), and
+/// write_oom_report copies the current draft there
+/// (WriteReport). Heap dumps / Go runtime stats have no Rust
+/// equivalent and are omitted.
+pub struct OomRecorder {
+    pub base_path: std::path::PathBuf,
+    last_row: Mutex<Option<(Instant, u8)>>,
+}
+
+impl OomRecorder {
+    fn draft_path(&self) -> std::path::PathBuf {
+        self.base_path.join("oom_draft")
+    }
+
+    fn append_jsonl(&self, file: &str, value: &serde_json::Value) {
+        use std::io::Write;
+        let draft = self.draft_path();
+        let _ = std::fs::create_dir_all(&draft);
+        if let Ok(mut handle) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(draft.join(file))
+        {
+            let _ = writeln!(handle, "{value}");
+        }
+    }
+
+    fn sample(&self, usage: u64, available: Option<u64>, state: u8, connections: usize) {
+        let now = Instant::now();
+        let mut last = self.last_row.lock().unwrap();
+        let due = match *last {
+            None => true,
+            Some((at, last_state)) => {
+                let interval = if state != 0 || last_state != 0 {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(60)
+                };
+                now.duration_since(at) >= interval
+            }
+        };
+        if !due {
+            return;
+        }
+        *last = Some((now, state));
+        drop(last);
+        let mut row = serde_json::json!({
+            "at": unix_to_rfc3339(unix_now() as i64),
+            "state": match state { 1 => "armed", 2 => "triggered", _ => "normal" },
+            "memoryBytes": usage,
+        });
+        if let Some(available) = available {
+            row["availableBytes"] = serde_json::json!(available);
+        }
+        if connections > 0 {
+            row["connections"] = serde_json::json!(connections);
+        }
+        self.append_jsonl("timeline.jsonl", &row);
+    }
+
+    fn event(&self, value: serde_json::Value) {
+        self.append_jsonl("events.jsonl", &value);
+    }
+
+    fn write_report(&self) -> Result<std::path::PathBuf, CoreError> {
+        let draft = self.draft_path();
+        if !draft.exists() {
+            return Err(msg("oom recorder: no draft to report"));
+        }
+        let reports = self.base_path.join("oom_reports");
+        std::fs::create_dir_all(&reports).map_err(|e| msg(format!("oom recorder: {e}")))?;
+        let target = reports.join(unix_now().to_string());
+        std::fs::create_dir_all(&target).map_err(|e| msg(format!("oom recorder: {e}")))?;
+        for entry in std::fs::read_dir(&draft)
+            .map_err(|e| msg(format!("oom recorder: {e}")))?
+            .flatten()
+        {
+            let _ = std::fs::copy(entry.path(), target.join(entry.file_name()));
+        }
+        self.event(serde_json::json!({
+            "t": "report",
+            "at": unix_to_rfc3339(unix_now() as i64),
+        }));
+        Ok(target)
+    }
+}
+
 fn start_oom_killer(engine: &Arc<Engine>, service: &option::Service) -> Result<(), CoreError> {
     // service/oomkiller/timer.go buildTimerConfig validation.
     let parse_interval =
@@ -4616,50 +8076,102 @@ fn start_oom_killer(engine: &Arc<Engine>, service: &option::Service) -> Result<(
             "max_interval must be greater than or equal to min_interval",
         ));
     }
-    let memory_limit = service.memory_limit.unwrap_or(0);
-    // policy.go: memory_limit mode, else available mode when the
-    // platform can measure it, else unavailable.
+    // policy.go resolvePolicyMode: iOS network extension
+    // (50MiB) wins, then memory_limit, then available mode.
+    let network_extension = cfg!(target_os = "ios")
+        && engine
+            .oom_state
+            .under_network_extension
+            .load(Ordering::Relaxed);
+    let memory_limit = if network_extension {
+        50 * 1024 * 1024
+    } else {
+        service.memory_limit.unwrap_or(0)
+    };
     if memory_limit == 0 && available_memory_bytes().is_none() {
         return Err(msg(
             "memory pressure monitoring is not available on this platform without memory_limit",
         ));
     }
-    let safety_margin =
-        service
-            .safety_margin
-            .unwrap_or(if memory_limit > 0 { 5 * 1024 * 1024 } else { 0 });
     let state = engine.oom_state.clone();
     let engine = engine.clone();
+    let mut timer = OomTimer::new(
+        memory_limit,
+        service.safety_margin,
+        min_interval,
+        max_interval,
+    );
     tokio::spawn(async move {
-        let mut interval = max_interval;
+        // First poll after min_interval (timer.go startLocked).
+        let mut interval = min_interval;
+        let mut previous_state = 0u8;
         loop {
             tokio::time::sleep(interval).await;
             let usage = process_rss_bytes().unwrap_or(0);
-            state.last_usage.store(usage, Ordering::Relaxed);
-            let triggered = if memory_limit > 0 {
-                usage + safety_margin >= memory_limit
+            let available = if memory_limit == 0 || network_extension {
+                available_memory_bytes()
             } else {
-                // available mode trigger margin 32MiB floor.
-                available_memory_bytes().is_some_and(|available| available < 32 * 1024 * 1024)
+                None
             };
-            if triggered {
-                if state.pressure.swap(2, Ordering::Relaxed) != 2 {
-                    state.triggers.fetch_add(1, Ordering::Relaxed);
+            state.last_usage.store(usage, Ordering::Relaxed);
+            let decision = timer.poll(usage, available, Instant::now());
+            interval = decision.interval;
+            state.pressure.store(decision.state, Ordering::Relaxed);
+            let recorder = state.recorder.lock().unwrap().clone();
+            if let Some(recorder) = &recorder {
+                recorder.sample(usage, available, decision.state, 0);
+                if decision.state != previous_state {
+                    recorder.event(serde_json::json!({
+                        "t": "state",
+                        "at": unix_to_rfc3339(unix_now() as i64),
+                        "state": match decision.state {
+                            1 => "armed",
+                            2 => "triggered",
+                            _ => "normal",
+                        },
+                        "memoryBytes": usage,
+                    }));
+                }
+            }
+            previous_state = decision.state;
+            if decision.triggered {
+                state.triggers.fetch_add(1, Ordering::Relaxed);
+                if decision.rate_triggered {
                     engine.log(
-                        LogLevel::Warn,
+                        LogLevel::Error,
                         format!(
-                            "oom-killer: memory pressure triggered (usage {usage} bytes), closing connections"
+                            "memory growth rate critical, usage: {usage}, limit: {memory_limit}, resetting network"
                         ),
                     );
-                    engine.close_all_connections();
+                } else if memory_limit > 0 {
+                    engine.log(
+                        LogLevel::Error,
+                        format!(
+                            "memory threshold reached, usage: {usage}, limit: {memory_limit}, headroom: {}, resetting network",
+                            memory_limit.saturating_sub(usage)
+                        ),
+                    );
+                } else {
+                    engine.log(
+                        LogLevel::Error,
+                        format!(
+                            "memory threshold reached, usage: {usage}, available: {}, resetting network",
+                            available.unwrap_or(0)
+                        ),
+                    );
                 }
-                interval = min_interval;
-            } else {
-                let armed = memory_limit > 0 && usage + safety_margin * 2 >= memory_limit;
-                state
-                    .pressure
-                    .store(if armed { 1 } else { 0 }, Ordering::Relaxed);
-                interval = if armed { min_interval } else { max_interval };
+                engine.close_all_connections();
+                if let Some(recorder) = &recorder {
+                    let after = process_rss_bytes().unwrap_or(0);
+                    recorder.event(serde_json::json!({
+                        "t": "reset",
+                        "at": unix_to_rfc3339(unix_now() as i64),
+                        "reason": if decision.rate_triggered { "rate" } else { "threshold" },
+                        "memoryBytes": usage,
+                        "memoryAfterBytes": after,
+                        "memoryLimit": memory_limit,
+                    }));
+                }
             }
         }
     });
@@ -4749,6 +8261,499 @@ pub(crate) fn usbip_header(code: u16, status: u32) -> [u8; 8] {
     out
 }
 
+// Dynamic usbip host (`sing-usbip` DynamicHost +
+// daemon/started_service_usbip.go): devices provided over
+// the api ProvideUSBDevices bidi stream are shared by the
+// usbip-server service; import forwards USB/IP URBs to the
+// provider and returns its responses.
+
+pub struct UsbUrbResponse {
+    pub status: i32,
+    pub actual_length: i32,
+    pub in_data: Vec<u8>,
+    pub iso_packets: Vec<(i32, i32, i32, i32)>,
+}
+
+pub struct UsbipProvidedDevice {
+    pub device_id: String,
+    pub info: UsbDeviceInfo,
+    pub serial: String,
+    pub product: String,
+    pub attached: AtomicBool,
+    closed: AtomicBool,
+    seq: AtomicU64,
+    pending: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<UsbUrbResponse>>>,
+    send: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
+
+impl UsbipProvidedDevice {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.pending.lock().unwrap().clear();
+    }
+
+    fn deliver(&self, seq: u64, response: UsbUrbResponse) {
+        if let Some(sender) = self.pending.lock().unwrap().remove(&seq) {
+            let _ = sender.send(response);
+        }
+    }
+
+    /// usbProvidedDevice.Submit: forward one URB to the
+    /// provider, await its response (no timeout upstream;
+    /// the import connection task owns cancellation).
+    #[allow(clippy::too_many_arguments)]
+    async fn submit(
+        &self,
+        endpoint: u8,
+        transfer_flags: u32,
+        setup: [u8; 8],
+        transfer_buffer_length: u32,
+        out_data: Vec<u8>,
+        number_of_packets: i32,
+        start_frame: i32,
+        interval: i32,
+        iso_packets: Vec<(i32, i32, i32, i32)>,
+    ) -> Result<UsbUrbResponse, String> {
+        use proto_wire as pw;
+        if self.closed.load(Ordering::Relaxed) {
+            return Err("device detached".into());
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.pending.lock().unwrap().insert(seq, sender);
+        let direction_in = endpoint & 0x80 != 0;
+        let mut request = Vec::new();
+        pw::string(&mut request, 1, &self.device_id);
+        pw::uint64(&mut request, 2, seq);
+        pw::uint64(&mut request, 3, u64::from(endpoint));
+        if direction_in {
+            pw::boolean(&mut request, 4, true);
+        }
+        if transfer_flags != 0 {
+            pw::uint64(&mut request, 5, u64::from(transfer_flags));
+        }
+        pw::bytes(&mut request, 6, &setup);
+        if transfer_buffer_length != 0 {
+            pw::uint64(&mut request, 7, u64::from(transfer_buffer_length));
+        }
+        if !direction_in && !out_data.is_empty() {
+            pw::bytes(&mut request, 8, &out_data);
+        }
+        if number_of_packets != 0 {
+            pw::int32(&mut request, 9, number_of_packets);
+        }
+        if start_frame != 0 {
+            pw::int32(&mut request, 10, start_frame);
+        }
+        if interval != 0 {
+            pw::int32(&mut request, 11, interval);
+        }
+        for (offset, length, actual_length, status) in &iso_packets {
+            let mut packet = Vec::new();
+            pw::int32(&mut packet, 1, *offset);
+            pw::int32(&mut packet, 2, *length);
+            pw::int32(&mut packet, 3, *actual_length);
+            pw::int32(&mut packet, 4, *status);
+            pw::message(&mut request, 12, &packet);
+        }
+        let mut message = Vec::new();
+        pw::message(&mut message, 2, &request);
+        if self.send.send(message).await.is_err() {
+            self.pending.lock().unwrap().remove(&seq);
+            return Err("provider stream closed".into());
+        }
+        match receiver.await {
+            Ok(response) => Ok(response),
+            Err(_) => Err("device detached".into()),
+        }
+    }
+
+    fn abort_endpoint(&self, endpoint: u8) {
+        use proto_wire as pw;
+        let mut abort = Vec::new();
+        pw::string(&mut abort, 1, &self.device_id);
+        pw::uint64(&mut abort, 2, u64::from(endpoint));
+        let mut message = Vec::new();
+        pw::message(&mut message, 3, &abort);
+        let _ = self.send.try_send(message);
+    }
+}
+
+#[derive(Default)]
+pub struct UsbipDynamicHost {
+    devices: Mutex<HashMap<String, Arc<UsbipProvidedDevice>>>,
+}
+
+impl UsbipDynamicHost {
+    fn add(&self, device: Arc<UsbipProvidedDevice>) -> Option<Arc<UsbipProvidedDevice>> {
+        self.devices
+            .lock()
+            .unwrap()
+            .insert(device.info.bus_id.clone(), device)
+    }
+
+    fn remove(&self, bus_id: &str) {
+        if let Some(device) = self.devices.lock().unwrap().remove(bus_id) {
+            device.close();
+        }
+    }
+
+    fn get(&self, bus_id: &str) -> Option<Arc<UsbipProvidedDevice>> {
+        self.devices.lock().unwrap().get(bus_id).cloned()
+    }
+
+    fn list(&self) -> Vec<Arc<UsbipProvidedDevice>> {
+        let mut devices: Vec<_> = self.devices.lock().unwrap().values().cloned().collect();
+        devices.sort_by(|a, b| a.info.bus_id.cmp(&b.info.bus_id));
+        devices
+    }
+}
+
+fn usbip_dynamic_host(engine: &Engine, tag: &str) -> Arc<UsbipDynamicHost> {
+    engine
+        .usbip_dynamic
+        .lock()
+        .unwrap()
+        .entry(tag.to_string())
+        .or_insert_with(|| Arc::new(UsbipDynamicHost::default()))
+        .clone()
+}
+
+/// Parse one USBProviderMessage; returns (kind, payload).
+fn proto_submessage(request: &[u8], wanted: u32) -> Option<Vec<u8>> {
+    let mut reader = proto_wire::Reader::new(request);
+    while let Some((field, _, value)) = reader.next_field() {
+        if field == wanted {
+            if let proto_wire::FieldValue::Bytes(bytes) = value {
+                return Some(bytes.to_vec());
+            }
+        }
+    }
+    None
+}
+
+fn proto_all_submessages(request: &[u8], wanted: u32) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut reader = proto_wire::Reader::new(request);
+    while let Some((field, _, value)) = reader.next_field() {
+        if field == wanted {
+            if let proto_wire::FieldValue::Bytes(bytes) = value {
+                out.push(bytes.to_vec());
+            }
+        }
+    }
+    out
+}
+
+fn proto_varint(request: &[u8], wanted: u32) -> u64 {
+    proto_wire::Reader::new(request)
+        .varint_field(wanted)
+        .unwrap_or(0)
+}
+
+fn proto_bytes(request: &[u8], wanted: u32) -> Vec<u8> {
+    proto_submessage(request, wanted).unwrap_or_default()
+}
+
+/// daemon ProvideUSBDevices bidi stream.
+async fn api_provide_usb_devices(
+    engine: Arc<Engine>,
+    mut client_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> (i32, String) {
+    use proto_wire as pw;
+    // device_id -> (server_tag, bus_id, device)
+    let mut devices: HashMap<String, (String, String, Arc<UsbipProvidedDevice>)> = HashMap::new();
+    while let Some(message) = client_rx.recv().await {
+        if let Some(attach) = proto_submessage(&message, 1) {
+            let server_tag = pw::Reader::new(&attach).string_field(1).unwrap_or_default();
+            let descriptor = proto_submessage(&attach, 2);
+            let device_id = descriptor
+                .as_deref()
+                .and_then(|d| pw::Reader::new(d).string_field(1))
+                .unwrap_or_default();
+            let result = (|| -> Result<Arc<UsbipProvidedDevice>, String> {
+                let service = engine
+                    .options
+                    .services
+                    .iter()
+                    .find(|s| s.tag == server_tag)
+                    .ok_or_else(|| format!("usbip-server not found: {server_tag}"))?;
+                if service.service_type != "usbip-server" || service.usbip_provider != "dynamic" {
+                    return Err(format!(
+                        "service {server_tag} is not a dynamic usbip-server"
+                    ));
+                }
+                let descriptor = descriptor
+                    .clone()
+                    .ok_or_else(|| "missing device descriptor".to_string())?;
+                let mut interfaces = Vec::new();
+                for interface in proto_all_submessages(&descriptor, 13) {
+                    interfaces.push((
+                        proto_varint(&interface, 1) as u8,
+                        proto_varint(&interface, 2) as u8,
+                        proto_varint(&interface, 3) as u8,
+                    ));
+                }
+                let info = UsbDeviceInfo {
+                    path: String::new(),
+                    bus_id: device_id.clone(),
+                    bus_num: proto_varint(&descriptor, 2) as u32,
+                    dev_num: proto_varint(&descriptor, 3) as u32,
+                    speed: proto_varint(&descriptor, 4) as u32,
+                    vendor_id: proto_varint(&descriptor, 5) as u16,
+                    product_id: proto_varint(&descriptor, 6) as u16,
+                    bcd_device: proto_varint(&descriptor, 7) as u16,
+                    device_class: proto_varint(&descriptor, 8) as u8,
+                    device_sub_class: proto_varint(&descriptor, 9) as u8,
+                    device_protocol: proto_varint(&descriptor, 10) as u8,
+                    configuration_value: proto_varint(&descriptor, 11) as u8,
+                    num_configurations: proto_varint(&descriptor, 12) as u8,
+                    interfaces,
+                };
+                Ok(Arc::new(UsbipProvidedDevice {
+                    device_id: device_id.clone(),
+                    info,
+                    serial: pw::Reader::new(&descriptor)
+                        .string_field(14)
+                        .unwrap_or_default(),
+                    product: pw::Reader::new(&descriptor)
+                        .string_field(15)
+                        .unwrap_or_default(),
+                    attached: AtomicBool::new(false),
+                    closed: AtomicBool::new(false),
+                    seq: AtomicU64::new(0),
+                    pending: Mutex::new(HashMap::new()),
+                    send: tx.clone(),
+                }))
+            })();
+            match result {
+                Ok(device) => {
+                    let bus_id = device.info.bus_id.clone();
+                    let host = usbip_dynamic_host(&engine, &server_tag);
+                    if let Some(previous) = host.add(device.clone()) {
+                        previous.close();
+                    }
+                    if let Some((_, _, previous)) = devices.insert(
+                        device_id.clone(),
+                        (server_tag.clone(), bus_id.clone(), device),
+                    ) {
+                        previous.close();
+                    }
+                    let mut ready = Vec::new();
+                    pw::string(&mut ready, 1, &device_id);
+                    pw::string(&mut ready, 2, &bus_id);
+                    let mut out = Vec::new();
+                    pw::message(&mut out, 1, &ready);
+                    if tx.send(out).await.is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let mut usb_error = Vec::new();
+                    pw::string(&mut usb_error, 1, &device_id);
+                    pw::string(&mut usb_error, 2, &error);
+                    let mut out = Vec::new();
+                    pw::message(&mut out, 4, &usb_error);
+                    if tx.send(out).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        } else if let Some(detach) = proto_submessage(&message, 2) {
+            let device_id = pw::Reader::new(&detach).string_field(1).unwrap_or_default();
+            if let Some((server_tag, bus_id, device)) = devices.remove(&device_id) {
+                usbip_dynamic_host(&engine, &server_tag).remove(&bus_id);
+                device.close();
+            }
+        } else if let Some(response) = proto_submessage(&message, 3) {
+            let device_id = pw::Reader::new(&response)
+                .string_field(1)
+                .unwrap_or_default();
+            if let Some((_, _, device)) = devices.get(&device_id) {
+                let mut iso_packets = Vec::new();
+                for packet in proto_all_submessages(&response, 6) {
+                    iso_packets.push((
+                        proto_varint(&packet, 1) as i32,
+                        proto_varint(&packet, 2) as i32,
+                        proto_varint(&packet, 3) as i32,
+                        proto_varint(&packet, 4) as i32,
+                    ));
+                }
+                device.deliver(
+                    proto_varint(&response, 2),
+                    UsbUrbResponse {
+                        status: proto_varint(&response, 3) as i32,
+                        actual_length: proto_varint(&response, 4) as i32,
+                        in_data: proto_bytes(&response, 5),
+                        iso_packets,
+                    },
+                );
+            }
+        }
+    }
+    for (server_tag, bus_id, device) in devices.values() {
+        usbip_dynamic_host(&engine, server_tag).remove(bus_id);
+        device.close();
+    }
+    (GRPC_OK, String::new())
+}
+
+/// USB/IP URB forwarding loop after a successful dynamic
+/// import (kernel usbip protocol: CMD_SUBMIT/CMD_UNLINK ->
+/// RET_SUBMIT/RET_UNLINK, 48-byte headers).
+async fn usbip_forward_urbs(
+    _engine: Arc<Engine>,
+    stream: BoxStream,
+    device: Arc<UsbipProvidedDevice>,
+) {
+    device.attached.store(true, Ordering::Relaxed);
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
+    let (ret_tx, mut ret_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = ret_rx.recv().await {
+            if write_half.write_all(&frame).await.is_err() {
+                break;
+            }
+            let _ = write_half.flush().await;
+        }
+    });
+    let inflight: Arc<Mutex<HashMap<u32, u8>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut header = [0u8; 48];
+    while read_half.read_exact(&mut header).await.is_ok() {
+        let u32_at =
+            |offset: usize| u32::from_be_bytes(header[offset..offset + 4].try_into().unwrap());
+        let command = u32_at(0);
+        let seqnum = u32_at(4);
+        let direction = u32_at(12);
+        let ep = u32_at(16);
+        match command {
+            1 => {
+                // CMD_SUBMIT
+                let transfer_flags = u32_at(20);
+                let transfer_buffer_length = u32_at(24);
+                let start_frame = u32_at(28) as i32;
+                let number_of_packets = u32_at(32) as i32;
+                let interval = u32_at(36) as i32;
+                let mut setup = [0u8; 8];
+                setup.copy_from_slice(&header[40..48]);
+                let endpoint = (ep as u8) | if direction == 1 { 0x80 } else { 0 };
+                let mut out_data = Vec::new();
+                if direction == 0 && transfer_buffer_length > 0 {
+                    out_data = vec![0u8; transfer_buffer_length as usize];
+                    if read_half.read_exact(&mut out_data).await.is_err() {
+                        break;
+                    }
+                }
+                let mut iso_packets = Vec::new();
+                if number_of_packets > 0 {
+                    let mut iso_buf = vec![0u8; number_of_packets as usize * 16];
+                    if read_half.read_exact(&mut iso_buf).await.is_err() {
+                        break;
+                    }
+                    for chunk in iso_buf.as_chunks::<16>().0 {
+                        let get =
+                            |o: usize| i32::from_be_bytes(chunk[o..o + 4].try_into().unwrap());
+                        iso_packets.push((get(0), get(4), get(8), get(12)));
+                    }
+                }
+                inflight.lock().unwrap().insert(seqnum, endpoint);
+                let device = device.clone();
+                let ret_tx = ret_tx.clone();
+                let inflight = inflight.clone();
+                tokio::spawn(async move {
+                    let result = device
+                        .submit(
+                            endpoint,
+                            transfer_flags,
+                            setup,
+                            transfer_buffer_length,
+                            out_data,
+                            number_of_packets,
+                            start_frame,
+                            interval,
+                            iso_packets,
+                        )
+                        .await;
+                    inflight.lock().unwrap().remove(&seqnum);
+                    let mut frame = Vec::with_capacity(48);
+                    frame.extend_from_slice(&3u32.to_be_bytes()); // RET_SUBMIT
+                    frame.extend_from_slice(&seqnum.to_be_bytes());
+                    frame.extend_from_slice(&0u32.to_be_bytes());
+                    frame.extend_from_slice(&direction.to_be_bytes());
+                    frame.extend_from_slice(&ep.to_be_bytes());
+                    match result {
+                        Ok(response) => {
+                            frame.extend_from_slice(&response.status.to_be_bytes());
+                            let actual = if response.actual_length >= 0 {
+                                response.actual_length as u32
+                            } else if direction == 1 {
+                                response.in_data.len() as u32
+                            } else {
+                                0
+                            };
+                            frame.extend_from_slice(&actual.to_be_bytes());
+                            frame.extend_from_slice(&start_frame.to_be_bytes());
+                            frame.extend_from_slice(
+                                &(response.iso_packets.len() as i32).to_be_bytes(),
+                            );
+                            frame.extend_from_slice(&0i32.to_be_bytes());
+                            frame.extend_from_slice(&[0u8; 8]);
+                            if direction == 1 {
+                                let take = (actual as usize).min(response.in_data.len());
+                                frame.extend_from_slice(&response.in_data[..take]);
+                            }
+                            for (offset, length, actual_length, status) in &response.iso_packets {
+                                frame.extend_from_slice(&offset.to_be_bytes());
+                                frame.extend_from_slice(&length.to_be_bytes());
+                                frame.extend_from_slice(&actual_length.to_be_bytes());
+                                frame.extend_from_slice(&status.to_be_bytes());
+                            }
+                        }
+                        Err(_) => {
+                            // -ENODEV
+                            frame.extend_from_slice(&(-19i32).to_be_bytes());
+                            frame.extend_from_slice(&0u32.to_be_bytes());
+                            frame.extend_from_slice(&start_frame.to_be_bytes());
+                            frame.extend_from_slice(&0i32.to_be_bytes());
+                            frame.extend_from_slice(&0i32.to_be_bytes());
+                            frame.extend_from_slice(&[0u8; 8]);
+                        }
+                    }
+                    let _ = ret_tx.send(frame).await;
+                });
+            }
+            2 => {
+                // CMD_UNLINK
+                let seqnum_to_unlink = u32_at(20);
+                let endpoint = inflight.lock().unwrap().remove(&seqnum_to_unlink);
+                let status: i32 = match endpoint {
+                    Some(endpoint) => {
+                        device.abort_endpoint(endpoint);
+                        -104 // -ECONNRESET
+                    }
+                    None => 0,
+                };
+                let mut frame = Vec::with_capacity(48);
+                frame.extend_from_slice(&4u32.to_be_bytes()); // RET_UNLINK
+                frame.extend_from_slice(&seqnum.to_be_bytes());
+                frame.extend_from_slice(&0u32.to_be_bytes());
+                frame.extend_from_slice(&0u32.to_be_bytes());
+                frame.extend_from_slice(&0u32.to_be_bytes());
+                frame.extend_from_slice(&status.to_be_bytes());
+                frame.extend_from_slice(&[0u8; 24]);
+                if ret_tx.send(frame).await.is_err() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    device.attached.store(false, Ordering::Relaxed);
+    drop(ret_tx);
+    writer.abort();
+}
+
 /// Enumerate /sys/bus/usb/devices (Linux default provider).
 fn usbip_enumerate_sysfs(matches: &[option::UsbipDeviceMatch]) -> Vec<UsbDeviceInfo> {
     let mut devices = Vec::new();
@@ -4823,6 +8828,7 @@ fn usbip_enumerate_sysfs(matches: &[option::UsbipDeviceMatch]) -> Vec<UsbDeviceI
 async fn handle_usbip_server(
     engine: Arc<Engine>,
     mut stream: BoxStream,
+    tag: String,
     provider: String,
     matches: Vec<option::UsbipDeviceMatch>,
 ) {
@@ -4838,9 +8844,11 @@ async fn handle_usbip_server(
     match code {
         USBIP_OP_REQ_DEVLIST => {
             let devices = if provider == "dynamic" {
-                // DynamicHost devices arrive via the daemon
-                // ProvideUSBDevices stream, not ported: empty.
-                Vec::new()
+                usbip_dynamic_host(&engine, &tag)
+                    .list()
+                    .iter()
+                    .map(|device| device.info.clone())
+                    .collect()
             } else {
                 usbip_enumerate_sysfs(&matches)
             };
@@ -4862,10 +8870,34 @@ async fn handle_usbip_server(
             }
             let end = bus_id_buf.iter().position(|b| *b == 0).unwrap_or(32);
             let bus_id = String::from_utf8_lossy(&bus_id_buf[..end]).into_owned();
-            // URB forwarding to a real device is not ported.
+            if provider == "dynamic" {
+                match usbip_dynamic_host(&engine, &tag).get(&bus_id) {
+                    Some(device) => {
+                        let mut out = usbip_header(USBIP_OP_REP_IMPORT, 0).to_vec();
+                        out.extend_from_slice(&usbip_encode_device(&device.info));
+                        if stream.write_all(&out).await.is_err() {
+                            return;
+                        }
+                        let _ = stream.flush().await;
+                        usbip_forward_urbs(engine, stream, device).await;
+                        return;
+                    }
+                    None => {
+                        // OpStatusDeviceError = 3.
+                        let out = usbip_header(USBIP_OP_REP_IMPORT, 3);
+                        let _ = stream.write_all(&out).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+                }
+            }
+            // Default provider: URB forwarding to a real sysfs
+            // device (usbfs) is not ported.
             engine.log(
                 LogLevel::Warn,
-                format!("usbip-server: import {bus_id} rejected, URB forwarding unimplemented"),
+                format!(
+                    "usbip-server: import {bus_id} rejected, default-provider URB forwarding unimplemented"
+                ),
             );
             // OpStatusDeviceError = 3.
             let out = usbip_header(USBIP_OP_REP_IMPORT, 3);
@@ -4882,15 +8914,257 @@ async fn start_usbip_server(
 ) -> Result<(), CoreError> {
     let provider = service.usbip_provider.clone();
     let matches = service.usbip_devices.clone();
+    let tag = service.tag.clone();
+    if provider == "dynamic" {
+        usbip_dynamic_host(engine, &tag);
+    }
     serve_tcp(engine, service, &[], move |engine, stream, _| {
         let provider = provider.clone();
         let matches = matches.clone();
+        let tag = tag.clone();
         async move {
-            handle_usbip_server(engine, stream, provider, matches).await;
+            handle_usbip_server(engine, stream, tag, provider, matches).await;
         }
     })
     .await?;
     Ok(())
+}
+
+/// Dial the usbip server honoring domain_resolver, detour and
+/// the full DialerOptions (service/usbip/client.go).
+async fn usbip_client_connect(
+    engine: &Arc<Engine>,
+    service: &option::Service,
+) -> Result<BoxStream, CoreError> {
+    use adapter::DialContext;
+    let server = service.server.clone().unwrap_or_default();
+    let port = service.server_port.unwrap_or(3240);
+    let resolver = &service.domain_resolver;
+    let default_resolver = engine.options.route.default_domain_resolver.as_ref();
+    let server_tag = resolver
+        .as_ref()
+        .and_then(|r| r.server_tag())
+        .or_else(|| default_resolver.and_then(|r| r.server_tag()));
+    let strategy = resolver
+        .as_ref()
+        .and_then(|r| r.strategy.as_deref())
+        .or_else(|| default_resolver.and_then(|r| r.strategy.as_deref()));
+    let ips = engine
+        .resolve_domain(&server, server_tag, strategy, &service.tag, true)
+        .await?;
+    let mut last_err = msg("usbip-client: server did not resolve");
+    for ip in ips {
+        let target = common::Target {
+            host: ip.to_string(),
+            port,
+            network: "tcp".into(),
+            inbound: service.tag.clone(),
+            meta: Default::default(),
+        };
+        let dial = common::with_dialer_options(
+            service.dialer.clone(),
+            engine.dial_detour(service.detour.as_deref(), &target),
+        );
+        match dial.await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Parse vhci_hcd status file rows
+/// (`hub port sta spd dev sockfd local_busid`); returns the
+/// first free (VDEV_ST_NOTASSIGNED=1) port.
+fn vhci_free_port(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let Ok(port) = fields[1].parse::<u32>() else {
+            continue;
+        };
+        if fields[2] == "1" {
+            return Some(port);
+        }
+    }
+    None
+}
+
+/// Attach one imported device through Linux vhci_hcd
+/// (sing-usbip client VHCI): raw socket fd handed to the
+/// kernel via the sysfs attach file, which then speaks the
+/// URB protocol itself. Requires a direct connection (a
+/// detour/dialer socket has no usable raw fd) and root.
+async fn usbip_vhci_attach(
+    engine: &Arc<Engine>,
+    service: &option::Service,
+    device: &UsbDeviceInfo,
+) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (engine, service);
+        engine.log(
+            LogLevel::Warn,
+            format!(
+                "usbip-client: VHCI attach for {} is only supported on Linux",
+                device.bus_id
+            ),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if service.detour.is_some() || !service.dialer.is_empty() {
+            engine.log(
+                LogLevel::Warn,
+                format!(
+                    "usbip-client: cannot VHCI-attach {} through detour/dialer options (no raw socket fd)",
+                    device.bus_id
+                ),
+            );
+            return;
+        }
+        let status_path = "/sys/devices/platform/vhci_hcd.0/status";
+        let status = match std::fs::read_to_string(status_path) {
+            Ok(status) => status,
+            Err(e) => {
+                engine.log(
+                    LogLevel::Warn,
+                    format!(
+                        "usbip-client: vhci_hcd not available for {}: {e}",
+                        device.bus_id
+                    ),
+                );
+                return;
+            }
+        };
+        let Some(vhci_port) = vhci_free_port(&status) else {
+            engine.log(
+                LogLevel::Warn,
+                format!("usbip-client: no free vhci port for {}", device.bus_id),
+            );
+            return;
+        };
+        // Fresh direct connection for the import.
+        let server = service.server.clone().unwrap_or_default();
+        let port = service.server_port.unwrap_or(3240);
+        let resolver = &service.domain_resolver;
+        let default_resolver = engine.options.route.default_domain_resolver.as_ref();
+        let server_tag = resolver
+            .as_ref()
+            .and_then(|r| r.server_tag())
+            .or_else(|| default_resolver.and_then(|r| r.server_tag()));
+        let strategy = resolver
+            .as_ref()
+            .and_then(|r| r.strategy.as_deref())
+            .or_else(|| default_resolver.and_then(|r| r.strategy.as_deref()));
+        let ips = match engine
+            .resolve_domain(&server, server_tag, strategy, &service.tag, true)
+            .await
+        {
+            Ok(ips) => ips,
+            Err(e) => {
+                engine.log(
+                    LogLevel::Warn,
+                    format!("usbip-client: resolve for VHCI attach failed: {e}"),
+                );
+                return;
+            }
+        };
+        let mut stream = None;
+        for ip in ips {
+            if let Ok(connected) =
+                tokio::net::TcpStream::connect(std::net::SocketAddr::new(ip, port)).await
+            {
+                stream = Some(connected);
+                break;
+            }
+        }
+        let Some(mut stream) = stream else {
+            engine.log(
+                LogLevel::Warn,
+                format!(
+                    "usbip-client: connect for VHCI attach of {} failed",
+                    device.bus_id
+                ),
+            );
+            return;
+        };
+        let mut request = usbip_header(USBIP_OP_REQ_IMPORT, 0).to_vec();
+        let mut bus_id = [0u8; 32];
+        let bus_bytes = device.bus_id.as_bytes();
+        bus_id[..bus_bytes.len().min(31)].copy_from_slice(&bus_bytes[..bus_bytes.len().min(31)]);
+        request.extend_from_slice(&bus_id);
+        if stream.write_all(&request).await.is_err() {
+            return;
+        }
+        let mut header = [0u8; 8];
+        if stream.read_exact(&mut header).await.is_err() {
+            return;
+        }
+        let status_code = u32::from_be_bytes(header[4..8].try_into().unwrap());
+        if status_code != 0 {
+            engine.log(
+                LogLevel::Warn,
+                format!(
+                    "usbip-client: import {} failed with status {status_code}",
+                    device.bus_id
+                ),
+            );
+            return;
+        }
+        let mut device_buf = vec![0u8; 312];
+        if stream.read_exact(&mut device_buf).await.is_err() {
+            return;
+        }
+        let devid = (device.bus_num << 16) | device.dev_num;
+        let attach = format!(
+            "{} {} {} {}",
+            vhci_port,
+            stream.as_raw_fd(),
+            devid,
+            device.speed
+        );
+        match std::fs::write("/sys/devices/platform/vhci_hcd.0/attach", &attach) {
+            Ok(()) => {
+                engine.log(
+                    LogLevel::Info,
+                    format!(
+                        "usbip-client: attached {} to vhci port {vhci_port}",
+                        device.bus_id
+                    ),
+                );
+                // The kernel owns the socket now; keep the fd
+                // open until the port leaves the used state.
+                tokio::spawn(async move {
+                    let _stream = stream;
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let Ok(status) = std::fs::read_to_string(status_path) else {
+                            break;
+                        };
+                        let still_used = status.lines().any(|line| {
+                            let fields: Vec<&str> = line.split_whitespace().collect();
+                            fields.len() >= 3
+                                && fields[1] == vhci_port.to_string()
+                                && fields[2] != "1"
+                        });
+                        if !still_used {
+                            break;
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                engine.log(
+                    LogLevel::Warn,
+                    format!("usbip-client: vhci attach {} failed: {e}", device.bus_id),
+                );
+            }
+        }
+    }
 }
 
 async fn start_usbip_client(
@@ -4902,38 +9176,18 @@ async fn start_usbip_client(
     };
     let port = service.server_port.unwrap_or(3240);
     let server = server.clone();
-    let resolver = service.domain_resolver.clone();
     let matches = service.usbip_devices.clone();
+    let client_service = service.clone();
     let engine = engine.clone();
     tokio::spawn(async move {
-        // Deviation: VHCI attach is not ported; the client
-        // connects, lists devices and logs matches. The server
+        // The client lists devices and VHCI-attaches matches
+        // on Linux (direct connections only). The server
         // domain resolves through domain_resolver/domain_strategy
         // (dialer semantics), falling back to route default
-        // resolver server for a strategy-only resolver.
-        let connect_result = async {
-            let default_resolver = engine.options.route.default_domain_resolver.as_ref();
-            let server_tag = resolver
-                .as_ref()
-                .and_then(|r| r.server_tag())
-                .or_else(|| default_resolver.and_then(|r| r.server_tag()));
-            let strategy = resolver
-                .as_ref()
-                .and_then(|r| r.strategy.as_deref())
-                .or_else(|| default_resolver.and_then(|r| r.strategy.as_deref()));
-            let ips = engine
-                .resolve_domain(&server, server_tag, strategy, "", true)
-                .await?;
-            let mut last_err = msg("usbip-client: server did not resolve");
-            for ip in ips {
-                match common::connect_tcp(SocketAddr::new(ip, port)).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(e) => last_err = e.into(),
-                }
-            }
-            Err(last_err)
-        }
-        .await;
+        // resolver server for a strategy-only resolver, and the
+        // dial honors detour + DialerOptions
+        // (service/usbip/client.go dialer.NewWithOptions).
+        let connect_result = usbip_client_connect(&engine, &client_service).await;
         match connect_result {
             Ok(mut stream) => {
                 let request = usbip_header(USBIP_OP_REQ_DEVLIST, 0);
@@ -4971,13 +9225,16 @@ async fn start_usbip_client(
                     engine.log(
                         LogLevel::Info,
                         format!(
-                            "usbip-client: device {} {:04x}:{:04x} {} (VHCI attach unimplemented)",
+                            "usbip-client: device {} {:04x}:{:04x} {}",
                             device.bus_id,
                             device.vendor_id,
                             device.product_id,
                             if matched { "matched" } else { "not matched" }
                         ),
                     );
+                    if matched {
+                        usbip_vhci_attach(&engine, &client_service, &device).await;
+                    }
                 }
             }
             Err(e) => {
@@ -5914,6 +10171,10 @@ struct CredentialProxy {
     /// Usage accounting when usages_path is configured and
     /// loaded (a corrupt file disables it, official Load).
     usage: Option<Arc<UsageTracker>>,
+    /// Credentials read once at Start (service.go Start
+    /// platformReadCredentials); refreshed in place when the
+    /// OAuth token nears expiry (credential.go needsRefresh).
+    credentials: Mutex<Option<serde_json::Value>>,
 }
 
 impl CredentialProxy {
@@ -5982,6 +10243,209 @@ impl CredentialProxy {
                 .to_string();
             Ok((token.to_string(), account, false))
         }
+    }
+
+    fn cached_credentials(&self) -> Option<serde_json::Value> {
+        self.credentials.lock().unwrap().clone()
+    }
+
+    fn api_key_mode_cached(&self) -> bool {
+        self.kind == "ocm"
+            && self
+                .cached_credentials()
+                .is_some_and(|c| !c["OPENAI_API_KEY"].as_str().unwrap_or_default().is_empty())
+    }
+
+    /// credential.go needsRefresh: ccm expiresAt within the
+    /// 60s buffer; ocm last_refresh at least 8 days old (or
+    /// absent) with a refresh token and no API key.
+    fn needs_refresh(&self, credentials: &serde_json::Value) -> bool {
+        if self.kind == "ccm" {
+            let expires_at = credentials["claudeAiOauth"]["expiresAt"]
+                .as_i64()
+                .unwrap_or(0);
+            expires_at != 0 && (unix_now() as i64) * 1000 >= expires_at - 60_000
+        } else {
+            if !credentials["OPENAI_API_KEY"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty()
+            {
+                return false;
+            }
+            if credentials["tokens"]["refresh_token"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty()
+            {
+                return false;
+            }
+            match credentials["last_refresh"]
+                .as_str()
+                .and_then(rfc3339_to_unix)
+            {
+                None => true,
+                Some(last) => unix_now() as i64 - last >= 8 * 24 * 3600,
+            }
+        }
+    }
+
+    /// getAccessToken (service.go): refresh + persist when
+    /// needed, else the cached token.
+    async fn access_token_refresh(
+        &self,
+        engine: &Arc<Engine>,
+    ) -> Result<(String, String, bool), String> {
+        let credentials = match self.cached_credentials() {
+            Some(c) => c,
+            None => {
+                let loaded = self.load_credentials()?;
+                *self.credentials.lock().unwrap() = Some(loaded.clone());
+                loaded
+            }
+        };
+        if !self.needs_refresh(&credentials) {
+            return self.access_token(&credentials);
+        }
+        let refreshed = self.refresh_credentials(engine, &credentials).await?;
+        *self.credentials.lock().unwrap() = Some(refreshed.clone());
+        // platformWriteCredentials: 0600, indent 2; a persist
+        // failure only warns upstream.
+        let path = self.default_credential_path();
+        let encoded = serde_json::to_vec_pretty(&refreshed).unwrap_or_default();
+        if let Err(e) = std::fs::write(&path, encoded) {
+            engine.log(LogLevel::Warn, format!("persist refreshed token: {e}"));
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        self.access_token(&refreshed)
+    }
+
+    async fn refresh_credentials(
+        &self,
+        engine: &Arc<Engine>,
+        credentials: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        // credential.go refreshToken request shapes.
+        let (refresh_token, client_id, token_base, token_path, scope) = if self.kind == "ccm" {
+            (
+                credentials["claudeAiOauth"]["refreshToken"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+                "https://console.anthropic.com",
+                "/v1/oauth/token",
+                None,
+            )
+        } else {
+            (
+                credentials["tokens"]["refresh_token"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                "app_EMoamEEZ73f0CkXaXp7hrann",
+                "https://auth.openai.com",
+                "/oauth/token",
+                Some("openid profile email"),
+            )
+        };
+        if refresh_token.is_empty() {
+            return Err("refresh token is empty".into());
+        }
+        let mut payload = serde_json::json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+        });
+        if let Some(scope) = scope {
+            payload["scope"] = serde_json::json!(scope);
+        }
+        let body = serde_json::to_vec(&payload).unwrap_or_default();
+        // A host/test upstream override also serves the token
+        // endpoint so refresh is testable offline.
+        let base = self
+            .upstream_override
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| token_base.to_string());
+        let (mut upstream, host, base_path) = dial_upstream(engine, self, &base)
+            .await
+            .map_err(|e| e.to_string())?;
+        let head = format!(
+            "POST {base_path}{token_path} HTTP/1.1\r\nHost: {host}\r\n             Content-Type: application/json\r\nAccept: application/json\r\n             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        upstream
+            .write_all(head.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        upstream.write_all(&body).await.map_err(|e| e.to_string())?;
+        let _ = upstream.flush().await;
+        let (status, headers, rest) = read_proxy_response_head(&mut upstream)
+            .await
+            .ok_or("refresh failed: no response")?;
+        let (mode, remaining) = if proxy_header(&headers, "transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            (ProxyBodyMode::Chunked, None)
+        } else if let Some(length) =
+            proxy_header(&headers, "content-length").and_then(|v| v.parse::<usize>().ok())
+        {
+            (ProxyBodyMode::Length, Some(length))
+        } else {
+            (ProxyBodyMode::Eof, None)
+        };
+        let mut decoder = ProxyBodyDecoder::new(rest, mode, remaining);
+        let mut response_body = Vec::new();
+        while let Some(chunk) = decoder.next_piece(&mut upstream).await {
+            response_body.extend_from_slice(&chunk);
+            if response_body.len() > 1024 * 1024 {
+                break;
+            }
+        }
+        if status != 200 {
+            return Err(format!(
+                "refresh failed: {status} {}",
+                String::from_utf8_lossy(&response_body)
+            ));
+        }
+        let token: serde_json::Value =
+            serde_json::from_slice(&response_body).map_err(|e| format!("decode response: {e}"))?;
+        let mut refreshed = credentials.clone();
+        if self.kind == "ccm" {
+            let oauth = &mut refreshed["claudeAiOauth"];
+            oauth["accessToken"] = token["access_token"].clone();
+            if !token["refresh_token"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty()
+            {
+                oauth["refreshToken"] = token["refresh_token"].clone();
+            }
+            let expires_in = token["expires_in"].as_i64().unwrap_or(0);
+            oauth["expiresAt"] = serde_json::json!((unix_now() as i64) * 1000 + expires_in * 1000);
+        } else {
+            if refreshed["tokens"].is_null() {
+                refreshed["tokens"] = serde_json::json!({});
+            }
+            for (from, to) in [
+                ("id_token", "id_token"),
+                ("access_token", "access_token"),
+                ("refresh_token", "refresh_token"),
+            ] {
+                if !token[from].as_str().unwrap_or_default().is_empty() {
+                    refreshed["tokens"][to] = token[from].clone();
+                }
+            }
+            refreshed["last_refresh"] = serde_json::json!(unix_to_rfc3339(unix_now() as i64));
+        }
+        Ok(refreshed)
     }
 
     fn upstream_base(&self, api_key_mode: bool) -> String {
@@ -6931,32 +11395,9 @@ async fn handle_credential_proxy(
         }
         return;
     }
-    let credentials = match proxy.load_credentials() {
-        Ok(c) => c,
-        Err(_) => {
-            write_proxy_error(
-                &mut stream,
-                401,
-                "authentication_error",
-                "Authentication failed",
-            )
-            .await;
-            return;
-        }
-    };
-    let (access_token, account_id, api_key_mode) = match proxy.access_token(&credentials) {
-        Ok(v) => v,
-        Err(_) => {
-            write_proxy_error(
-                &mut stream,
-                401,
-                "authentication_error",
-                "Authentication failed",
-            )
-            .await;
-            return;
-        }
-    };
+    // ServeHTTP order: path, ocm mode/chat check, user auth,
+    // then getAccessToken (with refresh).
+    let api_key_mode = proxy.api_key_mode_cached();
     let proxy_path = if proxy.kind == "ocm" && !api_key_mode {
         if request.path == "/v1/chat/completions" {
             write_proxy_error(
@@ -7002,6 +11443,20 @@ async fn handle_credential_proxy(
             }
         }
     }
+    let (access_token, account_id, api_key_mode) = match proxy.access_token_refresh(&engine).await {
+        Ok(v) => v,
+        Err(e) => {
+            engine.log(LogLevel::Error, format!("get access token: {e}"));
+            write_proxy_error(
+                &mut stream,
+                401,
+                "authentication_error",
+                "Authentication failed",
+            )
+            .await;
+            return;
+        }
+    };
     if proxy.kind == "ocm"
         && request
             .header("upgrade")
@@ -7177,8 +11632,20 @@ async fn start_credential_proxy(
                 .cloned(),
         ),
         usage,
+        credentials: Mutex::new(None),
     });
-    serve_tcp(
+    // Start reads credentials and fails startup when they are
+    // unreadable (service.go Start platformReadCredentials).
+    let credentials = proxy
+        .load_credentials()
+        .map_err(|e| msg(format!("read credentials: {e}")))?;
+    if proxy.kind == "ccm" && credentials.get("claudeAiOauth").is_none() {
+        return Err(msg(
+            "read credentials: claudeAiOauth field not found in credentials",
+        ));
+    }
+    *proxy.credentials.lock().unwrap() = Some(credentials);
+    serve_tcp_http(
         engine,
         service,
         &["h2", "http/1.1"],
@@ -7197,34 +11664,62 @@ async fn start_credential_proxy(
 
 /// Fields of a configured service this runtime cannot honor;
 /// startup fails listing all of them.
-pub(crate) fn service_unimplemented(service: &option::Service) -> Vec<String> {
+///
+/// Listen `detour` is deliberately not listed: upstream
+/// services take the raw TCP listener from
+/// `common/listener.Listener.ListenTCP` and serve HTTP on it
+/// directly (service/api, ssmapi, derp, ccm, ocm,
+/// protocol/hysteria2 realm, usbip server), so the
+/// InboundDetour metadata the listener loop would set is never
+/// produced; resolved's handler overwrites the inbound tag and
+/// goes to the DNS router without consulting it. A service
+/// listen detour is therefore accepted and ignored upstream,
+/// and here too.
+pub(crate) fn service_unimplemented(
+    options: &option::Options,
+    service: &option::Service,
+) -> Vec<String> {
     let mut bad = Vec::new();
     let label = format!("service {}[{}]", service.service_type, service.tag);
-    match service.service_type.as_str() {
-        "derp" => {
-            if !service.verify_client_endpoint.is_empty() {
-                bad.push(format!("{label} verify_client_endpoint unimplemented"));
-            }
-            if !service.verify_client_inbound.is_empty() {
-                bad.push(format!("{label} verify_client_inbound unimplemented"));
+    if service.service_type == "derp" {
+        // service/derp/service.go Start validation wording.
+        for inbound_tag in &service.verify_client_inbound {
+            match options.inbounds.iter().find(|i| &i.tag == inbound_tag) {
+                None => bad.push(format!(
+                    "verify_client_inbound: inbound not found: {inbound_tag}"
+                )),
+                Some(inbound) => {
+                    let is_tailcat = matches!(
+                        &inbound.kind,
+                        option::InboundKind::Unimplemented { type_name, .. }
+                            if type_name == "tailcat"
+                    );
+                    if is_tailcat {
+                        bad.push(format!(
+                            "{label} verify_client_inbound[{inbound_tag}] unimplemented: \
+                             tailcat inbound runtime is not ported"
+                        ));
+                    } else {
+                        bad.push(format!(
+                            "verify_client_inbound: inbound is not Tailcat: {inbound_tag}"
+                        ));
+                    }
+                }
             }
         }
-        "usbip-client" => {
-            if !service.unimplemented_dialer.is_empty() {
-                bad.push(format!(
-                    "{label} dialer fields unimplemented: {}",
-                    service.unimplemented_dialer.join(", ")
-                ));
+        for endpoint_tag in &service.verify_client_endpoint {
+            match options.endpoints.iter().find(|e| &e.tag == endpoint_tag) {
+                None => bad.push(format!(
+                    "verify_client_endpoint: endpoint not found: {endpoint_tag}"
+                )),
+                Some(endpoint) if endpoint.type_name() != "tailscale" => bad.push(format!(
+                    "verify_client_endpoint: endpoint is not Tailscale: {endpoint_tag}"
+                )),
+                Some(_) => bad.push(format!(
+                    "{label} verify_client_endpoint[{endpoint_tag}] unimplemented: \
+                     tailscale endpoint runtime is not ported"
+                )),
             }
-            if service.detour.is_some() {
-                bad.push(format!("{label} detour unimplemented"));
-            }
-        }
-        _ => {}
-    }
-    if let Some(listen) = &service.listen {
-        if listen.detour.is_some() {
-            bad.push(format!("{label} listen detour unimplemented"));
         }
     }
     bad
@@ -7232,6 +11727,18 @@ pub(crate) fn service_unimplemented(service: &option::Service) -> Vec<String> {
 
 impl Engine {
     pub(crate) async fn start_service_runtimes(self: &Arc<Self>) -> Result<(), CoreError> {
+        // service/resolved/service.go Start: at most one
+        // resolved service.
+        if self
+            .options
+            .services
+            .iter()
+            .filter(|s| s.service_type == "resolved")
+            .count()
+            > 1
+        {
+            return Err(msg("multiple resolved service are not supported"));
+        }
         for service in self.options.services.clone() {
             match service.service_type.as_str() {
                 "api" => start_api(self, &service).await?,
@@ -7267,6 +11774,59 @@ impl Engine {
     /// oom-killer pressure state (0 normal, 1 armed, 2 triggered).
     pub fn oom_pressure(&self) -> u8 {
         self.oom_state.pressure.load(Ordering::Relaxed)
+    }
+
+    /// Host: running under an Apple network extension
+    /// (oomkiller policyModeNetworkExtension on iOS).
+    pub fn set_under_network_extension(&self, enabled: bool) {
+        self.oom_state
+            .under_network_extension
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Host: enable the OOM recorder at a base path
+    /// (oomkiller.NewRecorder). A draft left by a previous
+    /// run is promoted to oom_reports/<unix> first
+    /// (PromoteDraft), then a fresh draft starts.
+    pub fn set_oom_recorder_path(&self, base_path: &str) -> Result<(), CoreError> {
+        let base = std::path::PathBuf::from(base_path);
+        let draft = base.join("oom_draft");
+        if draft.join("timeline.jsonl").exists() {
+            let reports = base.join("oom_reports");
+            std::fs::create_dir_all(&reports).map_err(|e| msg(format!("oom recorder: {e}")))?;
+            let target = reports.join(unix_now().to_string());
+            let _ = std::fs::rename(&draft, &target);
+        }
+        std::fs::create_dir_all(&draft).map_err(|e| msg(format!("oom recorder: {e}")))?;
+        let metadata = serde_json::json!({
+            "startedAt": unix_to_rfc3339(unix_now() as i64),
+        });
+        let _ = std::fs::write(
+            draft.join("metadata.json"),
+            serde_json::to_string_pretty(&metadata).unwrap_or_default(),
+        );
+        let recorder = Arc::new(OomRecorder {
+            base_path: base,
+            last_row: Mutex::new(None),
+        });
+        recorder.event(serde_json::json!({
+            "t": "start",
+            "at": unix_to_rfc3339(unix_now() as i64),
+        }));
+        *self.oom_state.recorder.lock().unwrap() = Some(recorder);
+        Ok(())
+    }
+
+    /// Host: copy the current OOM draft into oom_reports
+    /// (Recorder.WriteReport); returns the report directory.
+    pub fn write_oom_report(&self) -> Result<String, CoreError> {
+        let recorder = self.oom_state.recorder.lock().unwrap().clone();
+        match recorder {
+            Some(recorder) => recorder
+                .write_report()
+                .map(|path| path.to_string_lossy().into_owned()),
+            None => Err(msg("oom recorder is not enabled")),
+        }
     }
 
     pub fn started_at_unix(&self) -> u64 {
@@ -7531,5 +12091,120 @@ mod tests {
         let encoded = ws_encode_frame(2, payload, false);
         let mut buffered = encoded;
         assert!(ws_read_frame(&mut reader, &mut buffered, 4).await.is_none());
+    }
+    #[test]
+    fn oom_timer_thresholds_and_reset_suppression() {
+        let mib = 1024 * 1024;
+        let mut timer = OomTimer::new(
+            100 * mib,
+            None,
+            Duration::from_millis(100),
+            Duration::from_secs(10),
+        );
+        // Default margin 5MiB: trigger 95, armed 90, resume 80.
+        assert_eq!(timer.limit_thresholds(), (95 * mib, 90 * mib, 80 * mib));
+        let now = Instant::now();
+        let decision = timer.poll(50 * mib, None, now);
+        assert_eq!(decision.state, 0);
+        assert!(!decision.triggered);
+        let decision = timer.poll(92 * mib, None, now + Duration::from_millis(100));
+        assert_eq!(decision.state, 1);
+        assert!(!decision.triggered);
+        let decision = timer.poll(96 * mib, None, now + Duration::from_millis(200));
+        assert_eq!(decision.state, 2);
+        assert!(decision.triggered);
+        // Still above trigger but reset suppressed until usage
+        // rises trigger-armed (5MiB) above the best since reset.
+        let decision = timer.poll(97 * mib, None, now + Duration::from_millis(300));
+        assert_eq!(decision.state, 2);
+        assert!(!decision.triggered);
+        let decision = timer.poll(102 * mib, None, now + Duration::from_millis(400));
+        assert!(decision.triggered);
+    }
+
+    #[test]
+    fn oom_timer_available_thresholds_and_rate_trigger() {
+        let mib = 1024 * 1024;
+        let timer = OomTimer::new(0, None, Duration::from_millis(100), Duration::from_secs(10));
+        // usage/4 clamped to [32MiB, 128MiB].
+        assert_eq!(
+            timer.available_thresholds(64 * mib),
+            (32 * mib, 64 * mib, 128 * mib)
+        );
+        assert_eq!(
+            timer.available_thresholds(1024 * mib),
+            (128 * mib, 256 * mib, 512 * mib)
+        );
+        // Growth-rate trigger: baseline 50MiB, 100ms later
+        // 94MiB with limit 100MiB -> hits limit in ~14ms.
+        let mut timer = OomTimer::new(
+            100 * mib,
+            None,
+            Duration::from_millis(100),
+            Duration::from_secs(10),
+        );
+        let now = Instant::now();
+        timer.poll(50 * mib, None, now);
+        let decision = timer.poll(94 * mib, None, now + Duration::from_millis(100));
+        assert!(decision.triggered);
+        assert!(decision.rate_triggered);
+    }
+
+    #[test]
+    fn dbus_message_roundtrip() {
+        let body = vec![
+            DbusValue::Int32(3),
+            DbusValue::Str("example.test".into()),
+            DbusValue::Uint64(42),
+            DbusValue::Array(vec![DbusValue::Struct(vec![
+                DbusValue::Int32(1),
+                DbusValue::Int32(2),
+                dbus_bytes_value(&[192, 0, 2, 1]),
+            ])]),
+        ];
+        let encoded = dbus_encode_message(
+            1,
+            7,
+            &[
+                (
+                    1,
+                    "o",
+                    DbusValue::ObjectPath("/org/freedesktop/resolve1".into()),
+                ),
+                (
+                    2,
+                    "s",
+                    DbusValue::Str("org.freedesktop.resolve1.Manager".into()),
+                ),
+                (3, "s", DbusValue::Str("ResolveHostname".into())),
+                (6, "s", DbusValue::Str("org.freedesktop.resolve1".into())),
+            ],
+            "ista(iay)",
+            &body,
+        );
+        let (message, consumed) = dbus_decode_message(&encoded).unwrap().unwrap();
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(message.member, "ResolveHostname");
+        assert_eq!(message.signature, "ista(iay)");
+        assert_eq!(message.body, body);
+        // Truncated input waits for more.
+        assert!(dbus_decode_message(&encoded[..10]).is_none());
+    }
+
+    #[test]
+    fn vhci_status_parse() {
+        let status = "hub port sta spd dev sockfd local_busid\n\
+                      hs 0 2 3 00020001 5 1-2\n\
+                      hs 1 1 0 00000000 0 0-0\n";
+        assert_eq!(vhci_free_port(status), Some(1));
+        assert_eq!(vhci_free_port("hub port sta\n"), None);
+    }
+
+    #[test]
+    fn rfc3339_roundtrip() {
+        assert_eq!(rfc3339_to_unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_to_rfc3339(0), "1970-01-01T00:00:00Z");
+        let unix = rfc3339_to_unix("2026-12-19T22:00:00+08:00").unwrap();
+        assert_eq!(unix_to_rfc3339(unix), "2026-12-19T14:00:00Z");
     }
 }

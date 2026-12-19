@@ -241,6 +241,11 @@ pub struct Engine {
     pub(crate) ssm_states: Mutex<HashMap<String, Arc<service_runtime::SsmState>>>,
     pub(crate) oom_state: Arc<service_runtime::OomState>,
     pub(crate) credential_proxy_upstream: Mutex<HashMap<String, String>>,
+    /// api Subscribe*Status endpoint records by tag.
+    pub(crate) endpoint_status: Mutex<HashMap<String, service_runtime::EndpointStatusRecord>>,
+    /// Dynamic usbip devices provided via ProvideUSBDevices,
+    /// by usbip-server service tag.
+    pub(crate) usbip_dynamic: Mutex<HashMap<String, Arc<service_runtime::UsbipDynamicHost>>>,
     pub(crate) started_at: u64,
 }
 
@@ -689,6 +694,8 @@ impl Engine {
             ssm_states: Mutex::new(HashMap::new()),
             oom_state: Arc::new(service_runtime::OomState::default()),
             credential_proxy_upstream: Mutex::new(HashMap::new()),
+            endpoint_status: Mutex::new(HashMap::new()),
+            usbip_dynamic: Mutex::new(HashMap::new()),
             started_at: service_runtime::unix_now(),
         });
         *engine.weak.lock().unwrap() = Arc::downgrade(&engine);
@@ -4621,46 +4628,154 @@ impl Engine {
             .iter()
             .find(|endpoint| endpoint.tag == tag)
             .ok_or_else(|| msg(format!("unknown endpoint: {tag}")))?;
+        // api Subscribe*Status record: connecting until the
+        // synchronous tunnel setup returns.
+        self.endpoint_status.lock().unwrap().insert(
+            tag.to_string(),
+            service_runtime::EndpointStatusRecord {
+                state: "connecting".into(),
+                ..Default::default()
+            },
+        );
         let ctx: Arc<dyn DialContext> = self.clone();
-        let node: Arc<dyn adapter::Endpoint> = match &endpoint.kind {
-            option::EndpointKind::WireGuard(options) => {
-                // The transport UDP socket is created through the
-                // endpoint dialer options (netns/bind/mark),
-                // protocol/wireguard/endpoint.go ListenPacket.
-                common::with_dialer_options(
-                    endpoint.dialer.clone(),
-                    endpoint::wireguard::start_endpoint(ctx, tag.to_string(), (**options).clone()),
-                )
-                .await?
-            }
-            option::EndpointKind::MasqueClient(options) => {
-                endpoint::masque::start_client(ctx, tag.to_string(), (**options).clone()).await?
-            }
-            option::EndpointKind::MasqueServer(options) => {
-                endpoint::masque::start_server(ctx, tag.to_string(), (**options).clone()).await?
-            }
-            option::EndpointKind::OpenVpnClient(options) => {
-                endpoint::openvpn::start_client(ctx, tag.to_string(), (**options).clone()).await?
-            }
-            option::EndpointKind::OpenVpnServer(options) => {
-                endpoint::openvpn::start_server(ctx, tag.to_string(), (**options).clone()).await?
-            }
-            option::EndpointKind::OpenConnect(options) => {
-                endpoint::openconnect::start_client(ctx, tag.to_string(), (**options).clone())
-                    .await?
-            }
-            option::EndpointKind::IkeV2Client(options) => {
-                endpoint::ikev2::start_client(ctx, tag.to_string(), (**options).clone()).await?
-            }
-            option::EndpointKind::IkeV2Server(options) => {
-                endpoint::ikev2::start_server(ctx, tag.to_string(), (**options).clone()).await?
-            }
-            option::EndpointKind::Tailscale(_) => {
-                return Err(msg(format!(
+        #[allow(clippy::type_complexity)]
+        let started: Result<(Arc<dyn adapter::Endpoint>, Vec<String>, u32), CoreError> =
+            match &endpoint.kind {
+                option::EndpointKind::WireGuard(options) => {
+                    // The transport UDP socket is created through the
+                    // endpoint dialer options (netns/bind/mark),
+                    // protocol/wireguard/endpoint.go ListenPacket.
+                    common::with_dialer_options(
+                        endpoint.dialer.clone(),
+                        endpoint::wireguard::start_endpoint(
+                            ctx,
+                            tag.to_string(),
+                            (**options).clone(),
+                        ),
+                    )
+                    .await
+                    .map(|node| (node as Arc<dyn adapter::Endpoint>, Vec::new(), 0))
+                }
+                option::EndpointKind::MasqueClient(options) => {
+                    endpoint::masque::start_client(ctx, tag.to_string(), (**options).clone())
+                        .await
+                        .map(|handle| {
+                            let addresses = handle
+                                .prefixes()
+                                .iter()
+                                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                                .collect();
+                            let mtu = handle.mtu() as u32;
+                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
+                        })
+                }
+                option::EndpointKind::MasqueServer(options) => {
+                    endpoint::masque::start_server(ctx, tag.to_string(), (**options).clone())
+                        .await
+                        .map(|handle| {
+                            let addresses = handle
+                                .prefixes()
+                                .iter()
+                                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                                .collect();
+                            let mtu = handle.mtu() as u32;
+                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
+                        })
+                }
+                option::EndpointKind::OpenVpnClient(options) => {
+                    endpoint::openvpn::start_client(ctx, tag.to_string(), (**options).clone())
+                        .await
+                        .map(|handle| {
+                            let addresses = handle
+                                .prefixes()
+                                .iter()
+                                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                                .collect();
+                            let mtu = handle.mtu() as u32;
+                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
+                        })
+                }
+                option::EndpointKind::OpenVpnServer(options) => {
+                    endpoint::openvpn::start_server(ctx, tag.to_string(), (**options).clone())
+                        .await
+                        .map(|handle| {
+                            let addresses = handle
+                                .prefixes()
+                                .iter()
+                                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                                .collect();
+                            let mtu = handle.mtu() as u32;
+                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
+                        })
+                }
+                option::EndpointKind::OpenConnect(options) => {
+                    endpoint::openconnect::start_client(ctx, tag.to_string(), (**options).clone())
+                        .await
+                        .map(|handle| {
+                            let addresses = handle
+                                .prefixes()
+                                .iter()
+                                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                                .collect();
+                            let mtu = handle.mtu() as u32;
+                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
+                        })
+                }
+                option::EndpointKind::IkeV2Client(options) => {
+                    endpoint::ikev2::start_client(ctx, tag.to_string(), (**options).clone())
+                        .await
+                        .map(|handle| {
+                            let addresses = handle
+                                .prefixes()
+                                .iter()
+                                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                                .collect();
+                            let mtu = handle.mtu() as u32;
+                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
+                        })
+                }
+                option::EndpointKind::IkeV2Server(options) => {
+                    endpoint::ikev2::start_server(ctx, tag.to_string(), (**options).clone())
+                        .await
+                        .map(|handle| {
+                            let addresses = handle
+                                .prefixes()
+                                .iter()
+                                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                                .collect();
+                            let mtu = handle.mtu() as u32;
+                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
+                        })
+                }
+                option::EndpointKind::Tailscale(_) => Err(msg(format!(
                     "tailscale endpoint {tag}: unimplemented (official embeds tsnet, the Go Tailscale stack; no Rust equivalent is bundled)"
-                )));
+                ))),
+            };
+        let (node, addresses, mtu) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                self.endpoint_status.lock().unwrap().insert(
+                    tag.to_string(),
+                    service_runtime::EndpointStatusRecord {
+                        state: "error".into(),
+                        error: error.to_string(),
+                        last_error: error.to_string(),
+                        ..Default::default()
+                    },
+                );
+                return Err(error);
             }
         };
+        self.endpoint_status.lock().unwrap().insert(
+            tag.to_string(),
+            service_runtime::EndpointStatusRecord {
+                state: "connected".into(),
+                connected_since: service_runtime::unix_now(),
+                addresses,
+                mtu,
+                ..Default::default()
+            },
+        );
         clients.insert(tag.to_string(), node.clone());
         Ok(node)
     }

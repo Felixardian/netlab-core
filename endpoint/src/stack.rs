@@ -129,11 +129,23 @@ pub struct StackHandle {
     tag: String,
     cmd_tx: mpsc::Sender<Cmd>,
     addresses: Vec<IpAddr>,
+    prefixes: Vec<(IpAddr, u8)>,
+    mtu: usize,
 }
 
 impl StackHandle {
     pub fn addresses(&self) -> &[IpAddr] {
         &self.addresses
+    }
+
+    /// Negotiated/configured address prefixes + MTU for the
+    /// api endpoint-status tunnelInfo.
+    pub fn prefixes(&self) -> &[(IpAddr, u8)] {
+        &self.prefixes
+    }
+
+    pub fn mtu(&self) -> usize {
+        self.mtu
     }
 
     pub async fn dial_tcp(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
@@ -228,6 +240,8 @@ pub fn start_stack(
         tag: tag.clone(),
         cmd_tx,
         addresses: addresses.iter().map(|(ip, _)| *ip).collect(),
+        prefixes: addresses.clone(),
+        mtu,
     });
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()

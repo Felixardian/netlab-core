@@ -204,7 +204,10 @@ async fn ssm_api_users_and_traffic_chain() {
     assert!(stats["downlinkBytes"].as_u64().unwrap() >= 9, "{stats}");
     assert_eq!(stats["tcpSessions"].as_u64().unwrap(), 1);
     assert_eq!(stats["users"][0]["username"], "alice");
-    assert_eq!(stats["users"][0]["uPSK"], "");
+    assert!(
+        stats["users"][0].get("uPSK").is_none(),
+        "uPSK is omitempty in stats"
+    );
 
     // Update password, delete user, 404s.
     let (status, _) = http_json(
@@ -793,6 +796,160 @@ async fn derp_requires_tls_and_config_path() {
     }
 }
 
+// ---- mock D-Bus system bus for the resolved test ----
+
+fn dbus_test_message(
+    message_type: u8,
+    serial: u32,
+    fields: &[(u8, &str, &str)],
+    signature: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    // fields: (code, signature "s"/"o"/"u", value); "u" value is
+    // the decimal reply serial.
+    let mut header = Vec::new();
+    for (code, field_sig, value) in fields {
+        while (16 + header.len()) % 8 != 0 {
+            header.push(0);
+        }
+        // struct starts after array length; approximate with
+        // explicit padding handled by caller layout below.
+        header.push(*code);
+        header.push(1);
+        header.extend_from_slice(field_sig.as_bytes());
+        header.push(0);
+        match *field_sig {
+            "u" => {
+                while (16 + header.len()) % 4 != 0 {
+                    header.push(0);
+                }
+                header.extend_from_slice(&value.parse::<u32>().unwrap().to_le_bytes());
+            }
+            _ => {
+                while (16 + header.len()) % 4 != 0 {
+                    header.push(0);
+                }
+                header.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                header.extend_from_slice(value.as_bytes());
+                header.push(0);
+            }
+        }
+    }
+    if !signature.is_empty() {
+        while (16 + header.len()) % 8 != 0 {
+            header.push(0);
+        }
+        header.push(8);
+        header.push(1);
+        header.extend_from_slice(b"g");
+        header.push(0);
+        header.push(signature.len() as u8);
+        header.extend_from_slice(signature.as_bytes());
+        header.push(0);
+    }
+    let mut out = vec![b'l', message_type, 0, 1];
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header);
+    while out.len() % 8 != 0 {
+        out.push(0);
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+async fn dbus_test_read_message(
+    stream: &mut tokio::net::UnixStream,
+    buffered: &mut Vec<u8>,
+) -> Vec<u8> {
+    loop {
+        if buffered.len() >= 16 {
+            let body_len = u32::from_le_bytes(buffered[4..8].try_into().unwrap()) as usize;
+            let header_len = u32::from_le_bytes(buffered[12..16].try_into().unwrap()) as usize;
+            let body_start = (16 + header_len).div_ceil(8) * 8;
+            if buffered.len() >= body_start + body_len {
+                return buffered.drain(..body_start + body_len).collect();
+            }
+        }
+        let mut chunk = [0u8; 8192];
+        let n = stream.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "dbus mock: connection closed");
+        buffered.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn dbus_test_auth(stream: &mut tokio::net::UnixStream) {
+    // Read AUTH line, reply OK, read BEGIN.
+    let mut buffered = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !buffered.windows(2).any(|w| w == b"\r\n") {
+        let n = stream.read(&mut chunk).await.unwrap();
+        buffered.extend_from_slice(&chunk[..n]);
+    }
+    stream
+        .write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")
+        .await
+        .unwrap();
+    let mut begin = Vec::new();
+    while !begin.windows(2).any(|w| w == b"\r\n") {
+        let n = stream.read(&mut chunk).await.unwrap();
+        begin.extend_from_slice(&chunk[..n]);
+    }
+    assert!(String::from_utf8_lossy(&begin).contains("BEGIN"));
+}
+
+/// Mock system bus: engine connection (Hello/RequestName,
+/// then forwarded calls), one client connection whose
+/// ResolveHostname call is forwarded to the engine and whose
+/// reply is forwarded back.
+fn spawn_mock_system_bus(path: std::path::PathBuf) {
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+    tokio::spawn(async move {
+        // Engine connection.
+        let (mut engine_stream, _) = listener.accept().await.unwrap();
+        dbus_test_auth(&mut engine_stream).await;
+        let mut buffered = Vec::new();
+        // Hello -> ":1.0"
+        let hello = dbus_test_read_message(&mut engine_stream, &mut buffered).await;
+        let serial = u32::from_le_bytes(hello[8..12].try_into().unwrap());
+        let mut body = Vec::new();
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(b":1.0\0");
+        let reply = dbus_test_message(
+            2,
+            100,
+            &[(5, "u", &serial.to_string()), (6, "s", ":1.0")],
+            "s",
+            &body,
+        );
+        engine_stream.write_all(&reply).await.unwrap();
+        // RequestName -> 1 (primary owner)
+        let request = dbus_test_read_message(&mut engine_stream, &mut buffered).await;
+        let serial = u32::from_le_bytes(request[8..12].try_into().unwrap());
+        let reply = dbus_test_message(
+            2,
+            101,
+            &[(5, "u", &serial.to_string()), (6, "s", ":1.0")],
+            "u",
+            &1u32.to_le_bytes(),
+        );
+        engine_stream.write_all(&reply).await.unwrap();
+        // Client connection.
+        let (mut client_stream, _) = listener.accept().await.unwrap();
+        dbus_test_auth(&mut client_stream).await;
+        let mut client_buffered = Vec::new();
+        let call = dbus_test_read_message(&mut client_stream, &mut client_buffered).await;
+        engine_stream.write_all(&call).await.unwrap();
+        let reply = dbus_test_read_message(&mut engine_stream, &mut buffered).await;
+        client_stream.write_all(&reply).await.unwrap();
+        // Hold connections open.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    });
+}
+
 #[tokio::test]
 async fn resolved_dns_listener_chain() {
     // hosts DNS server gives a deterministic answer.
@@ -810,8 +967,18 @@ async fn resolved_dns_listener_chain() {
         {"type": "resolved", "tag": "resolved", "listen": "127.0.0.1", "listen_port": 0}
       ]
     }"#;
+    // Mock system bus for the resolve1 registration (the real
+    // one would reject owning org.freedesktop.resolve1).
+    let bus_dir = temp_dir("resolved-bus");
+    let bus_path = bus_dir.join("system_bus_socket");
+    spawn_mock_system_bus(bus_path.clone());
+    std::env::set_var(
+        "DBUS_SYSTEM_BUS_ADDRESS",
+        format!("unix:path={}", bus_path.to_string_lossy()),
+    );
     let engine = Engine::new(option::parse(config).unwrap());
     engine.start_services().await.unwrap();
+    std::env::remove_var("DBUS_SYSTEM_BUS_ADDRESS");
     let addr = engine.service_addr("resolved").unwrap();
     // DNS query over TCP (length-framed): example.test A.
     let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -836,6 +1003,59 @@ async fn resolved_dns_listener_chain() {
         response.windows(4).any(|w| w == [192, 0, 2, 55]),
         "answer missing: {response:02x?}"
     );
+
+    // ResolveHostname over the mock system bus -> engine
+    // resolve1 Manager -> hosts DNS answer.
+    let mut client = tokio::net::UnixStream::connect(&bus_path).await.unwrap();
+    client.write_all(b"\0AUTH EXTERNAL 30\r\n").await.unwrap();
+    let mut auth_reply = [0u8; 64];
+    let n = client.read(&mut auth_reply).await.unwrap();
+    assert!(String::from_utf8_lossy(&auth_reply[..n]).starts_with("OK "));
+    client.write_all(b"BEGIN\r\n").await.unwrap();
+    // Body: i=0, s="example.test", i=2 (AF_INET), t=0.
+    // Alignment is relative to the message start; the header
+    // built by dbus_test_message pads the body to 8, and the
+    // first i32 needs 4-alignment (satisfied), string 4,
+    // i32 4, u64 8.
+    let mut body = Vec::new();
+    body.extend_from_slice(&0i32.to_le_bytes());
+    body.extend_from_slice(&12u32.to_le_bytes());
+    body.extend_from_slice(b"example.test\0");
+    while body.len() % 4 != 0 {
+        body.push(0);
+    }
+    body.extend_from_slice(&2i32.to_le_bytes());
+    while body.len() % 8 != 0 {
+        body.push(0);
+    }
+    body.extend_from_slice(&0u64.to_le_bytes());
+    let call = dbus_test_message(
+        1,
+        7,
+        &[
+            (1, "o", "/org/freedesktop/resolve1"),
+            (2, "s", "org.freedesktop.resolve1.Manager"),
+            (3, "s", "ResolveHostname"),
+            (6, "s", "org.freedesktop.resolve1"),
+            (7, "s", ":1.1"),
+        ],
+        "isit",
+        &body,
+    );
+    client.write_all(&call).await.unwrap();
+    let mut buffered = Vec::new();
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        dbus_test_read_message(&mut client, &mut buffered),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply[1], 2, "expected method return: {reply:02x?}");
+    assert!(
+        reply.windows(4).any(|w| w == [192, 0, 2, 55]),
+        "resolve1 answer missing: {reply:02x?}"
+    );
+    assert!(String::from_utf8_lossy(&reply).contains("example.test."));
 }
 
 #[tokio::test]

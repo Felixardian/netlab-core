@@ -333,10 +333,18 @@ impl Message {
                     return Err(msg("dns: truncated rdata"));
                 }
                 let mut rdata = buf[pos..pos + rdlen].to_vec();
-                if rtype == TYPE_CNAME {
-                    // Normalize compressed CNAME target to plain labels.
+                if matches!(rtype, TYPE_CNAME | 2 | 12) {
+                    // Normalize compressed name target (CNAME/NS/
+                    // PTR) to plain labels.
                     if let Ok((target, _)) = decode_name(buf, pos) {
                         let mut enc = Vec::new();
+                        encode_name(&mut enc, &target);
+                        rdata = enc;
+                    }
+                } else if rtype == 33 && rdlen > 6 {
+                    // SRV target after priority/weight/port.
+                    if let Ok((target, _)) = decode_name(buf, pos + 6) {
+                        let mut enc = rdata[..6].to_vec();
                         encode_name(&mut enc, &target);
                         rdata = enc;
                     }

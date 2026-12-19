@@ -821,6 +821,29 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             ),
             problems,
         );
+        // ccm/ocm/usbip-client detour is an outbound reference
+        // (option/ccm.go, option/ocm.go, option/usbip.go
+        // DialerOptions); the official dialer construction
+        // rejects an unknown detour at startup.
+        if let Some(detour) = &service.detour {
+            if !outbound_tags.contains(detour) {
+                problems.push(format!(
+                    "service {}[{}] detour references unknown outbound: {detour}",
+                    service.service_type, service.tag
+                ));
+            }
+        }
+        for mesh in &service.mesh_with {
+            if let Some(detour) = &mesh.detour {
+                if !outbound_tags.contains(detour) {
+                    problems.push(format!(
+                        "service {}[{}] mesh_with detour references unknown outbound: {detour}",
+                        service.service_type, service.tag
+                    ));
+                }
+            }
+            check_resolver(&mesh.domain_resolver, "mesh_with domain_resolver", problems);
+        }
     }
     if let Some(tag) = options.ntp.domain_resolver.as_deref() {
         check_dns_ref(tag, "ntp domain_resolver", problems);

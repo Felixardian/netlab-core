@@ -46,7 +46,6 @@ use crate::{
     check_keys, get_bool, get_str, get_str_list, get_u16, invalid, obj_of, opt_resolver,
     parse_dialer_options, parse_duration, parse_headers, parse_memory_bytes, parse_quic, parse_tls,
     ConfigError, DomainResolver, InboundTlsOptions, ListenOptions, QuicOptions, TlsOptions,
-    DIALER_UNIMPL,
 };
 use serde_json::{Map, Value};
 
@@ -161,18 +160,6 @@ const DIALER_KEYS: &[&str] = &[
     "tcp_keep_alive_count",
     "udp_gso",
 ];
-
-fn unimplemented_dialer(obj: &Map<String, Value>) -> Vec<String> {
-    DIALER_UNIMPL
-        .iter()
-        .filter(|k| {
-            obj.get(**k).is_some_and(|v| {
-                !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new())
-            })
-        })
-        .map(|k| k.to_string())
-        .collect()
-}
 
 fn domain_resolver_tag(obj: &Map<String, Value>) -> Option<String> {
     // An empty server tag is "no explicit resolver" upstream
@@ -1015,7 +1002,10 @@ pub struct Service {
     pub detour: Option<String>,
     /// usbip-client dialer domain_resolver/domain_strategy.
     pub domain_resolver: Option<DomainResolver>,
-    pub unimplemented_dialer: Vec<String>,
+    /// usbip-client full DialerOptions (`option/usbip.go`
+    /// USBIPClientServiceOptions embeds DialerOptions); applied
+    /// to the server dial like `service/usbip/client.go`.
+    pub dialer: common::DialerOptions,
     /// ccm/ocm (SBR `option/ccm.go`, `option/ocm.go`).
     pub credential_path: Option<String>,
     pub users: Vec<(String, String)>,
@@ -1373,6 +1363,13 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                 provider
             };
             service.usbip_devices = parse_usbip_devices(obj)?;
+            if service.usbip_provider == "dynamic" && !service.usbip_devices.is_empty() {
+                // option/usbip.go USBIPDynamicProviderOptions is
+                // empty; devices belong to the default provider.
+                return Err(invalid(
+                    "services[usbip-server]: devices is only supported with the default provider",
+                ));
+            }
             // service/usbip/server.go default port 3240.
             let listen = service.listen.get_or_insert_with(Default::default);
             if listen.listen_port == 0 && !obj.contains_key("listen_port") {
@@ -1385,7 +1382,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             service.usbip_devices = parse_usbip_devices(obj)?;
             service.detour = get_str(obj, "detour").filter(|s| !s.is_empty());
             service.domain_resolver = opt_resolver(obj)?;
-            service.unimplemented_dialer = unimplemented_dialer(obj);
+            service.dialer = parse_dialer_options(obj, "services[usbip-client]")?;
         }
         "ccm" | "ocm" => {
             service.credential_path = get_str(obj, "credential_path").filter(|s| !s.is_empty());
