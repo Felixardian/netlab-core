@@ -1,8 +1,8 @@
 //! Inbound startup and connection dispatch.
 //!
 //! Reference (official): `box.go` inbound start stages,
-//! `common/listener` (TCP default 127.0.0.1, UDP default
-//! 0.0.0.0), `route/route.go` InboundDetour injection with loop
+//! `common/listener` (TCP/UDP default 127.0.0.1),
+//! `route/route.go` InboundDetour injection with loop
 //! detection, per-protocol `protocol/*/inbound.go` listener
 //! wiring (TLS -> transport -> protocol).
 
@@ -104,9 +104,7 @@ impl Engine {
                     .as_ref()
                     .filter(|t| t.enabled)
                     .ok_or_else(|| msg("hysteria inbound: tls.enabled is required"))?;
-                let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
-                    .parse()
-                    .map_err(|_| msg("hysteria inbound: bad listen address"))?;
+                let bind: SocketAddr = listen.udp_socket_addr();
                 let endpoint = common::with_dialer_options(
                     listen.dialer.clone(),
                     quic_server::quic_endpoint(
@@ -152,9 +150,7 @@ impl Engine {
                     .as_ref()
                     .filter(|t| t.enabled)
                     .ok_or_else(|| msg("hysteria2 inbound: tls.enabled is required"))?;
-                let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
-                    .parse()
-                    .map_err(|_| msg("hysteria2 inbound: bad listen address"))?;
+                let bind: SocketAddr = listen.udp_socket_addr();
                 let obfs = (matches!(obfs_type.as_str(), "salamander" | "gecko")
                     && !obfs_password.is_empty())
                 .then_some(obfs_password.as_str());
@@ -170,6 +166,11 @@ impl Engine {
                         1200
                     },
                 ));
+                if masquerade.as_ref().is_some_and(|m| m.kind == "proxy") {
+                    return Err(msg(
+                        "hysteria2 inbound: masquerade proxy form unimplemented",
+                    ));
+                }
                 let congestion = if bbr_profile.is_empty() { "" } else { "bbr" };
                 let endpoint = match realm {
                     // Realm (sing-quic hysteria2/service.go
@@ -254,9 +255,7 @@ impl Engine {
                     .as_ref()
                     .filter(|t| t.enabled)
                     .ok_or_else(|| msg("tuic inbound: tls.enabled is required"))?;
-                let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
-                    .parse()
-                    .map_err(|_| msg("tuic inbound: bad listen address"))?;
+                let bind: SocketAddr = listen.udp_socket_addr();
                 let endpoint = common::with_dialer_options(
                     listen.dialer.clone(),
                     quic_server::quic_endpoint(
@@ -296,10 +295,7 @@ impl Engine {
                         .as_ref()
                         .filter(|t| t.enabled)
                         .ok_or_else(|| msg("naive inbound: tls.enabled is required"))?;
-                    let bind: SocketAddr =
-                        format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
-                            .parse()
-                            .map_err(|_| msg("naive inbound: bad listen address"))?;
+                    let bind: SocketAddr = listen.udp_socket_addr();
                     let endpoint = common::with_dialer_options(
                         listen.dialer.clone(),
                         quic_server::quic_endpoint(
@@ -331,25 +327,25 @@ impl Engine {
                 users,
                 versions,
                 tls,
+                quic,
+                h3_congestion_control,
                 ..
             } if versions.contains(&3) => {
                 let tls = tls
                     .as_ref()
                     .filter(|t| t.enabled)
                     .ok_or_else(|| msg("http inbound version 3: tls.enabled is required"))?;
-                let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
-                    .parse()
-                    .map_err(|_| msg("http inbound: bad listen address"))?;
+                let bind: SocketAddr = listen.udp_socket_addr();
                 let endpoint = common::with_dialer_options(
                     listen.dialer.clone(),
                     quic_server::quic_endpoint(
                         bind,
                         tls,
                         &["h3"],
-                        &option::QuicOptions::default(),
+                        quic,
                         None,
                         None,
-                        "",
+                        h3_congestion_control,
                         None,
                     ),
                 )
@@ -387,13 +383,8 @@ impl Engine {
             } => {
                 let mut addr = None;
                 if network_has(network, "udp") {
-                    let bind = listen.udp_bind();
                     let socket = Arc::new(
-                        common::bind_udp_listener(
-                            SocketAddr::new(bind.0.parse().unwrap(), bind.1),
-                            &listen.dialer,
-                        )
-                        .await?,
+                        common::bind_udp_listener(listen.udp_socket_addr(), &listen.dialer).await?,
                     );
                     addr = socket.local_addr().ok();
                     if *managed {
@@ -474,9 +465,7 @@ impl Engine {
                 if xhttp_options.download_settings.is_some() {
                     return Err(msg("xhttp: download_settings is a client-only option"));
                 }
-                let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
-                    .parse()
-                    .map_err(|_| msg("xhttp h3 inbound: bad listen address"))?;
+                let bind: SocketAddr = listen.udp_socket_addr();
                 let congestion = match xhttp_options.quic_congestion.as_str() {
                     "" | "bbr" => "bbr".to_string(),
                     "reno" => "new_reno".to_string(),
@@ -582,9 +571,7 @@ impl Engine {
                     .as_ref()
                     .filter(|t| t.enabled)
                     .ok_or_else(|| msg("quic transport inbound: tls.enabled is required"))?;
-                let bind: SocketAddr = format!("{}:{}", listen.udp_bind().0, listen.udp_bind().1)
-                    .parse()
-                    .map_err(|_| msg("quic transport inbound: bad listen address"))?;
+                let bind: SocketAddr = listen.udp_socket_addr();
                 let endpoint = common::with_dialer_options(
                     listen.dialer.clone(),
                     quic_server::quic_endpoint(
@@ -655,10 +642,7 @@ impl Engine {
         inbound: &Inbound,
     ) -> Result<SocketAddr, CoreError> {
         let listen = inbound.listen().unwrap();
-        let (host, port) = listen.udp_bind();
-        let bind: SocketAddr = format!("{host}:{port}")
-            .parse()
-            .map_err(|_| msg("tproxy inbound: bad listen address"))?;
+        let bind: SocketAddr = listen.udp_socket_addr();
         let socket = Arc::new(common::bind_tproxy_udp(bind, &listen.dialer)?);
         let addr = socket.local_addr()?;
         let engine = self.clone();
@@ -726,8 +710,7 @@ impl Engine {
         inbound: &Inbound,
     ) -> Result<SocketAddr, CoreError> {
         let listen = inbound.listen().unwrap();
-        let (host, port) = listen.tcp_bind();
-        let bind = SocketAddr::new(host.parse().unwrap(), port);
+        let bind = listen.tcp_socket_addr();
         let listener = if matches!(inbound.kind, InboundKind::TProxy { .. }) {
             common::bind_tproxy_tcp(bind, &listen.dialer)?
         } else {
@@ -786,14 +769,10 @@ impl Engine {
         else {
             unreachable!()
         };
-        let bind = listen.udp_bind();
-        let socket = Arc::new(
-            common::bind_udp_listener(
-                SocketAddr::new(bind.0.parse().unwrap(), bind.1),
-                &listen.dialer,
-            )
-            .await?,
-        );
+        let mut dialer = listen.dialer.clone();
+        // Direct inbound sets UDPFragmentDefault (OUT-22).
+        dialer.udp_fragment_default = true;
+        let socket = Arc::new(common::bind_udp_listener(listen.udp_socket_addr(), &dialer).await?);
         let addr = socket.local_addr()?;
         let engine: Arc<dyn DialContext> = self.clone();
         let tag = inbound.tag.clone();
@@ -1011,8 +990,15 @@ impl Engine {
                     users,
                     managed,
                     destinations,
+                    obfs_mode,
                     ..
                 } => {
+                    // transport/simple-obfs server wrap (TCP only).
+                    let stream: BoxStream = match obfs_mode.as_str() {
+                        "http" => transport::sip003::http_obfs_server_wrap(stream),
+                        "tls" => transport::sip003::tls_obfs_server_wrap(stream),
+                        _ => stream,
+                    };
                     if !destinations.is_empty() {
                         server::handle_shadowsocks_destinations(
                             engine,
@@ -1160,11 +1146,22 @@ impl Engine {
                     users,
                     tls,
                     padding_scheme,
+                    fallback,
+                    fallback_for_alpn,
                     ..
                 } => {
-                    let stream =
-                        server::accept_tls(stream, tls, &["h2", "http/1.1"], "anytls inbound")
+                    let (stream, alpn) =
+                        server::accept_tls_alpn(stream, tls, &["h2", "http/1.1"], "anytls inbound")
                             .await?;
+                    let fallback = alpn
+                        .as_deref()
+                        .and_then(|alpn| {
+                            fallback_for_alpn
+                                .iter()
+                                .find(|(name, _, _)| name == alpn)
+                                .map(|(_, host, port)| (host.clone(), *port))
+                        })
+                        .or_else(|| fallback.clone());
                     server::handle_anytls(
                         engine,
                         stream,
@@ -1172,6 +1169,7 @@ impl Engine {
                         source,
                         users,
                         padding_scheme,
+                        fallback,
                         udp_timeout,
                     )
                     .await
@@ -1214,6 +1212,7 @@ impl Engine {
                     users,
                     obfs_mode,
                     mode,
+                    multi_user_authentication,
                     ..
                 } => {
                     proto::outbound::snell::handle_snell_server(
@@ -1228,9 +1227,35 @@ impl Engine {
                                 .iter()
                                 .map(|u| (u.name.clone(), u.userkey.clone()))
                                 .collect(),
+                            user_psks: if multi_user_authentication == "psk" {
+                                users
+                                    .iter()
+                                    .map(|u| (u.name.clone(), u.psk.clone()))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            },
                             obfs_mode: obfs_mode.clone(),
                             mode: mode.clone(),
                         },
+                        udp_timeout,
+                    )
+                    .await
+                }
+                InboundKind::Cns {
+                    key,
+                    password,
+                    flag,
+                    ..
+                } => {
+                    server::handle_cns(
+                        engine,
+                        stream,
+                        &tag,
+                        source,
+                        key,
+                        password,
+                        flag,
                         udp_timeout,
                     )
                     .await

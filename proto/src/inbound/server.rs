@@ -10,8 +10,7 @@
 //! Sniffing (official `common/sniff`, `route/route.go`
 //! actionSniff): TLS ClientHello SNI, HTTP Host, SSH banner,
 //! DNS query name, QUIC Initial SNI (packet), STUN/DTLS/NTP
-//! protocol tags. Deviations: bittorrent/rdp sniffers only tag
-//! the protocol when the signature is unambiguous; QUIC sniff
+//! protocol tags. Deviations: QUIC sniff
 //! needs the Initial keys (implemented, RFC 9001) but fragmented
 //! ClientHello across packets is not reassembled.
 
@@ -297,6 +296,89 @@ fn sniff_dns_packet(buf: &[u8]) -> SniffParse {
     })
 }
 
+/// common/sniff/bittorrent.go stream handshake:
+/// 19 + "BitTorrent protocol".
+fn sniff_bittorrent(buf: &[u8]) -> SniffParse {
+    const SIGNATURE: &[u8] = b"\x13BitTorrent protocol";
+    if buf.len() < SIGNATURE.len() {
+        return if SIGNATURE.starts_with(buf) {
+            SniffParse::NeedMore
+        } else {
+            SniffParse::NoMatch
+        };
+    }
+    if &buf[..SIGNATURE.len()] == SIGNATURE {
+        SniffParse::Done(SniffResult {
+            protocol: Some("bittorrent".into()),
+            ..Default::default()
+        })
+    } else {
+        SniffParse::NoMatch
+    }
+}
+
+/// common/sniff/rdp.go: TPKT + COTP connection request +
+/// RDP negotiation request.
+fn sniff_rdp(buf: &[u8]) -> SniffParse {
+    // 03 00 len(19) 0e e0 .. .. .. 01 flags len(8)
+    const HEAD: [u8; 12] = [0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0, 0, 0, 0, 0, 0x01];
+    if buf.len() < 19 {
+        let check = buf.len().min(HEAD.len());
+        let matches = (0..check).all(|i| HEAD[i] == 0 || buf[i] == HEAD[i]);
+        return if matches {
+            SniffParse::NeedMore
+        } else {
+            SniffParse::NoMatch
+        };
+    }
+    if buf[0] == 0x03
+        && buf[1] == 0x00
+        && u16::from_be_bytes([buf[2], buf[3]]) == 19
+        && buf[4] == 14
+        && buf[5] == 0xe0
+        && buf[11] == 0x01
+        && u16::from_be_bytes([buf[13], buf[14]]) == 8
+    {
+        SniffParse::Done(SniffResult {
+            protocol: Some("rdp".into()),
+            ..Default::default()
+        })
+    } else {
+        SniffParse::NoMatch
+    }
+}
+
+/// common/sniff/bittorrent.go packet forms: uTP header and
+/// UDP tracker connect request.
+fn sniff_bittorrent_packet(buf: &[u8]) -> bool {
+    // UDP tracker: protocol ID 0x41727101980, action 0.
+    if buf.len() >= 16
+        && u64::from_be_bytes(buf[..8].try_into().unwrap()) == 0x0000_0417_2710_1980
+        && u32::from_be_bytes(buf[8..12].try_into().unwrap()) == 0
+    {
+        return true;
+    }
+    // uTP: version nibble 1, type <= 4, extension chain valid.
+    if buf.len() >= 20 && buf[0] & 0x0f == 1 && buf[0] >> 4 <= 4 {
+        let mut ext = buf[1];
+        let mut pos = 20;
+        while ext != 0 {
+            if pos + 2 > buf.len() {
+                return false;
+            }
+            let next = buf[pos];
+            let len = buf[pos + 1] as usize;
+            pos += 2 + len;
+            if pos > buf.len() {
+                return false;
+            }
+            ext = next;
+        }
+        return true;
+    }
+    false
+}
+
 /// Packet sniffers (common/sniff/{quic,stun,dtls,ntp,dns}.go
 /// subset): returns protocol/domain tags for one datagram.
 pub fn sniff_packet(buf: &[u8], sniffers: &[String]) -> SniffResult {
@@ -339,6 +421,12 @@ pub fn sniff_packet(buf: &[u8], sniffers: &[String]) -> SniffResult {
     {
         return SniffResult {
             protocol: Some("dtls".into()),
+            ..Default::default()
+        };
+    }
+    if want("bittorrent") && sniff_bittorrent_packet(buf) {
+        return SniffResult {
+            protocol: Some("bittorrent".into()),
             ..Default::default()
         };
     }
@@ -502,6 +590,12 @@ pub fn sniff_bytes(buf: &[u8], sniffers: &[String]) -> SniffResult {
         if want("ssh") {
             v.push(sniff_ssh);
         }
+        if want("bittorrent") {
+            v.push(sniff_bittorrent);
+        }
+        if want("rdp") {
+            v.push(sniff_rdp);
+        }
         v
     };
     for parse in parsers {
@@ -545,6 +639,12 @@ pub async fn sniff_stream(
             }
             if want("ssh") {
                 v.push(sniff_ssh);
+            }
+            if want("bittorrent") {
+                v.push(sniff_bittorrent);
+            }
+            if want("rdp") {
+                v.push(sniff_rdp);
             }
             v
         };
@@ -1145,8 +1245,8 @@ pub fn ip_of(addr: SocketAddr) -> IpAddr {
 // (protocol/*/inbound.go: listener -> tls -> transport).
 
 /// REALITY inbound accept when tls.reality.enabled: dial the
-/// handshake destination (system resolution; handshake dialer
-/// options are not modeled) and mirror via
+/// handshake destination with its DialerOptions (detour /
+/// domain_resolver error at option parse) and mirror via
 /// transport::tls13::reality_accept.
 async fn accept_reality(
     stream: BoxStream,
@@ -1178,9 +1278,12 @@ async fn accept_reality(
         .map_err(|e| msg(format!("reality: resolve handshake server: {e}")))?
         .next()
         .ok_or_else(|| msg("reality: handshake server did not resolve"))?;
-    let dest = common::connect_tcp(dest_addr)
-        .await
-        .map_err(|e| msg(format!("reality: failed to dial dest: {e}")))?;
+    let dest = common::with_dialer_options(
+        reality.handshake_dialer.clone(),
+        common::connect_tcp(dest_addr),
+    )
+    .await
+    .map_err(|e| msg(format!("reality: failed to dial dest: {e}")))?;
     let config = transport::tls13::RealityServerConfig {
         server_name: tls.server_name.clone().unwrap_or_default(),
         alpn: tls.alpn.clone(),
@@ -2374,6 +2477,7 @@ const ANYTLS_SYNACK: u8 = 7;
 const ANYTLS_HEART_REQ: u8 = 8;
 const ANYTLS_HEART_RESP: u8 = 9;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_anytls(
     engine: Arc<dyn DialContext>,
     mut stream: BoxStream,
@@ -2381,6 +2485,7 @@ pub async fn handle_anytls(
     source: SocketAddr,
     users: &[option::NamedUser],
     padding_scheme: &[String],
+    fallback: Option<(String, u16)>,
     udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
     use sha2::Digest;
@@ -2389,6 +2494,21 @@ pub async fn handle_anytls(
         .iter()
         .find(|u| sha2::Sha256::digest(u.password.as_bytes()).as_slice() == &auth[..32]);
     let Some(user) = user else {
+        // protocol/anytls/inbound.go fallback: unauthenticated
+        // traffic is relayed to the fallback server with the
+        // peeked auth bytes replayed.
+        if let Some((server, port)) = fallback {
+            let mut upstream = common::connect_tcp(
+                tokio::net::lookup_host((server.as_str(), port))
+                    .await?
+                    .next()
+                    .ok_or_else(|| msg("anytls fallback: no address"))?,
+            )
+            .await?;
+            upstream.write_all(&auth).await?;
+            tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+            return Ok(());
+        }
         // Official sends an Alert frame then closes.
         let message = b"authentication failed";
         let mut frame = vec![ANYTLS_ALERT];
@@ -2931,4 +3051,136 @@ async fn naive_h2_request(
     }
     let _ = up_wr.shutdown().await;
     Ok(())
+}
+
+// ---- cns inbound (SBR protocol/cns/inbound.go) ----
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_cns(
+    engine: Arc<dyn DialContext>,
+    mut stream: BoxStream,
+    tag: &str,
+    source: SocketAddr,
+    key: &str,
+    password: &str,
+    flag: &str,
+    udp_timeout: std::time::Duration,
+) -> Result<(), CoreError> {
+    // Read request head up to CRLFCRLF, 32KiB cap.
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            return Err(msg("cns inbound: unexpected EOF"));
+        }
+        head.push(byte[0]);
+        if head.len() > 32 * 1024 {
+            return Err(msg("cns inbound: handshake too large"));
+        }
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = text.lines();
+    let request_line = lines.next().unwrap_or_default();
+    if !request_line.starts_with("CONNECT ") {
+        return Err(msg("cns inbound: invalid request"));
+    }
+    let mut encrypted_target: Option<String> = None;
+    let mut udp = false;
+    for line in lines {
+        if line == flag {
+            udp = true;
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case(key) {
+                encrypted_target = Some(value.trim().to_string());
+            }
+        }
+    }
+    let encrypted_target =
+        encrypted_target.ok_or_else(|| msg("cns inbound: missing target header"))?;
+    let target_text = crate::outbound::cns::decrypt_host(&encrypted_target, password)
+        .ok_or_else(|| msg("cns inbound: invalid target"))?;
+    let (host, port) = parse_cns_target(&target_text)?;
+    stream
+        .write_all(
+            b"HTTP/1.1 200 Connection established\r\nServer: CuteBi Network Tunnel, (%>w<%)\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await?;
+    if udp {
+        let packet = crate::outbound::cns::cns_packet(stream, password);
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+        {
+            let packet = packet.clone();
+            tokio::spawn(async move {
+                use adapter::PacketConnection;
+                while let Some((src, data)) = reply_rx.recv().await {
+                    if packet.send_to(&data, &src).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        use adapter::PacketConnection;
+        loop {
+            let (dst, payload) = packet.recv_from().await?;
+            let engine = engine.clone();
+            let tag = tag.to_string();
+            let reply_tx = reply_tx.clone();
+            tokio::spawn(async move {
+                let _ = forward_udp(
+                    &engine,
+                    &tag,
+                    source,
+                    &dst,
+                    &payload,
+                    udp_timeout,
+                    ReplySink::Channel(reply_tx),
+                )
+                .await;
+            });
+        }
+    } else {
+        let stream = crate::outbound::cns::cns_wrap(stream, password);
+        let target = target_of(tag, host, port, "tcp", Some(source), None);
+        relay_routed(engine, stream, target, Vec::new(), |s| async move { Ok(s) }).await
+    }
+}
+
+fn parse_cns_target(text: &str) -> Result<(String, u16), CoreError> {
+    let text = text.trim();
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| msg("cns inbound: invalid target"))?;
+        let port = tail
+            .strip_prefix(':')
+            .map(|p| p.parse::<u16>())
+            .transpose()
+            .map_err(|_| msg("cns inbound: invalid target port"))?
+            .unwrap_or(80);
+        (host.to_string(), port)
+    } else if let Some((host, port)) = text.rsplit_once(':') {
+        if host.contains(':') {
+            // Bare IPv6 without port.
+            (text.to_string(), 80)
+        } else {
+            (
+                host.to_string(),
+                port.parse::<u16>()
+                    .map_err(|_| msg("cns inbound: invalid target port"))?,
+            )
+        }
+    } else {
+        (text.to_string(), 80)
+    };
+    if host.is_empty() || port == 0 || host.chars().any(|c| c.is_whitespace() || (c as u32) < 0x20)
+    {
+        return Err(msg("cns inbound: invalid target"));
+    }
+    Ok((host, port))
 }

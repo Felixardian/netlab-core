@@ -2010,6 +2010,7 @@ pub struct Http3Params<'a> {
     pub tls: &'a TlsOptions,
     pub quic: &'a QuicOptions,
     pub domain_resolver: Option<&'a DomainResolver>,
+    pub congestion: &'a str,
 }
 
 pub enum Http3OpenError {
@@ -2052,7 +2053,7 @@ pub async fn http3_open(
             hop_interval_max: None,
             gecko: None,
             default_alpn: Some("h3"),
-            congestion: "",
+            congestion: params.congestion,
             brutal_bps: 0,
             detour: params.detour,
             hy2_defaults: false,

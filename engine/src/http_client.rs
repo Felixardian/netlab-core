@@ -773,6 +773,7 @@ impl Engine {
             if let Some(OutboundKind::Direct {
                 detour,
                 domain_resolver,
+                proxy_protocol,
             }) = self.kind_clone(&leaf)
             {
                 // protocol/direct IsEmpty: no proxy protocol, no
@@ -786,7 +787,7 @@ impl Engine {
                 let resolver_empty = domain_resolver
                     .as_ref()
                     .is_none_or(|r| r.server.is_none() && r.strategy.is_none());
-                if detour.is_none() && resolver_empty && dialer_empty {
+                if detour.is_none() && proxy_protocol == 0 && resolver_empty && dialer_empty {
                     return Err(msg("detour to an empty direct outbound makes no sense"));
                 }
             }

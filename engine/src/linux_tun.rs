@@ -759,9 +759,14 @@ impl TunPlatform for LinuxTunPlatform {
         // (EEXIST tolerated). start(): link up, rp_filter,
         // setRoute, unsetRules (stale cleanup), setRules.
         let setup = (|| -> Result<(), CoreError> {
-            if options.mtu > 0 {
-                let _ = ip(&["link", "set", "dev", &name, "mtu", &options.mtu.to_string()]);
-            }
+            let _ = ip(&[
+                "link",
+                "set",
+                "dev",
+                &name,
+                "mtu",
+                &options.effective_mtu().to_string(),
+            ]);
             for addr in &options.address {
                 let family = if addr.contains(':') { "-6" } else { "-4" };
                 // AddrAdd tolerates EEXIST upstream.

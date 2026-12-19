@@ -2474,11 +2474,8 @@ pub async fn start_server(
                 .map(|ip| vec![ip])
                 .unwrap_or_default()
         };
-        let (bind_host, bind_port) = options.listen.udp_bind();
         if network.starts_with("tcp") {
-            let bind_addr: SocketAddr = format!("{bind_host}:{bind_port}")
-                .parse()
-                .map_err(|_| msg("openvpn-server: invalid listen address"))?;
+            let bind_addr: SocketAddr = options.listen.tcp_socket_addr();
             let listener = common::bind_tcp_listener(bind_addr, &options.listen.dialer)
                 .await
                 .map_err(|e| msg(format!("openvpn-server listen: {e}")))?;
@@ -2511,9 +2508,7 @@ pub async fn start_server(
                 }
             });
         } else {
-            let bind: SocketAddr = format!("{bind_host}:{bind_port}")
-                .parse()
-                .map_err(|_| msg(format!("openvpn-server endpoint {tag}: invalid listen")))?;
+            let bind: SocketAddr = options.listen.udp_socket_addr();
             let socket = Arc::new(
                 common::bind_udp_listener(bind, &options.listen.dialer)
                     .await
@@ -2558,7 +2553,6 @@ pub async fn start_server(
         .collect();
     let assigned: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
     let peer_id_counter = Arc::new(AtomicU32::new(0));
-    let (bind_host, bind_port) = options.listen.udp_bind();
 
     let spawn_session = {
         let sessions = sessions.clone();
@@ -2660,9 +2654,7 @@ pub async fn start_server(
     };
 
     if network.starts_with("tcp") {
-        let bind_addr: SocketAddr = format!("{bind_host}:{bind_port}")
-            .parse()
-            .map_err(|_| msg("openvpn-server: invalid listen address"))?;
+        let bind_addr: SocketAddr = options.listen.tcp_socket_addr();
         let listener = common::bind_tcp_listener(bind_addr, &options.listen.dialer)
             .await
             .map_err(|e| msg(format!("openvpn-server listen: {e}")))?;
@@ -2673,9 +2665,7 @@ pub async fn start_server(
         });
     } else {
         // UDP server: demultiplex by peer address into sessions.
-        let bind: SocketAddr = format!("{bind_host}:{bind_port}")
-            .parse()
-            .map_err(|_| msg(format!("openvpn-server endpoint {tag}: invalid listen")))?;
+        let bind: SocketAddr = options.listen.udp_socket_addr();
         let socket = Arc::new(
             common::bind_udp_listener(bind, &options.listen.dialer)
                 .await

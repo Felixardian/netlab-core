@@ -10,8 +10,8 @@
 //!
 //! Deviations (explicit): Brutal congestion control is not
 //! ported (BBR when configured, else quinn default); hy2
-//! masquerade supports the string form only (file/proxy forms
-//! error at option parse); tuic 0-RTT accepted by quinn when
+//! masquerade string/file forms are served (proxy form errors
+//! explicitly at inbound start); tuic 0-RTT accepted by quinn when
 //! the client offers it.
 
 use super::server::{forward_udp, relay_routed, relay_routed_full, target_of};
@@ -163,7 +163,7 @@ fn quic_stream(send: quinn::SendStream, recv: quinn::RecvStream) -> BoxStream {
 
 pub struct Hy2ServerParams {
     pub users: Vec<option::NamedUser>,
-    pub masquerade: Option<String>,
+    pub masquerade: Option<option::Masquerade>,
     pub udp_timeout: std::time::Duration,
 }
 
@@ -445,7 +445,7 @@ async fn hy2_h3_request(
     mut recv: quinn::RecvStream,
     first_byte: u8,
     users: &[option::NamedUser],
-    masquerade: &Option<String>,
+    masquerade: &Option<option::Masquerade>,
     auth: &Arc<tokio::sync::Mutex<Option<Option<String>>>>,
 ) -> Result<(), CoreError> {
     // Read the HEADERS frame: first_byte is frame type varint
@@ -504,15 +504,51 @@ async fn hy2_h3_request(
                     .map_err(|e| msg(format!("quic stream write: {e}")))?;
             }
         }
-    } else if let Some(body) = masquerade {
-        let response = h3_response(
-            200,
-            &[
-                ("content-type", "text/html; charset=utf-8"),
-                ("content-length", &body.len().to_string()),
-            ],
-            body.as_bytes(),
-        );
+    } else if let Some(masquerade) = masquerade {
+        // option/hysteria2.go masquerade: string serves
+        // status_code/headers/content, file serves directory.
+        let (status, headers, body): (u16, Vec<(String, String)>, Vec<u8>) =
+            match masquerade.kind.as_str() {
+                "file" => {
+                    let rel = path.trim_start_matches('/');
+                    let safe = !rel.split('/').any(|part| part == "..");
+                    let file = std::path::Path::new(&masquerade.directory).join(rel);
+                    match if safe {
+                        std::fs::read(&file).ok()
+                    } else {
+                        None
+                    } {
+                        Some(content) => (
+                            200,
+                            vec![("content-type".into(), "application/octet-stream".into())],
+                            content,
+                        ),
+                        None => (404, Vec::new(), Vec::new()),
+                    }
+                }
+                _ => {
+                    let status = if masquerade.status_code > 0 {
+                        masquerade.status_code as u16
+                    } else {
+                        200
+                    };
+                    let mut headers = masquerade.headers.clone();
+                    if !headers
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                    {
+                        headers.push(("content-type".into(), "text/html; charset=utf-8".into()));
+                    }
+                    (status, headers, masquerade.content.clone().into_bytes())
+                }
+            };
+        let mut header_refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        let length = body.len().to_string();
+        header_refs.push(("content-length", &length));
+        let response = h3_response(status, &header_refs, &body);
         send.write_all(&response)
             .await
             .map_err(|e| msg(format!("quic stream write: {e}")))?;

@@ -265,6 +265,11 @@ pub struct DialerOptions {
     pub tcp_keep_alive_count: Option<i32>,
     pub udp_gso: Option<bool>,
     pub udp_fragment: Option<bool>,
+    /// option/outbound.go UDPFragmentDefault (json:"-"): direct
+    /// in/outbound set it, so unset udp_fragment allows
+    /// fragmentation there and disables it (DF) elsewhere
+    /// (common/dialer/default.go, common/listener/listener_udp.go).
+    pub udp_fragment_default: bool,
     pub network_strategy: Option<String>,
     pub network_type: Vec<String>,
     pub fallback_network_type: Vec<String>,
@@ -473,8 +478,10 @@ fn apply_dialer_options(fd: i32, options: &DialerOptions, tcp: bool) -> io::Resu
                     .max(1) as i32;
                 setsockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, idle)?;
                 setsockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, interval)?;
-                if let Some(count) = options.tcp_keep_alive_count {
-                    setsockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, count.max(0))?;
+                // Go net.KeepAliveConfig Count 0 = system
+                // default; only a positive count is applied.
+                if let Some(count) = options.tcp_keep_alive_count.filter(|c| *c > 0) {
+                    setsockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, count)?;
                 }
             }
             if options.tcp_fast_open {
@@ -482,10 +489,14 @@ fn apply_dialer_options(fd: i32, options: &DialerOptions, tcp: bool) -> io::Resu
                 // when data is available; harmless before connect.
                 setsockopt_i32(fd, libc::IPPROTO_TCP, 30, 1)?;
             }
-        } else if let Some(fragment) = options.udp_fragment {
+        } else {
             // EnableUDPFragment / DisableUDPFragment (control):
+            // unset resolves through udp_fragment_default, and
+            // the disabled case still sets DF explicitly.
             // IP_MTU_DISCOVER DONT allows fragmentation, DO sets DF.
-            let value = if fragment { 2 } else { 0 };
+            let fragment = options.udp_fragment.unwrap_or(options.udp_fragment_default);
+            // IP_PMTUDISC_DONT (0) fragments, IP_PMTUDISC_DO (2) sets DF.
+            let value = if fragment { 0 } else { 2 };
             let _ = setsockopt_i32(fd, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, value);
             let _ = setsockopt_i32(fd, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, value);
         }

@@ -1081,12 +1081,7 @@ pub async fn start_server(
             ));
         }
     }
-    let (bind_host, bind_port) = options.listen.udp_bind();
-    let bind: SocketAddr = format!("{bind_host}:{bind_port}").parse().map_err(|_| {
-        msg(format!(
-            "masque-server endpoint {tag}: invalid listen address"
-        ))
-    })?;
+    let bind: SocketAddr = options.listen.udp_socket_addr();
     let quic_endpoint = if versions.contains(&3) {
         let tls = tls.as_ref().expect("checked above");
         let tls_config = transport::tls::tls_server_config(tls, &["h3"])?;
@@ -1113,12 +1108,7 @@ pub async fn start_server(
         None
     };
     let tcp_listener = if versions.contains(&1) || versions.contains(&2) {
-        let (tcp_host, tcp_port) = options.listen.tcp_bind();
-        let tcp_bind: SocketAddr = format!("{tcp_host}:{tcp_port}").parse().map_err(|_| {
-            msg(format!(
-                "masque-server endpoint {tag}: invalid listen address"
-            ))
-        })?;
+        let tcp_bind: SocketAddr = options.listen.tcp_socket_addr();
         Some(
             common::bind_tcp_listener(tcp_bind, &options.listen.dialer)
                 .await

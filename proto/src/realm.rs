@@ -91,6 +91,7 @@ pub fn control_client(
                     if let option::OutboundKind::Direct {
                         detour: inner,
                         domain_resolver,
+                        ..
                     } = &outbound.kind
                     {
                         let resolver_empty = domain_resolver

@@ -1601,12 +1601,7 @@ pub async fn start_server(
     if addresses.is_empty() {
         return Err(msg(format!("ikev2-server endpoint {tag}: missing address")));
     }
-    let (bind_host, bind_port) = options.listen.udp_bind();
-    let bind: SocketAddr = format!("{bind_host}:{bind_port}").parse().map_err(|_| {
-        msg(format!(
-            "ikev2-server endpoint {tag}: invalid listen address"
-        ))
-    })?;
+    let bind: SocketAddr = options.listen.udp_socket_addr();
     let socket = Arc::new(
         common::bind_udp_listener(bind, &options.listen.dialer)
             .await

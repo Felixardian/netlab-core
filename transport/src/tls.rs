@@ -411,6 +411,8 @@ fn boring_eligible(tls: &TlsOptions) -> bool {
         && tls.certificate_path.is_empty()
         && tls.certificate_sha256.is_empty()
         && tls.certificate_public_key_sha256.is_empty()
+        && tls.certificate_pin_sha256.is_empty()
+        && tls.certificate_server_name.is_empty()
         && tls.client_certificate.is_empty()
         && tls.client_certificate_path.is_empty()
         && tls.client_key.is_empty()
@@ -678,6 +680,10 @@ enum VerifierMode {
         cert_pins: Vec<Vec<u8>>,
         spki_pins: Vec<Vec<u8>>,
     },
+    CertificatePin {
+        tls: Box<TlsOptions>,
+        server: String,
+    },
     Roots {
         roots_der: Arc<Vec<Vec<u8>>>,
         verify_name: String,
@@ -706,6 +712,9 @@ impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
                 cert_pins,
                 spki_pins,
             } => crate::tls13::verify_pinned(cert_pins, spki_pins, &certs),
+            VerifierMode::CertificatePin { tls, server } => {
+                crate::tls13::verify_certificate_pin(tls, server, &certs)
+            }
             VerifierMode::Roots {
                 roots_der,
                 verify_name,
@@ -890,12 +899,20 @@ pub fn tls_client_config(
     };
     let cert_pins = crate::tls13::decode_pins(&tls.certificate_sha256)?;
     let spki_pins = crate::tls13::decode_pins(&tls.certificate_public_key_sha256)?;
-    let verify_name = tls
-        .server_name
-        .clone()
-        .unwrap_or_else(|| server.to_string());
+    let verify_name = if !tls.certificate_server_name.is_empty() {
+        tls.certificate_server_name.clone()
+    } else {
+        tls.server_name
+            .clone()
+            .unwrap_or_else(|| server.to_string())
+    };
     let mode = if tls.insecure {
         VerifierMode::Insecure
+    } else if !tls.certificate_pin_sha256.is_empty() {
+        VerifierMode::CertificatePin {
+            tls: Box::new(tls.clone()),
+            server: server.to_string(),
+        }
     } else if !cert_pins.is_empty() || !spki_pins.is_empty() {
         VerifierMode::Pinning {
             cert_pins,

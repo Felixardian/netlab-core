@@ -472,6 +472,40 @@ pub async fn cns_listen_packet(
         write_sub: tokio::sync::Mutex::new(0),
     }))
 }
+/// transport/cns/enc.go DecryptHost (server side).
+pub fn decrypt_host(value: &str, password: &str) -> Option<String> {
+    if password.is_empty() {
+        return Some(value.to_string());
+    }
+    let mut data = option::base64_decode_strict(value)?;
+    xorcrypt(&mut data, password.as_bytes(), 0);
+    if data.last() == Some(&0) {
+        data.pop();
+    }
+    String::from_utf8(data).ok()
+}
+
+/// Wrap an accepted stream in the CNS XOR layer (server side).
+pub fn cns_wrap(stream: BoxStream, password: &str) -> BoxStream {
+    Box::pin(CnsStream {
+        inner: stream,
+        password: password.as_bytes().to_vec(),
+        read_sub: 0,
+        write_sub: 0,
+    })
+}
+
+/// Packet conn over an accepted UDP-flag stream (server side).
+pub fn cns_packet(stream: BoxStream, password: &str) -> Arc<CnsPacket> {
+    let (read, write) = tokio::io::split(stream);
+    Arc::new(CnsPacket {
+        read: tokio::sync::Mutex::new(read),
+        write: tokio::sync::Mutex::new(write),
+        password: password.as_bytes().to_vec(),
+        read_sub: tokio::sync::Mutex::new(0),
+        write_sub: tokio::sync::Mutex::new(0),
+    })
+}
 #[cfg(test)]
 mod send_assert {
     fn assert_send_sync<T: Send + Sync>() {}

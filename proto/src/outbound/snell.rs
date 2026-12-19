@@ -1667,6 +1667,9 @@ pub struct SnellServerParams {
     pub psk: String,
     /// (name, userkey); empty = psk-only.
     pub users: Vec<(String, String)>,
+    /// (name, psk) for psk multi-user authentication
+    /// (option/snell.go); the record layer is keyed per user.
+    pub user_psks: Vec<(String, String)>,
     pub obfs_mode: String,
     pub mode: String,
 }
@@ -1792,6 +1795,41 @@ pub async fn handle_snell_server(
         "tls" => Box::pin(TlsObfsServerStream::new(stream)),
         _ => stream,
     };
+    // psk multi-user auth: trial-decrypt the first record
+    // header with each user psk to identify the user, then
+    // replay the peeked bytes into the record reader.
+    let mut params = params;
+    let mut preset_auth_user: Option<String> = None;
+    let stream: BoxStream = if params.user_psks.is_empty() {
+        stream
+    } else {
+        if kind == RecordKind::V6Raw {
+            return Err(msg(
+                "snell: psk multi-user authentication with unsafe-raw mode unimplemented",
+            ));
+        }
+        let mut stream = stream;
+        let mut peek = vec![0u8; SALT_LEN + 7 + 16];
+        stream.read_exact(&mut peek).await?;
+        let (salt, header_cipher) = peek.split_at(SALT_LEN);
+        let mut matched: Option<(String, String)> = None;
+        for (name, psk) in &params.user_psks {
+            let aead = AeadKind::Aes128Gcm(Box::new(
+                aes_gcm::Aes128Gcm::new_from_slice(&derive_key(psk.as_bytes(), salt, 16)).unwrap(),
+            ));
+            if aead.open(&[0u8; 12], header_cipher).is_ok() {
+                matched = Some((name.clone(), psk.clone()));
+                break;
+            }
+        }
+        let (name, psk) = matched.ok_or_else(|| msg("snell: invalid psk"))?;
+        preset_auth_user = Some(name).filter(|n| !n.is_empty());
+        params.psk = psk;
+        Box::pin(crate::inbound::server::Prefixed {
+            prefix: peek.into(),
+            inner: stream,
+        })
+    };
     let (mut read, mut write) = tokio::io::split(stream);
     let mut reader = RecordReader::new(kind, params.psk.as_bytes());
     let mut writer = RecordWriter::new(kind, params.psk.as_bytes());
@@ -1801,7 +1839,9 @@ pub async fn handle_snell_server(
             None => return Ok(()),
         };
         let (command, userkey, destination, remainder) = parse_request(&record)?;
-        let auth_user = if params.users.is_empty() {
+        let auth_user = if preset_auth_user.is_some() {
+            preset_auth_user.clone()
+        } else if params.users.is_empty() {
             None
         } else {
             match params.users.iter().find(|(_, key)| *key == userkey) {

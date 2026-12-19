@@ -471,13 +471,7 @@ fn tun_options_json(tag: &str, options: &TunOptions) -> Value {
     } else {
         options.dns_mode.as_str()
     };
-    let effective_mtu = if options.mtu != 0 {
-        options.mtu
-    } else if cfg!(target_os = "android") {
-        9000
-    } else {
-        65535
-    };
+    let effective_mtu = options.effective_mtu();
     let http_proxy = options
         .platform
         .as_ref()
@@ -503,7 +497,7 @@ fn tun_options_json(tag: &str, options: &TunOptions) -> Value {
         "include_uid": options.include_uid,
         "exclude_uid": options.exclude_uid,
         "include_android_user": options.include_android_user,
-        "stack": options.stack,
+        "stack": options.effective_stack(),
         "udp_timeout": options.udp_timeout,
         "udp_mapping": options.udp_mapping,
         "udp_filtering": options.udp_filtering,

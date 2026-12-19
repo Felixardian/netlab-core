@@ -1086,14 +1086,60 @@ pub(crate) fn verify_chain(
         None,
     )
     .map_err(|e| msg(format!("tls13 certificate verify: {e}")))?;
-    let name_str = tls
-        .server_name
-        .clone()
-        .unwrap_or_else(|| server.to_string());
+    // certificate_server_name overrides the verification
+    // name only, not SNI (common/tls std_client.go).
+    let name_str = if !tls.certificate_server_name.is_empty() {
+        tls.certificate_server_name.clone()
+    } else {
+        tls.server_name
+            .clone()
+            .unwrap_or_else(|| server.to_string())
+    };
     let server_name = rustls::pki_types::ServerName::try_from(name_str.as_str())
         .map_err(|_| msg(format!("invalid tls server_name {name_str}")))?;
     ee.verify_is_valid_for_subject_name(&server_name)
         .map_err(|e| msg(format!("tls13 certificate name: {e}")))
+}
+
+/// common/tls/certificate_pin.go: exact leaf fingerprint is
+/// sufficient; a pinned issuer must also validate the leaf
+/// chain/hostname/validity with the pinned cert as root.
+pub(crate) fn verify_certificate_pin(
+    tls: &TlsOptions,
+    server: &str,
+    certs: &[Vec<u8>],
+) -> Result<(), CoreError> {
+    if certs.is_empty() {
+        return Err(msg("tls: missing peer certificate"));
+    }
+    let fingerprint: String = tls
+        .certificate_pin_sha256
+        .trim()
+        .chars()
+        .filter(|c| *c != ':')
+        .collect();
+    let pin: Vec<u8> = (0..fingerprint.len())
+        .step_by(2)
+        .filter_map(|i| u8::from_str_radix(fingerprint.get(i..i + 2)?, 16).ok())
+        .collect();
+    if pin.len() != 32 {
+        return Err(msg(
+            "tls: certificate_pin_sha256 must be a SHA-256 fingerprint (32 bytes)",
+        ));
+    }
+    if sha256_hex(&certs[0]) == pin {
+        return Ok(());
+    }
+    for (i, cert) in certs.iter().enumerate().skip(1) {
+        if sha256_hex(cert) == pin {
+            // Chain up to the pinned issuer as trust anchor;
+            // intermediates are the certs between leaf and it.
+            let mut chain = vec![certs[0].clone()];
+            chain.extend_from_slice(&certs[1..i]);
+            return verify_chain(tls, server, &chain, std::slice::from_ref(cert));
+        }
+    }
+    Err(msg("tls: certificate pinning verification failed"))
 }
 
 fn verify_cert_signature(
@@ -1461,6 +1507,9 @@ pub async fn dial_tls13(
                     if pinning {
                         verify_pinned(&cert_pins, &spki_pins, &certs)?;
                     }
+                    if !tls.certificate_pin_sha256.is_empty() && !tls.insecure {
+                        verify_certificate_pin(tls, server, &certs)?;
+                    }
                     if let Some(auth_key) = &reality_auth_key {
                         // realityVerifier.VerifyPeerCertificate.
                         if let Some((_, signature, Some(ed_pub))) = cert_parts(&certs[0]) {
@@ -1472,7 +1521,7 @@ pub async fn dial_tls13(
                         if !reality_verified && !tls.insecure {
                             verify_chain(tls, server, &certs, roots_der)?;
                         }
-                    } else if !tls.insecure && !pinning {
+                    } else if !tls.insecure && !pinning && tls.certificate_pin_sha256.is_empty() {
                         verify_chain(tls, server, &certs, roots_der)?;
                     }
                 }

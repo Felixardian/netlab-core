@@ -70,6 +70,7 @@ pub struct ProviderOverrides {
     /// override_tls.ech (OverrideECHOptions).
     pub tls_ech: Option<EchOverride>,
     pub anytls_client_metadata: Option<String>,
+    pub anytls_disable_reuse: Option<bool>,
 }
 
 /// option/provider.go OverrideUTLSOptions (pointer fields: only set
@@ -343,9 +344,7 @@ pub(crate) fn parse_provider_overrides(
         let a = obj_of(a, "override_anytls")?;
         check_keys(a, &["client_metadata", "disable_reuse"], "override_anytls")?;
         overrides.anytls_client_metadata = get_str(a, "client_metadata");
-        if a.get("disable_reuse").is_some_and(nonempty) {
-            bad.push("override_anytls.disable_reuse".into());
-        }
+        overrides.anytls_disable_reuse = a.get("disable_reuse").and_then(Value::as_bool);
     }
     if let Some(e) = obj.get("override_endpoint") {
         let e = obj_of(e, "override_endpoint")?;
@@ -833,11 +832,16 @@ pub fn apply_provider_overrides(
         }
     }
     if let OutboundKind::AnyTls {
-        client_metadata, ..
+        client_metadata,
+        disable_reuse,
+        ..
     } = &mut outbound.kind
     {
         if let Some(v) = &overrides.anytls_client_metadata {
             *client_metadata = v.clone();
+        }
+        if let Some(v) = overrides.anytls_disable_reuse {
+            *disable_reuse = v;
         }
     }
 }
@@ -1811,12 +1815,10 @@ fn clash_proxy_to_json(proxy: &YMap) -> Result<Option<Map<String, Value>>, Confi
             set_network(&mut node, proxy);
         }
         "anytls" => {
-            if y_bool(proxy, "disable-reuse") {
-                return Err(invalid(
-                    "clash anytls disable-reuse unimplemented (no disable_reuse in anytls outbound)",
-                ));
-            }
             base(&mut node, "anytls");
+            if y_bool(proxy, "disable-reuse") {
+                node.insert("disable_reuse".into(), Value::Bool(true));
+            }
             set_dialer(&mut node, proxy, None);
             set_str(&mut node, "password", y_str(proxy, "password"));
             // Deviation: idle intervals are clash seconds (see tuic).
@@ -2507,7 +2509,8 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     idle_session_check_interval: None,
                     idle_session_timeout: None,
                     min_idle_session: 0,
-                    client_metadata: String::new(),
+                    client_metadata: format!("sing-anytls sing-box/{}", env!("CARGO_PKG_VERSION")),
+                    disable_reuse: false,
                     tls: Some(TlsOptions {
                         enabled: true,
                         server_name: link.param("sni").map(str::to_string),

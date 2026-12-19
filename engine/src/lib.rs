@@ -366,6 +366,75 @@ impl adapter::PacketConnection for InnerResolvingPacket {
     }
 }
 
+/// option/direct.go proxy_protocol: write PROXY protocol
+/// v1 (text) or v2 (binary) header for the inbound source.
+async fn write_proxy_protocol(
+    stream: &mut BoxStream,
+    version: u16,
+    target: &Target,
+    dst: Option<std::net::SocketAddr>,
+) -> Result<(), CoreError> {
+    let src_ip = target
+        .meta
+        .source_ip
+        .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
+    let src_port = target.meta.source_port.unwrap_or(0);
+    let (dst_ip, dst_port) = match dst {
+        Some(addr) => (addr.ip(), addr.port()),
+        None => (
+            target
+                .meta
+                .destination_ips
+                .first()
+                .copied()
+                .or_else(|| target.host.parse().ok())
+                .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0])),
+            target.port,
+        ),
+    };
+    let header: Vec<u8> = match version {
+        1 => match (src_ip, dst_ip) {
+            (std::net::IpAddr::V4(_), std::net::IpAddr::V4(_)) => {
+                format!("PROXY TCP4 {src_ip} {dst_ip} {src_port} {dst_port}\r\n").into_bytes()
+            }
+            (std::net::IpAddr::V6(_), std::net::IpAddr::V6(_)) => {
+                format!("PROXY TCP6 {src_ip} {dst_ip} {src_port} {dst_port}\r\n").into_bytes()
+            }
+            _ => b"PROXY UNKNOWN\r\n".to_vec(),
+        },
+        _ => {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+            out.push(0x21); // version 2, PROXY command
+            match (src_ip, dst_ip) {
+                (std::net::IpAddr::V4(src), std::net::IpAddr::V4(dst)) => {
+                    out.push(0x11);
+                    out.extend_from_slice(&12u16.to_be_bytes());
+                    out.extend_from_slice(&src.octets());
+                    out.extend_from_slice(&dst.octets());
+                }
+                (std::net::IpAddr::V6(src), std::net::IpAddr::V6(dst)) => {
+                    out.push(0x21);
+                    out.extend_from_slice(&36u16.to_be_bytes());
+                    out.extend_from_slice(&src.octets());
+                    out.extend_from_slice(&dst.octets());
+                }
+                _ => {
+                    out.push(0x00);
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    stream.write_all(&out).await?;
+                    return Ok(());
+                }
+            }
+            out.extend_from_slice(&src_port.to_be_bytes());
+            out.extend_from_slice(&dst_port.to_be_bytes());
+            out
+        }
+    };
+    stream.write_all(&header).await?;
+    Ok(())
+}
+
 /// HTTP outbound dial parts captured by the connect/http3
 /// closures (protocol/http/outbound.go).
 #[derive(Clone)]
@@ -376,6 +445,7 @@ struct HttpParts {
     detour: Option<String>,
     domain_resolver: Option<option::DomainResolver>,
     quic: option::QuicOptions,
+    h3_congestion_control: String,
 }
 
 impl Engine {
@@ -863,6 +933,7 @@ impl Engine {
             return Some(OutboundKind::Direct {
                 detour: None,
                 domain_resolver: None,
+                proxy_protocol: 0,
             });
         }
         None
@@ -1178,10 +1249,17 @@ impl Engine {
             Some(OutboundKind::Direct {
                 detour,
                 domain_resolver,
+                proxy_protocol,
             }) => {
                 if let Some(detour) = detour {
                     let leaf = self.resolve_group(&detour, 0)?;
-                    return Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await;
+                    let mut stream =
+                        Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await?;
+                    if proxy_protocol != 0 {
+                        write_proxy_protocol(&mut stream, proxy_protocol, target, None)
+                            .await?;
+                    }
+                    return Ok(stream);
                 }
                 // Domain targets resolve through the DNS layer
                 // (protocol/direct/outbound.go + domain_resolver).
@@ -1210,7 +1288,15 @@ impl Engine {
                 // burned 5s per blackholed IP and starved
                 // urltest probes of their budget.
                 match common::connect_tcp_any(&addrs).await {
-                    Ok(stream) => Ok(Box::pin(stream)),
+                    Ok(stream) => {
+                        let mut stream: BoxStream = Box::pin(stream);
+                        if proxy_protocol != 0 {
+                            let dst = addrs.first().copied();
+                            write_proxy_protocol(&mut stream, proxy_protocol, target, dst)
+                                .await?;
+                        }
+                        Ok(stream)
+                    }
                     Err(e) => Err(msg(format!("direct: {e}"))),
                 }
             }
@@ -1224,6 +1310,7 @@ impl Engine {
                 password,
                 detour,
                 domain_resolver,
+                inner_domain_resolver,
                 ..
             }) => {
                 let mut stream = self
@@ -1244,11 +1331,16 @@ impl Engine {
                         let host = if target.host.parse::<std::net::Ipv4Addr>().is_ok() {
                             target.host.clone()
                         } else {
-                            let resolver = domain_resolver.as_ref().or(self
-                                .options
-                                .route
-                                .default_domain_resolver
-                                .as_ref());
+                            // SOCKS4 inner_domain_resolver wins
+                            // for the target (option/simple.go).
+                            let resolver = inner_domain_resolver
+                                .as_ref()
+                                .or(domain_resolver.as_ref())
+                                .or(self
+                                    .options
+                                    .route
+                                    .default_domain_resolver
+                                    .as_ref());
                             let ips = self
                                 .resolve_domain(
                                     &target.host,
@@ -1539,6 +1631,7 @@ impl Engine {
                 idle_session_timeout,
                 min_idle_session,
                 client_metadata,
+                disable_reuse,
                 tls,
                 detour,
                 domain_resolver,
@@ -1560,6 +1653,7 @@ impl Engine {
                                     .and_then(option::parse_duration)
                                     .unwrap_or_default(),
                                 min_idle_session,
+                                disable_reuse,
                             }))
                         })
                         .clone()
@@ -2053,6 +2147,7 @@ impl Engine {
             version,
             disable_version_fallback,
             del_host,
+            h3_congestion_control,
             quic: quic_options,
             tls,
             detour,
@@ -2092,6 +2187,7 @@ impl Engine {
             detour: detour.clone(),
             domain_resolver: domain_resolver.clone(),
             quic: quic_options.clone(),
+            h3_congestion_control: h3_congestion_control.clone(),
         };
         (client, parts)
     }
@@ -2240,6 +2336,7 @@ impl Engine {
                         tls,
                         quic: &parts.quic,
                         domain_resolver: parts.domain_resolver.as_ref(),
+                        congestion: &parts.h3_congestion_control,
                     },
                     &inbound,
                     request,
@@ -2927,6 +3024,7 @@ impl Engine {
             Some(OutboundKind::Direct {
                 detour,
                 domain_resolver,
+                ..
             }) => {
                 if let Some(detour) = detour {
                     let leaf = self.resolve_group_network(&detour, 0, "udp")?;
@@ -3459,6 +3557,7 @@ impl Engine {
                 idle_session_timeout,
                 min_idle_session,
                 client_metadata,
+                disable_reuse,
                 tls,
                 detour,
                 domain_resolver,
@@ -3484,6 +3583,7 @@ impl Engine {
                                     .and_then(option::parse_duration)
                                     .unwrap_or_default(),
                                 min_idle_session,
+                                disable_reuse,
                             }))
                         })
                         .clone()

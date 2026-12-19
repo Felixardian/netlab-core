@@ -162,6 +162,8 @@ pub struct AnyTlsParams {
     pub idle_check_interval: Duration,
     pub idle_timeout: Duration,
     pub min_idle_session: i64,
+    /// option/anytls.go disable_reuse: never pool sessions.
+    pub disable_reuse: bool,
 }
 
 impl AnyTlsParams {
@@ -209,6 +211,9 @@ impl AnyTlsClient {
     }
 
     fn take_idle(&self) -> Option<(Arc<Session>, Duration)> {
+        if self.params.disable_reuse {
+            return None;
+        }
         let mut idle = self.idle.lock().unwrap();
         // Lazy cleanupIdleSessions: expire beyond min_idle_session.
         // Expire oldest-first across the whole pool, keeping
@@ -240,6 +245,10 @@ impl AnyTlsClient {
     }
 
     fn release(&self, session: Arc<Session>) {
+        if self.params.disable_reuse {
+            session.close();
+            return;
+        }
         // Never pool a session that has not received a single
         // frame: open_stream returns without waiting for SYNACK,
         // so a blackholed/auth-rejected first connection looks
@@ -867,6 +876,7 @@ mod tests {
             idle_check_interval: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(30),
             min_idle_session: 0,
+            disable_reuse: false,
         }))
     }
 

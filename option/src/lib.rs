@@ -67,6 +67,7 @@
 pub mod dns;
 pub mod endpoint;
 pub mod inbound;
+pub(crate) mod inout_validate;
 pub mod outbound;
 pub mod processing;
 pub mod provider;
@@ -147,6 +148,14 @@ pub struct TlsOptions {
     pub engine: String,
     pub disable_sni: bool,
     pub server_name: Option<String>,
+    /// option/tls.go CertificateServerName: verification name
+    /// override, SNI still uses server_name (common/tls
+    /// std_client.go verificationServerName).
+    pub certificate_server_name: String,
+    /// option/tls.go CertificatePinSHA256: hex fingerprint
+    /// (colons allowed), leaf or pinned-issuer verification
+    /// (common/tls/certificate_pin.go).
+    pub certificate_pin_sha256: String,
     pub insecure: bool,
     pub alpn: Vec<String>,
     pub min_version: String,
@@ -766,11 +775,31 @@ fn obj_of<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, Config
         .ok_or_else(|| invalid(format!("{what} must be an object")))
 }
 
+thread_local! {
+    /// GEN-01: while parsing an inbound/outbound, unknown
+    /// fields are ignored like official badjson decode
+    /// (inout_validate type-checks the known ones). Other
+    /// sections keep strict unknown-field rejection.
+    static INOUT_LENIENT_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn with_inout_lenient_keys<T>(f: impl FnOnce() -> T) -> T {
+    INOUT_LENIENT_KEYS.with(|flag| {
+        let previous = flag.replace(true);
+        let out = f();
+        flag.set(previous);
+        out
+    })
+}
+
 pub(crate) fn check_keys(
     obj: &Map<String, Value>,
     allowed: &[&str],
     what: &str,
 ) -> Result<(), ConfigError> {
+    if INOUT_LENIENT_KEYS.with(|flag| flag.get()) {
+        return Ok(());
+    }
     let unknown: Vec<&str> = obj
         .keys()
         .map(String::as_str)
@@ -1189,12 +1218,14 @@ pub(crate) fn parse_fwmark(text: &str) -> Option<u32> {
 
 pub(crate) fn server_of(
     obj: &Map<String, Value>,
-    what: &str,
+    _what: &str,
 ) -> Result<(String, u16), ConfigError> {
+    // OUT-06: option/outbound.go ServerOptions has no required
+    // keys at decode; missing server/server_port default to
+    // ""/0 and fail at dial like official constructors.
     Ok((
-        get_str(obj, "server").ok_or_else(|| invalid(format!("{what} missing server")))?,
-        get_u16(obj, "server_port")
-            .ok_or_else(|| invalid(format!("{what} missing server_port")))?,
+        get_str(obj, "server").unwrap_or_default(),
+        get_u16(obj, "server_port").unwrap_or(0),
     ))
 }
 
@@ -1221,6 +1252,8 @@ pub(crate) fn parse_tls(
             "engine",
             "disable_sni",
             "server_name",
+            "certificate_server_name",
+            "certificate_pin_sha256",
             "insecure",
             "alpn",
             "min_version",
@@ -1254,6 +1287,8 @@ pub(crate) fn parse_tls(
         engine: get_str(tls, "engine").unwrap_or_default(),
         disable_sni: get_bool(tls, "disable_sni"),
         server_name: get_str(tls, "server_name"),
+        certificate_server_name: get_str(tls, "certificate_server_name").unwrap_or_default(),
+        certificate_pin_sha256: get_str(tls, "certificate_pin_sha256").unwrap_or_default(),
         insecure: get_bool(tls, "insecure"),
         alpn: get_str_list(tls, "alpn"),
         min_version: get_str(tls, "min_version").unwrap_or_default(),
@@ -1332,6 +1367,29 @@ pub(crate) fn parse_tls(
         return Err(invalid(format!(
             "{what} tls: certificate_sha256 or certificate_public_key_sha256 is conflict with certificate or certificate_path"
         )));
+    }
+    // common/tls/certificate_pin.go parseCertificatePinSHA256.
+    if !out.certificate_pin_sha256.is_empty() {
+        if !out.certificate_sha256.is_empty()
+            || !out.certificate_public_key_sha256.is_empty()
+            || !out.certificate.is_empty()
+            || !out.certificate_path.is_empty()
+        {
+            return Err(invalid(format!(
+                "{what} tls: certificate_pin_sha256 is conflict with certificate_sha256, certificate_public_key_sha256, certificate or certificate_path"
+            )));
+        }
+        let fingerprint: String = out
+            .certificate_pin_sha256
+            .trim()
+            .chars()
+            .filter(|c| *c != ':')
+            .collect();
+        if fingerprint.len() != 64 || !fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(invalid(format!(
+                "{what} tls: certificate_pin_sha256 must be a SHA-256 fingerprint (32 bytes)"
+            )));
+        }
     }
     let has_client_cert =
         !out.client_certificate.is_empty() || !out.client_certificate_path.is_empty();
@@ -1431,6 +1489,11 @@ pub(crate) fn parse_tls(
         }
         if ech_enabled {
             return Err(invalid(format!("{what} tls: Reality is conflict with ECH")));
+        }
+        if !out.certificate_pin_sha256.is_empty() {
+            return Err(invalid(format!(
+                "{what} tls: certificate_pin_sha256 is conflict with reality"
+            )));
         }
     }
     Ok(Some(out))

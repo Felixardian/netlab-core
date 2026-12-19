@@ -46,6 +46,12 @@ pub struct ListenOptions {
     /// accepted connection is injected into that inbound.
     pub detour: Option<String>,
     pub dialer: common::DialerOptions,
+    /// option/inbound.go tcp_keep_alive_count (IN-03), mirrored
+    /// from dialer for explicitness.
+    pub tcp_keep_alive_count: Option<i32>,
+    /// option/inbound.go udp_gso (IN-03): single-datagram writes
+    /// are wire-identical, so this is a documented no-op.
+    pub udp_gso: Option<bool>,
     pub proxy_protocol: bool,
     pub proxy_protocol_accept_no_header: bool,
 }
@@ -65,13 +71,32 @@ impl ListenOptions {
             self.listen_port,
         )
     }
-    /// UDP bind address; official listener.go defaults the
-    /// listen IP to 0.0.0.0 when unset.
+    /// UDP bind address; official listener_udp.go defaults the
+    /// listen IP to 127.0.0.1 when unset (IN-13), same as TCP.
     pub fn udp_bind(&self) -> (String, u16) {
         (
-            self.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
+            self.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
             self.listen_port,
         )
+    }
+    /// SocketAddr form (IN-14: IPv6 listen addresses need
+    /// brackets in string form; never format host:port).
+    pub fn tcp_socket_addr(&self) -> std::net::SocketAddr {
+        let (host, port) = self.tcp_bind();
+        socket_addr_of(&host, port)
+    }
+    pub fn udp_socket_addr(&self) -> std::net::SocketAddr {
+        let (host, port) = self.udp_bind();
+        socket_addr_of(&host, port)
+    }
+}
+
+pub(crate) fn socket_addr_of(host: &str, port: u16) -> std::net::SocketAddr {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, port),
+        // parse_listen validates the listen IP; this fallback
+        // only covers programmatically built options.
+        Err(_) => std::net::SocketAddr::from(([127, 0, 0, 1], port)),
     }
 }
 
@@ -123,21 +148,43 @@ pub(crate) fn parse_listen(
             return Err(invalid(format!("{what}: invalid listen address: {addr}")));
         }
     }
+    // Negative udp_timeout decodes upstream and means default.
     let udp_timeout = match obj.get("udp_timeout") {
         None => None,
         Some(Value::Number(n)) => match n.as_i64() {
             Some(secs) if secs >= 0 => Some(format!("{secs}s")),
+            Some(_) => None,
             _ => return Err(invalid(format!("{what}: invalid udp_timeout"))),
         },
-        Some(Value::String(v)) if parse_duration(v).is_some() => Some(v.clone()),
+        Some(Value::String(v)) if parse_duration(v).is_some() => {
+            if v.starts_with('-') {
+                None
+            } else {
+                Some(v.clone())
+            }
+        }
         Some(_) => return Err(invalid(format!("{what}: invalid udp_timeout"))),
     };
+    let mut dialer = parse_dialer_options(obj, what)?;
+    // ListenOptions has no dialer-only fields; unknown-field
+    // ignoring (GEN-01) means they must not take effect here.
+    dialer.connect_timeout = None;
+    dialer.protect_path = None;
+    dialer.inet4_bind_address = None;
+    dialer.inet6_bind_address = None;
+    dialer.bind_address_no_port = false;
+    dialer.network_strategy = None;
+    dialer.network_type.clear();
+    dialer.fallback_network_type.clear();
+    dialer.fallback_delay = None;
     Ok(ListenOptions {
         listen,
         listen_port: get_u16(obj, "listen_port").unwrap_or(0),
         udp_timeout,
         detour: get_str(obj, "detour").filter(|s| !s.is_empty()),
-        dialer: parse_dialer_options(obj, what)?,
+        tcp_keep_alive_count: dialer.tcp_keep_alive_count,
+        udp_gso: dialer.udp_gso,
+        dialer,
         proxy_protocol: get_bool(obj, "proxy_protocol"),
         proxy_protocol_accept_no_header: get_bool(obj, "proxy_protocol_accept_no_header"),
     })
@@ -151,6 +198,9 @@ pub(crate) fn parse_listen(
 pub struct InboundTlsOptions {
     pub enabled: bool,
     pub server_name: Option<String>,
+    /// option/tls.go insecure: stored; official std server
+    /// does not use it for inbound (IN-34).
+    pub insecure: bool,
     pub alpn: Vec<String>,
     pub min_version: String,
     pub max_version: String,
@@ -181,6 +231,8 @@ pub struct InboundRealityOptions {
     pub enabled: bool,
     pub handshake_server: String,
     pub handshake_server_port: u16,
+    /// Handshake DialerOptions (option/tls.go RealityHandshake).
+    pub handshake_dialer: common::DialerOptions,
     pub private_key: String,
     pub short_id: Vec<String>,
     pub max_time_difference: Option<String>,
@@ -288,10 +340,19 @@ pub(crate) fn parse_inbound_tls(
                 .and_then(|h| h.as_object())
                 .cloned()
                 .unwrap_or_default();
+            let handshake_dialer = parse_dialer_options(&handshake, what)?;
+            if get_str(&handshake, "detour").is_some_and(|v| !v.is_empty())
+                || handshake.contains_key("domain_resolver")
+            {
+                return Err(invalid(format!(
+                    "{what}.tls.reality.handshake: unimplemented fields: detour/domain_resolver"
+                )));
+            }
             Some(InboundRealityOptions {
                 enabled: get_bool(reality, "enabled"),
                 handshake_server: get_str(&handshake, "server").unwrap_or_default(),
                 handshake_server_port: get_u16(&handshake, "server_port").unwrap_or(0),
+                handshake_dialer,
                 private_key: get_str(reality, "private_key").unwrap_or_default(),
                 short_id: get_str_list(reality, "short_id"),
                 max_time_difference: get_str(reality, "max_time_difference"),
@@ -305,9 +366,18 @@ pub(crate) fn parse_inbound_tls(
     let (ech_enabled, ech_key, ech_key_path) = match tls.get("ech") {
         Some(v) if !v.is_null() => {
             let ech = obj_of(v, &format!("{what}.tls.ech"))?;
+            // pq_signature_schemes_enabled /
+            // dynamic_record_sizing_disabled are deprecated
+            // upstream and accepted/ignored (IN-34).
             check_keys(
                 ech,
-                &["enabled", "key", "key_path"],
+                &[
+                    "enabled",
+                    "key",
+                    "key_path",
+                    "pq_signature_schemes_enabled",
+                    "dynamic_record_sizing_disabled",
+                ],
                 &format!("{what}.tls.ech"),
             )?;
             (
@@ -334,6 +404,7 @@ pub(crate) fn parse_inbound_tls(
     }
     Ok(Some(InboundTlsOptions {
         enabled: get_bool(tls, "enabled"),
+        insecure: get_bool(tls, "insecure"),
         server_name: get_str(tls, "server_name").filter(|s| !s.is_empty()),
         alpn: get_str_list(tls, "alpn"),
         min_version,
@@ -363,7 +434,6 @@ pub(crate) fn parse_inbound_tls(
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct User {
     #[serde(default)]
     pub username: String,
@@ -382,6 +452,8 @@ pub struct NamedUser {
     pub uuid: String,
     pub alter_id: i64,
     pub flow: String,
+    /// option/snell.go SnellUser.PSK (psk multi-user auth).
+    pub psk: String,
 }
 
 /// option/shadowsocks.go ShadowsocksDestination (EIH relay).
@@ -424,6 +496,7 @@ fn parse_named_users(
             uuid: get_str(user, "uuid").unwrap_or_default(),
             alter_id: user.get("alterId").and_then(Value::as_i64).unwrap_or(0),
             flow: get_str(user, "flow").unwrap_or_default(),
+            psk: get_str(user, "psk").unwrap_or_default(),
         });
     }
     Ok(out)
@@ -502,6 +575,19 @@ fn parse_inbound_transport(
     }
 }
 
+/// option/hysteria2.go Hysteria2Masquerade.
+#[derive(Debug, Clone, Default)]
+pub struct Masquerade {
+    /// "file" | "proxy" | "string"
+    pub kind: String,
+    pub directory: String,
+    pub url: String,
+    pub rewrite_host: bool,
+    pub status_code: i64,
+    pub headers: Vec<(String, String)>,
+    pub content: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum InboundKind {
     Mixed {
@@ -522,6 +608,8 @@ pub enum InboundKind {
         domain_resolver: Option<DomainResolver>,
         /// option/simple.go HTTPInboundOptions.Version (default [1,2]).
         versions: Vec<i64>,
+        quic: QuicOptions,
+        h3_congestion_control: String,
     },
     Direct {
         listen: ListenOptions,
@@ -540,10 +628,15 @@ pub enum InboundKind {
         managed: bool,
         destinations: Vec<SsDestination>,
         multiplex: crate::InboundMultiplexOptions,
+        /// option/shadowsocks.go obfs_mode (""|http|tls) + obfs_host.
+        obfs_mode: String,
+        obfs_host: String,
     },
     Vless {
         listen: ListenOptions,
         users: Vec<NamedUser>,
+        /// option/vless.go decryption (SBR encryption server).
+        decryption: String,
         tls: Option<InboundTlsOptions>,
         transport: Option<Transport>,
         multiplex: crate::InboundMultiplexOptions,
@@ -569,6 +662,9 @@ pub enum InboundKind {
         users: Vec<NamedUser>,
         tls: Option<InboundTlsOptions>,
         padding_scheme: Vec<String>,
+        /// option/anytls.go fallback / fallback_for_alpn.
+        fallback: Option<(String, u16)>,
+        fallback_for_alpn: Vec<(String, String, u16)>,
     },
     ShadowTls {
         listen: ListenOptions,
@@ -603,7 +699,7 @@ pub enum InboundKind {
         ignore_client_bandwidth: bool,
         tls: Option<InboundTlsOptions>,
         quic: QuicOptions,
-        masquerade: Option<String>,
+        masquerade: Option<Masquerade>,
         bbr_profile: String,
         realm: Option<Box<Hy2Realm>>,
     },
@@ -632,6 +728,14 @@ pub enum InboundKind {
         users: Vec<NamedUser>,
         obfs_mode: String,
         mode: String,
+        multi_user_authentication: String,
+    },
+    /// SBR extension protocol/cns/inbound.go.
+    Cns {
+        listen: ListenOptions,
+        key: String,
+        password: String,
+        flag: String,
     },
     /// option/redirect.go RedirectInboundOptions.
     Redirect {
@@ -676,6 +780,7 @@ impl InboundKind {
             InboundKind::Tuic { .. } => "tuic",
             InboundKind::Naive { .. } => "naive",
             InboundKind::Snell { .. } => "snell",
+            InboundKind::Cns { .. } => "cns",
             InboundKind::Redirect { .. } => "redirect",
             InboundKind::TProxy { .. } => "tproxy",
             InboundKind::Tun(_) => "tun",
@@ -699,6 +804,7 @@ impl InboundKind {
             | InboundKind::Tuic { listen, .. }
             | InboundKind::Naive { listen, .. }
             | InboundKind::Snell { listen, .. }
+            | InboundKind::Cns { listen, .. }
             | InboundKind::Redirect { listen }
             | InboundKind::TProxy { listen, .. } => Some(listen),
             InboundKind::Tun(_) | InboundKind::Unimplemented { .. } => None,
@@ -767,6 +873,30 @@ pub struct TunOptions {
     pub stack: String,
 }
 
+impl TunOptions {
+    /// protocol/tun/inbound.go MTU defaults: NetworkExtension
+    /// 4064, Android 9000, otherwise 65535.
+    pub fn effective_mtu(&self) -> u32 {
+        if self.mtu > 0 {
+            self.mtu
+        } else if cfg!(target_os = "android") {
+            9000
+        } else if cfg!(any(target_os = "ios", target_os = "macos")) {
+            4064
+        } else {
+            65535
+        }
+    }
+    /// Built without gVisor, official falls back from
+    /// gvisor/mixed to the default stack (protocol/tun).
+    pub fn effective_stack(&self) -> &str {
+        match self.stack.as_str() {
+            "gvisor" | "mixed" => "",
+            other => other,
+        }
+    }
+}
+
 /// `option/tun_platform.go` TunPlatformOptions.
 #[derive(Debug, Clone, Default)]
 pub struct TunPlatformOptions {
@@ -792,16 +922,106 @@ fn keys_with(extra: &'static [&'static str]) -> Vec<&'static str> {
 fn server_options_of(v: &Value, what: &str) -> Result<(String, u16), ConfigError> {
     let obj = obj_of(v, what)?;
     check_keys(obj, &["server", "server_port"], what)?;
+    // ServerOptions decode defaults ""/0 (OUT-06); empty
+    // server disables fallback upstream.
     Ok((
-        get_str(obj, "server").ok_or_else(|| invalid(format!("{what} missing server")))?,
-        get_u16(obj, "server_port")
-            .ok_or_else(|| invalid(format!("{what} missing server_port")))?,
+        get_str(obj, "server").unwrap_or_default(),
+        get_u16(obj, "server_port").unwrap_or(0),
     ))
+}
+
+fn valid_uuid(s: &str) -> bool {
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// option/hysteria2.go Hysteria2Masquerade: object form or URL
+/// string (file:// -> file, http(s):// -> proxy).
+fn parse_masquerade(obj: &Map<String, Value>) -> Result<Option<Masquerade>, ConfigError> {
+    let Some(v) = obj.get("masquerade") else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(url) = v.as_str() {
+        if url.is_empty() {
+            return Ok(None);
+        }
+        if let Some(dir) = url.strip_prefix("file://") {
+            return Ok(Some(Masquerade {
+                kind: "file".into(),
+                directory: dir.to_string(),
+                ..Default::default()
+            }));
+        }
+        if url.starts_with("http://") || url.starts_with("https://") {
+            return Ok(Some(Masquerade {
+                kind: "proxy".into(),
+                url: url.to_string(),
+                ..Default::default()
+            }));
+        }
+        let scheme = url.split("://").next().unwrap_or(url);
+        return Err(invalid(format!("unknown masquerade URL scheme: {scheme}")));
+    }
+    let m = obj_of(v, "hysteria2 inbound masquerade")?;
+    check_keys(
+        m,
+        &[
+            "type",
+            "directory",
+            "url",
+            "rewrite_host",
+            "status_code",
+            "headers",
+            "content",
+        ],
+        "hysteria2 inbound masquerade",
+    )?;
+    let kind = get_str(m, "type").unwrap_or_default();
+    if !matches!(kind.as_str(), "file" | "proxy" | "string") {
+        return Err(invalid(format!("unknown masquerade type: {kind}")));
+    }
+    let mut headers = Vec::new();
+    if let Some(h) = m.get("headers").and_then(Value::as_object) {
+        for (name, value) in h {
+            match value {
+                Value::String(v) => headers.push((name.clone(), v.clone())),
+                Value::Array(a) => {
+                    for v in a.iter().filter_map(Value::as_str) {
+                        headers.push((name.clone(), v.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(Some(Masquerade {
+        kind,
+        directory: get_str(m, "directory").unwrap_or_default(),
+        url: get_str(m, "url").unwrap_or_default(),
+        rewrite_host: get_bool(m, "rewrite_host"),
+        status_code: m.get("status_code").and_then(Value::as_i64).unwrap_or(0),
+        headers,
+        content: get_str(m, "content").unwrap_or_default(),
+    }))
 }
 
 pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigError> {
     let obj = obj_of(v, "inbound")?;
+    if let Some(t) = obj.get("type") {
+        if !t.is_string() && !t.is_null() {
+            return Err(invalid("inbound.type: wrong type (official decode error)"));
+        }
+    }
     let ty = get_str(obj, "type").ok_or_else(|| invalid("inbound missing type"))?;
+    let cleaned = crate::inout_validate::validate_inout(obj, &ty, true)?;
+    crate::with_inout_lenient_keys(|| parse_inbound_kind(&cleaned, index))
+}
+
+fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound, ConfigError> {
+    let ty = get_str(obj, "type").unwrap_or_default();
     let tag = tag_of(obj, index);
     let kind = match ty.as_str() {
         "mixed" => {
@@ -840,13 +1060,11 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     "set_system_proxy",
                     "domain_resolver",
                     "version",
+                    "h3_congestion_control",
                     "tls",
                 ]),
                 "http inbound",
             )?;
-            if get_bool(obj, "set_system_proxy") {
-                return Err(invalid("http inbound: set_system_proxy is unimplemented"));
-            }
             let mut versions: Vec<i64> = Vec::new();
             match obj.get("version") {
                 Some(Value::Number(n)) => {
@@ -868,12 +1086,36 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
             if versions.is_empty() {
                 versions = vec![1, 2];
             }
+            if get_bool(obj, "set_system_proxy") {
+                if !versions.contains(&1) && !versions.contains(&2) {
+                    return Err(invalid("set_system_proxy requires HTTP/1 or HTTP/2"));
+                }
+                return Err(invalid(
+                    "http inbound: set_system_proxy is unimplemented (no OS system-proxy integration)",
+                ));
+            }
+            let h3_congestion_control = get_str(obj, "h3_congestion_control").unwrap_or_default();
+            if obj.contains_key("h3_congestion_control") {
+                if !matches!(h3_congestion_control.as_str(), "new_reno" | "cubic" | "bbr") {
+                    return Err(invalid(format!(
+                        "http inbound: unknown h3_congestion_control: {h3_congestion_control}"
+                    )));
+                }
+                if !versions.contains(&3) {
+                    return Err(invalid("h3_congestion_control requires HTTP version 3"));
+                }
+            }
+            let mut allowed = keys_with(&[]);
+            allowed.extend_from_slice(QUIC_KEYS);
+            let _ = allowed;
             InboundKind::Http {
                 listen: parse_listen(obj, "http inbound")?,
                 users: parse_users(obj, "http inbound")?,
                 tls: parse_inbound_tls(obj, "http inbound")?,
                 domain_resolver: opt_resolver(obj)?,
                 versions,
+                quic: parse_quic(obj, "http inbound")?,
+                h3_congestion_control,
             }
         }
         "direct" => {
@@ -900,6 +1142,8 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     "destinations",
                     "multiplex",
                     "managed",
+                    "obfs_mode",
+                    "obfs_host",
                 ]),
                 "shadowsocks inbound",
             )?;
@@ -958,6 +1202,12 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     "shadowsocks inbound: unknown method: {method}"
                 )));
             }
+            let obfs_mode = get_str(obj, "obfs_mode").unwrap_or_default();
+            if !matches!(obfs_mode.as_str(), "" | "http" | "tls") {
+                return Err(invalid(format!(
+                    "shadowsocks: unsupported obfs mode: {obfs_mode}"
+                )));
+            }
             InboundKind::Shadowsocks {
                 listen: parse_listen(obj, "shadowsocks inbound")?,
                 network: parse_network_list(obj, "shadowsocks inbound")?,
@@ -967,12 +1217,14 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 managed: get_bool(obj, "managed"),
                 destinations,
                 multiplex,
+                obfs_mode,
+                obfs_host: get_str(obj, "obfs_host").unwrap_or_default(),
             }
         }
         "vless" => {
             check_keys(
                 obj,
-                &keys_with(&["users", "tls", "multiplex", "transport"]),
+                &keys_with(&["users", "decryption", "tls", "multiplex", "transport"]),
                 "vless inbound",
             )?;
             let multiplex = parse_inbound_multiplex(obj, "vless inbound")?;
@@ -988,9 +1240,16 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     )));
                 }
             }
+            let decryption = get_str(obj, "decryption").unwrap_or_default();
+            if !decryption.is_empty() && decryption != "none" {
+                return Err(invalid(
+                    "vless inbound: decryption (mlkem768x25519plus server) unimplemented",
+                ));
+            }
             InboundKind::Vless {
                 listen: parse_listen(obj, "vless inbound")?,
                 users,
+                decryption,
                 tls: parse_inbound_tls(obj, "vless inbound")?,
                 transport: parse_inbound_transport(obj, "vless inbound")?,
                 multiplex,
@@ -1032,7 +1291,10 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
             )?;
             let multiplex = parse_inbound_multiplex(obj, "trojan inbound")?;
             let fallback = match obj.get("fallback") {
-                Some(v) if !v.is_null() => Some(server_options_of(v, "trojan inbound fallback")?),
+                Some(v) if !v.is_null() => {
+                    let (server, port) = server_options_of(v, "trojan inbound fallback")?;
+                    (!server.is_empty()).then_some((server, port))
+                }
                 _ => None,
             };
             let mut fallback_for_alpn = Vec::new();
@@ -1056,14 +1318,41 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
         "anytls" => {
             check_keys(
                 obj,
-                &keys_with(&["users", "tls", "padding_scheme"]),
+                &keys_with(&[
+                    "users",
+                    "tls",
+                    "padding_scheme",
+                    "fallback",
+                    "fallback_for_alpn",
+                ]),
                 "anytls inbound",
             )?;
+            let tls = parse_inbound_tls(obj, "anytls inbound")?;
+            let fallback = match obj.get("fallback") {
+                Some(v) if !v.is_null() => {
+                    let (server, port) = server_options_of(v, "anytls inbound fallback")?;
+                    (!server.is_empty()).then_some((server, port))
+                }
+                _ => None,
+            };
+            let mut fallback_for_alpn = Vec::new();
+            if let Some(map) = obj.get("fallback_for_alpn") {
+                let map = obj_of(map, "anytls inbound fallback_for_alpn")?;
+                for (alpn, v) in map {
+                    let (server, port) = server_options_of(v, "anytls inbound fallback_for_alpn")?;
+                    fallback_for_alpn.push((alpn.clone(), server, port));
+                }
+            }
+            if !fallback_for_alpn.is_empty() && !tls.as_ref().is_some_and(|t| t.enabled) {
+                return Err(invalid("fallback for ALPN is not supported without TLS"));
+            }
             InboundKind::AnyTls {
                 listen: parse_listen(obj, "anytls inbound")?,
                 users: parse_named_users(obj, "anytls inbound", &["name", "password"])?,
-                tls: parse_inbound_tls(obj, "anytls inbound")?,
+                tls,
                 padding_scheme: get_str_list(obj, "padding_scheme"),
+                fallback,
+                fallback_for_alpn,
             }
         }
         "shadowtls" => {
@@ -1213,26 +1502,7 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     return Err(invalid("hysteria2 inbound: obfs password is required"));
                 }
             }
-            let masquerade = match obj.get("masquerade") {
-                Some(v) if !v.is_null() => {
-                    let m = obj_of(v, "hysteria2 inbound masquerade")?;
-                    check_keys(
-                        m,
-                        &[
-                            "type",
-                            "directory",
-                            "url",
-                            "rewrite_host",
-                            "status_code",
-                            "headers",
-                            "content",
-                        ],
-                        "hysteria2 inbound masquerade",
-                    )?;
-                    Some(get_str(m, "type").unwrap_or_default())
-                }
-                _ => None,
-            };
+            let masquerade = parse_masquerade(obj)?;
             let bbr_profile = get_str(obj, "bbr_profile").unwrap_or_default();
             // conservative/aggressive need a parameterized BBR
             // sender (sing-quic congestion_meta2); quinn only
@@ -1288,9 +1558,18 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     "tuic inbound: unknown congestion_control: {congestion_control}"
                 )));
             }
+            let users = parse_named_users(obj, "tuic inbound", &["name", "uuid", "password"])?;
+            for (i, user) in users.iter().enumerate() {
+                if user.uuid.is_empty() {
+                    return Err(invalid(format!("missing uuid for user {i}")));
+                }
+                if !valid_uuid(&user.uuid) {
+                    return Err(invalid(format!("invalid uuid for user {i}")));
+                }
+            }
             InboundKind::Tuic {
                 listen: parse_listen(obj, "tuic inbound")?,
-                users: parse_named_users(obj, "tuic inbound", &["name", "uuid", "password"])?,
+                users,
                 congestion_control,
                 auth_timeout: get_str(obj, "auth_timeout"),
                 zero_rtt_handshake: get_bool(obj, "zero_rtt_handshake"),
@@ -1315,9 +1594,13 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     "naive inbound: unknown quic_congestion_control: {quic_congestion_control}"
                 )));
             }
+            let users = parse_users(obj, "naive inbound")?;
+            if users.is_empty() {
+                return Err(invalid("missing users"));
+            }
             InboundKind::Naive {
                 listen: parse_listen(obj, "naive inbound")?,
-                users: parse_users(obj, "naive inbound")?,
+                users,
                 network: parse_network_list(obj, "naive inbound")?,
                 quic_congestion_control,
                 tls: parse_inbound_tls(obj, "naive inbound")?,
@@ -1451,7 +1734,6 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     "psk",
                     "users",
                     "obfs_mode",
-                    "obfs_host",
                     "mode",
                     "multi_user_authentication",
                 ]),
@@ -1468,11 +1750,8 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
             let mode = get_str(obj, "mode").unwrap_or_default();
             let mut bad: Vec<String> = Vec::new();
             if version == 5 {
-                // tls obfs server follows sing-snell snellv5
-                // Service (ObfsModeTLS); SBR protocol/snell
-                // validation rejects it for v5. Deviation is
-                // deliberate, wire format identical.
-                if !matches!(obfs_mode.as_str(), "" | "none" | "http" | "tls") {
+                // option/snell.go v5 obfs: none|http only.
+                if !matches!(obfs_mode.as_str(), "" | "none" | "http") {
                     bad.push(format!("obfs_mode {obfs_mode} (unknown obfs mode)"));
                 }
                 if !mode.is_empty() {
@@ -1495,24 +1774,109 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                     bad.join(", ")
                 )));
             }
-            if let Some(mua) = get_str(obj, "multi_user_authentication") {
-                if !matches!(mua.as_str(), "userkey" | "psk") {
-                    return Err(invalid(format!(
-                        "snell: unknown multi_user_authentication: {mua}"
-                    )));
-                }
-                if obj.get("users").is_none() {
+            // option/snell.go multi-user validation (presence
+            // of psk/userkey per user matters).
+            let mua = get_str(obj, "multi_user_authentication").unwrap_or_default();
+            if !matches!(mua.as_str(), "" | "userkey" | "psk") {
+                return Err(invalid(format!(
+                    "snell: unknown multi_user_authentication: {mua}"
+                )));
+            }
+            let raw_users: Vec<&Map<String, Value>> = obj
+                .get("users")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_object).collect())
+                .unwrap_or_default();
+            let top_psk = get_str(obj, "psk").unwrap_or_default();
+            let configured =
+                |u: &Map<String, Value>, key: &str| get_str(u, key).is_some_and(|v| !v.is_empty());
+            if raw_users.is_empty() {
+                if !mua.is_empty() {
                     return Err(invalid("snell: multi_user_authentication requires users"));
+                }
+                if top_psk.is_empty() {
+                    return Err(invalid("snell: psk is required"));
+                }
+            } else if mua == "psk" {
+                if !top_psk.is_empty() {
+                    return Err(invalid(
+                        "snell: psk must not be configured with psk multi-user authentication",
+                    ));
+                }
+                for user in &raw_users {
+                    if configured(user, "userkey") {
+                        return Err(invalid(
+                            "snell: userkey must not be configured with psk multi-user authentication",
+                        ));
+                    }
+                    if !configured(user, "psk") {
+                        return Err(invalid(
+                            "snell: user psk is required with psk multi-user authentication",
+                        ));
+                    }
+                }
+            } else {
+                if top_psk.is_empty() {
+                    return Err(invalid(
+                        "snell: psk is required with userkey multi-user authentication",
+                    ));
+                }
+                for user in &raw_users {
+                    if configured(user, "psk") {
+                        return Err(invalid(
+                            "snell: user psk must not be configured with userkey multi-user authentication",
+                        ));
+                    }
+                    if !configured(user, "userkey") {
+                        return Err(invalid(
+                            "snell: userkey is required with userkey multi-user authentication",
+                        ));
+                    }
                 }
             }
             InboundKind::Snell {
                 listen: parse_listen(obj, "snell inbound")?,
                 version,
-                psk: get_str(obj, "psk").unwrap_or_default(),
-                users: parse_named_users(obj, "snell inbound", &["name", "userkey"])?,
+                psk: top_psk,
+                users: parse_named_users(obj, "snell inbound", &["name", "userkey", "psk"])?,
                 obfs_mode,
                 mode,
+                multi_user_authentication: mua,
             }
+        }
+        "cns" => {
+            check_keys(obj, &keys_with(&["key", "password", "flag"]), "cns inbound")?;
+            let key = get_str(obj, "key").unwrap_or_default();
+            let flag = get_str(obj, "flag").unwrap_or_default();
+            let key = if key.is_empty() {
+                "Meng".to_string()
+            } else {
+                key
+            };
+            let flag = if flag.is_empty() {
+                "httpUDP".to_string()
+            } else {
+                flag
+            };
+            let token = |v: &str| {
+                !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            };
+            if !token(&key) || !token(&flag) {
+                return Err(invalid("invalid CNS key or UDP flag"));
+            }
+            InboundKind::Cns {
+                listen: parse_listen(obj, "cns inbound")?,
+                key,
+                password: get_str(obj, "password").unwrap_or_default(),
+                flag,
+            }
+        }
+        "shadowsocksr" => {
+            return Err(invalid(
+                "ShadowsocksR is deprecated and removed in sing-box 1.6.0",
+            ));
         }
         "cloudflared" => {
             check_keys(
@@ -1533,14 +1897,44 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
                 ],
                 "cloudflared inbound",
             )?;
+            let protocol = get_str(obj, "protocol").unwrap_or_default();
+            if !matches!(protocol.as_str(), "" | "auto" | "quic" | "http2" | "h2mux") {
+                return Err(invalid(format!(
+                    "cloudflared inbound: unknown protocol: {protocol}"
+                )));
+            }
+            let edge_ip_version = obj
+                .get("edge_ip_version")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if ![0, 4, 6].contains(&edge_ip_version) {
+                return Err(invalid(format!(
+                    "cloudflared inbound: unknown edge_ip_version: {edge_ip_version}"
+                )));
+            }
+            let datagram_version = get_str(obj, "datagram_version").unwrap_or_default();
+            if !matches!(datagram_version.as_str(), "" | "v2" | "v3") {
+                return Err(invalid(format!(
+                    "cloudflared inbound: unknown datagram_version: {datagram_version}"
+                )));
+            }
             InboundKind::Unimplemented {
                 type_name: ty.clone(),
                 reason: "cloudflared inbound requires the Cloudflare tunnel control plane, unimplemented".into(),
             }
         }
         "tailcat" => {
-            let mut allowed: Vec<&str> =
-                vec!["type", "tag", "private_key", "pre_shared_key", "users"];
+            let mut allowed: Vec<&str> = vec![
+                "type",
+                "tag",
+                "private_key",
+                "pre_shared_key",
+                "users",
+                "derp_map_url",
+                "derp_region",
+                "derp_servers",
+                "http_client",
+            ];
             allowed.extend_from_slice(DIALER_KEYS);
             check_keys(obj, &allowed, "tailcat inbound")?;
             InboundKind::Unimplemented {
@@ -1550,7 +1944,16 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
             }
         }
         "ebpf" => {
-            // SBR extension (include/ebpf.go): kernel eBPF capture.
+            // SBR extension (option/ebpf.go): fields validated
+            // by inout_validate; enum checks here, runtime
+            // explicit unimplemented (user: 先不要).
+            let fakeip_icmp = get_str(obj, "fakeip_icmp").unwrap_or_default();
+            if !matches!(fakeip_icmp.as_str(), "" | "off" | "reply") {
+                return Err(invalid(format!(
+                    "ebpf inbound: unknown fakeip_icmp: {fakeip_icmp}"
+                )));
+            }
+            let _ = parse_network_list(obj, "ebpf inbound")?;
             InboundKind::Unimplemented {
                 type_name: ty.clone(),
                 reason:
@@ -1627,11 +2030,8 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
         "udp_disable_domain_unmapping",
     ];
     let mut problems: Vec<String> = Vec::new();
-    for key in obj.keys() {
-        if !KEYS.contains(&key.as_str()) {
-            problems.push(format!("tun inbound: unknown/unimplemented field: {key}"));
-        }
-    }
+    // GEN-01: unknown tun fields are ignored like official.
+    let _ = KEYS;
     // protocol/tun/inbound.go NewInbound legacy rejections (verbatim).
     if [
         "inet4_address",
@@ -1666,14 +2066,8 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
                 .into(),
         );
     }
-    if get_bool(obj, "endpoint_independent_nat") {
-        // Removed upstream (merged into udp_mapping/udp_filtering);
-        // official silently ignores it, we error explicitly per policy.
-        problems.push(
-            "tun inbound: endpoint_independent_nat is removed upstream, use udp_mapping/udp_filtering"
-                .into(),
-        );
-    }
+    // endpoint_independent_nat is not a current field;
+    // official ignores it as unknown (IN-28).
 
     let mut tun = TunOptions {
         interface_name: get_str(obj, "interface_name").filter(|s| !s.is_empty()),
@@ -1925,13 +2319,16 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
         None => None,
         Some(Value::Number(n)) => match n.as_i64() {
             Some(secs) if secs >= 0 => Some(format!("{secs}s")),
+            Some(_) => None,
             _ => {
                 problems.push("tun inbound: invalid udp_timeout".into());
                 None
             }
         },
         Some(Value::String(s)) => {
-            if parse_duration(s).is_some() {
+            if s.starts_with('-') {
+                None
+            } else if parse_duration(s).is_some() {
                 Some(s.clone())
             } else {
                 problems.push(format!("tun inbound: invalid udp_timeout: {s}"));
@@ -1948,33 +2345,12 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
         match platform.as_object() {
             None => problems.push("tun inbound: platform must be an object".into()),
             Some(platform) => {
-                for key in platform.keys() {
-                    if key != "http_proxy" {
-                        problems.push(format!(
-                            "tun inbound: platform: unknown/unimplemented field: {key}"
-                        ));
-                    }
-                }
+                let _ = platform;
                 if let Some(proxy) = platform.get("http_proxy") {
                     match proxy.as_object() {
                         None => problems
                             .push("tun inbound: platform.http_proxy must be an object".into()),
                         Some(proxy) => {
-                            for key in proxy.keys() {
-                                if ![
-                                    "enabled",
-                                    "server",
-                                    "server_port",
-                                    "bypass_domain",
-                                    "match_domain",
-                                ]
-                                .contains(&key.as_str())
-                                {
-                                    problems.push(format!(
-                                        "tun inbound: platform.http_proxy: unknown/unimplemented field: {key}"
-                                    ));
-                                }
-                            }
                             tun.platform = Some(TunPlatformOptions {
                                 http_proxy: Some(TunHttpProxyOptions {
                                     enabled: get_bool(proxy, "enabled"),

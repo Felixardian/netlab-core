@@ -18,6 +18,8 @@ pub enum OutboundKind {
     Direct {
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
+        /// option/direct.go proxy_protocol 0|1|2.
+        proxy_protocol: u16,
     },
     Block,
     /// SBR extension (not in official sing-box): continue to next rule.
@@ -32,6 +34,8 @@ pub enum OutboundKind {
         password: Option<String>,
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
+        /// option/simple.go inner_domain_resolver (SOCKS4 only).
+        inner_domain_resolver: Option<DomainResolver>,
     },
     Selector {
         outbounds: Vec<String>,
@@ -120,6 +124,7 @@ pub enum OutboundKind {
         idle_session_timeout: Option<String>,
         min_idle_session: i64,
         client_metadata: String,
+        disable_reuse: bool,
         tls: Option<TlsOptions>,
         detour: Option<String>,
         domain_resolver: Option<DomainResolver>,
@@ -207,6 +212,7 @@ pub enum OutboundKind {
         /// Host header from the HTTP/1 CONNECT request; combined
         /// with a path suffix on the CONNECT request line.
         del_host: bool,
+        h3_congestion_control: String,
         quic: QuicOptions,
         tls: Option<TlsOptions>,
         detour: Option<String>,
@@ -296,6 +302,7 @@ pub enum OutboundKind {
         bridge_name: String,
         iproute2_table_index: i64,
         iproute2_rule_index: i64,
+        domain_resolver: Option<DomainResolver>,
     },
     /// SBR extension (not in official sing-box).
     LoadBalance {
@@ -339,7 +346,22 @@ pub(crate) fn parse_outbound_tagged(
     default_tag: bool,
 ) -> Result<Outbound, ConfigError> {
     let obj = obj_of(v, "outbound")?;
+    if let Some(t) = obj.get("type") {
+        if !t.is_string() && !t.is_null() {
+            return Err(invalid("outbound.type: wrong type (official decode error)"));
+        }
+    }
     let ty = get_str(obj, "type").ok_or_else(|| invalid("outbound missing type"))?;
+    let cleaned = crate::inout_validate::validate_inout(obj, &ty, false)?;
+    crate::with_inout_lenient_keys(|| parse_outbound_kind(&cleaned, index, default_tag))
+}
+
+fn parse_outbound_kind(
+    obj: &serde_json::Map<String, Value>,
+    index: usize,
+    default_tag: bool,
+) -> Result<Outbound, ConfigError> {
+    let ty = get_str(obj, "type").unwrap_or_default();
     let tag = if default_tag {
         tag_of(obj, index)
     } else {
@@ -362,15 +384,12 @@ pub(crate) fn parse_outbound_tagged(
             ];
             keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "direct outbound")?;
-            let mut extra = Vec::new();
-            if obj
-                .get("proxy_protocol")
-                .and_then(Value::as_i64)
-                .is_some_and(|v| v != 0)
-            {
-                extra.push("proxy_protocol");
+            let proxy_protocol = get_u16(obj, "proxy_protocol").unwrap_or(0);
+            if ![0, 1, 2].contains(&proxy_protocol) {
+                return Err(invalid(format!(
+                    "direct outbound: unknown proxy_protocol: {proxy_protocol}"
+                )));
             }
-            collect_unimpl(obj, "direct outbound", &extra)?;
             // direct_domain_strategy selects the family for the
             // request domain, like domain_strategy for the server
             // domain (option/direct.go); merge it the same way.
@@ -380,15 +399,19 @@ pub(crate) fn parse_outbound_tagged(
                     .entry("domain_strategy".to_string())
                     .or_insert(Value::String(strategy));
             }
-            // option/direct.go: deprecated override fields are rejected.
-            if obj.contains_key("override_address") || obj.contains_key("override_port") {
+            // option/direct.go: only non-zero override values
+            // are rejected; empty keys decode as unset.
+            if get_str(obj, "override_address").is_some_and(|v| !v.is_empty())
+                || get_u16(obj, "override_port").is_some_and(|v| v != 0)
+            {
                 return Err(invalid(
-                    "destination override fields in direct outbound are deprecated, use route options instead",
+                    "destination override fields in direct outbound are deprecated in sing-box 1.11.0 and removed in sing-box 1.13.0, use route options instead",
                 ));
             }
             OutboundKind::Direct {
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(&direct_obj)?,
+                proxy_protocol,
             }
         }
         "block" => {
@@ -425,18 +448,21 @@ pub(crate) fn parse_outbound_tagged(
                     "socks outbound: unknown version: {version}"
                 )));
             }
+            let (server, server_port) = server_of(obj, "socks outbound")?;
             OutboundKind::Socks {
                 udp_over_tcp_enabled,
                 udp_over_tcp_version,
-                server: get_str(obj, "server")
-                    .ok_or_else(|| invalid("socks outbound missing server"))?,
-                server_port: get_u16(obj, "server_port")
-                    .ok_or_else(|| invalid("socks outbound missing server_port"))?,
+                server,
+                server_port,
                 version,
                 username: get_str(obj, "username"),
                 password: get_str(obj, "password"),
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
+                inner_domain_resolver: match obj.get("inner_domain_resolver") {
+                    Some(v) if !v.is_null() => Some(parse_domain_resolver(v)?),
+                    _ => None,
+                },
             }
         }
         "shadowsocks" => {
@@ -662,18 +688,7 @@ pub(crate) fn parse_outbound_tagged(
             ];
             keys.extend(DIALER_EXTRA_KEYS);
             check_keys(obj, &keys, "anytls outbound")?;
-            // protocol/anytls/outbound.go NewOutbound.
-            if get_bool(obj, "tcp_fast_open") {
-                return Err(invalid(
-                    "tcp_fast_open is not supported with anytls outbound",
-                ));
-            }
-            let anytls_extra: &[&str] = if get_bool(obj, "disable_reuse") {
-                &["disable_reuse"]
-            } else {
-                &[]
-            };
-            collect_unimpl(obj, "anytls outbound", anytls_extra)?;
+            collect_unimpl(obj, "anytls outbound", &[])?;
             for field in ["idle_session_check_interval", "idle_session_timeout"] {
                 if let Some(v) = get_str(obj, field) {
                     if parse_duration(&v).is_none() {
@@ -696,7 +711,16 @@ pub(crate) fn parse_outbound_tagged(
                     .get("min_idle_session")
                     .and_then(Value::as_i64)
                     .unwrap_or(0),
-                client_metadata: get_str(obj, "client_metadata").unwrap_or_default(),
+                // Absent client_metadata gets a default
+                // fingerprint; explicit "" stays empty
+                // (option/anytls.go *string). Exact upstream
+                // DefaultClientMetadata string is a documented
+                // deviation; shape matches sing-anytls + sing-box.
+                client_metadata: match obj.get("client_metadata") {
+                    Some(v) if !v.is_null() => v.as_str().unwrap_or_default().to_string(),
+                    _ => format!("sing-anytls sing-box/{}", env!("CARGO_PKG_VERSION")),
+                },
+                disable_reuse: get_bool(obj, "disable_reuse"),
                 tls,
                 detour: get_str(obj, "detour"),
                 domain_resolver: opt_resolver(obj)?,
@@ -1006,9 +1030,7 @@ pub(crate) fn parse_outbound_tagged(
             collect_unimpl(obj, "ssh outbound", &[])?;
             // protocol/ssh/outbound.go NewOutbound: server_port 0 -> 22,
             // user "" -> "root" (applied in core ssh.rs).
-            let server = get_str(obj, "server")
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| invalid("ssh outbound missing server"))?;
+            let server = get_str(obj, "server").unwrap_or_default();
             OutboundKind::Ssh {
                 server,
                 server_port: get_u16(obj, "server_port").unwrap_or(0),
@@ -1122,11 +1144,15 @@ pub(crate) fn parse_outbound_tagged(
             if get_bool(obj, "udp_fast_open") {
                 http_extra.push("udp_fast_open");
             }
-            match get_str(obj, "h3_congestion_control").as_deref() {
-                None | Some("" | "cubic" | "bbr") => {}
-                Some("new_reno") => http_extra.push("h3_congestion_control(new_reno)"),
-                Some(other) => {
-                    return Err(invalid(format!("unknown h3_congestion_control: {other}")));
+            let h3_congestion_control = get_str(obj, "h3_congestion_control").unwrap_or_default();
+            if obj.contains_key("h3_congestion_control") {
+                if !matches!(h3_congestion_control.as_str(), "new_reno" | "cubic" | "bbr") {
+                    return Err(invalid(format!(
+                        "unknown h3_congestion_control: {h3_congestion_control}"
+                    )));
+                }
+                if version != 3 {
+                    return Err(invalid("h3_congestion_control requires HTTP version 3"));
                 }
             }
             collect_unimpl(obj, "http outbound", &http_extra)?;
@@ -1141,6 +1167,7 @@ pub(crate) fn parse_outbound_tagged(
                 version,
                 disable_version_fallback,
                 del_host,
+                h3_congestion_control,
                 quic: parse_quic(obj, "http outbound")?,
                 tls,
                 detour: get_str(obj, "detour"),
@@ -1314,13 +1341,12 @@ pub(crate) fn parse_outbound_tagged(
                 return Err(invalid("snell: reuse requires version 4 or above"));
             }
             let obfs_mode = get_str(obj, "obfs_mode").unwrap_or_default();
-            // tls obfs on v4/v5 follows sing-snell snellv4
-            // Client (ObfsModeTLS, pairs with the v5 tls obfs
-            // server); SBR protocol/snell validation rejects
-            // it for v4/v5. Deliberate deviation.
+            // option/snell.go: v1-3 obfs none|http|tls,
+            // v4/v5 none|http, v6 no obfs.
             let obfs_ok = match version {
-                1..=5 => ["", "none", "http", "tls"].contains(&obfs_mode.as_str()),
-                _ => obfs_mode.is_empty(),
+                1..=3 => ["", "none", "http", "tls"].contains(&obfs_mode.as_str()),
+                4..=5 => ["", "none", "http"].contains(&obfs_mode.as_str()),
+                _ => obfs_mode.is_empty() || obfs_mode == "none",
             };
             if !obfs_ok {
                 return Err(invalid(format!(
@@ -1509,7 +1535,7 @@ pub(crate) fn parse_outbound_tagged(
             check_keys(obj, &keys, "cns outbound")?;
             collect_unimpl(obj, "cns outbound", &[])?;
             let (server, server_port) = server_of(obj, "cns outbound")?;
-            if server_port == 0 {
+            if server.is_empty() || server_port == 0 {
                 return Err(invalid("invalid CNS server"));
             }
             OutboundKind::Cns {
@@ -1573,6 +1599,7 @@ pub(crate) fn parse_outbound_tagged(
                     "bridge_name",
                     "iproute2_table_index",
                     "iproute2_rule_index",
+                    "domain_resolver",
                 ],
                 "bridge outbound",
             )?;
@@ -1587,6 +1614,7 @@ pub(crate) fn parse_outbound_tagged(
                     .get("iproute2_rule_index")
                     .and_then(Value::as_i64)
                     .unwrap_or(0),
+                domain_resolver: opt_resolver(obj)?,
             }
         }
         "shadowsocksr" => {
@@ -1737,16 +1765,61 @@ pub(crate) fn parse_outbound_tagged(
                 group: parse_group_providers(obj, "loadbalance outbound")?,
             }
         }
-        other => return Err(invalid(format!("unimplemented outbound type: {other}"))),
+        "dns" => {
+            return Err(invalid(
+                "dns outbound is deprecated in sing-box 1.11.0 and removed in sing-box 1.13.0, use rule actions instead",
+            ));
+        }
+        "wireguard" => {
+            return Err(invalid(
+                "WireGuard outbound is deprecated in sing-box 1.11.0 and removed in sing-box 1.13.0, use WireGuard endpoint instead",
+            ));
+        }
+        "tailcat" => {
+            return Err(invalid(
+                "tailcat outbound requires the tailscale DERP/mesh endpoint, unimplemented",
+            ));
+        }
+        other => return Err(invalid(format!("unknown outbound type: {other}"))),
     };
-    // DialerOptions.network (option/outbound.go): tcp/udp/icmp list.
-    let network = get_str_list(obj, "network");
+    // NetworkList exists only on these outbound types
+    // (option/*.go); elsewhere `network` is an unknown field
+    // and ignored. Values are tcp/udp only.
+    let network = if matches!(
+        ty.as_str(),
+        "socks"
+            | "shadowsocks"
+            | "vless"
+            | "vmess"
+            | "trojan"
+            | "hysteria"
+            | "hysteria2"
+            | "tuic"
+            | "snell"
+            | "cns"
+    ) {
+        get_str_list(obj, "network")
+    } else {
+        Vec::new()
+    };
     for n in &network {
-        if !["tcp", "udp", "icmp"].contains(&n.as_str()) {
+        if !["tcp", "udp"].contains(&n.as_str()) {
             return Err(invalid(format!("unknown network: {n}")));
         }
     }
-    let dialer = parse_dialer_options(obj, &format!("{ty} outbound"))?;
+    let mut dialer = parse_dialer_options(obj, &format!("{ty} outbound"))?;
+    if ty == "direct" {
+        // Direct outbound sets UDPFragmentDefault (OUT-22).
+        dialer.udp_fragment_default = true;
+    }
+    if matches!(
+        ty.as_str(),
+        "block" | "pass" | "bridge" | "selector" | "urltest" | "loadbalance"
+    ) {
+        // No DialerOptions on these types; unknown dialer
+        // fields are ignored, not applied.
+        dialer = common::DialerOptions::default();
+    }
     Ok(Outbound {
         tag,
         kind,

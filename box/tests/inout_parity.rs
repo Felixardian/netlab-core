@@ -1,0 +1,441 @@
+//! Inbounds/outbounds parity (GEN-01~03, IN-01~35, OUT-01~22):
+//! option decode semantics + real-chain tests for the newly
+//! implemented CNS inbound, shadowsocks obfs server, anytls
+//! fallback fields, direct proxy_protocol and sniffers.
+
+use singbox::Engine;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+fn parse_err(json: &str) -> String {
+    option::parse(json).unwrap_err().to_string()
+}
+
+#[test]
+fn gen01_unknown_fields_ignored() {
+    let options = option::parse(
+        r#"{"inbounds":[{"type":"mixed","tag":"in","listen_port":0,"bogus_field":123,
+                         "users":[{"username":"u","password":"p","extra":true}]}],
+            "outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1080,
+                          "unknown_thing":{"a":1}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(options.inbounds.len(), 1);
+    assert_eq!(options.outbounds.len(), 1);
+}
+
+#[test]
+fn gen02_wrong_types_error() {
+    // listen_port as string used to silently become 0.
+    let err = parse_err(
+        r#"{"inbounds":[{"type":"mixed","tag":"in","listen_port":"8080"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    );
+    assert!(err.contains("listen_port"), "{err}");
+    let err = parse_err(
+        r#"{"outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":"1080"}]}"#,
+    );
+    assert!(err.contains("server_port"), "{err}");
+    let err = parse_err(
+        r#"{"inbounds":[{"type":"trojan","tag":"in","listen_port":0,"users":"nope"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    );
+    assert!(err.contains("users"), "{err}");
+    // type/tag stay validated.
+    let err = parse_err(r#"{"inbounds":[{"type":123}],"outbounds":[]}"#);
+    assert!(err.contains("type"), "{err}");
+}
+
+#[test]
+fn gen03_go_duration_only() {
+    // d/w/y are not Go duration units.
+    let err = parse_err(
+        r#"{"outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1080,
+                          "connect_timeout":"10d"}]}"#,
+    );
+    assert!(err.contains("connect_timeout"), "{err}");
+    // Negative durations decode and mean default.
+    option::parse(
+        r#"{"outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1080,
+                          "connect_timeout":"-5s"}]}"#,
+    )
+    .unwrap();
+    option::parse(
+        r#"{"inbounds":[{"type":"mixed","tag":"in","listen_port":0,"udp_timeout":"-1m"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn in13_udp_default_loopback() {
+    let options = option::parse(
+        r#"{"inbounds":[{"type":"shadowsocks","tag":"ss","listen_port":0,
+                         "method":"aes-256-gcm","password":"pw"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+    let listen = options.inbounds[0].listen().unwrap();
+    assert_eq!(listen.udp_bind().0, "127.0.0.1");
+    assert_eq!(listen.tcp_bind().0, "127.0.0.1");
+    // IPv6 listen parses into a socket addr (IN-14).
+    let options = option::parse(
+        r#"{"inbounds":[{"type":"mixed","tag":"in","listen":"::1","listen_port":0}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+    let addr = options.inbounds[0].listen().unwrap().tcp_socket_addr();
+    assert!(addr.is_ipv6());
+}
+
+#[test]
+fn stub_and_unknown_types() {
+    let err = parse_err(
+        r#"{"inbounds":[{"type":"shadowsocksr","tag":"in","listen_port":0}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    );
+    assert!(err.contains("ShadowsocksR is deprecated"), "{err}");
+    let err = parse_err(r#"{"outbounds":[{"type":"dns","tag":"dns"}]}"#);
+    assert!(err.contains("dns outbound is deprecated"), "{err}");
+    let err = parse_err(r#"{"outbounds":[{"type":"wireguard","tag":"wg"}]}"#);
+    assert!(err.contains("WireGuard outbound is deprecated"), "{err}");
+    let err = parse_err(r#"{"outbounds":[{"type":"tailcat","tag":"tc"}]}"#);
+    assert!(err.contains("tailcat"), "{err}");
+    let err = parse_err(r#"{"outbounds":[{"type":"nosuch","tag":"x"}]}"#);
+    assert!(err.contains("unknown outbound type: nosuch"), "{err}");
+}
+
+#[test]
+fn snell_multi_user_validation() {
+    // psk auth: top-level psk must not be set, user psk required.
+    let err = parse_err(
+        r#"{"inbounds":[{"type":"snell","tag":"in","listen_port":0,"version":5,
+                         "multi_user_authentication":"psk","psk":"top",
+                         "users":[{"name":"a","psk":"userpsk"}]}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    );
+    assert!(err.contains("psk must not be configured"), "{err}");
+    option::parse(
+        r#"{"inbounds":[{"type":"snell","tag":"in","listen_port":0,"version":5,
+                         "multi_user_authentication":"psk",
+                         "users":[{"name":"a","psk":"userpsk"}]}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+    // userkey auth (default): userkey required per user.
+    let err = parse_err(
+        r#"{"inbounds":[{"type":"snell","tag":"in","listen_port":0,"version":5,"psk":"top",
+                         "users":[{"name":"a"}]}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    );
+    assert!(err.contains("userkey is required"), "{err}");
+    // v5 obfs tls is not official.
+    let err = parse_err(
+        r#"{"inbounds":[{"type":"snell","tag":"in","listen_port":0,"version":5,"psk":"top",
+                         "obfs_mode":"tls"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    );
+    assert!(err.contains("obfs_mode"), "{err}");
+    // Outbound v4/v5 obfs tls likewise; v3 allows it.
+    let err = parse_err(
+        r#"{"outbounds":[{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "version":5,"psk":"top","obfs_mode":"tls"}]}"#,
+    );
+    assert!(err.contains("obfs"), "{err}");
+    option::parse(
+        r#"{"outbounds":[{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "version":3,"psk":"top","obfs_mode":"tls"}]}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn naive_tuic_user_validation() {
+    let err = parse_err(
+        r#"{"inbounds":[{"type":"naive","tag":"in","listen_port":0,"users":[],
+                         "tls":{"enabled":true,"certificate_path":"c","key_path":"k"}}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    );
+    assert!(err.contains("missing users"), "{err}");
+    let err = parse_err(
+        r#"{"inbounds":[{"type":"tuic","tag":"in","listen_port":0,
+                         "users":[{"name":"a","password":"p"}],
+                         "tls":{"enabled":true,"certificate_path":"c","key_path":"k"}}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    );
+    assert!(err.contains("missing uuid for user 0"), "{err}");
+}
+
+#[test]
+fn direct_override_and_network_scope() {
+    // Empty override keys decode as unset (OUT-07).
+    option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct","override_address":"","override_port":0}]}"#,
+    )
+    .unwrap();
+    let err = parse_err(
+        r#"{"outbounds":[{"type":"direct","tag":"direct","override_address":"1.2.3.4"}]}"#,
+    );
+    assert!(err.contains("removed in sing-box 1.13.0"), "{err}");
+    // network only exists on official types; icmp is not a
+    // NetworkList value (OUT-04).
+    let err = parse_err(
+        r#"{"outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "network":["icmp"]}]}"#,
+    );
+    assert!(err.contains("unknown network: icmp"), "{err}");
+    option::parse(r#"{"outbounds":[{"type":"direct","tag":"direct","network":["icmp"]}]}"#)
+        .unwrap();
+    // Missing server/server_port default instead of erroring (OUT-06).
+    option::parse(r#"{"outbounds":[{"type":"socks","tag":"proxy"}]}"#).unwrap();
+}
+
+#[test]
+fn anytls_metadata_and_http_h3_congestion() {
+    let options = option::parse(
+        r#"{"outbounds":[{"type":"anytls","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "password":"p","tls":{"enabled":true}}]}"#,
+    )
+    .unwrap();
+    match &options.outbounds[0].kind {
+        option::OutboundKind::AnyTls {
+            client_metadata, ..
+        } => assert!(!client_metadata.is_empty()),
+        other => panic!("unexpected kind {other:?}"),
+    }
+    let options = option::parse(
+        r#"{"outbounds":[{"type":"anytls","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "password":"p","client_metadata":"","disable_reuse":true,
+                          "tls":{"enabled":true}}]}"#,
+    )
+    .unwrap();
+    match &options.outbounds[0].kind {
+        option::OutboundKind::AnyTls {
+            client_metadata,
+            disable_reuse,
+            ..
+        } => {
+            assert!(client_metadata.is_empty());
+            assert!(*disable_reuse);
+        }
+        other => panic!("unexpected kind {other:?}"),
+    }
+    // h3_congestion_control new_reno accepted with version 3,
+    // rejected without it (OUT-14 / IN-07).
+    option::parse(
+        r#"{"outbounds":[{"type":"http","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "version":3,"h3_congestion_control":"new_reno",
+                          "tls":{"enabled":true}}]}"#,
+    )
+    .unwrap();
+    let err = parse_err(
+        r#"{"outbounds":[{"type":"http","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "version":2,"h3_congestion_control":"bbr",
+                          "tls":{"enabled":true}}]}"#,
+    );
+    assert!(
+        err.contains("h3_congestion_control requires HTTP version 3"),
+        "{err}"
+    );
+}
+
+#[test]
+fn tls_pin_fields() {
+    option::parse(
+        r#"{"outbounds":[{"type":"trojan","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "password":"p",
+                          "tls":{"enabled":true,"certificate_server_name":"example.com",
+                                 "certificate_pin_sha256":"AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"}}]}"#,
+    )
+    .unwrap();
+    let err = parse_err(
+        r#"{"outbounds":[{"type":"trojan","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "password":"p",
+                          "tls":{"enabled":true,"certificate_pin_sha256":"xyz"}}]}"#,
+    );
+    assert!(err.contains("certificate_pin_sha256"), "{err}");
+}
+
+#[test]
+fn sniff_bittorrent_rdp() {
+    let bt = proto::inbound::server::sniff_bytes(
+        b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x00\x00\x00",
+        &[],
+    );
+    assert_eq!(bt.protocol.as_deref(), Some("bittorrent"));
+    let rdp = proto::inbound::server::sniff_bytes(
+        &[
+            0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08,
+            0x00, 0x03, 0x00, 0x00, 0x00,
+        ],
+        &[],
+    );
+    assert_eq!(rdp.protocol.as_deref(), Some("rdp"));
+    // UDP tracker connect request.
+    let mut tracker = vec![0u8; 16];
+    tracker[..8].copy_from_slice(&0x0000_0417_2710_1980u64.to_be_bytes());
+    let packet = proto::inbound::server::sniff_packet(&tracker, &[]);
+    assert_eq!(packet.protocol.as_deref(), Some("bittorrent"));
+}
+
+async fn echo_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn start(json: &str) -> (Arc<Engine>, HashMap<String, SocketAddr>) {
+    let options = option::parse(json).unwrap();
+    let engine = Engine::new(options);
+    let addrs = engine.start_inbounds().await.unwrap();
+    (engine, addrs)
+}
+
+async fn socks5_echo(proxy: SocketAddr, target: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [0x05, 0x00]);
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    match target.ip() {
+        std::net::IpAddr::V4(ip) => req.extend_from_slice(&ip.octets()),
+        _ => unreachable!(),
+    }
+    req.extend_from_slice(&target.port().to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut head = [0u8; 10];
+    stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[1], 0x00, "socks connect failed: {head:?}");
+    stream.write_all(payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        stream.read_exact(&mut got),
+    )
+    .await
+    .expect("echo timeout")
+    .unwrap();
+    got
+}
+
+#[tokio::test]
+async fn cns_inbound_chain() {
+    let echo = echo_server().await;
+    let (_server, addrs) = start(
+        r#"{"inbounds":[{"type":"cns","tag":"cns-in","listen":"127.0.0.1","listen_port":0,
+                         "password":"secret"}],
+            "outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"final":"direct"}}"#,
+    )
+    .await;
+    let port = addrs["cns-in"].port();
+    let (_client, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+            "outbounds":[{{"type":"cns","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                           "password":"secret"}},
+                          {{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"proxy"}}}}"#
+    ))
+    .await;
+    let payload = b"cns-inbound-chain-payload";
+    assert_eq!(socks5_echo(addrs["in"], echo, payload).await, payload);
+}
+
+#[tokio::test]
+async fn shadowsocks_obfs_inbound_chain() {
+    for mode in ["http", "tls"] {
+        let echo = echo_server().await;
+        let (_server, addrs) = start(&format!(
+            r#"{{"inbounds":[{{"type":"shadowsocks","tag":"ss-in","listen":"127.0.0.1",
+                               "listen_port":0,"method":"aes-256-gcm","password":"pw",
+                               "obfs_mode":"{mode}","obfs_host":"example.com"}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}],
+                "route":{{"final":"direct"}}}}"#
+        ))
+        .await;
+        let port = addrs["ss-in"].port();
+        let (_client, addrs) = start(&format!(
+            r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+                "outbounds":[{{"type":"shadowsocks","tag":"proxy","server":"127.0.0.1",
+                               "server_port":{port},"method":"aes-256-gcm","password":"pw",
+                               "plugin":"obfs-local",
+                               "plugin_opts":"obfs={mode};obfs-host=example.com"}},
+                              {{"type":"direct","tag":"direct"}}],
+                "route":{{"final":"proxy"}}}}"#
+        ))
+        .await;
+        let payload = format!("ss-obfs-{mode}-payload").into_bytes();
+        assert_eq!(socks5_echo(addrs["in"], echo, &payload).await, payload);
+    }
+}
+
+#[tokio::test]
+async fn direct_proxy_protocol_v1() {
+    // Target server records the PROXY line, then echoes.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut pending = Vec::new();
+        let mut buf = [0u8; 1024];
+        let line = loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            pending.extend_from_slice(&buf[..n]);
+            if let Some(idx) = pending.windows(2).position(|w| w == b"\r\n") {
+                let line = String::from_utf8_lossy(&pending[..idx]).into_owned();
+                let rest = pending.split_off(idx + 2);
+                if !rest.is_empty() {
+                    stream.write_all(&rest).await.unwrap();
+                }
+                break line;
+            }
+        };
+        let _ = tx.send(line);
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stream.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let (_client, addrs) = start(
+        r#"{"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+            "outbounds":[{"type":"direct","tag":"proxy","proxy_protocol":1}],
+            "route":{"final":"proxy"}}"#,
+    )
+    .await;
+    let payload = b"proxy-protocol-payload";
+    assert_eq!(socks5_echo(addrs["in"], target, payload).await, payload);
+    let line = rx.await.unwrap();
+    assert!(
+        line.starts_with("PROXY TCP4 127.0.0.1 127.0.0.1 "),
+        "{line}"
+    );
+}

@@ -452,6 +452,255 @@ fn base64_url(data: &[u8]) -> String {
     out
 }
 
+/// simple-obfs http server (transport/simple-obfs/http_server.go):
+/// first read is an HTTP GET Upgrade request whose body is the
+/// first payload; first write prepends 101 Switching Protocols.
+pub fn http_obfs_server_wrap(stream: BoxStream) -> BoxStream {
+    bridge(
+        stream,
+        move |mut rd, mut wr| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16 * 1024];
+                let mut first = true;
+                loop {
+                    match rd.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if first {
+                                first = false;
+                                let accept = base64_url(&crate::tls13::rand_bytes(16));
+                                let date = http_date_now();
+                                let head = format!(
+                                    "HTTP/1.1 101 Switching Protocols\r\nServer: nginx\r\nDate: {date}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                                );
+                                if wr.write_all(head.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            if wr.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = wr.shutdown().await;
+            })
+        },
+        move |mut rd, mut wr| {
+            tokio::spawn(async move {
+                // Read request head, validate GET + Upgrade,
+                // body (Content-Length) is first payload, rest raw.
+                let mut pending: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 16 * 1024];
+                let body_len = loop {
+                    match rd.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => pending.extend_from_slice(&buf[..n]),
+                    }
+                    if let Some(idx) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&pending[..idx]).into_owned();
+                        let mut lines = head.lines();
+                        let first = lines.next().unwrap_or_default();
+                        let mut connection_upgrade = false;
+                        let mut content_length = 0usize;
+                        for line in lines {
+                            if let Some((name, value)) = line.split_once(':') {
+                                if name.trim().eq_ignore_ascii_case("connection")
+                                    && value.trim().eq_ignore_ascii_case("upgrade")
+                                {
+                                    connection_upgrade = true;
+                                }
+                                if name.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if !first.starts_with("GET ") || !connection_upgrade {
+                            return;
+                        }
+                        pending.drain(..idx + 4);
+                        break content_length;
+                    }
+                    if pending.len() > 64 * 1024 {
+                        return;
+                    }
+                };
+                let mut remaining = body_len;
+                loop {
+                    if remaining > 0 {
+                        if pending.is_empty() {
+                            match rd.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => pending.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        let take = remaining.min(pending.len());
+                        if wr.write_all(&pending[..take]).await.is_err() {
+                            break;
+                        }
+                        pending.drain(..take);
+                        remaining -= take;
+                    } else if !pending.is_empty() {
+                        if wr.write_all(&pending).await.is_err() {
+                            break;
+                        }
+                        pending.clear();
+                    } else {
+                        match rd.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if wr.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = wr.shutdown().await;
+            })
+        },
+    )
+}
+
+fn http_date_now() -> String {
+    // RFC 1123 GMT date without a chrono dependency.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86400);
+    let tod = secs.rem_euclid(86400);
+    let (h, m, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let month_name = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(month - 1) as usize];
+    format!("{weekday}, {d:02} {month_name} {year} {h:02}:{m:02}:{s:02} GMT")
+}
+
+/// simple-obfs tls server (transport/simple-obfs/tls_server.go).
+pub fn tls_obfs_server_wrap(stream: BoxStream) -> BoxStream {
+    bridge(
+        stream,
+        move |mut rd, mut wr| {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let mut first = true;
+                loop {
+                    match rd.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut offset = 0;
+                            let mut failed = false;
+                            while offset < n {
+                                let end = (offset + 16 * 1024).min(n);
+                                let chunk = &buf[offset..end];
+                                let out = if first {
+                                    first = false;
+                                    make_server_hello(chunk)
+                                } else {
+                                    let mut rec = vec![0x17, 0x03, 0x03];
+                                    rec.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                                    rec.extend_from_slice(chunk);
+                                    rec
+                                };
+                                if wr.write_all(&out).await.is_err() {
+                                    failed = true;
+                                    break;
+                                }
+                                offset = end;
+                            }
+                            if failed {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = wr.shutdown().await;
+            })
+        },
+        move |mut rd, mut wr| {
+            tokio::spawn(async move {
+                async fn read_chunk(
+                    rd: &mut tokio::io::ReadHalf<BoxStream>,
+                    discard: usize,
+                ) -> Option<Vec<u8>> {
+                    let mut skip = vec![0u8; discard];
+                    rd.read_exact(&mut skip).await.ok()?;
+                    let mut len_buf = [0u8; 2];
+                    rd.read_exact(&mut len_buf).await.ok()?;
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let mut payload = vec![0u8; len];
+                    rd.read_exact(&mut payload).await.ok()?;
+                    Some(payload)
+                }
+                // First payload rides the ClientHello session
+                // ticket: discard 140, then len + payload.
+                let Some(payload) = read_chunk(&mut rd, 140).await else {
+                    return;
+                };
+                if wr.write_all(&payload).await.is_err() {
+                    return;
+                }
+                // Remaining ClientHello extensions: SNI value
+                // (discard 7 + len + name), then 66 bytes.
+                let Some(_sni) = read_chunk(&mut rd, 7).await else {
+                    return;
+                };
+                let mut skip = vec![0u8; 66];
+                if rd.read_exact(&mut skip).await.is_err() {
+                    return;
+                }
+                loop {
+                    let Some(payload) = read_chunk(&mut rd, 3).await else {
+                        break;
+                    };
+                    if wr.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = wr.shutdown().await;
+            })
+        },
+    )
+}
+
+/// transport/simple-obfs/tls_server.go makeTLSServerHello.
+fn make_server_hello(payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.push(0x16);
+    buf.extend_from_slice(&0x0301u16.to_be_bytes());
+    buf.extend_from_slice(&91u16.to_be_bytes());
+    buf.extend_from_slice(&[2, 0, 0, 87, 0x03, 0x03]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    buf.extend_from_slice(&now.to_be_bytes());
+    buf.extend_from_slice(&crate::tls13::rand_bytes(28));
+    buf.push(32);
+    buf.extend_from_slice(&crate::tls13::rand_bytes(32));
+    buf.extend_from_slice(&[
+        0xcc, 0xa8, 0, 0, 0, 0xff, 1, 0, 1, 0, 0, 0x17, 0, 0, 0, 0x0b, 0, 2, 1, 0,
+    ]);
+    buf.extend_from_slice(&[0x14, 0x03, 0x03, 0, 1, 1]);
+    buf.extend_from_slice(&[0x16, 0x03, 0x03]);
+    buf.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
