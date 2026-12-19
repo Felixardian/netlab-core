@@ -394,6 +394,8 @@ async fn spawn_cstp_gateway() -> u16 {
         inbound: "cstp-gateway".into(),
         udp_timeout: Duration::from_secs(60),
         udp_nat_max: 0,
+        udp_mapping: endpoint::stack::nat_behavior(""),
+        udp_filtering: endpoint::stack::nat_behavior(""),
     };
     let (handle, inner_tx) = endpoint::stack::start_stack(
         "cstp-gateway".into(),
@@ -402,6 +404,7 @@ async fn spawn_cstp_gateway() -> u16 {
         Duration::from_secs(60),
         Some(forwarder),
         packet_out_tx,
+        endpoint::stack::StackOptions::default(),
     );
 
     tokio::spawn(async move {
