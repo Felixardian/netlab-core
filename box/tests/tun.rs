@@ -1206,3 +1206,242 @@ async fn tun_reject_methods_tcp_udp_icmp() {
     assert_eq!(stats.icmp_echo_requests, 3);
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn tun_malformed_ext_headers_ports_and_icmp_shapes() {
+    // Second malformed batch (stage-4 hardening): IPv6 extension
+    // headers must not hide the upper layer from NAT/fragment
+    // checks, port 0 and short/mismatched ICMP echo must be
+    // dropped, and inbound ICMP replies/errors must not elicit
+    // answers. Valid packets interleaved prove no false drops.
+    let udp_echo = udp_echo_server_on("127.0.0.1:0").await;
+    let udp_echo6 = udp_echo_server_on("[::1]:0").await;
+    let tcp_echo = echo_server().await;
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in",
+        "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"],
+        "mtu": 1500, "stack": "go"
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {"final": "direct"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    let client: IpAddr = Ipv4Addr::new(172, 19, 0, 3).into();
+    let server: IpAddr = Ipv4Addr::new(127, 0, 0, 1).into();
+    let client6: IpAddr = "fdfe:dcba:9876::3".parse().unwrap();
+    let server6: IpAddr = Ipv6Addr::LOCALHOST.into();
+    let (client6_ip, server6_ip) = match (client6, server6) {
+        (IpAddr::V6(a), IpAddr::V6(b)) => (a, b),
+        _ => unreachable!(),
+    };
+
+    // Valid UDP behind a Destination Options header: NATed and
+    // answered (previously misclassified as protocol 60).
+    let segment = udp_packet(client6, 53200, server6, udp_echo6.port(), b"ext-ok")[40..].to_vec();
+    let mut payload = vec![PROTO_UDP, 0, 0, 0, 0, 0, 0, 0];
+    payload.extend_from_slice(&segment);
+    host.tx
+        .send(ipv6_packet(client6_ip, server6_ip, 60, &payload))
+        .await
+        .unwrap();
+    let reply = recv_udp(&mut host).await;
+    assert_eq!(reply.payload, b"ext-ok");
+
+    let mut malformed: Vec<Vec<u8>> = Vec::new();
+    // Fragment header behind Hop-by-Hop (M set): dropped+counted.
+    let mut payload = vec![44, 0, 0, 0, 0, 0, 0, 0];
+    payload.extend_from_slice(&[PROTO_UDP, 0, 0, 1, 0, 0, 0, 7]);
+    payload.extend_from_slice(&segment);
+    malformed.push(ipv6_packet(client6_ip, server6_ip, 0, &payload));
+    // Truncated extension header (claims 16 bytes, packet ends).
+    malformed.push(ipv6_packet(
+        client6_ip,
+        server6_ip,
+        60,
+        &[PROTO_UDP, 1, 0, 0],
+    ));
+    // Port 0 UDP (src and dst) and TCP SYN to port 0.
+    malformed.push(udp_packet(client, 0, server, udp_echo.port(), b"zero"));
+    malformed.push(udp_packet(client, 53201, server, 0, b"zero"));
+    malformed.push(tcp_segment_ip(client, 42010, server, 0, 1000, 0, 0x02, &[]));
+    let _ = tcp_echo;
+    // Short ICMP echo (4 bytes, no id/sequence), v4 and v6.
+    let mut msg = vec![8, 0, 0, 0];
+    let sum = checksum(&msg);
+    msg[2..4].copy_from_slice(&sum.to_be_bytes());
+    malformed.push(ip_packet(
+        client,
+        Ipv4Addr::new(172, 19, 0, 1).into(),
+        PROTO_ICMPV4,
+        &msg,
+    ));
+    let mut msg = vec![128, 0, 0, 0];
+    let tun6: IpAddr = "fdfe:dcba:9876::1".parse().unwrap();
+    let sum = transport_checksum(client6, tun6, PROTO_ICMPV6, &msg);
+    msg[2..4].copy_from_slice(&sum.to_be_bytes());
+    malformed.push(ip_packet(client6, tun6, PROTO_ICMPV6, &msg));
+    // ICMPv6 echo with bad checksum; ICMPv4 carrying type 128.
+    let mut bad = icmp_echo_packet(client6, tun6, 1, 1, b"ping");
+    bad[40 + 2] ^= 0xff;
+    malformed.push(bad);
+    let mut msg = vec![128, 0, 0, 0, 0, 1, 0, 1];
+    msg.extend_from_slice(b"ping");
+    let sum = checksum(&msg);
+    msg[2..4].copy_from_slice(&sum.to_be_bytes());
+    malformed.push(ip_packet(
+        client,
+        Ipv4Addr::new(172, 19, 0, 1).into(),
+        PROTO_ICMPV4,
+        &msg,
+    ));
+    // Inbound echo reply and destination-unreachable: no answer.
+    let mut msg = vec![0, 0, 0, 0, 0, 1, 0, 1];
+    msg.extend_from_slice(b"ping");
+    let sum = checksum(&msg);
+    msg[2..4].copy_from_slice(&sum.to_be_bytes());
+    malformed.push(ip_packet(
+        client,
+        Ipv4Addr::new(172, 19, 0, 1).into(),
+        PROTO_ICMPV4,
+        &msg,
+    ));
+    let mut msg = vec![3, 3, 0, 0, 0, 0, 0, 0];
+    msg.extend_from_slice(&[0x45; 28]);
+    let sum = checksum(&msg);
+    msg[2..4].copy_from_slice(&sum.to_be_bytes());
+    malformed.push(ip_packet(
+        client,
+        Ipv4Addr::new(172, 19, 0, 1).into(),
+        PROTO_ICMPV4,
+        &msg,
+    ));
+    // IPv6 TCP SYN bad checksum.
+    let mut bad = tcp_segment_ip(client6, 42011, server6, tcp_echo.port(), 1000, 0, 0x02, &[]);
+    bad[40 + 16] ^= 0xff;
+    malformed.push(bad);
+
+    for packet in &malformed {
+        host.tx.send(packet.clone()).await.unwrap();
+    }
+    expect_silence(&mut host).await;
+
+    // IPv4 UDP zero checksum is legal (RFC 768) and trailing
+    // padding beyond IP total length is trimmed: both pass.
+    let mut zero = udp_packet(client, 53202, server, udp_echo.port(), b"zero-csum");
+    zero[20 + 6..20 + 8].copy_from_slice(&[0, 0]);
+    host.tx.send(zero).await.unwrap();
+    assert_eq!(recv_udp(&mut host).await.payload, b"zero-csum");
+    let mut padded = udp_packet(client, 53203, server, udp_echo.port(), b"padded");
+    padded.extend_from_slice(&[0u8; 18]);
+    host.tx.send(padded).await.unwrap();
+    assert_eq!(recv_udp(&mut host).await.payload, b"padded");
+    expect_silence(&mut host).await;
+
+    let stats = wait_for_stats(&handle, "udp forwarded", |s| s.udp_forwarded >= 3).await;
+    assert_eq!(stats.fragments_dropped, 1);
+    assert_eq!(
+        stats.tcp_flows, 0,
+        "port-0/bad-checksum SYNs create no flow"
+    );
+    assert_eq!(stats.icmp_echo_requests, 0);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn tun_udp_nat_capacity_and_concurrent_burst() {
+    // udp_nat_max caps the session table (LRU eviction) and a
+    // concurrent burst from many source ports all get replies
+    // without exceeding the cap or wedging session creation.
+    let udp_echo = udp_echo_server_on("127.0.0.1:0").await;
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/24"],
+        "mtu": 1500, "stack": "go", "udp_nat_max": 4
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {"final": "direct"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    let client: IpAddr = Ipv4Addr::new(172, 19, 0, 3).into();
+    let server: IpAddr = Ipv4Addr::new(127, 0, 0, 1).into();
+
+    // Burst: 24 distinct source ports at once, cap is 4.
+    for i in 0..24u16 {
+        host.tx
+            .send(udp_packet(
+                client,
+                54000 + i,
+                server,
+                udp_echo.port(),
+                format!("burst-{i}").as_bytes(),
+            ))
+            .await
+            .unwrap();
+    }
+    let mut replies = std::collections::HashSet::new();
+    for _ in 0..24 {
+        let reply = recv_udp(&mut host).await;
+        replies.insert(reply.payload);
+    }
+    assert_eq!(replies.len(), 24, "every burst packet answered");
+    assert!(
+        engine.udp_session_count() <= 4,
+        "session table exceeds udp_nat_max: {}",
+        engine.udp_session_count()
+    );
+    // An evicted source port still works (session recreated).
+    host.tx
+        .send(udp_packet(client, 54000, server, udp_echo.port(), b"again"))
+        .await
+        .unwrap();
+    assert_eq!(recv_udp(&mut host).await.payload, b"again");
+    assert!(engine.udp_session_count() <= 4);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn tun_auto_redirect_subfields_inert_without_auto_redirect() {
+    // Official protocol/tun/inbound.go consumes marks/nfqueue/
+    // fallback index only inside the AutoRedirect branch; alone
+    // they must not block startup. With auto_redirect they are
+    // still listed as unimplemented.
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/24"],
+        "auto_redirect_input_mark": 4660, "auto_redirect_nfqueue": 100,
+        "auto_redirect_iproute2_fallback_rule_index": 32768
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}]
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (_host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    handle.shutdown().await;
+
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/24"],
+        "auto_route": true, "auto_redirect": true,
+        "auto_redirect_input_mark": 4660, "netns": "ns1",
+        "multi_queue": true
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}]
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (_host, kernel) = PacketChannel::pair();
+    let err = engine.start_tun("tun-in", kernel).await.err().unwrap();
+    let text = err.to_string();
+    for needle in [
+        "auto_redirect",
+        "auto_redirect_input_mark",
+        "netns",
+        "multi_queue",
+    ] {
+        assert!(text.contains(needle), "missing {needle} in: {text}");
+    }
+}

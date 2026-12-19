@@ -530,4 +530,81 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(sessions.count(), 0);
     }
+
+    #[tokio::test]
+    async fn nat_capacity_cap_and_concurrent_creation() {
+        // Cap: nat_max=2 with 5 sources leaves at most 2
+        // sessions; concurrent first packets for the same key
+        // create exactly one session.
+        let sessions = Arc::new(UdpSessions::new());
+        let dst = UdpAddr::new("8.8.8.8", 53);
+        let mut keep_alive = Vec::new();
+        for i in 0..5u16 {
+            let (conn, inject, sent) = channel_pair();
+            keep_alive.push((inject, sent));
+            let conn = std::sync::Mutex::new(Some(conn));
+            let (reply_tx, _reply_rx) = mpsc::channel(16);
+            sessions
+                .forward(
+                    "tun-in",
+                    ("10.0.0.2".parse().unwrap(), 20000 + i),
+                    &dst,
+                    b"x",
+                    Duration::from_secs(30),
+                    NatBehavior::EndpointIndependent,
+                    NatBehavior::EndpointIndependent,
+                    2,
+                    || ReplySink::Channel(reply_tx),
+                    || async { Ok(conn.lock().unwrap().take().unwrap()) },
+                )
+                .await
+                .unwrap();
+            assert!(sessions.count() <= 2, "cap exceeded: {}", sessions.count());
+        }
+        assert_eq!(sessions.count(), 2);
+
+        let sessions = Arc::new(UdpSessions::new());
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let sessions = sessions.clone();
+            let created = created.clone();
+            let dst = dst.clone();
+            tasks.push(tokio::spawn(async move {
+                let (reply_tx, _reply_rx) = mpsc::channel(16);
+                sessions
+                    .forward(
+                        "tun-in",
+                        ("10.0.0.2".parse().unwrap(), 21000),
+                        &dst,
+                        b"x",
+                        Duration::from_secs(30),
+                        NatBehavior::EndpointIndependent,
+                        NatBehavior::EndpointIndependent,
+                        0,
+                        || ReplySink::Channel(reply_tx),
+                        || async {
+                            created.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            let (conn, inject, sent) = channel_pair();
+                            // Keep both channel ends alive: dropping
+                            // inject ends the reply loop and evicts
+                            // the session, dropping sent fails sends.
+                            tokio::spawn(async move {
+                                let _inject = inject;
+                                let mut sent = sent;
+                                while sent.recv().await.is_some() {}
+                            });
+                            Ok(conn)
+                        },
+                    )
+                    .await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(sessions.count(), 1);
+    }
 }

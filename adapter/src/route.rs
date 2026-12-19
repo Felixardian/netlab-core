@@ -170,7 +170,9 @@ impl ReplySink {
                 if let Some(src_ip) = source.ip() {
                     let packet =
                         common::build_udp_packet(src_ip, source.port, client.0, client.1, payload);
-                    let _ = host_tx.try_send(packet);
+                    if !packet.is_empty() {
+                        let _ = host_tx.try_send(packet);
+                    }
                 }
             }
             ReplySink::Channel(tx) => {

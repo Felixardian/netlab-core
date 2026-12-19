@@ -322,6 +322,12 @@ pub fn build_udp_packet(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    // Length fields are 16-bit; an oversize payload would wrap
+    // them and emit a corrupt packet. Callers treat empty as
+    // "cannot build" (same as address-family mismatch).
+    if payload.len() > u16::MAX as usize - 40 {
+        return Vec::new();
+    }
     let udp_len = 8 + payload.len();
     let mut udp = Vec::with_capacity(udp_len);
     udp.extend_from_slice(&src_port.to_be_bytes());
@@ -378,6 +384,11 @@ const PROTO_ICMPV6: u8 = 58;
 
 /// Wrap an ICMP(v6) message in an IP packet src -> dst.
 fn build_icmp_packet(src: IpAddr, dst: IpAddr, message: &[u8]) -> Vec<u8> {
+    if message.len() < 4 {
+        // No room for type/code/checksum; never panic on a
+        // malformed original packet.
+        return Vec::new();
+    }
     match (src, dst) {
         (IpAddr::V4(src4), IpAddr::V4(dst4)) => {
             let total = 20 + message.len();
@@ -443,10 +454,32 @@ fn ip_endpoints(packet: &[u8]) -> Option<(IpAddr, IpAddr, usize)> {
             let mut dst = [0u8; 16];
             src.copy_from_slice(&packet[8..24]);
             dst.copy_from_slice(&packet[24..40]);
+            // Walk extension headers (RFC 8200 section 4) to the
+            // upper layer, mirroring transport::stack::parse_ip;
+            // truncated/overlong chains are unparseable.
+            let mut protocol = packet[6];
+            let mut offset = 40usize;
+            for _ in 0..16 {
+                let header_len = match protocol {
+                    0 | 43 | 60 => ((*packet.get(offset + 1)? as usize) + 1) * 8,
+                    44 => 8,
+                    51 => ((*packet.get(offset + 1)? as usize) + 2) * 4,
+                    _ => break,
+                };
+                let next = *packet.get(offset)?;
+                offset = offset.checked_add(header_len)?;
+                if offset > packet.len() {
+                    return None;
+                }
+                protocol = next;
+            }
+            if matches!(protocol, 0 | 43 | 44 | 51 | 60) {
+                return None;
+            }
             Some((
                 IpAddr::V6(std::net::Ipv6Addr::from(src)),
                 IpAddr::V6(std::net::Ipv6Addr::from(dst)),
-                40,
+                offset,
             ))
         }
         _ => None,
@@ -461,7 +494,12 @@ pub fn build_icmp_unreachable(original: &[u8], port: bool) -> Vec<u8> {
     let Some((src, dst, header_len)) = ip_endpoints(original) else {
         return Vec::new();
     };
-    let quote_len = (header_len + 8).min(original.len());
+    // RFC 792: IPv4 header + 64 bits. RFC 4443 section 3.1:
+    // as much of the invoking packet as fits a 1280-byte MTU.
+    let quote_len = match dst {
+        IpAddr::V4(_) => (header_len + 8).min(original.len()),
+        IpAddr::V6(_) => original.len().min(1280 - 40 - 8),
+    };
     let (kind, code) = match (dst, port) {
         (IpAddr::V4(_), true) => (3, 3),
         (IpAddr::V4(_), false) => (3, 1),
@@ -480,6 +518,10 @@ pub fn build_icmp_echo_reply(original: &[u8]) -> Vec<u8> {
         return Vec::new();
     };
     let payload = &original[header_len.min(original.len())..];
+    if payload.len() < 8 {
+        // Echo header is type/code/checksum/id/sequence.
+        return Vec::new();
+    }
     let reply_type = match (dst, payload.first()) {
         (IpAddr::V4(_), Some(8)) => 0,
         (IpAddr::V6(_), Some(128)) => 129,

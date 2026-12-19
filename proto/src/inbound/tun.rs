@@ -65,7 +65,9 @@
 //!   the stack, which answers RST; `drop` discards the SYN
 //!   silently. UDP `default` answers ICMP port-unreachable,
 //!   `drop` discards. Non-tun inbounds just close, as upstream.
-//! - Fragmented IP packets are dropped and counted.
+//! - Fragmented IP packets are dropped and counted, including
+//!   IPv6 Fragment headers behind other extension headers
+//!   (extension chains are walked to the upper layer).
 //! - Ingress packets are validated before dispatch (IP total/
 //!   payload length and IPv4 header checksum, TCP data offset
 //!   and checksum, UDP length and checksum — zero checksum
@@ -294,27 +296,33 @@ fn unimplemented_platform_fields(options: &TunOptions) -> Vec<String> {
         &format!("stack={} (only \"\"/\"go\" userspace stack)", options.stack),
     );
     push(options.auto_redirect, "auto_redirect");
-    push(
-        options.auto_redirect_disable_mark_mode,
-        "auto_redirect_disable_mark_mode",
-    );
-    push(
-        options.auto_redirect_input_mark != 0,
-        "auto_redirect_input_mark",
-    );
-    push(
-        options.auto_redirect_output_mark != 0,
-        "auto_redirect_output_mark",
-    );
-    push(
-        options.auto_redirect_reset_mark != 0,
-        "auto_redirect_reset_mark",
-    );
-    push(options.auto_redirect_nfqueue != 0, "auto_redirect_nfqueue");
-    push(
-        options.auto_redirect_iproute2_fallback_rule_index != 0,
-        "auto_redirect_iproute2_fallback_rule_index",
-    );
+    // Sub-fields are inert without auto_redirect (official
+    // protocol/tun/inbound.go only consumes marks/nfqueue/
+    // fallback index inside the AutoRedirect branch), so they
+    // only error together with it.
+    if options.auto_redirect {
+        push(
+            options.auto_redirect_disable_mark_mode,
+            "auto_redirect_disable_mark_mode",
+        );
+        push(
+            options.auto_redirect_input_mark != 0,
+            "auto_redirect_input_mark",
+        );
+        push(
+            options.auto_redirect_output_mark != 0,
+            "auto_redirect_output_mark",
+        );
+        push(
+            options.auto_redirect_reset_mark != 0,
+            "auto_redirect_reset_mark",
+        );
+        push(options.auto_redirect_nfqueue != 0, "auto_redirect_nfqueue");
+        push(
+            options.auto_redirect_iproute2_fallback_rule_index != 0,
+            "auto_redirect_iproute2_fallback_rule_index",
+        );
+    }
     push(options.netns.is_some(), "netns");
     push(options.multi_queue, "multi_queue");
     push(options.exclude_mptcp, "exclude_mptcp");
@@ -946,11 +954,15 @@ fn validate_ingress_packet(
             total
         }
         IpAddr::V6(_) => {
+            // Payload length counts extension headers too, so it
+            // is relative to the fixed 40-byte header, not to
+            // the upper-layer offset.
             let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
-            if header_len + payload_len > packet.len() {
+            let total = parsed.ip_header_len + payload_len;
+            if total < header_len || total > packet.len() {
                 return None;
             }
-            header_len + payload_len
+            total
         }
     };
     packet.truncate(total_len);
@@ -962,6 +974,10 @@ fn validate_ingress_packet(
                     let data_offset = (payload[12] >> 4) as usize * 4;
                     (20..=payload.len()).contains(&data_offset)
                 }
+                // Port 0 is reserved (RFC 6335): never create a
+                // flow dialing or answering port 0.
+                && u16::from_be_bytes([payload[0], payload[1]]) != 0
+                && u16::from_be_bytes([payload[2], payload[3]]) != 0
                 && transport_checksum_valid(parsed.src, parsed.dst, PROTO_TCP, payload)
         }
         PROTO_UDP => {
@@ -970,7 +986,10 @@ fn validate_ingress_packet(
             } else {
                 0
             };
-            let checksum_ok = if (8..=payload.len()).contains(&udp_len) {
+            let ports_ok = payload.len() >= 8
+                && u16::from_be_bytes([payload[0], payload[1]]) != 0
+                && u16::from_be_bytes([payload[2], payload[3]]) != 0;
+            let checksum_ok = if ports_ok && (8..=payload.len()).contains(&udp_len) {
                 let segment = &payload[..udp_len];
                 let stored = u16::from_be_bytes([segment[6], segment[7]]);
                 // Zero checksum: legal for IPv4 (RFC 768),
@@ -988,10 +1007,20 @@ fn validate_ingress_packet(
             }
             checksum_ok
         }
-        PROTO_ICMPV4 => parsed.src.is_ipv4() && payload.len() >= 4 && packet_checksum(payload) == 0,
+        // Echo requests need the full 8-byte header
+        // (id/sequence) and code 0; other ICMP types keep the
+        // 4-byte minimum so e.g. Packet Too Big still reaches
+        // the stack for PMTU.
+        PROTO_ICMPV4 => {
+            parsed.src.is_ipv4()
+                && payload.len() >= 4
+                && (payload[0] != 8 || (payload.len() >= 8 && payload[1] == 0))
+                && packet_checksum(payload) == 0
+        }
         PROTO_ICMPV6 => {
             parsed.src.is_ipv6()
                 && payload.len() >= 4
+                && (payload[0] != 128 || (payload.len() >= 8 && payload[1] == 0))
                 && transport_checksum_valid(parsed.src, parsed.dst, PROTO_ICMPV6, payload)
         }
         _ => true,
@@ -1195,8 +1224,10 @@ async fn handle_packet(
                     };
                     if !resp.is_empty() {
                         let reply = build_udp_packet(dst_ip, dst_port, src_ip, src_port, &resp);
-                        stats.packets_out.fetch_add(1, Ordering::Relaxed);
-                        let _ = host_tx.try_send(reply);
+                        if !reply.is_empty() {
+                            stats.packets_out.fetch_add(1, Ordering::Relaxed);
+                            let _ = host_tx.try_send(reply);
+                        }
                     }
                 });
             } else {
@@ -1249,7 +1280,10 @@ async fn handle_packet(
             }
         }
         PROTO_ICMPV4 | PROTO_ICMPV6 => {
-            let echo = payload.first() == Some(&8) || payload.first() == Some(&128);
+            let echo = match parsed.protocol {
+                PROTO_ICMPV4 => payload.first() == Some(&8),
+                _ => payload.first() == Some(&128),
+            };
             if echo {
                 stats.icmp_echo_requests.fetch_add(1, Ordering::Relaxed);
                 // Route reject for ICMP echo (rule_action.go):
