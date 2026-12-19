@@ -2616,9 +2616,9 @@ async fn start_resolved_dbus(engine: &Arc<Engine>, tag: String) -> Result<(), Co
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        let n = stream
-            .read(&mut byte)
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte))
             .await
+            .map_err(|_| msg("dbus auth: timeout"))?
             .map_err(|e| msg(format!("dbus auth: {e}")))?;
         if n == 0 {
             return Err(msg("dbus auth: connection closed"));
@@ -2678,9 +2678,9 @@ async fn start_resolved_dbus(engine: &Arc<Engine>, tag: String) -> Result<(), Co
             }
             continue;
         }
-        let n = read_half
-            .read(&mut chunk)
+        let n = tokio::time::timeout(Duration::from_secs(10), read_half.read(&mut chunk))
             .await
+            .map_err(|_| msg("dbus hello: timeout"))?
             .map_err(|e| msg(format!("dbus hello: {e}")))?;
         if n == 0 {
             return Err(msg("dbus hello: connection closed"));
@@ -2727,9 +2727,9 @@ async fn start_resolved_dbus(engine: &Arc<Engine>, tag: String) -> Result<(), Co
             }
             continue;
         }
-        let n = read_half
-            .read(&mut chunk)
+        let n = tokio::time::timeout(Duration::from_secs(10), read_half.read(&mut chunk))
             .await
+            .map_err(|_| msg("dbus request name: timeout"))?
             .map_err(|e| msg(format!("dbus request name: {e}")))?;
         if n == 0 {
             return Err(msg("dbus request name: connection closed"));

@@ -195,7 +195,10 @@ async fn h2_bridge_ssm_api() {
         .body(())
         .unwrap();
     let (response, _send) = client.send_request(request, true).unwrap();
-    let response = response.await.unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+        .await
+        .expect("provide response head timeout")
+        .unwrap();
     assert_eq!(response.status(), 200);
     let mut body = response.into_body();
     let mut text = Vec::new();
@@ -535,7 +538,13 @@ async fn usbip_dynamic_provide_and_urb_forward() {
         .await
         .unwrap();
     let mut header = [0u8; 12];
-    stream.read_exact(&mut header).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut header),
+    )
+    .await
+    .expect("devlist timeout")
+    .unwrap();
     assert_eq!(u32::from_be_bytes(header[8..12].try_into().unwrap()), 1);
     let mut device = vec![0u8; 312];
     stream.read_exact(&mut device).await.unwrap();
@@ -551,7 +560,13 @@ async fn usbip_dynamic_provide_and_urb_forward() {
     request.extend_from_slice(&bus_id);
     import_stream.write_all(&request).await.unwrap();
     let mut header = [0u8; 8];
-    import_stream.read_exact(&mut header).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        import_stream.read_exact(&mut header),
+    )
+    .await
+    .expect("import timeout")
+    .unwrap();
     assert_eq!(header, [0x01, 0x11, 0x00, 0x03, 0, 0, 0, 0]);
     let mut device = vec![0u8; 312];
     import_stream.read_exact(&mut device).await.unwrap();

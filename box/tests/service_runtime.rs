@@ -977,7 +977,10 @@ async fn resolved_dns_listener_chain() {
         format!("unix:path={}", bus_path.to_string_lossy()),
     );
     let engine = Engine::new(option::parse(config).unwrap());
-    engine.start_services().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), engine.start_services())
+        .await
+        .expect("resolved start timeout")
+        .unwrap();
     std::env::remove_var("DBUS_SYSTEM_BUS_ADDRESS");
     let addr = engine.service_addr("resolved").unwrap();
     // DNS query over TCP (length-framed): example.test A.
