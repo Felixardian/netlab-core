@@ -66,6 +66,7 @@ pub struct DispatcherStats {
     pub rejected_udp: u64,
     pub rejected_icmp: u64,
     pub icmp_returned: u64,
+    pub icmp_write_errors: u64,
     pub dropped: u64,
     pub hijacked: u64,
     pub bypass_accepted: u64,
@@ -90,6 +91,7 @@ struct StatsInner {
     rejected_udp: std::sync::atomic::AtomicU64,
     rejected_icmp: std::sync::atomic::AtomicU64,
     icmp_returned: std::sync::atomic::AtomicU64,
+    icmp_write_errors: std::sync::atomic::AtomicU64,
     dropped: std::sync::atomic::AtomicU64,
     hijacked: std::sync::atomic::AtomicU64,
     bypass_accepted: std::sync::atomic::AtomicU64,
@@ -116,6 +118,7 @@ impl StatsInner {
             rejected_udp: self.rejected_udp.load(Relaxed),
             rejected_icmp: self.rejected_icmp.load(Relaxed),
             icmp_returned: self.icmp_returned.load(Relaxed),
+            icmp_write_errors: self.icmp_write_errors.load(Relaxed),
             dropped: self.dropped.load(Relaxed),
             hijacked: self.hijacked.load(Relaxed),
             bypass_accepted: self.bypass_accepted.load(Relaxed),
@@ -1613,6 +1616,9 @@ impl FlowDispatcher {
                 StatsInner::bump(&self.stats.flow_forwarded);
                 if flow.port.write_packets(&packets).is_err() {
                     StatsInner::bump(&self.stats.flow_write_errors);
+                    if is_icmp(info.protocol) {
+                        StatsInner::bump(&self.stats.icmp_write_errors);
+                    }
                 }
                 vec![DispatchOutput::Consumed]
             }

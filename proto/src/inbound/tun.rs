@@ -270,7 +270,9 @@ impl StatsInner {
             udp_dns_hijacked: self.udp_dns_hijacked.load(Ordering::Relaxed),
             icmp_echo_requests: self.icmp_echo_requests.load(Ordering::Relaxed),
             icmp_forwarded: self.icmp_forwarded.load(Ordering::Relaxed) + dispatcher.icmp_returned,
-            icmp_dropped: self.icmp_dropped.load(Ordering::Relaxed) + dispatcher.rejected_icmp,
+            icmp_dropped: self.icmp_dropped.load(Ordering::Relaxed)
+                + dispatcher.rejected_icmp
+                + dispatcher.icmp_write_errors,
             fragments_dropped: self.fragments_dropped.load(Ordering::Relaxed),
             fragments_reassembled: self.fragments_reassembled.load(Ordering::Relaxed),
             dispatcher_judged: dispatcher.judged,

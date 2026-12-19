@@ -619,10 +619,9 @@ fn mss_clamp_and_oversized_tcp_segmentation() {
 
 #[test]
 fn icmp_flow_selector_remap_and_return() {
-    // Direct ping port shape: unspecified port address, the
-    // client identifier (outside the selector range) is
-    // remapped to an ephemeral selector and restored on the
-    // reply.
+    // Direct ping port shape: unspecified port address; the
+    // client identifier is preserved as selector when
+    // claimable and restored on the reply.
     let (host_tx, mut host_rx) = mpsc::channel(64);
     let dispatcher = FlowDispatcher::new(DispatcherConfig::default(), host_tx);
     let port = Arc::new(FakePort {
@@ -652,10 +651,7 @@ fn icmp_flow_selector_remap_and_return() {
     assert_eq!(written.len(), 1);
     assert_eq!(&written[0][12..16], &[0, 0, 0, 0], "src = port addr");
     let selector = u16::from_be_bytes([written[0][24], written[0][25]]);
-    assert!(
-        (SELECTOR_MIN..=SELECTOR_MAX).contains(&selector),
-        "identifier remapped to selector range: {selector}"
-    );
+    assert_eq!(selector, 0x1234, "identifier preserved as selector");
     let reply = echo(SERVER, [0, 0, 0, 0], 0, selector);
     assert!(port.deliver_return(&reply), "reply consumed");
     let host_packet = host_rx.try_recv().expect("host reply");

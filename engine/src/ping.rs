@@ -292,6 +292,10 @@ impl adapter::FlowPort for PingPort {
             let Some((src, dst, identifier, sequence, payload)) = parse_echo(packet) else {
                 continue;
             };
+            // Fail synchronously when no ping socket is
+            // available so the dispatcher counts the drop
+            // instead of silently losing the echo.
+            ensure_ping_socket(dst.is_ipv6())?;
             let returns = self.returns.lock().unwrap().clone();
             tokio::spawn(async move {
                 if let Ok(Some(reply)) = icmp_echo(src, dst, identifier, sequence, &payload).await {
@@ -305,6 +309,20 @@ impl adapter::FlowPort for PingPort {
         }
         Ok(())
     }
+}
+
+fn ensure_ping_socket(v6: bool) -> Result<(), CoreError> {
+    let mut families = families().lock().unwrap();
+    let family = &mut families[usize::from(v6)];
+    if family.socket.is_none() {
+        let std_socket = open_ping_socket(v6)?;
+        let socket = tokio::net::UdpSocket::from_std(std_socket)
+            .map_err(|error| msg(format!("icmp ping socket register: {error}")))?;
+        let socket = std::sync::Arc::new(socket);
+        tokio::spawn(receive_loop(v6, socket.clone()));
+        family.socket = Some(socket);
+    }
+    Ok(())
 }
 
 fn parse_echo(packet: &[u8]) -> Option<(IpAddr, IpAddr, u16, u16, Vec<u8>)> {
