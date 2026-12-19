@@ -257,7 +257,9 @@ pub struct DnsResponseMatch {
     /// `ip_accept_any`: the bound response carries at least
     /// one address (rule_item_ip_accept_any.go).
     pub ip_accept_any: bool,
-    pub response_rcode: Option<u16>,
+    /// option/dns_record.go DNSRCode: unbounded int, compared
+    /// directly (out-of-range values simply never match).
+    pub response_rcode: Option<i64>,
     /// Expected records in zone-file string form
     /// (DNSRecordOptions), matched with IsDuplicate semantics.
     pub response_answer: Vec<String>,
@@ -1070,15 +1072,33 @@ fn rcode_name_code(name: &str) -> Option<u16> {
 /// or an integer. Official parses any int and the wire format
 /// carries 12 bits (header low 4 + EDNS extended 8), so values
 /// outside 0..=0xFFF error here instead of truncating.
+/// Predefined action rcode (option/dns_record.go DNSRCode):
+/// any int is accepted; the wire form truncates like
+/// miekg/dns packing (header low 4 bits, EDNS extended byte
+/// above that, so >= 0 keeps the low 12 bits and a negative
+/// value keeps only the low 4).
 pub(crate) fn rcode_code(v: &Value) -> Result<u16, ConfigError> {
     if let Some(n) = v.as_i64() {
-        return u16::try_from(n)
-            .ok()
-            .filter(|n| *n <= 0x0fff)
-            .ok_or_else(|| invalid(format!("invalid rcode: {n}")));
+        return Ok(if n >= 0 {
+            (n & 0x0fff) as u16
+        } else {
+            (n & 0x000f) as u16
+        });
     }
     let name = v.as_str().unwrap_or("");
     rcode_name_code(name).ok_or_else(|| invalid(format!("unknown rcode: {name}")))
+}
+
+/// response_rcode (DNSRCode): unbounded int kept as-is for
+/// direct comparison with the response rcode.
+pub(crate) fn response_rcode_code(v: &Value) -> Result<i64, ConfigError> {
+    if let Some(n) = v.as_i64() {
+        return Ok(n);
+    }
+    let name = v.as_str().unwrap_or("");
+    rcode_name_code(name)
+        .map(i64::from)
+        .ok_or_else(|| invalid(format!("unknown rcode: {name}")))
 }
 
 /// option/dns_record.go DNSRejectRCode (reject action rcode,
@@ -1258,7 +1278,7 @@ fn parse_dns_response_match(obj: &Map<String, Value>) -> Result<DnsResponseMatch
         match_response,
         ip_accept_any: get_bool(obj, "ip_accept_any"),
         response_rcode: match obj.get("response_rcode") {
-            Some(v) => Some(rcode_code(v)?),
+            Some(v) => Some(response_rcode_code(v)?),
             None => None,
         },
         response_answer: get_str_list(obj, "response_answer"),
@@ -1469,43 +1489,46 @@ mod tests {
     }
 
     #[test]
-    fn fakeip_default_and_multiple_fakeip_rejected() {
-        // Stage-1 D2 (dns/transport_manager.go Create).
-        let err = parse(
+    fn fakeip_default_and_multiple_fakeip_parse_ok() {
+        // Stage-1 D2 (dns/transport_manager.go Create): the
+        // default-server / multiple-fakeip checks run at
+        // transport creation (engine startup), so parse
+        // accepts these; Engine::validate_dns_startup
+        // rejects them with the official texts.
+        for config in [
             r#"{"dns":{"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}]}}"#,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("default server cannot be fakeip"), "{err}");
-        let err = parse(
             r#"{"dns":{"servers":[
                 {"type":"udp","tag":"a","server":"1.1.1.1"},
                 {"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}],
                 "final":"fake"}}"#,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("default server cannot be fakeip"), "{err}");
-        let err = parse(
             r#"{"dns":{"servers":[
                 {"type":"udp","tag":"a","server":"1.1.1.1"},
                 {"type":"fakeip","tag":"f1","inet4_range":"198.18.0.0/15"},
                 {"type":"fakeip","tag":"f2","inet4_range":"198.19.0.0/15"}],
                 "final":"a"}}"#,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("multiple fakeip server are not supported"),
-            "{err}"
-        );
-        // One non-default fakeip server is fine.
-        dns_of(
+            // One non-default fakeip server is fine.
             r#"{"dns":{"servers":[
                 {"type":"udp","tag":"a","server":"1.1.1.1"},
                 {"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}],
                 "final":"a"}}"#,
-        );
+        ] {
+            parse(config).unwrap();
+        }
+    }
+
+    #[test]
+    fn predefined_rcode_truncates_response_rcode_unbounded() {
+        // DNSRCode wire truncation (predefined) vs direct
+        // comparison (response_rcode): out-of-range values
+        // truncate for the former, never match for the latter.
+        use super::{rcode_code, response_rcode_code};
+        use serde_json::json;
+        assert_eq!(rcode_code(&json!(3)).unwrap(), 3);
+        assert_eq!(rcode_code(&json!(0x1003)).unwrap(), 3);
+        assert_eq!(rcode_code(&json!(-1)).unwrap(), 15);
+        assert_eq!(rcode_code(&json!("NXDOMAIN")).unwrap(), 3);
+        assert_eq!(response_rcode_code(&json!(0x1003)).unwrap(), 0x1003);
+        assert_eq!(response_rcode_code(&json!(-5)).unwrap(), -5);
     }
 
     #[test]

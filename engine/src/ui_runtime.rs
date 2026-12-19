@@ -373,7 +373,7 @@ impl Engine {
     /// `ClearUIDNSCache` (kernel cache; the host-side cache is
     /// the platform callback).
     pub fn ui_clear_dns_cache(&self) {
-        self.dns_state.clear_cache();
+        self.clear_dns_cache();
     }
 
     /// `QueryUIDNS`.
@@ -402,6 +402,8 @@ impl Engine {
             timeout: None,
             deadline: None,
             used_server: None,
+            lookup: false,
+            used_strategy: None,
         };
         let start = Instant::now();
         let response =

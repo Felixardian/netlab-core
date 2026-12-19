@@ -35,9 +35,11 @@
 //!   pooling (max 2 idle per host), transparent gzip.
 //!
 //! Deviations (explicit): engine "apple" (Darwin URLSession)
-//! is not ported and errors at resolve; there is no
-//! ResetNetwork hook in this engine, so pooled connections are
-//! validated by a single retry on reuse failure instead;
+//! is not ported and errors at resolve; ResetNetwork is
+//! driven by the host interface-update callbacks (no OS
+//! interface monitor in this engine), and pooled connections
+//! are additionally validated by a single retry on reuse
+//! failure;
 //! HTTP/2 idle_timeout/keep_alive_period map to the h2 crate
 //! keep-alive ping interval/timeout (Go HTTP2Config
 //! SendPingTimeout/PingTimeout equivalents).
@@ -186,6 +188,25 @@ tokio::task_local! {
 }
 
 impl Engine {
+    /// route/router.go ResetNetwork: close idle pooled
+    /// connections in every http client transport and reset
+    /// DNS transports (here: the DoH pool and the cached
+    /// network-environment hash). Driven by host
+    /// interface-update callbacks.
+    pub fn reset_network(&self) {
+        let transports: Vec<Arc<SharedHttpTransport>> = self
+            .http_transports
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for transport in transports {
+            transport.close_idle();
+        }
+        self.dns_state.reset_network();
+    }
+
     fn shared_http_transport(&self, key: &str) -> Arc<SharedHttpTransport> {
         self.http_transports
             .lock()
@@ -368,8 +389,8 @@ impl UrlParts {
     }
 
     /// helpers.go requestAuthority: host:port with the scheme
-    /// default filled in, lowercased (IDNA conversion is not
-    /// ported; unicode hosts key as-is).
+    /// default filled in, lowercased; the host is already
+    /// IDNA/punycode from parse_url.
     fn pool_authority(&self) -> String {
         format!(
             "{}://{}:{}",
@@ -378,6 +399,25 @@ impl UrlParts {
             self.port
         )
     }
+}
+
+/// Go url unescape (userinfo mode): %XX decoding, '+' is
+/// literal outside the query.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn parse_url(url: &str) -> Result<UrlParts, CoreError> {
@@ -410,12 +450,36 @@ fn parse_url(url: &str) -> Result<UrlParts, CoreError> {
     if authority.is_empty() {
         return Err(msg(format!("invalid url: {url}")));
     }
+    // Go url.Parse: userinfo is percent-decoded into
+    // username/password; Basic auth sends "user:password"
+    // (empty password when no colon was present).
+    let userinfo = match userinfo {
+        Some(raw) => {
+            let (user, password) = match raw.split_once(':') {
+                Some((user, password)) => (user, password),
+                None => (raw.as_str(), ""),
+            };
+            let user = percent_decode(user).ok_or_else(|| msg(format!("invalid url: {url}")))?;
+            let password =
+                percent_decode(password).ok_or_else(|| msg(format!("invalid url: {url}")))?;
+            Some(format!("{user}:{password}"))
+        }
+        None => None,
+    };
     let (host, port) = split_host_port(authority, default_port);
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(&host)
         .to_string();
+    // helpers.go requestAuthority idna.Lookup.ToASCII; the
+    // ASCII form is also what dialing/TLS need, so the host
+    // is converted once here. IP literals pass through.
+    let host = if host.is_ascii() || host.parse::<std::net::IpAddr>().is_ok() {
+        host
+    } else {
+        idna::domain_to_ascii(&host).unwrap_or(host)
+    };
     Ok(UrlParts {
         raw: format!("{scheme}://{authority}{path}"),
         scheme,
@@ -1369,7 +1433,10 @@ impl Engine {
                     let mut builder = h2::client::Builder::new();
                     // HTTP2Options (http2_config.go): windows and
                     // stream cap; keep-alive ping mapping is in
-                    // the module docs.
+                    // the module docs. Windows clamp to
+                    // 2^31-1, the largest legal HTTP/2 flow
+                    // window (Go passes the int through and the
+                    // peer rejects larger SETTINGS values).
                     if let Some(window) = client.quic.stream_receive_window {
                         builder.initial_window_size(window.min(i32::MAX as u64) as u32);
                     }
@@ -2034,4 +2101,25 @@ async fn http2_exchange(
         &parts.headers,
         body,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_url;
+
+    #[test]
+    fn userinfo_percent_decoded_and_idna_host() {
+        // Go url.Parse decodes userinfo; Basic auth sends
+        // "user:password" (empty password without a colon).
+        let url = parse_url("https://user%40name:p%3Ass@example.com/path").unwrap();
+        assert_eq!(url.userinfo.as_deref(), Some("user@name:p:ss"));
+        let url = parse_url("https://onlyuser@example.com/").unwrap();
+        assert_eq!(url.userinfo.as_deref(), Some("onlyuser:"));
+        assert!(parse_url("https://bad%zz@example.com/").is_err());
+        // helpers.go requestAuthority idna.Lookup.ToASCII.
+        let url = parse_url("https://münchen.example/path").unwrap();
+        assert_eq!(url.host, "xn--mnchen-3ya.example");
+        let url = parse_url("https://EXAMPLE.com/").unwrap();
+        assert_eq!(url.host, "EXAMPLE.com");
+    }
 }

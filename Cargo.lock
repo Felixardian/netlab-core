@@ -5240,6 +5240,7 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
+ "idna",
  "jaq-core",
  "jaq-json",
  "jaq-std",

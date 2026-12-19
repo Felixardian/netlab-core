@@ -4,8 +4,8 @@
 //! timeout). This module implements the on-disk format only:
 //! meta pages, freelist page, branch/leaf B+tree pages with
 //! overflow, and inline buckets on read. The whole bucket tree
-//! is held in memory and rewritten atomically (tmp + rename)
-//! on every flush, so a cache.db written here is readable by
+//! is held in memory and rewritten on every flush, so a
+//! cache.db written here is readable by
 //! the official kernel and vice versa. Unknown buckets/keys
 //! from the official kernel are preserved across rewrites.
 //!
@@ -21,12 +21,13 @@
 //! little-endian (the format is host-endian; every platform
 //! sing-box ships on is little-endian).
 //!
-//! Deviations: no file lock is held between rewrites (the
-//! official kernel flock()s the file for its lifetime; two
-//! kernels sharing one cache.db concurrently can still lose
-//! each other's writes, last rename wins), and buckets are
-//! never written inline (the official reader accepts
-//! page-backed buckets of any size).
+//! Deviations: the whole tree is rewritten in place through
+//! the lifetime flock()ed handle (services::CacheFile, 1s
+//! lock timeout x10 like cache.go) instead of bbolt mmap
+//! transactions, so a crash mid-rewrite corrupts the file
+//! (next open resets it, as upstream does for a corrupt
+//! database), and buckets are never written inline (the
+//! official reader accepts page-backed buckets of any size).
 
 use std::collections::BTreeMap;
 

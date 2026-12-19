@@ -13,11 +13,12 @@
 //!   carries a short time prefix and file output none upstream
 //!   (`DisableTimestamp: !Timestamp && logFilePath != ""`).
 //!
-//! Deviations: no per-connection context ids/tags on internal call
-//! sites yet, and the observable subscription is a bounded
-//! in-memory ring the clash API polls instead of a push channel.
-//! Full timestamps use local time on unix; other platforms fall
-//! back to UTC.
+//! The observable subscription is a push channel (capacity 128,
+//! observable.go) plus a bounded ring for saved-lines readers.
+//! Internal call sites carry tags/connection ids where wired
+//! (dns, cache-file, inbound connections); not every subsystem
+//! is tagged yet. Full timestamps use local time on unix; other
+//! platforms fall back to UTC.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -73,6 +74,56 @@ pub struct LogEntry {
     pub message: String,
     /// Unix seconds when emitted.
     pub at: u64,
+    /// Logger tag (log.NewLogger(tag)); empty = untagged.
+    pub tag: String,
+    /// Connection id + creation time (log ID in context).
+    pub id: Option<(u32, Instant)>,
+}
+
+impl LogEntry {
+    /// format.go FormatSimple: "[id duration] tag: message"
+    /// (the observable/clash payload shape).
+    pub fn payload(&self) -> String {
+        let mut out = String::new();
+        if let Some((id, created)) = self.id {
+            out.push_str(&format!("[{id} {}] ", format_duration(created.elapsed())));
+        }
+        if !self.tag.is_empty() {
+            out.push_str(&self.tag);
+            out.push_str(": ");
+        }
+        out.push_str(&self.message);
+        out
+    }
+}
+
+/// format.go writeDuration (including its seconds-fraction
+/// quirk: Seconds()*100%100 is always 0).
+pub fn format_duration(duration: std::time::Duration) -> String {
+    if duration < std::time::Duration::from_secs(1) {
+        format!("{}ms", duration.as_millis())
+    } else if duration < std::time::Duration::from_secs(60) {
+        format!("{}.0s", duration.as_secs())
+    } else {
+        format!("{}m{}s", duration.as_secs() / 60, duration.as_secs() % 60)
+    }
+}
+
+/// format.go colorForID.
+fn color_for_id(value: u32) -> u8 {
+    let mut color = (value % 256) as u16 % 215;
+    let mut row = color / 36;
+    let mut column = color % 36;
+    let r = (row * 51) as f32;
+    let g = (column / 6 * 51) as f32;
+    let b = ((column % 6) * 51) as f32;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luma < 60.0 {
+        row = 5 - row;
+        column = 35 - column;
+        color = row * 36 + column;
+    }
+    (color + 16) as u8
 }
 
 enum Sink {
@@ -112,7 +163,11 @@ pub struct Logger {
     /// (observable.go), flushed in order at start. Panic/fatal
     /// bypass the queue.
     started: Mutex<bool>,
-    pending: Mutex<Vec<(Level, String, u64)>>,
+    pending: Mutex<Vec<LogEntry>>,
+    /// observable.go subscriber channel (capacity 128); slow
+    /// subscribers lag and drop, matching the non-blocking
+    /// upstream send.
+    subscribers: tokio::sync::broadcast::Sender<LogEntry>,
 }
 
 const RING_CAPACITY: usize = 1024;
@@ -145,6 +200,7 @@ impl Logger {
                 base: Instant::now(),
                 started: Mutex::new(true),
                 pending: Mutex::new(Vec::new()),
+                subscribers: tokio::sync::broadcast::channel(128).0,
             });
         }
         let level = match level {
@@ -170,6 +226,7 @@ impl Logger {
             base: Instant::now(),
             started: Mutex::new(false),
             pending: Mutex::new(Vec::new()),
+            subscribers: tokio::sync::broadcast::channel(128).0,
         })
     }
 
@@ -207,8 +264,8 @@ impl Logger {
             *started = true;
             std::mem::take(&mut *self.pending.lock().unwrap())
         };
-        for (level, message, at) in pending {
-            self.output(level, &message, at);
+        for entry in pending {
+            self.output(&entry);
         }
         match error {
             Some(e) => Err(e),
@@ -231,7 +288,13 @@ impl Logger {
             base: Instant::now(),
             started: Mutex::new(true),
             pending: Mutex::new(Vec::new()),
+            subscribers: tokio::sync::broadcast::channel(128).0,
         }
+    }
+
+    /// observable.go Subscribe: live entries only.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<LogEntry> {
+        self.subscribers.subscribe()
     }
 
     /// Register/clear the host log callback. The callback runs on
@@ -249,6 +312,27 @@ impl Logger {
     }
 
     pub fn log(&self, level: Level, message: impl Into<String>) {
+        self.log_entry(level, "", None, message.into());
+    }
+
+    /// Logger with a tag (logFactory.NewLogger(tag)).
+    pub fn log_tagged(&self, level: Level, tag: &str, message: impl Into<String>) {
+        self.log_entry(level, tag, None, message.into());
+    }
+
+    /// Tagged log carrying a connection id (context ID).
+    pub fn log_with_id(
+        &self,
+        level: Level,
+        tag: &str,
+        id: u32,
+        created: Instant,
+        message: impl Into<String>,
+    ) {
+        self.log_entry(level, tag, Some((id, created)), message.into());
+    }
+
+    fn log_entry(&self, level: Level, tag: &str, id: Option<(u32, Instant)>, message: String) {
         if self.disabled {
             return;
         }
@@ -259,24 +343,31 @@ impl Logger {
         if level > self.level && host.is_none() && !self.observable {
             return;
         }
-        let message = message.into();
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let entry = LogEntry {
+            level,
+            message,
+            at,
+            tag: tag.to_string(),
+            id,
+        };
         if level != Level::Fatal && level != Level::Panic && !*self.started.lock().unwrap() {
-            self.pending.lock().unwrap().push((level, message, at));
+            self.pending.lock().unwrap().push(entry);
             return;
         }
-        self.output(level, &message, at);
+        self.output(&entry);
     }
 
     /// observable.go output(): console/file first (panic panics,
     /// fatal exits 1, both only when level-filtered in), then
     /// observable ring, then platform (host) writer.
-    fn output(&self, level: Level, message: &str, at: u64) {
+    fn output(&self, entry: &LogEntry) {
+        let level = entry.level;
         if level <= self.level {
-            let line = self.format(level, message, at);
+            let line = self.format(entry);
             let mut sink = self.sink.lock().unwrap();
             match &mut *sink {
                 Sink::DefaultStderr => {
@@ -311,17 +402,15 @@ impl Logger {
             if ring.len() >= RING_CAPACITY {
                 ring.pop_front();
             }
-            ring.push_back(LogEntry {
-                level,
-                message: message.to_string(),
-                at,
-            });
+            ring.push_back(entry.clone());
+            drop(ring);
+            let _ = self.subscribers.send(entry.clone());
         }
         if let Some(sink) = self.host_sink.lock().unwrap().clone() {
             // Platform formatter: same prefix, no line break; the
             // host callback receives the formatted line upstream
             // (libbox WriteMessage), level passed separately here.
-            sink(level, &self.format(level, message, at));
+            sink(level, &self.format(entry));
         }
     }
 
@@ -329,7 +418,8 @@ impl Logger {
     /// console (disabled for file output), elapsed-seconds
     /// bracket by default, full local timestamp when configured,
     /// no prefix timestamp for file output without `timestamp`.
-    fn format(&self, level: Level, message: &str, at: u64) -> String {
+    fn format(&self, entry: &LogEntry) -> String {
+        let (level, message, at) = (entry.level, entry.message.as_str(), entry.at);
         let label = level.name().to_ascii_uppercase();
         let label = if self.to_file {
             label
@@ -342,18 +432,33 @@ impl Logger {
             };
             format!("\x1b[{code}m{label}\x1b[0m")
         };
-        if self.timestamp {
-            format!("{} {} {}", format_timestamp(at), label, message)
+        let prefix = if self.timestamp {
+            format!("{} {} ", format_timestamp(at), label)
         } else if self.to_file {
-            format!("{} {}", label, message)
+            format!("{} ", label)
         } else {
-            format!(
-                "{}[{:04}] {}",
-                label,
-                self.base.elapsed().as_secs(),
-                message
-            )
+            format!("{}[{:04}] ", label, self.base.elapsed().as_secs())
+        };
+        // format.go Format: id prefix (colored on console),
+        // then "tag: ".
+        let mut out = prefix;
+        if let Some((id, created)) = entry.id {
+            if self.to_file {
+                out.push_str(&format!("[{id} {}] ", format_duration(created.elapsed())));
+            } else {
+                out.push_str(&format!(
+                    "[\x1b[38;5;{}m{id}\x1b[0m {}] ",
+                    color_for_id(id),
+                    format_duration(created.elapsed())
+                ));
+            }
         }
+        if !entry.tag.is_empty() {
+            out.push_str(&entry.tag);
+            out.push_str(": ");
+        }
+        out.push_str(message);
+        out
     }
 
     /// Entries at or below `max_level` emitted at/after `since`
@@ -510,8 +615,45 @@ mod tests {
     #[test]
     fn console_format_is_uppercase_colored_elapsed() {
         let logger = Logger::capture(Level::Trace);
-        let line = logger.format(Level::Info, "hello", 0);
+        let line = logger.format(&LogEntry {
+            level: Level::Info,
+            message: "hello".into(),
+            at: 0,
+            tag: String::new(),
+            id: None,
+        });
         assert_eq!(line, "\x1b[36mINFO\x1b[0m[0000] hello");
+    }
+
+    #[test]
+    fn tagged_id_payload_and_push_subscription() {
+        let logger = Logger::capture(Level::Trace);
+        let mut subscription = logger.subscribe();
+        logger.log_tagged(Level::Info, "dns", "exchange failed");
+        logger.log_with_id(
+            Level::Info,
+            "inbound/socks[in]",
+            7,
+            Instant::now(),
+            "inbound connection to example.com:443",
+        );
+        let first = subscription.try_recv().unwrap();
+        assert_eq!(first.payload(), "dns: exchange failed");
+        let second = subscription.try_recv().unwrap();
+        assert!(second.payload().starts_with("[7 "), "{}", second.payload());
+        assert!(second
+            .payload()
+            .ends_with("] inbound/socks[in]: inbound connection to example.com:443"));
+        // format.go writeDuration shapes.
+        assert_eq!(
+            format_duration(std::time::Duration::from_millis(12)),
+            "12ms"
+        );
+        assert_eq!(
+            format_duration(std::time::Duration::from_millis(1500)),
+            "1.0s"
+        );
+        assert_eq!(format_duration(std::time::Duration::from_secs(125)), "2m5s");
     }
 
     #[test]

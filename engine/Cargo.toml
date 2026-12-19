@@ -27,6 +27,7 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 md-5 = { workspace = true }
 h2 = { workspace = true }
+idna = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
 quinn = { workspace = true }

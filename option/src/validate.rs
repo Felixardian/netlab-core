@@ -362,29 +362,9 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     if let Some(final_tag) = &options.dns.final_server {
         check_dns_ref(final_tag, "dns final", problems);
     }
-    // dns/transport_manager.go Create: the default server
-    // (dns.final, else the first server) cannot be fakeip,
-    // and at most one fakeip server may exist. Official
-    // errors at transport creation (startup); validated here
-    // so the config fails before the engine starts.
-    let fakeip_count = options
-        .dns
-        .servers
-        .iter()
-        .filter(|s| matches!(s.kind, DnsServerKind::FakeIp { .. }))
-        .count();
-    if fakeip_count > 1 {
-        problems.push("multiple fakeip server are not supported".into());
-    }
-    let default_dns_server = match &options.dns.final_server {
-        Some(final_tag) => options.dns.servers.iter().find(|s| &s.tag == final_tag),
-        None => options.dns.servers.first(),
-    };
-    if let Some(server) = default_dns_server {
-        if matches!(server.kind, DnsServerKind::FakeIp { .. }) {
-            problems.push("default server cannot be fakeip".into());
-        }
-    }
+    // dns/transport_manager.go Create fakeip checks (default
+    // server / multiple fakeip) run at engine startup, not
+    // parse time (see Engine::validate_dns_startup).
     // HTTP client reference integrity (option/http.go +
     // httpclient manager: a missing tag never falls back).
     let http_client_tags: HashSet<&str> = options

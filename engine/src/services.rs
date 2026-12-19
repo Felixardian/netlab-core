@@ -24,9 +24,9 @@
 //! Deviations:
 //! - Cache file is the official bbolt layout (crate::bbolt);
 //!   a cache.db written by the official kernel is readable
-//!   here and vice versa. Whole-tree atomic rewrite instead
-//!   of in-place bbolt transactions, and no lifetime file
-//!   lock (see bbolt module docs). A pre-bbolt JSON cache.db
+//!   here and vice versa. Whole-tree rewrite through the
+//!   lifetime flock()ed file instead of in-place bbolt
+//!   transactions (see bbolt module docs). A pre-bbolt JSON cache.db
 //!   from this kernel is migrated into the bucket shape.
 //!   store_rdrc is its own channel (rdrc2 bucket,
 //!   rdrc_timeout, deprecated warning); the only upstream
@@ -43,8 +43,8 @@
 //!   (setupMetaAPI mounts them on a discarded router), so
 //!   they 404 here as well. PUT /configs reload is not
 //!   mounted (no ConfigChecker in this kernel), matching
-//!   upstream without one: chi answers 405 there, this
-//!   handler 404s unknown method+path pairs.
+//!   upstream without one: chi answers 405 for a known path
+//!   with an unregistered method, and so does this handler.
 //! - External UI (experimental/clashapi/server.go +
 //!   server_resources.go): checkAndDownload runs
 //!   synchronously before the listener binds (download
@@ -117,6 +117,9 @@ pub(crate) fn unix_now() -> u64 {
 /// `common/trafficcontrol` TrackerMetadata subset).
 pub struct ConnectionInfo {
     pub id: String,
+    /// Numeric connection id for log prefixes (log ID).
+    pub seq: u32,
+    pub created: Instant,
     pub inbound: String,
     pub network: String,
     pub host: String,
@@ -361,6 +364,12 @@ pub struct CacheFile {
     /// flush_interval timer armed by the first pending entry).
     flush_notify: tokio::sync::Notify,
     logger: Arc<Logger>,
+    /// Lifetime flock on the cache file (bbolt Open holds
+    /// LOCK_EX until Close; cache.go retries a 1s lock
+    /// timeout up to 10 times). Rewrites go through this
+    /// handle so the locked inode is never replaced.
+    /// On non-unix the handle is held without a lock.
+    lock_file: Mutex<Option<std::fs::File>>,
 }
 
 const BUCKET_SELECTED: &[u8] = b"selected";
@@ -387,6 +396,35 @@ const BUCKET_NAME_LIST: &[&[u8]] = &[
     BUCKET_DNS_CACHE,
 ];
 
+/// bbolt flock with timeout (unix flock(2) LOCK_EX|LOCK_NB
+/// polled until the deadline). Non-unix: no lock, always
+/// succeeds (stated deviation; bbolt uses LockFileEx there).
+#[cfg(unix)]
+fn try_flock(file: &std::fs::File, timeout: Duration) -> bool {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: fd is owned by `file` for the call.
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(unix))]
+fn try_flock(_file: &std::fs::File, _timeout: Duration) -> bool {
+    true
+}
+
 impl CacheFile {
     #[allow(clippy::too_many_arguments)]
     fn open(
@@ -400,12 +438,57 @@ impl CacheFile {
         flush_interval: Duration,
         logger: Arc<Logger>,
     ) -> Result<CacheFile, CoreError> {
-        // cache.go start(): open-or-create, corrupt database
-        // (ErrInvalid/ErrChecksum/ErrVersionMismatch or a
-        // failed tx.Check) is deleted and recreated empty.
+        // cache.go start(): open-or-create under the bbolt
+        // lifetime flock (databaseOptions Timeout 1s, outer
+        // loop 10 attempts: lock timeout retries immediately,
+        // other non-corruption errors sleep 100ms, a corrupt
+        // database is reset empty). The reset truncates in
+        // place instead of unlinking so the lock (and inode)
+        // survives, unlike upstream remove+reopen.
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| msg(format!("cache_file {path}: {e}")))?;
+            }
+        }
         let mut root = crate::bbolt::Bucket::default();
-        match std::fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => {
+        let mut lock_file: Option<std::fs::File> = None;
+        let mut dirty = false;
+        let mut last_error: Option<String> = None;
+        for attempt in 0..10 {
+            let mut file = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(e) => {
+                    last_error = Some(format!("cache_file {path}: {e}"));
+                    if attempt < 9 {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    continue;
+                }
+            };
+            if !try_flock(&file, Duration::from_secs(1)) {
+                last_error = Some(format!("cache_file {path}: timeout waiting for file lock"));
+                continue;
+            }
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut bytes = Vec::new();
+            let read_result = file
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| file.read_to_end(&mut bytes));
+            if let Err(e) = read_result {
+                last_error = Some(format!("cache_file {path}: {e}"));
+                if attempt < 9 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                continue;
+            }
+            if !bytes.is_empty() {
                 if bytes.first() == Some(&b'{') {
                     // Pre-bbolt JSON cache.db written by this
                     // kernel: migrate namespaces into the
@@ -413,38 +496,49 @@ impl CacheFile {
                     // selections/mode/fakeip on upgrade.
                     match migrate_legacy_json(&bytes) {
                         Some(migrated) => {
-                            logger.log(
+                            logger.log_tagged(
                                 LogLevel::Info,
-                                "cache_file: migrated legacy JSON cache to bbolt format",
+                                "cache-file",
+                                "migrated legacy JSON cache to bbolt format",
                             );
                             root = migrated;
+                            dirty = true;
                         }
                         None => {
-                            logger.log(
+                            logger.log_tagged(
                                 LogLevel::Error,
+                                "cache-file",
                                 "database corrupted: invalid legacy cache: resetting",
                             );
-                            let _ = std::fs::remove_file(&path);
+                            let _ = file.set_len(0);
+                            let _ = file.seek(SeekFrom::Start(0));
+                            let _ = file.flush();
+                            dirty = true;
                         }
                     }
                 } else {
                     match crate::bbolt::parse(&bytes) {
                         Ok(parsed) => root = parsed,
                         Err(error) => {
-                            logger.log(
+                            logger.log_tagged(
                                 LogLevel::Error,
+                                "cache-file",
                                 format!("database corrupted: {error}: resetting"),
                             );
-                            std::fs::remove_file(&path).map_err(|e| {
-                                msg(format!("cache_file {path}: reset database: {e}"))
-                            })?;
+                            let _ = file.set_len(0);
+                            let _ = file.seek(SeekFrom::Start(0));
+                            let _ = file.flush();
+                            dirty = true;
                         }
                     }
                 }
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(msg(format!("cache_file {path}: {e}"))),
+            lock_file = Some(file);
+            last_error = None;
+            break;
+        }
+        if let Some(error) = last_error {
+            return Err(msg(error));
         }
         // cache.go start() unknown-bucket cleanup. The
         // namespaced branch upstream deletes the namespace
@@ -466,7 +560,7 @@ impl CacheFile {
                 root.entries.remove(&name);
             }
         }
-        Ok(CacheFile {
+        let cache = CacheFile {
             path,
             cache_id,
             store_fakeip,
@@ -492,7 +586,19 @@ impl CacheFile {
             flush_lock: Mutex::new(()),
             flush_notify: tokio::sync::Notify::new(),
             logger,
-        })
+            lock_file: Mutex::new(lock_file),
+        };
+        if dirty {
+            // Persist the reset/migrated tree immediately
+            // (upstream reset recreates the database file).
+            let mut state = cache.state.lock().unwrap();
+            if let Err(e) = cache.save_locked(&mut state) {
+                cache
+                    .logger
+                    .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+            }
+        }
+        Ok(cache)
     }
 
     fn namespace_key(&self) -> Option<Vec<u8>> {
@@ -550,10 +656,28 @@ impl CacheFile {
         }
         state.txid += 1;
         let bytes = crate::bbolt::serialize(&state.root, state.txid);
-        let tmp = format!("{}.tmp", self.path);
-        std::fs::write(&tmp, bytes)
-            .and_then(|_| std::fs::rename(&tmp, &self.path))
-            .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))
+        // Write through the flock()ed handle: renaming a tmp
+        // file over the path would replace the locked inode
+        // and silently drop the lifetime lock. A crash
+        // mid-write leaves a corrupt file, which the next
+        // open resets (cache.go corrupted-database path).
+        let mut guard = self.lock_file.lock().unwrap();
+        match guard.as_mut() {
+            Some(file) => {
+                use std::io::{Seek, SeekFrom, Write};
+                file.seek(SeekFrom::Start(0))
+                    .and_then(|_| file.write_all(&bytes))
+                    .and_then(|_| file.set_len(bytes.len() as u64))
+                    .and_then(|_| file.sync_all())
+                    .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))
+            }
+            None => {
+                let tmp = format!("{}.tmp", self.path);
+                std::fs::write(&tmp, bytes)
+                    .and_then(|_| std::fs::rename(&tmp, &self.path))
+                    .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))
+            }
+        }
     }
 
     /// Mutate the bucket tree and persist (official batch()).
@@ -1131,7 +1255,8 @@ impl CacheFile {
         state.pending.rdrc.clear();
         self.delete_bucket(&mut state.root, BUCKET_RDRC);
         if let Err(e) = self.save_locked(&mut state) {
-            self.logger.log(LogLevel::Warn, format!("clear RDRC: {e}"));
+            self.logger
+                .log_tagged(LogLevel::Warn, "cache-file", format!("clear RDRC: {e}"));
         }
     }
 
@@ -1205,7 +1330,8 @@ impl CacheFile {
                 );
         }
         if let Err(e) = self.save_locked(&mut state) {
-            self.logger.log(LogLevel::Warn, format!("save cache: {e}"));
+            self.logger
+                .log_tagged(LogLevel::Warn, "cache-file", format!("save cache: {e}"));
             // Entries go back to pending (pending.go Flush).
             let was_empty = state.pending.count == 0;
             for (key, entry) in writing.dns_cache {
@@ -1690,6 +1816,10 @@ impl Engine {
         self.logger.log(level, message);
     }
 
+    pub(crate) fn log_tagged(&self, level: LogLevel, tag: &str, message: impl Into<String>) {
+        self.logger.log_tagged(level, tag, message);
+    }
+
     /// Current clash mode (experimental/clashmode Manager.Mode).
     pub fn clash_mode(&self) -> String {
         self.clash_mode.lock().unwrap().clone()
@@ -1718,7 +1848,7 @@ impl Engine {
             }
             *mode = canonical.clone();
         }
-        self.dns_state.clear_cache();
+        self.clear_dns_cache();
         if let Some(cache) = self.cache_file() {
             cache.store_mode(&canonical);
         }
@@ -1728,6 +1858,19 @@ impl Engine {
 
     pub(crate) fn cache_file(&self) -> Option<Arc<CacheFile>> {
         self.cache_file.lock().unwrap().clone()
+    }
+
+    /// dns/router.go ClearCache: in-memory cache + reverse
+    /// mapping, and the persistent dns_cache bucket through
+    /// the client (dns/client.go ClearCache ->
+    /// ClearDNSCache). Every caller (clash flush, mode
+    /// switch, resolved FlushCaches, UI) goes through here
+    /// so the persistent bucket is never left behind.
+    pub fn clear_dns_cache(&self) {
+        self.dns_state.clear_cache();
+        if let Some(cache) = self.cache_file() {
+            cache.clear_dns_cache();
+        }
     }
 
     pub fn traffic_totals(&self) -> (u64, u64) {
@@ -1865,6 +2008,9 @@ impl Engine {
         }
         // log factory Start: open file output, flush pending.
         self.logger.start().map_err(msg)?;
+        // DNS transport creation / rule build stage errors
+        // and warnings (fakeip default, speculative, ...).
+        self.validate_dns_startup()?;
         // Internal services Initialize stage: the netns manager
         // stat-checks default namespaces and creates unshare
         // namespaces before anything dials or listens
@@ -2170,10 +2316,8 @@ impl Engine {
         leaf: &str,
         matched_rule: Option<usize>,
     ) -> Arc<ConnectionInfo> {
-        let id = format!(
-            "{:016x}",
-            self.connection_seq.fetch_add(1, Ordering::Relaxed) + 1
-        );
+        let seq = self.connection_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = format!("{seq:016x}");
         let inbound_type = self
             .options
             .inbounds
@@ -2202,6 +2346,8 @@ impl Engine {
             .unwrap_or(0);
         Arc::new(ConnectionInfo {
             id,
+            seq: seq as u32,
+            created: Instant::now(),
             inbound: target.inbound.clone(),
             network: network.to_string(),
             host: target.host.clone(),
@@ -2342,6 +2488,15 @@ impl Engine {
         matched_rule: Option<usize>,
     ) -> BoxStream {
         let info = self.new_connection_info(target, &target.network, leaf, matched_rule);
+        // protocol inbound logger: tag inbound/<type>[<tag>],
+        // connection id prefix, "inbound connection to <dst>".
+        self.logger.log_with_id(
+            LogLevel::Info,
+            &format!("inbound/{}[{}]", info.inbound_type, info.inbound),
+            info.seq,
+            info.created,
+            format!("inbound connection to {}:{}", target.host, target.port),
+        );
         let (extra_up, extra_down) = self.register_connection(&info, target, leaf);
         let weak = Arc::downgrade(self);
         let info_on_drop = info.clone();
@@ -2411,6 +2566,16 @@ impl Engine {
         matched_rule: Option<usize>,
     ) -> adapter::PacketConn {
         let info = self.new_connection_info(target, "udp", leaf, matched_rule);
+        self.logger.log_with_id(
+            LogLevel::Info,
+            &format!("inbound/{}[{}]", info.inbound_type, info.inbound),
+            info.seq,
+            info.created,
+            format!(
+                "inbound packet connection to {}:{}",
+                target.host, target.port
+            ),
+        );
         let (extra_up, extra_down) = self.register_connection(&info, target, leaf);
         let weak = Arc::downgrade(self);
         let info_on_drop = info.clone();
@@ -3360,7 +3525,7 @@ impl Engine {
                     api,
                     200,
                     json!({
-                        "version": format!("sing-box-rust {}", env!("CARGO_PKG_VERSION")),
+                        "version": "sing-box 1.15.0-beta.1",
                         "premium": true,
                         "meta": true,
                     }),
@@ -3521,11 +3686,8 @@ impl Engine {
                     .await;
             }
             ("POST", "/cache/dns/flush") => {
-                // api_meta.go flushDNS + cache_file dns bucket.
-                self.dns_state.clear_cache();
-                if let Some(cache_file) = self.cache_file() {
-                    cache_file.clear_dns_cache();
-                }
+                // api_meta.go flushDNS (router ClearCache).
+                self.clear_dns_cache();
                 self.respond(&mut stream, api, 204, "text/plain", b"", "")
                     .await;
             }
@@ -3628,7 +3790,12 @@ impl Engine {
                 self.stream_logs(&mut stream, api, &request).await;
             }
             _ => {
-                if let Some(rest) = path.strip_prefix("/providers/rules/") {
+                if (path.starts_with("/rules/") && request.method != "PUT")
+                    || (path.starts_with("/group/") && request.method != "GET")
+                {
+                    self.respond(&mut stream, api, 405, "text/plain", b"", "")
+                        .await;
+                } else if let Some(rest) = path.strip_prefix("/providers/rules/") {
                     self.handle_rule_provider(&mut stream, api, &request, rest)
                         .await;
                 } else if let Some(rest) = path.strip_prefix("/providers/proxies/") {
@@ -3665,9 +3832,35 @@ impl Engine {
                         self.respond(&mut stream, api, 204, "text/plain", b"", "")
                             .await;
                     } else {
-                        self.respond_error(&mut stream, api, 404, "Resource not found")
+                        // chi: known path, unregistered method.
+                        self.respond(&mut stream, api, 405, "text/plain", b"", "")
                             .await;
                     }
+                } else if matches!(
+                    path,
+                    "/" | "/version"
+                        | "/configs"
+                        | "/proxies"
+                        | "/rules"
+                        | "/connections"
+                        | "/providers/rules"
+                        | "/providers/proxies"
+                        | "/dns/query"
+                        | "/cache/fakeip/flush"
+                        | "/cache/dns/flush"
+                        | "/upgrade/ui"
+                        | "/script"
+                        | "/profile/tracing"
+                        | "/restart"
+                        | "/group"
+                        | "/traffic"
+                        | "/logs"
+                        | "/memory"
+                ) {
+                    // chi MethodNotAllowed (e.g. PUT /configs
+                    // without a ConfigChecker, configs.go).
+                    self.respond(&mut stream, api, 405, "text/plain", b"", "")
+                        .await;
                 } else {
                     self.respond_error(&mut stream, api, 404, "Resource not found")
                         .await;
@@ -3944,6 +4137,10 @@ impl Engine {
                         }
                     }
                 }
+            }
+            (_, None) | (_, Some("delay")) => {
+                // chi: /proxies/{name}[/delay] known, method not.
+                self.respond(stream, api, 405, "text/plain", b"", "").await;
             }
             _ => {
                 self.respond_error(stream, api, 404, "Resource not found")
@@ -4859,8 +5056,7 @@ impl Engine {
                 Err(e) => self.respond_error(stream, api, 503, &e.to_string()).await,
             },
             _ => {
-                self.respond_error(stream, api, 404, "Resource not found")
-                    .await;
+                self.respond(stream, api, 405, "text/plain", b"", "").await;
             }
         }
     }
@@ -5065,6 +5261,9 @@ impl Engine {
             ("GET", Some("healthcheck")) => {
                 self.respond(stream, api, 204, "text/plain", b"", "").await;
             }
+            (_, None) | (_, Some("healthcheck")) => {
+                self.respond(stream, api, 405, "text/plain", b"", "").await;
+            }
             _ => {
                 self.respond_error(stream, api, 404, "Resource not found")
                     .await;
@@ -5141,30 +5340,32 @@ impl Engine {
             }
         }
         // Observable subscription is live-only upstream: entries
-        // from before this subscription are not replayed.
-        let mut sent = self.logger.entries_since(level, 0).len();
+        // from before this subscription are not replayed. Push
+        // channel (observable.go), capacity 128; lagging drops.
+        let mut subscription = self.logger.subscribe();
         loop {
-            let entries = self.logger.entries_since(level, 0);
-            if entries.len() < sent {
-                sent = 0;
-            }
-            for entry in &entries[sent..] {
-                let line =
-                    json!({"type": entry.level.name(), "payload": entry.message}).to_string();
-                let payload = if websocket {
-                    websocket_frame(line.as_bytes())
-                } else {
-                    format!("{line}\n").into_bytes()
-                };
-                if stream.write_all(&payload).await.is_err() {
-                    return;
+            match subscription.recv().await {
+                Ok(entry) => {
+                    if entry.level > level {
+                        continue;
+                    }
+                    let line =
+                        json!({"type": entry.level.name(), "payload": entry.payload()}).to_string();
+                    let payload = if websocket {
+                        websocket_frame(line.as_bytes())
+                    } else {
+                        format!("{line}\n").into_bytes()
+                    };
+                    if stream.write_all(&payload).await.is_err() {
+                        return;
+                    }
+                    if stream.flush().await.is_err() {
+                        return;
+                    }
                 }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
-            sent = entries.len();
-            if stream.flush().await.is_err() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
@@ -6917,5 +7118,31 @@ mod ntp_tests {
         // one immediate sync (tick 3), then tick 4 at 40s.
         assert_eq!(ntp_next_tick(1, Duration::from_secs(35), interval), 3);
         assert_eq!(ntp_next_tick(3, Duration::from_secs(35), interval), 4);
+    }
+    #[test]
+    fn cache_file_flock_is_exclusive() {
+        // bbolt lifetime flock: a second open of the same
+        // path blocks (here: short timeout via try_flock
+        // directly) until the holder drops.
+        let dir = std::env::temp_dir().join(format!("netlab-flock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        let first = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        assert!(super::try_flock(&first, Duration::from_millis(100)));
+        let second = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(!super::try_flock(&second, Duration::from_millis(100)));
+        drop(first);
+        assert!(super::try_flock(&second, Duration::from_millis(100)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

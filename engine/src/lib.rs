@@ -217,6 +217,9 @@ pub struct Engine {
     pub(crate) clash_mode: Mutex<String>,
     pub(crate) mode_list: Vec<String>,
     pub(crate) cache_file: Mutex<Option<Arc<services::CacheFile>>>,
+    /// resolved service per-link DNS state (SetLink* writes,
+    /// resolved DNS transport reads; service/resolved).
+    pub(crate) resolved_links: Arc<dns::ResolvedLinksState>,
     pub(crate) services_started: Mutex<bool>,
     pub(crate) clash_api_addr: Mutex<Option<SocketAddr>>,
     pub(crate) connections: Mutex<HashMap<String, Arc<services::ConnectionInfo>>>,
@@ -697,6 +700,7 @@ impl Engine {
             clash_mode: Mutex::new(clash_mode),
             mode_list,
             cache_file: Mutex::new(None),
+            resolved_links: Arc::new(dns::ResolvedLinksState::default()),
             services_started: Mutex::new(false),
             clash_api_addr: Mutex::new(None),
             connections: Mutex::new(HashMap::new()),

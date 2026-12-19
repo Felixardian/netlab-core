@@ -984,8 +984,14 @@ impl ServiceInner {
                 }
             }
         }
+        let wifi_changed = self.host_environment.wifi_ssid != env.wifi_ssid
+            || self.host_environment.wifi_bssid != env.wifi_bssid;
         self.host_environment = env.clone();
         engine.set_host_environment(env);
+        if wifi_changed {
+            // Network change: route ResetNetwork.
+            engine.reset_network();
+        }
     }
 }
 
@@ -2186,6 +2192,8 @@ pub unsafe extern "C" fn sbffi_update_default_interface(
     // route.auto_detect_interface egress binding uses the pushed
     // default interface when no protect callback is registered
     // (common::platform).
+    let previous = common::default_interface();
+    let interface_changed = previous.name != name || previous.index != interface_index;
     common::set_default_interface(common::DefaultInterface {
         name,
         index: interface_index,
@@ -2200,6 +2208,10 @@ pub unsafe extern "C" fn sbffi_update_default_interface(
             let env = inner.host_environment.clone();
             if let Some(engine) = &inner.engine {
                 engine.set_host_environment(env);
+                if interface_changed {
+                    // notifyInterfaceUpdate -> ResetNetwork.
+                    engine.reset_network();
+                }
             }
             Ok(None)
         },
