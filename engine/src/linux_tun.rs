@@ -167,9 +167,13 @@ fn render_auto_redirect_nft(options: &TunOptions, name: &str, port: u16) -> Stri
         .collect();
     let mut redirect = String::new();
     let mut mark = String::new();
+    // In an inet table the tproxy target must name the
+    // family address explicitly; a bare `tproxy to :port`
+    // counts packets but never assigns them to the
+    // transparent listener (tun-matrix case E).
     if v4_include.is_empty() && v6_include.is_empty() {
         redirect.push_str(&format!(
-            "    meta l4proto {{ tcp, udp }} counter tproxy to :{port} meta mark set {input_mark:#x}\n"
+            "    meta nfproto ipv4 meta l4proto {{ tcp, udp }} counter tproxy ip to 127.0.0.1:{port} meta mark set {input_mark:#x}\n    meta nfproto ipv6 meta l4proto {{ tcp, udp }} counter tproxy ip6 to [::1]:{port} meta mark set {input_mark:#x}\n"
         ));
         mark.push_str(&format!(
             "    meta l4proto {{ tcp, udp }} counter meta mark set {input_mark:#x}\n"
@@ -177,7 +181,7 @@ fn render_auto_redirect_nft(options: &TunOptions, name: &str, port: u16) -> Stri
     } else {
         if !v4_include.is_empty() {
             redirect.push_str(&format!(
-                "    ip daddr {{ {} }} meta l4proto {{ tcp, udp }} counter tproxy to :{port} meta mark set {input_mark:#x}\n",
+                "    ip daddr {{ {} }} meta l4proto {{ tcp, udp }} counter tproxy ip to 127.0.0.1:{port} meta mark set {input_mark:#x}\n",
                 v4_include.join(", ")
             ));
             mark.push_str(&format!(
@@ -187,7 +191,7 @@ fn render_auto_redirect_nft(options: &TunOptions, name: &str, port: u16) -> Stri
         }
         if !v6_include.is_empty() {
             redirect.push_str(&format!(
-                "    ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} counter tproxy to :{port} meta mark set {input_mark:#x}\n",
+                "    ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} counter tproxy ip6 to [::1]:{port} meta mark set {input_mark:#x}\n",
                 v6_include.join(", ")
             ));
             mark.push_str(&format!(
@@ -1532,7 +1536,7 @@ mod tests {
         assert!(nft.contains("ip daddr { 10.0.0.0/8 } return"), "{nft}");
         assert!(nft.contains("ip6 daddr { fd00::/8 } return"), "{nft}");
         assert!(
-            nft.contains("tproxy to :12345 meta mark set 0x2023"),
+            nft.contains("tproxy ip to 127.0.0.1:12345 meta mark set 0x2023"),
             "{nft}"
         );
         assert!(nft.contains("type route hook output"), "{nft}");
