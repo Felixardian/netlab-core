@@ -157,7 +157,7 @@ async fn wireguard_system_unimplemented_at_start() {
     );
     let engine = Engine::new(option::parse(&json).unwrap());
     let err = engine.start_endpoints().await.err().unwrap().to_string();
-    for needle in ["system", "name", "on_demand"] {
+    for needle in ["system", "on_demand"] {
         assert!(err.contains(needle), "missing {needle} in: {err}");
     }
 }

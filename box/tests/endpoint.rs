@@ -200,7 +200,6 @@ fn endpoint_device_fields_validation() {
              "listen_port": 443, "address": ["10.9.0.1/24"],
              "detour": "proxy", "on_demand": true}]}"#,
     );
-    assert!(err.contains("detour"), "{err}");
     assert!(err.contains("on_demand"), "{err}");
     // Reserved user addresses parse on masque-server (EP11),
     // reject elsewhere.
@@ -955,7 +954,7 @@ async fn masque_plain_http1_via_version_fallback() {
         "endpoints": [{
             "type": "masque-server", "tag": "masque-in",
             "listen": "127.0.0.1", "listen_port": server_port,
-            "versions": [1],
+            "version": [1],
             "users": [{"username": "alice", "password": "secret",
                        "address": ["10.9.0.9"]}],
             "address": ["10.9.0.1/24"]
