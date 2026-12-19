@@ -455,9 +455,38 @@ fn select_client_path(tls: &TlsOptions, vision_splice: bool) -> TlsClientPath {
     TlsClientPath::Rustls
 }
 
+/// Route-action TLS fragmentation (adapter.InboundContext
+/// TLSFragment/TLSRecordFragment/TLSFragmentFallbackDelay from
+/// route/route-options/bypass actions): OR-ed with the
+/// outbound TLS fragment fields for this connection.
+#[derive(Debug, Clone, Default)]
+pub struct RouteTlsFragment {
+    pub fragment: bool,
+    pub record_fragment: bool,
+    pub fallback_delay: Option<std::time::Duration>,
+}
+
+tokio::task_local! {
+    static ROUTE_TLS_FRAGMENT: RouteTlsFragment;
+}
+
+pub async fn with_route_tls_fragment<'a, T>(
+    fragment: RouteTlsFragment,
+    future: Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>,
+) -> T {
+    ROUTE_TLS_FRAGMENT.scope(fragment, future).await
+}
+
 fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
-    if tls.fragment || tls.record_fragment {
-        let delay = if tls.fragment_fallback_delay.is_empty() {
+    let route = ROUTE_TLS_FRAGMENT
+        .try_with(|fragment| fragment.clone())
+        .unwrap_or_default();
+    let split_packet = tls.fragment || route.fragment;
+    let split_record = tls.record_fragment || route.record_fragment;
+    if split_packet || split_record {
+        let delay = if let (true, Some(delay)) = (route.fragment, route.fallback_delay) {
+            delay
+        } else if tls.fragment_fallback_delay.is_empty() {
             std::time::Duration::from_millis(500) // C.TLSFragmentFallbackDelay
         } else {
             option::parse_duration(&tls.fragment_fallback_delay)
@@ -465,8 +494,8 @@ fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
         };
         Box::pin(FragmentStream {
             inner: stream,
-            split_packet: tls.fragment,
-            split_record: tls.record_fragment,
+            split_packet,
+            split_record,
             delay,
             done: false,
             pending: Vec::new(),

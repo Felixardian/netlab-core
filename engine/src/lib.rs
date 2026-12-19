@@ -55,6 +55,91 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Rule UUID (route/rule/rule_abstract.go: uuid.NewString at
+/// rule construction). Random v4 from /dev/urandom, with a
+/// time/pid/counter hash fallback where urandom is unavailable.
+fn new_rule_uuid() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| {
+            use std::io::Read;
+            file.read_exact(&mut bytes)
+        })
+        .is_ok();
+    if !filled {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ ((std::process::id() as u64) << 32)
+            ^ COUNTER.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
+        let mut state = seed | 1;
+        for byte in &mut bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = (state >> 32) as u8;
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// Process find level (common/process FindLevel): 0 none,
+/// 1 owner (process_name/package/user), 2 path
+/// (process_path/process_path_regex, or route.find_process).
+fn conditions_find_process_level(conditions: &option::Conditions) -> u8 {
+    if !conditions.process_path.is_empty() || !conditions.process_path_regex.is_empty() {
+        2
+    } else if !conditions.process_name.is_empty()
+        || !conditions.package_name.is_empty()
+        || !conditions.package_name_regex.is_empty()
+        || !conditions.user.is_empty()
+        || !conditions.user_id.is_empty()
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn rule_find_process_level(rule: &option::Rule) -> u8 {
+    match rule {
+        option::Rule::Default { conditions, .. } => conditions_find_process_level(conditions),
+        option::Rule::Logical { rules, .. } => {
+            rules.iter().map(rule_find_process_level).max().unwrap_or(0)
+        }
+    }
+}
+
+fn dns_rule_find_process_level(rule: &option::DnsRule) -> u8 {
+    match rule {
+        option::DnsRule::Default { conditions, .. } => conditions_find_process_level(conditions),
+        option::DnsRule::Logical { rules, .. } => rules
+            .iter()
+            .map(dns_rule_find_process_level)
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+fn headless_find_process_level(rule: &option::HeadlessRule) -> u8 {
+    match rule {
+        option::HeadlessRule::Default(conditions) => conditions_find_process_level(conditions),
+        option::HeadlessRule::Logical { rules, .. } => rules
+            .iter()
+            .map(headless_find_process_level)
+            .max()
+            .unwrap_or(0),
+    }
+}
+
 pub struct Engine {
     weak: Mutex<std::sync::Weak<Engine>>,
     pub(crate) options: Options,
@@ -101,6 +186,21 @@ pub struct Engine {
     /// the rule sets no_drop.
     pub(crate) reject_triggers:
         Mutex<HashMap<(&'static str, usize), std::collections::VecDeque<std::time::Instant>>>,
+    /// Route rule UUIDs + disabled state (route/rule/
+    /// rule_abstract.go abstractRule; clash API GET /rules and
+    /// PUT /rules/{uuid} toggle). One entry per top-level rule.
+    pub(crate) rule_uuids: Vec<String>,
+    pub(crate) rule_disabled: Vec<std::sync::atomic::AtomicBool>,
+    /// DNS rule UUIDs + disabled state, same abstractRule
+    /// mechanism (clash API lists DNS rules before route rules
+    /// and PUT /rules/{uuid} searches both).
+    pub(crate) dns_rule_uuids: Vec<String>,
+    pub(crate) dns_rule_disabled: Vec<std::sync::atomic::AtomicBool>,
+    /// Static find-process level from route.find_process and
+    /// route/DNS rule conditions (route/router.go NewRouter),
+    /// plus the loaded rule-sets' level (updateRuleSetFindProcessLevel).
+    pub(crate) static_find_process_level: u8,
+    pub(crate) rule_set_find_process_level: std::sync::atomic::AtomicU8,
     pub(crate) provider_load_error: Mutex<Option<String>>,
     pub(crate) udp_sessions: Arc<udp::UdpSessions>,
     pub(crate) wg_clients: tokio::sync::Mutex<HashMap<String, Arc<dyn adapter::Endpoint>>>,
@@ -128,7 +228,7 @@ pub struct Engine {
     pub(crate) clash_mode_hook: Mutex<Option<host::ClashModeHook>>,
     pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
     pub(crate) owner_finder: Mutex<Option<host::OwnerFinder>>,
-    pub(crate) owner_cache: Mutex<HashMap<host::OwnerCacheKey, Option<common::ConnectionOwner>>>,
+    pub(crate) owner_cache: Mutex<HashMap<host::OwnerCacheKey, host::OwnerCacheValue>>,
     /// libbox LocalDNSTransport host callback (Android local DNS
     /// must not loop into the TUN through the system resolver).
     pub(crate) local_dns_transport: Mutex<Option<common::LocalDnsTransport>>,
@@ -477,6 +577,38 @@ impl Engine {
         // route/DNS rule clash_mode conditions.
         let (clash_mode, mode_list) = Self::initial_clash_mode(&options);
         let processing = processing::Processing::new(&options);
+        let rule_uuids: Vec<String> = (0..options.route.rules.len())
+            .map(|_| new_rule_uuid())
+            .collect();
+        let rule_disabled: Vec<std::sync::atomic::AtomicBool> = (0..options.route.rules.len())
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect();
+        let dns_rule_uuids: Vec<String> = (0..options.dns.rules.len())
+            .map(|_| new_rule_uuid())
+            .collect();
+        let dns_rule_disabled: Vec<std::sync::atomic::AtomicBool> = (0..options.dns.rules.len())
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect();
+        // route/router.go NewRouter: find_process or a
+        // process-path condition => path level; an owner
+        // condition => owner level. (Android with a platform
+        // interface also defaults to owner upstream; here the
+        // host registers the owner finder only when it can
+        // answer, and gating below still requires a level, so
+        // Android package matching needs a package condition or
+        // find_process in config — stated deviation.)
+        let static_find_process_level = if options.route.find_process {
+            2
+        } else {
+            options
+                .route
+                .rules
+                .iter()
+                .map(rule_find_process_level)
+                .chain(options.dns.rules.iter().map(dns_rule_find_process_level))
+                .max()
+                .unwrap_or(0)
+        };
         // box.New: netns manager construction validates declared
         // namespaces and publishes the ResolvePath table.
         let netns_error = netns::construct_network_namespaces(&options);
@@ -520,6 +652,12 @@ impl Engine {
             rule_sets_started: Mutex::new(false),
             host_environment: Mutex::new(common::HostEnvironment::default()),
             reject_triggers: Mutex::new(HashMap::new()),
+            rule_uuids,
+            rule_disabled,
+            dns_rule_uuids,
+            dns_rule_disabled,
+            static_find_process_level,
+            rule_set_find_process_level: std::sync::atomic::AtomicU8::new(0),
             provider_load_error: Mutex::new(None),
             udp_sessions: Arc::new(udp::UdpSessions::new()),
             wg_clients: tokio::sync::Mutex::new(HashMap::new()),
@@ -690,6 +828,28 @@ impl Engine {
         *self.host_environment.lock().unwrap() = env;
     }
 
+    /// route/router.go findProcessLevel / NeedFindProcess.
+    pub(crate) fn find_process_level(&self) -> u8 {
+        self.static_find_process_level
+            .max(self.rule_set_find_process_level.load(Ordering::Relaxed))
+    }
+
+    /// route/router.go updateRuleSetFindProcessLevel: recompute
+    /// from loaded rule-set metadata after a set loads/updates.
+    pub(crate) fn update_rule_set_find_process_level(&self) {
+        let level = {
+            let state = self.rule_sets_state.lock().unwrap();
+            state
+                .values()
+                .flat_map(|set| set.rules.iter())
+                .map(headless_find_process_level)
+                .max()
+                .unwrap_or(0)
+        };
+        self.rule_set_find_process_level
+            .store(level, Ordering::Relaxed);
+    }
+
     pub(crate) fn with_host_environment(&self, target: &Target) -> Target {
         let mut target = target.clone();
         let env = self.host_environment.lock().unwrap().clone();
@@ -720,53 +880,90 @@ impl Engine {
         // PlatformInterface.FindConnectionOwner: fill process /
         // package / user when the inbound did not carry them
         // (route/rule/rule_item_process*.go, rule_item_package_name.go).
-        // Cached per flow tuple; the host callback may cross JNI.
-        if target.meta.process_path.is_none() && target.meta.package_name.is_none() {
+        // Only when a process condition (or find_process) needs
+        // it (route/router.go NeedFindProcess; previously the
+        // host callback ran unconditionally), only for local
+        // sources when interface addresses are known
+        // (process_cache.go isLocalSource), cached 200ms/256
+        // entries per flow tuple (processCache).
+        let find_level = self.find_process_level();
+        if find_level > 0
+            && target.meta.process_path.is_none()
+            && target.meta.package_name.is_none()
+        {
             if let (Some(src_ip), Some(src_port)) = (target.meta.source_ip, target.meta.source_port)
             {
-                let key = (
-                    src_ip.to_string(),
-                    src_port,
-                    target.host.clone(),
-                    target.port,
-                );
-                let cached = self.owner_cache.lock().unwrap().get(&key).cloned();
-                let owner = match cached {
-                    Some(owner) => owner,
-                    None => {
-                        let finder = self.owner_finder.lock().unwrap().clone();
-                        let owner = finder.and_then(|finder| {
-                            finder(
-                                if target.network == "udp" { 17 } else { 6 },
-                                &src_ip.to_string(),
-                                i32::from(src_port),
-                                &target.host,
-                                i32::from(target.port),
-                            )
-                        });
-                        let mut cache = self.owner_cache.lock().unwrap();
-                        if cache.len() >= 4096 {
-                            cache.clear();
+                let known_addrs: Vec<IpAddr> = target
+                    .meta
+                    .interface_addresses
+                    .iter()
+                    .copied()
+                    .chain(
+                        target
+                            .meta
+                            .host_interfaces
+                            .iter()
+                            .flat_map(|(_, _, addrs)| addrs.iter().copied()),
+                    )
+                    .collect();
+                let local_source =
+                    src_ip.is_loopback() || known_addrs.is_empty() || known_addrs.contains(&src_ip);
+                if local_source {
+                    let key = (
+                        target.network.clone(),
+                        src_ip.to_string(),
+                        src_port,
+                        target.host.clone(),
+                        target.port,
+                        find_level,
+                    );
+                    let cached = self
+                        .owner_cache
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .filter(|(at, _)| at.elapsed() <= std::time::Duration::from_millis(200))
+                        .map(|(_, owner)| owner.clone());
+                    let owner = match cached {
+                        Some(owner) => owner,
+                        None => {
+                            let finder = self.owner_finder.lock().unwrap().clone();
+                            let owner = finder.and_then(|finder| {
+                                finder(
+                                    if target.network == "udp" { 17 } else { 6 },
+                                    &src_ip.to_string(),
+                                    i32::from(src_port),
+                                    &target.host,
+                                    i32::from(target.port),
+                                )
+                            });
+                            let mut cache = self.owner_cache.lock().unwrap();
+                            cache.retain(|_, (at, _)| {
+                                at.elapsed() <= std::time::Duration::from_millis(200)
+                            });
+                            if cache.len() >= 256 {
+                                cache.clear();
+                            }
+                            cache.insert(key, (std::time::Instant::now(), owner.clone()));
+                            owner
                         }
-                        cache.insert(key, owner.clone());
-                        owner
-                    }
-                };
-                if let Some(owner) = owner {
-                    if target.meta.process_name.is_none() {
-                        target.meta.process_name = owner.process_name();
-                    }
-                    if !owner.process_path.is_empty() {
-                        target.meta.process_path = Some(owner.process_path.clone());
-                    }
-                    if target.meta.package_name.is_none() {
-                        target.meta.package_name = owner.package_names.first().cloned();
-                    }
-                    if target.meta.user.is_none() && !owner.user_name.is_empty() {
-                        target.meta.user = Some(owner.user_name.clone());
-                    }
-                    if target.meta.user_id.is_none() && owner.user_id >= 0 {
-                        target.meta.user_id = Some(owner.user_id);
+                    };
+                    if let Some(owner) = owner {
+                        if target.meta.process_name.is_none() {
+                            target.meta.process_name = owner.process_name();
+                        }
+                        if !owner.process_path.is_empty() {
+                            target.meta.process_path = Some(owner.process_path.clone());
+                        }
+                        if target.meta.package_name.is_none() {
+                            target.meta.package_name = owner.package_names.first().cloned();
+                        }
+                        if target.meta.user.is_none() && !owner.user_name.is_empty() {
+                            target.meta.user = Some(owner.user_name.clone());
+                        }
+                        if target.meta.user_id.is_none() && owner.user_id >= 0 {
+                            target.meta.user_id = Some(owner.user_id);
+                        }
                     }
                 }
             }
@@ -790,6 +987,7 @@ impl Engine {
                 }
             }
         }
+        self.update_rule_set_find_process_level();
     }
 
     /// common/interrupt.Group.Interrupt(flag): internal
@@ -936,7 +1134,49 @@ impl Engine {
                 proxy_protocol: 0,
             });
         }
+        // Implicit direct fallback (adapter/outbound/manager.go
+        // Initialize + box.go): created only when there are no
+        // outbounds at all; endpoints do not count.
+        if tag == "direct"
+            && self.options.outbounds.is_empty()
+            && !self.options.endpoints.iter().any(|e| e.tag == "direct")
+        {
+            return Some(OutboundKind::Direct {
+                detour: None,
+                domain_resolver: None,
+                proxy_protocol: 0,
+            });
+        }
         None
+    }
+
+    /// route/rule/rule_abstract.go Disabled().
+    pub(crate) fn rule_disabled(&self, index: usize) -> bool {
+        self.rule_disabled
+            .get(index)
+            .is_some_and(|disabled| disabled.load(Ordering::Relaxed))
+    }
+
+    /// abstractRule.ChangeStatus(): toggle by UUID, false when
+    /// the UUID is not a route rule (clash API 404).
+    pub(crate) fn toggle_rule_status(&self, uuid: &str) -> bool {
+        // findRuleByUUID searches route rules, then DNS rules.
+        if let Some(index) = self.rule_uuids.iter().position(|known| known == uuid) {
+            self.rule_disabled[index].fetch_xor(true, Ordering::Relaxed);
+            return true;
+        }
+        if let Some(index) = self.dns_rule_uuids.iter().position(|known| known == uuid) {
+            self.dns_rule_disabled[index].fetch_xor(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// DNS rule Disabled() (dns/router.go walkDNSRules skips).
+    pub(crate) fn dns_rule_disabled(&self, index: usize) -> bool {
+        self.dns_rule_disabled
+            .get(index)
+            .is_some_and(|disabled| disabled.load(Ordering::Relaxed))
     }
 
     /// AbstractDialerOptions for a leaf tag, with route
@@ -968,6 +1208,15 @@ impl Engine {
         }
         if dialer.fallback_delay.is_none() {
             dialer.fallback_delay = route.default_fallback_delay;
+        }
+        // Route-action network_strategy/fallback_delay
+        // (metadata) wins over outbound and route defaults.
+        let route_override = common::current_route_dialer_override();
+        if route_override.network_strategy.is_some() {
+            dialer.network_strategy = route_override.network_strategy;
+        }
+        if route_override.fallback_delay.is_some() {
+            dialer.fallback_delay = route_override.fallback_delay;
         }
         dialer
     }
@@ -1084,7 +1333,22 @@ impl Engine {
             .ok_or_else(|| msg("route: no terminal decision"))?
         {
             RouteDecision::Outbound(leaf) => {
-                let stream = self.dial_leaf(&leaf, target, 0).await.map_err(|error| {
+                let stream = common::with_route_dialer_override(
+                    common::RouteDialerOverride {
+                        network_strategy: target.meta.route_network_strategy.clone(),
+                        fallback_delay: target.meta.route_fallback_delay,
+                    },
+                    transport::tls::with_route_tls_fragment(
+                        transport::tls::RouteTlsFragment {
+                            fragment: target.meta.tls_fragment,
+                            record_fragment: target.meta.tls_record_fragment,
+                            fallback_delay: target.meta.tls_fragment_fallback_delay,
+                        },
+                        Box::pin(self.dial_leaf(&leaf, target, 0)),
+                    ),
+                )
+                .await
+                .map_err(|error| {
                     self.log(
                         common::LogLevel::Warn,
                         format!(
@@ -2739,19 +3003,24 @@ impl Engine {
         {
             RouteDecision::Outbound(leaf) => {
                 let dst = UdpAddr::new(udp_target.host.clone(), udp_target.port);
-                let conn = self
-                    .listen_packet_leaf(&leaf, &dst, &udp_target.inbound, 0)
-                    .await
-                    .map_err(|error| {
-                        self.log(
-                            common::LogLevel::Warn,
-                            format!(
-                                "udp listen {}:{} via {leaf} failed: {error}",
-                                udp_target.host, udp_target.port
-                            ),
-                        );
-                        error
-                    })?;
+                let conn = common::with_route_dialer_override(
+                    common::RouteDialerOverride {
+                        network_strategy: udp_target.meta.route_network_strategy.clone(),
+                        fallback_delay: udp_target.meta.route_fallback_delay,
+                    },
+                    self.listen_packet_leaf(&leaf, &dst, &udp_target.inbound, 0),
+                )
+                .await
+                .map_err(|error| {
+                    self.log(
+                        common::LogLevel::Warn,
+                        format!(
+                            "udp listen {}:{} via {leaf} failed: {error}",
+                            udp_target.host, udp_target.port
+                        ),
+                    );
+                    error
+                })?;
                 Ok(self.track_packet_connection(conn, &udp_target, &leaf))
             }
             RouteDecision::Reject { .. } => {
@@ -2798,11 +3067,46 @@ impl Engine {
                 processing::UdpHandle::Pass(returned) => reply = returned,
             }
         }
-        // route/splice.go packetTimeout: protocol timeout caps the
-        // inbound session timeout.
-        let timeout = match udp::protocol_timeout(dst.port) {
-            Some(protocol) => timeout.min(protocol),
-            None => timeout,
+        // route/splice.go packetTimeout: a route-action
+        // udp_timeout wins outright; else the protocol timeout
+        // caps the inbound session timeout.
+        let route_target = Target {
+            host: dst.host.clone(),
+            port: dst.port,
+            network: "udp".into(),
+            inbound: inbound.to_string(),
+            meta: common::TargetMeta {
+                source_ip: Some(src.0),
+                source_port: Some(src.1),
+                protocol: (dst.port == 53).then(|| "dns".to_string()),
+                ..Default::default()
+            },
+        };
+        // Only walk when some rule can set udp_timeout: a full
+        // walk per packet would also double-count reject flood
+        // triggers (listen_packet walks again for the session).
+        let any_udp_timeout = self
+            .options
+            .route
+            .rules
+            .iter()
+            .any(|rule| match rule.action() {
+                option::RuleAction::Route { options, .. }
+                | option::RuleAction::RouteOptions { options }
+                | option::RuleAction::Bypass { options, .. } => options.udp_timeout.is_some(),
+                _ => false,
+            });
+        let route_udp_timeout = any_udp_timeout
+            .then(|| self.route_plan(&route_target, 0, false).ok())
+            .flatten()
+            .and_then(|plan| plan.options.udp_timeout)
+            .filter(|timeout| !timeout.is_zero());
+        let timeout = match route_udp_timeout {
+            Some(route_timeout) => route_timeout,
+            None => match udp::protocol_timeout(dst.port) {
+                Some(protocol) => timeout.min(protocol),
+                None => timeout,
+            },
         };
         let engine = self.clone();
         let inbound_owned = inbound.to_string();

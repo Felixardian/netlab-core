@@ -2518,6 +2518,10 @@ impl Engine {
                 let tag = self.default_dns_server(ctx.skip_fakeip);
                 return self.launch_exchange(query, tag, pending).await;
             }
+            if self.dns_rule_disabled(idx) {
+                idx += 1;
+                continue;
+            }
             let rule = &rules[idx];
             if rule.has_response_bindings() {
                 poll_exchanges_once(state.entries.iter_mut().map(|entry| &mut entry.exchange))

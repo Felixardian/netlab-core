@@ -1986,6 +1986,18 @@ impl Engine {
                 let value = self.rules_json();
                 self.respond_json(&mut stream, api, 200, value).await;
             }
+            ("PUT", path) if path.starts_with("/rules/") => {
+                // experimental/clashapi/rules.go changeRuleStatus:
+                // toggle disabled by UUID, 404 when unknown.
+                let uuid = path.trim_start_matches("/rules/").trim_end_matches('/');
+                if self.toggle_rule_status(uuid) {
+                    self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                        .await;
+                } else {
+                    self.respond_error(&mut stream, api, 404, "Resource not found")
+                        .await;
+                }
+            }
             ("GET", "/connections") => {
                 if self.websocket_upgrade(&mut stream, api, &request).await {
                     loop {
@@ -2215,13 +2227,7 @@ impl Engine {
         dynamic.sort();
         tags.extend(dynamic);
         tags.extend(self.options.endpoints.iter().map(|e| e.tag.clone()));
-        let default_tag = self
-            .options
-            .route
-            .final_outbound
-            .clone()
-            .or_else(|| self.options.outbounds.first().map(|o| o.tag.clone()))
-            .unwrap_or_default();
+        let default_tag = self.default_outbound_tag();
         let mut global_all: Vec<String> = tags
             .iter()
             .filter(|tag| {
@@ -2482,62 +2488,118 @@ impl Engine {
                 ("Match", summarize_conditions(c))
             }
         }
+        // experimental/clashapi/rules.go getRules: DNS rules
+        // first, then route rules.
         let mut rules: Vec<Value> = self
             .options
-            .route
+            .dns
             .rules
             .iter()
-            .map(|rule| {
+            .enumerate()
+            .map(|(index, rule)| {
                 let (type_name, payload) = match rule {
-                    option::Rule::Default { conditions, .. } => clash_type(conditions),
-                    option::Rule::Logical { mode, rules, .. } => {
-                        let inner = rules
-                            .iter()
-                            .map(|r| match r {
-                                option::Rule::Default { conditions, .. } => {
-                                    let (t, p) = clash_type(conditions);
-                                    format!("{t},{p}")
-                                }
-                                option::Rule::Logical { .. } => "logical".to_string(),
-                            })
-                            .collect::<Vec<_>>()
-                            .join("),(");
-                        (
-                            if mode.eq_ignore_ascii_case("or") {
-                                "OR"
-                            } else {
-                                "AND"
-                            },
-                            format!("(({inner}))"),
-                        )
-                    }
+                    option::DnsRule::Default { conditions, .. } => clash_type(conditions),
+                    option::DnsRule::Logical { mode, .. } => (
+                        if mode.eq_ignore_ascii_case("or") {
+                            "OR"
+                        } else {
+                            "AND"
+                        },
+                        String::new(),
+                    ),
                 };
                 let proxy = match rule.action() {
-                    option::RuleAction::Route { outbound, .. } => outbound.clone(),
-                    option::RuleAction::RouteOptions { .. } => "route-options".into(),
-                    option::RuleAction::Sniff { .. } => "sniff".into(),
-                    option::RuleAction::Reject { .. } => "reject".into(),
-                    option::RuleAction::HijackDns => "hijack-dns".into(),
-                    option::RuleAction::Resolve { .. } => "resolve".into(),
+                    option::DnsAction::Route { server, .. } => {
+                        server.clone().unwrap_or_else(|| "route".into())
+                    }
+                    option::DnsAction::Evaluate { server, .. } => {
+                        server.clone().unwrap_or_else(|| "evaluate".into())
+                    }
+                    option::DnsAction::Respond => "respond".into(),
+                    option::DnsAction::RouteOptions { .. } => "route-options".into(),
+                    option::DnsAction::Reject { .. } => "reject".into(),
+                    option::DnsAction::Predefined { .. } => "predefined".into(),
                 };
+                let disabled = self.dns_rule_disabled(index);
                 json!({
                     "type": type_name,
                     "payload": payload,
                     "proxy": proxy,
                     "size": -1,
-                    "extra": {"disabled": false, "hitCount": 0, "hitAt": ""},
+                    "disabled": disabled,
+                    "uuid": self.dns_rule_uuids.get(index).cloned().unwrap_or_default(),
+                    "extra": {"disabled": disabled, "hitCount": 0, "hitAt": ""},
                 })
             })
             .collect();
-        if let Some(final_outbound) = &self.options.route.final_outbound {
-            rules.push(json!({
-                "type": "Match",
-                "payload": "",
-                "proxy": final_outbound,
-                "size": -1,
-                "extra": {"disabled": false, "hitCount": 0, "hitAt": ""},
-            }));
-        }
+        rules.extend(
+            self.options
+                .route
+                .rules
+                .iter()
+                .enumerate()
+                .map(|(index, rule)| {
+                    let (type_name, payload) = match rule {
+                        option::Rule::Default { conditions, .. } => clash_type(conditions),
+                        option::Rule::Logical { mode, rules, .. } => {
+                            let inner = rules
+                                .iter()
+                                .map(|r| match r {
+                                    option::Rule::Default { conditions, .. } => {
+                                        let (t, p) = clash_type(conditions);
+                                        format!("{t},{p}")
+                                    }
+                                    option::Rule::Logical { .. } => "logical".to_string(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join("),(");
+                            (
+                                if mode.eq_ignore_ascii_case("or") {
+                                    "OR"
+                                } else {
+                                    "AND"
+                                },
+                                format!("(({inner}))"),
+                            )
+                        }
+                    };
+                    let proxy = match rule.action() {
+                        option::RuleAction::Route { outbound, .. } => outbound.clone(),
+                        option::RuleAction::Bypass { outbound, .. } => {
+                            outbound.clone().unwrap_or_else(|| "bypass".into())
+                        }
+                        option::RuleAction::RouteOptions { .. } => "route-options".into(),
+                        option::RuleAction::Sniff { .. } => "sniff".into(),
+                        option::RuleAction::SniffOverrideDestination => {
+                            "sniff-override-destination".into()
+                        }
+                        option::RuleAction::Reject { .. } => "reject".into(),
+                        option::RuleAction::HijackDns => "hijack-dns".into(),
+                        option::RuleAction::Resolve { .. } => "resolve".into(),
+                    };
+                    // experimental/clashapi/rules.go Rule{Disabled,UUID}
+                    // plus the panel "extra" shape.
+                    let disabled = self.rule_disabled(index);
+                    json!({
+                        "type": type_name,
+                        "payload": payload,
+                        "proxy": proxy,
+                        "size": -1,
+                        "disabled": disabled,
+                        "uuid": self.rule_uuids.get(index).cloned().unwrap_or_default(),
+                        "extra": {"disabled": disabled, "hitCount": 0, "hitAt": ""},
+                    })
+                }),
+        );
+        // Default outbound is always present upstream
+        // (adapter/outbound/manager.go Initialize).
+        rules.push(json!({
+            "type": "Match",
+            "payload": "",
+            "proxy": self.default_outbound_tag(),
+            "size": -1,
+            "extra": {"disabled": false, "hitCount": 0, "hitAt": ""},
+        }));
         json!({"rules": rules})
     }
 

@@ -111,6 +111,7 @@ impl Engine {
             join.await
                 .map_err(|e| msg(format!("initial rule-set task: {e}")))??;
         }
+        self.update_rule_set_find_process_level();
         Ok(())
     }
 
@@ -154,6 +155,7 @@ impl Engine {
                 ..Default::default()
             },
         );
+        self.update_rule_set_find_process_level();
         Ok(())
     }
 
@@ -402,6 +404,7 @@ impl Engine {
                 last_updated: Some(std::time::SystemTime::now()),
             },
         );
+        self.update_rule_set_find_process_level();
         Ok(())
     }
 

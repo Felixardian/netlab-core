@@ -81,9 +81,15 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         let provider_node = tag
             .split_once('/')
             .is_some_and(|(provider, node)| provider_tags.contains(provider) && !node.is_empty());
+        // adapter/outbound/manager.go Initialize: with no
+        // outbounds at all an implicit direct outbound (tag
+        // "direct") is created, so references to it resolve.
+        // route.final is stricter (see below): a named final
+        // must exist before that fallback is considered.
         if !outbound_tags.contains(tag)
             && !provider_node
             && !(tag == "Compatible" && !provider_tags.is_empty())
+            && !(tag == "direct" && options.outbounds.is_empty())
         {
             problems.push(format!("{what} references unknown outbound: {tag}"));
         }
@@ -235,7 +241,20 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         }
     }
     if let Some(final_tag) = &options.route.final_outbound {
-        check_ref(final_tag, "route final", problems);
+        // adapter/outbound/manager.go Initialize: a named final
+        // (defaultTag) must be an outbound or endpoint (or the
+        // provider Compatible fallback); the implicit direct
+        // fallback only applies when final is unset and there
+        // are no outbounds.
+        let provider_node = final_tag
+            .split_once('/')
+            .is_some_and(|(provider, node)| provider_tags.contains(provider) && !node.is_empty());
+        if !outbound_tags.contains(final_tag)
+            && !provider_node
+            && !(final_tag == "Compatible" && !provider_tags.is_empty())
+        {
+            problems.push(format!("default outbound not found: {final_tag}"));
+        }
     }
     let mut rule_set_tags = HashSet::new();
     for set in &options.route.rule_sets {
@@ -282,16 +301,32 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         match rule {
             Rule::Default { conditions, action } => {
                 check_conditions(conditions, inbound_tags, rule_set_tags, problems);
-                if let RuleAction::Route { outbound, .. } = action {
-                    check_ref(outbound, "rule outbound", problems);
+                match action {
+                    RuleAction::Route { outbound, .. } => {
+                        check_ref(outbound, "rule outbound", problems)
+                    }
+                    // route/router.go validateRuleActions: bypass
+                    // outbound is optional, checked when set.
+                    RuleAction::Bypass {
+                        outbound: Some(outbound),
+                        ..
+                    } => check_ref(outbound, "rule outbound", problems),
+                    _ => {}
                 }
             }
             Rule::Logical { rules, action, .. } => {
                 for sub in rules {
                     check_route_rule(sub, inbound_tags, rule_set_tags, check_ref, problems);
                 }
-                if let RuleAction::Route { outbound, .. } = action {
-                    check_ref(outbound, "rule outbound", problems);
+                match action {
+                    RuleAction::Route { outbound, .. } => {
+                        check_ref(outbound, "rule outbound", problems)
+                    }
+                    RuleAction::Bypass {
+                        outbound: Some(outbound),
+                        ..
+                    } => check_ref(outbound, "rule outbound", problems),
+                    _ => {}
                 }
             }
         }

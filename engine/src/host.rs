@@ -23,9 +23,14 @@ pub type ClashModeHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// Host callback fired after a selector selection changes
 /// (libbox `WriteGroups` push, narrowed to the changed group).
 pub type SelectHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
-/// Owner lookup cache key: (source ip, source port, destination
-/// host, destination port).
-pub type OwnerCacheKey = (String, u16, String, u16);
+/// Owner lookup cache key (route/process_cache.go
+/// processCacheKey): (network, source ip, source port,
+/// destination host, destination port, find level 0=owner/1=path).
+pub type OwnerCacheKey = (String, String, u16, String, u16, u8);
+/// Cached owner with insertion time; entries expire after
+/// 200ms and the cache holds at most 256 entries
+/// (route/router.go processCache freelru lifetime/capacity).
+pub type OwnerCacheValue = (std::time::Instant, Option<common::ConnectionOwner>);
 
 /// Per-connection owner lookup (libbox `FindConnectionOwner`):
 /// (ip_protocol 6/17, source ip, source port, destination host,

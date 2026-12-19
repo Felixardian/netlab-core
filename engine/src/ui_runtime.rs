@@ -793,13 +793,16 @@ impl Engine {
         let mut selected_outbound = String::new();
         let mut current = target.clone();
         for (index, rule) in self.options.route.rules.iter().enumerate() {
+            if self.rule_disabled(index) {
+                continue;
+            }
             if !self.rule_matches(rule, &current) {
                 continue;
             }
             let (kind, text, outbound, is_final) = match rule.action() {
                 RuleAction::Route { outbound, .. } => {
                     // pass continues matching in the live router.
-                    if matches!(self.kind_clone(outbound), Some(option::OutboundKind::Pass)) {
+                    if self.is_pass_outbound(outbound) {
                         continue;
                     }
                     (
@@ -809,20 +812,48 @@ impl Engine {
                         true,
                     )
                 }
-                RuleAction::RouteOptions {
-                    override_address,
-                    override_port,
-                } => {
-                    if let Some(address) = override_address {
+                RuleAction::RouteOptions { options } => {
+                    if let Some(address) = &options.override_address {
                         current.host = address.clone();
                         current.meta.response_ips.clear();
                     }
-                    if *override_port != 0 {
-                        current.port = *override_port;
+                    if options.override_port != 0 {
+                        current.port = options.override_port;
                     }
                     (
                         "route-options",
                         "route-options".to_string(),
+                        String::new(),
+                        false,
+                    )
+                }
+                RuleAction::Bypass { outbound, options } => match outbound {
+                    None => ("bypass", "bypass".to_string(), String::new(), false),
+                    Some(outbound) => {
+                        if let Some(address) = &options.override_address {
+                            current.host = address.clone();
+                            current.meta.response_ips.clear();
+                        }
+                        if options.override_port != 0 {
+                            current.port = options.override_port;
+                        }
+                        (
+                            "bypass",
+                            format!("bypass({outbound})"),
+                            outbound.clone(),
+                            true,
+                        )
+                    }
+                },
+                RuleAction::SniffOverrideDestination => {
+                    if current.host.parse::<std::net::IpAddr>().is_ok() {
+                        if let Some(domain) = current.meta.sniffed_domain.clone() {
+                            current.host = domain;
+                        }
+                    }
+                    (
+                        "sniff-override-destination",
+                        "sniff-override-destination".to_string(),
                         String::new(),
                         false,
                     )
@@ -858,14 +889,7 @@ impl Engine {
         }
         if matched_index < 0 {
             action_type = "default".into();
-            let default_tag = self
-                .options
-                .route
-                .final_outbound
-                .clone()
-                .or_else(|| self.options.outbounds.first().map(|o| o.tag.clone()))
-                .or_else(|| self.options.endpoints.first().map(|e| e.tag.clone()))
-                .unwrap_or_default();
+            let default_tag = self.default_outbound_tag();
             if default_tag.is_empty() {
                 action_text = "default".into();
             } else {

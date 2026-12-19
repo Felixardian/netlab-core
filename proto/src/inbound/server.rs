@@ -793,6 +793,8 @@ where
     let mut reply_err = Some(reply_err);
     let plan = loop {
         let plan = engine.route_plan(&target, from, true)?;
+        // Destination override persists into later rules.
+        plan.apply_override(&mut target);
         if let Some(req) = &plan.resolve {
             let ips = tokio::time::timeout(
                 req.timeout,

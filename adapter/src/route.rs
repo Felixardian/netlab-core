@@ -65,6 +65,16 @@ pub struct RoutePlan {
     pub override_port: u16,
     pub sniff: Option<SniffRequest>,
     pub resolve: Option<ResolveRequest>,
+    /// Merged RawRouteOptionsActionOptions from every matched
+    /// route/route-options/bypass action (route/route.go
+    /// matchRule metadata assignments).
+    pub options: option::RouteOptionsFields,
+    /// A bypass action without outbound matched: normal matching
+    /// continued to a terminal decision (official matchRule);
+    /// TUN pre-match would return PreMatchBypass instead, which
+    /// the smoltcp stack cannot honor (no raw egress), so this is
+    /// informational for callers/logging.
+    pub bypass: bool,
 }
 
 impl RoutePlan {
@@ -75,6 +85,8 @@ impl RoutePlan {
             override_port: 0,
             sniff: None,
             resolve: None,
+            options: Default::default(),
+            bypass: false,
         }
     }
     /// Apply collected override to a target (route-options /
@@ -86,6 +98,26 @@ impl RoutePlan {
         if self.override_port != 0 {
             target.port = self.override_port;
         }
+        // Route-options metadata for dialer/UDP/TLS layers.
+        let options = &self.options;
+        if options.network_strategy.is_some() {
+            target.meta.route_network_strategy = options.network_strategy.clone();
+        }
+        if options.fallback_delay.is_some() {
+            target.meta.route_fallback_delay = options.fallback_delay;
+        }
+        target.meta.udp_disable_domain_unmapping |= options.udp_disable_domain_unmapping;
+        target.meta.udp_connect |= options.udp_connect;
+        if options.udp_timeout.is_some() {
+            target.meta.udp_timeout = options.udp_timeout;
+        }
+        if options.tls_fragment {
+            target.meta.tls_fragment = true;
+            if options.tls_fragment_fallback_delay.is_some() {
+                target.meta.tls_fragment_fallback_delay = options.tls_fragment_fallback_delay;
+            }
+        }
+        target.meta.tls_record_fragment |= options.tls_record_fragment;
     }
 }
 

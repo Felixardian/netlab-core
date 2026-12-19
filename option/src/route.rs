@@ -7,16 +7,18 @@
 //! default_interface/default_mark/default_domain_resolver/
 //! default_http_client/find_neighbor/dhcp_lease_files are
 //! implemented (egress control in common::platform, neighbor
-//! lookup in engine). Deviations (explicit, setting them errors
-//! listing all): geoip/geosite legacy downloads,
-//! override_android_vpn (host VpnService builder concern),
-//! default_network_strategy/default_network_type/
-//! default_fallback_network_type/default_fallback_delay
-//! (interface-type selection needs a host interface inventory
-//! by type, which the platform callbacks do not provide), and
-//! default_domain_match_strategy beyond as_is (sniff-host domain
-//! matching). find_process: process/package/user conditions are
-//! filled by the host find_connection_owner callback.
+//! lookup in engine). Route actions route/route-options/bypass/
+//! reject/hijack-dns/sniff/sniff-override-destination/resolve are
+//! all parsed (option/rule_action.go); the RawRouteOptions fields
+//! network_strategy/fallback_delay/udp_*/tls_fragment/
+//! tls_record_fragment are carried to the dialer/UDP/TLS layers.
+//! Deviations (explicit errors): tls_spoof (raw-packet ClientHello
+//! injection, common/tlsspoof, is not ported) and platform-gated
+//! fields on unsupported platforms (route/network.go
+//! NewNetworkManager checks). find_process: process/package/user
+//! conditions are filled by the host find_connection_owner
+//! callback only when a process condition (or find_process)
+//! requires it (route/router.go findProcessLevel).
 
 use crate::*;
 use serde_json::Value;
@@ -110,19 +112,86 @@ impl Rule {
     }
 }
 
+/// RawRouteOptionsActionOptions (option/rule_action.go), shared
+/// by the route, route-options and bypass actions. Zero values =
+/// unset, exactly as upstream: a later action only overwrites a
+/// field it actually sets (route/route.go matchRule).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RouteOptionsFields {
+    pub override_address: Option<String>,
+    pub override_port: u16,
+    pub network_strategy: Option<String>,
+    pub fallback_delay: Option<std::time::Duration>,
+    pub udp_disable_domain_unmapping: bool,
+    pub udp_connect: bool,
+    pub udp_timeout: Option<std::time::Duration>,
+    pub tls_fragment: bool,
+    pub tls_fragment_fallback_delay: Option<std::time::Duration>,
+    pub tls_record_fragment: bool,
+    pub tls_spoof: Option<String>,
+    pub tls_spoof_method: Option<String>,
+}
+
+impl RouteOptionsFields {
+    pub fn is_empty(&self) -> bool {
+        *self == RouteOptionsFields::default()
+    }
+
+    /// Merge a later action's fields over earlier ones
+    /// (route/route.go matchRule applyRouteOptionsOverride plus
+    /// the metadata assignments): only set fields overwrite.
+    pub fn merge(&mut self, other: &RouteOptionsFields) {
+        if other.override_address.is_some() {
+            self.override_address = other.override_address.clone();
+        }
+        if other.override_port != 0 {
+            self.override_port = other.override_port;
+        }
+        if other.network_strategy.is_some() {
+            self.network_strategy = other.network_strategy.clone();
+        }
+        if other.fallback_delay.is_some() {
+            self.fallback_delay = other.fallback_delay;
+        }
+        self.udp_disable_domain_unmapping |= other.udp_disable_domain_unmapping;
+        self.udp_connect |= other.udp_connect;
+        if other.udp_timeout.is_some() {
+            self.udp_timeout = other.udp_timeout;
+        }
+        if other.tls_fragment {
+            self.tls_fragment = true;
+            if other.tls_fragment_fallback_delay.is_some() {
+                self.tls_fragment_fallback_delay = other.tls_fragment_fallback_delay;
+            }
+        }
+        self.tls_record_fragment |= other.tls_record_fragment;
+        if other.tls_spoof.is_some() {
+            self.tls_spoof = other.tls_spoof.clone();
+            self.tls_spoof_method = other.tls_spoof_method.clone();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuleAction {
     Route {
         outbound: String,
-        override_address: Option<String>,
-        override_port: u16,
+        options: RouteOptionsFields,
     },
-    /// Non-terminal: set destination override, keep matching
-    /// (option/rule_action.go RouteOptionsActionOptions subset;
-    /// network_strategy/tls_fragment/spoof/udp_* error at parse).
+    /// Non-terminal: set route options, keep matching
+    /// (option/rule_action.go RouteOptionsActionOptions).
     RouteOptions {
-        override_address: Option<String>,
-        override_port: u16,
+        options: RouteOptionsFields,
+    },
+    /// Bypass (option/rule_action.go BypassOptions =
+    /// RouteActionOptions): with an outbound it is terminal and
+    /// routes there (in TUN pre-match the flow bypasses the stack
+    /// toward that outbound/endpoint); without one, normal
+    /// matching continues (route/route.go matchRule) and only
+    /// TUN pre-match returns PreMatchBypass.
+    Bypass {
+        outbound: Option<String>,
+        options: RouteOptionsFields,
     },
     /// Non-terminal: sniff protocol/domain, keep matching
     /// (option/rule_action.go RouteActionSniff; common/sniff).
@@ -130,6 +199,10 @@ pub enum RuleAction {
         sniffers: Vec<String>,
         timeout: Option<String>,
     },
+    /// Non-terminal: replace an IP destination with the sniffed
+    /// domain, keep matching (route/route.go
+    /// actionSniffOverrideDestination).
+    SniffOverrideDestination,
     Reject {
         method: RejectMethod,
         no_drop: bool,
@@ -265,10 +338,57 @@ fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
             None => None,
         };
     match get_str(obj, "default_domain_match_strategy").as_deref() {
-        None | Some("" | "as_is") => {}
-        Some("prefer_fqdn" | "prefer_sniffhost" | "fqdn_only" | "sniffhost_only") => {}
+        None | Some("" | "as_is" | "prefer_fqdn" | "prefer_sniffhost") => {}
+        // route/router.go Initialize.
+        Some("fqdn_only" | "sniffhost_only") => {
+            return Err(invalid(
+                "default_domain_match_strategy cannot be fqdn_only or sniffhost_only",
+            ));
+        }
         Some(other) => {
             return Err(invalid(format!("unknown domain match strategy: {other}")));
+        }
+    }
+    // route/network.go NewNetworkManager platform gates and
+    // default_network_strategy conflicts. Go C.IsLinux covers
+    // Android; C.IsDarwin covers macOS/iOS.
+    let is_linux = cfg!(any(target_os = "linux", target_os = "android"));
+    let is_darwin = cfg!(any(target_os = "macos", target_os = "ios"));
+    let is_windows = cfg!(target_os = "windows");
+    if get_bool(obj, "auto_detect_interface") && !(is_linux || is_darwin || is_windows) {
+        return Err(invalid(
+            "`auto_detect_interface` is only supported on Linux, Windows and macOS",
+        ));
+    }
+    if get_bool(obj, "override_android_vpn") && !cfg!(target_os = "android") {
+        return Err(invalid(
+            "`override_android_vpn` is only supported on Android",
+        ));
+    }
+    if get_str(obj, "default_interface").is_some_and(|v| !v.is_empty())
+        && !(is_linux || is_darwin || is_windows)
+    {
+        return Err(invalid(
+            "`default_interface` is only supported on Linux, Windows and macOS",
+        ));
+    }
+    if obj
+        .get("default_mark")
+        .is_some_and(|v| !v.is_null() && v != &Value::from(0) && v != &Value::String("0".into()))
+        && !is_linux
+    {
+        return Err(invalid("`default_mark` is only supported on linux"));
+    }
+    if default_network_strategy.is_some() {
+        if get_str(obj, "default_interface").is_some_and(|v| !v.is_empty()) {
+            return Err(invalid(
+                "`default_network_strategy` is conflict with `default_interface`",
+            ));
+        }
+        if !get_bool(obj, "auto_detect_interface") {
+            return Err(invalid(
+                "`auto_detect_interface` is required by `default_network_strategy`",
+            ));
         }
     }
     if !unimplemented.is_empty() {
@@ -298,7 +418,7 @@ fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
         Some(_) => return Err(invalid("route: invalid default_mark")),
     };
     let mut route = Route {
-        final_outbound: get_str(obj, "final"),
+        final_outbound: get_str(obj, "final").filter(|v| !v.is_empty()),
         find_process: get_bool(obj, "find_process"),
         auto_detect_interface: get_bool(obj, "auto_detect_interface"),
         default_interface: get_str(obj, "default_interface").filter(|s| !s.is_empty()),
@@ -376,51 +496,100 @@ fn parse_action(
     if nested && action_name.is_some() {
         return Err(invalid("nested rule must not carry an action"));
     }
-    // RawRouteOptionsActionOptions fields beyond override_* are
-    // not ported; setting them errors explicitly, all listed.
-    let unimpl: Vec<&str> = [
-        "network_strategy",
-        "fallback_delay",
-        "udp_disable_domain_unmapping",
-        "udp_connect",
-        "udp_timeout",
-        "tls_fragment",
-        "tls_fragment_fallback_delay",
-        "tls_spoof",
-        "tls_spoof_method",
-        "tls_record_fragment",
-    ]
-    .into_iter()
-    .filter(|k| {
-        obj.get(*k).is_some_and(|v| {
-            !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new())
-        })
-    })
-    .collect();
-    if !unimpl.is_empty() {
-        return Err(invalid(format!(
-            "route rule action: unimplemented fields: {}",
-            unimpl.join(", ")
-        )));
-    }
+    // RawRouteOptionsActionOptions (option/rule_action.go):
+    // parsed for route/route-options/bypass. tls_spoof is the
+    // one explicit deviation (raw injection not ported).
+    let parse_fields =
+        |obj: &serde_json::Map<String, Value>| -> Result<RouteOptionsFields, ConfigError> {
+            let duration = |key: &str| -> Result<Option<std::time::Duration>, ConfigError> {
+                match obj.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(text)) if text.is_empty() => Ok(None),
+                    Some(Value::String(text)) => parse_duration(text).map(Some).ok_or_else(|| {
+                        invalid(format!("route rule action: invalid {key}: {text}"))
+                    }),
+                    // badoption.Duration / FallbackDelayCompat numeric
+                    // form is nanoseconds (option/rule_action.go).
+                    Some(Value::Number(number)) => {
+                        let nanos = number.as_u64().ok_or_else(|| {
+                            invalid(format!("route rule action: invalid {key}: {number}"))
+                        })?;
+                        if nanos > i64::MAX as u64 {
+                            return Err(invalid(format!("{key} overflow")));
+                        }
+                        Ok(Some(std::time::Duration::from_nanos(nanos)))
+                    }
+                    Some(_) => Err(invalid(format!("route rule action: invalid {key}"))),
+                }
+            };
+            let network_strategy = get_str(obj, "network_strategy").filter(|v| !v.is_empty());
+            if let Some(strategy) = &network_strategy {
+                if !matches!(strategy.as_str(), "default" | "fallback" | "hybrid") {
+                    return Err(invalid(format!("unknown network strategy: {strategy}")));
+                }
+            }
+            let tls_spoof = get_str(obj, "tls_spoof").filter(|v| !v.is_empty());
+            let tls_spoof_method = get_str(obj, "tls_spoof_method").filter(|v| !v.is_empty());
+            // common/tlsspoof ParseOptions validation order.
+            if tls_spoof.is_none() && tls_spoof_method.is_some() {
+                return Err(invalid("spoof_method requires spoof"));
+            }
+            if let Some(method) = &tls_spoof_method {
+                if !matches!(
+                    method.as_str(),
+                    "wrong-sequence"
+                        | "wrong-checksum"
+                        | "wrong-ack"
+                        | "wrong-md5"
+                        | "wrong-timestamp"
+                ) {
+                    return Err(invalid(format!("tls_spoof: unknown method: {method}")));
+                }
+            }
+            if tls_spoof.is_some() {
+                return Err(invalid(
+                "route rule action: unimplemented fields: tls_spoof (raw ClientHello injection is not ported)",
+            ));
+            }
+            Ok(RouteOptionsFields {
+                override_address: get_str(obj, "override_address").filter(|v| !v.is_empty()),
+                override_port: get_u16(obj, "override_port").unwrap_or(0),
+                network_strategy,
+                fallback_delay: duration("fallback_delay")?,
+                udp_disable_domain_unmapping: get_bool(obj, "udp_disable_domain_unmapping"),
+                udp_connect: get_bool(obj, "udp_connect"),
+                udp_timeout: duration("udp_timeout")?,
+                tls_fragment: get_bool(obj, "tls_fragment"),
+                tls_fragment_fallback_delay: duration("tls_fragment_fallback_delay")?,
+                tls_record_fragment: get_bool(obj, "tls_record_fragment"),
+                tls_spoof,
+                tls_spoof_method,
+            })
+        };
     match action_name.as_deref() {
         None | Some("route") => Ok(RuleAction::Route {
             outbound: get_str(obj, "outbound")
                 .ok_or_else(|| invalid("route rule missing outbound"))?,
-            override_address: get_str(obj, "override_address").filter(|s| !s.is_empty()),
-            override_port: get_u16(obj, "override_port").unwrap_or(0),
+            options: parse_fields(obj)?,
         }),
         Some("route-options") => {
-            let override_address = get_str(obj, "override_address").filter(|s| !s.is_empty());
-            let override_port = get_u16(obj, "override_port").unwrap_or(0);
-            if override_address.is_none() && override_port == 0 {
+            let options = parse_fields(obj)?;
+            if options.is_empty() {
                 return Err(invalid("empty route option action"));
             }
-            Ok(RuleAction::RouteOptions {
-                override_address,
-                override_port,
-            })
+            // RouteOptionsActionOptions.UnmarshalJSONContext.
+            if options.tls_fragment && options.tls_record_fragment {
+                return Err(invalid(
+                    "`tls_fragment` and `tls_record_fragment` are mutually exclusive",
+                ));
+            }
+            Ok(RuleAction::RouteOptions { options })
         }
+        Some("bypass") => Ok(RuleAction::Bypass {
+            outbound: get_str(obj, "outbound").filter(|v| !v.is_empty()),
+            options: parse_fields(obj)?,
+        }),
+        Some("sniff-override-destination") => Ok(RuleAction::SniffOverrideDestination),
         Some("sniff") => {
             let sniffers = get_str_list(obj, "sniffer");
             for sniffer in &sniffers {
@@ -495,7 +664,7 @@ fn parse_action(
                 match_only: get_bool(obj, "match_only"),
             })
         }
-        Some(other) => Err(invalid(format!("unimplemented route rule action: {other}"))),
+        Some(other) => Err(invalid(format!("unknown rule action: {other}"))),
     }
 }
 

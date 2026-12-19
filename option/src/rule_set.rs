@@ -652,7 +652,12 @@ pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
     let format = get_str(obj, "format");
     let kind = match ty.as_str() {
         "inline" => {
-            check_keys(obj, &["type", "tag", "format", "rules"], "inline rule_set")?;
+            // option/rule_set.go: inline clears format/path, both accepted.
+            check_keys(
+                obj,
+                &["type", "tag", "format", "path", "rules"],
+                "inline rule_set",
+            )?;
             if tags.len() > 1 {
                 return Err(invalid("inline rule-set does not support multiple tags"));
             }

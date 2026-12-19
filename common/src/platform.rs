@@ -384,6 +384,33 @@ pub fn current_dialer_options() -> DialerOptions {
     CURRENT_DIALER.try_with(|o| o.clone()).unwrap_or_default()
 }
 
+/// Route-action dialer override (adapter.InboundContext
+/// NetworkStrategy/FallbackDelay from route/route-options/
+/// bypass actions): wins over the outbound's own dialer fields
+/// and route.default_* for this connection only.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RouteDialerOverride {
+    pub network_strategy: Option<String>,
+    pub fallback_delay: Option<Duration>,
+}
+
+tokio::task_local! {
+    static ROUTE_DIALER_OVERRIDE: RouteDialerOverride;
+}
+
+pub async fn with_route_dialer_override<F: std::future::Future>(
+    route_override: RouteDialerOverride,
+    future: F,
+) -> F::Output {
+    ROUTE_DIALER_OVERRIDE.scope(route_override, future).await
+}
+
+pub fn current_route_dialer_override() -> RouteDialerOverride {
+    ROUTE_DIALER_OVERRIDE
+        .try_with(|o| o.clone())
+        .unwrap_or_default()
+}
+
 /// Host network interface for network_type selection
 /// (libbox UpdateDefaultInterface / getInterfaces).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -653,7 +680,43 @@ pub fn protect_fd(fd: i32) -> io::Result<()> {
     if !auto_detect_interface() || bind_interface().is_some() {
         return Ok(());
     }
-    bind_to_interface(fd, &default_interface().name)
+    let name = default_interface().name;
+    if !name.is_empty() {
+        return bind_to_interface(fd, &name);
+    }
+    // No host-pushed default interface (desktop/VM without a
+    // platform monitor): self-detect from the kernel routing
+    // table, as tun.NewDefaultInterfaceMonitor does upstream
+    // (route/network.go). Android hosts push the interface via
+    // the platform callback, which wins above.
+    match detect_default_interface() {
+        Some(name) => bind_to_interface(fd, &name),
+        None => Ok(()),
+    }
+}
+
+/// Default-route interface from /proc/net/route (Linux/Android):
+/// the 00000000 destination row with the lowest metric.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn detect_default_interface() -> Option<String> {
+    let table = std::fs::read_to_string("/proc/net/route").ok()?;
+    let mut best: Option<(u32, String)> = None;
+    for line in table.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 8 || fields[1] != "00000000" {
+            continue;
+        }
+        let metric: u32 = fields[6].parse().unwrap_or(u32::MAX);
+        if best.as_ref().is_none_or(|(known, _)| metric < *known) {
+            best = Some((metric, fields[0].to_string()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn detect_default_interface() -> Option<String> {
+    None
 }
 
 #[cfg(unix)]

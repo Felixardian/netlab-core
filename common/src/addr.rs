@@ -68,6 +68,18 @@ pub struct TargetMeta {
     pub dns_servers: Vec<IpAddr>,
     pub dns_search_domains: Vec<String>,
     pub preferred_by: Vec<String>,
+    /// Route-options metadata (adapter.InboundContext
+    /// NetworkStrategy/FallbackDelay/UDP*/TLSFragment*), set by
+    /// route/route-options/bypass actions during the rule walk
+    /// and consumed by the dialer, UDP session and TLS layers.
+    pub route_network_strategy: Option<String>,
+    pub route_fallback_delay: Option<std::time::Duration>,
+    pub udp_disable_domain_unmapping: bool,
+    pub udp_connect: bool,
+    pub udp_timeout: Option<std::time::Duration>,
+    pub tls_fragment: bool,
+    pub tls_fragment_fallback_delay: Option<std::time::Duration>,
+    pub tls_record_fragment: bool,
 }
 
 /// Host-injected environment values applied to every connection whose

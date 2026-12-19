@@ -1,7 +1,13 @@
-//! Route evaluation (official: `route/route.go` first-match then
-//! final then first outbound; `route/rule/rule_default.go` /
-//! `rule_abstract.go` logical rules; SBR `pass` continues;
-//! non-terminal sniff/route-options actions keep matching).
+//! Route evaluation (official: `route/route.go` matchRule
+//! first-match, then the default outbound from
+//! `adapter/outbound/manager.go` Initialize: route.final, else
+//! first outbound, else an implicit direct outbound — endpoints
+//! are never the implicit default; `route/rule/rule_default.go`
+//! / `rule_abstract.go` logical rules and disabled state; SBR
+//! `pass` continues only for a direct pass target or a selector
+//! whose selected member is pass (`isPassOutbound`); non-terminal
+//! sniff/sniff-override-destination/route-options/resolve and
+//! outbound-less bypass actions keep matching).
 
 use crate::Engine;
 use adapter::{ResolveRequest, RouteDecision, RoutePlan, SniffRequest};
@@ -45,15 +51,42 @@ impl Engine {
             }
             None => target,
         };
-        let target = self.with_host_environment(target);
+        // Working copy: route-options / sniff-override mutate the
+        // destination for later rules (route/route.go matchRule
+        // metadata), not just the final dial.
+        let mut target = self.with_host_environment(target);
         let mut plan = RoutePlan {
             decision: None,
             override_address: None,
             override_port: 0,
             sniff: None,
             resolve: None,
+            options: Default::default(),
+            bypass: false,
         };
+        // Apply a matched action's route options to the plan and
+        // the working destination.
+        fn apply_options(
+            plan: &mut RoutePlan,
+            target: &mut Target,
+            options: &option::RouteOptionsFields,
+        ) {
+            plan.options.merge(options);
+            if let Some(address) = &options.override_address {
+                plan.override_address = Some(address.clone());
+                target.host = address.clone();
+            }
+            if options.override_port != 0 {
+                plan.override_port = options.override_port;
+                target.port = options.override_port;
+            }
+        }
         for (index, rule) in self.options.route.rules.iter().enumerate().skip(from_index) {
+            // route/rule/rule_abstract.go Disabled (clash API
+            // PUT /rules/{uuid} toggles it).
+            if self.rule_disabled(index) {
+                continue;
+            }
             if !self.rule_matches(rule, &target) {
                 continue;
             }
@@ -70,17 +103,37 @@ impl Engine {
                     plan.decision = Some(RouteDecision::HijackDns);
                     return Ok(plan);
                 }
-                RuleAction::RouteOptions {
-                    override_address,
-                    override_port,
-                } => {
-                    if override_address.is_some() {
-                        plan.override_address = override_address.clone();
-                    }
-                    if *override_port != 0 {
-                        plan.override_port = *override_port;
+                RuleAction::RouteOptions { options } => {
+                    apply_options(&mut plan, &mut target, options);
+                }
+                RuleAction::SniffOverrideDestination => {
+                    // route/route.go actionSniffOverrideDestination:
+                    // only an IP destination with a valid sniffed
+                    // domain is overridden.
+                    if target.host.parse::<std::net::IpAddr>().is_ok() {
+                        if let Some(domain) = target.meta.sniffed_domain.clone() {
+                            if is_domain_name(&domain) {
+                                plan.override_address = Some(domain.clone());
+                                plan.options.override_address = Some(domain.clone());
+                                target.host = domain;
+                            }
+                        }
                     }
                 }
+                RuleAction::Bypass { outbound, options } => match outbound {
+                    // matchRule: outbound-less bypass continues
+                    // matching and does not apply its options
+                    // (only TUN pre-match returns PreMatchBypass).
+                    None => {
+                        plan.bypass = true;
+                    }
+                    Some(outbound) => {
+                        apply_options(&mut plan, &mut target, options);
+                        let leaf = self.resolve_group_network(outbound, 0, &target.network)?;
+                        plan.decision = Some(RouteDecision::Outbound(leaf));
+                        return Ok(plan);
+                    }
+                },
                 RuleAction::Sniff { sniffers, timeout } => {
                     // route/route.go actionSniff: server-first
                     // ports and already-sniffed connections skip.
@@ -129,40 +182,76 @@ impl Engine {
                         return Ok(plan);
                     }
                 }
-                RuleAction::Route {
-                    outbound,
-                    override_address,
-                    override_port,
-                } => {
-                    let leaf = self.resolve_group_network(outbound, 0, &target.network)?;
-                    if matches!(self.kind_clone(&leaf), Some(OutboundKind::Pass)) {
+                RuleAction::Route { outbound, options } => {
+                    // route/route.go isPassOutbound: only a direct
+                    // pass target, or a selector whose selected
+                    // member is pass, continues matching — and
+                    // checking must not consume a urltest/
+                    // loadbalance selection.
+                    if self.is_pass_outbound(outbound) {
                         continue;
                     }
-                    if override_address.is_some() {
-                        plan.override_address = override_address.clone();
-                    }
-                    if *override_port != 0 {
-                        plan.override_port = *override_port;
-                    }
+                    apply_options(&mut plan, &mut target, options);
+                    let leaf = self.resolve_group_network(outbound, 0, &target.network)?;
                     plan.decision = Some(RouteDecision::Outbound(leaf));
                     return Ok(plan);
                 }
             }
         }
-        let final_tag = self
-            .options
-            .route
-            .final_outbound
-            .clone()
-            .or_else(|| self.options.outbounds.first().map(|o| o.tag.clone()))
-            .or_else(|| self.options.endpoints.first().map(|e| e.tag.clone()))
-            .ok_or_else(|| msg("no outbound available"))?;
+        let final_tag = self.default_outbound_tag();
         plan.decision = Some(RouteDecision::Outbound(self.resolve_group_network(
             &final_tag,
             0,
             &target.network,
         )?));
         Ok(plan)
+    }
+
+    /// Default outbound (adapter/outbound/manager.go Initialize):
+    /// route.final if set (outbound or endpoint), else the first
+    /// outbound, else the implicit direct outbound (tag
+    /// "direct", synthesized in kind_clone). Endpoints are never
+    /// picked implicitly.
+    pub(crate) fn default_outbound_tag(&self) -> String {
+        if let Some(final_tag) = &self.options.route.final_outbound {
+            return final_tag.clone();
+        }
+        if let Some(first) = self.options.outbounds.first() {
+            return first.tag.clone();
+        }
+        "direct".to_string()
+    }
+
+    /// route/route.go isPassOutbound: pass applies to a direct
+    /// route target or the selected member of one selector,
+    /// without consuming dynamic (urltest/loadbalance) selection.
+    /// Selector selection mirrors resolve_group_network (explicit
+    /// selection, then default, then first member) but records no
+    /// group chain and picks nothing.
+    pub(crate) fn is_pass_outbound(&self, tag: &str) -> bool {
+        if tag.is_empty() {
+            return false;
+        }
+        match self.kind_clone(tag) {
+            Some(OutboundKind::Pass) => true,
+            Some(OutboundKind::Selector { default, .. }) => {
+                let members = self.group_members(tag);
+                if members.is_empty() {
+                    return false;
+                }
+                let picked = self
+                    .selections
+                    .lock()
+                    .unwrap()
+                    .get(tag)
+                    .cloned()
+                    .filter(|member| members.contains(member))
+                    .or_else(|| default.filter(|member| members.contains(member)))
+                    .unwrap_or_else(|| members[0].clone());
+                matches!(self.kind_clone(&picked), Some(OutboundKind::Pass))
+            }
+            _ => false,
+        }
     }
 
     /// Execute a pending resolve action on `target`
@@ -202,6 +291,8 @@ impl Engine {
         let mut from = 0usize;
         let mut override_address: Option<String> = None;
         let mut override_port = 0u16;
+        let mut options = option::RouteOptionsFields::default();
+        let mut bypass = false;
         loop {
             let mut plan = self.route_plan(target, from, true)?;
             if plan.override_address.is_some() {
@@ -210,6 +301,11 @@ impl Engine {
             if plan.override_port != 0 {
                 override_port = plan.override_port;
             }
+            options.merge(&plan.options);
+            bypass |= plan.bypass;
+            // Destination override persists into later rules
+            // (metadata mutation upstream).
+            plan.apply_override(target);
             if let Some(req) = &plan.resolve {
                 let req = req.clone();
                 self.apply_resolve(target, &req).await?;
@@ -233,6 +329,10 @@ impl Engine {
             if plan.override_port == 0 {
                 plan.override_port = override_port;
             }
+            let mut merged = options.clone();
+            merged.merge(&plan.options);
+            plan.options = merged;
+            plan.bypass |= bypass;
             return Ok(plan);
         }
     }
@@ -286,6 +386,22 @@ impl Engine {
             }
         }
     }
+}
+
+/// sing metadata.IsDomainName (simplified label check).
+fn is_domain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.parse::<std::net::IpAddr>().is_err()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
 }
 
 #[cfg(test)]
@@ -361,5 +477,242 @@ mod tests {
             engine.reject_effective_method("route", 0, RejectMethod::Drop, false),
             RejectMethod::Drop
         );
+    }
+    fn target(host: &str) -> common::Target {
+        common::Target {
+            host: host.into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: "mixed_in".into(),
+            meta: Default::default(),
+        }
+    }
+
+    fn decision_tag(engine: &Engine, target: &common::Target) -> String {
+        match engine.route_plan(target, 0, false).unwrap().decision {
+            Some(adapter::RouteDecision::Outbound(tag)) => tag,
+            other => panic!("expected outbound decision, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bypass_and_sniff_override_destination() {
+        // Bypass without outbound continues matching (matchRule);
+        // with outbound it is terminal. Sniff-override replaces
+        // the IP destination for later rules and the dial.
+        let engine = Engine::new(
+            option::parse(
+                r#"{"outbounds":[{"type":"direct","tag":"direct"},
+                                 {"type":"block","tag":"block"}],
+                    "route":{"rules":[
+                      {"domain_suffix":"example.com","action":"bypass"},
+                      {"domain_suffix":"example.com","action":"route","outbound":"block"},
+                      {"action":"bypass","outbound":"direct"}],
+                      "final":"block"}}"#,
+            )
+            .unwrap(),
+        );
+        let plan = engine
+            .route_plan(&target("www.example.com"), 0, false)
+            .unwrap();
+        assert!(plan.bypass);
+        assert_eq!(decision_tag(&engine, &target("www.example.com")), "block");
+        assert_eq!(decision_tag(&engine, &target("other.test")), "direct");
+
+        let engine = Engine::new(
+            option::parse(
+                r#"{"outbounds":[{"type":"direct","tag":"direct"},
+                                 {"type":"block","tag":"block"}],
+                    "route":{"rules":[
+                      {"action":"sniff-override-destination"},
+                      {"domain_suffix":"example.com","action":"route","outbound":"block"}],
+                      "final":"direct"}}"#,
+            )
+            .unwrap(),
+        );
+        let mut sniffed = target("203.0.113.7");
+        sniffed.meta.sniffed_domain = Some("www.example.com".into());
+        let plan = engine.route_plan(&sniffed, 0, false).unwrap();
+        assert_eq!(plan.override_address.as_deref(), Some("www.example.com"));
+        assert_eq!(decision_tag(&engine, &sniffed), "block");
+        // No sniffed domain: destination unchanged, final applies.
+        assert_eq!(decision_tag(&engine, &target("203.0.113.7")), "direct");
+    }
+
+    #[test]
+    fn route_options_fields_carried() {
+        let engine = Engine::new(
+            option::parse(
+                r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+                    "route":{"auto_detect_interface":true,"rules":[
+                      {"action":"route-options","network_strategy":"fallback",
+                       "fallback_delay":"250ms","udp_connect":true,
+                       "udp_timeout":"30s","tls_fragment":true,
+                       "tls_fragment_fallback_delay":"100ms"},
+                      {"action":"route","outbound":"direct",
+                       "udp_disable_domain_unmapping":true}],
+                      "final":"direct"}}"#,
+            )
+            .unwrap(),
+        );
+        let plan = engine.route_plan(&target("example.com"), 0, false).unwrap();
+        assert_eq!(plan.options.network_strategy.as_deref(), Some("fallback"));
+        assert_eq!(
+            plan.options.fallback_delay,
+            Some(std::time::Duration::from_millis(250))
+        );
+        assert!(plan.options.udp_connect);
+        assert_eq!(
+            plan.options.udp_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert!(plan.options.tls_fragment);
+        assert!(plan.options.udp_disable_domain_unmapping);
+        let mut applied = target("example.com");
+        plan.apply_override(&mut applied);
+        assert_eq!(
+            applied.meta.route_network_strategy.as_deref(),
+            Some("fallback")
+        );
+        assert!(applied.meta.tls_fragment);
+        // tls_spoof stays an explicit error; spoof_method alone
+        // and fragment+record_fragment conflict match upstream.
+        for (config, needle) in [
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "route":{"rules":[{"action":"route-options","tls_spoof":"x.example"}]}}"#,
+                "tls_spoof",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "route":{"rules":[{"action":"route-options","tls_spoof_method":"wrong-ack"}]}}"#,
+                "spoof_method requires spoof",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                    "route":{"rules":[{"action":"route-options","tls_fragment":true,
+                                        "tls_record_fragment":true}]}}"#,
+                "mutually exclusive",
+            ),
+        ] {
+            let error = option::parse(config).unwrap_err().to_string();
+            assert!(error.contains(needle), "{error}");
+        }
+    }
+
+    #[test]
+    fn final_implicit_direct_and_endpoint_only() {
+        // No outbounds: implicit direct (manager Initialize).
+        let engine = Engine::new(option::parse(r#"{}"#).unwrap());
+        assert_eq!(decision_tag(&engine, &target("example.com")), "direct");
+        assert!(matches!(
+            engine.kind_clone("direct"),
+            Some(option::OutboundKind::Direct { .. })
+        ));
+        // Endpoint-only: default is still implicit direct, never
+        // the endpoint; final naming the endpoint uses it.
+        let engine = Engine::new(
+            option::parse(
+                r#"{"endpoints":[{"type":"wireguard","tag":"wg",
+                    "address":["172.16.0.2/32"],"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "peers":[{"address":"203.0.113.1","port":51820,
+                              "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                              "allowed_ips":["0.0.0.0/0"]}]}]}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(decision_tag(&engine, &target("example.com")), "direct");
+        // Named final that does not exist errors at parse.
+        let error = option::parse(r#"{"route":{"final":"direct"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("default outbound not found: direct"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pass_only_direct_or_selector_selected() {
+        // Selector selected=pass continues; urltest/loadbalance
+        // whose leaf would be pass do not (isPassOutbound), and
+        // checking does not consume their selection.
+        let engine = Engine::new(
+            option::parse(
+                r#"{"outbounds":[
+                     {"type":"pass","tag":"pass"},
+                     {"type":"direct","tag":"direct"},
+                     {"type":"block","tag":"block"},
+                     {"type":"selector","tag":"sel","outbounds":["pass","direct"],"default":"pass"},
+                     {"type":"urltest","tag":"auto","outbounds":["pass"]},
+                     {"type":"loadbalance","tag":"lb","outbounds":["pass"]}],
+                    "route":{"rules":[
+                      {"domain_suffix":"a.test","action":"route","outbound":"sel"},
+                      {"domain_suffix":"b.test","action":"route","outbound":"auto"},
+                      {"domain_suffix":"c.test","action":"route","outbound":"lb"}],
+                      "final":"block"}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(decision_tag(&engine, &target("x.a.test")), "block");
+        assert_eq!(decision_tag(&engine, &target("x.b.test")), "pass");
+        assert_eq!(decision_tag(&engine, &target("x.c.test")), "pass");
+    }
+
+    #[test]
+    fn rule_disabled_toggle_by_uuid() {
+        let engine = Engine::new(
+            option::parse(
+                r#"{"outbounds":[{"type":"direct","tag":"direct"},
+                                 {"type":"block","tag":"block"}],
+                    "route":{"rules":[{"action":"route","outbound":"block"}],
+                             "final":"direct"}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(decision_tag(&engine, &target("example.com")), "block");
+        let uuid = engine.rule_uuids[0].clone();
+        assert_eq!(uuid.len(), 36);
+        assert!(engine.toggle_rule_status(&uuid));
+        assert_eq!(decision_tag(&engine, &target("example.com")), "direct");
+        assert!(engine.toggle_rule_status(&uuid));
+        assert_eq!(decision_tag(&engine, &target("example.com")), "block");
+        assert!(!engine.toggle_rule_status("no-such-uuid"));
+    }
+
+    #[test]
+    fn find_process_gating() {
+        // No process condition and no find_process: owner finder
+        // must not run. A package condition enables owner level;
+        // find_process enables path level.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let make = |config: &str| {
+            let engine = Engine::new(option::parse(config).unwrap());
+            let calls = calls.clone();
+            engine.set_owner_finder(Some(Arc::new(move |_, _, _, _, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            })));
+            engine
+        };
+        let mut flow = target("example.com");
+        flow.meta.source_ip = Some("127.0.0.1".parse().unwrap());
+        flow.meta.source_port = Some(12345);
+        let engine = make(r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#);
+        assert_eq!(engine.find_process_level(), 0);
+        let _ = engine.route_plan(&flow, 0, false).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let engine = make(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+                "route":{"rules":[{"package_name":"com.example","outbound":"direct"}]}}"#,
+        );
+        assert_eq!(engine.find_process_level(), 1);
+        let _ = engine.route_plan(&flow, 0, false).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let engine = make(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+                "route":{"find_process":true}}"#,
+        );
+        assert_eq!(engine.find_process_level(), 2);
     }
 }

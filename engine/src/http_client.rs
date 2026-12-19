@@ -752,12 +752,7 @@ impl Engine {
             // adapter/outbound manager Default(): route.final,
             // else the first outbound; with neither, an implicit
             // direct outbound (dial directly here).
-            return self
-                .options
-                .route
-                .final_outbound
-                .clone()
-                .or_else(|| self.options.outbounds.first().map(|o| o.tag.clone()));
+            return Some(self.default_outbound_tag());
         }
         None
     }
