@@ -59,7 +59,7 @@ ok()   { PASS=$((PASS + 1)); echo "ok   - $1"; }
 bad()  { FAIL=$((FAIL + 1)); FAILED_CASES="$FAILED_CASES $1"; echo "FAIL - $1"; }
 check() { # check <name> <command...>
   local name="$1"; shift
-  if "$@" >"$WORK/last.out" 2>&1; then ok "$name"; else bad "$name"; sed 's/^/       /' "$WORK/last.out" | head -40; fi
+  if "$@" >"$WORK/last.out" 2>&1; then ok "$name"; else bad "$name"; sed 's/^/       /' "$WORK/last.out" | head -40; return 1; fi
 }
 # Data-plane probes need connect()/sendto() to non-loopback
 # addresses. Some sandboxes intercept those with EPERM even
@@ -362,8 +362,12 @@ EOF
       python3 "$WORK/probe.py" tcp 10.99.0.2 18080
     check_data "E UDP echo via auto_redirect" \
       python3 "$WORK/probe.py" udp 10.99.0.2 18081
-    check_data "E DNS hijack via auto_redirect (8.8.8.8)" \
-      python3 "$WORK/probe.py" dns 8.8.8.8 53
+    if ! check_data "E DNS hijack via auto_redirect (8.8.8.8)" \
+      python3 "$WORK/probe.py" dns 8.8.8.8 53; then
+      echo "--- E DNS debug: nft table ---"; nft list table inet sing-box 2>&1 | head -30
+      echo "--- E DNS debug: ip rule ---"; ip rule show; ip route show table 2023
+      echo "--- E DNS debug: sb.log tail ---"; tail -30 "$WORK/sb.log"
+    fi
     check_data "E IPv6 TCP echo via auto_redirect" \
       python3 "$WORK/probe.py" tcp fd99::2 18080
     check_data "E ICMP echo forwarded to veth peer" \
