@@ -1544,7 +1544,14 @@ impl FlowDispatcher {
         let reverse_key = ReverseKey {
             port_id: id,
             protocol: info.protocol,
-            source: server,
+            // ICMP identifier is the selector on both sides:
+            // the reply source carries the selector, not the
+            // client's original identifier.
+            source: if is_icmp(info.protocol) {
+                SocketAddr::new(server.ip(), selector)
+            } else {
+                server
+            },
             destination: SocketAddr::new(port_addr, selector),
         };
         CreateFlow::Ok(Box::new(FlowState {
@@ -1699,7 +1706,8 @@ impl FlowDispatcher {
         }
         // Reverse rewrite: destination back to the client,
         // source back to the original destination on DNAT.
-        let exact = info.source == flow.server;
+        let exact = info.source == flow.server
+            || (is_icmp(info.protocol) && info.source.ip() == flow.server.ip());
         let rewritten = rewrite_packet(
             packet,
             &info,

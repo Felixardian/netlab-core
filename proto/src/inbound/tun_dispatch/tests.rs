@@ -616,3 +616,55 @@ fn mss_clamp_and_oversized_tcp_segmentation() {
     let total_payload: usize = written[1..].iter().map(|s| s.len() - 40).sum();
     assert_eq!(total_payload, 2000);
 }
+
+#[test]
+fn icmp_flow_selector_remap_and_return() {
+    // Direct ping port shape: unspecified port address, the
+    // client identifier (outside the selector range) is
+    // remapped to an ephemeral selector and restored on the
+    // reply.
+    let (host_tx, mut host_rx) = mpsc::channel(64);
+    let dispatcher = FlowDispatcher::new(DispatcherConfig::default(), host_tx);
+    let port = Arc::new(FakePort {
+        v4: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        v6: Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+        mtu: 0,
+        written: Mutex::new(Vec::new()),
+        returns: Mutex::new(Vec::new()),
+    });
+    let echo = |src: [u8; 4], dst: [u8; 4], kind: u8, id: u16| {
+        let mut message = vec![kind, 0, 0, 0];
+        message.extend_from_slice(&id.to_be_bytes());
+        message.extend_from_slice(&7u16.to_be_bytes());
+        message.extend_from_slice(b"ping");
+        let mut packet = ipv4_packet(src, dst, PROTO_ICMPV4, &message);
+        let info = packet_info(&packet).unwrap();
+        fix_checksums(&mut packet, &info, false);
+        packet
+    };
+    let outputs = judge(
+        &dispatcher,
+        echo(CLIENT, SERVER, 8, 0x1234),
+        flow_verdict(&port, None),
+    );
+    assert!(matches!(outputs[0], DispatchOutput::Consumed));
+    let written = port.written();
+    assert_eq!(written.len(), 1);
+    assert_eq!(&written[0][12..16], &[0, 0, 0, 0], "src = port addr");
+    let selector = u16::from_be_bytes([written[0][24], written[0][25]]);
+    assert!(
+        (SELECTOR_MIN..=SELECTOR_MAX).contains(&selector),
+        "identifier remapped to selector range: {selector}"
+    );
+    let reply = echo(SERVER, [0, 0, 0, 0], 0, selector);
+    assert!(port.deliver_return(&reply), "reply consumed");
+    let host_packet = host_rx.try_recv().expect("host reply");
+    assert_eq!(&host_packet[12..16], &SERVER);
+    assert_eq!(&host_packet[16..20], &CLIENT);
+    assert_eq!(
+        u16::from_be_bytes([host_packet[24], host_packet[25]]),
+        0x1234,
+        "identifier restored"
+    );
+    assert_eq!(dispatcher.stats().icmp_returned, 1);
+}
