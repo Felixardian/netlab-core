@@ -1259,7 +1259,7 @@ async fn ccm_ocm_credential_proxy_chain() {
     let ocm_cred = dir.join("codex.json");
     std::fs::write(
         &ocm_cred,
-        r#"{"tokens":{"access_token":"codex-token","refresh_token":"r","account_id":"acct-1"}}"#,
+        r#"{"tokens":{"access_token":"codex-token","refresh_token":"r","account_id":"acct-1"},"last_refresh":"2999-01-01T00:00:00Z"}"#,
     )
     .unwrap();
     let config = format!(
@@ -2023,7 +2023,7 @@ async fn ccm_ocm_usage_accounting_and_ocm_websocket() {
     let ocm_cred = dir.join("codex.json");
     std::fs::write(
         &ocm_cred,
-        r#"{"tokens":{"access_token":"codex-token","refresh_token":"r","account_id":"acct-1"}}"#,
+        r#"{"tokens":{"access_token":"codex-token","refresh_token":"r","account_id":"acct-1"},"last_refresh":"2999-01-01T00:00:00Z"}"#,
     )
     .unwrap();
     let ccm_usages = dir.join("ccm-usages.json");

@@ -12104,21 +12104,22 @@ mod tests {
         // Default margin 5MiB: trigger 95, armed 90, resume 80.
         assert_eq!(timer.limit_thresholds(), (95 * mib, 90 * mib, 80 * mib));
         let now = Instant::now();
-        let decision = timer.poll(50 * mib, None, now);
+        let decision = timer.poll(85 * mib, None, now);
         assert_eq!(decision.state, 0);
         assert!(!decision.triggered);
-        let decision = timer.poll(92 * mib, None, now + Duration::from_millis(100));
+        // Slow growth so the rate trigger stays quiet.
+        let decision = timer.poll(92 * mib, None, now + Duration::from_secs(5));
         assert_eq!(decision.state, 1);
         assert!(!decision.triggered);
-        let decision = timer.poll(96 * mib, None, now + Duration::from_millis(200));
+        let decision = timer.poll(96 * mib, None, now + Duration::from_secs(10));
         assert_eq!(decision.state, 2);
         assert!(decision.triggered);
         // Still above trigger but reset suppressed until usage
         // rises trigger-armed (5MiB) above the best since reset.
-        let decision = timer.poll(97 * mib, None, now + Duration::from_millis(300));
+        let decision = timer.poll(97 * mib, None, now + Duration::from_secs(11));
         assert_eq!(decision.state, 2);
         assert!(!decision.triggered);
-        let decision = timer.poll(102 * mib, None, now + Duration::from_millis(400));
+        let decision = timer.poll(102 * mib, None, now + Duration::from_secs(12));
         assert!(decision.triggered);
     }
 
@@ -12182,7 +12183,9 @@ mod tests {
             "ista(iay)",
             &body,
         );
-        let (message, consumed) = dbus_decode_message(&encoded).unwrap().unwrap();
+        let (message, consumed) = dbus_decode_message(&encoded)
+            .expect("complete message")
+            .unwrap_or_else(|e| panic!("decode failed: {e}; encoded={encoded:02x?}"));
         assert_eq!(consumed, encoded.len());
         assert_eq!(message.member, "ResolveHostname");
         assert_eq!(message.signature, "ista(iay)");

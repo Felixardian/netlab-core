@@ -306,7 +306,11 @@ async fn api_endpoint_status_and_unary_errors() {
     )
     .await;
     assert_eq!(status, 3);
-    // TailscaleLogout unknown endpoint: NotFound (5).
+    // TailscaleLogout unknown endpoint: NotFound (5);
+    // existing non-tailscale endpoint: InvalidArgument (3).
+    let (status, _) = grpc_web(addr, "/daemon.StartedService/TailscaleLogout", &payload).await;
+    assert_eq!(status, 3);
+    let payload = proto_string(1, "nope");
     let (status, _) = grpc_web(addr, "/daemon.StartedService/TailscaleLogout", &payload).await;
     assert_eq!(status, 5);
 }
