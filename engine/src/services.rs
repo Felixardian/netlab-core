@@ -362,7 +362,7 @@ pub struct CacheFile {
     flush_lock: Mutex<()>,
     /// Wakeup for the pending flush loop (buffer full or
     /// flush_interval timer armed by the first pending entry).
-    flush_notify: tokio::sync::Notify,
+    flush_notify: Arc<tokio::sync::Notify>,
     logger: Arc<Logger>,
     /// Lifetime flock on the cache file (bbolt Open holds
     /// LOCK_EX until Close; cache.go retries a 1s lock
@@ -584,7 +584,7 @@ impl CacheFile {
                 fakeip_next6: 0,
             }),
             flush_lock: Mutex::new(()),
-            flush_notify: tokio::sync::Notify::new(),
+            flush_notify: Arc::new(tokio::sync::Notify::new()),
             logger,
             lock_file: Mutex::new(lock_file),
         };
@@ -1359,15 +1359,20 @@ impl CacheFile {
     /// pending entry arms a flush_interval timer. Spawned by
     /// start_cache_file; exits when the cache is dropped.
     pub fn spawn_flush_loop(self: &Arc<Self>) {
+        // The loop must not hold a strong reference while
+        // waiting: that would keep the lifetime flock (and
+        // the cache) alive after the engine is dropped,
+        // blocking a restart on the same path.
         let weak = Arc::downgrade(self);
+        let notify = self.flush_notify.clone();
         tokio::spawn(async move {
             loop {
-                let Some(cache) = weak.upgrade() else {
+                if weak.upgrade().is_none() {
                     return;
-                };
+                }
                 // Wait for a signal, but re-check periodically
                 // so a dropped cache ends the loop.
-                let notified = cache.flush_notify.notified();
+                let notified = notify.notified();
                 tokio::pin!(notified);
                 let signaled = tokio::select! {
                     _ = &mut notified => true,
@@ -1379,12 +1384,22 @@ impl CacheFile {
                 // flush_interval timer: the first pending
                 // entry arms it; a buffer-full signal flushes
                 // without waiting. Distinguish by size.
-                let (count, size) = {
-                    let state = cache.state.lock().unwrap();
-                    (state.pending.count, state.pending.size)
+                let wait = {
+                    let Some(cache) = weak.upgrade() else {
+                        return;
+                    };
+                    let (count, size) = {
+                        let state = cache.state.lock().unwrap();
+                        (state.pending.count, state.pending.size)
+                    };
+                    if count > 0 && size < cache.buffer_size && !cache.flush_interval.is_zero() {
+                        cache.flush_interval
+                    } else {
+                        Duration::ZERO
+                    }
                 };
-                if count > 0 && size < cache.buffer_size && !cache.flush_interval.is_zero() {
-                    tokio::time::sleep(cache.flush_interval).await;
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
                 }
                 if let Some(cache) = weak.upgrade() {
                     cache.flush();

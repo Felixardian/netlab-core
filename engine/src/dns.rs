@@ -2292,10 +2292,10 @@ impl Engine {
         fn rule_flags(rule: &DnsRule, disabled: &mut bool, needed: &mut bool) {
             match rule.action() {
                 DnsAction::Evaluate { .. } | DnsAction::Respond => *disabled = true,
-                DnsAction::Route { options, .. } | DnsAction::RouteOptions { options } => {
-                    if options.strategy.is_some() {
-                        *needed = true;
-                    }
+                DnsAction::Route { options, .. } | DnsAction::RouteOptions { options }
+                    if options.strategy.is_some() =>
+                {
+                    *needed = true;
                 }
                 _ => {}
             }

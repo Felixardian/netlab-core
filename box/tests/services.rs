@@ -152,7 +152,15 @@ async fn clash_api_http_chain() {
     assert!(body.contains("Unauthorized"), "{body}");
     let (status, body) = http(api, "GET", "/version", Some("s3cret"), None).await;
     assert_eq!(status, 200);
-    assert!(body.contains("sing-box-rust"), "{body}");
+    assert!(
+        body.contains(r#""version":"sing-box 1.15.0-beta.1""#),
+        "{body}"
+    );
+
+    // chi: known path, unregistered method (PUT /configs
+    // reload is not mounted without a ConfigChecker).
+    let (status, _) = http(api, "PUT", "/configs", Some("s3cret"), Some("{}")).await;
+    assert_eq!(status, 405);
 
     // external UI without auth, traversal rejected
     let (status, body) = http(api, "GET", "/ui/", None, None).await;
