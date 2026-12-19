@@ -292,11 +292,19 @@ fn run_generation(options: option::Options) -> Result<RunSignal, String> {
         let platform_ref: Option<&dyn adapter::TunPlatform> = Some(&platform);
         #[cfg(not(target_os = "linux"))]
         let platform_ref: Option<&dyn adapter::TunPlatform> = None;
-        engine
+        let (_addrs, tun_handles) = engine
             .start_with_platform(platform_ref)
             .await
             .map_err(|e| format!("start service: {e}"))?;
-        Ok::<_, String>(wait_signal(&engine).await)
+        let signal = wait_signal(&engine).await;
+        // Shut TUN stacks down explicitly: dropping the handles
+        // neither aborts the stack tasks nor runs platform
+        // teardown, so Linux auto_route rules/routes survived
+        // SIGTERM and the next start failed with File exists.
+        for (_, handle) in tun_handles {
+            handle.shutdown().await;
+        }
+        Ok::<_, String>(signal)
     });
     // Dropping the runtime cancels listener/service tasks and
     // releases ports; bound the wait like closeMonitor.

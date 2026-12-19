@@ -101,7 +101,11 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> PacketChannel {
     use std::io::{Read, Write};
     use std::os::fd::FromRawFd;
     let (host, kernel) = PacketChannel::pair();
-    let PacketChannel { tx, mut rx } = kernel;
+    let PacketChannel {
+        tx,
+        mut rx,
+        close_guard: _,
+    } = kernel;
     // SAFETY: caller transfers ownership of a valid TUN fd.
     let mut read_half = unsafe { std::fs::File::from_raw_fd(fd) };
     let mut write_half = match read_half.try_clone() {
@@ -262,6 +266,16 @@ fn host_applied_fields(options: &TunOptions) -> Vec<String> {
         "platform.http_proxy",
     );
     push(options.dns_mode == "native", "dns_mode=native");
+    // Linux platform applies these in sing-tun rules()
+    // (tun_linux.go); other hosts own them likewise.
+    push(options.iproute2_table_index != 0, "iproute2_table_index");
+    push(options.iproute2_rule_index != 0, "iproute2_rule_index");
+    push(!options.include_interface.is_empty(), "include_interface");
+    push(!options.exclude_interface.is_empty(), "exclude_interface");
+    push(!options.include_uid.is_empty(), "include_uid");
+    push(!options.include_uid_range.is_empty(), "include_uid_range");
+    push(!options.exclude_uid.is_empty(), "exclude_uid");
+    push(!options.exclude_uid_range.is_empty(), "exclude_uid_range");
     out
 }
 
@@ -301,8 +315,6 @@ fn unimplemented_platform_fields(options: &TunOptions) -> Vec<String> {
         options.auto_redirect_iproute2_fallback_rule_index != 0,
         "auto_redirect_iproute2_fallback_rule_index",
     );
-    push(options.iproute2_table_index != 0, "iproute2_table_index");
-    push(options.iproute2_rule_index != 0, "iproute2_rule_index");
     push(options.netns.is_some(), "netns");
     push(options.multi_queue, "multi_queue");
     push(options.exclude_mptcp, "exclude_mptcp");
@@ -312,12 +324,6 @@ fn unimplemented_platform_fields(options: &TunOptions) -> Vec<String> {
         !options.route_exclude_address_set.is_empty(),
         "route_exclude_address_set",
     );
-    push(!options.include_interface.is_empty(), "include_interface");
-    push(!options.exclude_interface.is_empty(), "exclude_interface");
-    push(!options.include_uid.is_empty(), "include_uid");
-    push(!options.include_uid_range.is_empty(), "include_uid_range");
-    push(!options.exclude_uid.is_empty(), "exclude_uid");
-    push(!options.exclude_uid_range.is_empty(), "exclude_uid_range");
     push(
         !options.include_android_user.is_empty(),
         "include_android_user",
@@ -695,6 +701,10 @@ async fn run_stack(
     let PacketChannel {
         tx: host_tx,
         rx: mut host_rx,
+        // Held for the stack task's lifetime: dropping it runs
+        // platform teardown (Linux route/rule cleanup) when the
+        // task ends or is aborted on shutdown.
+        close_guard: _close_guard,
     } = channel;
     // protocol/tun/inbound.go MTU default (non-Android/non-NE): 65535.
     let mtu = if options.mtu == 0 {

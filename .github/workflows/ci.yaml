@@ -137,3 +137,16 @@ jobs:
           ls "$LIBCLANG_PATH"/libclang.so*
           export BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-linux-android21 --sysroot=$NDK_LLVM/sysroot"
           cargo check -p sing-box-ffi --target aarch64-linux-android
+  tun-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tun-matrix
+      - uses: rui314/setup-mold@v1
+      - run: cargo build -p sing-box-box --bin sing-box
+      - name: Real TUN matrix (netns, auto_route/strict/DNS/IPv6/cleanup)
+        run: sudo bash scripts/tun-matrix.sh target/debug/sing-box

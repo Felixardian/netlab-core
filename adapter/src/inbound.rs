@@ -8,6 +8,14 @@ use tokio::sync::mpsc;
 pub struct PacketChannel {
     pub tx: mpsc::Sender<Vec<u8>>,
     pub rx: mpsc::Receiver<Vec<u8>>,
+    /// Platform teardown guard: dropped when the channel (and
+    /// thus the TUN stack task owning it) goes away. The Linux
+    /// desktop platform parks its route/rule cleanup here so
+    /// stop/reload removes policy routing deterministically
+    /// instead of relying on pump threads noticing a closed
+    /// channel (a reader blocked in `read()` never does, which
+    /// left stale rules behind and broke the next start).
+    pub close_guard: Option<Box<dyn Send>>,
 }
 
 impl PacketChannel {
@@ -16,8 +24,16 @@ impl PacketChannel {
         let (a_tx, b_rx) = mpsc::channel(1024);
         let (b_tx, a_rx) = mpsc::channel(1024);
         (
-            PacketChannel { tx: a_tx, rx: a_rx },
-            PacketChannel { tx: b_tx, rx: b_rx },
+            PacketChannel {
+                tx: a_tx,
+                rx: a_rx,
+                close_guard: None,
+            },
+            PacketChannel {
+                tx: b_tx,
+                rx: b_rx,
+                close_guard: None,
+            },
         )
     }
 }

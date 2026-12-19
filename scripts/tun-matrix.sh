@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# Real-device TUN matrix (Linux): runs the built sing-box binary
+# against a real /dev/net/tun interface inside a throwaway
+# user+network namespace, so auto_route policy routing, fwmark
+# anti-loop, strict_route, DNS hijack, IPv6 and stop cleanup are
+# exercised on the real kernel data plane without touching the
+# host routing table.
+#
+# Topology inside the namespace:
+#   app traffic --official sing-tun policy rules 9000-9010-->
+#     table 2022 default dev sbtun0 --> userspace stack -->
+#     direct outbound (iif=lo, non-tun source, falls through
+#     to main table: the official anti-loop) --> veth upstream
+#     10.99.0.2 / fd99::2 (echo servers)
+# If the anti-loop rule ordering breaks, direct egress
+# re-enters the tun and the TCP/UDP cases time out instead of
+# echoing: that is the auto_route self-swallow failure this
+# matrix exists to catch.
+#
+# Usage: scripts/tun-matrix.sh [path-to-sing-box-binary]
+# Requires: unshare (userns+netns), iproute2, python3, ping.
+# On a real VM/host run as root the same script works; the
+# namespace keeps every route/rule change disposable either way.
+set -u
+
+BIN="${1:-target/debug/sing-box}"
+case "$BIN" in
+  /*) ;;
+  *) BIN="$(pwd)/$BIN" ;;
+esac
+
+if [ "${SB_TUN_MATRIX_NS:-}" != "1" ]; then
+  if [ ! -x "$BIN" ]; then
+    echo "FAIL: binary not executable: $BIN (build it first)" >&2
+    exit 2
+  fi
+  # Re-exec inside a fresh network namespace: plain netns when
+  # privileged (CI sudo / real root), user+netns otherwise.
+  if unshare -n true 2>/dev/null; then
+    SB_TUN_MATRIX_NS=1 exec unshare -n "$0" "$BIN"
+  fi
+  SB_TUN_MATRIX_NS=1 exec unshare -Urn "$0" "$BIN"
+fi
+
+WORK="$(mktemp -d /tmp/sb-tun-matrix.XXXXXX)"
+PASS=0
+FAIL=0
+SKIP=0
+FAILED_CASES=""
+
+cleanup_all() {
+  [ -n "${SB_PID:-}" ] && kill "$SB_PID" 2>/dev/null
+  [ -n "${ECHO_PID:-}" ] && kill "$ECHO_PID" 2>/dev/null
+  rm -rf "$WORK"
+}
+trap cleanup_all EXIT
+
+ok()   { PASS=$((PASS + 1)); echo "ok   - $1"; }
+bad()  { FAIL=$((FAIL + 1)); FAILED_CASES="$FAILED_CASES $1"; echo "FAIL - $1"; }
+check() { # check <name> <command...>
+  local name="$1"; shift
+  if "$@" >"$WORK/last.out" 2>&1; then ok "$name"; else bad "$name"; sed 's/^/       /' "$WORK/last.out" | head -5; fi
+}
+# Data-plane probes need connect()/sendto() to non-loopback
+# addresses. Some sandboxes intercept those with EPERM even
+# inside a private netns; detect that up front and skip (loudly)
+# instead of reporting false kernel failures. CI runners and
+# real VMs do not intercept, so the full matrix runs there.
+DATA_PLANE=1
+check_data() {
+  local name="$1"; shift
+  if [ "$DATA_PLANE" != "1" ]; then
+    SKIP=$((SKIP + 1)); echo "skip - $name (sandbox blocks non-loopback connect)"
+    return
+  fi
+  check "$name" "$@"
+}
+
+# ---- upstream echo servers (TCP+UDP, v4+v6) on the veth peer ----
+cat > "$WORK/echo.py" <<'PY'
+import socket, threading, sys
+def tcp(addr, fam):
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(addr); s.listen(16)
+    while True:
+        c, _ = s.accept()
+        def h(c=c):
+            try:
+                while True:
+                    d = c.recv(65536)
+                    if not d: break
+                    c.sendall(d)
+            except OSError: pass
+            c.close()
+        threading.Thread(target=h, daemon=True).start()
+def udp(addr, fam):
+    s = socket.socket(fam, socket.SOCK_DGRAM)
+    s.bind(addr)
+    while True:
+        d, a = s.recvfrom(65536)
+        s.sendto(d, a)
+for fam, ip in [(socket.AF_INET, "10.99.0.2"), (socket.AF_INET6, "fd99::2")]:
+    threading.Thread(target=tcp, args=((ip, 18080), fam), daemon=True).start()
+    threading.Thread(target=udp, args=((ip, 18081), fam), daemon=True).start()
+print("echo ready", flush=True)
+threading.Event().wait()
+PY
+
+# ---- client probe helper ----
+cat > "$WORK/probe.py" <<'PY'
+import socket, struct, sys
+mode, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+if mode == "tcp":
+    s = socket.socket(fam, socket.SOCK_STREAM); s.settimeout(5)
+    s.connect((host, port)); s.sendall(b"hello tun matrix")
+    data = b""
+    while len(data) < 16:
+        chunk = s.recv(65536)
+        if not chunk: break
+        data += chunk
+    assert data == b"hello tun matrix", data
+elif mode == "udp":
+    s = socket.socket(fam, socket.SOCK_DGRAM); s.settimeout(5)
+    s.sendto(b"udp matrix", (host, port))
+    data, _ = s.recvfrom(65536)
+    assert data == b"udp matrix", data
+elif mode == "dns":
+    # Minimal A query for host.test, expect 10.99.0.2 in answer.
+    qname = b"".join(bytes([len(p)]) + p.encode() for p in "host.test".split(".")) + b"\0"
+    query = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + qname + struct.pack(">HH", 1, 1)
+    s = socket.socket(fam, socket.SOCK_DGRAM); s.settimeout(5)
+    s.sendto(query, (host, port))
+    data, _ = s.recvfrom(65536)
+    assert data[:2] == b"\x12\x34", data.hex()
+    assert socket.inet_aton("10.99.0.2") in data, data.hex()
+print("probe ok")
+PY
+
+write_config() { # write_config <auto_route> <strict_route> <exclude_json>
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "dns": {
+    "servers": [{"type": "hosts", "tag": "hosts",
+                 "predefined": {"host.test": ["10.99.0.2"]}}],
+    "final": "hosts"
+  },
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"],
+    "mtu": 1500, "auto_route": $1, "strict_route": $2,
+    "route_exclude_address": $3
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {
+    "rules": [{"port": 53, "action": "hijack-dns"}],
+    "final": "direct"
+  }
+}
+EOF
+}
+
+start_sb() {
+  "$BIN" run -c "$WORK/config.json" >"$WORK/sb.log" 2>&1 &
+  SB_PID=$!
+  for _ in $(seq 1 50); do
+    ip link show sbtun0 >/dev/null 2>&1 && return 0
+    kill -0 "$SB_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  echo "sing-box did not bring up sbtun0; log:" >&2
+  tail -20 "$WORK/sb.log" >&2
+  return 1
+}
+
+stop_sb() {
+  kill -TERM "$SB_PID" 2>/dev/null
+  # Cleanup deletes every route/rule via iproute2; case C has
+  # ~64 subtracted routes, so allow ample shutdown time.
+  for _ in $(seq 1 300); do
+    kill -0 "$SB_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  kill -KILL "$SB_PID" 2>/dev/null
+  wait "$SB_PID" 2>/dev/null
+  SB_PID=""
+  sleep 0.3
+}
+
+rules_clean() {
+  local dirty=0
+  ip rule show | grep -Eq '^(8999|900[0-9]|9010):' && dirty=1
+  ip -6 rule show | grep -Eq '^(8999|900[0-9]|9010):' && dirty=1
+  [ -n "$(ip route show table 2022)" ] && dirty=1
+  [ -n "$(ip -6 route show table 2022)" ] && dirty=1
+  ip link show sbtun0 >/dev/null 2>&1 && dirty=1
+  if [ "$dirty" = 1 ]; then
+    echo "residue: rules:"; ip rule show; ip -6 rule show
+    echo "residue: table 2022:"; ip route show table 2022; ip -6 route show table 2022
+    echo "residue: links:"; ip -o link show
+    return 1
+  fi
+}
+
+# ---- namespace topology ----
+ip link set lo up
+ip link add veth0 type veth peer name veth1
+ip addr add 10.99.0.1/24 dev veth0
+ip addr add 10.99.0.2/24 dev veth1
+ip -6 addr add fd99::1/64 dev veth0 nodad
+ip -6 addr add fd99::2/64 dev veth1 nodad
+ip link set veth0 up
+ip link set veth1 up
+
+python3 "$WORK/echo.py" >"$WORK/echo.log" 2>&1 &
+ECHO_PID=$!
+sleep 0.5
+if ! python3 "$WORK/probe.py" tcp 10.99.0.2 18080 >/dev/null 2>&1; then
+  DATA_PLANE=0
+  echo "note: data-plane preflight blocked (EPERM); control-plane + cleanup cases still run"
+fi
+
+echo "== case A: auto_route + strict_route =="
+write_config true true '[]'
+if start_sb; then
+  check "A tun interface up with addresses" sh -c \
+    'ip addr show sbtun0 | grep -q "172.19.0.1/24" && ip -6 addr show sbtun0 | grep -q "fdfe:dcba:9876::1/126"'
+  check "A official rule layout 9000-9010" sh -c '
+    ip rule show | grep -q "^9000:.*to 172.19.0.0/24 lookup 2022" &&
+    ip rule show | grep -q "^9001:.*lookup 2022 suppress_prefixlength 0" &&
+    ip rule show | grep -q "^9002:.*not from all dport 53 lookup main suppress_prefixlength 0" &&
+    ip rule show | grep -q "^9003:.*not from all iif lo lookup 2022" &&
+    ip rule show | grep -q "^9010:.*nop" &&
+    ip -6 rule show | grep -q "^9004:.*lookup 2022" &&
+    ! ip rule show | grep -q fwmark'
+  check "A strict_route both families: no unreachable" sh -c \
+    '! ip rule show | grep -q unreachable && ! ip -6 rule show | grep -q unreachable'
+  check "A table 2022 default v4+v6 via tun" sh -c \
+    'ip route show table 2022 | grep -q "^default dev sbtun0" && ip -6 route show table 2022 | grep -q "^default dev sbtun0"'
+  check_data "A TCP echo via tun (anti-loop)" \
+    python3 "$WORK/probe.py" tcp 10.99.0.2 18080
+  check_data "A UDP echo via tun" \
+    python3 "$WORK/probe.py" udp 10.99.0.2 18081
+  check_data "A ICMP echo to tun address" \
+    ping -c 1 -W 3 172.19.0.1
+  check_data "A DNS hijack at 172.19.0.2" \
+    python3 "$WORK/probe.py" dns 172.19.0.2 53
+  check_data "A DNS hijack via port-53 rule (8.8.8.8)" \
+    python3 "$WORK/probe.py" dns 8.8.8.8 53
+  check_data "A IPv6 TCP echo via tun" \
+    python3 "$WORK/probe.py" tcp fd99::2 18080
+  check_data "A IPv6 UDP echo via tun" \
+    python3 "$WORK/probe.py" udp fd99::2 18081
+  check_data "A IPv6 ICMP echo to tun address" \
+    ping -6 -c 1 -W 3 fdfe:dcba:9876::1
+  stop_sb
+  check "A stop cleanup: rules/table/interface gone" rules_clean
+else
+  bad "A start"
+fi
+
+echo "== case B: auto_route off =="
+write_config false false '[]'
+if start_sb; then
+  check "B no auto_route rules (9000-9010)" sh -c \
+    '! ip rule show | grep -Eq "^(900[0-9]|9010):" && ! ip -6 rule show | grep -Eq "^(900[0-9]|9010):"'
+  check "B v6 oif rule + ::/0 table route (official non-auto_route)" sh -c \
+    'ip -6 rule show | grep -q "^8999:.*oif sbtun0 lookup 2022" && ip -6 route show table 2022 | grep -q "^default dev sbtun0"'
+  check "B v4 table 2022 empty" sh -c \
+    '[ -z "$(ip route show table 2022)" ]'
+  check_data "B upstream still reachable via main table" \
+    python3 "$WORK/probe.py" tcp 10.99.0.2 18080
+  stop_sb
+  check "B stop cleanup" rules_clean
+else
+  bad "B start"
+fi
+
+echo "== case C: auto_route + route_exclude_address =="
+write_config true false '["10.99.0.2/32"]'
+if start_sb; then
+  check "C exclude subtracted from table routes (no default)" sh -c \
+    '! ip route show table 2022 | grep -q "^default" && ip route show table 2022 | grep -q "^128.0.0.0/1 dev sbtun0"'
+  check_data "C excluded upstream reachable (bypasses tun)" \
+    python3 "$WORK/probe.py" tcp 10.99.0.2 18080
+  check_data "C DNS hijack still active" \
+    python3 "$WORK/probe.py" dns 172.19.0.2 53
+  stop_sb
+  check "C stop cleanup (restart residue check)" rules_clean
+else
+  bad "C start"
+fi
+
+echo "== case D: strict_route v4-only blocks v6 =="
+cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24"], "mtu": 1500,
+    "auto_route": true, "strict_route": true
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {"final": "direct"}
+}
+EOF
+if start_sb; then
+  check "D v6 unreachable, v4 not" sh -c \
+    'ip -6 rule show | grep -q unreachable && ! ip rule show | grep -q unreachable'
+  stop_sb
+  check "D stop cleanup" rules_clean
+else
+  bad "D start"
+fi
+
+echo
+echo "tun-matrix: $PASS passed, $FAIL failed, $SKIP skipped${FAILED_CASES:+ (failed:$FAILED_CASES)}"
+[ "$FAIL" -eq 0 ]
