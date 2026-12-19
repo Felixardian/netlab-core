@@ -46,7 +46,7 @@ x509-parser = { workspace = true }
 arti-client = { workspace = true }
 tor-rtcompat = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
 
 # rquickjs-sys ships no pre-generated bindings for aarch64-linux-android;

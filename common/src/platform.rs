@@ -1485,6 +1485,10 @@ fn set_tproxy_options(fd: i32, is_ipv6: bool, is_udp: bool) -> io::Result<()> {
     setsockopt_i32(fd, libc::SOL_IP, libc::IP_TRANSPARENT, 1)?;
     if is_ipv6 {
         setsockopt_i32(fd, libc::SOL_IPV6, libc::IPV6_TRANSPARENT, 1)?;
+        // Dual-stack wildcard would collide with the IPv4
+        // listener on the same port (auto_redirect binds
+        // both families).
+        setsockopt_i32(fd, libc::SOL_IPV6, libc::IPV6_V6ONLY, 1)?;
     }
     if is_udp {
         setsockopt_i32(fd, libc::SOL_IP, libc::IP_RECVORIGDSTADDR, 1)?;
