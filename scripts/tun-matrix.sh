@@ -366,6 +366,10 @@ EOF
       python3 "$WORK/probe.py" dns 8.8.8.8 53; then
       echo "--- E DNS debug: nft table ---"; nft list table inet sing-box 2>&1 | head -30
       echo "--- E DNS debug: ip rule ---"; ip rule show; ip route show table 2023
+      echo "--- E DNS debug: rp_filter/route/ss ---"
+      sysctl net.ipv4.conf.all.rp_filter net.ipv4.conf.lo.rp_filter net.ipv4.conf.default.rp_filter 2>&1
+      ip route get 8.8.8.8 2>&1; ip route get 8.8.8.8 mark 0x2023 2>&1
+      ss -ulnp 2>&1 | head -20
       echo "--- E DNS debug: sb.log tail ---"; tail -30 "$WORK/sb.log"
     fi
     check_data "E IPv6 TCP echo via auto_redirect" \

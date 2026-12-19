@@ -169,29 +169,29 @@ fn render_auto_redirect_nft(options: &TunOptions, name: &str, port: u16) -> Stri
     let mut mark = String::new();
     if v4_include.is_empty() && v6_include.is_empty() {
         redirect.push_str(&format!(
-            "    meta l4proto {{ tcp, udp }} tproxy to :{port} meta mark set {input_mark:#x}\n"
+            "    meta l4proto {{ tcp, udp }} counter tproxy to :{port} meta mark set {input_mark:#x}\n"
         ));
         mark.push_str(&format!(
-            "    meta l4proto {{ tcp, udp }} meta mark set {input_mark:#x}\n"
+            "    meta l4proto {{ tcp, udp }} counter meta mark set {input_mark:#x}\n"
         ));
     } else {
         if !v4_include.is_empty() {
             redirect.push_str(&format!(
-                "    ip daddr {{ {} }} meta l4proto {{ tcp, udp }} tproxy to :{port} meta mark set {input_mark:#x}\n",
+                "    ip daddr {{ {} }} meta l4proto {{ tcp, udp }} counter tproxy to :{port} meta mark set {input_mark:#x}\n",
                 v4_include.join(", ")
             ));
             mark.push_str(&format!(
-                "    ip daddr {{ {} }} meta l4proto {{ tcp, udp }} meta mark set {input_mark:#x}\n",
+                "    ip daddr {{ {} }} meta l4proto {{ tcp, udp }} counter meta mark set {input_mark:#x}\n",
                 v4_include.join(", ")
             ));
         }
         if !v6_include.is_empty() {
             redirect.push_str(&format!(
-                "    ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} tproxy to :{port} meta mark set {input_mark:#x}\n",
+                "    ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} counter tproxy to :{port} meta mark set {input_mark:#x}\n",
                 v6_include.join(", ")
             ));
             mark.push_str(&format!(
-                "    ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} meta mark set {input_mark:#x}\n",
+                "    ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} counter meta mark set {input_mark:#x}\n",
                 v6_include.join(", ")
             ));
         }
