@@ -1,9 +1,26 @@
-use singbox::tun::PacketChannel;
+//! TUN inbound tests over the in-memory packet channel.
+//!
+//! Packet construction/parsing helpers below validate lengths,
+//! IHL / TCP data-offset (variable-length headers incl. IP and
+//! TCP options), IP total/payload length and checksums, and
+//! never index unchecked: a malformed packet parses to `None`,
+//! it does not panic the test.
+
+use singbox::tun::{PacketChannel, TunHandle, TunStats};
 use singbox::Engine;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
+
+const PROTO_ICMPV4: u8 = 1;
+const PROTO_TCP: u8 = 6;
+const PROTO_UDP: u8 = 17;
+const PROTO_ICMPV6: u8 = 58;
+
+// ----------------------------------------------------------------
+// Checksums (RFC 1071) and packet builders
+// ----------------------------------------------------------------
 
 fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
@@ -20,18 +37,144 @@ fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, payload: &[u8]) -> Vec<u8> {
-    let total = 20 + payload.len();
+/// Checksum over a pseudo-header + transport segment. With the
+/// segment's checksum field zeroed this computes the value to
+/// store; with it filled in, a valid segment yields 0.
+fn transport_checksum(src: IpAddr, dst: IpAddr, protocol: u8, segment: &[u8]) -> u16 {
+    let mut pseudo = Vec::new();
+    match (src, dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            pseudo.extend_from_slice(&src.octets());
+            pseudo.extend_from_slice(&dst.octets());
+            pseudo.extend_from_slice(&[0, protocol]);
+            pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            pseudo.extend_from_slice(&src.octets());
+            pseudo.extend_from_slice(&dst.octets());
+            pseudo.extend_from_slice(&(segment.len() as u32).to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, protocol]);
+        }
+        _ => panic!("address family mismatch: {src} -> {dst}"),
+    }
+    pseudo.extend_from_slice(segment);
+    checksum(&pseudo)
+}
+
+fn ipv4_packet_with_options(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    protocol: u8,
+    payload: &[u8],
+    options: &[u8],
+) -> Vec<u8> {
+    assert_eq!(options.len() % 4, 0, "IP options must be 4-byte padded");
+    let header_len = 20 + options.len();
+    let total = header_len + payload.len();
     let mut packet = Vec::with_capacity(total);
-    packet.extend_from_slice(&[0x45, 0]);
+    packet.push(0x40 | (header_len / 4) as u8);
+    packet.push(0);
     packet.extend_from_slice(&(total as u16).to_be_bytes());
     packet.extend_from_slice(&[0, 1, 0x40, 0, 64, protocol, 0, 0]);
     packet.extend_from_slice(&src.octets());
     packet.extend_from_slice(&dst.octets());
+    packet.extend_from_slice(options);
     let sum = checksum(&packet);
     packet[10..12].copy_from_slice(&sum.to_be_bytes());
     packet.extend_from_slice(payload);
     packet
+}
+
+fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, payload: &[u8]) -> Vec<u8> {
+    ipv4_packet_with_options(src, dst, protocol, payload, &[])
+}
+
+fn ipv6_packet(src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, payload: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(40 + payload.len());
+    packet.extend_from_slice(&[0x60, 0, 0, 0]);
+    packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    packet.extend_from_slice(&[next_header, 64]);
+    packet.extend_from_slice(&src.octets());
+    packet.extend_from_slice(&dst.octets());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+fn ip_packet(src: IpAddr, dst: IpAddr, protocol: u8, payload: &[u8]) -> Vec<u8> {
+    match (src, dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => ipv4_packet(src, dst, protocol, payload),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => ipv6_packet(src, dst, protocol, payload),
+        _ => panic!("address family mismatch: {src} -> {dst}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tcp_segment_with_options(
+    src: IpAddr,
+    src_port: u16,
+    dst: IpAddr,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+    tcp_options: &[u8],
+    ip_options: &[u8],
+) -> Vec<u8> {
+    assert_eq!(
+        tcp_options.len() % 4,
+        0,
+        "TCP options must be 4-byte padded"
+    );
+    let header_len = 20 + tcp_options.len();
+    let mut segment = Vec::new();
+    segment.extend_from_slice(&src_port.to_be_bytes());
+    segment.extend_from_slice(&dst_port.to_be_bytes());
+    segment.extend_from_slice(&seq.to_be_bytes());
+    segment.extend_from_slice(&ack.to_be_bytes());
+    segment.push(((header_len / 4) as u8) << 4);
+    segment.push(flags);
+    segment.extend_from_slice(&65535u16.to_be_bytes());
+    segment.extend_from_slice(&[0, 0, 0, 0]);
+    segment.extend_from_slice(tcp_options);
+    segment.extend_from_slice(payload);
+    let sum = transport_checksum(src, dst, PROTO_TCP, &segment);
+    segment[16..18].copy_from_slice(&sum.to_be_bytes());
+    match (src, dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            ipv4_packet_with_options(src, dst, PROTO_TCP, &segment, ip_options)
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            assert!(ip_options.is_empty(), "IPv6 has no header options");
+            ipv6_packet(src, dst, PROTO_TCP, &segment)
+        }
+        _ => panic!("address family mismatch: {src} -> {dst}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tcp_segment_ip(
+    src: IpAddr,
+    src_port: u16,
+    dst: IpAddr,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    tcp_segment_with_options(
+        src,
+        src_port,
+        dst,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        payload,
+        &[],
+        &[],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -45,29 +188,108 @@ fn tcp_segment(
     flags: u8,
     payload: &[u8],
 ) -> Vec<u8> {
+    tcp_segment_ip(
+        src.into(),
+        src_port,
+        dst.into(),
+        dst_port,
+        seq,
+        ack,
+        flags,
+        payload,
+    )
+}
+
+fn udp_packet(src: IpAddr, src_port: u16, dst: IpAddr, dst_port: u16, payload: &[u8]) -> Vec<u8> {
     let mut segment = Vec::new();
     segment.extend_from_slice(&src_port.to_be_bytes());
     segment.extend_from_slice(&dst_port.to_be_bytes());
-    segment.extend_from_slice(&seq.to_be_bytes());
-    segment.extend_from_slice(&ack.to_be_bytes());
-    segment.extend_from_slice(&[0x50, flags]);
-    segment.extend_from_slice(&65535u16.to_be_bytes());
-    segment.extend_from_slice(&[0, 0, 0, 0]);
+    segment.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    segment.extend_from_slice(&[0, 0]);
     segment.extend_from_slice(payload);
-    let mut pseudo = Vec::new();
-    pseudo.extend_from_slice(&src.octets());
-    pseudo.extend_from_slice(&dst.octets());
-    pseudo.extend_from_slice(&[0, 6]);
-    pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
-    pseudo.extend_from_slice(&segment);
-    let sum = checksum(&pseudo);
-    segment[16..18].copy_from_slice(&sum.to_be_bytes());
-    ipv4_packet(src, dst, 6, &segment)
+    let sum = transport_checksum(src, dst, PROTO_UDP, &segment);
+    // A computed zero is transmitted as all-ones (RFC 768).
+    let sum = if sum == 0 { 0xffff } else { sum };
+    segment[6..8].copy_from_slice(&sum.to_be_bytes());
+    ip_packet(src, dst, PROTO_UDP, &segment)
+}
+
+fn icmp_echo_packet(src: IpAddr, dst: IpAddr, id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+    let (protocol, kind) = match src {
+        IpAddr::V4(_) => (PROTO_ICMPV4, 8),
+        IpAddr::V6(_) => (PROTO_ICMPV6, 128),
+    };
+    let mut message = vec![kind, 0, 0, 0];
+    message.extend_from_slice(&id.to_be_bytes());
+    message.extend_from_slice(&seq.to_be_bytes());
+    message.extend_from_slice(payload);
+    let sum = match src {
+        IpAddr::V4(_) => checksum(&message),
+        IpAddr::V6(_) => transport_checksum(src, dst, protocol, &message),
+    };
+    message[2..4].copy_from_slice(&sum.to_be_bytes());
+    ip_packet(src, dst, protocol, &message)
+}
+
+// ----------------------------------------------------------------
+// Packet parsers: every length/offset/checksum validated, no
+// unchecked indexing, variable-length headers supported.
+// ----------------------------------------------------------------
+
+struct IpView {
+    src: IpAddr,
+    dst: IpAddr,
+    protocol: u8,
+    payload: Vec<u8>,
+}
+
+fn parse_ip_packet(packet: &[u8]) -> Option<IpView> {
+    match packet.first()? >> 4 {
+        4 => {
+            if packet.len() < 20 {
+                return None;
+            }
+            let header_len = (packet[0] & 0x0f) as usize * 4;
+            let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            if header_len < 20 || total_len < header_len || total_len > packet.len() {
+                return None;
+            }
+            if checksum(&packet[..header_len]) != 0 {
+                return None;
+            }
+            Some(IpView {
+                src: Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]).into(),
+                dst: Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]).into(),
+                protocol: packet[9],
+                payload: packet[header_len..total_len].to_vec(),
+            })
+        }
+        6 => {
+            if packet.len() < 40 {
+                return None;
+            }
+            let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            if 40 + payload_len > packet.len() {
+                return None;
+            }
+            let mut src = [0u8; 16];
+            let mut dst = [0u8; 16];
+            src.copy_from_slice(&packet[8..24]);
+            dst.copy_from_slice(&packet[24..40]);
+            Some(IpView {
+                src: Ipv6Addr::from(src).into(),
+                dst: Ipv6Addr::from(dst).into(),
+                protocol: packet[6],
+                payload: packet[40..40 + payload_len].to_vec(),
+            })
+        }
+        _ => None,
+    }
 }
 
 struct TcpView {
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
+    src: IpAddr,
+    dst: IpAddr,
     src_port: u16,
     dst_port: u16,
     seq: u32,
@@ -77,15 +299,21 @@ struct TcpView {
 }
 
 fn parse_tcp(packet: &[u8]) -> Option<TcpView> {
-    if packet.len() < 40 || packet[9] != 6 {
+    let ip = parse_ip_packet(packet)?;
+    let segment = &ip.payload;
+    if ip.protocol != PROTO_TCP || segment.len() < 20 {
         return None;
     }
-    let ihl = (packet[0] & 0x0f) as usize * 4;
-    let segment = &packet[ihl..];
     let data_offset = (segment[12] >> 4) as usize * 4;
+    if data_offset < 20 || data_offset > segment.len() {
+        return None;
+    }
+    if transport_checksum(ip.src, ip.dst, PROTO_TCP, segment) != 0 {
+        return None;
+    }
     Some(TcpView {
-        src: Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]),
-        dst: Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
+        src: ip.src,
+        dst: ip.dst,
         src_port: u16::from_be_bytes([segment[0], segment[1]]),
         dst_port: u16::from_be_bytes([segment[2], segment[3]]),
         seq: u32::from_be_bytes([segment[4], segment[5], segment[6], segment[7]]),
@@ -95,8 +323,173 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpView> {
     })
 }
 
-async fn echo_server() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+struct UdpView {
+    src: IpAddr,
+    dst: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    payload: Vec<u8>,
+}
+
+fn parse_udp(packet: &[u8]) -> Option<UdpView> {
+    let ip = parse_ip_packet(packet)?;
+    let segment = &ip.payload;
+    if ip.protocol != PROTO_UDP || segment.len() < 8 {
+        return None;
+    }
+    let length = u16::from_be_bytes([segment[4], segment[5]]) as usize;
+    if length < 8 || length > segment.len() {
+        return None;
+    }
+    let segment = &segment[..length];
+    let stored = u16::from_be_bytes([segment[6], segment[7]]);
+    // Zero checksum is legal only for IPv4 (RFC 768); IPv6
+    // requires a real checksum (RFC 8200 §8.1).
+    if stored == 0 {
+        if ip.src.is_ipv6() {
+            return None;
+        }
+    } else if transport_checksum(ip.src, ip.dst, PROTO_UDP, segment) != 0 {
+        return None;
+    }
+    Some(UdpView {
+        src: ip.src,
+        dst: ip.dst,
+        src_port: u16::from_be_bytes([segment[0], segment[1]]),
+        dst_port: u16::from_be_bytes([segment[2], segment[3]]),
+        payload: segment[8..].to_vec(),
+    })
+}
+
+struct IcmpView {
+    src: IpAddr,
+    dst: IpAddr,
+    kind: u8,
+    code: u8,
+    /// Message bytes after type/code/checksum (id+seq for echo,
+    /// 4 unused bytes + quoted original for unreachable).
+    rest: Vec<u8>,
+}
+
+fn parse_icmp(packet: &[u8]) -> Option<IcmpView> {
+    let ip = parse_ip_packet(packet)?;
+    let expected = match ip.src {
+        IpAddr::V4(_) => PROTO_ICMPV4,
+        IpAddr::V6(_) => PROTO_ICMPV6,
+    };
+    let message = &ip.payload;
+    if ip.protocol != expected || message.len() < 4 {
+        return None;
+    }
+    let valid = match ip.src {
+        IpAddr::V4(_) => checksum(message) == 0,
+        IpAddr::V6(_) => transport_checksum(ip.src, ip.dst, PROTO_ICMPV6, message) == 0,
+    };
+    if !valid {
+        return None;
+    }
+    Some(IcmpView {
+        src: ip.src,
+        dst: ip.dst,
+        kind: message[0],
+        code: message[1],
+        rest: message[4..].to_vec(),
+    })
+}
+
+#[test]
+fn packet_helpers_validate_lengths_offsets_and_checksums() {
+    let client: IpAddr = Ipv4Addr::new(172, 19, 0, 3).into();
+    let server: IpAddr = Ipv4Addr::new(127, 0, 0, 1).into();
+
+    // Variable-length headers: IP options (4 NOPs) + TCP options
+    // (MSS) must not shift the payload.
+    let packet = tcp_segment_with_options(
+        client,
+        12345,
+        server,
+        80,
+        1000,
+        0,
+        0x18,
+        b"data",
+        &[2, 4, 0x05, 0xb4],
+        &[1, 1, 1, 1],
+    );
+    let view = parse_tcp(&packet).expect("options packet parses");
+    assert_eq!(view.payload, b"data");
+    assert_eq!((view.src_port, view.dst_port), (12345, 80));
+
+    // Truncation at any layer parses to None, never panics.
+    for cut in [0, 1, 10, 19, 20, 30, packet.len() - 1] {
+        assert!(parse_tcp(&packet[..cut]).is_none(), "cut={cut}");
+        assert!(parse_ip_packet(&packet[..cut]).is_none(), "cut={cut}");
+    }
+
+    // Bogus IHL / total length / data offset / checksums.
+    let mut bad = packet.clone();
+    bad[0] = 0x44; // IHL below the 20-byte minimum
+    assert!(parse_ip_packet(&bad).is_none());
+    let mut bad = packet.clone();
+    bad[2..4].copy_from_slice(&((packet.len() + 4) as u16).to_be_bytes());
+    assert!(
+        parse_ip_packet(&bad).is_none(),
+        "total length beyond packet"
+    );
+    let mut bad = packet.clone();
+    bad[8] ^= 0xff; // TTL flip breaks the header checksum
+    assert!(parse_ip_packet(&bad).is_none(), "header checksum");
+    let mut bad = tcp_segment_ip(client, 1, server, 2, 0, 0, 0x02, &[]);
+    let offset_at = 20 + 12;
+    bad[offset_at] = 0x40; // data offset 16 < 20
+    assert!(parse_tcp(&bad).is_none(), "data offset below minimum");
+    let mut bad = tcp_segment_ip(client, 1, server, 2, 0, 0, 0x02, &[]);
+    bad[offset_at] = 0xf0; // data offset beyond the segment
+    assert!(parse_tcp(&bad).is_none(), "data offset beyond segment");
+    let mut bad = tcp_segment_ip(client, 1, server, 2, 0, 0, 0x02, &[]);
+    bad[20 + 16] ^= 0xff; // TCP checksum
+    assert!(parse_tcp(&bad).is_none(), "tcp checksum");
+
+    // UDP length field and checksum, IPv4 zero-checksum allowance,
+    // IPv6 zero-checksum rejection.
+    let udp = udp_packet(client, 53000, server, 53, b"query");
+    assert_eq!(parse_udp(&udp).unwrap().payload, b"query");
+    let mut bad = udp.clone();
+    bad[20 + 4..20 + 6].copy_from_slice(&4u16.to_be_bytes());
+    assert!(parse_udp(&bad).is_none(), "udp length below header");
+    let mut bad = udp.clone();
+    bad[20 + 4..20 + 6].copy_from_slice(&1024u16.to_be_bytes());
+    assert!(parse_udp(&bad).is_none(), "udp length beyond packet");
+    let mut bad = udp.clone();
+    bad[20 + 6] ^= 0xff;
+    assert!(parse_udp(&bad).is_none(), "udp checksum");
+    let v6_client: IpAddr = "fd00::3".parse().unwrap();
+    let v6_server: IpAddr = Ipv6Addr::LOCALHOST.into();
+    let udp6 = udp_packet(v6_client, 53000, v6_server, 53, b"query");
+    assert_eq!(parse_udp(&udp6).unwrap().payload, b"query");
+    let mut bad = udp6.clone();
+    bad[40 + 6..40 + 8].copy_from_slice(&[0, 0]);
+    assert!(parse_udp(&bad).is_none(), "ipv6 udp zero checksum");
+    assert!(
+        parse_udp(&udp6[..udp6.len() - 1]).is_none(),
+        "ipv6 truncated"
+    );
+
+    // ICMP echo round-trips through the parser for both families.
+    let echo = icmp_echo_packet(client, server, 0x1234, 7, b"ping");
+    let view = parse_icmp(&echo).unwrap();
+    assert_eq!((view.kind, view.code), (8, 0));
+    assert_eq!(&view.rest[..4], &[0x12, 0x34, 0, 7]);
+    let echo6 = icmp_echo_packet(v6_client, v6_server, 0x1234, 7, b"ping");
+    assert_eq!(parse_icmp(&echo6).unwrap().kind, 128);
+}
+
+// ----------------------------------------------------------------
+// Echo servers and channel helpers
+// ----------------------------------------------------------------
+
+async fn echo_server_on(bind: &str) -> SocketAddr {
+    let listener = TcpListener::bind(bind).await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
@@ -119,6 +512,40 @@ async fn echo_server() -> SocketAddr {
     addr
 }
 
+async fn echo_server() -> SocketAddr {
+    echo_server_on("127.0.0.1:0").await
+}
+
+async fn udp_echo_server_on(bind: &str) -> SocketAddr {
+    let socket = UdpSocket::bind(bind).await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            let _ = socket.send_to(&buf[..n], peer).await;
+        }
+    });
+    addr
+}
+
+async fn recv_packet(host: &mut PacketChannel) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(30), host.rx.recv())
+        .await
+        .expect("packet timeout")
+        .expect("channel closed")
+}
+
+/// Nothing may come back: used for drop-method rejects and for
+/// malformed packets that must be discarded.
+async fn expect_silence(host: &mut PacketChannel) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), host.rx.recv())
+            .await
+            .is_err(),
+        "expected silence, got a packet back"
+    );
+}
+
 async fn recv_tcp(channel: &mut PacketChannel) -> TcpView {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -131,6 +558,139 @@ async fn recv_tcp(channel: &mut PacketChannel) -> TcpView {
     .await
     .expect("timed out waiting for TCP packet")
 }
+
+async fn recv_udp(channel: &mut PacketChannel) -> UdpView {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let packet = channel.rx.recv().await.expect("channel closed");
+            if let Some(view) = parse_udp(&packet) {
+                return view;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for UDP packet")
+}
+
+/// Poll a stats condition with a deadline instead of sleeping a
+/// fixed duration and hoping the stack caught up.
+async fn wait_for_stats(
+    handle: &TunHandle,
+    what: &str,
+    condition: impl Fn(TunStats) -> bool,
+) -> TunStats {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let stats = handle.stats();
+        if condition(stats) {
+            return stats;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}; last stats: {stats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// One full TCP echo flow through the stack: SYN, data, FIN.
+/// Shared by the IPv4 and IPv6 cases so both prove the same
+/// handshake/echo/teardown semantics.
+async fn run_tcp_echo_flow(
+    host: &mut PacketChannel,
+    client: IpAddr,
+    client_port: u16,
+    server: IpAddr,
+    server_port: u16,
+    payload: &[u8],
+) {
+    let isn = 1000u32;
+    host.tx
+        .send(tcp_segment_ip(
+            client,
+            client_port,
+            server,
+            server_port,
+            isn,
+            0,
+            0x02,
+            &[],
+        ))
+        .await
+        .unwrap();
+    let synack = recv_tcp(host).await;
+    assert_eq!(synack.src, server);
+    assert_eq!(synack.dst, client);
+    assert_eq!(synack.src_port, server_port);
+    assert_eq!(synack.dst_port, client_port);
+    assert_eq!(synack.flags & 0x12, 0x12, "expected SYN+ACK");
+    assert_eq!(synack.ack, isn + 1);
+    let server_isn = synack.seq;
+
+    host.tx
+        .send(tcp_segment_ip(
+            client,
+            client_port,
+            server,
+            server_port,
+            isn + 1,
+            server_isn + 1,
+            0x18,
+            payload,
+        ))
+        .await
+        .unwrap();
+    let mut echoed = Vec::new();
+    let mut server_seq_end = server_isn + 1;
+    while echoed.len() < payload.len() {
+        let view = recv_tcp(host).await;
+        if !view.payload.is_empty() {
+            server_seq_end = view.seq + view.payload.len() as u32;
+            echoed.extend_from_slice(&view.payload);
+        }
+    }
+    assert_eq!(echoed, payload);
+
+    host.tx
+        .send(tcp_segment_ip(
+            client,
+            client_port,
+            server,
+            server_port,
+            isn + 1 + payload.len() as u32,
+            server_seq_end,
+            0x11,
+            &[],
+        ))
+        .await
+        .unwrap();
+    let mut saw_fin = false;
+    for _ in 0..10 {
+        let view = recv_tcp(host).await;
+        if view.flags & 0x01 != 0 {
+            saw_fin = true;
+            host.tx
+                .send(tcp_segment_ip(
+                    client,
+                    client_port,
+                    server,
+                    server_port,
+                    isn + 2 + payload.len() as u32,
+                    view.seq + 1,
+                    0x10,
+                    &[],
+                ))
+                .await
+                .unwrap();
+            break;
+        }
+    }
+    assert!(saw_fin, "expected FIN from stack after client FIN");
+}
+
+// ----------------------------------------------------------------
+// Flows
+// ----------------------------------------------------------------
 
 #[tokio::test]
 async fn tun_tcp_flow_via_memory_channel_to_direct_echo() {
@@ -147,20 +707,189 @@ async fn tun_tcp_flow_via_memory_channel_to_direct_echo() {
     let (mut host, kernel) = PacketChannel::pair();
     let handle = engine.start_tun("tun-in", kernel).await.unwrap();
 
-    let client = Ipv4Addr::new(172, 19, 0, 3);
-    let server = Ipv4Addr::new(127, 0, 0, 1);
-    let client_port = 12345u16;
-    let server_port = echo.port();
-    let isn = 1000u32;
+    run_tcp_echo_flow(
+        &mut host,
+        Ipv4Addr::new(172, 19, 0, 3).into(),
+        12345,
+        Ipv4Addr::new(127, 0, 0, 1).into(),
+        echo.port(),
+        b"hello tun",
+    )
+    .await;
 
-    // SYN -> SYN-ACK from the userspace stack.
+    let stats = handle.stats();
+    assert_eq!(stats.tcp_flows, 1);
+    assert!(stats.packets_in >= 3 && stats.packets_out >= 3);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn tun_ipv6_tcp_and_udp_via_memory_channel_to_direct_echo() {
+    // IPv6 through the same userspace stack: TCP handshake/echo/
+    // FIN and a NATed UDP roundtrip, both to a ::1 echo server
+    // via the direct outbound.
+    let tcp_echo = echo_server_on("[::1]:0").await;
+    let udp_echo = udp_echo_server_on("[::1]:0").await;
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in",
+        "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"],
+        "mtu": 1500, "stack": "go"
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {"final": "direct"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+
+    let client: IpAddr = "fdfe:dcba:9876::3".parse().unwrap();
+    let server: IpAddr = Ipv6Addr::LOCALHOST.into();
+    run_tcp_echo_flow(
+        &mut host,
+        client,
+        12346,
+        server,
+        tcp_echo.port(),
+        b"hello tun v6",
+    )
+    .await;
+
     host.tx
-        .send(tcp_segment(
+        .send(udp_packet(
             client,
-            client_port,
+            53002,
             server,
-            server_port,
-            isn,
+            udp_echo.port(),
+            b"udp v6",
+        ))
+        .await
+        .unwrap();
+    let reply = recv_udp(&mut host).await;
+    assert_eq!(reply.src, server);
+    assert_eq!(reply.dst, client);
+    assert_eq!(reply.src_port, udp_echo.port());
+    assert_eq!(reply.dst_port, 53002);
+    assert_eq!(reply.payload, b"udp v6");
+
+    let stats = wait_for_stats(&handle, "ipv6 udp forwarded", |s| {
+        s.udp_forwarded + s.udp_rejected >= 1
+    })
+    .await;
+    assert_eq!(stats.tcp_flows, 1);
+    assert_eq!(stats.udp_forwarded, 1);
+    assert_eq!(stats.udp_dropped, 0);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn tun_malformed_packets_dropped_and_valid_still_passes() {
+    // Negative cases: every packet below is malformed in exactly
+    // one way (truncation, bad length fields, bad checksums,
+    // fragmentation, unknown IP version). None may produce a
+    // reply or a flow, and a valid packet right after must still
+    // pass — zero false drops, stack not wedged.
+    let udp_echo = udp_echo_server_on("127.0.0.1:0").await;
+    let udp_echo6 = udp_echo_server_on("[::1]:0").await;
+    let tcp_echo = echo_server().await;
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in",
+        "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"],
+        "mtu": 1500, "stack": "go"
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {"final": "direct"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+
+    let client: IpAddr = Ipv4Addr::new(172, 19, 0, 3).into();
+    let server: IpAddr = Ipv4Addr::new(127, 0, 0, 1).into();
+    let client6: IpAddr = "fdfe:dcba:9876::3".parse().unwrap();
+    let server6: IpAddr = Ipv6Addr::LOCALHOST.into();
+    let good_udp = udp_packet(client, 53100, server, udp_echo.port(), b"still alive");
+
+    let mut malformed: Vec<Vec<u8>> = Vec::new();
+    // Truncated IPv4 header / truncated payload (total length
+    // now beyond the packet).
+    malformed.push(good_udp[..10].to_vec());
+    malformed.push(good_udp[..good_udp.len() - 3].to_vec());
+    // IPv4 header checksum error.
+    let mut bad = good_udp.clone();
+    bad[8] ^= 0xff;
+    malformed.push(bad);
+    // UDP checksum error (nonzero but wrong).
+    let mut bad = good_udp.clone();
+    bad[20 + 6] ^= 0xff;
+    malformed.push(bad);
+    // UDP length field beyond the packet / below the header.
+    let mut bad = good_udp.clone();
+    bad[20 + 4..20 + 6].copy_from_slice(&1024u16.to_be_bytes());
+    malformed.push(bad);
+    let mut bad = good_udp.clone();
+    bad[20 + 4..20 + 6].copy_from_slice(&4u16.to_be_bytes());
+    malformed.push(bad);
+    // Fragmented (MF set): dropped and counted, never reassembled.
+    let mut fragment = good_udp.clone();
+    fragment[6] |= 0x20;
+    fragment[10..12].copy_from_slice(&[0, 0]);
+    let sum = checksum(&fragment[..20]);
+    fragment[10..12].copy_from_slice(&sum.to_be_bytes());
+    malformed.push(fragment);
+    // TCP SYN with a bad checksum: no SYN-ACK, no flow.
+    let mut bad = tcp_segment_ip(client, 42001, server, tcp_echo.port(), 1000, 0, 0x02, &[]);
+    bad[20 + 16] ^= 0xff;
+    malformed.push(bad);
+    // TCP SYN with a data offset beyond the segment (checksum
+    // recomputed so only the offset is wrong).
+    let mut bad = tcp_segment_ip(client, 42002, server, tcp_echo.port(), 1000, 0, 0x02, &[]);
+    bad[20 + 12] = 0xf0;
+    bad[20 + 16..20 + 18].copy_from_slice(&[0, 0]);
+    let sum = transport_checksum(client, server, PROTO_TCP, &bad[20..]);
+    bad[20 + 16..20 + 18].copy_from_slice(&sum.to_be_bytes());
+    malformed.push(bad);
+    // ICMP echo with a bad checksum to the tun address.
+    let mut bad = icmp_echo_packet(client, Ipv4Addr::new(172, 19, 0, 1).into(), 1, 1, b"ping");
+    bad[20 + 2] ^= 0xff;
+    malformed.push(bad);
+    // Unknown IP version.
+    let mut bad = good_udp.clone();
+    bad[0] = 0x55;
+    malformed.push(bad);
+    // IPv6: truncated payload, zero UDP checksum, bad checksum.
+    let good_udp6 = udp_packet(client6, 53101, server6, udp_echo6.port(), b"v6");
+    malformed.push(good_udp6[..good_udp6.len() - 1].to_vec());
+    let mut bad = good_udp6.clone();
+    bad[40 + 6..40 + 8].copy_from_slice(&[0, 0]);
+    malformed.push(bad);
+    let mut bad = good_udp6;
+    bad[40 + 6] ^= 0xff;
+    malformed.push(bad);
+
+    for packet in &malformed {
+        host.tx.send(packet.clone()).await.unwrap();
+    }
+    expect_silence(&mut host).await;
+
+    // The valid packet right after still passes (UDP echo), and
+    // a valid TCP SYN still gets its SYN-ACK: no false drops.
+    host.tx.send(good_udp).await.unwrap();
+    let reply = recv_udp(&mut host).await;
+    assert_eq!(reply.src, server);
+    assert_eq!(reply.dst, client);
+    assert_eq!(reply.payload, b"still alive");
+    // Drain: no late reply to any malformed packet may follow.
+    expect_silence(&mut host).await;
+
+    host.tx
+        .send(tcp_segment_ip(
+            client,
+            42003,
+            server,
+            tcp_echo.port(),
+            1000,
             0,
             0x02,
             &[],
@@ -168,79 +897,17 @@ async fn tun_tcp_flow_via_memory_channel_to_direct_echo() {
         .await
         .unwrap();
     let synack = recv_tcp(&mut host).await;
-    assert_eq!(synack.src, server);
-    assert_eq!(synack.dst, client);
-    assert_eq!(synack.src_port, server_port);
-    assert_eq!(synack.dst_port, client_port);
-    assert_eq!(synack.flags & 0x12, 0x12, "expected SYN+ACK");
-    assert_eq!(synack.ack, isn + 1);
-    let server_isn = synack.seq;
+    assert_eq!(
+        synack.flags & 0x12,
+        0x12,
+        "expected SYN+ACK after malformed batch"
+    );
 
-    // ACK + data -> echoed data segment.
-    host.tx
-        .send(tcp_segment(
-            client,
-            client_port,
-            server,
-            server_port,
-            isn + 1,
-            server_isn + 1,
-            0x18,
-            b"hello tun",
-        ))
-        .await
-        .unwrap();
-    let mut echoed = Vec::new();
-    let mut server_seq_end = server_isn + 1;
-    while echoed.len() < 9 {
-        let view = recv_tcp(&mut host).await;
-        if !view.payload.is_empty() {
-            server_seq_end = view.seq + view.payload.len() as u32;
-            echoed.extend_from_slice(&view.payload);
-        }
-    }
-    assert_eq!(echoed, b"hello tun");
-
-    // ACK echoed data, then FIN; expect FIN from stack.
-    host.tx
-        .send(tcp_segment(
-            client,
-            client_port,
-            server,
-            server_port,
-            isn + 1 + 9,
-            server_seq_end,
-            0x11,
-            &[],
-        ))
-        .await
-        .unwrap();
-    let mut saw_fin = false;
-    for _ in 0..10 {
-        let view = recv_tcp(&mut host).await;
-        if view.flags & 0x01 != 0 {
-            saw_fin = true;
-            // Final ACK.
-            host.tx
-                .send(tcp_segment(
-                    client,
-                    client_port,
-                    server,
-                    server_port,
-                    isn + 2 + 9,
-                    view.seq + 1,
-                    0x10,
-                    &[],
-                ))
-                .await
-                .unwrap();
-            break;
-        }
-    }
-    assert!(saw_fin, "expected FIN from stack after client FIN");
-    let stats = handle.stats();
-    assert_eq!(stats.tcp_flows, 1);
-    assert!(stats.packets_in >= 3 && stats.packets_out >= 3);
+    let stats = wait_for_stats(&handle, "valid udp forwarded", |s| s.udp_forwarded >= 1).await;
+    assert_eq!(stats.fragments_dropped, 1);
+    assert_eq!(stats.tcp_flows, 1, "malformed SYNs must not create flows");
+    assert!(stats.udp_dropped >= 1, "malformed UDP counted: {stats:?}");
+    assert_eq!(stats.udp_forwarded, 1);
     handle.shutdown().await;
 }
 
@@ -262,65 +929,56 @@ async fn tun_udp_dns_hijack_and_udp_nat_and_icmp_echo() {
     let engine = Engine::new(option::parse(json).unwrap());
     let (mut host, kernel) = PacketChannel::pair();
     let handle = engine.start_tun("tun-in", kernel).await.unwrap();
-    let client = Ipv4Addr::new(172, 19, 0, 3);
+    let client: IpAddr = Ipv4Addr::new(172, 19, 0, 3).into();
     // Hijack address = next after tun address (sing-tun Inet4DNSAddress).
-    let dns_addr = Ipv4Addr::new(172, 19, 0, 2);
+    let dns_addr: IpAddr = Ipv4Addr::new(172, 19, 0, 2).into();
 
     // DNS query over UDP to the hijack address.
     let query = singbox::dns::Message::query(7, "host.test", 1).encode();
-    let mut udp = Vec::new();
-    udp.extend_from_slice(&53000u16.to_be_bytes());
-    udp.extend_from_slice(&53u16.to_be_bytes());
-    udp.extend_from_slice(&((8 + query.len()) as u16).to_be_bytes());
-    udp.extend_from_slice(&[0, 0]);
-    udp.extend_from_slice(&query);
     host.tx
-        .send(ipv4_packet(client, dns_addr, 17, &udp))
+        .send(udp_packet(client, 53000, dns_addr, 53, &query))
         .await
         .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(30), host.rx.recv())
-        .await
-        .expect("dns reply timeout")
-        .expect("channel closed");
-    assert_eq!(reply[9], 17, "expected UDP reply");
-    assert_eq!(&reply[12..16], &dns_addr.octets());
-    assert_eq!(&reply[16..20], &client.octets());
-    let resp = singbox::dns::Message::decode(&reply[28..]).unwrap();
+    let reply = parse_udp(&recv_packet(&mut host).await).expect("valid UDP DNS reply");
+    assert_eq!(reply.src, dns_addr);
+    assert_eq!(reply.dst, client);
+    let resp = singbox::dns::Message::decode(&reply.payload).unwrap();
     assert_eq!(resp.answers[0].ip(), Some("127.0.0.1".parse().unwrap()));
 
     // Non-DNS UDP: NATed through the UDP session table to direct
     // (send may fail where UDP egress is unavailable; either way
     // it is forwarded/rejected, never silently dropped).
-    let mut udp2 = Vec::new();
-    udp2.extend_from_slice(&53001u16.to_be_bytes());
-    udp2.extend_from_slice(&123u16.to_be_bytes());
-    udp2.extend_from_slice(&12u16.to_be_bytes());
-    udp2.extend_from_slice(&[0, 0]);
-    udp2.extend_from_slice(b"ntp!");
     host.tx
-        .send(ipv4_packet(client, Ipv4Addr::new(8, 8, 8, 8), 17, &udp2))
+        .send(udp_packet(
+            client,
+            53001,
+            Ipv4Addr::new(8, 8, 8, 8).into(),
+            123,
+            b"ntp!",
+        ))
         .await
         .unwrap();
 
     // ICMP echo request to the tun address: stack replies locally.
-    let mut icmp = vec![8u8, 0, 0, 0, 0, 1, 0, 1];
-    icmp.extend_from_slice(b"ping");
-    let sum = checksum(&icmp);
-    icmp[2..4].copy_from_slice(&sum.to_be_bytes());
     host.tx
-        .send(ipv4_packet(client, Ipv4Addr::new(172, 19, 0, 1), 1, &icmp))
+        .send(icmp_echo_packet(
+            client,
+            Ipv4Addr::new(172, 19, 0, 1).into(),
+            1,
+            1,
+            b"ping",
+        ))
         .await
         .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(30), host.rx.recv())
-        .await
-        .expect("icmp reply timeout")
-        .expect("channel closed");
-    assert_eq!(reply[9], 1, "expected ICMP reply");
-    assert_eq!(reply[20], 0, "expected echo reply type 0");
+    let reply = parse_icmp(&recv_packet(&mut host).await).expect("valid ICMP reply");
+    assert_eq!(reply.kind, 0, "expected echo reply type 0");
 
-    // Give the stack a moment to count the NATed UDP packet.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let stats = handle.stats();
+    // Wait for the NATed UDP packet to be counted (condition
+    // wait with deadline, not a fixed sleep).
+    let stats = wait_for_stats(&handle, "udp NAT packet counted", |s| {
+        s.udp_forwarded + s.udp_rejected >= 1
+    })
+    .await;
     assert_eq!(stats.udp_dns_hijacked, 1);
     assert_eq!(stats.udp_dropped, 0);
     assert_eq!(stats.udp_forwarded + stats.udp_rejected, 1);
@@ -460,21 +1118,6 @@ async fn tun_reject_methods_tcp_udp_icmp() {
     let handle = engine.start_tun("tun-in", kernel).await.unwrap();
     let client = Ipv4Addr::new(172, 19, 0, 3);
 
-    async fn recv_packet(host: &mut PacketChannel) -> Vec<u8> {
-        tokio::time::timeout(Duration::from_secs(30), host.rx.recv())
-            .await
-            .expect("packet timeout")
-            .expect("channel closed")
-    }
-    async fn expect_silence(host: &mut PacketChannel) {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(400), host.rx.recv())
-                .await
-                .is_err(),
-            "drop method must discard silently"
-        );
-    }
-
     // TCP default: SYN answered with RST.
     host.tx
         .send(tcp_segment(
@@ -489,9 +1132,8 @@ async fn tun_reject_methods_tcp_udp_icmp() {
         ))
         .await
         .unwrap();
-    let reply = recv_packet(&mut host).await;
-    assert_eq!(reply[9], 6, "expected TCP RST packet");
-    assert_ne!(reply[20 + 13] & 0x04, 0, "expected RST flag");
+    let reply = parse_tcp(&recv_packet(&mut host).await).expect("valid TCP RST packet");
+    assert_ne!(reply.flags & 0x04, 0, "expected RST flag");
 
     // TCP drop: silence.
     host.tx
@@ -509,67 +1151,51 @@ async fn tun_reject_methods_tcp_udp_icmp() {
         .unwrap();
     expect_silence(&mut host).await;
 
-    let udp_packet = |dst: Ipv4Addr| {
-        let mut udp = Vec::new();
-        udp.extend_from_slice(&41003u16.to_be_bytes());
-        udp.extend_from_slice(&12345u16.to_be_bytes());
-        udp.extend_from_slice(&12u16.to_be_bytes());
-        udp.extend_from_slice(&[0, 0]);
-        udp.extend_from_slice(b"data");
-        ipv4_packet(client, dst, 17, &udp)
-    };
+    let udp_to = |dst: Ipv4Addr| udp_packet(client.into(), 41003, dst.into(), 12345, b"data");
     // UDP default: ICMP port-unreachable quoting the original.
     host.tx
-        .send(udp_packet(Ipv4Addr::new(198, 51, 100, 1)))
+        .send(udp_to(Ipv4Addr::new(198, 51, 100, 1)))
         .await
         .unwrap();
-    let reply = recv_packet(&mut host).await;
-    assert_eq!(reply[9], 1, "expected ICMP reply");
-    assert_eq!((reply[20], reply[21]), (3, 3), "port unreachable");
-    assert_eq!(&reply[12..16], &Ipv4Addr::new(198, 51, 100, 1).octets());
-    assert_eq!(&reply[16..20], &client.octets());
-    // Quoted original header starts after ICMP header.
-    assert_eq!(
-        &reply[28 + 16..28 + 20],
-        &Ipv4Addr::new(198, 51, 100, 1).octets()
-    );
+    let reply = parse_icmp(&recv_packet(&mut host).await).expect("valid ICMP reply");
+    assert_eq!((reply.kind, reply.code), (3, 3), "port unreachable");
+    assert_eq!(reply.src, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+    assert_eq!(reply.dst, IpAddr::V4(client));
+    // Quoted original header follows the 4 unused bytes.
+    // The quote is header + 8 bytes, so its total-length field
+    // exceeds the quoted slice by design; check the dst field
+    // of the quoted IPv4 header directly.
+    let quoted_dst = reply.rest.get(4 + 16..4 + 20).expect("quoted dst field");
+    assert_eq!(quoted_dst, Ipv4Addr::new(198, 51, 100, 1).octets());
 
     // UDP drop: silence.
     host.tx
-        .send(udp_packet(Ipv4Addr::new(203, 0, 113, 1)))
+        .send(udp_to(Ipv4Addr::new(203, 0, 113, 1)))
         .await
         .unwrap();
     expect_silence(&mut host).await;
 
-    let echo_packet = |dst: Ipv4Addr| {
-        let mut icmp = vec![8u8, 0, 0, 0, 0x12, 0x34, 0, 7];
-        icmp.extend_from_slice(b"ping");
-        let sum = checksum(&icmp);
-        icmp[2..4].copy_from_slice(&sum.to_be_bytes());
-        ipv4_packet(client, dst, 1, &icmp)
-    };
+    let echo_to = |dst: Ipv4Addr| icmp_echo_packet(client.into(), dst.into(), 0x1234, 7, b"ping");
     // ICMP default: host-unreachable.
     host.tx
-        .send(echo_packet(Ipv4Addr::new(192, 0, 2, 3)))
+        .send(echo_to(Ipv4Addr::new(192, 0, 2, 3)))
         .await
         .unwrap();
-    let reply = recv_packet(&mut host).await;
-    assert_eq!(reply[9], 1);
-    assert_eq!((reply[20], reply[21]), (3, 1), "host unreachable");
+    let reply = parse_icmp(&recv_packet(&mut host).await).expect("valid ICMP reply");
+    assert_eq!((reply.kind, reply.code), (3, 1), "host unreachable");
 
     // ICMP reply: echo reply with id/sequence preserved.
     host.tx
-        .send(echo_packet(Ipv4Addr::new(192, 0, 2, 1)))
+        .send(echo_to(Ipv4Addr::new(192, 0, 2, 1)))
         .await
         .unwrap();
-    let reply = recv_packet(&mut host).await;
-    assert_eq!(reply[9], 1);
-    assert_eq!(reply[20], 0, "echo reply");
-    assert_eq!(&reply[24..28], &[0x12, 0x34, 0, 7]);
+    let reply = parse_icmp(&recv_packet(&mut host).await).expect("valid ICMP reply");
+    assert_eq!(reply.kind, 0, "echo reply");
+    assert_eq!(&reply.rest[..4], &[0x12, 0x34, 0, 7]);
 
     // ICMP drop: silence.
     host.tx
-        .send(echo_packet(Ipv4Addr::new(192, 0, 2, 2)))
+        .send(echo_to(Ipv4Addr::new(192, 0, 2, 2)))
         .await
         .unwrap();
     expect_silence(&mut host).await;

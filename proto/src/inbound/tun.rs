@@ -66,6 +66,14 @@
 //!   silently. UDP `default` answers ICMP port-unreachable,
 //!   `drop` discards. Non-tun inbounds just close, as upstream.
 //! - Fragmented IP packets are dropped and counted.
+//! - Ingress packets are validated before dispatch (IP total/
+//!   payload length and IPv4 header checksum, TCP data offset
+//!   and checksum, UDP length and checksum — zero checksum
+//!   accepted for IPv4 only, per RFC 768/8200 — ICMP checksum);
+//!   malformed packets are dropped, UDP ones counted in
+//!   [`TunStats::udp_dropped`]. The smoltcp device advertises
+//!   TX-only checksum offload, so without this the stack and
+//!   the UDP NAT path would accept corrupt packets.
 //! - `address` must be non-empty (the stack needs interface
 //!   addresses; official defers this to the platform interface).
 
@@ -867,6 +875,126 @@ async fn run_stack(
     }
 }
 
+/// RFC 1071 checksum; a buffer carrying a valid checksum
+/// field folds to 0.
+fn packet_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for chunk in chunks {
+        sum += u16::from_be_bytes(*chunk) as u32;
+    }
+    if let Some(&last) = remainder.first() {
+        sum += (last as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn transport_checksum_valid(src: IpAddr, dst: IpAddr, protocol: u8, segment: &[u8]) -> bool {
+    let mut pseudo = Vec::new();
+    match (src, dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            pseudo.extend_from_slice(&src.octets());
+            pseudo.extend_from_slice(&dst.octets());
+            pseudo.extend_from_slice(&[0, protocol]);
+            pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            pseudo.extend_from_slice(&src.octets());
+            pseudo.extend_from_slice(&dst.octets());
+            pseudo.extend_from_slice(&(segment.len() as u32).to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, protocol]);
+        }
+        _ => return false,
+    }
+    pseudo.extend_from_slice(segment);
+    packet_checksum(&pseudo) == 0
+}
+
+/// Validate one ingress packet before dispatch and trim it to
+/// its IP total/payload length (and UDP length). `None` drops
+/// the packet. Fragmented packets never reach here (counted
+/// and dropped by the caller), so transport checksums are
+/// always over a complete segment.
+fn validate_ingress_packet(
+    mut packet: Vec<u8>,
+    parsed: &transport::stack::ParsedPacket,
+    stats: &Arc<StatsInner>,
+) -> Option<Vec<u8>> {
+    let header_len = parsed.payload_offset;
+    let total_len = match parsed.src {
+        IpAddr::V4(_) => {
+            let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            if total < header_len
+                || total > packet.len()
+                || packet_checksum(&packet[..header_len]) != 0
+            {
+                return None;
+            }
+            total
+        }
+        IpAddr::V6(_) => {
+            let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            if header_len + payload_len > packet.len() {
+                return None;
+            }
+            header_len + payload_len
+        }
+    };
+    packet.truncate(total_len);
+    let payload = &packet[header_len..];
+    let valid = match parsed.protocol {
+        PROTO_TCP => {
+            payload.len() >= 20
+                && {
+                    let data_offset = (payload[12] >> 4) as usize * 4;
+                    (20..=payload.len()).contains(&data_offset)
+                }
+                && transport_checksum_valid(parsed.src, parsed.dst, PROTO_TCP, payload)
+        }
+        PROTO_UDP => {
+            let udp_len = if payload.len() >= 8 {
+                u16::from_be_bytes([payload[4], payload[5]]) as usize
+            } else {
+                0
+            };
+            let checksum_ok = if (8..=payload.len()).contains(&udp_len) {
+                let segment = &payload[..udp_len];
+                let stored = u16::from_be_bytes([segment[6], segment[7]]);
+                // Zero checksum: legal for IPv4 (RFC 768),
+                // invalid for IPv6 (RFC 8200 section 8.1).
+                if stored == 0 {
+                    parsed.src.is_ipv4()
+                } else {
+                    transport_checksum_valid(parsed.src, parsed.dst, PROTO_UDP, segment)
+                }
+            } else {
+                false
+            };
+            if checksum_ok {
+                packet.truncate(header_len + udp_len);
+            }
+            checksum_ok
+        }
+        PROTO_ICMPV4 => parsed.src.is_ipv4() && payload.len() >= 4 && packet_checksum(payload) == 0,
+        PROTO_ICMPV6 => {
+            parsed.src.is_ipv6()
+                && payload.len() >= 4
+                && transport_checksum_valid(parsed.src, parsed.dst, PROTO_ICMPV6, payload)
+        }
+        _ => true,
+    };
+    if !valid {
+        if parsed.protocol == PROTO_UDP {
+            stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        return None;
+    }
+    Some(packet)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_packet(
     engine: &Arc<dyn DialContext>,
@@ -891,6 +1019,9 @@ async fn handle_packet(
         stats.fragments_dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    let Some(packet) = validate_ingress_packet(packet, &parsed, stats) else {
+        return;
+    };
     let payload = &packet[parsed.payload_offset.min(packet.len())..];
     match parsed.protocol {
         PROTO_TCP if payload.len() >= 20 => {

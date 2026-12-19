@@ -127,14 +127,53 @@ fn udp_echo() -> SocketAddr {
     addr
 }
 
+/// Condition wait with a deadline: poll until the port accepts
+/// instead of sleeping a fixed duration.
 fn wait_tcp(port: u16) {
-    for _ in 0..100 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            std::time::Instant::now() < deadline,
+            "port {port} did not listen within 30s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("port {port} did not listen");
+}
+
+/// Same for UDP-only servers (hysteria2): a connected UDP socket
+/// gets ECONNREFUSED from the ICMP port-unreachable while
+/// nothing listens; a reply or a silent timeout means the
+/// server socket is up (it drops the garbage probe).
+fn wait_udp(port: u16) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let _ = socket.send(&[0u8; 16]);
+        let mut buf = [0u8; 64];
+        match socket.recv(&mut buf) {
+            Ok(_) => return,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return;
+            }
+            Err(_) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "udp port {port} did not listen within 30s"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 fn make_cert(dir: &std::path::Path) -> (String, String) {
@@ -374,7 +413,7 @@ async fn interop_hysteria2_outbound_official() {
             "route":{{"final":"direct"}}}}"#
     );
     let _docker = official_server("interop-official-hy2", &server_config, &dir);
-    std::thread::sleep(Duration::from_millis(600));
+    wait_udp(port);
     let proxy = rust_client(&format!(
         r#"{{"type":"hysteria2","tag":"proxy","server":"127.0.0.1","server_port":{port},"password":"{PASSWORD}","tls":{{"enabled":true,"server_name":"local.test","insecure":true,"alpn":["h3"]}}}}"#
     ))
@@ -494,7 +533,7 @@ async fn interop_hysteria2_outbound_hysteria_official() {
         &dir,
         &["server", "-c", "/etc/peer/config.yaml"],
     );
-    std::thread::sleep(Duration::from_millis(800));
+    wait_udp(port);
     let proxy = rust_client(&format!(
         r#"{{"type":"hysteria2","tag":"proxy","server":"127.0.0.1","server_port":{port},"password":"{PASSWORD}","tls":{{"enabled":true,"server_name":"local.test","insecure":true,"alpn":["h3"]}}}}"#
     ))
