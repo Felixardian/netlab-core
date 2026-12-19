@@ -39,10 +39,26 @@
 //! DNS router). Endpoint-bound servers still error explicitly
 //! naming the endpoint dependency.
 //!
-//! Deviations (explicit): local transport only synthesizes A/AAAA via the
-//! system resolver (prefer_go is therefore a no-op: the system
-//! resolver is always used; same for dhcp/mdns prefer_go, which
-//! official only uses for the local transport); UDP server
+//! Deviations (explicit): local transport with
+//! `prefer_go`/detour (or non-IP qtypes) exchanges raw
+//! against the resolv.conf servers through the local dialer
+//! (dns/transport/local local_shared.go + systemconfig);
+//! the default A/AAAA path still synthesizes via the system
+//! resolver (official Linux also uses resolv.conf raw, or
+//! systemd-resolved over D-Bus when `prefer_go` is off —
+//! the D-Bus resolved path is not implemented, its stub
+//! address is queried directly on the raw path; Darwin
+//! system-resolver selection by `prefer_go` is likewise
+//! not modeled, and neighbor_domain is a search-suffix
+//! approximation, not the neighbor-table resolver);
+//! dhcp/mdns `prefer_go` is a no-op (official only uses it
+//! for the local transport) and mdns ignores `detour`
+//! exactly like official (multicast dials directly);
+//! endpoint-bound servers (tailscale/ikev2/openconnect/
+//! openvpn) remain an explicit residual: exchange errors
+//! naming the endpoint dependency unless
+//! `accept_default_resolvers` selects the local transport.
+//! UDP server
 //! detour rides the detour outbound's packet connection, QUIC/H3
 //! detour only supports direct leaves; concurrent identical
 //! remote exchanges are singleflighted and remote failures /
@@ -71,12 +87,12 @@
 
 use crate::Engine;
 use common::{msg, CoreError, Target};
-use option::{DnsAction, DnsRule, DnsServerKind, RemoteDns};
+use option::{DnsAction, DnsRule, DnsServerKind, HostsPredefined, RemoteDns};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const TYPE_A: u16 = 1;
@@ -953,7 +969,12 @@ pub struct DnsState {
     /// Recent remote failures / SERVFAIL responses.
     negative: Mutex<HashMap<FlightKey, (Instant, FlightResult)>>,
     fakeip: Mutex<FakeIpState>,
-    hosts: Mutex<Option<HashMap<String, Vec<IpAddr>>>>,
+    /// Hosts files by expanded path (dns/transport/hosts
+    /// File: 5s cache, mtime+size hot reload).
+    hosts: Mutex<HashMap<String, HostsFileCache>>,
+    /// resolv.conf snapshot for the local transport
+    /// (systemconfig.Source: 5s recheck, mtime reload).
+    resolv: Mutex<Option<ResolvCache>>,
     /// reverse_mapping table: LRU 1024 with per-record TTL
     /// expiry (dns/router.go dnsReverseMapping).
     reverse: Mutex<LruCache<IpAddr, ReverseEntry>>,
@@ -1100,14 +1121,22 @@ impl FakeIpState {
     }
 
     /// Allocate (or return the existing) fake address for
-    /// `domain`/`qtype` inside `base`/`prefix` (`bits` = 32/128).
-    /// The offset counter is bounded by the prefix: past the
-    /// last in-range address it wraps to the first, evicting
-    /// whoever held the reused address; the table itself is
-    /// capped with oldest-first eviction. Allocation never
-    /// leaves the configured range.
+    /// `domain`/`qtype` inside `base`/`prefix` (`bits` =
+    /// 32/128), dns/transport/fakeip store.go addressPool:
+    /// the network address and base+1 are reserved and the
+    /// broadcast/last address is never allocated, so the
+    /// first allocation is network+2 and wrap returns to
+    /// network+2 (usable offsets 2..=range_size-2; a range
+    /// with < 2 host bits is rejected at parse and yields
+    /// no usable offset here). Domain keys and the reverse
+    /// table are case-normalized (lowercase, no trailing
+    /// dot). Wrap reuse evicts the previous owner; the
+    /// table is capped at FAKEIP_MAX_MAPPINGS with
+    /// oldest-first eviction. Allocation never leaves the
+    /// configured range (the base is masked to the network
+    /// address first).
     fn allocate(&mut self, domain: &str, qtype: u16, base: u128, prefix: u32, bits: u32) -> IpAddr {
-        let key = (domain.to_ascii_lowercase(), qtype);
+        let key = (domain.trim_end_matches('.').to_ascii_lowercase(), qtype);
         if let Some(ip) = self.by_domain.get(&key) {
             return *ip;
         }
@@ -1122,34 +1151,35 @@ impl FakeIpState {
         } else {
             base & !(range_size - 1)
         };
-        // Largest offset from `base` still inside the prefix.
-        let max_offset = network
-            .saturating_add(range_size - 1)
-            .saturating_sub(base)
-            .max(1);
+        // Largest usable offset: broadcast/last minus one.
+        let max_offset = range_size.saturating_sub(2).max(2);
         let offset = if bits == 32 {
             self.next4 = self.next4.wrapping_add(1);
-            if self.next4 as u128 > max_offset {
-                self.next4 = 1;
+            if !(2..=max_offset).contains(&(self.next4 as u128)) {
+                self.next4 = 2;
             }
             self.next4 as u128
         } else {
             self.next6 = self.next6.wrapping_add(1);
-            if self.next6 > max_offset {
-                self.next6 = 1;
+            if !(2..=max_offset).contains(&self.next6) {
+                self.next6 = 2;
             }
             self.next6
         };
-        let value = base + offset;
+        let value = network + offset;
         let ip = if bits == 32 {
             IpAddr::V4(Ipv4Addr::from(value as u32))
         } else {
             IpAddr::V6(Ipv6Addr::from(value))
         };
-        // Wrapped/reused address: evict its previous owner.
+        // Wrapped/reused address: evict its previous owner
+        // (and its stale order entry, so cap eviction stays
+        // oldest-first for a later re-allocation).
         if let Some(previous) = self.by_ip.get(&ip).cloned() {
-            if previous.to_ascii_lowercase() != key.0 {
-                self.evict(&(previous.to_ascii_lowercase(), qtype));
+            let previous_key = (previous, qtype);
+            if previous_key != key {
+                self.evict(&previous_key);
+                self.order.retain(|entry| entry != &previous_key);
             }
         }
         while self.by_domain.len() >= FAKEIP_MAX_MAPPINGS {
@@ -1159,9 +1189,299 @@ impl FakeIpState {
             }
         }
         self.by_domain.insert(key.clone(), ip);
-        self.by_ip.insert(ip, domain.to_string());
+        self.by_ip.insert(ip, key.0.clone());
         self.order.push_back(key);
         ip
+    }
+}
+
+/// Canonical hosts key: lowercase, no trailing dot
+/// (miekg/dns CanonicalName, minus the root dot our
+/// question names already lack).
+fn canonical_name(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Default hosts file (dns/transport/hosts hosts_unix.go /
+/// hosts_windows.go).
+fn default_hosts_path() -> String {
+    if cfg!(windows) {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        format!("{root}\\System32\\drivers\\etc\\hosts")
+    } else {
+        "/etc/hosts".to_string()
+    }
+}
+
+/// os.ExpandEnv subset for hosts paths ($VAR / ${VAR}).
+fn expand_env_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        let name: String = if chars.peek() == Some(&'{') {
+            chars.next();
+            let mut name = String::new();
+            for c in chars.by_ref() {
+                if c == '}' {
+                    break;
+                }
+                name.push(c);
+            }
+            name
+        } else {
+            let mut name = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    name.push(c);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            name
+        };
+        if name.is_empty() {
+            out.push('$');
+        } else if let Ok(value) = std::env::var(&name) {
+            out.push_str(&value);
+        }
+    }
+    out
+}
+
+/// Parse hosts file content (dns/transport/hosts
+/// hosts_file.go update): `#` comments, first field the
+/// address, remaining fields names (aliases), unparsable
+/// lines skipped.
+fn parse_hosts_content(content: &str) -> HashMap<String, Vec<IpAddr>> {
+    let mut by_name: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    for line in content.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut fields = line.split_whitespace();
+        let Some(addr) = fields.next().and_then(|text| text.parse::<IpAddr>().ok()) else {
+            continue;
+        };
+        for name in fields {
+            by_name.entry(canonical_name(name)).or_default().push(addr);
+        }
+    }
+    by_name
+}
+
+/// One hosts file cache (hosts_file.go File): 5s cache
+/// window, then mtime+size decides a re-read.
+struct HostsFileCache {
+    by_name: HashMap<String, Vec<IpAddr>>,
+    expire: Instant,
+    mod_time: Option<SystemTime>,
+    size: u64,
+    loaded: bool,
+}
+
+impl Default for HostsFileCache {
+    fn default() -> Self {
+        Self {
+            by_name: HashMap::new(),
+            expire: Instant::now(),
+            mod_time: None,
+            size: 0,
+            loaded: false,
+        }
+    }
+}
+
+/// resolv.conf snapshot (dns/transport/local/systemconfig
+/// Config): servers capped at 3, timeout/attempts/rotate/
+/// use-vc options, defaults 5s / 2 attempts / loopback
+/// servers when the file or its nameservers are missing.
+#[derive(Debug)]
+struct ResolvConfig {
+    servers: Vec<SocketAddr>,
+    search: Vec<String>,
+    timeout: Duration,
+    attempts: usize,
+    rotate: bool,
+    use_tcp: bool,
+    no_reload: bool,
+    systemd_resolved: bool,
+}
+
+impl Default for ResolvConfig {
+    fn default() -> Self {
+        Self {
+            servers: vec![
+                SocketAddr::from(([127, 0, 0, 1], 53)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 53)),
+            ],
+            search: Vec::new(),
+            timeout: Duration::from_secs(5),
+            attempts: 2,
+            rotate: false,
+            use_tcp: false,
+            no_reload: false,
+            systemd_resolved: false,
+        }
+    }
+}
+
+fn parse_resolv_conf(content: &str) -> ResolvConfig {
+    let mut config = ResolvConfig {
+        servers: Vec::new(),
+        ..ResolvConfig::default()
+    };
+    for line in content.lines() {
+        if line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        match fields.first().copied() {
+            Some("nameserver") => {
+                if config.servers.len() < 3 {
+                    if let Some(addr) = fields.get(1).and_then(|text| text.parse::<IpAddr>().ok()) {
+                        config.servers.push(SocketAddr::new(addr, 53));
+                    }
+                }
+            }
+            Some("domain") => {
+                if let Some(domain) = fields.get(1) {
+                    config.search = vec![domain.trim_end_matches('.').to_string()];
+                }
+            }
+            Some("search") => {
+                config.search = fields[1..]
+                    .iter()
+                    .map(|domain| domain.trim_end_matches('.').to_string())
+                    .filter(|domain| !domain.is_empty())
+                    .collect();
+            }
+            Some("options") => {
+                for option in &fields[1..] {
+                    if let Some(value) = option.strip_prefix("timeout:") {
+                        if let Ok(value) = value.parse::<u64>() {
+                            config.timeout = Duration::from_secs(value.max(1));
+                        }
+                    } else if let Some(value) = option.strip_prefix("attempts:") {
+                        if let Ok(value) = value.parse::<usize>() {
+                            config.attempts = value.max(1);
+                        }
+                    } else if *option == "rotate" {
+                        config.rotate = true;
+                    } else if matches!(*option, "use-vc" | "usevc" | "tcp") {
+                        config.use_tcp = true;
+                    } else if *option == "no-reload" {
+                        config.no_reload = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if config.servers.is_empty() {
+        config.servers = ResolvConfig::default().servers;
+    }
+    config.systemd_resolved = config.servers.iter().any(|server| {
+        matches!(server.ip(), IpAddr::V4(ip) if ip == Ipv4Addr::new(127, 0, 0, 53) || ip == Ipv4Addr::new(127, 0, 0, 54))
+    });
+    config
+}
+
+struct ResolvCache {
+    config: Arc<ResolvConfig>,
+    mod_time: Option<SystemTime>,
+    checked: Instant,
+    rotate_offset: usize,
+}
+
+impl DnsState {
+    /// Hosts file lookup with hot reload (hosts_file.go
+    /// File.Lookup/update): inside the 5s window a
+    /// non-empty table is served as-is; past it, unchanged
+    /// mtime+size extends the window, a changed file is
+    /// re-read; stat/read failures keep the stale table.
+    fn hosts_lookup(&self, path: &str, name: &str) -> Vec<IpAddr> {
+        let canonical = canonical_name(name);
+        let mut table = self.hosts.lock().unwrap();
+        let entry = table.entry(path.to_string()).or_default();
+        let now = Instant::now();
+        if now < entry.expire && !entry.by_name.is_empty() {
+            return entry.by_name.get(&canonical).cloned().unwrap_or_default();
+        }
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return entry.by_name.get(&canonical).cloned().unwrap_or_default();
+        };
+        let mod_time = metadata.modified().ok();
+        if entry.loaded && entry.mod_time == mod_time && entry.size == metadata.len() {
+            entry.expire = now + Duration::from_secs(5);
+            return entry.by_name.get(&canonical).cloned().unwrap_or_default();
+        }
+        match std::fs::read_to_string(path) {
+            Ok(content) => {
+                entry.by_name = parse_hosts_content(&content);
+                entry.mod_time = mod_time;
+                entry.size = metadata.len();
+                entry.expire = now + Duration::from_secs(5);
+                entry.loaded = true;
+                entry.by_name.get(&canonical).cloned().unwrap_or_default()
+            }
+            Err(_) => entry.by_name.get(&canonical).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Current resolv.conf config plus the rotate offset
+    /// (systemconfig.Source: recheck at most every 5s,
+    /// reload on mtime change, `no-reload` pins it).
+    fn resolv_config(&self) -> (Arc<ResolvConfig>, usize) {
+        const RESOLV_CONF: &str = "/etc/resolv.conf";
+        let mut guard = self.resolv.lock().unwrap();
+        let now = Instant::now();
+        if let Some(cache) = guard.as_mut() {
+            if cache.config.no_reload || now < cache.checked + Duration::from_secs(5) {
+                let offset = cache.rotate_offset;
+                if cache.config.rotate {
+                    cache.rotate_offset = cache.rotate_offset.wrapping_add(1);
+                }
+                return (cache.config.clone(), offset);
+            }
+            cache.checked = now;
+            let mod_time = std::fs::metadata(RESOLV_CONF)
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            if mod_time == cache.mod_time {
+                let offset = cache.rotate_offset;
+                if cache.config.rotate {
+                    cache.rotate_offset = cache.rotate_offset.wrapping_add(1);
+                }
+                return (cache.config.clone(), offset);
+            }
+            let config = std::fs::read_to_string(RESOLV_CONF)
+                .map(|content| parse_resolv_conf(&content))
+                .unwrap_or_default();
+            cache.config = Arc::new(config);
+            cache.mod_time = mod_time;
+            let offset = cache.rotate_offset;
+            if cache.config.rotate {
+                cache.rotate_offset = cache.rotate_offset.wrapping_add(1);
+            }
+            return (cache.config.clone(), offset);
+        }
+        let mod_time = std::fs::metadata(RESOLV_CONF)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        let config = std::fs::read_to_string(RESOLV_CONF)
+            .map(|content| parse_resolv_conf(&content))
+            .unwrap_or_default();
+        let rotate = config.rotate;
+        let cache = guard.insert(ResolvCache {
+            config: Arc::new(config),
+            mod_time,
+            checked: now,
+            rotate_offset: usize::from(rotate),
+        });
+        (cache.config.clone(), 0)
     }
 }
 
@@ -1179,7 +1499,8 @@ impl DnsState {
             inflight: Mutex::new(HashMap::new()),
             negative: Mutex::new(HashMap::new()),
             fakeip: Mutex::new(FakeIpState::default()),
-            hosts: Mutex::new(None),
+            hosts: Mutex::new(HashMap::new()),
+            resolv: Mutex::new(None),
             reverse: Mutex::new(LruCache::new(1024)),
             dhcp: Mutex::new(HashMap::new()),
             ech: Mutex::new(HashMap::new()),
@@ -1344,10 +1665,15 @@ impl DnsState {
 
     /// clash_api POST /cache/fakeip/flush.
     pub fn flush_fakeip(&self) {
+        // dns/transport/fakeip Store.Reset: mappings drop
+        // and allocation restarts from the range beginning
+        // (first address network+2).
         let mut state = self.fakeip.lock().unwrap();
         state.by_domain.clear();
         state.by_ip.clear();
         state.order.clear();
+        state.next4 = 0;
+        state.next6 = 0;
     }
 
     /// Restore persisted fakeip mappings (cache_file store_fakeip,
@@ -1366,16 +1692,23 @@ impl DnsState {
                     Some((domain, "6")) => (domain.to_string(), TYPE_AAAA),
                     _ => (key, if ip.is_ipv6() { TYPE_AAAA } else { TYPE_A }),
                 };
-                let key = (domain.to_ascii_lowercase(), qtype);
+                let key = (domain.trim_end_matches('.').to_ascii_lowercase(), qtype);
                 if state.by_domain.insert(key.clone(), ip).is_none() {
-                    state.order.push_back(key);
+                    state.order.push_back(key.clone());
                     restored += 1;
                 }
-                state.by_ip.insert(ip, domain);
+                state.by_ip.insert(ip, key.0);
             }
         }
         state.next4 = state.next4.max(next4);
         state.next6 = state.next6.max(next6);
+        // The mapping cap holds for restored tables too.
+        while state.by_domain.len() > FAKEIP_MAX_MAPPINGS {
+            match state.order.pop_front() {
+                Some(oldest) => state.evict(&oldest),
+                None => break,
+            }
+        }
         restored
     }
 
@@ -2508,7 +2841,11 @@ impl Engine {
             let ctx = owned.query_ctx();
             let mut response = match &server {
                 Some(tag) => engine.exchange_via(&query, tag, &ctx).await?,
-                None => engine.exchange_local(&query, &[], &ctx).await?,
+                None => {
+                    engine
+                        .exchange_local(&query, &[], None, false, &ctx)
+                        .await?
+                }
             };
             if qtype == TYPE_HTTPS {
                 strip_https_hints(&mut response, strategy.as_deref());
@@ -3269,20 +3606,11 @@ impl Engine {
             }
             DnsServerKind::Local {
                 detour,
-                prefer_go: _,
+                prefer_go,
                 neighbor_domain,
             } => {
-                if let Some(detour) = detour {
-                    // Local server with detour: resolve through
-                    // the detour outbound as a UDP DNS query to
-                    // the system resolver address is not known;
-                    // official dials the local server via detour.
-                    // We error explicitly instead of guessing.
-                    return Err(msg(format!(
-                        "dns local server detour {detour}: unimplemented (system resolver address unknown)"
-                    )));
-                }
-                self.exchange_local(query, neighbor_domain, ctx).await
+                self.exchange_local(query, neighbor_domain, detour.as_deref(), *prefer_go, ctx)
+                    .await
             }
             DnsServerKind::Dhcp {
                 interface, detour, ..
@@ -3294,18 +3622,12 @@ impl Engine {
                 Box::pin(self.exchange_dhcp(query, interface.as_deref(), detour.as_deref(), ctx))
                     .await
             }
-            DnsServerKind::Mdns {
-                interface, detour, ..
-            } => {
-                if let Some(detour) = detour {
-                    // Official mdns ignores the local dialer (it
-                    // multicasts directly per interface); a detour
-                    // cannot carry multicast, so error explicitly
-                    // instead of silently ignoring it.
-                    return Err(msg(format!(
-                        "dns mdns server detour {detour}: unimplemented (multicast cannot be detoured)"
-                    )));
-                }
+            DnsServerKind::Mdns { interface, .. } => {
+                // Official mdns ignores the local dialer
+                // entirely (dns/transport/mdns NewTransport
+                // never builds one): detour/prefer_go/
+                // neighbor_domain are accepted and unused,
+                // multicast goes direct per interface.
                 Box::pin(self.exchange_mdns(query, interface)).await
             }
             DnsServerKind::Endpoint {
@@ -3317,7 +3639,11 @@ impl Engine {
                 if *accept_default_resolvers {
                     // accept_default_resolvers: fall back to the
                     // host default resolvers (local transport).
-                    self.exchange_local(query, &[], ctx).await
+                    // Residual: the endpoint's own resolvers
+                    // (tailscale/ikev2/openconnect/openvpn)
+                    // are not implemented; without this flag
+                    // the exchange errors explicitly below.
+                    self.exchange_local(query, &[], None, false, ctx).await
                 } else {
                     Err(msg(format!(
                         "dns {type_name} server: unimplemented (depends on endpoint {}; set accept_default_resolvers for host resolvers)",
@@ -3358,19 +3684,21 @@ impl Engine {
                         )
                         .await
                     }
-                    None if *accept_default_resolvers => self.exchange_local(query, &[], ctx).await,
+                    None if *accept_default_resolvers => {
+                        self.exchange_local(query, &[], None, false, ctx).await
+                    }
                     None => Err(msg(format!(
                         "dns resolved server: service {service} not found"
                     ))),
                 }
             }
             DnsServerKind::Hosts { path, predefined } => {
-                Ok(self.exchange_hosts(query, path, predefined))
+                self.exchange_hosts(query, path, predefined, ctx, &[]).await
             }
             DnsServerKind::FakeIp {
                 inet4_range,
                 inet6_range,
-            } => Ok(self.exchange_fakeip(query, inet4_range.as_deref(), inet6_range.as_deref())),
+            } => self.exchange_fakeip(query, inet4_range.as_deref(), inet6_range.as_deref()),
             DnsServerKind::Group { servers } => {
                 // dns/transport/group.go ExchangeAsync: all
                 // members race concurrently, the first success
@@ -4190,9 +4518,11 @@ impl Engine {
     }
 
     async fn exchange_local(
-        &self,
+        self: &Arc<Self>,
         query: &Message,
         neighbor_domain: &[String],
+        detour: Option<&str>,
+        prefer_go: bool,
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
         // libbox platformTransport.Exchange: host
@@ -4211,12 +4541,37 @@ impl Engine {
             return Err(msg(error));
         }
         let question = &query.questions[0];
-        let mut resp = query.response_to(0);
-        if question.qtype != TYPE_A && question.qtype != TYPE_AAAA {
-            return Ok(resp);
+        // PreferredDomainResolver.Lookup (local_preferred.go):
+        // the system hosts file answers A/AAAA before any
+        // resolver exchange; a hit with only the opposite
+        // family is an empty NOERROR (FixedResponse).
+        if question.qtype == TYPE_A || question.qtype == TYPE_AAAA {
+            let addrs = self
+                .dns_state
+                .hosts_lookup(&default_hosts_path(), &question.name);
+            if !addrs.is_empty() {
+                return Ok(fixed_ip_response(query, &addrs, 600));
+            }
         }
+        // Raw resolv.conf exchange (local_shared.go
+        // exchangeAsync) when prefer_go selects the Go-style
+        // resolver, a detour must carry the query (the
+        // system resolver cannot be detoured), or the qtype
+        // is not IP (the system resolver synthesizes only
+        // A/AAAA). Residual: official Linux also uses this
+        // path by default (or systemd-resolved D-Bus when
+        // prefer_go is off); the default A/AAAA path below
+        // keeps the OS resolver. See module deviations.
+        if prefer_go
+            || detour.is_some()
+            || (question.qtype != TYPE_A && question.qtype != TYPE_AAAA)
+        {
+            return self.exchange_local_raw(query, detour, ctx).await;
+        }
+        let mut resp = query.response_to(0);
         // neighbor_domain: try search-domain suffixes for
-        // single-label names (local transport neighbor domain).
+        // single-label names (approximation of the official
+        // neighbor-table resolver, see module deviations).
         let mut candidates = vec![question.name.clone()];
         if !question.name.contains('.') {
             for suffix in neighbor_domain {
@@ -4250,7 +4605,6 @@ impl Engine {
                 return Err(msg(format!("local dns: {e}")));
             }
         }
-        let addrs = addrs.into_iter();
         for addr in addrs {
             match (question.qtype, addr.ip()) {
                 (TYPE_A, IpAddr::V4(ip)) => resp.answers.push(Record::a(&question.name, 600, ip)),
@@ -4263,90 +4617,259 @@ impl Engine {
         Ok(resp)
     }
 
-    fn exchange_hosts(
-        &self,
+    /// Raw local exchange against the resolv.conf servers
+    /// (local_shared.go): sequential attempts x servers
+    /// (rotate offset applied), per-attempt timeout from
+    /// resolv.conf options, use-vc selects TCP, a truncated
+    /// UDP answer retries over TCP, first non-error
+    /// response wins. The detour, when set, carries both
+    /// UDP (packet connection) and TCP (dial_leaf) through
+    /// the detour outbound — the local dialer of
+    /// dns/transport_dialer.go NewLocalDialer.
+    async fn exchange_local_raw(
+        self: &Arc<Self>,
         query: &Message,
-        path: &[String],
-        predefined: &[(String, Vec<String>)],
-    ) -> Message {
+        detour: Option<&str>,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<Message, CoreError> {
         let question = &query.questions[0];
-        let mut resp = query.response_to(0);
-        let mut addrs: Vec<IpAddr> = Vec::new();
-        for (name, list) in predefined {
-            if name
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(&question.name)
-            {
-                addrs.extend(list.iter().filter_map(|s| s.parse::<IpAddr>().ok()));
-            }
+        // transport.ValidateQuestionName.
+        if question.name.len() > 254 || canonical_name(&question.name).ends_with(".onion") {
+            return Err(msg(format!("dns: invalid domain: {}", question.name)));
         }
-        if addrs.is_empty() && !path.is_empty() {
-            let mut guard = self.dns_state.hosts.lock().unwrap();
-            if guard.is_none() {
-                let mut map: HashMap<String, Vec<IpAddr>> = HashMap::new();
-                for file in path {
-                    if let Ok(content) = std::fs::read_to_string(file) {
-                        for line in content.lines() {
-                            let line = line.split('#').next().unwrap_or("").trim();
-                            let mut parts = line.split_whitespace();
-                            if let Some(ip) = parts.next().and_then(|s| s.parse::<IpAddr>().ok()) {
-                                for name in parts {
-                                    map.entry(name.to_ascii_lowercase()).or_default().push(ip);
-                                }
-                            }
+        let (config, offset) = self.dns_state.resolv_config();
+        let mut last_err: Option<CoreError> = None;
+        for _attempt in 0..config.attempts {
+            for index in 0..config.servers.len() {
+                let server = config.servers[(offset + index) % config.servers.len()];
+                let timeout = config.timeout.min(self.ctx_remaining(ctx));
+                if timeout.is_zero() {
+                    return Err(msg("local dns: exchange timeout"));
+                }
+                let result = if config.use_tcp {
+                    self.local_tcp_exchange(server, detour, query, ctx).await
+                } else {
+                    let udp_result = match detour {
+                        Some(detour) => {
+                            self.udp_exchange_detour(detour, server, query, timeout, ctx.inbound)
+                                .await
                         }
+                        None => udp_exchange(server, query, timeout).await,
+                    };
+                    match udp_result {
+                        // TC bit: retry over TCP
+                        // (dns/transport/udp.go truncation).
+                        Ok(resp) if resp.flags & 0x0200 != 0 => {
+                            self.local_tcp_exchange(server, detour, query, ctx).await
+                        }
+                        other => other,
                     }
+                };
+                match result {
+                    Ok(resp) => return Ok(resp),
+                    Err(error) => last_err = Some(error),
                 }
-                *guard = Some(map);
-            }
-            if let Some(list) = guard
-                .as_ref()
-                .and_then(|m| m.get(&question.name.to_ascii_lowercase()))
-            {
-                addrs = list.clone();
             }
         }
-        for ip in addrs {
-            match (question.qtype, ip) {
-                (TYPE_A, IpAddr::V4(v4)) => resp.answers.push(Record::a(&question.name, 600, v4)),
-                (TYPE_AAAA, IpAddr::V6(v6)) => {
-                    resp.answers.push(Record::aaaa(&question.name, 600, v6))
-                }
-                _ => {}
-            }
-        }
-        resp
+        Err(last_err.unwrap_or_else(|| msg("local dns: no resolv.conf servers")))
     }
 
+    async fn local_tcp_exchange(
+        self: &Arc<Self>,
+        server: SocketAddr,
+        detour: Option<&str>,
+        query: &Message,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<Message, CoreError> {
+        let remote = RemoteDns {
+            server: server.ip().to_string(),
+            server_port: Some(server.port()),
+            detour: detour.map(str::to_string),
+            domain_resolver: None,
+            tls_server_name: None,
+            tls_insecure: false,
+            dialer: common::DialerOptions::default(),
+        };
+        let mut stream = self.dial_remote(&remote, 53, ctx).await?;
+        tcp_exchange(&mut stream, query, self.ctx_remaining(ctx)).await
+    }
+
+    /// Hosts transport (dns/transport/hosts hosts.go
+    /// Exchange): predefined addresses, then predefined
+    /// alias domains (recursive), then hosts files (the
+    /// system hosts file when no path is configured); a
+    /// miss — including non-IP qtypes — is NXDOMAIN, while
+    /// a hit with only the opposite family is empty
+    /// NOERROR (FixedResponse family filtering).
+    async fn exchange_hosts(
+        self: &Arc<Self>,
+        query: &Message,
+        path: &[String],
+        predefined: &[(String, HostsPredefined)],
+        ctx: &QueryCtx<'_>,
+        alias_chain: &[String],
+    ) -> Result<Message, CoreError> {
+        let question = &query.questions[0];
+        if question.qtype != TYPE_A && question.qtype != TYPE_AAAA {
+            return Ok(query.response_to(3));
+        }
+        let domain = canonical_name(&question.name);
+        // Predefined is a map upstream: the last entry for a
+        // name wins.
+        if let Some((_, value)) = predefined
+            .iter()
+            .rev()
+            .find(|(name, _)| canonical_name(name) == domain)
+        {
+            return match value {
+                HostsPredefined::Addresses(list) => {
+                    let addrs: Vec<IpAddr> =
+                        list.iter().filter_map(|text| text.parse().ok()).collect();
+                    Ok(fixed_ip_response(query, &addrs, 600))
+                }
+                HostsPredefined::Domain(target) => {
+                    self.exchange_hosts_alias(
+                        query,
+                        path,
+                        predefined,
+                        ctx,
+                        alias_chain,
+                        &domain,
+                        target,
+                    )
+                    .await
+                }
+            };
+        }
+        for file in hosts_paths(path) {
+            let addrs = self.dns_state.hosts_lookup(&file, &domain);
+            if !addrs.is_empty() {
+                return Ok(fixed_ip_response(query, &addrs, 600));
+            }
+        }
+        Ok(query.response_to(3))
+    }
+
+    /// Predefined alias resolution (hosts.go
+    /// exchangePredefinedDomain): loop detection over the
+    /// alias chain (SERVFAIL), local recursion when the
+    /// target is itself preferred (predefined or in a
+    /// hosts file), otherwise a full DNS-router exchange;
+    /// the answer keeps the original question name with
+    /// the minimum answer TTL.
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_hosts_alias(
+        self: &Arc<Self>,
+        query: &Message,
+        path: &[String],
+        predefined: &[(String, HostsPredefined)],
+        ctx: &QueryCtx<'_>,
+        alias_chain: &[String],
+        domain: &str,
+        target: &str,
+    ) -> Result<Message, CoreError> {
+        let question = &query.questions[0];
+        let target = canonical_name(target);
+        if target == domain || alias_chain.iter().any(|seen| seen == &target) {
+            return Ok(query.response_to(2));
+        }
+        let mut chain = alias_chain.to_vec();
+        chain.push(domain.to_string());
+        chain.push(target.clone());
+        let target_query = Message::query(query.id, &target, question.qtype);
+        let preferred = predefined
+            .iter()
+            .any(|(name, _)| canonical_name(name) == target)
+            || hosts_paths(path)
+                .iter()
+                .any(|file| !self.dns_state.hosts_lookup(file, &target).is_empty());
+        let response = if preferred {
+            Box::pin(self.exchange_hosts(&target_query, path, predefined, ctx, &chain)).await?
+        } else {
+            let mut owned = OwnedQueryCtx::from_ctx(ctx);
+            owned.server = None;
+            owned.disable_optimistic_cache = true;
+            let follow_ctx = owned.query_ctx();
+            Box::pin(self.dns_exchange_ctx_inner(&target_query, &follow_ctx, chain, None)).await?
+        };
+        if response.rcode() != 0 {
+            return Ok(query.response_to(response.rcode()));
+        }
+        if response.answers.is_empty() {
+            let mut resp = query.response_to(0);
+            resp.authority = response.authority;
+            resp.additional = response.additional;
+            return Ok(resp);
+        }
+        let ttl = response
+            .answers
+            .iter()
+            .map(|record| record.ttl)
+            .min()
+            .unwrap_or(600);
+        let addrs: Vec<IpAddr> = response
+            .answers
+            .iter()
+            .filter_map(|record| record.ip())
+            .collect();
+        Ok(fixed_ip_response(query, &addrs, ttl))
+    }
+
+    /// FakeIP transport (dns/transport/fakeip fakeip.go
+    /// Exchange): non-IP qtypes and over-long domains
+    /// error explicitly, a family without a configured
+    /// range is empty NOERROR, and a server with no range
+    /// at all (rejected at parse) errors here too.
     fn exchange_fakeip(
         &self,
         query: &Message,
         inet4_range: Option<&str>,
         inet6_range: Option<&str>,
-    ) -> Message {
+    ) -> Result<Message, CoreError> {
         let question = &query.questions[0];
-        let mut resp = query.response_to(0);
-        let mut state = self.dns_state.fakeip.lock().unwrap();
-        match question.qtype {
-            TYPE_A => {
-                if let Some((base, prefix, _)) = inet4_range.and_then(option::parse_cidr) {
-                    let ip = state.allocate(&question.name, TYPE_A, base, prefix, 32);
-                    if let IpAddr::V4(ip) = ip {
-                        resp.answers.push(Record::a(&question.name, 600, ip));
-                    }
-                }
-            }
-            TYPE_AAAA => {
-                if let Some((base, prefix, _)) = inet6_range.and_then(option::parse_cidr) {
-                    let ip = state.allocate(&question.name, TYPE_AAAA, base, prefix, 128);
-                    if let IpAddr::V6(ip) = ip {
-                        resp.answers.push(Record::aaaa(&question.name, 600, ip));
-                    }
-                }
-            }
-            _ => {}
+        if inet4_range.is_none() && inet6_range.is_none() {
+            return Err(msg(
+                "at least one of inet4_range or inet6_range must be set",
+            ));
         }
-        drop(state);
+        if question.qtype != TYPE_A && question.qtype != TYPE_AAAA {
+            return Err(msg("only IP queries are supported by fakeip"));
+        }
+        let (range, want_v6, bits) = if question.qtype == TYPE_A {
+            (inet4_range, false, 32)
+        } else {
+            (inet6_range, true, 128)
+        };
+        let Some(range) = range else {
+            return Ok(query.response_to(0));
+        };
+        let name = if want_v6 {
+            "inet6_range"
+        } else {
+            "inet4_range"
+        };
+        let (base, prefix) = match option::parse_cidr(range) {
+            Some((base, prefix, is_v6)) if is_v6 == want_v6 => {
+                if bits - prefix < 2 {
+                    return Err(msg(format!("{name} must have at least 2 host bits")));
+                }
+                (base, prefix)
+            }
+            _ => return Err(msg(format!("invalid {name}: {range}"))),
+        };
+        let domain = question.name.trim_end_matches('.');
+        if domain.len() > 255 {
+            return Err(msg("domain name too long for fakeip"));
+        }
+        let mut resp = query.response_to(0);
+        {
+            let mut state = self.dns_state.fakeip.lock().unwrap();
+            let ip = state.allocate(domain, question.qtype, base, prefix, bits);
+            match ip {
+                IpAddr::V4(ip) => resp.answers.push(Record::a(&question.name, 600, ip)),
+                IpAddr::V6(ip) => resp.answers.push(Record::aaaa(&question.name, 600, ip)),
+            }
+        }
         // cache_file store_fakeip persistence
         // (experimental/cachefile/fakeip.go).
         if let Some(cache_file) = self.cache_file() {
@@ -4355,7 +4878,7 @@ impl Engine {
                 cache_file.store_fakeip(&map, next4, next6);
             }
         }
-        resp
+        Ok(resp)
     }
 
     /// Whether `ip` falls in a configured fakeip range
@@ -6211,6 +6734,34 @@ pub fn mdns_is_local_domain(name: &str) -> bool {
     .any(|zone| canonical == *zone || canonical.ends_with(&format!(".{zone}")))
 }
 
+/// dns.FixedResponse: NOERROR with the addresses of the
+/// question's family only, at the given TTL.
+fn fixed_ip_response(query: &Message, addrs: &[IpAddr], ttl: u32) -> Message {
+    let question = &query.questions[0];
+    let mut resp = query.response_to(0);
+    for ip in addrs {
+        match (question.qtype, ip) {
+            (TYPE_A, IpAddr::V4(v4)) => resp.answers.push(Record::a(&question.name, ttl, *v4)),
+            (TYPE_AAAA, IpAddr::V6(v6)) => {
+                resp.answers.push(Record::aaaa(&question.name, ttl, *v6))
+            }
+            _ => {}
+        }
+    }
+    resp
+}
+
+/// Hosts file list (hosts.go NewTransport): no configured
+/// path means the system hosts file; configured paths get
+/// environment expansion.
+fn hosts_paths(path: &[String]) -> Vec<String> {
+    if path.is_empty() {
+        vec![default_hosts_path()]
+    } else {
+        path.iter().map(|path| expand_env_path(path)).collect()
+    }
+}
+
 impl Engine {
     /// Tags of DNS servers whose PreferredDomain(domain) is
     /// true (adapter.DNSTransportWithPreferredDomain: mdns
@@ -6223,18 +6774,34 @@ impl Engine {
         for server in &self.options.dns.servers {
             let preferred = match &server.kind {
                 DnsServerKind::Mdns { .. } => mdns_is_local_domain(&canonical),
+                // local PreferredDomain (local_preferred.go):
+                // system hosts hit, neighbor suffix, or an
+                // mDNS local zone.
                 DnsServerKind::Local {
                     neighbor_domain, ..
-                } => neighbor_domain.iter().any(|suffix| {
-                    let suffix = suffix.trim_end_matches('.').to_ascii_lowercase();
-                    canonical.ends_with(&suffix)
-                        && (suffix.starts_with('.')
-                            || canonical.len() == suffix.len()
-                            || canonical[..canonical.len() - suffix.len()].ends_with('.'))
-                }),
-                DnsServerKind::Hosts { predefined, .. } => predefined
-                    .iter()
-                    .any(|(name, _)| name.trim_end_matches('.').eq_ignore_ascii_case(&canonical)),
+                } => {
+                    mdns_is_local_domain(&canonical)
+                        || !self
+                            .dns_state
+                            .hosts_lookup(&default_hosts_path(), &canonical)
+                            .is_empty()
+                        || neighbor_domain.iter().any(|suffix| {
+                            let suffix = suffix.trim_end_matches('.').to_ascii_lowercase();
+                            canonical.ends_with(&suffix)
+                                && (suffix.starts_with('.')
+                                    || canonical.len() == suffix.len()
+                                    || canonical[..canonical.len() - suffix.len()].ends_with('.'))
+                        })
+                }
+                // hosts PreferredDomain (hosts.go): predefined
+                // (addresses or alias) or a hosts-file hit.
+                DnsServerKind::Hosts { path, predefined } => {
+                    predefined.iter().any(|(name, _)| {
+                        name.trim_end_matches('.').eq_ignore_ascii_case(&canonical)
+                    }) || hosts_paths(path)
+                        .iter()
+                        .any(|file| !self.dns_state.hosts_lookup(file, &canonical).is_empty())
+                }
                 _ => false,
             };
             if preferred {
@@ -6251,23 +6818,128 @@ mod tests {
 
     #[test]
     fn fakeip_allocation_wraps_inside_range_and_evicts() {
+        // Stage-1 D25 (fakeip store.go addressPool + official
+        // store_test.go): /29 usable .2-.6 (.0 network, .1
+        // reserved, .7 broadcast never allocated), wrap
+        // returns to .2 evicting its owner, domains are
+        // case-normalized.
         let mut state = FakeIpState::default();
         let base = u32::from(Ipv4Addr::new(198, 18, 0, 0)) as u128;
-        // /30: offsets 1..=3, then wrap reusing .1.
-        let a = state.allocate("a.test", TYPE_A, base, 30, 32);
-        let b = state.allocate("b.test", TYPE_A, base, 30, 32);
-        let c = state.allocate("c.test", TYPE_A, base, 30, 32);
-        assert_eq!(a, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)));
-        assert_eq!(b, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)));
-        assert_eq!(c, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3)));
-        // Existing mapping is stable.
-        assert_eq!(state.allocate("b.test", TYPE_A, base, 30, 32), b);
-        let d = state.allocate("d.test", TYPE_A, base, 30, 32);
-        assert_eq!(d, a, "wrap must stay inside the range");
-        assert_eq!(state.by_ip.get(&d).map(String::as_str), Some("d.test"));
+        let a = state.allocate("a.test", TYPE_A, base, 29, 32);
+        let b = state.allocate("B.Test", TYPE_A, base, 29, 32);
+        assert_eq!(a, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)));
+        assert_eq!(b, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3)));
+        for (domain, last) in [("c.test", 4), ("d.test", 5), ("e.test", 6)] {
+            assert_eq!(
+                state.allocate(domain, TYPE_A, base, 29, 32),
+                IpAddr::V4(Ipv4Addr::new(198, 18, 0, last))
+            );
+        }
+        // Existing mapping is stable across case.
+        assert_eq!(state.allocate("b.TEST.", TYPE_A, base, 29, 32), b);
+        assert_eq!(state.by_ip.get(&b).map(String::as_str), Some("b.test"));
+        let f = state.allocate("f.test", TYPE_A, base, 29, 32);
+        assert_eq!(f, a, "wrap returns to network+2, never broadcast");
+        assert_eq!(state.by_ip.get(&f).map(String::as_str), Some("f.test"));
         assert!(!state
             .by_domain
             .contains_key(&("a.test".to_string(), TYPE_A)));
+    }
+
+    #[test]
+    fn fakeip_mapping_cap_and_flush_restart() {
+        // Stage-1 D25: the table caps at 65536 with
+        // oldest-first eviction; flush (store.Reset)
+        // restarts allocation at network+2.
+        let mut state = FakeIpState::default();
+        let base = u128::from(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0));
+        let first = state.allocate("d0.test", TYPE_AAAA, base, 112, 128);
+        for index in 1..=FAKEIP_MAX_MAPPINGS {
+            state.allocate(&format!("d{index}.test"), TYPE_AAAA, base, 112, 128);
+        }
+        assert_eq!(state.by_domain.len(), FAKEIP_MAX_MAPPINGS);
+        assert!(!state
+            .by_domain
+            .contains_key(&("d0.test".to_string(), TYPE_AAAA)));
+        assert!(state
+            .by_domain
+            .contains_key(&(format!("d{FAKEIP_MAX_MAPPINGS}.test"), TYPE_AAAA)));
+        assert_ne!(first, IpAddr::V6(Ipv6Addr::from(base)));
+
+        let dns_state = DnsState::new();
+        let base4 = u32::from(Ipv4Addr::new(198, 18, 0, 0)) as u128;
+        {
+            let mut fakeip = dns_state.fakeip.lock().unwrap();
+            fakeip.allocate("a.test", TYPE_A, base4, 15, 32);
+            fakeip.allocate("b.test", TYPE_A, base4, 15, 32);
+        }
+        dns_state.flush_fakeip();
+        let mut fakeip = dns_state.fakeip.lock().unwrap();
+        assert_eq!(
+            fakeip.allocate("c.test", TYPE_A, base4, 15, 32),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))
+        );
+    }
+
+    #[test]
+    fn hosts_file_parse_and_hot_reload() {
+        // Stage-1 D26 (hosts_file.go): comments/aliases,
+        // 5s cache window, mtime+size reload after it.
+        let dir = std::env::temp_dir().join(format!("netlab-hosts-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hosts");
+        std::fs::write(
+            &path,
+            "# comment\n192.0.2.1 Example.Test alias.test # inline\n2001:db8::1 example.test\nnot-an-ip ignored.test\n",
+        )
+        .unwrap();
+        let path = path.to_string_lossy().to_string();
+        let state = DnsState::new();
+        assert_eq!(
+            state.hosts_lookup(&path, "EXAMPLE.test."),
+            vec![
+                "192.0.2.1".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert_eq!(state.hosts_lookup(&path, "alias.test").len(), 1);
+        assert!(state.hosts_lookup(&path, "missing.test").is_empty());
+        // Inside the cache window the old table is served.
+        std::fs::write(&path, "192.0.2.99 example.test\n").unwrap();
+        assert_eq!(
+            state.hosts_lookup(&path, "example.test"),
+            vec![
+                "192.0.2.1".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap()
+            ]
+        );
+        // Past the window a changed file (size differs) is
+        // re-read.
+        state.hosts.lock().unwrap().get_mut(&path).unwrap().expire = Instant::now();
+        assert_eq!(
+            state.hosts_lookup(&path, "example.test"),
+            vec!["192.0.2.99".parse::<IpAddr>().unwrap()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolv_conf_parse() {
+        // Stage-1 D27 (systemconfig source_resolv.go).
+        let config = parse_resolv_conf(
+            "# comment\nnameserver 192.0.2.53\nnameserver 2001:db8::53\nnameserver 198.51.100.53\nnameserver 203.0.113.53\nsearch corp.example example\n options timeout:3 attempts:4 rotate use-vc\n",
+        );
+        assert_eq!(config.servers.len(), 3, "nameservers cap at 3");
+        assert_eq!(config.search, vec!["corp.example", "example"]);
+        assert_eq!(config.timeout, Duration::from_secs(3));
+        assert_eq!(config.attempts, 4);
+        assert!(config.rotate && config.use_tcp && !config.systemd_resolved);
+        let resolved = parse_resolv_conf("nameserver 127.0.0.53\n");
+        assert!(resolved.systemd_resolved);
+        let empty = parse_resolv_conf("");
+        assert_eq!(empty.servers.len(), 2, "loopback defaults");
+        assert_eq!(empty.timeout, Duration::from_secs(5));
+        assert_eq!(empty.attempts, 2);
     }
 
     #[test]
@@ -7514,7 +8186,12 @@ mod tests {
     #[tokio::test]
     async fn logical_race_and_predefined_cname_race() {
         // D12: logical race judged once all bound responses
-        // arrived; race predefined follows its CNAME.
+        // arrived; race predefined follows its CNAME. The
+        // logical action is predefined, not respond: official
+        // validateLegacyDNSModeDisabledRuleTree rejects a
+        // logical respond binding a sub-rule match_response
+        // tag (the official runtime race test builds rules
+        // directly and bypasses that validation).
         let anon = fake_dns(150, 150, 0, Some("192.0.2.1"), false).await;
         let fast = fake_dns(10, 10, 0, Some("192.0.2.2"), false).await;
         let slow = fake_dns(400, 400, 0, Some("192.0.2.3"), false).await;
@@ -7531,7 +8208,8 @@ mod tests {
                 {"type":"logical","mode":"and",
                  "rules":[{"match_response":true,"response_rcode":0},
                           {"match_response":"y","response_rcode":0}],
-                 "action":"respond","race":true},
+                 "action":"predefined","race":true,
+                 "answer":["race.example.org. 300 IN A 192.0.2.1"]},
                 {"match_response":"z","response_rcode":0,"action":"respond","race":true}]"#,
             "",
         );
@@ -7541,6 +8219,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer_ip(&resp), Some("192.0.2.1".parse().unwrap()));
+        // Judged only once the anonymous (150ms) bound
+        // response arrived, still ahead of z (400ms).
+        assert!(
+            start.elapsed() >= Duration::from_millis(140),
+            "{:?}",
+            start.elapsed()
+        );
         assert!(
             start.elapsed() < Duration::from_millis(300),
             "{:?}",
@@ -7634,5 +8319,160 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+    #[tokio::test]
+    async fn hosts_alias_chain_loop_and_nxdomain() {
+        // Stage-1 D26 (hosts.go Exchange /
+        // exchangePredefinedDomain + official hosts_test.go).
+        let engine = dns_engine(
+            &[r#"{"type":"hosts","tag":"h","predefined":{"source.test":"middle.test","middle.test":"target.test","target.test":"192.0.2.1","loop-a.test":"loop-b.test","loop-b.test":"loop-a.test","v4only.test":["192.0.2.2"]}}"#.into()],
+            "h",
+            "[]",
+            "",
+        );
+        let resp = engine
+            .dns_exchange(&Message::query(1, "source.test", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(resp.rcode(), 0);
+        assert_eq!(answer_ip(&resp), Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(resp.answers[0].name, "source.test");
+        // Alias loop => SERVFAIL.
+        let resp = engine
+            .dns_exchange(&Message::query(1, "loop-a.test", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(resp.rcode(), 2);
+        // Miss and non-IP qtype => NXDOMAIN.
+        let resp = engine
+            .dns_exchange(&Message::query(1, "missing.test", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(resp.rcode(), 3);
+        let resp = engine
+            .dns_exchange(&Message::query(1, "target.test", 16), "test")
+            .await
+            .unwrap();
+        assert_eq!(resp.rcode(), 3);
+        // Hit with only the opposite family => empty NOERROR.
+        let resp = engine
+            .dns_exchange(&Message::query(1, "v4only.test", TYPE_AAAA), "test")
+            .await
+            .unwrap();
+        assert_eq!(resp.rcode(), 0);
+        assert!(resp.answers.is_empty());
+
+        // Alias to a non-preferred target goes through the
+        // DNS router (final upstream here).
+        let upstream = fake_dns(0, 0, 0, Some("192.0.2.9"), false).await;
+        let engine = dns_engine(
+            &[
+                r#"{"type":"hosts","tag":"h","predefined":{"ext.test":"target.example.org"}}"#
+                    .into(),
+                udp_server("up", upstream.port),
+            ],
+            "up",
+            r#"[{"domain":["ext.test"],"server":"h"}]"#,
+            "",
+        );
+        let resp = engine
+            .dns_exchange(&Message::query(1, "ext.test", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.9".parse().unwrap()));
+        assert_eq!(resp.answers[0].name, "ext.test");
+    }
+
+    #[tokio::test]
+    async fn fakeip_exchange_validation() {
+        // Stage-1 D24/D25 (fakeip.go Exchange).
+        let engine = dns_engine(
+            &[
+                udp_server("up", 9),
+                r#"{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}"#.into(),
+            ],
+            "up",
+            r#"[{"domain_suffix":["fake.test"],"server":"fake"}]"#,
+            "",
+        );
+        let resp = engine
+            .dns_exchange(&Message::query(1, "a.fake.test", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("198.18.0.2".parse().unwrap()));
+        let resp = engine
+            .dns_exchange(&Message::query(1, "A.FAKE.TEST", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("198.18.0.2".parse().unwrap()));
+        // No inet6 range => empty NOERROR for AAAA.
+        let resp = engine
+            .dns_exchange(&Message::query(1, "a.fake.test", TYPE_AAAA), "test")
+            .await
+            .unwrap();
+        assert_eq!(resp.rcode(), 0);
+        assert!(resp.answers.is_empty());
+        // Non-IP qtype and over-long domain error explicitly.
+        let err = engine
+            .exchange_fakeip(
+                &Message::query(1, "a.fake.test", 16),
+                Some("198.18.0.0/15"),
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("only IP queries are supported by fakeip"),
+            "{err}"
+        );
+        let long = format!("{}.fake.test", "a".repeat(250));
+        let err = engine
+            .exchange_fakeip(
+                &Message::query(1, &long, TYPE_A),
+                Some("198.18.0.0/15"),
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("domain name too long for fakeip"), "{err}");
+        let err = engine
+            .exchange_fakeip(&Message::query(1, "a.fake.test", TYPE_A), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at least one of inet4_range"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn local_prefer_go_and_detour_use_resolv_conf_raw() {
+        // Stage-1 D27 (local_shared.go exchangeAsync): both
+        // prefer_go and a detour exchange raw against the
+        // resolv.conf servers; the detour rides the direct
+        // outbound's packet connection here.
+        let upstream = fake_dns(0, 0, 0, Some("192.0.2.7"), false).await;
+        for local in [
+            r#"{"type":"local","tag":"local","prefer_go":true}"#,
+            r#"{"type":"local","tag":"local","detour":"direct"}"#,
+        ] {
+            let config = format!(
+                r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],"dns":{{"servers":[{local}],"final":"local","disable_cache":true}}}}"#
+            );
+            let engine = Engine::new(option::parse(&config).unwrap());
+            *engine.dns_state.resolv.lock().unwrap() = Some(ResolvCache {
+                config: Arc::new(ResolvConfig {
+                    servers: vec![SocketAddr::from(([127, 0, 0, 1], upstream.port))],
+                    attempts: 1,
+                    ..ResolvConfig::default()
+                }),
+                mod_time: None,
+                checked: Instant::now(),
+                rotate_offset: 0,
+            });
+            let resp = engine
+                .dns_exchange(&Message::query(1, "raw.example.org", TYPE_A), "test")
+                .await
+                .unwrap();
+            assert_eq!(answer_ip(&resp), Some("192.0.2.7".parse().unwrap()));
+        }
+        assert_eq!(upstream.count(), 2);
     }
 }

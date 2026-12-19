@@ -638,7 +638,7 @@ async fn dns_evaluate_respond_route_options_ecs() {
               "rules":[
                 {{"action":"route-options","client_subnet":"203.0.113.0/24"}},
                 {{"action":"evaluate","server":"fake1"}},
-                {{"ip_cidr":"1.2.3.0/24","action":"respond"}}],
+                {{"match_response":true,"ip_cidr":"1.2.3.0/24","action":"respond"}}],
               "final":"fake2"}}}}"#,
         fake1.port(),
         fake2.port()
@@ -671,20 +671,24 @@ async fn dns_evaluate_respond_route_options_ecs() {
         resp.answers[0].ip(),
         Some(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)))
     );
-    // respond without evaluate errors explicitly.
-    let (engine, _addrs) = start(
+    // respond without a preceding evaluate is rejected at
+    // config validation (dns/router.go
+    // validateLegacyDNSModeDisabledRules), not at exchange
+    // time; likewise ip_cidr without match_response above
+    // would be a legacy address filter, which evaluate/
+    // respond disable.
+    let err = option::parse(
         r#"{"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
             "outbounds":[{"type":"direct","tag":"direct"}],
             "dns":{"servers":[{"type":"local","tag":"local"}],
                    "rules":[{"action":"respond"}],"final":"local"}}"#,
     )
-    .await;
-    let err = engine
-        .dns_exchange(&Message::query(3, "x.test", TYPE_A), "in")
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("respond"), "{err}");
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("response-based matching requires a preceding evaluate action"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

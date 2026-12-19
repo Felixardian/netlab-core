@@ -100,7 +100,7 @@ pub enum DnsServerKind {
     },
     Hosts {
         path: Vec<String>,
-        predefined: Vec<(String, Vec<String>)>,
+        predefined: Vec<(String, HostsPredefined)>,
     },
     FakeIp {
         inet4_range: Option<String>,
@@ -110,6 +110,16 @@ pub enum DnsServerKind {
     Group {
         servers: Vec<String>,
     },
+}
+
+/// Hosts predefined value (option/dns.go
+/// HostsDNSPredefinedValue): a string is either one IP
+/// address or an alias domain resolved recursively; an
+/// array is IP addresses only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostsPredefined {
+    Addresses(Vec<String>),
+    Domain(String),
 }
 
 impl DnsServerKind {
@@ -906,11 +916,43 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
             let mut predefined = Vec::new();
             if let Some(p) = obj.get("predefined") {
                 let p = obj_of(p, "hosts predefined")?;
-                for (name, addrs) in p {
-                    predefined.push((name.clone(), get_str_list(
-                        &serde_json::json!({"v": addrs}).as_object().unwrap().clone(),
-                        "v",
-                    )));
+                for (name, value) in p {
+                    // option/dns.go HostsDNSPredefinedValue
+                    // UnmarshalJSON: a string is one IP or an
+                    // alias domain; an array is IPs only.
+                    let parsed = match value {
+                        Value::String(text) => {
+                            if text.parse::<std::net::IpAddr>().is_ok() {
+                                HostsPredefined::Addresses(vec![text.clone()])
+                            } else {
+                                HostsPredefined::Domain(text.clone())
+                            }
+                        }
+                        Value::Array(items) => {
+                            let mut addresses = Vec::new();
+                            for item in items {
+                                match item.as_str() {
+                                    Some(text)
+                                        if text.parse::<std::net::IpAddr>().is_ok() =>
+                                    {
+                                        addresses.push(text.to_string());
+                                    }
+                                    _ => {
+                                        return Err(invalid(
+                                            "invalid predefined value: expected IP address(es) or domain name",
+                                        ));
+                                    }
+                                }
+                            }
+                            HostsPredefined::Addresses(addresses)
+                        }
+                        _ => {
+                            return Err(invalid(
+                                "invalid predefined value: expected IP address(es) or domain name",
+                            ));
+                        }
+                    };
+                    predefined.push((name.clone(), parsed));
                 }
             }
             DnsServerKind::Hosts {
@@ -924,9 +966,43 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
                 &["type", "tag", "inet4_range", "inet6_range"],
                 "fakeip dns server",
             )?;
+            let inet4_range = get_str(obj, "inet4_range").filter(|range| !range.is_empty());
+            let inet6_range = get_str(obj, "inet6_range").filter(|range| !range.is_empty());
+            // dns/transport/fakeip NewTransport + NewStore:
+            // at least one range, each with >= 2 host bits
+            // (network + reserved +1 + broadcast excluded
+            // leaves at least one allocatable address).
+            // Official fails at transport creation; failing
+            // at parse keeps the same explicit error.
+            if inet4_range.is_none() && inet6_range.is_none() {
+                return Err(invalid(
+                    "at least one of inet4_range or inet6_range must be set",
+                ));
+            }
+            for (name, range, want_v6, bits) in [
+                ("inet4_range", &inet4_range, false, 32u32),
+                ("inet6_range", &inet6_range, true, 128u32),
+            ] {
+                if let Some(range) = range {
+                    match parse_cidr(range) {
+                        Some((_, prefix, is_v6)) if is_v6 == want_v6 => {
+                            if bits - prefix < 2 {
+                                return Err(invalid(format!(
+                                    "{name} must have at least 2 host bits"
+                                )));
+                            }
+                        }
+                        _ => {
+                            return Err(invalid(format!(
+                                "invalid {name}: {range}"
+                            )));
+                        }
+                    }
+                }
+            }
             DnsServerKind::FakeIp {
-                inet4_range: get_str(obj, "inet4_range"),
-                inet6_range: get_str(obj, "inet6_range"),
+                inet4_range,
+                inet6_range,
             }
         }
         "group" => {
@@ -1192,7 +1268,9 @@ fn parse_dns_response_match(obj: &Map<String, Value>) -> Result<DnsResponseMatch
     // dns/router.go validateLegacyDNSModeDisabledDefaultRule:
     // response fields are meaningless without a bound
     // response. (ip_cidr/ip_is_private keep the legacy
-    // address-filter path and are not gated here.)
+    // address-filter path while legacy mode is on, so they
+    // are gated in validate.rs only once a rule disables
+    // legacy mode.)
     if response.has_response_fields() && !response.is_enabled() {
         return Err(invalid(
             "Response Match Fields (ip_cidr, ip_is_private, ip_accept_any, response_rcode, response_answer, response_ns, response_extra) require match_response to be enabled",
@@ -1313,14 +1391,38 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
                 condition_obj.remove(key);
             }
             let conditions = parse_conditions(&condition_obj, "dns rule")?;
-            // Official DefaultDNSRule.IsValid compares the whole
-            // rule incl. action: action-only rules (evaluate,
-            // route-options, respond) and response-bound rules
-            // are valid.
+            let action = parse_dns_action(obj, nested)?;
+            // Official DefaultDNSRule.IsValid (option/rule_dns.go)
+            // compares the whole rule incl. action against the
+            // zero value (invert exempt): a condition-less rule
+            // carrying only route fields (`server`, `strategy`,
+            // `speculative`, ...) is valid and matches every
+            // query; only a fully default rule is "missing
+            // conditions". `server: ""` / `strategy: "as_is"`
+            // are zero values and do not count.
+            let action_is_default = match &action {
+                DnsAction::Route {
+                    server,
+                    speculative,
+                    options,
+                } => {
+                    server.is_none()
+                        && !speculative
+                        && options.strategy.is_none()
+                        && options.timeout.is_none()
+                        && !options.disable_cache
+                        && !options.disable_optimistic_cache
+                        && options.rewrite_ttl.is_none()
+                        && options.client_subnet.is_none()
+                        && !options.remove_client_subnet
+                }
+                _ => false,
+            };
             if conditions.is_empty()
                 && !response.is_enabled()
                 && !nested
-                && get_str(obj, "action").is_none()
+                && action_is_default
+                && !get_bool(obj, "race")
             {
                 return Err(invalid("empty dns rule"));
             }
@@ -1328,7 +1430,7 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
                 conditions: Box::new(conditions),
                 response,
                 race: get_bool(obj, "race"),
-                action: parse_dns_action(obj, nested)?,
+                action,
             };
             if !nested {
                 validate_dns_race(&rule)?;
@@ -1341,7 +1443,7 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
 
 #[cfg(test)]
 mod tests {
-    use crate::{parse, DnsAction, DnsRule, DnsServerKind};
+    use crate::{parse, DnsAction, DnsRule, DnsServerKind, HostsPredefined};
 
     fn dns_of(config: &str) -> crate::DnsOptions {
         parse(config).unwrap().dns
@@ -1404,6 +1506,66 @@ mod tests {
                 {"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}],
                 "final":"a"}}"#,
         );
+    }
+
+    #[test]
+    fn fakeip_range_validation_and_hosts_predefined_alias() {
+        // Stage-1 D24 (dns/transport/fakeip NewTransport /
+        // NewStore) and D26 (option/dns.go
+        // HostsDNSPredefinedValue).
+        let base = |server: &str| {
+            format!(
+                r#"{{"dns":{{"servers":[{{"type":"udp","tag":"a","server":"1.1.1.1"}},{server}],"final":"a"}}}}"#
+            )
+        };
+        let err = parse(&base(r#"{"type":"fakeip","tag":"fake"}"#))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("at least one of inet4_range or inet6_range must be set"),
+            "{err}"
+        );
+        for (range, want) in [
+            (
+                r#""inet4_range":"198.18.0.0/31""#,
+                "inet4_range must have at least 2 host bits",
+            ),
+            (
+                r#""inet6_range":"fc00::/127""#,
+                "inet6_range must have at least 2 host bits",
+            ),
+            (r#""inet4_range":"fc00::/18""#, "invalid inet4_range"),
+            (r#""inet4_range":"not-a-cidr""#, "invalid inet4_range"),
+        ] {
+            let err = parse(&base(&format!(
+                r#"{{"type":"fakeip","tag":"fake",{range}}}"#
+            )))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(want), "{err}");
+        }
+        let dns = dns_of(&base(
+            r#"{"type":"hosts","tag":"h","predefined":{"alias.test":"target.test","one.test":"192.0.2.1","many.test":["192.0.2.2","2001:db8::1"]}}"#,
+        ));
+        match &dns.servers[1].kind {
+            DnsServerKind::Hosts { predefined, .. } => {
+                assert!(predefined.contains(&(
+                    "alias.test".to_string(),
+                    HostsPredefined::Domain("target.test".to_string())
+                )));
+                assert!(predefined.contains(&(
+                    "one.test".to_string(),
+                    HostsPredefined::Addresses(vec!["192.0.2.1".to_string()])
+                )));
+            }
+            other => panic!("unexpected kind {other:?}"),
+        }
+        let err = parse(&base(
+            r#"{"type":"hosts","tag":"h","predefined":{"x.test":["target.test"]}}"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid predefined value"), "{err}");
     }
 
     #[test]
@@ -1645,6 +1807,20 @@ mod tests {
                     {"action":"respond","speculative":true}]}}"#
         )
         .is_err());
+        // Condition-less route rules match everything and are
+        // valid (DefaultDNSRule.IsValid compares the whole
+        // rule); a fully default rule is not.
+        dns_of(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "rules":[{"server":"a","speculative":true}]}}"#,
+        );
+        for rules in [r#"[{}]"#, r#"[{"invert":true}]"#, r#"[{"server":""}]"#] {
+            let config = format!(
+                r#"{{"dns":{{"servers":[{{"type":"udp","tag":"a","server":"1.1.1.1"}}],
+                    "rules":{rules}}}}}"#
+            );
+            assert!(parse(&config).is_err(), "rules {rules}");
+        }
     }
 
     #[test]
@@ -1724,6 +1900,37 @@ mod tests {
             );
             assert!(parse(&config).is_err(), "rules {rules}");
         }
+        // Logical respond cannot bind a sub-rule tag
+        // (validateLegacyDNSModeDisabledRuleTree), even though
+        // the runtime could answer with the anonymous result.
+        assert!(parse(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "final":"a",
+                "rules":[
+                    {"action":"evaluate","server":"a"},
+                    {"action":"evaluate","server":"a","tag":"y"},
+                    {"type":"logical","mode":"and",
+                     "rules":[{"match_response":true,"response_rcode":0},
+                              {"match_response":"y","response_rcode":0}],
+                     "action":"respond","race":true}]}}"#
+        )
+        .is_err());
+        // Legacy ip_cidr keeps its address-filter meaning only
+        // while legacy mode is on; evaluate/respond disable it,
+        // after which ip_cidr requires match_response.
+        dns_of(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "final":"a",
+                "rules":[{"ip_cidr":["192.0.2.0/24"],"server":"a"}]}}"#,
+        );
+        assert!(parse(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "final":"a",
+                "rules":[
+                    {"action":"evaluate","server":"a"},
+                    {"ip_cidr":["192.0.2.0/24"],"action":"respond"}]}}"#
+        )
+        .is_err());
         // Evaluate cannot use a fakeip server.
         assert!(parse(
             r#"{"dns":{"servers":[

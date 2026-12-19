@@ -567,6 +567,72 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     // before use and unique, anonymous response matching needs
     // a preceding anonymous evaluate, a logical respond cannot
     // bind a sub-rule tag, and evaluate cannot use fakeip.
+    // Legacy address conditions (ip_cidr / ip_is_private
+    // without match_response) only keep their legacy meaning
+    // while legacy DNS mode is on; once any rule disables it
+    // (evaluate/respond/match_response/race/speculative/
+    // ip_version/query_type/...), official
+    // validateLegacyDNSModeDisabledDefaultRule rejects them
+    // as response-match fields without a bound response.
+    {
+        fn action_disables_legacy(action: &DnsAction) -> bool {
+            match action {
+                DnsAction::Evaluate { .. } | DnsAction::Respond => true,
+                DnsAction::Route {
+                    speculative,
+                    options,
+                    ..
+                } => *speculative || options.disable_optimistic_cache,
+                DnsAction::RouteOptions { options } => options.disable_optimistic_cache,
+                DnsAction::Reject { .. } | DnsAction::Predefined { .. } => false,
+            }
+        }
+        fn rule_disables_legacy(rule: &DnsRule) -> bool {
+            if rule.race() || action_disables_legacy(rule.action()) {
+                return true;
+            }
+            match rule {
+                DnsRule::Default {
+                    conditions,
+                    response,
+                    ..
+                } => {
+                    response.is_enabled()
+                        || response.has_response_fields()
+                        || conditions.ip_version.is_some()
+                        || !conditions.query_type.is_empty()
+                }
+                DnsRule::Logical { rules, .. } => rules.iter().any(rule_disables_legacy),
+            }
+        }
+        fn check_unbound_address_fields(rule: &DnsRule, index: usize, problems: &mut Vec<String>) {
+            match rule {
+                DnsRule::Default {
+                    conditions,
+                    response,
+                    ..
+                } => {
+                    if !response.is_enabled()
+                        && (!conditions.ip_cidr.is_empty() || conditions.ip_is_private)
+                    {
+                        problems.push(format!(
+                            "dns rule[{index}]: Response Match Fields (ip_cidr, ip_is_private, ip_accept_any, response_rcode, response_answer, response_ns, response_extra) require match_response to be enabled"
+                        ));
+                    }
+                }
+                DnsRule::Logical { rules, .. } => {
+                    for sub in rules {
+                        check_unbound_address_fields(sub, index, problems);
+                    }
+                }
+            }
+        }
+        if options.dns.rules.iter().any(rule_disables_legacy) {
+            for (index, rule) in options.dns.rules.iter().enumerate() {
+                check_unbound_address_fields(rule, index, problems);
+            }
+        }
+    }
     {
         let mut seen_anonymous_evaluate = false;
         let mut defined_tags: HashSet<String> = HashSet::new();
