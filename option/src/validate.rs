@@ -466,6 +466,25 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                 }
                 for member in servers {
                     check_dns_ref(member, "group dns member", problems);
+                    // dns/transport/group.go Start: a group
+                    // cannot contain another group (which also
+                    // forbids self-reference and group cycles)
+                    // or a fakeip server.
+                    match options
+                        .dns
+                        .servers
+                        .iter()
+                        .find(|candidate| &candidate.tag == member)
+                        .map(|candidate| &candidate.kind)
+                    {
+                        Some(DnsServerKind::Group { .. }) => {
+                            problems.push(format!("group cannot contain another group: {member}"))
+                        }
+                        Some(DnsServerKind::FakeIp { .. }) => {
+                            problems.push(format!("group cannot contain fakeip server: {member}"))
+                        }
+                        _ => {}
+                    }
                 }
             }
             DnsServerKind::Udp(r)
@@ -503,7 +522,9 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
         problems: &mut Vec<String>,
     ) {
         let action = match rule {
-            DnsRule::Default { conditions, action } => {
+            DnsRule::Default {
+                conditions, action, ..
+            } => {
                 for tag in &conditions.inbound {
                     if !inbound_tags.contains(tag) {
                         problems.push(format!("dns rule references unknown inbound: {tag}"));
@@ -540,6 +561,74 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     }
     for rule in &options.dns.rules {
         check_dns_rule(rule, &dns_tags, &inbound_tags, &rule_set_tags, problems);
+    }
+    // dns/router.go validateLegacyDNSModeDisabledRules +
+    // validateRuleActionServers: evaluate tags are defined
+    // before use and unique, anonymous response matching needs
+    // a preceding anonymous evaluate, a logical respond cannot
+    // bind a sub-rule tag, and evaluate cannot use fakeip.
+    {
+        let mut seen_anonymous_evaluate = false;
+        let mut defined_tags: HashSet<String> = HashSet::new();
+        for (index, rule) in options.dns.rules.iter().enumerate() {
+            let referenced_tags = rule.match_response_tags();
+            let mut needs_anonymous = rule.match_response_anonymous();
+            if matches!(rule.action(), DnsAction::Respond) {
+                match rule {
+                    DnsRule::Logical { .. } => {
+                        if !referenced_tags.is_empty() {
+                            problems.push(
+                                "respond on a logical rule cannot bind a `match_response` tag from its sub rules; use a non-logical rule"
+                                    .into(),
+                            );
+                        }
+                        needs_anonymous = true;
+                    }
+                    DnsRule::Default { response, .. } => {
+                        if response.tag().is_none() {
+                            needs_anonymous = true;
+                        }
+                    }
+                }
+            }
+            if needs_anonymous && !seen_anonymous_evaluate {
+                if defined_tags.is_empty() {
+                    problems.push(format!(
+                        "dns rule[{index}]: response-based matching requires a preceding evaluate action"
+                    ));
+                } else {
+                    problems.push(format!(
+                        "dns rule[{index}]: response-based matching requires a preceding evaluate action without `tag`; use `match_response` with an evaluate tag to reference a tagged result"
+                    ));
+                }
+            }
+            for tag in &referenced_tags {
+                if !defined_tags.contains(tag) {
+                    problems.push(format!("dns rule[{index}]: undefined evaluate tag: {tag}"));
+                }
+            }
+            if let DnsAction::Evaluate { server, tag, .. } = rule.action() {
+                if let Some(server) = server {
+                    if options.dns.servers.iter().any(|candidate| {
+                        &candidate.tag == server
+                            && matches!(candidate.kind, DnsServerKind::FakeIp { .. })
+                    }) {
+                        problems.push(format!(
+                            "dns rule[{index}]: evaluate action cannot use fakeip server: {server}"
+                        ));
+                    }
+                }
+                match tag {
+                    Some(tag) => {
+                        if !defined_tags.insert(tag.clone()) {
+                            problems
+                                .push(format!("dns rule[{index}]: duplicate evaluate tag: {tag}"));
+                        }
+                    }
+                    None => seen_anonymous_evaluate = true,
+                }
+            }
+        }
     }
     let check_resolver =
         |resolver: &Option<DomainResolver>, what: &str, problems: &mut Vec<String>| {

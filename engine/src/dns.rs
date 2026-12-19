@@ -8,12 +8,21 @@
 //!   `tls.go`, `https.go`; hosts/fakeip/local: `dns/transport/hosts/`,
 //!   `dns/transport/fakeip/`, `dns/transport/local/`.
 //! - Default TTL 600: `constant/dns.go` (`DefaultDNSTTL`).
-//! - Group server is an SBR/reF1nd extension (sequential fallback here;
-//!   upstream SBR semantics not yet verified — stated deviation).
+//! - Group server is an SBR/reF1nd extension
+//!   (`dns/transport/group.go`): members race concurrently,
+//!   first success wins, all-fail returns the first error by
+//!   completion; a group cannot contain another group or a
+//!   fakeip server (validated, and refused at runtime too).
 //!
 //! Also: quic (DoQ, ALPN doq) and h3 (DoH3) transports
 //! (`dns/transport/quic/`), evaluate/respond/route-options
-//! actions, reverse_mapping (LRU 1024 + per-record TTL,
+//! actions with `match_response` bindings, `race` armed rules
+//! and `speculative` route/evaluate launches
+//! (`dns/router.go` walkDNSRules/sweepArmedDNSRules), rule
+//! action `strategy` plus the global `dns.strategy` applied
+//! to raw exchanges (`dns/client.go`: ipv4_only/ipv6_only
+//! reject the opposite qtype with empty success and strip
+//! HTTPS ipv6hint/ipv4hint), reverse_mapping (LRU 1024 + per-record TTL,
 //! fakeip excluded, recorded on cache hits too),
 //! optimistic/disable_expire cache (`dns/client.go`: key =
 //! question + transport tag + client subnet + environment,
@@ -517,6 +526,7 @@ impl<K: Clone + Eq + Hash, V> LruCache<K, V> {
             capacity: capacity.max(1),
         }
     }
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.map.len()
     }
@@ -865,17 +875,13 @@ fn record_addresses(record: &Record) -> Vec<IpAddr> {
         let value = &record.rdata[pos..pos + len];
         match key {
             4 => {
-                for chunk in value.chunks_exact(4) {
-                    addresses.push(IpAddr::V4(Ipv4Addr::new(
-                        chunk[0], chunk[1], chunk[2], chunk[3],
-                    )));
+                for chunk in value.as_chunks::<4>().0 {
+                    addresses.push(IpAddr::V4(Ipv4Addr::from(*chunk)));
                 }
             }
             6 => {
-                for chunk in value.chunks_exact(16) {
-                    let mut octets = [0u8; 16];
-                    octets.copy_from_slice(chunk);
-                    addresses.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                for chunk in value.as_chunks::<16>().0 {
+                    addresses.push(IpAddr::V6(Ipv6Addr::from(*chunk)));
                 }
             }
             _ => {}
@@ -1159,6 +1165,12 @@ impl FakeIpState {
     }
 }
 
+impl Default for DnsState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DnsState {
     pub fn new() -> Self {
         Self {
@@ -1387,7 +1399,7 @@ impl DnsState {
 
     /// Restore one persisted DNS cache entry (cache_file
     /// store_dns, experimental/cachefile/dns_cache.go).
-    pub fn restore_dns_cache(
+    pub(crate) fn restore_dns_cache(
         &self,
         key: CacheKey,
         ttl: Duration,
@@ -1447,34 +1459,6 @@ impl<'a> QueryCtx<'a> {
             used_server: None,
         }
     }
-    fn with_options(&self, options: &option::DnsActionOptions) -> Self {
-        Self {
-            inbound: self.inbound,
-            server: self.server,
-            disable_cache: self.disable_cache || options.disable_cache,
-            rewrite_ttl: options.rewrite_ttl.or(self.rewrite_ttl),
-            skip_fakeip: self.skip_fakeip,
-            client_subnet: options
-                .client_subnet
-                .clone()
-                .or_else(|| self.client_subnet.clone()),
-            remove_client_subnet: self.remove_client_subnet || options.remove_client_subnet,
-            disable_optimistic_cache: self.disable_optimistic_cache
-                || options.disable_optimistic_cache,
-            // dns/router.go applyDNSRouteOptions: an action
-            // timeout overrides only when > 0; 0/negative keep
-            // the inherited (dns) timeout.
-            timeout: options
-                .timeout
-                .as_deref()
-                .and_then(parse_signed_timeout)
-                .filter(|(negative, magnitude)| !negative && !magnitude.is_zero())
-                .map(|(_, magnitude)| magnitude)
-                .or(self.timeout),
-            deadline: self.deadline,
-            used_server: self.used_server.clone(),
-        }
-    }
     fn with_deadline(&self, deadline: tokio::time::Instant) -> Self {
         Self {
             inbound: self.inbound,
@@ -1490,6 +1474,410 @@ impl<'a> QueryCtx<'a> {
             used_server: self.used_server.clone(),
         }
     }
+}
+
+/// Owned form of `QueryCtx` plus the rule-action strategy,
+/// for exchanges launched as concurrent futures (evaluate /
+/// race / speculative / group members): each future owns its
+/// context instead of borrowing the rule walk's stack frame.
+/// `QueryCtx` itself cannot grow a strategy field without
+/// breaking exhaustive constructions outside this file, so
+/// strategy is applied by the launching wrapper
+/// (`launch_exchange`) around `exchange_via`.
+#[derive(Clone)]
+struct OwnedQueryCtx {
+    inbound: String,
+    server: Option<String>,
+    disable_cache: bool,
+    rewrite_ttl: Option<u32>,
+    skip_fakeip: bool,
+    client_subnet: Option<String>,
+    remove_client_subnet: bool,
+    disable_optimistic_cache: bool,
+    timeout: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
+    used_server: Option<Arc<Mutex<Option<String>>>>,
+    /// Rule-action strategy (AbstractDNSRouteActionOptions);
+    /// `None` falls back to the global `dns.strategy`
+    /// (dns/router.go finalizeExchangeOptions).
+    strategy: Option<String>,
+}
+
+impl OwnedQueryCtx {
+    fn from_ctx(ctx: &QueryCtx<'_>) -> Self {
+        Self {
+            inbound: ctx.inbound.to_string(),
+            server: ctx.server.map(str::to_string),
+            disable_cache: ctx.disable_cache,
+            rewrite_ttl: ctx.rewrite_ttl,
+            skip_fakeip: ctx.skip_fakeip,
+            client_subnet: ctx.client_subnet.clone(),
+            remove_client_subnet: ctx.remove_client_subnet,
+            disable_optimistic_cache: ctx.disable_optimistic_cache,
+            timeout: ctx.timeout,
+            deadline: ctx.deadline,
+            used_server: ctx.used_server.clone(),
+            strategy: None,
+        }
+    }
+    fn with_options(&self, options: &option::DnsActionOptions) -> Self {
+        Self {
+            inbound: self.inbound.clone(),
+            server: self.server.clone(),
+            disable_cache: self.disable_cache || options.disable_cache,
+            rewrite_ttl: options.rewrite_ttl.or(self.rewrite_ttl),
+            skip_fakeip: self.skip_fakeip,
+            client_subnet: options
+                .client_subnet
+                .clone()
+                .or_else(|| self.client_subnet.clone()),
+            // dns/router.go applyDNSRouteOptions: setting a
+            // client subnet clears remove_client_subnet and
+            // vice versa; the later action wins.
+            remove_client_subnet: if options.remove_client_subnet {
+                true
+            } else if options.client_subnet.is_some() {
+                false
+            } else {
+                self.remove_client_subnet
+            },
+            disable_optimistic_cache: self.disable_optimistic_cache
+                || options.disable_optimistic_cache,
+            // An action timeout overrides only when > 0;
+            // 0/negative keep the inherited (dns) timeout.
+            timeout: options
+                .timeout
+                .as_deref()
+                .and_then(parse_signed_timeout)
+                .filter(|(negative, magnitude)| !negative && !magnitude.is_zero())
+                .map(|(_, magnitude)| magnitude)
+                .or(self.timeout),
+            deadline: self.deadline,
+            used_server: self.used_server.clone(),
+            // Action strategy wins over the accumulated one;
+            // as_is (None) leaves it unchanged, mirroring
+            // matchDNS only assigning a non-AsIS strategy.
+            strategy: options.strategy.clone().or_else(|| self.strategy.clone()),
+        }
+    }
+    fn query_ctx(&self) -> QueryCtx<'_> {
+        QueryCtx {
+            inbound: &self.inbound,
+            server: self.server.as_deref(),
+            disable_cache: self.disable_cache,
+            rewrite_ttl: self.rewrite_ttl,
+            skip_fakeip: self.skip_fakeip,
+            client_subnet: self.client_subnet.clone(),
+            remove_client_subnet: self.remove_client_subnet,
+            disable_optimistic_cache: self.disable_optimistic_cache,
+            timeout: self.timeout,
+            deadline: self.deadline,
+            used_server: self.used_server.clone(),
+        }
+    }
+}
+
+/// dns/client.go beginExchange: ipv4_only rejects AAAA and
+/// ipv6_only rejects A with an empty NOERROR response,
+/// before cache or transport.
+fn strategy_rejects(strategy: Option<&str>, qtype: u16) -> bool {
+    matches!(
+        (strategy, qtype),
+        (Some("ipv4_only"), TYPE_AAAA) | (Some("ipv6_only"), TYPE_A)
+    )
+}
+
+/// dns/client.go applyResponseOptions: for HTTPS answers,
+/// ipv4_only strips ipv6hint (SvcParam 6) and ipv6_only
+/// strips ipv4hint (SvcParam 4).
+fn strip_https_hints(response: &mut Message, strategy: Option<&str>) {
+    let strip_key: u16 = match strategy {
+        Some("ipv4_only") => 6,
+        Some("ipv6_only") => 4,
+        _ => return,
+    };
+    for record in &mut response.answers {
+        if record.rtype != TYPE_HTTPS || record.rdata.len() < 3 {
+            continue;
+        }
+        let priority = u16::from_be_bytes([record.rdata[0], record.rdata[1]]);
+        if priority == 0 {
+            continue;
+        }
+        let Ok((_, mut pos)) = decode_name(&record.rdata, 2) else {
+            continue;
+        };
+        let mut rebuilt = record.rdata[..pos].to_vec();
+        let mut changed = false;
+        while pos + 4 <= record.rdata.len() {
+            let key = u16::from_be_bytes([record.rdata[pos], record.rdata[pos + 1]]);
+            let len = u16::from_be_bytes([record.rdata[pos + 2], record.rdata[pos + 3]]) as usize;
+            if pos + 4 + len > record.rdata.len() {
+                // Malformed tail: keep the record untouched.
+                rebuilt = record.rdata.clone();
+                changed = false;
+                break;
+            }
+            if key == strip_key {
+                changed = true;
+            } else {
+                rebuilt.extend_from_slice(&record.rdata[pos..pos + 4 + len]);
+            }
+            pos += 4 + len;
+        }
+        if changed {
+            record.rdata = rebuilt;
+        }
+    }
+}
+
+type ExchangeFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Message, CoreError>> + Send + 'static>,
+>;
+
+/// One launched exchange (evaluate / speculative terminal /
+/// group member) polled in-task: exchange futures are not
+/// `Send` (h3 client), so concurrency is cooperative polling
+/// rather than spawning, exactly like the A/AAAA lookup race.
+struct PendingExchange {
+    fut: Option<ExchangeFuture>,
+    result: Option<Result<Message, String>>,
+}
+
+impl PendingExchange {
+    fn launched(fut: ExchangeFuture) -> Self {
+        Self {
+            fut: Some(fut),
+            result: None,
+        }
+    }
+    fn failed(error: String) -> Self {
+        Self {
+            fut: None,
+            result: Some(Err(error)),
+        }
+    }
+    fn is_ready(&self) -> bool {
+        self.result.is_some()
+    }
+    fn poll_once(&mut self, cx: &mut std::task::Context<'_>) {
+        if self.result.is_some() {
+            return;
+        }
+        if let Some(fut) = &mut self.fut {
+            if let std::task::Poll::Ready(result) = fut.as_mut().poll(cx) {
+                self.result = Some(result.map_err(|error| error.to_string()));
+                self.fut = None;
+            }
+        }
+    }
+    fn response(&self) -> Option<&Message> {
+        match &self.result {
+            Some(Ok(response)) => Some(response),
+            _ => None,
+        }
+    }
+}
+
+/// Poll every pending exchange once (settles synchronous
+/// completions such as cache hits, mirroring the official
+/// ExchangeAsync callback firing during launch).
+async fn poll_exchanges_once<'a>(exchanges: impl IntoIterator<Item = &'a mut PendingExchange>) {
+    let mut exchanges: Vec<&mut PendingExchange> = exchanges.into_iter().collect();
+    std::future::poll_fn(|cx| {
+        for exchange in exchanges.iter_mut() {
+            exchange.poll_once(cx);
+        }
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
+/// Wait until at least one pending exchange completes.
+/// Returns immediately when none are pending.
+async fn wait_any_exchange<'a>(exchanges: impl IntoIterator<Item = &'a mut PendingExchange>) {
+    let mut exchanges: Vec<&mut PendingExchange> = exchanges.into_iter().collect();
+    if exchanges.iter().all(|exchange| exchange.is_ready()) {
+        return;
+    }
+    std::future::poll_fn(|cx| {
+        let mut any_ready = false;
+        for exchange in exchanges.iter_mut() {
+            let was_ready = exchange.is_ready();
+            exchange.poll_once(cx);
+            any_ready |= !was_ready && exchange.is_ready();
+        }
+        if any_ready || exchanges.iter().all(|exchange| exchange.is_ready()) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// One launched evaluate (or speculative terminal) exchange
+/// in a rule walk.
+struct EvalEntry {
+    #[allow(dead_code)]
+    tag: Option<String>,
+    exchange: PendingExchange,
+    error_logged: bool,
+}
+
+/// A race rule waiting for its bound responses
+/// (dns/router.go dnsArmedRule): the options snapshot and
+/// anonymous evaluate identity are captured at arm time.
+struct ArmedDnsRule {
+    index: usize,
+    options: OwnedQueryCtx,
+    anon_id: Option<usize>,
+    binding_ids: Vec<usize>,
+}
+
+/// Rule-walk state (dns/router.go dnsRuleWalkState).
+#[derive(Default)]
+struct DnsWalkState {
+    entries: Vec<EvalEntry>,
+    anon_id: Option<usize>,
+    named_ids: HashMap<String, usize>,
+    armed: Vec<ArmedDnsRule>,
+    /// Speculative terminal route already launched:
+    /// (rule index, entry id).
+    terminal: Option<(usize, usize)>,
+}
+
+impl DnsWalkState {
+    fn binding_ids(&self, rule: &DnsRule) -> Vec<usize> {
+        let mut ids = Vec::new();
+        for tag in rule.match_response_tags() {
+            if let Some(id) = self.named_ids.get(&tag) {
+                if !ids.contains(id) {
+                    ids.push(*id);
+                }
+            }
+        }
+        if rule.match_response_anonymous() {
+            if let Some(id) = self.anon_id {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+    fn entry_response(&self, id: Option<usize>) -> Option<&Message> {
+        id.and_then(|id| self.entries.get(id))
+            .and_then(|entry| entry.exchange.response())
+    }
+}
+
+/// `respond` result: the tagged evaluated response when the
+/// rule binds a tag, else the anonymous one (captured at arm
+/// time for race rules).
+fn respond_response(
+    state: &DnsWalkState,
+    rule: &DnsRule,
+    anon_override: Option<Option<usize>>,
+) -> Result<Message, CoreError> {
+    let response = match rule {
+        DnsRule::Default { response, .. } if response.tag().is_some() => state
+            .named_ids
+            .get(response.tag().unwrap())
+            .copied()
+            .and_then(|id| state.entry_response(Some(id))),
+        _ => state.entry_response(anon_override.unwrap_or(state.anon_id)),
+    };
+    response.cloned().ok_or_else(|| {
+        msg("dns: respond action requires an evaluated response from a preceding evaluate action")
+    })
+}
+
+/// Await a launched entry's result (speculative terminal).
+async fn await_entry(state: &mut DnsWalkState, entry_id: usize) -> Result<Message, CoreError> {
+    if let Some(result) = &state.entries[entry_id].exchange.result {
+        return result.clone().map_err(msg);
+    }
+    let fut = state.entries[entry_id]
+        .exchange
+        .fut
+        .take()
+        .expect("pending entry has a future");
+    let result = fut.await;
+    state.entries[entry_id].exchange.result = Some(
+        result
+            .as_ref()
+            .map(|resp| resp.clone())
+            .map_err(|e| e.to_string()),
+    );
+    result
+}
+
+/// Rules that read the anonymous evaluated response without
+/// an explicit `match_response` binding: `respond` (implicit
+/// anonymous) and legacy address-filter conditions
+/// (ip_cidr / ip_is_private / rule_set).
+fn rule_needs_anonymous_wait(rule: &DnsRule) -> bool {
+    if matches!(rule.action(), DnsAction::Respond) && rule.match_response_tags().is_empty() {
+        return true;
+    }
+    fn legacy_address_fields(rule: &DnsRule) -> bool {
+        match rule {
+            DnsRule::Default {
+                conditions,
+                response,
+                ..
+            } => {
+                !response.is_enabled()
+                    && (!conditions.ip_cidr.is_empty()
+                        || conditions.ip_is_private
+                        || !conditions.rule_set.is_empty())
+            }
+            DnsRule::Logical { rules, .. } => rules.iter().any(legacy_address_fields),
+        }
+    }
+    legacy_address_fields(rule)
+}
+
+/// dns/router.go findLastCNAMETarget: walk the CNAME chain
+/// from the question name; empty when there is no chain, it
+/// loops, or the final name already carries an address
+/// record of the query type.
+fn find_last_cname_target(name: &str, records: &[Record], qtype: u16) -> Option<String> {
+    let canonical = |value: &str| value.trim_end_matches('.').to_ascii_lowercase();
+    let mut current = canonical(name);
+    let mut visited = HashSet::from([current.clone()]);
+    loop {
+        let mut found = false;
+        for record in records {
+            if record.rtype == TYPE_CNAME && canonical(&record.name) == current {
+                let target = canonical(&record.cname_target()?);
+                if !visited.insert(target.clone()) {
+                    return None;
+                }
+                current = target;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            break;
+        }
+    }
+    if current == canonical(name) {
+        return None;
+    }
+    for record in records {
+        if canonical(&record.name) != current {
+            continue;
+        }
+        if (record.rtype == TYPE_A && qtype == TYPE_A)
+            || (record.rtype == TYPE_AAAA && qtype == TYPE_AAAA)
+        {
+            return None;
+        }
+    }
+    Some(current)
 }
 
 impl Engine {
@@ -1817,6 +2205,19 @@ impl Engine {
         query: &Message,
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
+        Box::pin(self.dns_exchange_ctx_inner(query, ctx, Vec::new(), None)).await
+    }
+
+    async fn dns_exchange_ctx_inner(
+        self: &Arc<Self>,
+        query: &Message,
+        ctx: &QueryCtx<'_>,
+        alias_chain: Vec<String>,
+        // Lookup strategy (domain_resolver / resolve action):
+        // wins over the global dns.strategy for the raw
+        // exchange, below any rule-action strategy.
+        strategy_override: Option<String>,
+    ) -> Result<Message, CoreError> {
         let question = query
             .questions
             .first()
@@ -1831,95 +2232,226 @@ impl Engine {
             return Ok(query.response_to(0));
         }
         if let Some(tag) = ctx.server {
-            return self.exchange_via(query, tag, ctx).await;
+            // Forced transport (domain_resolver / route
+            // resolve): the global strategy still applies to
+            // the raw exchange (finalizeExchangeOptions).
+            let mut owned = OwnedQueryCtx::from_ctx(ctx);
+            owned.strategy = strategy_override;
+            return self
+                .launch_exchange(query, Some(tag.to_string()), owned)
+                .await;
         }
-        // dns/router.go pipeline: evaluate stores a response and
-        // continues, route-options accumulates query options,
-        // respond returns the evaluated response, route/reject/
-        // predefined are terminal.
-        let mut evaluated: Option<Message> = None;
-        let mut pending = QueryCtx {
-            inbound: ctx.inbound,
-            server: None,
-            disable_cache: ctx.disable_cache,
-            rewrite_ttl: ctx.rewrite_ttl,
-            skip_fakeip: ctx.skip_fakeip,
-            client_subnet: ctx.client_subnet.clone(),
-            remove_client_subnet: ctx.remove_client_subnet,
-            disable_optimistic_cache: ctx.disable_optimistic_cache,
-            timeout: ctx.timeout,
-            deadline: ctx.deadline,
-            used_server: ctx.used_server.clone(),
-        };
-        for (rule_index, rule) in self.options.dns.rules.iter().enumerate() {
-            let response_ips: Vec<IpAddr> = evaluated
-                .as_ref()
-                .map(|resp| resp.answers.iter().filter_map(|rr| rr.ip()).collect())
-                .unwrap_or_default();
-            if !self.dns_rule_matches(rule, question, ctx.inbound, &response_ips) {
+        // dns/router.go walkDNSRules: evaluate launches
+        // concurrently and scanning continues; rules binding
+        // an evaluated response (match_response) wait for it,
+        // race rules arm and commit as soon as their bound
+        // response arrives and matches, a matched terminal
+        // rule drains pending race rules first (speculative
+        // route/evaluate launches ahead of that drain), and
+        // route-options accumulates query options.
+        let mut state = DnsWalkState::default();
+        let mut pending = OwnedQueryCtx::from_ctx(ctx);
+        pending.strategy = strategy_override;
+        let rules = &self.options.dns.rules;
+        let mut idx = 0;
+        loop {
+            if idx >= rules.len() {
+                if !state.armed.is_empty() {
+                    if let Some(result) = self.drain_armed(query, &mut state, &alias_chain).await {
+                        return result;
+                    }
+                    continue;
+                }
+                let tag = self.default_dns_server(ctx.skip_fakeip);
+                return self.launch_exchange(query, tag, pending).await;
+            }
+            let rule = &rules[idx];
+            if rule.has_response_bindings() {
+                poll_exchanges_once(state.entries.iter_mut().map(|entry| &mut entry.exchange))
+                    .await;
+                if rule.race() {
+                    let binding_ids = state.binding_ids(rule);
+                    let all_ready = binding_ids
+                        .iter()
+                        .all(|id| state.entries[*id].exchange.is_ready());
+                    state.armed.push(ArmedDnsRule {
+                        index: idx,
+                        options: pending.clone(),
+                        anon_id: state.anon_id,
+                        binding_ids,
+                    });
+                    idx += 1;
+                    if all_ready {
+                        if let Some(result) =
+                            self.sweep_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                    }
+                    continue;
+                }
+                let binding_ids = state.binding_ids(rule);
+                if let Some(result) = self
+                    .await_bindings_or_race(query, &mut state, &binding_ids, &alias_chain)
+                    .await
+                {
+                    return result;
+                }
+            } else if rule_needs_anonymous_wait(rule) {
+                // respond without a tag binding, and legacy
+                // address-filter rules (ip_cidr / ip_is_private
+                // / rule_set without match_response), read the
+                // anonymous evaluated response.
+                if let Some(anon_id) = state.anon_id {
+                    if let Some(result) = self
+                        .await_bindings_or_race(query, &mut state, &[anon_id], &alias_chain)
+                        .await
+                    {
+                        return result;
+                    }
+                }
+            }
+            if !self.dns_rule_matches(rule, question, ctx.inbound, &state, None) {
+                idx += 1;
                 continue;
             }
-            let action = match rule {
-                DnsRule::Default { action, .. } | DnsRule::Logical { action, .. } => action,
-            };
-            match action {
-                DnsAction::Route {
-                    server,
-                    speculative: _,
-                    options,
-                } => {
-                    let sub = pending.with_options(options);
-                    let tag = server
-                        .clone()
-                        .or_else(|| self.default_dns_server(ctx.skip_fakeip));
-                    return match tag {
-                        Some(tag) => self.exchange_via(query, &tag, &sub).await,
-                        None => self.exchange_local(query, &[], &sub).await,
-                    };
+            match rule.action() {
+                DnsAction::RouteOptions { options } => {
+                    pending = pending.with_options(options);
+                    idx += 1;
                 }
                 DnsAction::Evaluate {
                     server,
-                    tag: _,
-                    speculative: _,
+                    tag,
+                    speculative,
                     options,
                 } => {
+                    if !state.armed.is_empty() && !speculative {
+                        if let Some(result) =
+                            self.drain_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                        continue;
+                    }
                     let sub = pending.with_options(options);
-                    let tag = server
+                    let server_tag = server
                         .clone()
                         .or_else(|| self.default_dns_server(ctx.skip_fakeip));
-                    evaluated = Some(match tag {
-                        Some(tag) => self.exchange_via(query, &tag, &sub).await?,
-                        None => self.exchange_local(query, &[], &sub).await?,
+                    let exchange = match &server_tag {
+                        Some(tag) if self.is_fakeip_server(tag) => {
+                            PendingExchange::failed(format!(
+                                "dns rule[{idx}]: evaluate action cannot use fakeip server: {tag}"
+                            ))
+                        }
+                        _ => {
+                            PendingExchange::launched(self.launch_exchange(query, server_tag, sub))
+                        }
+                    };
+                    let id = state.entries.len();
+                    state.entries.push(EvalEntry {
+                        tag: tag.clone(),
+                        exchange,
+                        error_logged: false,
                     });
+                    match tag {
+                        Some(tag) => {
+                            state.named_ids.insert(tag.clone(), id);
+                        }
+                        None => state.anon_id = Some(id),
+                    }
+                    // Settle synchronous completions (cache
+                    // hits) before scanning the next rule, and
+                    // let earlier evaluates progress.
+                    poll_exchanges_once(state.entries.iter_mut().map(|entry| &mut entry.exchange))
+                        .await;
+                    idx += 1;
                 }
                 DnsAction::Respond => {
-                    return evaluated.ok_or_else(|| {
-                        msg("dns: respond action without a preceding evaluate action")
-                    });
+                    if !state.armed.is_empty() {
+                        if let Some(result) =
+                            self.drain_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                        continue;
+                    }
+                    return respond_response(&state, rule, None);
                 }
-                DnsAction::RouteOptions { options } => {
-                    pending = pending.with_options(options);
+                DnsAction::Route {
+                    server,
+                    speculative,
+                    options,
+                } => {
+                    if let Some(tag) = server {
+                        if !self.dns_server_exists(tag) {
+                            self.log(
+                                common::LogLevel::Error,
+                                format!("dns: transport not found: {tag}"),
+                            );
+                            idx += 1;
+                            continue;
+                        }
+                        if ctx.skip_fakeip && self.is_fakeip_server(tag) {
+                            // Lookup/follow path: fakeip routes
+                            // are skipped, scanning continues
+                            // (resolveDNSRoute dnsRouteStatusSkipped).
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                    if !state.armed.is_empty() {
+                        if *speculative && state.terminal.is_none() {
+                            let sub = pending.with_options(options);
+                            let server_tag = server
+                                .clone()
+                                .or_else(|| self.default_dns_server(ctx.skip_fakeip));
+                            let id = state.entries.len();
+                            state.entries.push(EvalEntry {
+                                tag: None,
+                                exchange: PendingExchange::launched(
+                                    self.launch_exchange(query, server_tag, sub),
+                                ),
+                                error_logged: false,
+                            });
+                            state.terminal = Some((idx, id));
+                            poll_exchanges_once(
+                                state.entries.iter_mut().map(|entry| &mut entry.exchange),
+                            )
+                            .await;
+                        }
+                        if let Some(result) =
+                            self.drain_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                        continue;
+                    }
+                    if let Some((terminal_idx, entry_id)) = state.terminal {
+                        if terminal_idx == idx {
+                            return await_entry(&mut state, entry_id).await;
+                        }
+                    }
+                    let sub = pending.with_options(options);
+                    let server_tag = server
+                        .clone()
+                        .or_else(|| self.default_dns_server(ctx.skip_fakeip));
+                    return self.launch_exchange(query, server_tag, sub).await;
                 }
                 DnsAction::Reject {
                     method,
                     no_drop,
                     rcode,
                 } => {
-                    let method = self.reject_effective_method("dns", rule_index, *method, *no_drop);
-                    if method == option::RejectMethod::Drop {
-                        return Err(msg("dns: query dropped by reject rule"));
+                    if !state.armed.is_empty() {
+                        if let Some(result) =
+                            self.drain_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                        continue;
                     }
-                    // dns/router.go dnsRejectResponse: default
-                    // reject replies REFUSED (or the configured
-                    // rcode); without EDNS in the query an
-                    // extended rcode (> 0xF) downgrades to
-                    // REFUSED, with EDNS it rides the OPT
-                    // extended-rcode byte (response_to).
-                    let mut rcode = rcode.or(self.options.dns.default_reject_rcode).unwrap_or(5);
-                    if query.edns.is_none() && rcode > 0x0f {
-                        rcode = 5;
-                    }
-                    return Ok(query.response_to(rcode));
+                    return self.reject_response(query, idx, *method, *no_drop, *rcode);
                 }
                 DnsAction::Predefined {
                     rcode,
@@ -1927,33 +2459,375 @@ impl Engine {
                     ns,
                     extra,
                 } => {
-                    let mut resp = query.response_to(rcode.unwrap_or(0));
-                    for line in answer {
-                        resp.answers.push(parse_record_line(line, &question.name)?);
+                    if !state.armed.is_empty() {
+                        if let Some(result) =
+                            self.drain_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                        continue;
                     }
-                    for line in ns {
-                        resp.authority
-                            .push(parse_record_line(line, &question.name)?);
-                    }
-                    for line in extra {
-                        resp.additional
-                            .push(parse_record_line(line, &question.name)?);
-                    }
-                    // dns/router.go Exchange records reverse
-                    // mappings for predefined responses too
-                    // (transport is nil there, not fakeip).
-                    self.record_reverse_mapping(query, &resp, false);
-                    return Ok(resp);
+                    return self
+                        .predefined_response(
+                            query,
+                            *rcode,
+                            answer,
+                            ns,
+                            extra,
+                            &pending,
+                            &alias_chain,
+                        )
+                        .await;
                 }
             }
         }
-        if let Some(resp) = evaluated {
+    }
+
+    /// Launch one exchange as an owned future, applying the
+    /// effective strategy (rule action, else global
+    /// `dns.strategy`) to the raw query/response
+    /// (dns/client.go beginExchange + applyResponseOptions).
+    /// A `None` server is the no-servers local fallback.
+    fn launch_exchange(
+        self: &Arc<Self>,
+        query: &Message,
+        server: Option<String>,
+        owned: OwnedQueryCtx,
+    ) -> ExchangeFuture {
+        let engine = self.clone();
+        let query = query.clone();
+        let strategy = owned
+            .strategy
+            .clone()
+            .or_else(|| self.options.dns.strategy.clone());
+        Box::pin(async move {
+            let qtype = query.questions.first().map_or(0, |question| question.qtype);
+            if strategy_rejects(strategy.as_deref(), qtype) {
+                return Ok(query.response_to(0));
+            }
+            let ctx = owned.query_ctx();
+            let mut response = match &server {
+                Some(tag) => engine.exchange_via(&query, tag, &ctx).await?,
+                None => engine.exchange_local(&query, &[], &ctx).await?,
+            };
+            if qtype == TYPE_HTTPS {
+                strip_https_hints(&mut response, strategy.as_deref());
+            }
+            Ok(response)
+        })
+    }
+
+    /// Group member exchange without strategy re-application
+    /// (the group-level exchange already applied it). A
+    /// separate fn boundary also breaks the recursive
+    /// future Send inference through transport_exchange.
+    fn launch_member_exchange(
+        self: &Arc<Self>,
+        query: &Message,
+        tag: String,
+        owned: OwnedQueryCtx,
+    ) -> ExchangeFuture {
+        let engine = self.clone();
+        let query = query.clone();
+        Box::pin(async move {
+            let ctx = owned.query_ctx();
+            engine.exchange_via(&query, &tag, &ctx).await
+        })
+    }
+
+    fn dns_server_exists(&self, tag: &str) -> bool {
+        self.options
+            .dns
+            .servers
+            .iter()
+            .any(|server| server.tag == tag)
+    }
+
+    fn is_fakeip_server(&self, tag: &str) -> bool {
+        self.options
+            .dns
+            .servers
+            .iter()
+            .any(|server| server.tag == tag && matches!(server.kind, DnsServerKind::FakeIp { .. }))
+    }
+
+    /// Sweep armed race rules whose bound responses all
+    /// arrived, in arming order; a ready rule that matches
+    /// commits immediately even if an earlier armed rule is
+    /// still pending (dns/router.go sweepArmedDNSRules).
+    /// Returns the committed result, if any.
+    async fn sweep_armed(
+        self: &Arc<Self>,
+        query: &Message,
+        state: &mut DnsWalkState,
+        alias_chain: &[String],
+    ) -> Option<Result<Message, CoreError>> {
+        let question = &query.questions[0];
+        let mut index = 0;
+        while index < state.armed.len() {
+            let armed = &state.armed[index];
+            if !armed
+                .binding_ids
+                .iter()
+                .all(|id| state.entries[*id].exchange.is_ready())
+            {
+                index += 1;
+                continue;
+            }
+            let armed = state.armed.remove(index);
+            let rule = &self.options.dns.rules[armed.index];
+            if !self.dns_rule_matches(
+                rule,
+                question,
+                &armed.options.inbound,
+                state,
+                Some(armed.anon_id),
+            ) {
+                continue;
+            }
+            match rule.action() {
+                DnsAction::Respond => {
+                    return Some(respond_response(state, rule, Some(armed.anon_id)));
+                }
+                DnsAction::Route {
+                    server, options, ..
+                } => {
+                    if let Some(tag) = server {
+                        if !self.dns_server_exists(tag) {
+                            self.log(
+                                common::LogLevel::Error,
+                                format!("dns: transport not found: {tag}"),
+                            );
+                            continue;
+                        }
+                        if armed.options.skip_fakeip && self.is_fakeip_server(tag) {
+                            continue;
+                        }
+                    }
+                    let sub = armed.options.with_options(options);
+                    let server_tag = server
+                        .clone()
+                        .or_else(|| self.default_dns_server(armed.options.skip_fakeip));
+                    return Some(self.launch_exchange(query, server_tag, sub).await);
+                }
+                DnsAction::Reject {
+                    method,
+                    no_drop,
+                    rcode,
+                } => {
+                    return Some(self.reject_response(
+                        query,
+                        armed.index,
+                        *method,
+                        *no_drop,
+                        *rcode,
+                    ));
+                }
+                DnsAction::Predefined {
+                    rcode,
+                    answer,
+                    ns,
+                    extra,
+                } => {
+                    return Some(
+                        self.predefined_response(
+                            query,
+                            *rcode,
+                            answer,
+                            ns,
+                            extra,
+                            &armed.options,
+                            alias_chain,
+                        )
+                        .await,
+                    );
+                }
+                // Race requires a final action (validated);
+                // anything else disarms without committing.
+                _ => continue,
+            }
+        }
+        None
+    }
+
+    /// dns/router.go settleDNSFutures: a failed evaluate is
+    /// logged, not propagated; bound rules simply do not
+    /// match its (missing) response.
+    fn log_failed_entries(&self, query: &Message, state: &mut DnsWalkState) {
+        for entry in &mut state.entries {
+            if entry.error_logged {
+                continue;
+            }
+            if let Some(Err(error)) = &entry.exchange.result {
+                entry.error_logged = true;
+                self.log(
+                    common::LogLevel::Error,
+                    format!(
+                        "dns: exchange failed for {}: {error}",
+                        query.questions[0].name
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Wait for armed race rules to resolve: sweep as bound
+    /// responses arrive, return a committed result, or
+    /// `None` once every armed rule missed.
+    async fn drain_armed(
+        self: &Arc<Self>,
+        query: &Message,
+        state: &mut DnsWalkState,
+        alias_chain: &[String],
+    ) -> Option<Result<Message, CoreError>> {
+        loop {
+            poll_exchanges_once(state.entries.iter_mut().map(|entry| &mut entry.exchange)).await;
+            self.log_failed_entries(query, state);
+            if let Some(result) = self.sweep_armed(query, state, alias_chain).await {
+                return Some(result);
+            }
+            if state.armed.is_empty() {
+                return None;
+            }
+            if state.entries.iter().all(|entry| entry.exchange.is_ready()) {
+                // Armed rules bound to missing evaluates sweep
+                // as ready above; never spin if state is
+                // inconsistent.
+                state.armed.clear();
+                return None;
+            }
+            wait_any_exchange(state.entries.iter_mut().map(|entry| &mut entry.exchange)).await;
+        }
+    }
+
+    /// Wait for the given bound entries, letting an armed
+    /// race rule commit in the meantime. `Some` is that
+    /// committed result; `None` means the bindings settled.
+    async fn await_bindings_or_race(
+        self: &Arc<Self>,
+        query: &Message,
+        state: &mut DnsWalkState,
+        binding_ids: &[usize],
+        alias_chain: &[String],
+    ) -> Option<Result<Message, CoreError>> {
+        loop {
+            poll_exchanges_once(state.entries.iter_mut().map(|entry| &mut entry.exchange)).await;
+            self.log_failed_entries(query, state);
+            if !state.armed.is_empty() {
+                if let Some(result) = self.sweep_armed(query, state, alias_chain).await {
+                    return Some(result);
+                }
+            }
+            if binding_ids
+                .iter()
+                .all(|id| state.entries[*id].exchange.is_ready())
+            {
+                return None;
+            }
+            wait_any_exchange(state.entries.iter_mut().map(|entry| &mut entry.exchange)).await;
+        }
+    }
+
+    fn reject_response(
+        &self,
+        query: &Message,
+        rule_index: usize,
+        method: option::RejectMethod,
+        no_drop: bool,
+        rcode: Option<u16>,
+    ) -> Result<Message, CoreError> {
+        let method = self.reject_effective_method("dns", rule_index, method, no_drop);
+        if method == option::RejectMethod::Drop {
+            return Err(msg("dns: query dropped by reject rule"));
+        }
+        // dns/router.go dnsRejectResponse: default reject
+        // replies REFUSED (or the configured rcode); without
+        // EDNS in the query an extended rcode (> 0xF)
+        // downgrades to REFUSED, with EDNS it rides the OPT
+        // extended-rcode byte (response_to).
+        let mut rcode = rcode.or(self.options.dns.default_reject_rcode).unwrap_or(5);
+        if query.edns.is_none() && rcode > 0x0f {
+            rcode = 5;
+        }
+        Ok(query.response_to(rcode))
+    }
+
+    /// Predefined action response, following a trailing
+    /// CNAME through the rule pipeline for A/AAAA queries
+    /// (dns/router.go followPredefinedCNAME, with the alias
+    /// chain as loop protection).
+    #[allow(clippy::too_many_arguments)]
+    async fn predefined_response(
+        self: &Arc<Self>,
+        query: &Message,
+        rcode: Option<u16>,
+        answer: &[String],
+        ns: &[String],
+        extra: &[String],
+        pending: &OwnedQueryCtx,
+        alias_chain: &[String],
+    ) -> Result<Message, CoreError> {
+        let question = &query.questions[0];
+        let mut resp = query.response_to(rcode.unwrap_or(0));
+        for line in answer {
+            resp.answers.push(parse_record_line(line, &question.name)?);
+        }
+        for line in ns {
+            resp.authority
+                .push(parse_record_line(line, &question.name)?);
+        }
+        for line in extra {
+            resp.additional
+                .push(parse_record_line(line, &question.name)?);
+        }
+        // dns/router.go Exchange records reverse mappings for
+        // predefined responses too (transport is nil there,
+        // not fakeip).
+        self.record_reverse_mapping(query, &resp, false);
+        if question.qtype != TYPE_A && question.qtype != TYPE_AAAA {
             return Ok(resp);
         }
-        match self.default_dns_server(ctx.skip_fakeip) {
-            Some(tag) => self.exchange_via(query, &tag, &pending).await,
-            None => self.exchange_local(query, &[], &pending).await,
+        let Some(target) = find_last_cname_target(&question.name, &resp.answers, question.qtype)
+        else {
+            return Ok(resp);
+        };
+        let source = question.name.trim_end_matches('.').to_ascii_lowercase();
+        if alias_chain.contains(&target) || target == source {
+            self.log(
+                common::LogLevel::Warn,
+                format!("dns: predefined CNAME alias loop detected: {source} -> {target}"),
+            );
+            return Ok(resp);
         }
+        let follow_query = Message::query(rand_id(), &target, question.qtype);
+        let mut follow_owned = pending.clone();
+        follow_owned.disable_optimistic_cache = true;
+        // followPredefinedCNAME exchanges with allowFakeIP
+        // false.
+        follow_owned.skip_fakeip = true;
+        let follow_ctx = follow_owned.query_ctx();
+        let mut chain = alias_chain.to_vec();
+        chain.push(source);
+        chain.push(target.clone());
+        let follow = Box::pin(self.dns_exchange_ctx_inner(
+            &follow_query,
+            &follow_ctx,
+            chain,
+            pending.strategy.clone(),
+        ))
+        .await;
+        let Ok(follow) = follow else {
+            return Ok(resp);
+        };
+        if follow.rcode() != 0 || follow.answers.is_empty() {
+            return Ok(resp);
+        }
+        for record in follow.answers {
+            if record.rtype == question.qtype || record.rtype == TYPE_CNAME {
+                resp.answers.push(record);
+            }
+        }
+        Ok(resp)
     }
 
     fn default_dns_server(&self, skip_fakeip: bool) -> Option<String> {
@@ -2498,14 +3372,69 @@ impl Engine {
                 inet6_range,
             } => Ok(self.exchange_fakeip(query, inet4_range.as_deref(), inet6_range.as_deref())),
             DnsServerKind::Group { servers } => {
-                let mut last_err = msg("group dns server has no servers");
-                for member in servers {
-                    match Box::pin(self.exchange_via(query, member, ctx)).await {
-                        Ok(resp) => return Ok(resp),
-                        Err(e) => last_err = e,
-                    }
+                // dns/transport/group.go ExchangeAsync: all
+                // members race concurrently, the first success
+                // wins and the rest are cancelled (dropped);
+                // when every member fails the first error by
+                // completion order is returned. A group/fakeip
+                // member (rejected at validation) fails
+                // immediately instead of recursing.
+                if servers.is_empty() {
+                    return Err(msg("missing servers"));
                 }
-                Err(last_err)
+                let mut members: Vec<(String, PendingExchange)> = Vec::new();
+                for member in servers {
+                    let kind = self
+                        .options
+                        .dns
+                        .servers
+                        .iter()
+                        .find(|server| &server.tag == member)
+                        .map(|server| &server.kind);
+                    let exchange = match kind {
+                        None => PendingExchange::failed(format!("DNS server not found: {member}")),
+                        Some(DnsServerKind::Group { .. }) => PendingExchange::failed(format!(
+                            "group cannot contain another group: {member}"
+                        )),
+                        Some(DnsServerKind::FakeIp { .. }) => PendingExchange::failed(format!(
+                            "group cannot contain fakeip server: {member}"
+                        )),
+                        Some(_) => PendingExchange::launched(self.launch_member_exchange(
+                            query,
+                            member.clone(),
+                            OwnedQueryCtx::from_ctx(ctx),
+                        )),
+                    };
+                    members.push((member.clone(), exchange));
+                }
+                let mut first_err: Option<String> = None;
+                loop {
+                    poll_exchanges_once(members.iter_mut().map(|(_, exchange)| exchange)).await;
+                    let mut pending = false;
+                    for (tag, exchange) in &members {
+                        match &exchange.result {
+                            Some(Ok(resp)) => {
+                                if let Some(slot) = &ctx.used_server {
+                                    *slot.lock().unwrap() = Some(tag.clone());
+                                }
+                                return Ok(resp.clone());
+                            }
+                            Some(Err(error)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(error.clone());
+                                }
+                            }
+                            None => pending = true,
+                        }
+                    }
+                    if !pending {
+                        break;
+                    }
+                    wait_any_exchange(members.iter_mut().map(|(_, exchange)| exchange)).await;
+                }
+                Err(msg(
+                    first_err.unwrap_or_else(|| "all DNS servers failed".to_string())
+                ))
             }
         }
     }
@@ -3510,6 +4439,7 @@ impl Engine {
             let domain = domain.to_string();
             let server = server.map(str::to_string);
             let inbound = inbound.to_string();
+            let strategy_override = (!strategy.is_empty()).then(|| strategy.to_string());
             async move {
                 if !want {
                     return (
@@ -3526,64 +4456,26 @@ impl Engine {
                     used_server: Some(used_server.clone()),
                     ..QueryCtx::basic(&inbound)
                 };
-                let result = Box::pin(engine.dns_exchange_ctx(&query, &ctx)).await;
+                let result = Box::pin(engine.dns_exchange_ctx_inner(
+                    &query,
+                    &ctx,
+                    Vec::new(),
+                    strategy_override,
+                ))
+                .await;
                 let used = used_server.lock().unwrap().clone();
                 (qtype, result, used)
             }
         };
-        // Boxed: join! would inline both exchange futures into
-        // this frame, doubling its poll stack on dial chains.
-        //
-        // Family race (deviation from dns/client.go Lookup,
-        // which waits for both families): once one family
-        // returns usable addresses the other only gets a short
-        // grace window. Waiting for both meant a hung/poisoned
-        // AAAA exchange burned the full 10s DNS timeout on
-        // every dial even with A already in hand, which ate
-        // most of a urltest probe's 15s budget and made cold
-        // nodes untestable. Dropping the losing exchange is
-        // safe: the singleflight guard cleans its entry and
-        // followers retry.
         type LookupResult = (u16, Result<Message, CoreError>, Option<String>);
         let mut a_fut = Box::pin(lookup(TYPE_A, want4));
         let mut aaaa_fut = Box::pin(lookup(TYPE_AAAA, want6));
-        let mut results: Vec<LookupResult> = Vec::new();
-        let usable = |result: &LookupResult| -> bool {
-            match &result.1 {
-                Ok(resp) => resp.answers.iter().any(|rr| {
-                    rr.ip()
-                        .is_some_and(|ip| !(skip_fakeip && self.is_fakeip_ip(ip)))
-                }),
-                Err(_) => false,
-            }
-        };
-        let first = tokio::select! {
-            result = &mut a_fut => result,
-            result = &mut aaaa_fut => result,
-        };
-        let first_qtype = first.0;
-        let first_usable = usable(&first);
-        results.push(first);
-        let other = if first_qtype == TYPE_A {
-            &mut aaaa_fut
-        } else {
-            &mut a_fut
-        };
-        if first_usable {
-            // 50ms, not 300ms: the grace is paid on every cold
-            // dial whose second family is slower, and with DoH
-            // the AAAA exchange is a second TCP+TLS handshake
-            // that routinely lags A by more than the grace —
-            // 300ms of pure waiting per node in a speed test.
-            // The preferred family is already in hand and the
-            // connect races its addresses; the other family is
-            // only a fallback.
-            if let Ok(result) = tokio::time::timeout(Duration::from_millis(50), other).await {
-                results.push(result);
-            }
-        } else {
-            results.push(other.await);
-        }
+        // dns/client.go Lookup: both families are awaited
+        // (task.Group), however long the slower one takes;
+        // a family error is only fatal when neither family
+        // produced addresses.
+        let (a_result, aaaa_result) = tokio::join!(&mut a_fut, &mut aaaa_fut);
+        let results: Vec<LookupResult> = vec![a_result, aaaa_result];
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
         let mut last_err: Option<CoreError> = None;
@@ -3855,12 +4747,63 @@ impl Engine {
         rule: &DnsRule,
         question: &Question,
         inbound: &str,
-        response_ips: &[IpAddr],
+        state: &DnsWalkState,
+        anon_override: Option<Option<usize>>,
     ) -> bool {
         match rule {
-            DnsRule::Default { conditions, .. } => {
-                // route/rule/rule_dns.go: DNS rules match on the
-                // query name/type plus connection metadata.
+            DnsRule::Default {
+                conditions,
+                response,
+                ..
+            } => {
+                // route/rule/rule_dns.go matchForMatch: a
+                // match_response rule matches against its bound
+                // evaluated response; a missing/failed response
+                // matches only under invert.
+                let bound = if response.is_enabled() {
+                    let resp = match response.tag() {
+                        Some(tag) => state
+                            .named_ids
+                            .get(tag)
+                            .copied()
+                            .and_then(|id| state.entry_response(Some(id))),
+                        None => state.entry_response(anon_override.unwrap_or(state.anon_id)),
+                    };
+                    match resp {
+                        Some(resp) => Some(resp),
+                        None => return conditions.invert,
+                    }
+                } else {
+                    None
+                };
+                // Address conditions read the bound response's
+                // addresses (adapter.DNSResponseAddresses:
+                // NOERROR answers only, HTTPS hints included);
+                // unbound rules keep the legacy anonymous
+                // response as the address source.
+                let address_source =
+                    bound.or_else(|| state.entry_response(anon_override.unwrap_or(state.anon_id)));
+                let response_ips: Vec<IpAddr> = match address_source {
+                    Some(resp) if resp.rcode() == 0 => {
+                        resp.answers.iter().flat_map(record_addresses).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                // ip_version matches the query family
+                // (metadata IPVersion from the qtype), not a
+                // destination IP the DNS target does not have.
+                let ip_version_ok = match conditions.ip_version {
+                    Some(4) => question.qtype == TYPE_A,
+                    Some(6) => question.qtype == TYPE_AAAA,
+                    Some(_) => false,
+                    None => true,
+                };
+                let mut effective = (**conditions).clone();
+                effective.ip_version = None;
+                // Response fields are rule items too: invert
+                // negates the whole conjunction, so evaluate
+                // the query conditions without it here.
+                effective.invert = false;
                 let mut target = Target {
                     host: question.name.trim_end_matches('.').to_string(),
                     port: 53,
@@ -3869,9 +4812,32 @@ impl Engine {
                     meta: Default::default(),
                 };
                 target.meta.query_type = Some(question.qtype);
-                target.meta.response_ips = response_ips.to_vec();
+                target.meta.response_ips = response_ips.clone();
                 let target = self.with_host_environment(&target);
-                self.conditions_match(conditions, &target, false)
+                let mut matched =
+                    ip_version_ok && self.conditions_match(&effective, &target, false);
+                if let Some(resp) = bound {
+                    if response.ip_accept_any {
+                        matched &= !response_ips.is_empty();
+                    }
+                    if let Some(rcode) = response.response_rcode {
+                        matched &= resp.rcode() == rcode;
+                    }
+                    for (expected, records) in [
+                        (&response.response_answer, &resp.answers),
+                        (&response.response_ns, &resp.authority),
+                        (&response.response_extra, &resp.additional),
+                    ] {
+                        if !expected.is_empty() {
+                            matched &= expected.iter().any(|line| {
+                                parse_record_line(line, &question.name).is_ok_and(|want| {
+                                    records.iter().any(|record| record_duplicate(&want, record))
+                                })
+                            });
+                        }
+                    }
+                }
+                matched ^ conditions.invert
             }
             DnsRule::Logical {
                 mode,
@@ -3882,11 +4848,11 @@ impl Engine {
                 let matched = if mode == "and" {
                     rules
                         .iter()
-                        .all(|r| self.dns_rule_matches(r, question, inbound, response_ips))
+                        .all(|r| self.dns_rule_matches(r, question, inbound, state, anon_override))
                 } else {
                     rules
                         .iter()
-                        .any(|r| self.dns_rule_matches(r, question, inbound, response_ips))
+                        .any(|r| self.dns_rule_matches(r, question, inbound, state, anon_override))
                 };
                 matched ^ invert
             }
@@ -3894,34 +4860,115 @@ impl Engine {
     }
 }
 
-/// Parse a predefined record line, e.g. `example.com. 300 IN A 1.2.3.4`
-/// (option/dns_record.go DNSRecordOptions string form; subset: A/AAAA).
+/// miekg/dns IsDuplicate: same name/type/class and rdata,
+/// TTL ignored. Name-valued rdata (CNAME/NS/PTR) compares by
+/// canonical target.
+fn record_duplicate(expected: &Record, record: &Record) -> bool {
+    if expected.rtype != record.rtype
+        || expected.class != record.class
+        || !expected
+            .name
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(record.name.trim_end_matches('.'))
+    {
+        return false;
+    }
+    if matches!(expected.rtype, TYPE_CNAME | 2 | 12) {
+        let target = |record: &Record| {
+            decode_name(&record.rdata, 0)
+                .ok()
+                .map(|(name, _)| name.trim_end_matches('.').to_ascii_lowercase())
+        };
+        return target(expected).is_some() && target(expected) == target(record);
+    }
+    expected.rdata == record.rdata
+}
+
+/// Parse a predefined / expected record line, e.g.
+/// `example.com. 300 IN A 1.2.3.4` or
+/// `example.com. 300 IN CNAME target.example.`
+/// (option/dns_record.go DNSRecordOptions string form;
+/// subset: A/AAAA/CNAME/NS/PTR/MX/TXT).
 fn parse_record_line(line: &str, default_name: &str) -> Result<Record, CoreError> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     let mut ttl = 600u32;
     let mut nums = Vec::new();
     for (i, part) in parts.iter().enumerate() {
-        if part.eq_ignore_ascii_case("A") || part.eq_ignore_ascii_case("AAAA") {
-            let ip_str = parts
-                .get(i + 1)
-                .ok_or_else(|| msg(format!("bad predefined record: {line}")))?;
-            let ip: IpAddr = ip_str
-                .parse()
-                .map_err(|_| msg(format!("bad predefined record: {line}")))?;
+        let upper = part.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "A" | "AAAA" | "CNAME" | "NS" | "PTR" | "MX" | "TXT"
+        ) {
             let name = if i > 0
                 && parts[0].parse::<u32>().is_err()
                 && !parts[0].eq_ignore_ascii_case("IN")
             {
                 parts[0].trim_end_matches('.').to_string()
             } else {
-                default_name.to_string()
+                default_name.trim_end_matches('.').to_string()
             };
             if let Some(n) = nums.first() {
                 ttl = *n;
             }
-            return Ok(match ip {
-                IpAddr::V4(v4) => Record::a(&name, ttl, v4),
-                IpAddr::V6(v6) => Record::aaaa(&name, ttl, v6),
+            let value = parts
+                .get(i + 1)
+                .ok_or_else(|| msg(format!("bad predefined record: {line}")))?;
+            return Ok(match upper.as_str() {
+                "A" | "AAAA" => {
+                    let ip: IpAddr = value
+                        .parse()
+                        .map_err(|_| msg(format!("bad predefined record: {line}")))?;
+                    match ip {
+                        IpAddr::V4(v4) => Record::a(&name, ttl, v4),
+                        IpAddr::V6(v6) => Record::aaaa(&name, ttl, v6),
+                    }
+                }
+                "CNAME" => Record::cname(&name, ttl, value),
+                "NS" | "PTR" => {
+                    let mut rdata = Vec::new();
+                    encode_name(&mut rdata, value);
+                    Record {
+                        name,
+                        rtype: if upper == "NS" { 2 } else { 12 },
+                        class: 1,
+                        ttl,
+                        rdata,
+                    }
+                }
+                "MX" => {
+                    let preference: u16 = value
+                        .parse()
+                        .map_err(|_| msg(format!("bad predefined record: {line}")))?;
+                    let exchange = parts
+                        .get(i + 2)
+                        .ok_or_else(|| msg(format!("bad predefined record: {line}")))?;
+                    let mut rdata = preference.to_be_bytes().to_vec();
+                    encode_name(&mut rdata, exchange);
+                    Record {
+                        name,
+                        rtype: 15,
+                        class: 1,
+                        ttl,
+                        rdata,
+                    }
+                }
+                _ => {
+                    // TXT: one or more quoted/plain strings,
+                    // each length-prefixed.
+                    let mut rdata = Vec::new();
+                    for text in &parts[i + 1..] {
+                        let text = text.trim_matches('"');
+                        rdata.push(text.len().min(255) as u8);
+                        rdata.extend_from_slice(&text.as_bytes()[..text.len().min(255)]);
+                    }
+                    Record {
+                        name,
+                        rtype: 16,
+                        class: 1,
+                        ttl,
+                        rdata,
+                    }
+                }
             });
         }
         if let Ok(n) = part.parse::<u32>() {
@@ -3929,7 +4976,7 @@ fn parse_record_line(line: &str, default_name: &str) -> Result<Record, CoreError
         }
     }
     Err(msg(format!(
-        "unimplemented predefined record (only A/AAAA): {line}"
+        "unimplemented predefined record (only A/AAAA/CNAME/NS/PTR/MX/TXT): {line}"
     )))
 }
 
@@ -5953,6 +7000,639 @@ mod tests {
                 "5.6.7.8".parse::<IpAddr>().unwrap(),
                 "::1".parse::<IpAddr>().unwrap(),
             ]
+        );
+    }
+    // ---- stage-1 batch 3+4: group race (D6), action/global
+    // strategy on raw exchanges (D7/D8), dual-family Lookup
+    // (D9), race/speculative (D12) ----
+
+    struct FakeDns {
+        port: u16,
+        count: Arc<std::sync::atomic::AtomicUsize>,
+        first: Arc<Mutex<Option<Instant>>>,
+    }
+
+    impl FakeDns {
+        fn count(&self) -> usize {
+            self.count.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn first_after(&self, start: Instant) -> Option<Duration> {
+            self.first
+                .lock()
+                .unwrap()
+                .map(|first| first.duration_since(start))
+        }
+    }
+
+    /// Loopback UDP DNS responder: per-qtype delay, fixed
+    /// rcode, one A/AAAA answer (or HTTPS hints), or garbage.
+    async fn fake_dns(
+        delay_ms: u64,
+        delay6_ms: u64,
+        rcode: u16,
+        ip: Option<&str>,
+        garbage: bool,
+    ) -> FakeDns {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let port = socket.local_addr().unwrap().port();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first = Arc::new(Mutex::new(None));
+        let task_socket = socket.clone();
+        let task_count = count.clone();
+        let task_first = first.clone();
+        let ip = ip.map(str::to_string);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let Ok((n, src)) = task_socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                task_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                {
+                    let mut first = task_first.lock().unwrap();
+                    if first.is_none() {
+                        *first = Some(Instant::now());
+                    }
+                }
+                let Ok(query) = Message::decode(&buf[..n]) else {
+                    continue;
+                };
+                let socket = task_socket.clone();
+                let ip = ip.clone();
+                tokio::spawn(async move {
+                    let qtype = query.questions.first().map_or(0, |q| q.qtype);
+                    let delay = if qtype == TYPE_AAAA {
+                        delay6_ms
+                    } else {
+                        delay_ms
+                    };
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    if garbage {
+                        let _ = socket.send_to(&[0xff, 0xff, 0xff], src).await;
+                        return;
+                    }
+                    let mut resp = query.response_to(rcode);
+                    if rcode == 0 {
+                        if let Some(question) = query.questions.first() {
+                            match (qtype, ip.as_deref()) {
+                                (TYPE_A, Some(ip)) => {
+                                    if let Ok(IpAddr::V4(v4)) = ip.parse::<IpAddr>() {
+                                        resp.answers.push(Record::a(&question.name, 300, v4));
+                                    }
+                                }
+                                (TYPE_AAAA, _) => {
+                                    resp.answers.push(Record::aaaa(
+                                        &question.name,
+                                        300,
+                                        Ipv6Addr::LOCALHOST,
+                                    ));
+                                }
+                                (TYPE_HTTPS, _) => {
+                                    // priority 1, target ".",
+                                    // ipv4hint + ipv6hint.
+                                    let mut rdata = vec![0, 1, 0];
+                                    rdata.extend_from_slice(&[0, 4, 0, 4, 192, 0, 2, 1]);
+                                    rdata.extend_from_slice(&[0, 6, 0, 16]);
+                                    rdata.extend_from_slice(&[0u8; 15]);
+                                    rdata.push(1);
+                                    resp.answers.push(Record {
+                                        name: question.name.clone(),
+                                        rtype: TYPE_HTTPS,
+                                        class: 1,
+                                        ttl: 300,
+                                        rdata,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let _ = socket.send_to(&resp.encode(), src).await;
+                });
+            }
+        });
+        FakeDns { port, count, first }
+    }
+
+    fn udp_server(tag: &str, port: u16) -> String {
+        format!(r#"{{"type":"udp","tag":"{tag}","server":"127.0.0.1","server_port":{port}}}"#)
+    }
+
+    fn dns_engine(servers: &[String], final_tag: &str, rules: &str, extra: &str) -> Arc<Engine> {
+        let config = format!(
+            r#"{{"dns":{{"servers":[{}],"final":"{final_tag}","disable_cache":true{extra},"rules":{rules}}}}}"#,
+            servers.join(",")
+        );
+        Engine::new(option::parse(&config).unwrap())
+    }
+
+    fn answer_ip(resp: &Message) -> Option<IpAddr> {
+        resp.answers.iter().find_map(|record| record.ip())
+    }
+
+    #[tokio::test]
+    async fn group_races_members_first_success_wins() {
+        // D6: concurrent members, fastest success commits
+        // without waiting for the slow member.
+        let slow = fake_dns(300, 300, 0, Some("192.0.2.1"), false).await;
+        let fast = fake_dns(20, 20, 0, Some("192.0.2.2"), false).await;
+        let engine = dns_engine(
+            &[
+                udp_server("slow", slow.port),
+                udp_server("fast", fast.port),
+                r#"{"type":"group","tag":"g","servers":["slow","fast"]}"#.into(),
+            ],
+            "g",
+            "[]",
+            "",
+        );
+        let start = Instant::now();
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.2".parse().unwrap()));
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(slow.count(), 1);
+        assert_eq!(fast.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn group_all_fail_returns_first_error_and_self_reference_refused() {
+        // D6: first error by completion order, and a
+        // self-referencing group (bypassing validation) fails
+        // instead of recursing forever.
+        let bad_fast = fake_dns(10, 10, 0, None, true).await;
+        let bad_slow = fake_dns(150, 150, 0, None, true).await;
+        let engine = dns_engine(
+            &[
+                udp_server("bad1", bad_fast.port),
+                udp_server("bad2", bad_slow.port),
+                r#"{"type":"group","tag":"g","servers":["bad1","bad2"]}"#.into(),
+            ],
+            "g",
+            "[]",
+            "",
+        );
+        let start = Instant::now();
+        let err = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.is_empty());
+        assert!(
+            start.elapsed() >= Duration::from_millis(140),
+            "{:?}",
+            start.elapsed()
+        );
+
+        let mut options = option::Options::default();
+        options.dns.servers = vec![option::DnsServer {
+            tag: "g".into(),
+            kind: DnsServerKind::Group {
+                servers: vec!["g".into()],
+            },
+        }];
+        options.dns.final_server = Some("g".into());
+        let engine = Engine::new(options);
+        let err = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("group cannot contain another group: g"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn strategy_applies_to_raw_exchange() {
+        // D7/D8: global ipv4_only rejects AAAA with empty
+        // success before the transport, and strips the HTTPS
+        // ipv6hint; a route-options action strategy does the
+        // same per-rule.
+        let server = fake_dns(0, 0, 0, Some("192.0.2.1"), false).await;
+        let engine = dns_engine(
+            &[udp_server("x", server.port)],
+            "x",
+            "[]",
+            r#","strategy":"ipv4_only""#,
+        );
+        let resp = engine
+            .dns_exchange(&Message::query(1, "example.org", TYPE_AAAA), "test")
+            .await
+            .unwrap();
+        assert_eq!(resp.rcode(), 0);
+        assert!(resp.answers.is_empty());
+        assert_eq!(server.count(), 0);
+        let resp = engine
+            .dns_exchange(&Message::query(1, "example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.1".parse().unwrap()));
+        let resp = engine
+            .dns_exchange(&Message::query(1, "example.org", TYPE_HTTPS), "test")
+            .await
+            .unwrap();
+        assert_eq!(
+            record_addresses(&resp.answers[0]),
+            vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+        );
+
+        let engine = dns_engine(
+            &[udp_server("x", server.port)],
+            "x",
+            r#"[{"action":"route-options","strategy":"ipv6_only"},{"server":"x"}]"#,
+            "",
+        );
+        let before = server.count();
+        let resp = engine
+            .dns_exchange(&Message::query(1, "example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert!(resp.answers.is_empty());
+        assert_eq!(server.count(), before);
+        let resp = engine
+            .dns_exchange(&Message::query(1, "example.org", TYPE_HTTPS), "test")
+            .await
+            .unwrap();
+        assert_eq!(
+            record_addresses(&resp.answers[0]),
+            vec!["::1".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_waits_for_both_families() {
+        // D9: no grace window; the slow AAAA family is waited
+        // for and prefer_ipv6 orders it first.
+        let server = fake_dns(10, 250, 0, Some("192.0.2.1"), false).await;
+        let engine = dns_engine(&[udp_server("x", server.port)], "x", "[]", "");
+        let start = Instant::now();
+        let addrs = engine
+            .resolve_domain("example.org", None, Some("prefer_ipv6"), "test", true)
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(240),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            addrs,
+            vec![
+                "::1".parse::<IpAddr>().unwrap(),
+                "192.0.2.1".parse::<IpAddr>().unwrap()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn race_fastest_wins_ordered_waits() {
+        // D12: race commits the first matching bound
+        // response; without race, rule order decides.
+        let slow = fake_dns(300, 300, 0, Some("192.0.2.1"), false).await;
+        let fast = fake_dns(20, 20, 0, Some("192.0.2.2"), false).await;
+        let servers = [udp_server("x", slow.port), udp_server("y", fast.port)];
+        let engine = dns_engine(
+            &servers,
+            "x",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"action":"evaluate","server":"y","tag":"y"},
+                {"match_response":"x","response_rcode":"NOERROR","action":"respond","race":true},
+                {"match_response":"y","response_rcode":"NOERROR","action":"respond","race":true}]"#,
+            "",
+        );
+        let start = Instant::now();
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.2".parse().unwrap()));
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            start.elapsed()
+        );
+
+        let engine = dns_engine(
+            &servers,
+            "x",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"action":"evaluate","server":"y","tag":"y"},
+                {"match_response":"x","response_rcode":"NOERROR","action":"respond"},
+                {"match_response":"y","response_rcode":"NOERROR","action":"respond"}]"#,
+            "",
+        );
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn evaluate_parallel_and_failed_primary_falls_through() {
+        // D12: both evaluates launch in parallel; a failed
+        // primary bound response does not match, the
+        // secondary respond wins.
+        let bad = fake_dns(200, 200, 0, None, true).await;
+        let good = fake_dns(20, 20, 0, Some("192.0.2.2"), false).await;
+        let engine = dns_engine(
+            &[udp_server("x", bad.port), udp_server("y", good.port)],
+            "y",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"action":"evaluate","server":"y","tag":"y"},
+                {"match_response":"x","response_rcode":"NOERROR","action":"respond"},
+                {"match_response":"y","response_rcode":"NOERROR","action":"respond"}]"#,
+            "",
+        );
+        let start = Instant::now();
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.2".parse().unwrap()));
+        // y was queried long before x failed at 200ms.
+        assert!(
+            good.first_after(start).unwrap() < Duration::from_millis(100),
+            "{:?}",
+            good.first_after(start)
+        );
+    }
+
+    #[tokio::test]
+    async fn race_barrier_and_speculative_route() {
+        // D12: a pending race rule holds back the default
+        // route; a speculative route launches during the
+        // drain but only commits after the race misses.
+        let miss = fake_dns(200, 200, 3, None, false).await;
+        let fin = fake_dns(10, 10, 0, Some("192.0.2.9"), false).await;
+        let servers = [udp_server("x", miss.port), udp_server("final", fin.port)];
+        let engine = dns_engine(
+            &servers,
+            "final",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"match_response":"x","response_rcode":"NOERROR","action":"respond","race":true}]"#,
+            "",
+        );
+        let start = Instant::now();
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.9".parse().unwrap()));
+        assert!(
+            fin.first_after(start).unwrap() >= Duration::from_millis(190),
+            "{:?}",
+            fin.first_after(start)
+        );
+
+        let miss = fake_dns(200, 200, 3, None, false).await;
+        let fin = fake_dns(10, 10, 0, Some("192.0.2.9"), false).await;
+        let servers = [udp_server("x", miss.port), udp_server("final", fin.port)];
+        let engine = dns_engine(
+            &servers,
+            "final",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"match_response":"x","response_rcode":"NOERROR","action":"respond","race":true},
+                {"server":"final","speculative":true}]"#,
+            "",
+        );
+        let start = Instant::now();
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.9".parse().unwrap()));
+        assert!(
+            fin.first_after(start).unwrap() < Duration::from_millis(100),
+            "{:?}",
+            fin.first_after(start)
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(190),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // Race hit: the speculative route still launched, but
+        // the race response commits.
+        let hit = fake_dns(150, 150, 0, Some("192.0.2.1"), false).await;
+        let fin = fake_dns(10, 10, 0, Some("192.0.2.9"), false).await;
+        let servers = [udp_server("x", hit.port), udp_server("final", fin.port)];
+        let engine = dns_engine(
+            &servers,
+            "final",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"match_response":"x","response_rcode":"NOERROR","action":"respond","race":true},
+                {"server":"final","speculative":true}]"#,
+            "",
+        );
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(fin.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_race_commit_waits_for_pending_race() {
+        // D12: a matched non-race respond must not commit
+        // while an earlier race rule is still pending.
+        let hit = fake_dns(200, 200, 0, Some("192.0.2.1"), false).await;
+        let fast = fake_dns(10, 10, 0, Some("192.0.2.2"), false).await;
+        let engine = dns_engine(
+            &[udp_server("x", hit.port), udp_server("y", fast.port)],
+            "x",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"action":"evaluate","server":"y","tag":"y"},
+                {"match_response":"x","response_rcode":"NOERROR","action":"respond","race":true},
+                {"match_response":"y","response_rcode":"NOERROR","action":"respond"}]"#,
+            "",
+        );
+        let start = Instant::now();
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.1".parse().unwrap()));
+        assert!(
+            start.elapsed() >= Duration::from_millis(190),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn match_response_address_conditions() {
+        // D12: ip_cidr / ip_accept_any / response_answer
+        // match against the bound response.
+        let server = fake_dns(0, 0, 0, Some("192.0.2.1"), false).await;
+        let fin = fake_dns(0, 0, 0, Some("192.0.2.9"), false).await;
+        let servers = [udp_server("x", server.port), udp_server("final", fin.port)];
+        let engine = dns_engine(
+            &servers,
+            "final",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"match_response":"x","ip_cidr":["192.0.2.0/24"],"ip_accept_any":true,
+                 "response_answer":["race.example.org. 300 IN A 192.0.2.1"],
+                 "server":"final"},
+                {"match_response":"x","action":"respond"}]"#,
+            "",
+        );
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.9".parse().unwrap()));
+
+        let engine = dns_engine(
+            &servers,
+            "final",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"match_response":"x","ip_cidr":["10.0.0.0/8"],"server":"final"},
+                {"match_response":"x","action":"respond"}]"#,
+            "",
+        );
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn logical_race_and_predefined_cname_race() {
+        // D12: logical race judged once all bound responses
+        // arrived; race predefined follows its CNAME.
+        let anon = fake_dns(150, 150, 0, Some("192.0.2.1"), false).await;
+        let fast = fake_dns(10, 10, 0, Some("192.0.2.2"), false).await;
+        let slow = fake_dns(400, 400, 0, Some("192.0.2.3"), false).await;
+        let engine = dns_engine(
+            &[
+                udp_server("x", anon.port),
+                udp_server("y", fast.port),
+                udp_server("z", slow.port),
+            ],
+            "x",
+            r#"[{"action":"evaluate","server":"x"},
+                {"action":"evaluate","server":"y","tag":"y"},
+                {"action":"evaluate","server":"z","tag":"z"},
+                {"type":"logical","mode":"and",
+                 "rules":[{"match_response":true,"response_rcode":0},
+                          {"match_response":"y","response_rcode":0}],
+                 "action":"respond","race":true},
+                {"match_response":"z","response_rcode":0,"action":"respond","race":true}]"#,
+            "",
+        );
+        let start = Instant::now();
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.1".parse().unwrap()));
+        assert!(
+            start.elapsed() < Duration::from_millis(300),
+            "{:?}",
+            start.elapsed()
+        );
+
+        let hit = fake_dns(20, 20, 0, Some("192.0.2.1"), false).await;
+        let fin = fake_dns(0, 0, 0, Some("192.0.2.9"), false).await;
+        let engine = dns_engine(
+            &[udp_server("x", hit.port), udp_server("final", fin.port)],
+            "final",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"domain":["race.example.org"],"match_response":"x",
+                 "action":"predefined","race":true,
+                 "answer":["race.example.org. 300 IN CNAME target.example.org."]},
+                {"server":"final"}]"#,
+            "",
+        );
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(resp.answers.len(), 2, "{resp:?}");
+        assert_eq!(resp.answers[0].rtype, TYPE_CNAME);
+        assert_eq!(answer_ip(&resp), Some("192.0.2.9".parse().unwrap()));
+    }
+    #[tokio::test]
+    async fn speculative_evaluate_and_binding_route_launch_during_race() {
+        // D12: speculative evaluate launches while a race
+        // decision is pending (a plain evaluate would drain
+        // first); a speculative route bound to a ready
+        // response launches ahead of the drain too.
+        let miss = fake_dns(200, 200, 3, None, false).await;
+        let fast = fake_dns(10, 10, 0, Some("192.0.2.2"), false).await;
+        let engine = dns_engine(
+            &[udp_server("x", miss.port), udp_server("y", fast.port)],
+            "y",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"match_response":"x","response_rcode":"NOERROR","action":"respond","race":true},
+                {"action":"evaluate","server":"y","tag":"y","speculative":true},
+                {"match_response":"y","response_rcode":"NOERROR","action":"respond"}]"#,
+            "",
+        );
+        let start = Instant::now();
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.2".parse().unwrap()));
+        assert!(
+            fast.first_after(start).unwrap() < Duration::from_millis(100),
+            "{:?}",
+            fast.first_after(start)
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(190),
+            "{:?}",
+            start.elapsed()
+        );
+
+        let miss = fake_dns(200, 200, 3, None, false).await;
+        let fast = fake_dns(10, 10, 0, Some("192.0.2.2"), false).await;
+        let fin = fake_dns(10, 10, 0, Some("192.0.2.9"), false).await;
+        let engine = dns_engine(
+            &[
+                udp_server("x", miss.port),
+                udp_server("y", fast.port),
+                udp_server("final", fin.port),
+            ],
+            "final",
+            r#"[{"action":"evaluate","server":"x","tag":"x"},
+                {"action":"evaluate","server":"y","tag":"y"},
+                {"match_response":"x","response_rcode":"NOERROR","action":"respond","race":true},
+                {"match_response":"y","response_rcode":"NOERROR",
+                 "server":"final","speculative":true}]"#,
+            "",
+        );
+        let start = Instant::now();
+        let resp = engine
+            .dns_exchange(&Message::query(1, "race.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.9".parse().unwrap()));
+        assert!(
+            fin.first_after(start).unwrap() < Duration::from_millis(100),
+            "{:?}",
+            fin.first_after(start)
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(190),
+            "{:?}",
+            start.elapsed()
         );
     }
 }

@@ -165,19 +165,120 @@ pub struct DomainResolver {
 pub enum DnsRule {
     Default {
         conditions: Box<Conditions>,
+        /// Response-binding conditions (option/rule_dns.go
+        /// RawDefaultDNSRule match_response / ip_accept_any /
+        /// response_*), kept out of the shared `Conditions`
+        /// because they match against an evaluated response,
+        /// not the query metadata.
+        response: DnsResponseMatch,
+        /// DNSRuleAction.race (option/rule_action.go): a final
+        /// action that commits as soon as its bound response
+        /// arrives and matches, ahead of earlier armed rules.
+        race: bool,
         action: DnsAction,
     },
     Logical {
         mode: String,
         rules: Vec<DnsRule>,
         invert: bool,
+        race: bool,
         action: DnsAction,
     },
+}
+
+impl DnsRule {
+    pub fn action(&self) -> &DnsAction {
+        match self {
+            DnsRule::Default { action, .. } | DnsRule::Logical { action, .. } => action,
+        }
+    }
+    pub fn race(&self) -> bool {
+        match self {
+            DnsRule::Default { race, .. } | DnsRule::Logical { race, .. } => *race,
+        }
+    }
+    /// Evaluate tags this rule binds via `match_response`
+    /// (route/rule/rule_dns.go MatchResponseTags; logical rules
+    /// collect their sub-rules', deduplicated).
+    pub fn match_response_tags(&self) -> Vec<String> {
+        let mut tags = Vec::new();
+        self.collect_response_tags(&mut tags);
+        tags
+    }
+    fn collect_response_tags(&self, tags: &mut Vec<String>) {
+        match self {
+            DnsRule::Default { response, .. } => {
+                if let Some(Some(tag)) = &response.match_response {
+                    if !tags.contains(tag) {
+                        tags.push(tag.clone());
+                    }
+                }
+            }
+            DnsRule::Logical { rules, .. } => {
+                for rule in rules {
+                    rule.collect_response_tags(tags);
+                }
+            }
+        }
+    }
+    /// Whether this rule binds the anonymous evaluated
+    /// response (`match_response: true`, MatchResponseAnonymous).
+    pub fn match_response_anonymous(&self) -> bool {
+        match self {
+            DnsRule::Default { response, .. } => {
+                matches!(response.match_response, Some(None))
+            }
+            DnsRule::Logical { rules, .. } => rules.iter().any(DnsRule::match_response_anonymous),
+        }
+    }
+    pub fn has_response_bindings(&self) -> bool {
+        self.match_response_anonymous() || !self.match_response_tags().is_empty()
+    }
+}
+
+/// Response-match fields of a default DNS rule
+/// (option/rule_dns.go RawDefaultDNSRule).
+#[derive(Debug, Clone, Default)]
+pub struct DnsResponseMatch {
+    /// `match_response`: `None` = disabled, `Some(None)` =
+    /// anonymous evaluated response, `Some(Some(tag))` = the
+    /// tagged evaluate result (DNSRuleMatchResponse).
+    pub match_response: Option<Option<String>>,
+    /// `ip_accept_any`: the bound response carries at least
+    /// one address (rule_item_ip_accept_any.go).
+    pub ip_accept_any: bool,
+    pub response_rcode: Option<u16>,
+    /// Expected records in zone-file string form
+    /// (DNSRecordOptions), matched with IsDuplicate semantics.
+    pub response_answer: Vec<String>,
+    pub response_ns: Vec<String>,
+    pub response_extra: Vec<String>,
+}
+
+impl DnsResponseMatch {
+    pub fn is_enabled(&self) -> bool {
+        self.match_response.is_some()
+    }
+    pub fn tag(&self) -> Option<&str> {
+        self.match_response.as_ref().and_then(|tag| tag.as_deref())
+    }
+    pub fn has_response_fields(&self) -> bool {
+        self.ip_accept_any
+            || self.response_rcode.is_some()
+            || !self.response_answer.is_empty()
+            || !self.response_ns.is_empty()
+            || !self.response_extra.is_empty()
+    }
 }
 
 /// AbstractDNSRouteActionOptions (option/rule_action.go).
 #[derive(Debug, Clone, Default)]
 pub struct DnsActionOptions {
+    /// AbstractDNSRouteActionOptions.strategy: applied to the
+    /// raw exchange (dns/client.go strategy rejection + HTTPS
+    /// hint stripping) and, in legacy mode, to Lookup family
+    /// selection. `None` = as_is.
+    pub strategy: Option<String>,
     pub timeout: Option<String>,
     pub disable_cache: bool,
     pub disable_optimistic_cache: bool,
@@ -932,7 +1033,16 @@ fn parse_dns_action_options(obj: &Map<String, Value>) -> Result<DnsActionOptions
             return Err(invalid(format!("dns rule action: invalid timeout: {v}")));
         }
     }
+    let client_subnet = parse_client_subnet(obj, "dns rule action")?;
+    let remove_client_subnet = get_bool(obj, "remove_client_subnet");
+    // route/rule/rule_dns.go validateDNSRuleAction.
+    if remove_client_subnet && client_subnet.is_some() {
+        return Err(invalid(
+            "`client_subnet` and `remove_client_subnet` are mutually exclusive",
+        ));
+    }
     Ok(DnsActionOptions {
+        strategy: check_strategy(get_str(obj, "strategy"))?,
         timeout,
         disable_cache: get_bool(obj, "disable_cache"),
         disable_optimistic_cache: get_bool(obj, "disable_optimistic_cache"),
@@ -940,8 +1050,8 @@ fn parse_dns_action_options(obj: &Map<String, Value>) -> Result<DnsActionOptions
             .get("rewrite_ttl")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
-        client_subnet: parse_client_subnet(obj, "dns rule action")?,
-        remove_client_subnet: get_bool(obj, "remove_client_subnet"),
+        client_subnet,
+        remove_client_subnet,
     })
 }
 
@@ -971,11 +1081,25 @@ pub(crate) fn parse_dns_action(
     nested: bool,
 ) -> Result<DnsAction, ConfigError> {
     let action = get_str(obj, "action");
-    if nested && action.is_some() {
+    if nested && (action.is_some() || get_bool(obj, "race")) {
         return Err(invalid("nested dns rule must not carry an action"));
     }
-    if get_bool(obj, "race") {
-        return Err(invalid("dns rule action: race unimplemented"));
+    // Fields that only exist on route/evaluate(/route-options)
+    // actions must not be silently dropped on the others
+    // (option/rule_action.go action variants).
+    let route_like = matches!(
+        action.as_deref(),
+        None | Some("route" | "evaluate" | "route-options")
+    );
+    if !route_like && get_bool(obj, "speculative") {
+        return Err(invalid(
+            "dns rule action: speculative is only available on route/evaluate actions",
+        ));
+    }
+    if !route_like && obj.contains_key("strategy") {
+        return Err(invalid(
+            "dns rule action: strategy is only available on route/evaluate/route-options actions",
+        ));
     }
     match action.as_deref() {
         None | Some("route") => Ok(DnsAction::Route {
@@ -994,7 +1118,8 @@ pub(crate) fn parse_dns_action(
         Some("respond") => Ok(DnsAction::Respond),
         Some("route-options") => {
             let options = parse_dns_action_options(obj)?;
-            if options.timeout.is_none()
+            if options.strategy.is_none()
+                && options.timeout.is_none()
                 && !options.disable_cache
                 && !options.disable_optimistic_cache
                 && options.rewrite_ttl.is_none()
@@ -1038,6 +1163,75 @@ pub(crate) fn parse_dns_action(
         }),
         Some(other) => Err(invalid(format!("unknown dns rule action: {other}"))),
     }
+}
+
+/// Parse the response-binding fields of a default DNS rule
+/// (option/rule_dns.go DNSRuleMatchResponse + RawDefaultDNSRule
+/// response fields). The caller strips these keys before
+/// `parse_conditions`, whose shared condition set has no
+/// evaluated-response state.
+fn parse_dns_response_match(obj: &Map<String, Value>) -> Result<DnsResponseMatch, ConfigError> {
+    let match_response = match obj.get("match_response") {
+        None | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(None),
+        Some(Value::String(tag)) if !tag.is_empty() => Some(Some(tag.clone())),
+        Some(Value::String(_)) => return Err(invalid("empty match_response tag")),
+        Some(_) => return Err(invalid("invalid match_response value")),
+    };
+    let response = DnsResponseMatch {
+        match_response,
+        ip_accept_any: get_bool(obj, "ip_accept_any"),
+        response_rcode: match obj.get("response_rcode") {
+            Some(v) => Some(rcode_code(v)?),
+            None => None,
+        },
+        response_answer: get_str_list(obj, "response_answer"),
+        response_ns: get_str_list(obj, "response_ns"),
+        response_extra: get_str_list(obj, "response_extra"),
+    };
+    // dns/router.go validateLegacyDNSModeDisabledDefaultRule:
+    // response fields are meaningless without a bound
+    // response. (ip_cidr/ip_is_private keep the legacy
+    // address-filter path and are not gated here.)
+    if response.has_response_fields() && !response.is_enabled() {
+        return Err(invalid(
+            "Response Match Fields (ip_cidr, ip_is_private, ip_accept_any, response_rcode, response_answer, response_ns, response_extra) require match_response to be enabled",
+        ));
+    }
+    Ok(response)
+}
+
+/// route/rule/rule_dns.go NewDNSRule + validateDNSRuleAction:
+/// race needs a final action and a bound response, and cannot
+/// combine with speculative on the same rule.
+fn validate_dns_race(rule: &DnsRule) -> Result<(), ConfigError> {
+    if !rule.race() {
+        return Ok(());
+    }
+    match rule.action() {
+        DnsAction::Route { speculative, .. } => {
+            if *speculative {
+                return Err(invalid(
+                    "`race` and `speculative` cannot be combined on the same rule",
+                ));
+            }
+        }
+        DnsAction::Respond | DnsAction::Reject { .. } | DnsAction::Predefined { .. } => {}
+        _ => return Err(invalid("`race` requires a final action")),
+    }
+    match rule {
+        DnsRule::Default { response, .. } => {
+            if !response.is_enabled() {
+                return Err(invalid("`race` requires `match_response`"));
+            }
+        }
+        DnsRule::Logical { .. } => {
+            if !rule.has_response_bindings() {
+                return Err(invalid("`race` requires `match_response` in sub-rules"));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigError> {
@@ -1087,29 +1281,59 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
             if rules.is_empty() {
                 return Err(invalid("logical dns rule has no rules"));
             }
-            Ok(DnsRule::Logical {
+            let rule = DnsRule::Logical {
                 mode,
                 rules,
                 invert: get_bool(obj, "invert"),
+                race: get_bool(obj, "race"),
                 action: parse_dns_action(obj, nested)?,
-            })
+            };
+            if !nested {
+                validate_dns_race(&rule)?;
+            }
+            Ok(rule)
         }
         "default" => {
             let mut allowed: Vec<&str> = DNS_CONDITION_KEYS.to_vec();
             allowed.extend(["type"]);
             allowed.extend_from_slice(DNS_ACTION_KEYS);
             check_keys(obj, &allowed, "dns rule")?;
-            let conditions = parse_conditions(obj, "dns rule")?;
+            let response = parse_dns_response_match(obj)?;
+            // Strip response-binding keys: parse_conditions
+            // rejects them as unmatchable query conditions.
+            let mut condition_obj = obj.clone();
+            for key in [
+                "match_response",
+                "ip_accept_any",
+                "response_rcode",
+                "response_answer",
+                "response_ns",
+                "response_extra",
+            ] {
+                condition_obj.remove(key);
+            }
+            let conditions = parse_conditions(&condition_obj, "dns rule")?;
             // Official DefaultDNSRule.IsValid compares the whole
             // rule incl. action: action-only rules (evaluate,
-            // route-options, respond) are valid.
-            if conditions.is_empty() && !nested && get_str(obj, "action").is_none() {
+            // route-options, respond) and response-bound rules
+            // are valid.
+            if conditions.is_empty()
+                && !response.is_enabled()
+                && !nested
+                && get_str(obj, "action").is_none()
+            {
                 return Err(invalid("empty dns rule"));
             }
-            Ok(DnsRule::Default {
+            let rule = DnsRule::Default {
                 conditions: Box::new(conditions),
+                response,
+                race: get_bool(obj, "race"),
                 action: parse_dns_action(obj, nested)?,
-            })
+            };
+            if !nested {
+                validate_dns_race(&rule)?;
+            }
+            Ok(rule)
         }
         other => Err(invalid(format!("unknown dns rule type: {other}"))),
     }
@@ -1312,5 +1536,202 @@ mod tests {
             },
             other => panic!("unexpected rule {other:?}"),
         }
+    }
+    #[test]
+    fn group_cannot_contain_group_or_fakeip() {
+        // Stage-1 D6 (dns/transport/group.go Start).
+        let err = parse(
+            r#"{"dns":{"servers":[
+                {"type":"udp","tag":"a","server":"1.1.1.1"},
+                {"type":"group","tag":"g1","servers":["a"]},
+                {"type":"group","tag":"g2","servers":["g1"]}],
+                "final":"a"}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("group cannot contain another group: g1"),
+            "{err}"
+        );
+        // Self-reference is a group containing a group.
+        let err = parse(
+            r#"{"dns":{"servers":[
+                {"type":"udp","tag":"a","server":"1.1.1.1"},
+                {"type":"group","tag":"g","servers":["g"]}],
+                "final":"a"}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("group cannot contain another group: g"),
+            "{err}"
+        );
+        let err = parse(
+            r#"{"dns":{"servers":[
+                {"type":"udp","tag":"a","server":"1.1.1.1"},
+                {"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"},
+                {"type":"group","tag":"g","servers":["fake"]}],
+                "final":"a"}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("group cannot contain fakeip server: fake"),
+            "{err}"
+        );
+        dns_of(
+            r#"{"dns":{"servers":[
+                {"type":"udp","tag":"a","server":"1.1.1.1"},
+                {"type":"group","tag":"g","servers":["a"]}],
+                "final":"g"}}"#,
+        );
+    }
+
+    #[test]
+    fn action_strategy_parsed_and_validated() {
+        // Stage-1 D7 (option/rule_action.go
+        // AbstractDNSRouteActionOptions.strategy).
+        let dns = dns_of(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "rules":[
+                    {"domain":["example.com"],"action":"route-options","strategy":"ipv4_only"},
+                    {"server":"a","strategy":"prefer_ipv6"}]}}"#,
+        );
+        match &dns.rules[0] {
+            DnsRule::Default { action, .. } => match action {
+                DnsAction::RouteOptions { options } => {
+                    assert_eq!(options.strategy.as_deref(), Some("ipv4_only"));
+                }
+                other => panic!("unexpected action {other:?}"),
+            },
+            other => panic!("unexpected rule {other:?}"),
+        }
+        match &dns.rules[1] {
+            DnsRule::Default { action, .. } => match action {
+                DnsAction::Route { options, .. } => {
+                    assert_eq!(options.strategy.as_deref(), Some("prefer_ipv6"));
+                }
+                other => panic!("unexpected action {other:?}"),
+            },
+            other => panic!("unexpected rule {other:?}"),
+        }
+        // as_is is the unset strategy.
+        let dns = dns_of(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "rules":[{"server":"a","strategy":"as_is"}]}}"#,
+        );
+        match &dns.rules[0] {
+            DnsRule::Default { action, .. } => match action {
+                DnsAction::Route { options, .. } => assert_eq!(options.strategy, None),
+                other => panic!("unexpected action {other:?}"),
+            },
+            other => panic!("unexpected rule {other:?}"),
+        }
+        assert!(parse(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "rules":[{"server":"a","strategy":"ipv5_only"}]}}"#
+        )
+        .is_err());
+        // Strategy/speculative on actions that do not carry
+        // them error instead of being silently dropped.
+        assert!(parse(
+            r#"{"dns":{"rules":[{"domain":["a.example"],"action":"reject","strategy":"ipv4_only"}]}}"#
+        )
+        .is_err());
+        assert!(parse(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "rules":[
+                    {"action":"evaluate","server":"a"},
+                    {"action":"respond","speculative":true}]}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn race_and_match_response_validation() {
+        // Stage-1 D12 (route/rule/rule_dns.go +
+        // dns/router.go validateLegacyDNSModeDisabledRules).
+        let dns = dns_of(
+            r#"{"dns":{"servers":[
+                    {"type":"udp","tag":"a","server":"1.1.1.1"},
+                    {"type":"udp","tag":"b","server":"1.0.0.1"}],
+                "final":"a",
+                "rules":[
+                    {"action":"evaluate","server":"a","tag":"x"},
+                    {"action":"evaluate","server":"b","tag":"y","speculative":true},
+                    {"match_response":"x","response_rcode":"NOERROR","action":"respond","race":true},
+                    {"match_response":"y","action":"respond","race":true}]}}"#,
+        );
+        assert!(dns.rules[2].race());
+        assert_eq!(dns.rules[2].match_response_tags(), vec!["x".to_string()]);
+        // race without match_response / on evaluate / combined
+        // with speculative.
+        for rules in [
+            r#"[{"action":"respond","race":true}]"#,
+            r#"[{"action":"evaluate","server":"a","race":true}]"#,
+            r#"[{"action":"evaluate","server":"a","tag":"x"},
+                {"match_response":"x","server":"a","race":true,"speculative":true}]"#,
+            r#"[{"type":"logical","mode":"and","rules":[{"domain":["a.example"]}],
+                "action":"respond","race":true}]"#,
+        ] {
+            let config = format!(
+                r#"{{"dns":{{"servers":[{{"type":"udp","tag":"a","server":"1.1.1.1"}}],
+                    "final":"a","rules":{rules}}}}}"#
+            );
+            assert!(parse(&config).is_err(), "rules {rules}");
+        }
+        // Logical race binds through sub-rules.
+        dns_of(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "final":"a",
+                "rules":[
+                    {"action":"evaluate","server":"a"},
+                    {"type":"logical","mode":"and",
+                     "rules":[{"match_response":true,"response_rcode":0}],
+                     "action":"respond","race":true}]}}"#,
+        );
+        // match_response value surface.
+        for bad in [r#""""#, "123", "[]"] {
+            let config = format!(
+                r#"{{"dns":{{"servers":[{{"type":"udp","tag":"a","server":"1.1.1.1"}}],
+                    "rules":[{{"action":"evaluate","server":"a"}},
+                             {{"match_response":{bad},"action":"respond"}}]}}}}"#
+            );
+            assert!(parse(&config).is_err(), "match_response {bad}");
+        }
+        // Response fields require match_response.
+        assert!(parse(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "rules":[{"response_rcode":0,"action":"respond"}]}}"#
+        )
+        .is_err());
+        // Evaluate tag integrity.
+        for rules in [
+            // duplicate tag
+            r#"[{"action":"evaluate","server":"a","tag":"x"},
+                {"action":"evaluate","server":"a","tag":"x"}]"#,
+            // undefined tag
+            r#"[{"match_response":"x","action":"respond"}]"#,
+            // anonymous respond without evaluate
+            r#"[{"action":"respond"}]"#,
+            // anonymous binding with only a tagged evaluate
+            r#"[{"action":"evaluate","server":"a","tag":"x"},
+                {"match_response":true,"action":"respond"}]"#,
+        ] {
+            let config = format!(
+                r#"{{"dns":{{"servers":[{{"type":"udp","tag":"a","server":"1.1.1.1"}}],
+                    "final":"a","rules":{rules}}}}}"#
+            );
+            assert!(parse(&config).is_err(), "rules {rules}");
+        }
+        // Evaluate cannot use a fakeip server.
+        assert!(parse(
+            r#"{"dns":{"servers":[
+                    {"type":"udp","tag":"a","server":"1.1.1.1"},
+                    {"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"}],
+                "final":"a",
+                "rules":[{"action":"evaluate","server":"fake"}]}}"#
+        )
+        .is_err());
     }
 }
