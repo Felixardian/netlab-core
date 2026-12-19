@@ -64,6 +64,8 @@ pub struct DispatcherStats {
     pub rejected: u64,
     pub rejected_tcp: u64,
     pub rejected_udp: u64,
+    pub rejected_icmp: u64,
+    pub icmp_returned: u64,
     pub dropped: u64,
     pub hijacked: u64,
     pub bypass_accepted: u64,
@@ -86,6 +88,8 @@ struct StatsInner {
     rejected: std::sync::atomic::AtomicU64,
     rejected_tcp: std::sync::atomic::AtomicU64,
     rejected_udp: std::sync::atomic::AtomicU64,
+    rejected_icmp: std::sync::atomic::AtomicU64,
+    icmp_returned: std::sync::atomic::AtomicU64,
     dropped: std::sync::atomic::AtomicU64,
     hijacked: std::sync::atomic::AtomicU64,
     bypass_accepted: std::sync::atomic::AtomicU64,
@@ -110,6 +114,8 @@ impl StatsInner {
             rejected: self.rejected.load(Relaxed),
             rejected_tcp: self.rejected_tcp.load(Relaxed),
             rejected_udp: self.rejected_udp.load(Relaxed),
+            rejected_icmp: self.rejected_icmp.load(Relaxed),
+            icmp_returned: self.icmp_returned.load(Relaxed),
             dropped: self.dropped.load(Relaxed),
             hijacked: self.hijacked.load(Relaxed),
             bypass_accepted: self.bypass_accepted.load(Relaxed),
@@ -1202,7 +1208,7 @@ impl FlowDispatcher {
         match info.protocol {
             PROTO_TCP => StatsInner::bump(&self.stats.rejected_tcp),
             PROTO_UDP => StatsInner::bump(&self.stats.rejected_udp),
-            _ => {}
+            _ => StatsInner::bump(&self.stats.rejected_icmp),
         }
         match info.protocol {
             PROTO_TCP => {
@@ -1717,6 +1723,9 @@ impl FlowDispatcher {
             Relay::Packets(packets) => {
                 for packet in packets {
                     StatsInner::bump(&self.stats.flow_returned);
+                    if is_icmp(info.protocol) {
+                        StatsInner::bump(&self.stats.icmp_returned);
+                    }
                     let _ = self.host_tx.try_send(packet);
                 }
             }

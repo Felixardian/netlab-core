@@ -310,7 +310,7 @@ impl Engine {
                     self.bridge_port(&leaf)
                 }
                 Some(OutboundKind::Direct { detour: None, .. }) if request.network == "icmp" => {
-                    if dst_ip.is_loopback() || self.in_tun_range(dst_ip) {
+                    if self.in_tun_range(dst_ip) {
                         let mut verdict = FlowVerdict::new(FlowAction::Reject {
                             method: option::RejectMethod::Default,
                             no_drop: false,

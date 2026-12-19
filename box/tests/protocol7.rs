@@ -1037,7 +1037,6 @@ async fn tor_bridge_dial_errors_and_ssr_rejected() {
         // a bare tor outbound would bootstrap Arti (network),
         // which tests must not do.
         r#"{"type":"tor","tag":"proxy","executable_path":"/usr/bin/tor"}"#.to_string(),
-        r#"{"type":"bridge","tag":"proxy","interface":"eth0"}"#.to_string(),
     ] {
         let (engine, _) = run_config(outbound).await;
         let target = Target {
@@ -1055,6 +1054,35 @@ async fn tor_bridge_dial_errors_and_ssr_rejected() {
             err.contains("tor") || err.contains("bridge"),
             "explicit error: {err}"
         );
+    }
+    // Bridge: the Linux backend starts eagerly with the
+    // outbound lifecycle; without CAP_NET_ADMIN startup fails
+    // explicitly, with it L4 dial errors (L3 only).
+    {
+        let config = r#"{"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+            "outbounds":[{"type":"bridge","tag":"proxy","interface":"eth0"},{"type":"direct","tag":"direct"}],
+            "route":{"final":"proxy"}}"#;
+        let engine = engine(config);
+        match engine.start_inbounds().await {
+            Err(error) => assert!(
+                error.to_string().contains("bridge"),
+                "explicit bridge start error: {error}"
+            ),
+            Ok(_) => {
+                let target = Target {
+                    host: "127.0.0.1".into(),
+                    port: 443,
+                    network: "tcp".into(),
+                    inbound: "in".into(),
+                    meta: Default::default(),
+                };
+                let err = match engine.dial(&target).await {
+                    Ok(_) => panic!("bridge dial should fail"),
+                    Err(e) => e.to_string(),
+                };
+                assert!(err.contains("bridge"), "explicit error: {err}");
+            }
+        }
     }
     let err = option::parse(
         r#"{"outbounds":[{"type":"shadowsocksr","tag":"x","server":"127.0.0.1","server_port":443}]}"#,

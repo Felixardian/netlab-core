@@ -477,7 +477,7 @@ EOF
     check "H policy rule iif bridge0 lookup 2200" sh -c \
       'ip rule show | grep -q "^100:.*iif bridge0 lookup 2200" && ip rule show | grep -q "^101:.*to 192.0.2.1 lookup main"'
     check "H bridge table has connected upstream route" sh -c \
-      'ip route show table 2200 | grep -q "^10.99.0.0/24 dev veth0"'
+      'ip route show table 2200 | grep -q "10.99.0.0/24 dev veth0" || { echo "table 2200:"; ip route show table 2200; ip -6 route show table 2200; false; }'
     check_data "H TCP echo via bridge packet forwarding" \
       python3 "$WORK/probe.py" tcp 10.99.0.2 18080
     check_data "H UDP echo via bridge packet forwarding" \
