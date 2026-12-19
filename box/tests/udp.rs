@@ -89,9 +89,11 @@ async fn route_network_udp_reject_and_network_restriction() {
         .to_string();
     assert!(err.contains("rejected"), "{err}");
 
-    // DialerOptions.network restriction: tcp-only direct refuses UDP.
+    // NetworkList restriction: tcp-only socks refuses UDP
+    // (direct outbound has no network field upstream).
     let engine = self::engine(
-        r#"{"outbounds":[{"type":"direct","tag":"direct","network":["tcp"]}],
+        r#"{"outbounds":[{"type":"socks","tag":"direct","server":"127.0.0.1",
+              "server_port":1,"network":["tcp"]}],
             "route":{"final":"direct"}}"#,
     );
     let err = engine
@@ -192,10 +194,11 @@ async fn slow_socks_server(delay: Duration) -> SocketAddr {
 #[tokio::test]
 async fn urltest_tcp_udp_separate_selection() {
     // protocol/group/urltest.go Select(network): the fast member
-    // is tcp-only (DialerOptions.network), so TCP picks it while
+    // is tcp-only (NetworkList), so TCP picks it while
     // UDP must pick the slower UDP-capable member.
     let probe = probe_server().await;
     let slow = slow_socks_server(Duration::from_millis(150)).await;
+    let fast = slow_socks_server(Duration::ZERO).await;
     let json = format!(
         r#"{{"outbounds":[
             {{"type":"urltest","tag":"auto","outbounds":["slow","fast"],
@@ -203,10 +206,12 @@ async fn urltest_tcp_udp_separate_selection() {
               "idle_timeout":"2h","tolerance":1}},
             {{"type":"socks","tag":"slow","server":"127.0.0.1",
               "server_port":{}}},
-            {{"type":"direct","tag":"fast","network":["tcp"]}}],
+            {{"type":"socks","tag":"fast","server":"127.0.0.1",
+              "server_port":{},"network":["tcp"]}}],
            "route":{{"final":"auto"}}}}"#,
         probe.port(),
-        slow.port()
+        slow.port(),
+        fast.port()
     );
     let engine = engine(&json);
     let latencies = engine.urltest_check("auto").await.unwrap();

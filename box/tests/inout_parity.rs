@@ -15,11 +15,27 @@ fn parse_err(json: &str) -> String {
 }
 
 #[test]
-fn gen01_unknown_fields_ignored() {
+fn gen01_unknown_fields_strict_except_http() {
+    // Official badjson decode is DisallowUnknownFields for
+    // inbounds/outbounds generally (option/inbound.go,
+    // option/outbound.go); only the http inbound/outbound
+    // custom decoders (option/simple.go) ignore unknown keys.
+    let err = parse_err(
+        r#"{"inbounds":[{"type":"mixed","tag":"in","listen_port":0,"bogus_field":123}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    );
+    assert!(err.contains("bogus_field"), "{err}");
+    let err = parse_err(
+        r#"{"outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1080,
+                          "unknown_thing":{"a":1}}]}"#,
+    );
+    assert!(err.contains("unknown_thing"), "{err}");
+    let err = parse_err(r#"{"outbounds":[{"type":"direct","tag":"direct","bogus_field":1}]}"#);
+    assert!(err.contains("bogus_field"), "{err}");
+    // http in/out: unknown keys ignored like official.
     let options = option::parse(
-        r#"{"inbounds":[{"type":"mixed","tag":"in","listen_port":0,"bogus_field":123,
-                         "users":[{"username":"u","password":"p","extra":true}]}],
-            "outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1080,
+        r#"{"inbounds":[{"type":"http","tag":"in","listen_port":0,"bogus_field":123}],
+            "outbounds":[{"type":"http","tag":"proxy","server":"127.0.0.1","server_port":1080,
                           "unknown_thing":{"a":1}}]}"#,
     )
     .unwrap();
@@ -50,13 +66,21 @@ fn gen02_wrong_types_error() {
 }
 
 #[test]
-fn gen03_go_duration_only() {
-    // d/w/y are not Go duration units.
-    let err = parse_err(
+fn gen03_badoption_duration_units() {
+    // badoption.Duration accepts Go units plus d (24h);
+    // w/y are not accepted in inbound/outbound fields.
+    option::parse(
         r#"{"outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1080,
                           "connect_timeout":"10d"}]}"#,
-    );
-    assert!(err.contains("connect_timeout"), "{err}");
+    )
+    .unwrap();
+    for bad in ["10w", "1y"] {
+        let err = parse_err(&format!(
+            r#"{{"outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1080,
+                          "connect_timeout":"{bad}"}}]}}"#
+        ));
+        assert!(err.contains("connect_timeout"), "{err}");
+    }
     // Negative durations decode and mean default.
     option::parse(
         r#"{"outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1080,
@@ -187,8 +211,10 @@ fn direct_override_and_network_scope() {
                           "network":["icmp"]}]}"#,
     );
     assert!(err.contains("unknown network: icmp"), "{err}");
-    option::parse(r#"{"outbounds":[{"type":"direct","tag":"direct","network":["icmp"]}]}"#)
-        .unwrap();
+    // direct outbound has no network field upstream: unknown
+    // field error, not silently ignored.
+    let err = parse_err(r#"{"outbounds":[{"type":"direct","tag":"direct","network":["icmp"]}]}"#);
+    assert!(err.contains("network"), "{err}");
     // Missing server/server_port default instead of erroring (OUT-06).
     option::parse(r#"{"outbounds":[{"type":"socks","tag":"proxy"}]}"#).unwrap();
 }

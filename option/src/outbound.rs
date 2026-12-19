@@ -352,8 +352,13 @@ pub(crate) fn parse_outbound_tagged(
         }
     }
     let ty = get_str(obj, "type").ok_or_else(|| invalid("outbound missing type"))?;
-    let cleaned = crate::inout_validate::validate_inout(obj, &ty, false)?;
-    crate::with_inout_lenient_keys(|| parse_outbound_kind(&cleaned, index, default_tag))
+    let (cleaned, problems) = crate::inout_validate::validate_inout(obj, &ty, false);
+    // GEN-01: only http outbound ignores unknown fields
+    // (option/simple.go custom decoder).
+    let result = crate::with_inout_lenient_keys(ty == "http", || {
+        parse_outbound_kind(&cleaned, index, default_tag)
+    });
+    crate::inout_validate::merge_problems(result, problems)
 }
 
 fn parse_outbound_kind(
@@ -378,7 +383,6 @@ fn parse_outbound_kind(
                 "domain_resolver",
                 "direct_domain_strategy",
                 "proxy_protocol",
-                "network",
                 "override_address",
                 "override_port",
             ];

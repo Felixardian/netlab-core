@@ -1016,8 +1016,12 @@ pub(crate) fn parse_inbound(v: &Value, index: usize) -> Result<Inbound, ConfigEr
         }
     }
     let ty = get_str(obj, "type").ok_or_else(|| invalid("inbound missing type"))?;
-    let cleaned = crate::inout_validate::validate_inout(obj, &ty, true)?;
-    crate::with_inout_lenient_keys(|| parse_inbound_kind(&cleaned, index))
+    let (cleaned, problems) = crate::inout_validate::validate_inout(obj, &ty, true);
+    // GEN-01: only http inbound ignores unknown fields
+    // (option/simple.go custom decoder).
+    let result =
+        crate::with_inout_lenient_keys(ty == "http", || parse_inbound_kind(&cleaned, index));
+    crate::inout_validate::merge_problems(result, problems)
 }
 
 fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound, ConfigError> {
@@ -2030,8 +2034,13 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
         "udp_disable_domain_unmapping",
     ];
     let mut problems: Vec<String> = Vec::new();
-    // GEN-01: unknown tun fields are ignored like official.
-    let _ = KEYS;
+    // GEN-01: unknown tun fields are a decode error upstream
+    // (DisallowUnknownFields); collected with the rest.
+    for key in obj.keys() {
+        if !KEYS.contains(&key.as_str()) {
+            problems.push(format!("tun inbound: unknown/unimplemented field: {key}"));
+        }
+    }
     // protocol/tun/inbound.go NewInbound legacy rejections (verbatim).
     if [
         "inet4_address",

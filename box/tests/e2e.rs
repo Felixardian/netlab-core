@@ -163,10 +163,7 @@ async fn reject_rule_and_unimplemented_listed() {
     )
     .unwrap_err()
     .to_string();
-    assert!(
-        err.contains("unimplemented outbound type: nosuchtype"),
-        "{err}"
-    );
+    assert!(err.contains("unknown outbound type: nosuchtype"), "{err}");
     // socks inbound is implemented now; redirect/tproxy are
     // implemented on Linux/Android (SO_ORIGINAL_DST).
     assert!(option::parse(

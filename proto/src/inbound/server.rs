@@ -322,7 +322,7 @@ fn sniff_bittorrent(buf: &[u8]) -> SniffParse {
 fn sniff_rdp(buf: &[u8]) -> SniffParse {
     // 03 00 len(19) 0e e0 .. .. .. 01 flags len(8)
     const HEAD: [u8; 12] = [0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0, 0, 0, 0, 0, 0x01];
-    if buf.len() < 19 {
+    if buf.len() < 14 {
         let check = buf.len().min(HEAD.len());
         let matches = (0..check).all(|i| HEAD[i] == 0 || buf[i] == HEAD[i]);
         return if matches {
@@ -331,13 +331,15 @@ fn sniff_rdp(buf: &[u8]) -> SniffParse {
             SniffParse::NoMatch
         };
     }
+    // common/sniff/rdp.go: type byte at 11, flags at 12,
+    // length is a single byte at 13.
     if buf[0] == 0x03
         && buf[1] == 0x00
         && u16::from_be_bytes([buf[2], buf[3]]) == 19
         && buf[4] == 14
         && buf[5] == 0xe0
         && buf[11] == 0x01
-        && u16::from_be_bytes([buf[13], buf[14]]) == 8
+        && buf[13] == 8
     {
         SniffParse::Done(SniffResult {
             protocol: Some("rdp".into()),

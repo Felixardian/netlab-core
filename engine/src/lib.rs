@@ -1225,24 +1225,27 @@ impl Engine {
                 let engine = self.clone();
                 let tag_owned = tag.to_string();
                 let inbound = target.inbound.clone();
-                return client
-                    .dial(target, move || {
-                        let engine = engine.clone();
-                        let tag_owned = tag_owned.clone();
-                        let inbound = inbound.clone();
-                        async move {
-                            let mut mux_target = Target {
-                                host: transport::mux::MUX_DESTINATION_HOST.to_string(),
-                                port: transport::mux::MUX_DESTINATION_PORT,
-                                network: "tcp".into(),
-                                inbound,
-                                meta: Default::default(),
-                            };
-                            mux_target.meta.protocol = Some("mux-session".to_string());
-                            Box::pin(engine.dial_leaf(&tag_owned, &mux_target, depth + 1)).await
-                        }
-                    })
-                    .await;
+                // Boxed: mux dial re-enters dial_leaf for the
+                // session connection; keeping this future on
+                // the heap avoids nesting two dial_leaf_inner
+                // frames inline (stack overflow in CI).
+                return Box::pin(client.dial(target, move || {
+                    let engine = engine.clone();
+                    let tag_owned = tag_owned.clone();
+                    let inbound = inbound.clone();
+                    async move {
+                        let mut mux_target = Target {
+                            host: transport::mux::MUX_DESTINATION_HOST.to_string(),
+                            port: transport::mux::MUX_DESTINATION_PORT,
+                            network: "tcp".into(),
+                            inbound,
+                            meta: Default::default(),
+                        };
+                        mux_target.meta.protocol = Some("mux-session".to_string());
+                        Box::pin(engine.dial_leaf(&tag_owned, &mux_target, depth + 1)).await
+                    }
+                }))
+                .await;
             }
         }
         match self.kind_clone(tag) {
@@ -2965,24 +2968,23 @@ impl Engine {
             let engine = self.clone();
             let tag_owned = tag.to_string();
             let inbound_owned = inbound.to_string();
-            return client
-                .listen_packet(dst, move || {
-                    let engine = engine.clone();
-                    let tag_owned = tag_owned.clone();
-                    let inbound = inbound_owned.clone();
-                    async move {
-                        let mut mux_target = Target {
-                            host: transport::mux::MUX_DESTINATION_HOST.to_string(),
-                            port: transport::mux::MUX_DESTINATION_PORT,
-                            network: "tcp".into(),
-                            inbound,
-                            meta: Default::default(),
-                        };
-                        mux_target.meta.protocol = Some("mux-session".to_string());
-                        Box::pin(engine.dial_leaf(&tag_owned, &mux_target, depth + 1)).await
-                    }
-                })
-                .await;
+            return Box::pin(client.listen_packet(dst, move || {
+                let engine = engine.clone();
+                let tag_owned = tag_owned.clone();
+                let inbound = inbound_owned.clone();
+                async move {
+                    let mut mux_target = Target {
+                        host: transport::mux::MUX_DESTINATION_HOST.to_string(),
+                        port: transport::mux::MUX_DESTINATION_PORT,
+                        network: "tcp".into(),
+                        inbound,
+                        meta: Default::default(),
+                    };
+                    mux_target.meta.protocol = Some("mux-session".to_string());
+                    Box::pin(engine.dial_leaf(&tag_owned, &mux_target, depth + 1)).await
+                }
+            }))
+            .await;
         }
         // udp_over_tcp (sing common/uot Client): socks/shadowsocks
         // UDP rides a TCP stream dialed to the magic destination

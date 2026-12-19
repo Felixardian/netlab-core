@@ -278,7 +278,13 @@ pub struct DialerOptions {
 
 impl DialerOptions {
     pub fn is_empty(&self) -> bool {
-        *self == DialerOptions::default()
+        // udp_fragment_default is an internal json:"-" flag
+        // direct in/outbound set themselves (official IsEmpty
+        // DeepEqual against only UDPFragmentDefault: true), so
+        // it does not make the dialer non-empty.
+        let mut this = self.clone();
+        this.udp_fragment_default = false;
+        this == DialerOptions::default()
     }
     /// Resolved namespace path for the `netns` reference, if set
     /// (common/netns ResolvePath + listener GetFromName: a

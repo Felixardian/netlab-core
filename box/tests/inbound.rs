@@ -1045,13 +1045,13 @@ async fn tproxy_unprivileged_start_error_names_inbound() {
     }
 }
 
-/// Snell v5 tls obfs server (sing-snell snellv5 Service
-/// ObfsModeTLS): own v4/v5 tls obfs client -> own v5 tls
-/// obfs inbound -> echo, large payload across the
-/// ClientHello ticket / record caps, a second dial on the
+/// Snell v5 http obfs server (option/snell.go: v5 server and
+/// v4/v5 client obfs enum is none/http; tls obfs is v1-v3
+/// client only): own v4/v5 http obfs client -> own v5 http
+/// obfs inbound -> echo, large payload, a second dial on the
 /// reuse session, and UDP-over-TCP through the same obfs.
 #[tokio::test]
-async fn snell_v5_tls_obfs_server_chain() {
+async fn snell_v5_http_obfs_server_chain() {
     let echo = echo_server().await;
     let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_echo_addr = udp_echo.local_addr().unwrap();
@@ -1067,7 +1067,7 @@ async fn snell_v5_tls_obfs_server_chain() {
     let psk = "snell-psk-123456";
     let (_server, addrs) = start(&format!(
         r#"{{"inbounds":[{{"type":"snell","tag":"snell-in","listen":"127.0.0.1",
-              "listen_port":0,"version":5,"psk":"{psk}","obfs_mode":"tls"}}],
+              "listen_port":0,"version":5,"psk":"{psk}","obfs_mode":"http"}}],
             "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
     ))
     .await;
@@ -1076,22 +1076,22 @@ async fn snell_v5_tls_obfs_server_chain() {
         let (client_engine, proxy) = client(format!(
             r#"{{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":{port},
                 "version":{version},"psk":"{psk}","reuse":true,
-                "obfs_mode":"tls","obfs_host":"obfs.example"}}"#
+                "obfs_mode":"http","obfs_host":"obfs.example"}}"#
         ))
         .await;
         let payload: Vec<u8> = (0..40_000usize).map(|i| (i % 251) as u8).collect();
         assert_eq!(
             socks5_echo(proxy, echo, &payload).await,
             payload,
-            "snell v{version} tls obfs large echo"
+            "snell v{version} http obfs large echo"
         );
         assert_eq!(
-            socks5_echo(proxy, echo, b"snell-tls-obfs-reuse").await,
-            b"snell-tls-obfs-reuse",
-            "snell v{version} tls obfs reuse echo"
+            socks5_echo(proxy, echo, b"snell-http-obfs-reuse").await,
+            b"snell-http-obfs-reuse",
+            "snell v{version} http obfs reuse echo"
         );
         if version == 4 {
-            // UDP-over-TCP records inside the tls obfs stream
+            // UDP-over-TCP records inside the http obfs stream
             // (v5 client UDP would take the QUIC-proxy path).
             let dst = singbox::udp::UdpAddr::new("127.0.0.1".to_string(), udp_echo_addr.port());
             let target = singbox::Target {
@@ -1102,17 +1102,24 @@ async fn snell_v5_tls_obfs_server_chain() {
                 meta: Default::default(),
             };
             let conn = client_engine.listen_packet(&target).await.unwrap();
-            conn.send_to(b"snell-tls-obfs-udp", &dst).await.unwrap();
+            conn.send_to(b"snell-http-obfs-udp", &dst).await.unwrap();
             let (src, data) =
                 tokio::time::timeout(std::time::Duration::from_secs(30), conn.recv_from())
                     .await
-                    .expect("snell tls obfs udp timeout")
+                    .expect("snell http obfs udp timeout")
                     .unwrap();
             assert_eq!(src.port, udp_echo_addr.port());
-            assert_eq!(data, b"snell-tls-obfs-udp");
+            assert_eq!(data, b"snell-http-obfs-udp");
         }
     }
-    // Unknown obfs modes and v6 obfs stay explicit errors.
+    // tls obfs on v5 server / v4-v5 client, unknown obfs
+    // modes and v6 obfs stay explicit errors (option/snell.go).
+    assert!(option::parse(
+        r#"{"inbounds":[{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":0,
+             "version":5,"psk":"x","obfs_mode":"tls"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#
+    )
+    .is_err());
     for json in [
         r#"{"inbounds":[{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":0,
              "version":5,"psk":"x","obfs_mode":"bogus"}],

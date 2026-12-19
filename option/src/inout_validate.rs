@@ -1,14 +1,17 @@
 //! GEN-01/02/03 alignment for inbounds/outbounds.
 //!
 //! Official decode (option/inbound.go, option/outbound.go via
-//! sing/common/json badjson): unknown fields are ignored, a
-//! known field with the wrong JSON type is a decode error, and
-//! `badoption.Duration` is Go `time.ParseDuration` (units
-//! ns/us/µs/ms/s/m/h only, sign allowed, bare "0" allowed).
+//! sing/common/json badjson): unknown fields are a decode
+//! error (DisallowUnknownFields; only the http inbound/
+//! outbound custom decoders ignore them, handled by the
+//! parsers' check_keys), a known field with the wrong JSON
+//! type is a decode error, and `badoption.Duration` is the
+//! sing badoption duration (Go units plus `d` = 24h, sign
+//! allowed, bare "0" allowed; no `w`/`y`).
 //! This module is the type table for every inbound/outbound
-//! field (option/*.go in the SBR branch); unknown keys pass
-//! through untouched and are ignored by the parsers, known
-//! keys are type-checked and every problem is listed at once.
+//! field (option/*.go in the SBR branch); known keys are
+//! type-checked here and every problem is listed at once,
+//! merged with the parser's own collected problems.
 //!
 //! Negative durations decode fine upstream and are then
 //! treated as unset/default by the constructors (`<= 0`
@@ -689,7 +692,7 @@ fn outbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
     Some(spec)
 }
 
-/// Strict Go time.ParseDuration syntax; returns the sign.
+/// badoption.Duration syntax (Go units plus `d`); returns the sign.
 pub(crate) fn go_duration_sign(s: &str) -> Option<bool> {
     let mut rest = s;
     let mut negative = false;
@@ -718,7 +721,7 @@ pub(crate) fn go_duration_sign(s: &str) -> Option<bool> {
         {
             return None;
         }
-        let (unit, next) = ["ms", "us", "µs", "μs", "ns", "s", "m", "h"]
+        let (unit, next) = ["ms", "us", "µs", "μs", "ns", "s", "m", "h", "d"]
             .iter()
             .find_map(|u| tail.strip_prefix(u).map(|n| (*u, n)))?;
         let _ = unit;
@@ -1215,35 +1218,49 @@ fn validate_obj(
 }
 
 /// Validate one inbound/outbound object; returns the cleaned
-/// object (negative durations stripped) for the parser.
-/// Unknown type names return the object unchanged so the
-/// parser produces the official unknown-type error.
+/// object (negative durations stripped) for the parser plus
+/// every type problem found. Problems do not short-circuit:
+/// the caller still runs the parser so its collected problems
+/// (tun validation, unknown fields, ...) are reported in the
+/// same error. Unknown type names return the object unchanged
+/// so the parser produces the official unknown-type error.
 pub(crate) fn validate_inout(
     obj: &Map<String, Value>,
     ty: &str,
     inbound: bool,
-) -> Result<Map<String, Value>, ConfigError> {
+) -> (Map<String, Value>, Vec<String>) {
     let spec = if inbound {
         inbound_spec(ty)
     } else {
         outbound_spec(ty)
     };
     let Some(spec) = spec else {
-        return Ok(obj.clone());
+        return (obj.clone(), Vec::new());
     };
     let what = format!("{} {ty}", if inbound { "inbound" } else { "outbound" });
     let mut problems = Vec::new();
-    // type/tag are key fields: wrong type is a decode error
-    // even though unknown fields are ignored.
+    // type/tag are key fields: wrong type is a decode error.
     for key in ["type", "tag"] {
         if let Some(value) = obj.get(key) {
             check_kind(Str, value, &format!("{what}.{key}"), &mut problems);
         }
     }
     let cleaned = validate_obj(obj, &spec, &what, inbound, &mut problems);
+    (cleaned, problems)
+}
+
+/// Merge validate_inout problems into a parser result: a
+/// config with type problems never parses successfully, and
+/// when the parser also fails both problem lists are kept.
+pub(crate) fn merge_problems<T>(
+    result: Result<T, ConfigError>,
+    problems: Vec<String>,
+) -> Result<T, ConfigError> {
     if problems.is_empty() {
-        Ok(cleaned)
-    } else {
-        Err(invalid(problems.join("; ")))
+        return result;
+    }
+    match result {
+        Ok(_) => Err(invalid(problems.join("; "))),
+        Err(e) => Err(invalid(format!("{e}; {}", problems.join("; ")))),
     }
 }

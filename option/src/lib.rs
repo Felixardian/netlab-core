@@ -776,16 +776,19 @@ fn obj_of<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, Config
 }
 
 thread_local! {
-    /// GEN-01: while parsing an inbound/outbound, unknown
-    /// fields are ignored like official badjson decode
-    /// (inout_validate type-checks the known ones). Other
-    /// sections keep strict unknown-field rejection.
+    /// GEN-01: official decode is strict about unknown
+    /// fields (badjson UnmarshallExcludedContext ->
+    /// UnmarshalContextDisallowUnknownFields), except the
+    /// http inbound/outbound whose custom UnmarshalJSONContext
+    /// (option/simple.go) decodes plainly and ignores them.
+    /// Only those two types parse with lenient keys; every
+    /// other inbound/outbound keeps strict rejection.
     static INOUT_LENIENT_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) fn with_inout_lenient_keys<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_inout_lenient_keys<T>(lenient: bool, f: impl FnOnce() -> T) -> T {
     INOUT_LENIENT_KEYS.with(|flag| {
-        let previous = flag.replace(true);
+        let previous = flag.replace(lenient);
         let out = f();
         flag.set(previous);
         out
@@ -2300,10 +2303,7 @@ mod tests {
         let err = parse(r#"{"outbounds":[{"type":"nosuchtype","tag":"a"}],"bogus":1}"#)
             .unwrap_err()
             .to_string();
-        assert!(
-            err.contains("unimplemented outbound type: nosuchtype"),
-            "{err}"
-        );
+        assert!(err.contains("unknown outbound type: nosuchtype"), "{err}");
         assert!(err.contains("unknown top-level field: bogus"), "{err}");
     }
 
