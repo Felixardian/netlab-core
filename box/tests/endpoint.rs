@@ -102,12 +102,21 @@ async fn udp_echo(engine: &std::sync::Arc<Engine>, host: &str, port: u16, payloa
     assert_eq!(src.port, port);
 }
 
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Port free for BOTH TCP and UDP. Several servers here bind
+/// TCP on the same number (masque v1/v2, openvpn tcp); a
+/// UDP-only probe can return a number another parallel test
+/// already holds as a TCP listener (CI flake:
+/// masque_http1_http2_real_chain "tcp listen: Address already
+/// in use"), because ephemeral UDP allocation does not avoid
+/// TCP listeners.
+fn free_port() -> u16 {
+    loop {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 #[test]
@@ -177,7 +186,7 @@ async fn masque_real_chain_tcp_and_udp_echo() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_pem = cert.cert.pem();
     let key_pem = cert.key_pair.serialize_pem();
-    let server_port = free_udp_port();
+    let server_port = free_port();
     let server_json = serde_json::json!({
         "endpoints": [{
             "type": "masque-server", "tag": "masque-in",
@@ -423,7 +432,7 @@ async fn ikev2_real_chain_tcp_and_udp_echo() {
     udp_gate();
     let echo_tcp = spawn_tcp_echo().await;
     let echo_udp = spawn_udp_echo().await;
-    let server_port = free_udp_port();
+    let server_port = free_port();
     let server_json = format!(
         r#"{{
           "endpoints": [{{
@@ -477,7 +486,7 @@ fn static_key_lines() -> Vec<String> {
 #[tokio::test]
 async fn openvpn_static_key_tcp_real_chain() {
     let echo_tcp = spawn_tcp_echo().await;
-    let server_port = free_udp_port();
+    let server_port = free_port();
     let key = static_key_lines();
     let server_json = serde_json::json!({
         "endpoints": [{
@@ -520,7 +529,7 @@ async fn openvpn_static_key_tcp_real_chain() {
 async fn openvpn_tls_tcp_real_chain() {
     let echo_tcp = spawn_tcp_echo().await;
     let echo_udp = spawn_udp_echo().await;
-    let server_port = free_udp_port();
+    let server_port = free_port();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_pem = cert.cert.pem();
     let key_pem = cert.key_pair.serialize_pem();
@@ -580,7 +589,7 @@ async fn openvpn_tls_udp_real_chain() {
     udp_gate();
     let echo_tcp = spawn_tcp_echo().await;
     let echo_udp = spawn_udp_echo().await;
-    let server_port = free_udp_port();
+    let server_port = free_port();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_pem = cert.cert.pem();
     let key_pem = cert.key_pair.serialize_pem();
@@ -700,7 +709,7 @@ async fn openvpn_tls_crypt_v2_real_chain() {
     client_key_der.extend_from_slice(&wrapped);
 
     let echo_tcp = spawn_tcp_echo().await;
-    let server_port = free_udp_port();
+    let server_port = free_port();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_pem = cert.cert.pem();
     let key_pem = cert.key_pair.serialize_pem();
@@ -756,7 +765,7 @@ async fn masque_http1_http2_real_chain() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert_pem = cert.cert.pem();
         let key_pem = cert.key_pair.serialize_pem();
-        let server_port = free_udp_port();
+        let server_port = free_port();
         let server_json = serde_json::json!({
             "endpoints": [{
                 "type": "masque-server", "tag": "masque-in",

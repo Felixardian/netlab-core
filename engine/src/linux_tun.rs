@@ -926,12 +926,23 @@ mod tests {
         assert!(ranges
             .iter()
             .all(|r| !r.overlaps(&Prefix::parse("10.0.0.0/8").unwrap())));
-        assert!(ranges
-            .iter()
-            .any(|r| *r == Prefix::parse("0.0.0.0/1").unwrap()));
-        assert!(ranges
-            .iter()
-            .any(|r| *r == Prefix::parse("128.0.0.0/1").unwrap()));
+        // netipx RemovePrefix decomposition of 0.0.0.0/0 minus
+        // 10.0.0.0/8: 0.0.0.0/1 contains the exclusion, so it
+        // must be split further and cannot survive as a range.
+        let expected: Vec<Prefix> = [
+            "0.0.0.0/5",
+            "8.0.0.0/7",
+            "11.0.0.0/8",
+            "12.0.0.0/6",
+            "16.0.0.0/4",
+            "32.0.0.0/3",
+            "64.0.0.0/2",
+            "128.0.0.0/1",
+        ]
+        .iter()
+        .map(|p| Prefix::parse(p).unwrap())
+        .collect();
+        assert_eq!(ranges, expected);
     }
 
     #[test]

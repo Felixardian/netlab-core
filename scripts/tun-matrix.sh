@@ -59,7 +59,7 @@ ok()   { PASS=$((PASS + 1)); echo "ok   - $1"; }
 bad()  { FAIL=$((FAIL + 1)); FAILED_CASES="$FAILED_CASES $1"; echo "FAIL - $1"; }
 check() { # check <name> <command...>
   local name="$1"; shift
-  if "$@" >"$WORK/last.out" 2>&1; then ok "$name"; else bad "$name"; sed 's/^/       /' "$WORK/last.out" | head -5; fi
+  if "$@" >"$WORK/last.out" 2>&1; then ok "$name"; else bad "$name"; sed 's/^/       /' "$WORK/last.out" | head -40; fi
 }
 # Data-plane probes need connect()/sendto() to non-loopback
 # addresses. Some sandboxes intercept those with EPERM even
@@ -165,8 +165,18 @@ EOF
 start_sb() {
   "$BIN" run -c "$WORK/config.json" >"$WORK/sb.log" 2>&1 &
   SB_PID=$!
+  # Readiness is the "sing-box started" line, logged only after
+  # every stage (incl. TUN route/rule installation) completes.
+  # The interface alone appears mid-setup (link created before
+  # addresses/routes/rules are installed via iproute2), so
+  # returning on link-up raced the first rule/route check of
+  # each case (CI: A layout failed, later checks passed ms
+  # later once installation finished).
   for _ in $(seq 1 50); do
-    ip link show sbtun0 >/dev/null 2>&1 && return 0
+    if ip link show sbtun0 >/dev/null 2>&1 &&
+       grep -q "sing-box started" "$WORK/sb.log" 2>/dev/null; then
+      return 0
+    fi
     kill -0 "$SB_PID" 2>/dev/null || break
     sleep 0.2
   done
@@ -234,7 +244,8 @@ if start_sb; then
     ip rule show | grep -q "^9003:.*not from all iif lo lookup 2022" &&
     ip rule show | grep -q "^9010:.*nop" &&
     ip -6 rule show | grep -q "^9004:.*lookup 2022" &&
-    ! ip rule show | grep -q fwmark'
+    ! ip rule show | grep -q fwmark ||
+    { echo "v4 rules:"; ip rule show; echo "v6 rules:"; ip -6 rule show; false; }'
   check "A strict_route both families: no unreachable" sh -c \
     '! ip rule show | grep -q unreachable && ! ip -6 rule show | grep -q unreachable'
   check "A table 2022 default v4+v6 via tun" sh -c \
