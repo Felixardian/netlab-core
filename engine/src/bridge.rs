@@ -641,11 +641,18 @@ mod linux {
         }
 
         fn egress_mtu(&self, egress: &str) -> u32 {
-            std::fs::read_to_string(format!("/sys/class/net/{egress}/mtu"))
-                .ok()
-                .and_then(|content| content.trim().parse::<u32>().ok())
-                .filter(|mtu| (576..=BRIDGE_MTU).contains(mtu))
-                .unwrap_or(BRIDGE_MTU)
+            // ip link, not /sys/class/net (not per-netns).
+            if let Ok(output) = ip(&["-j", "link", "show", "dev", egress]) {
+                if let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&output) {
+                    if let Some(mtu) = entries.first().and_then(|entry| entry["mtu"].as_u64()) {
+                        let mtu = mtu as u32;
+                        if (576..=BRIDGE_MTU).contains(&mtu) {
+                            return mtu;
+                        }
+                    }
+                }
+            }
+            BRIDGE_MTU
         }
 
         fn update_clamp(&self, egress: &str) {
@@ -696,9 +703,11 @@ mod linux {
                     continue;
                 }
                 let default_dst = if v6 { "::/0" } else { "0.0.0.0/0" };
-                if egress.is_empty()
-                    || !std::path::Path::new(&format!("/sys/class/net/{egress}")).exists()
-                {
+                // No /sys/class/net existence check: sysfs is
+                // not per-netns, so a netns egress interface is
+                // invisible there. Route queries below fail
+                // cleanly for a missing interface.
+                if egress.is_empty() {
                     routes.push((v6, vec![fallback.to_string(), default_dst.to_string()]));
                     continue;
                 }
@@ -830,7 +839,6 @@ mod linux {
             if *self.last_routes.lock().unwrap() == rendered && current_count == desired.len() {
                 return;
             }
-            eprintln!("bridge: sync egress {egress:?} routes {rendered:?}");
             for family in ["-4", "-6"] {
                 let _ = run_best_effort(
                     "ip",
