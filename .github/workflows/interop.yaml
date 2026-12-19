@@ -22,9 +22,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             /home/runner/.cargo/registry
@@ -41,7 +41,7 @@ jobs:
       # so the cache would never populate while any case is red.
       - name: Restore official sing-box cache
         id: official-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /home/runner/work/sing-box-rust/sing-box-rust/official-singbox
           key: official-sing-box-${{ env.OFFICIAL_SINGBOX_VERSION }}-linux-amd64
@@ -55,7 +55,7 @@ jobs:
           tar -xzf "$archive" -C official-singbox
       - name: Save official sing-box cache
         if: steps.official-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /home/runner/work/sing-box-rust/sing-box-rust/official-singbox
           key: official-sing-box-${{ env.OFFICIAL_SINGBOX_VERSION }}-linux-amd64
@@ -88,9 +88,9 @@ jobs:
     env:
       SINGBOX_RUST_INTEROP: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             /home/runner/.cargo/registry
@@ -104,7 +104,7 @@ jobs:
       # changes (bump the suffix to force a refresh).
       - name: Restore peer images cache
         id: peer-images-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /home/runner/work/sing-box-rust/sing-box-rust/docker-images
           key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-peers-v2
@@ -129,7 +129,7 @@ jobs:
           docker save tobyxdd/hysteria:latest -o docker-images/hysteria.tar
       - name: Save peer images cache
         if: steps.peer-images-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /home/runner/work/sing-box-rust/sing-box-rust/docker-images
           key: docker-images-singbox-v${{ env.OFFICIAL_SINGBOX_VERSION }}-peers-v2
@@ -143,9 +143,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             /home/runner/.cargo/registry
