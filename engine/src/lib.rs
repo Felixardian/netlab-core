@@ -3040,11 +3040,13 @@ impl Engine {
                             header.push(0); // addons length
                         }
                         header.push(0x03); // CommandMux
+                        let header_len = header.len() as u64;
                         stream.write_all(&header).await?;
                         let stream = if flow.as_deref() == Some("xtls-rprx-vision") {
                             proto::outbound::vision::wrap_vless_response(
                                 stream,
                                 Some(protocol::parse_uuid_pub(&uuid)),
+                                header_len,
                             )
                         } else {
                             stream

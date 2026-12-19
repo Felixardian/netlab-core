@@ -66,13 +66,18 @@ pub async fn vless_dial(
                        // vmess AddressSerializer: port first, then address.
     header.extend_from_slice(&target.port.to_be_bytes());
     header.extend_from_slice(&vmess_addr_pub(&target.host));
+    let header_len = header.len() as u64;
     stream.write_all(&header).await?;
     let vision_uuid = if flow == Some("xtls-rprx-vision") {
         Some(parse_uuid_pub(uuid))
     } else {
         None
     };
-    Ok(super::vision::wrap_vless_response(stream, vision_uuid))
+    Ok(super::vision::wrap_vless_response(
+        stream,
+        vision_uuid,
+        header_len,
+    ))
 }
 
 pub fn vmess_addr_pub(host: &str) -> Vec<u8> {

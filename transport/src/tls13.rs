@@ -1772,6 +1772,9 @@ pub(crate) fn app_bridge(
     // raw inner records copied through untouched (official
     // transport/vless/vision.go Write directWrite).
     let splice = common::current_vision_splice();
+    if let Some(splice) = &splice {
+        splice.set_bridge_armed();
+    }
     let splice_write = splice.clone();
     tokio::spawn(async move {
         let mut seq: u64 = 0;

@@ -163,22 +163,29 @@ impl Filter {
 /// Finished, into one write, and checking only the first
 /// record missed the padding-direct transition.
 fn contains_app_data(data: &[u8]) -> bool {
+    app_data_span(data).is_some()
+}
+
+/// Span (start, end) of the first application-data record in
+/// `data`, scanning coalesced records. End is clamped to the
+/// buffer when the record is incomplete.
+fn app_data_span(data: &[u8]) -> Option<(usize, usize)> {
     let mut pos = 0;
     while pos + 5 <= data.len() {
         let record_type = data[pos];
         if data[pos + 1] != 3 {
-            return false;
-        }
-        if record_type == 23 {
-            return true;
-        }
-        if record_type != 20 && record_type != 21 && record_type != 22 {
-            return false;
+            return None;
         }
         let len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
+        if record_type == 23 {
+            return Some((pos, (pos + 5 + len).min(data.len())));
+        }
+        if record_type != 20 && record_type != 21 && record_type != 22 {
+            return None;
+        }
         pos += 5 + len;
     }
-    false
+    None
 }
 fn padding_block(uuid: Option<&[u8; 16]>, command: u8, content: &[u8], is_tls: bool) -> Vec<u8> {
     let rand = transport::tls13::rand_bytes(2);
@@ -203,21 +210,26 @@ fn padding_block(uuid: Option<&[u8; 16]>, command: u8, content: &[u8], is_tls: b
 /// consumption and, for vision flow, the padding data plane.
 /// Without vision only the response header [version][addons len]
 /// [addons] is consumed (vless/protocol.go ReadResponse).
-pub fn wrap_vless_response(stream: BoxStream, vision_uuid: Option<[u8; 16]>) -> BoxStream {
-    wrap_vless(stream, vision_uuid, true)
+pub fn wrap_vless_response(
+    stream: BoxStream,
+    vision_uuid: Option<[u8; 16]>,
+    request_header_len: u64,
+) -> BoxStream {
+    wrap_vless(stream, vision_uuid, true, request_header_len)
 }
 
 /// Server side (sing-vmess vless/server.go): request header
 /// already consumed, response header written by the caller;
 /// padding data plane in both directions.
 pub fn wrap_vless_server(stream: BoxStream, uuid: [u8; 16]) -> BoxStream {
-    wrap_vless(stream, Some(uuid), false)
+    wrap_vless(stream, Some(uuid), false, 0)
 }
 
 fn wrap_vless(
     stream: BoxStream,
     vision_uuid: Option<[u8; 16]>,
     consume_response: bool,
+    request_header_len: u64,
 ) -> BoxStream {
     let (app, bridge) = tokio::io::duplex(1024 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
@@ -229,7 +241,12 @@ fn wrap_vless(
     tokio::spawn(async move {
         let mut is_padding = vision_uuid.is_some();
         let mut write_uuid = vision_uuid;
-        let mut written_bytes: u64 = 0;
+        // The TLS bridge ack counts every plaintext byte,
+        // including the VLESS request header written before
+        // this wrap; starting from 0 made the direct barrier
+        // fire up to a header-length early and the direct
+        // block tail could be sent raw.
+        let mut written_bytes: u64 = request_header_len;
         let mut buf = [0u8; CHUNK];
         loop {
             match app_rd.read(&mut buf).await {
@@ -268,7 +285,7 @@ fn wrap_vless(
                     // inside the outer TLS instead.
                     let is_app_data = contains_app_data(data);
                     let command = if is_tls && is_app_data {
-                        if enable_xtls && splice_write.is_some() {
+                        if enable_xtls && splice_write.as_ref().is_some_and(|s| s.bridge_armed()) {
                             COMMAND_DIRECT
                         } else {
                             COMMAND_END
@@ -283,12 +300,45 @@ fn wrap_vless(
                             splice.set_diag_uplink_command(command);
                         }
                     }
-                    let block = padding_block(write_uuid.as_ref(), command, data, is_tls);
-                    write_uuid = None;
-                    if wr.write_all(&block).await.is_err() {
+                    // Split a coalesced chunk at the first
+                    // application-data record: records before
+                    // it (CCS/handshake) go in a continue
+                    // block, the app-data record itself in
+                    // the direct block, and anything after it
+                    // raw once the bridge acks. Putting the
+                    // whole chunk in one block either delayed
+                    // direct past Finished or padded HEAD.
+                    let mut raw_tail: &[u8] = &[];
+                    let segments: Vec<(u8, &[u8])> = if command == COMMAND_DIRECT {
+                        match app_data_span(data) {
+                            Some((start, end)) => {
+                                raw_tail = &data[end..];
+                                let mut segments = Vec::new();
+                                if start > 0 {
+                                    segments.push((COMMAND_CONTINUE, &data[..start]));
+                                }
+                                segments.push((COMMAND_DIRECT, &data[start..end]));
+                                segments
+                            }
+                            None => vec![(command, data)],
+                        }
+                    } else {
+                        vec![(command, data)]
+                    };
+                    let mut write_failed = false;
+                    for (segment_command, segment) in segments {
+                        let block =
+                            padding_block(write_uuid.as_ref(), segment_command, segment, is_tls);
+                        write_uuid = None;
+                        if wr.write_all(&block).await.is_err() {
+                            write_failed = true;
+                            break;
+                        }
+                        written_bytes += block.len() as u64;
+                    }
+                    if write_failed {
                         break;
                     }
-                    written_bytes += block.len() as u64;
                     if command == COMMAND_DIRECT {
                         // Barrier: raw bytes may only follow
                         // once the TLS bridge has encrypted and
@@ -311,6 +361,9 @@ fn wrap_vless(
                         }
                         splice.set_raw_write();
                         is_padding = false;
+                        if !raw_tail.is_empty() && wr.write_all(raw_tail).await.is_err() {
+                            break;
+                        }
                     } else if command == COMMAND_END {
                         is_padding = false;
                     }
@@ -322,21 +375,30 @@ fn wrap_vless(
     tokio::spawn(async move {
         if consume_response {
             // ReadResponse: version + addons length + addons.
+            // Byte-by-byte with per-byte ack: the TLS bridge
+            // hands over one record and waits for its ack, so
+            // read_exact on a short first record deadlocked
+            // against the bridge waiting to deliver the next.
             let mut head = [0u8; 2];
-            if rd.read_exact(&mut head).await.is_err() {
-                let _ = app_wr.shutdown().await;
-                return;
-            }
-            let addons_len = head[1] as usize;
-            if addons_len > 0 {
-                let mut addons = vec![0u8; addons_len];
-                if rd.read_exact(&mut addons).await.is_err() {
+            for byte in head.iter_mut() {
+                if rd.read_exact(std::slice::from_mut(byte)).await.is_err() {
                     let _ = app_wr.shutdown().await;
                     return;
                 }
+                if let Some(splice) = &splice {
+                    splice.ack(1);
+                }
             }
-            if let Some(splice) = &splice {
-                splice.ack(2 + addons_len as u64);
+            let addons_len = head[1] as usize;
+            for _ in 0..addons_len {
+                let mut byte = [0u8; 1];
+                if rd.read_exact(&mut byte).await.is_err() {
+                    let _ = app_wr.shutdown().await;
+                    return;
+                }
+                if let Some(splice) = &splice {
+                    splice.ack(1);
+                }
             }
         }
         let Some(uuid) = vision_uuid else {
@@ -410,9 +472,13 @@ fn wrap_vless(
                     if current_command == COMMAND_DIRECT {
                         // Handled at block completion below;
                         // reaching here means the direct block
-                        // was empty.
+                        // was empty. Without an armed bridge
+                        // (ECH/rustls path) treat as padding-end:
+                        // following bytes are still outer TLS.
                         if let Some(splice) = &splice {
-                            splice.set_raw_read();
+                            if splice.bridge_armed() {
+                                splice.set_raw_read();
+                            }
                         }
                         within_padding = false;
                         break;
@@ -480,7 +546,9 @@ fn wrap_vless(
                     // pending bytes were already decrypted
                     // inside this record and are app data.
                     if let Some(splice) = &splice {
-                        splice.set_raw_read();
+                        if splice.bridge_armed() {
+                            splice.set_raw_read();
+                        }
                     }
                     within_padding = false;
                     if !pending.is_empty() {
@@ -511,8 +579,9 @@ mod tests {
         let uuid = [9u8; 16];
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let splice = common::VisionSplice::new();
+        splice.set_bridge_armed();
         let mut stream = common::with_vision_splice(splice.clone(), async move {
-            wrap_vless_response(Box::pin(client), Some(uuid))
+            wrap_vless_response(Box::pin(client), Some(uuid), 0)
         })
         .await;
         // Response header, then a padding-direct block, then
@@ -539,7 +608,7 @@ mod tests {
     async fn uplink_ends_padding_on_app_data_without_xtls() {
         let uuid = [3u8; 16];
         let (client, mut server) = tokio::io::duplex(64 * 1024);
-        let mut stream = wrap_vless_response(Box::pin(client), Some(uuid));
+        let mut stream = wrap_vless_response(Box::pin(client), Some(uuid), 0);
         // Inner ClientHello-ish, then inner application data.
         let mut hello = vec![22u8, 3, 1, 0, 4, 1, 0, 0, 0];
         hello.resize(64, 0);
@@ -613,8 +682,9 @@ mod tests {
         let uuid = [7u8; 16];
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let splice = common::VisionSplice::new();
+        splice.set_bridge_armed();
         let mut stream = common::with_vision_splice(splice.clone(), async move {
-            wrap_vless_response(Box::pin(client), Some(uuid))
+            wrap_vless_response(Box::pin(client), Some(uuid), 50)
         })
         .await;
         // ServerHello (TLS 1.3, cipher 0x1301, supported_versions
@@ -641,23 +711,42 @@ mod tests {
         let mut got = vec![0u8; hello.len()];
         stream.read_exact(&mut got).await.unwrap();
         assert_eq!(got, hello);
-        // First inner application data: direct block, then raw
-        // once the TLS bridge acks the encrypted flush.
+        // Coalesced CCS + Finished(app-data) + HEAD tail in one
+        // write: continue block for CCS, direct block for the
+        // app-data record only, tail raw after the bridge ack.
+        // The ack must also cover the 50-byte VLESS request
+        // header written before the wrap.
         let app_data = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
-        stream.write_all(&app_data).await.unwrap();
+        let mut coalesced = vec![20u8, 3, 3, 0, 1, 1];
+        coalesced.extend_from_slice(&app_data);
+        coalesced.extend_from_slice(b"raw-uplink");
+        stream.write_all(&coalesced).await.unwrap();
         let mut head = [0u8; 21];
         server.read_exact(&mut head).await.unwrap();
         assert_eq!(&head[..16], &uuid);
-        assert_eq!(head[16], COMMAND_DIRECT);
-        let content = u16::from_be_bytes([head[17], head[18]]) as usize;
-        let padding = u16::from_be_bytes([head[19], head[20]]) as usize;
+        assert_eq!(head[16], COMMAND_CONTINUE);
+        let ccs_content = u16::from_be_bytes([head[17], head[18]]) as usize;
+        let ccs_padding = u16::from_be_bytes([head[19], head[20]]) as usize;
+        assert_eq!(ccs_content, 6);
+        let mut ccs_rest = vec![0u8; ccs_content + ccs_padding];
+        server.read_exact(&mut ccs_rest).await.unwrap();
+        let mut direct_head = [0u8; 5];
+        server.read_exact(&mut direct_head).await.unwrap();
+        assert_eq!(direct_head[0], COMMAND_DIRECT);
+        let content = u16::from_be_bytes([direct_head[1], direct_head[2]]) as usize;
+        let padding = u16::from_be_bytes([direct_head[3], direct_head[4]]) as usize;
         assert_eq!(content, app_data.len());
         let mut rest = vec![0u8; content + padding];
         server.read_exact(&mut rest).await.unwrap();
         assert_eq!(&rest[..content], &app_data);
-        assert!(!splice.raw_write(), "raw only after bridge ack");
-        splice.ack_write((21 + content + padding) as u64);
-        stream.write_all(b"raw-uplink").await.unwrap();
+        let blocks = (21 + ccs_content + ccs_padding + 5 + content + padding) as u64;
+        splice.ack_write(blocks);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !splice.raw_write(),
+            "ack without request header must not flip raw"
+        );
+        splice.ack_write(50);
         let mut raw = [0u8; 10];
         server.read_exact(&mut raw).await.unwrap();
         assert_eq!(&raw, b"raw-uplink");

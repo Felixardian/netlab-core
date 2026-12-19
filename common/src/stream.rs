@@ -51,6 +51,12 @@ pub struct VisionSplice {
     diag_cipher: std::sync::atomic::AtomicU16,
     diag_uplink_command: std::sync::atomic::AtomicU8,
     diag_server_hello_seen: AtomicBool,
+    /// Set by the TLS record bridge (app_bridge) when it is
+    /// actually performing record-at-a-time handover. Paths
+    /// that bypass it (ECH via rustls) never arm it, and
+    /// Vision must then end padding inside the outer TLS
+    /// instead of sending direct blocks nobody splices.
+    bridge_armed: AtomicBool,
 }
 
 impl VisionSplice {
@@ -62,6 +68,12 @@ impl VisionSplice {
     pub fn set_raw_read(&self) {
         self.raw_read.store(true, Ordering::SeqCst);
         self.ack_notify.notify_waiters();
+    }
+    pub fn set_bridge_armed(&self) {
+        self.bridge_armed.store(true, Ordering::SeqCst);
+    }
+    pub fn bridge_armed(&self) -> bool {
+        self.bridge_armed.load(Ordering::SeqCst)
     }
     pub fn set_diag(&self, enable_xtls: bool, cipher: u16, server_hello_seen: bool) {
         self.diag_enable_xtls.store(enable_xtls, Ordering::SeqCst);
