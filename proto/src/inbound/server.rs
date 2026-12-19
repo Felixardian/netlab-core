@@ -735,7 +735,7 @@ where
     if target.host == transport::mux::MUX_DESTINATION_HOST
         && target.port == transport::mux::MUX_DESTINATION_PORT
     {
-        if let Some(padding) = engine.mux_inbound_padding(&target.inbound) {
+        if let Some((padding, brutal)) = engine.mux_inbound_options(&target.inbound) {
             let stream = reply_ok(stream).await?;
             let stream: BoxStream = Box::pin(prefixed(prefix, stream));
             let inbound = target.inbound.clone();
@@ -748,6 +748,10 @@ where
             return transport::mux::serve_mux_session(
                 stream,
                 padding,
+                brutal.map(|(up_mbps, down_mbps)| transport::mux::BrutalOptions {
+                    up_mbps,
+                    down_mbps,
+                }),
                 std::sync::Arc::new(move |request, stream| {
                     let engine = handler_engine.clone();
                     let inbound = inbound.clone();

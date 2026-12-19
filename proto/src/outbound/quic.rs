@@ -144,6 +144,8 @@ struct DialParams<'a> {
     congestion: &'a str,
     /// Brutal fixed rate in bits/sec; 0 = not brutal.
     brutal_bps: u64,
+    brutal_debug: bool,
+    logger: Option<Arc<common::Logger>>,
     /// Dialer detour tag: QUIC datagrams ride its UDP relay.
     detour: Option<&'a str>,
     hy2_defaults: bool,
@@ -217,6 +219,8 @@ fn transport_config(p: &DialParams) -> Result<quinn::TransportConfig, CoreError>
         // sing-quic hysteria/congestion Brutal (transport::brutal).
         t.congestion_controller_factory(Arc::new(transport::brutal::BrutalConfig {
             bps: p.brutal_bps,
+            debug: p.brutal_debug,
+            logger: p.logger.clone(),
         }));
     } else {
         match p.congestion {
@@ -228,19 +232,40 @@ fn transport_config(p: &DialParams) -> Result<quinn::TransportConfig, CoreError>
                     quinn::congestion::NewRenoConfig::default(),
                 ));
             }
+            other if other.starts_with("bbr-profile:") => {
+                if let Some(profile) =
+                    transport::bbr_profile::parse_profile(&other["bbr-profile:".len()..])
+                {
+                    t.congestion_controller_factory(Arc::new(
+                        transport::bbr_profile::BbrProfileConfig { profile },
+                    ));
+                }
+            }
             _ => {}
         }
     }
     Ok(t)
 }
 
-fn tls_config(cache: &QuicCache, p: &DialParams) -> Result<Arc<rustls::ClientConfig>, CoreError> {
-    if let Some(config) = cache.tls_config.lock().unwrap().clone() {
-        return Ok(config);
+/// Query-only ECH (common/tls/ech.go) is fetched through the
+/// DNS HTTPS query before dialing; the resolved config list
+/// rotates, so it bypasses the cached TLS config.
+fn tls_config_resolved(
+    cache: &QuicCache,
+    p: &DialParams,
+    resolved_ech: Option<&TlsOptions>,
+) -> Result<Arc<rustls::ClientConfig>, CoreError> {
+    if resolved_ech.is_none() {
+        if let Some(config) = cache.tls_config.lock().unwrap().clone() {
+            return Ok(config);
+        }
     }
     // QUIC requires TLS 1.3.
-    let mut config =
-        transport::tls::tls_client_config(p.tls, p.server, Some(&[&rustls::version::TLS13]))?;
+    let mut config = transport::tls::tls_client_config(
+        resolved_ech.unwrap_or(p.tls),
+        p.server,
+        Some(&[&rustls::version::TLS13]),
+    )?;
     if config.alpn_protocols.is_empty() {
         if let Some(alpn) = p.default_alpn {
             config.alpn_protocols = vec![alpn.as_bytes().to_vec()];
@@ -248,7 +273,9 @@ fn tls_config(cache: &QuicCache, p: &DialParams) -> Result<Arc<rustls::ClientCon
     }
     config.enable_early_data = p.early_data;
     let config = Arc::new(config);
-    *cache.tls_config.lock().unwrap() = Some(config.clone());
+    if resolved_ech.is_none() {
+        *cache.tls_config.lock().unwrap() = Some(config.clone());
+    }
     Ok(config)
 }
 
@@ -288,8 +315,13 @@ async fn connect(
             .clone()
             .unwrap_or_else(|| p.server.to_string())
     };
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config(cache, p)?)
-        .map_err(|e| msg(format!("quic tls config: {e}")))?;
+    let resolved_ech = transport::tls::resolve_ech_query(p.tls, p.server).await?;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config_resolved(
+        cache,
+        p,
+        resolved_ech.as_ref(),
+    )?)
+    .map_err(|e| msg(format!("quic tls config: {e}")))?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
     client_config.transport_config(Arc::new(transport_config(p)?));
     let mut last_err = msg("quic: server did not resolve");
@@ -695,6 +727,8 @@ pub struct Hysteria2Params<'a> {
     /// server/server_port are unused (server carries the realm
     /// server_url hostname for TLS server_name default).
     pub realm: Option<&'a option::Hy2Realm>,
+    pub bbr_profile: &'a str,
+    pub brutal_debug: bool,
 }
 
 async fn hysteria2_conn(
@@ -724,8 +758,22 @@ async fn hysteria2_conn(
         hop_interval_max: params.hop_interval_max,
         gecko: params.gecko,
         default_alpn: Some("h3"),
-        // Official: BBR fallback when no brutal rate.
-        congestion: if params.up_mbps == 0 { "bbr" } else { "" },
+        // Official: brutal when a rate is set, else BBR
+        // (profile sender when bbr_profile is explicit,
+        // quinn BBR for the unset standard default).
+        congestion: if params.up_mbps > 0 {
+            ""
+        } else if params.bbr_profile.is_empty() {
+            "bbr"
+        } else {
+            match params.bbr_profile {
+                "conservative" => "bbr-profile:conservative",
+                "aggressive" => "bbr-profile:aggressive",
+                _ => "bbr-profile:standard",
+            }
+        },
+        brutal_debug: params.brutal_debug,
+        logger: engine.logger(),
         brutal_bps: if params.up_mbps > 0 {
             params.up_mbps as u64 * 1_000_000
         } else {
@@ -756,8 +804,13 @@ async fn hysteria2_conn(
                 .clone()
                 .unwrap_or_else(|| params.server.to_string())
         };
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config(cache, &dial)?)
-            .map_err(|e| msg(format!("quic tls config: {e}")))?;
+        let resolved_ech = transport::tls::resolve_ech_query(dial.tls, dial.server).await?;
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config_resolved(
+            cache,
+            &dial,
+            resolved_ech.as_ref(),
+        )?)
+        .map_err(|e| msg(format!("quic tls config: {e}")))?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
         client_config.transport_config(Arc::new(transport_config(&dial)?));
         let base: Arc<dyn quinn::AsyncUdpSocket> =
@@ -983,6 +1036,8 @@ async fn tuic_conn(
         detour: params.detour,
         hy2_defaults: false,
         early_data: params.zero_rtt_handshake,
+        brutal_debug: false,
+        logger: None,
     };
     let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound).await?;
     tuic_handshake(&conn, params);
@@ -1786,6 +1841,8 @@ async fn hysteria1_conn(
         // (hysteria/protocol.go constants).
         hy2_defaults: true,
         early_data: false,
+        brutal_debug: false,
+        logger: None,
     };
     let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound).await?;
     // Control stream: ClientHello -> ServerHello (10s timeout,
@@ -1981,6 +2038,8 @@ pub async fn naive_quic_dial(
             detour: params.detour,
             hy2_defaults: false,
             early_data: false,
+            brutal_debug: false,
+            logger: None,
         };
         let (endpoint, conn, _accepted) = connect(engine, cache, &dial, &target.inbound).await?;
         let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
@@ -2058,6 +2117,8 @@ pub async fn http3_open(
             detour: params.detour,
             hy2_defaults: false,
             early_data: true,
+            brutal_debug: false,
+            logger: None,
         };
         let (endpoint, conn, _accepted) = connect(engine, cache, &dial, inbound)
             .await

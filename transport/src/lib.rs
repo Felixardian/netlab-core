@@ -5,6 +5,7 @@
 //! SBR xhttp), multiplex sessions (sing-mux), QUIC datagram
 //! helpers, userspace IP stack device.
 
+pub mod bbr_profile;
 #[cfg(feature = "boring-utls")]
 pub mod boring_utls;
 pub mod brutal;

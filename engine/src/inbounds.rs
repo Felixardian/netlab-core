@@ -171,7 +171,11 @@ impl Engine {
                         "hysteria2 inbound: masquerade proxy form unimplemented",
                     ));
                 }
-                let congestion = if bbr_profile.is_empty() { "" } else { "bbr" };
+                let congestion = if bbr_profile.is_empty() {
+                    String::new()
+                } else {
+                    format!("bbr-profile:{bbr_profile}")
+                };
                 let endpoint = match realm {
                     // Realm (sing-quic hysteria2/service.go
                     // startWithRealm): raw socket -> demux ->
@@ -202,7 +206,7 @@ impl Engine {
                             None => demuxed,
                         };
                         let server_config =
-                            quic_server::quic_server_config(tls, &["h3"], quic, congestion)?;
+                            quic_server::quic_server_config(tls, &["h3"], quic, &congestion)?;
                         let endpoint =
                             quic_server::quic_endpoint_with_socket(socket_stack, server_config)?;
                         proto::realm::start_realm_server(
@@ -224,7 +228,7 @@ impl Engine {
                                 quic,
                                 obfs,
                                 None,
-                                congestion,
+                                &congestion,
                                 gecko,
                             ),
                         )

@@ -9,9 +9,12 @@
 //!   defaults (platform data/cache dirs).
 //! - `executable_path` / `extra_args`: external-process fields,
 //!   explicit error (no tor process is spawned).
-//! - `torrc`: only `DataDirectory` is mapped (when
-//!   `data_directory` is empty); every other key is an explicit
-//!   error listing all unsupported keys.
+//! - `torrc`: `DataDirectory` (when `data_directory` is
+//!   empty), vanilla `Bridge` lines and `UseBridges` map to
+//!   Arti bridge config; pluggable-transport bridges
+//!   (obfs4/snowflake/...) are an explicit error (no
+//!   pt-client / external PT binary), and every other key is
+//!   an explicit error listing all unsupported keys.
 //! - `detour`: explicit error (Arti relay connections cannot be
 //!   routed through another outbound; no transport hook).
 //! - `domain_resolver`: explicit error (names resolve inside
@@ -42,9 +45,18 @@ pub struct TorParams {
     pub domain_resolver: bool,
 }
 
-/// Validate field mapping; returns the effective data
-/// directory. Pure, so config errors are testable offline.
-pub fn validate(params: &TorParams) -> Result<String, CoreError> {
+/// Effective Arti configuration from the tor outbound fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TorConfig {
+    pub data_directory: String,
+    /// Vanilla bridge lines (torrc `Bridge` values).
+    pub bridges: Vec<String>,
+    pub use_bridges: Option<bool>,
+}
+
+/// Validate field mapping; returns the effective Arti
+/// config. Pure, so config errors are testable offline.
+pub fn validate(params: &TorParams) -> Result<TorConfig, CoreError> {
     let mut problems: Vec<String> = Vec::new();
     if !params.executable_path.is_empty() {
         problems.push(format!(
@@ -67,15 +79,47 @@ pub fn validate(params: &TorParams) -> Result<String, CoreError> {
         problems.push("domain_resolver is not supported: names resolve inside Tor".to_string());
     }
     let mut data_directory = params.data_directory.clone();
+    let mut bridges: Vec<String> = Vec::new();
+    let mut use_bridges: Option<bool> = None;
     let mut unsupported_torrc: Vec<String> = Vec::new();
     for (key, value) in &params.torrc {
         if key.eq_ignore_ascii_case("DataDirectory") {
             if data_directory.is_empty() {
                 data_directory = value.clone();
             }
+        } else if key.eq_ignore_ascii_case("Bridge") {
+            // torrc Bridge value is the bridge line without
+            // the leading keyword. A leading transport name
+            // (obfs4, snowflake, ...) needs a pluggable
+            // transport client Arti does not embed here.
+            let first = value.split_whitespace().next().unwrap_or_default();
+            let vanilla = first.contains(':') || first.starts_with('[');
+            if !vanilla {
+                problems.push(format!(
+                    "torrc Bridge with pluggable transport {first} is not supported by the Arti backend (vanilla bridges only)"
+                ));
+            } else if value
+                .parse::<arti_client::config::BridgeConfigBuilder>()
+                .is_err()
+            {
+                problems.push(format!("torrc Bridge line is invalid: {value}"));
+            } else {
+                bridges.push(value.clone());
+            }
+        } else if key.eq_ignore_ascii_case("UseBridges") {
+            match value.trim() {
+                "1" | "true" => use_bridges = Some(true),
+                "0" | "false" => use_bridges = Some(false),
+                other => problems.push(format!(
+                    "torrc UseBridges value {other} is not supported (0 or 1)"
+                )),
+            }
         } else {
             unsupported_torrc.push(key.clone());
         }
+    }
+    if use_bridges == Some(true) && bridges.is_empty() {
+        problems.push("torrc UseBridges 1 with no Bridge lines".to_string());
     }
     if !unsupported_torrc.is_empty() {
         problems.push(format!(
@@ -120,7 +164,11 @@ pub fn validate(params: &TorParams) -> Result<String, CoreError> {
         ));
     }
     if problems.is_empty() {
-        Ok(data_directory)
+        Ok(TorConfig {
+            data_directory,
+            bridges,
+            use_bridges,
+        })
     } else {
         Err(msg(format!("tor outbound: {}", problems.join("; "))))
     }
@@ -130,18 +178,30 @@ pub type TorClient = arti_client::TorClient<tor_rtcompat::PreferredRuntime>;
 
 /// Bootstrap an Arti client. Network access happens here; the
 /// first dial pays it.
-pub async fn bootstrap(data_directory: &str) -> Result<Arc<TorClient>, CoreError> {
-    let config = if data_directory.is_empty() {
-        arti_client::TorClientConfig::default()
+pub async fn bootstrap(config: &TorConfig) -> Result<Arc<TorClient>, CoreError> {
+    let mut builder = if config.data_directory.is_empty() {
+        arti_client::TorClientConfig::builder()
     } else {
-        let base = std::path::Path::new(data_directory);
+        let base = std::path::Path::new(&config.data_directory);
         arti_client::config::TorClientConfigBuilder::from_directories(
             base.join("arti-state"),
             base.join("arti-cache"),
         )
-        .build()
-        .map_err(|error| msg(format!("tor outbound: arti config: {error}")))?
     };
+    for bridge in &config.bridges {
+        let parsed: arti_client::config::BridgeConfigBuilder = bridge
+            .parse()
+            .map_err(|error| msg(format!("tor outbound: bridge line: {error}")))?;
+        builder.bridges().bridges().push(parsed);
+    }
+    if let Some(use_bridges) = config.use_bridges {
+        builder
+            .bridges()
+            .enabled(arti_client::config::BoolOrAuto::Explicit(use_bridges));
+    }
+    let config = builder
+        .build()
+        .map_err(|error| msg(format!("tor outbound: arti config: {error}")))?;
     arti_client::TorClient::create_bootstrapped(config)
         .await
         .map_err(|error| msg(format!("tor outbound: arti bootstrap failed: {error}")))
@@ -177,13 +237,29 @@ mod tests {
 
     #[test]
     fn tor_field_mapping_errors_list_all() {
-        assert_eq!(validate(&params()).unwrap(), "");
+        assert_eq!(validate(&params()).unwrap().data_directory, "");
         let mut p = params();
         p.torrc = vec![("DataDirectory".into(), "/tmp/tor-data".into())];
-        assert_eq!(validate(&p).unwrap(), "/tmp/tor-data");
+        assert_eq!(validate(&p).unwrap().data_directory, "/tmp/tor-data");
         // data_directory wins over torrc DataDirectory.
         p.data_directory = "/tmp/other".into();
-        assert_eq!(validate(&p).unwrap(), "/tmp/other");
+        assert_eq!(validate(&p).unwrap().data_directory, "/tmp/other");
+        // Vanilla Bridge + UseBridges map to Arti bridges.
+        let mut p = params();
+        p.torrc = vec![
+            (
+                "Bridge".into(),
+                "192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567".into(),
+            ),
+            ("UseBridges".into(), "1".into()),
+        ];
+        let config = validate(&p).unwrap();
+        assert_eq!(config.bridges.len(), 1);
+        assert_eq!(config.use_bridges, Some(true));
+        // UseBridges without bridges is an explicit error.
+        let mut p = params();
+        p.torrc = vec![("UseBridges".into(), "1".into())];
+        assert!(validate(&p).is_err());
 
         let mut p = params();
         p.executable_path = "/usr/bin/tor".into();

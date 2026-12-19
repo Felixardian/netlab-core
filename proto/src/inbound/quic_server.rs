@@ -8,8 +8,10 @@
 //! packet datagrams / uni streams, heartbeat), protocol/naive
 //! inbound (h2/h3 CONNECT).
 //!
-//! Deviations (explicit): Brutal congestion control is not
-//! ported (BBR when configured, else quinn default); hy2
+//! Deviations (explicit): hy2 server-side brutal is not
+//! applied per-connection after auth (quinn fixes the
+//! congestion controller at endpoint config time; BBR
+//! profile / quinn BBR applies instead); hy2
 //! masquerade string/file forms are served (proxy form errors
 //! explicitly at inbound start); tuic 0-RTT accepted by quinn when
 //! the client offers it.
@@ -63,10 +65,21 @@ fn server_transport(quic: &option::QuicOptions, congestion: &str) -> quinn::Tran
         }
         // xhttp h3 force-brutal (h3.go applyH3CongestionControl
         // on the server connection too): "brutal:<bytes/s>".
+        _ if congestion.starts_with("bbr-profile:") => {
+            if let Some(profile) =
+                transport::bbr_profile::parse_profile(&congestion["bbr-profile:".len()..])
+            {
+                t.congestion_controller_factory(Arc::new(
+                    transport::bbr_profile::BbrProfileConfig { profile },
+                ));
+            }
+        }
         _ if congestion.starts_with("brutal:") => {
             if let Ok(bytes_per_sec) = congestion["brutal:".len()..].parse::<u64>() {
                 t.congestion_controller_factory(Arc::new(transport::brutal::BrutalConfig {
                     bps: bytes_per_sec.saturating_mul(8),
+                    debug: false,
+                    logger: None,
                 }));
             }
         }

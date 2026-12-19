@@ -7,6 +7,7 @@ pub mod protocol;
 pub mod quic;
 pub mod shadowtls;
 pub mod snell;
+pub mod snell_shaped;
 pub mod socks;
 pub mod ssh;
 pub mod udp;

@@ -478,10 +478,11 @@ def build_pair_configs(proto, server_port, client_port, cert, key):
             "route": {"final": "proxy"},
         }
         return server, client, True
-    elif proto in ("snell", "snell-raw"):
+    elif proto in ("snell", "snell-raw", "snell-shaped"):
         # v6 mode is a wire-format choice with no negotiation:
         # both ends must match (official default is shaped).
-        mode = "unshaped" if proto == "snell" else "unsafe-raw"
+        mode = {"snell": "unshaped", "snell-raw": "unsafe-raw",
+                "snell-shaped": "default"}[proto]
         inbound = {"type": "snell", "tag": "in", **listen,
                    "version": 6, "psk": "snell-psk-123456",
                    "mode": mode}
@@ -700,7 +701,7 @@ PROTOCOLS = [
     "vless-ws", "vmess-ws", "trojan-ws",
     "hysteria", "hysteria-xplus",
     "hysteria2", "hysteria2-salamander", "hysteria2-gecko", "tuic", "anytls",
-    "socks", "http", "naive", "snell", "snell-raw",
+    "socks", "http", "naive", "snell", "snell-raw", "snell-shaped",
     "vless-grpc", "vmess-grpc", "trojan-grpc",
     "vless-httpupgrade", "vmess-httpupgrade", "ss-uot",
     "vless-http", "vless-quic", "shadowtls", "vless-reality", "wireguard",

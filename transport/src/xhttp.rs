@@ -166,7 +166,14 @@ pub async fn xhttp_h3_dial(
     if !tls.enabled {
         return Err(msg("xhttp h3: TLS required"));
     }
-    let config = crate::tls::tls_client_config(tls, server, Some(&[&rustls::version::TLS13]))?;
+    // Query-only ECH fetched before config construction
+    // (common/tls/ech.go), same as the QUIC dial path.
+    let resolved_ech = crate::tls::resolve_ech_query(tls, server).await?;
+    let config = crate::tls::tls_client_config(
+        resolved_ech.as_ref().unwrap_or(tls),
+        server,
+        Some(&[&rustls::version::TLS13]),
+    )?;
     let mut client_config = quinn::ClientConfig::new(std::sync::Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(config)
             .map_err(|e| msg(format!("xhttp h3 tls: {e}")))?,
@@ -207,6 +214,8 @@ pub async fn xhttp_h3_dial(
             transport.congestion_controller_factory(std::sync::Arc::new(
                 crate::brutal::BrutalConfig {
                     bps: options.quic_up.saturating_mul(8),
+                    debug: false,
+                    logger: None,
                 },
             ));
         }

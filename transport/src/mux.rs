@@ -21,8 +21,16 @@
 //! UDP-over-mux: stream request flags udp|packet-addr, packets
 //! [socksaddr][len u16][payload] both ways after the status byte
 //! (sing-mux client.go ListenPacket / server_conn.go).
-//! Deviation (explicit): brutal (TCP Brutal congestion control +
-//! speed exchange stream) is not ported and errors at dial time.
+//! Brutal (sing-mux brutal.go): the speed-exchange stream
+//! (_BrutalBwExchange) runs on every new session; the local
+//! setsockopt (TCP_CONGESTION "brutal" + TCP_BRUTAL_PARAMS,
+//! needs the tcp-brutal kernel module) is attempted when the
+//! underlying stream is a bare TCP socket. Client-side
+//! setsockopt failure is non-fatal exactly like official
+//! (debug log only there); server-side failure is returned
+//! in the exchange response like official. Protocol-wrapped
+//! underlyings expose no fd here (official walks Upstream()
+//! to the socket), so their local side stays un-brutaled.
 
 use common::{msg, BoxStream, CoreError, Target};
 use option::MultiplexOptions;
@@ -67,6 +75,134 @@ fn encode_stream_request(target: &Target) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_be_bytes()); // flags: TCP
     out.extend_from_slice(&common::socksaddr(&target.host, target.port));
     out
+}
+
+/// sing-mux brutal.go BrutalExchangeDomain / MbpsToBps.
+pub const BRUTAL_EXCHANGE_DOMAIN: &str = "_BrutalBwExchange";
+const MBPS_TO_BPS: u64 = 125_000;
+
+/// Inbound multiplex brutal speeds (common/mux/router.go).
+#[derive(Debug, Clone, Copy)]
+pub struct BrutalOptions {
+    pub up_mbps: i64,
+    pub down_mbps: i64,
+}
+
+fn brutal_bps(mbps: i64) -> u64 {
+    (mbps.max(0) as u64).saturating_mul(MBPS_TO_BPS)
+}
+
+/// sing-mux client.go brutalExchange: open the exchange
+/// stream, send our receive rate, read the server's, then
+/// best-effort setsockopt at min(send, server receive).
+async fn brutal_exchange(
+    session: &Session,
+    options: &MultiplexOptions,
+    underlying_fd: Option<i32>,
+) -> Result<(), CoreError> {
+    let mut stream = session.open().await?;
+    let mut request = Vec::new();
+    request.extend_from_slice(&0u16.to_be_bytes());
+    request.extend_from_slice(&common::socksaddr(BRUTAL_EXCHANGE_DOMAIN, 0));
+    request.extend_from_slice(&brutal_bps(options.brutal_down_mbps).to_be_bytes());
+    stream.write_all(&request).await?;
+    // Mux stream status byte precedes the brutal response.
+    let mut status = [0u8; 1];
+    stream.read_exact(&mut status).await?;
+    if status[0] != 0 {
+        return Err(msg("stream rejected by server"));
+    }
+    let mut ok = [0u8; 1];
+    stream.read_exact(&mut ok).await?;
+    let server_receive_bps = if ok[0] != 0 {
+        let mut buf = [0u8; 8];
+        stream.read_exact(&mut buf).await?;
+        u64::from_be_bytes(buf)
+    } else {
+        // varbin message (brutal.go ReadBrutalResponse).
+        let mut len = 0u64;
+        let mut shift = 0;
+        loop {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).await?;
+            len |= u64::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 63 {
+                return Err(msg("bad error message length"));
+            }
+        }
+        let mut message = vec![0u8; (len as usize).min(4096)];
+        stream.read_exact(&mut message).await?;
+        return Err(msg(format!(
+            "remote error: {}",
+            String::from_utf8_lossy(&message)
+        )));
+    };
+    let _ = stream.shutdown().await;
+    let send_bps = brutal_bps(options.brutal_up_mbps).min(server_receive_bps);
+    if let Some(fd) = underlying_fd {
+        // Official client logs this at debug and continues.
+        let _ = common::set_tcp_brutal(fd, send_bps);
+    }
+    Ok(())
+}
+
+/// sing-mux server.go brutal exchange stream handling.
+/// Writes the mux status byte, then the brutal response.
+async fn serve_brutal_exchange(
+    mut stream: BoxStream,
+    brutal: Option<BrutalOptions>,
+    session_fd: Option<i32>,
+) {
+    let mut buf = [0u8; 8];
+    if stream.read_exact(&mut buf).await.is_err() {
+        return;
+    }
+    let client_receive_bps = u64::from_be_bytes(buf);
+    let response: Result<u64, String> = match brutal {
+        None => Err("brutal is not enabled by the server".to_string()),
+        Some(options) => {
+            let send_bps = brutal_bps(options.up_mbps).min(client_receive_bps);
+            match session_fd {
+                Some(fd) => common::set_tcp_brutal(fd, send_bps)
+                    .map(|()| brutal_bps(options.down_mbps))
+                    .map_err(|e| format!("enable TCP Brutal: {e}")),
+                None => Err(
+                    "enable TCP Brutal: brutal: nested multiplexing is not supported:                      cannot convert connection to syscall.Conn"
+                        .to_string(),
+                ),
+            }
+        }
+    };
+    let mut out = vec![0u8]; // mux status success
+    match response {
+        Ok(receive_bps) => {
+            out.push(1);
+            out.extend_from_slice(&receive_bps.to_be_bytes());
+        }
+        Err(message) => {
+            out.push(0);
+            // varbin uvarint length + message.
+            let mut len = message.len() as u64;
+            loop {
+                let mut byte = (len & 0x7f) as u8;
+                len >>= 7;
+                if len > 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if len == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(message.as_bytes());
+        }
+    }
+    let _ = stream.write_all(&out).await;
+    let _ = stream.shutdown().await;
 }
 
 // ---- padding conn (sing-mux padding.go, first 16 frames) ----
@@ -685,11 +821,6 @@ impl MuxClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<BoxStream, CoreError>>,
     {
-        if self.options.brutal_enabled {
-            return Err(msg(
-                "multiplex brutal: TCP Brutal congestion control unimplemented",
-            ));
-        }
         let protocol = protocol_id(&self.options.protocol);
         let max_connections = self.options.max_connections;
         let max_streams = self.options.max_streams;
@@ -706,8 +837,11 @@ impl MuxClient {
                     .filter(|s| max_streams == 0 || (s.active() as i64) < max_streams)
                     .min_by_key(|s| s.active())
                     .cloned();
+                // sing-mux selectSession: brutal always reuses
+                // the single existing session.
                 let need_new = match &reusable {
                     None => true,
+                    Some(_) if self.options.brutal_enabled => false,
                     Some(s) => {
                         (min_streams > 0 && (s.active() as i64) >= min_streams)
                             && (max_connections == 0 || (sessions.len() as i64) < max_connections)
@@ -716,6 +850,7 @@ impl MuxClient {
                 if need_new {
                     drop(sessions);
                     let mut underlying = dial_underlying().await?;
+                    let underlying_fd = common::box_stream_raw_fd(&underlying);
                     underlying
                         .write_all(&encode_request(protocol, self.options.padding))
                         .await?;
@@ -730,6 +865,11 @@ impl MuxClient {
                         Session::Frame(FrameSession::new(underlying, protocol))
                     };
                     let session = Arc::new(session);
+                    if self.options.brutal_enabled {
+                        brutal_exchange(&session, &self.options, underlying_fd)
+                            .await
+                            .map_err(|e| msg(format!("brutal exchange: {e}")))?;
+                    }
                     self.sessions.lock().await.push(session.clone());
                     session
                 } else {
@@ -830,8 +970,19 @@ pub type MuxHandler = std::sync::Arc<
 pub async fn serve_mux_session(
     mut stream: BoxStream,
     padding_required: bool,
+    brutal: Option<BrutalOptions>,
     handler: MuxHandler,
 ) -> Result<(), CoreError> {
+    let session_fd = common::box_stream_raw_fd(&stream);
+    // Intercept the brutal exchange stream (sing-mux
+    // server.go): it never reaches the route handler.
+    let handler: MuxHandler = std::sync::Arc::new(move |request, stream| {
+        if !request.udp && request.host == BRUTAL_EXCHANGE_DOMAIN {
+            Box::pin(serve_brutal_exchange(stream, brutal, session_fd))
+        } else {
+            handler(request, stream)
+        }
+    });
     // ReadRequest (protocol.go).
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await?;
@@ -1131,4 +1282,68 @@ async fn serve_h2_session(stream: BoxStream, handler: MuxHandler) -> Result<(), 
         tokio::spawn(dispatch_mux_stream(Box::pin(app), handler));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod brutal_tests {
+    use super::*;
+
+    /// Brutal exchange wire format against our own mux
+    /// server: with brutal disabled server-side the client
+    /// surfaces the official remote error; with it enabled
+    /// but no bare fd (duplex underlay) the server returns
+    /// the nested-multiplexing error like sing-mux. The
+    /// setsockopt success path needs the tcp-brutal kernel
+    /// module and is not exercised here.
+    #[tokio::test]
+    async fn brutal_exchange_error_responses() {
+        for (server_brutal, want) in [
+            (None, "brutal is not enabled by the server"),
+            (
+                Some(BrutalOptions {
+                    up_mbps: 10,
+                    down_mbps: 10,
+                }),
+                "nested multiplexing is not supported",
+            ),
+        ] {
+            let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+            let handler: MuxHandler = std::sync::Arc::new(|_request, _stream| {
+                Box::pin(async {}) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+            });
+            tokio::spawn(serve_mux_session(
+                Box::pin(server_side),
+                false,
+                server_brutal,
+                handler,
+            ));
+            let mut options = MultiplexOptions {
+                enabled: true,
+                protocol: "smux".into(),
+                brutal_enabled: true,
+                brutal_up_mbps: 10,
+                brutal_down_mbps: 10,
+                ..Default::default()
+            };
+            options.padding = false;
+            let client = MuxClient::new(options);
+            let target = Target {
+                host: "127.0.0.1".into(),
+                port: 443,
+                network: "tcp".into(),
+                inbound: String::new(),
+                meta: Default::default(),
+            };
+            let mut client_side = Some(Box::pin(client_side) as BoxStream);
+            let result = client
+                .dial(&target, || {
+                    let stream = client_side.take().unwrap();
+                    async move { Ok(stream) }
+                })
+                .await;
+            let error = result.err().expect("brutal exchange must fail").to_string();
+            assert!(error.contains(want), "{error} missing {want}");
+            assert!(error.contains("brutal exchange"), "{error}");
+        }
+    }
 }

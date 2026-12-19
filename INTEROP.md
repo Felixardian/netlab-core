@@ -71,7 +71,9 @@ nginx:stable, plus locally built openvpn/openconnect images.
   read. Rust snell inbound (v5/v6 unshaped/unsafe-raw)
   implemented same day; snell + snell-raw pass both
   directions locally (4/4). Rust v6 mode=default (shaped
-  profile) still explicit error.
+  profile) implemented 2026-12-20 (client + inbound,
+  profile/salt-block/padding/mixing wire format); matrix
+  case snell-shaped covers both directions vs official.
 
 ## Per-file official test inventory vs coverage
 

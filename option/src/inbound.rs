@@ -514,9 +514,10 @@ fn parse_network_list(obj: &Map<String, Value>, what: &str) -> Result<Vec<String
 
 /// Inbound multiplex (option/multiplex.go
 /// InboundMultiplexOptions; common/mux/router.go). Brutal
-/// speeds validated with official wording; brutal itself is
-/// explicit-error (TCP Brutal congestion control not ported,
-/// same as the mux client).
+/// speeds validated with official wording; the exchange
+/// stream and setsockopt live in transport::mux. Like
+/// sing-mux NewService, brutal construction errors off
+/// Linux.
 fn parse_inbound_multiplex(
     obj: &Map<String, Value>,
     what: &str,
@@ -550,9 +551,8 @@ fn parse_inbound_multiplex(
                 if out.brutal_down_mbps < 1 {
                     return Err(invalid("brutal: invalid download speed"));
                 }
-                return Err(invalid(
-                    "multiplex brutal: TCP Brutal congestion control unimplemented",
-                ));
+                #[cfg(not(target_os = "linux"))]
+                return Err(invalid("TCP Brutal is only supported on Linux"));
             }
         }
     }
@@ -701,6 +701,7 @@ pub enum InboundKind {
         quic: QuicOptions,
         masquerade: Option<Masquerade>,
         bbr_profile: String,
+        brutal_debug: bool,
         realm: Option<Box<Hy2Realm>>,
     },
     Tuic {
@@ -1453,9 +1454,9 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             ]);
             allowed.extend_from_slice(QUIC_KEYS);
             check_keys(obj, &allowed, "hysteria2 inbound")?;
-            // brutal_debug only enables debug logging in
-            // sing-quic; accepted as a no-op (deviation: no
-            // brutal debug logs are emitted).
+            // brutal_debug enables the brutal sender debug
+            // log (client side; server brutal is not applied
+            // per-connection, see quic_server deviation).
             let realm = parse_hy2_realm(obj, "hysteria2 inbound")?;
             if let Some(realm) = &realm {
                 realm.validate("hysteria2 inbound")?;
@@ -1508,21 +1509,12 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             }
             let masquerade = parse_masquerade(obj)?;
             let bbr_profile = get_str(obj, "bbr_profile").unwrap_or_default();
-            // conservative/aggressive need a parameterized BBR
-            // sender (sing-quic congestion_meta2); quinn only
-            // exposes initial_window, so approximating would be
-            // fake support. Explicit error, matching outbound.
+            // transport::bbr_profile sender parameterized by
+            // the congestion_meta2 profile values.
             match bbr_profile.as_str() {
-                "" | "standard" => {}
-                "conservative" | "aggressive" => {
-                    return Err(invalid(format!(
-                        "hysteria2 inbound: bbr_profile {bbr_profile} unimplemented"
-                    )));
-                }
+                "" | "standard" | "conservative" | "aggressive" => {}
                 _ => {
-                    return Err(invalid(format!(
-                        "hysteria2 inbound: unknown bbr_profile: {bbr_profile}"
-                    )));
+                    return Err(invalid(format!("unsupported BBR profile: {bbr_profile}")));
                 }
             }
             InboundKind::Hysteria2 {
@@ -1539,6 +1531,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                 quic: parse_quic(obj, "hysteria2 inbound")?,
                 masquerade,
                 bbr_profile,
+                brutal_debug: get_bool(obj, "brutal_debug"),
                 realm: realm.map(Box::new),
             }
         }
@@ -1762,11 +1755,10 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                     bad.push("mode (version 6 only)".into());
                 }
             } else {
-                if !matches!(mode.as_str(), "unshaped" | "unsafe-raw") {
-                    bad.push(format!(
-                        "mode {} (shaped profile unimplemented; use unshaped or unsafe-raw)",
-                        if mode.is_empty() { "default" } else { &mode }
-                    ));
+                // snellv6 ParseMode: ""/default (shaped),
+                // unshaped, unsafe-raw.
+                if !matches!(mode.as_str(), "" | "default" | "unshaped" | "unsafe-raw") {
+                    bad.push(format!("mode {mode} (unknown v6 mode)"));
                 }
                 if !obfs_mode.is_empty() && obfs_mode != "none" {
                     bad.push("obfs_mode (version 5 only)".into());

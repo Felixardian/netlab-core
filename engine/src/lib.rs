@@ -2050,6 +2050,8 @@ impl Engine {
                 obfs_min_packet_size,
                 obfs_max_packet_size,
                 realm,
+                bbr_profile,
+                brutal_debug,
                 ..
             }) => {
                 let ports = expand_server_ports(&server_ports)?;
@@ -2091,6 +2093,8 @@ impl Engine {
                             },
                         )),
                         realm: realm.as_ref(),
+                        bbr_profile: &bbr_profile,
+                        brutal_debug,
                     },
                     target,
                 )
@@ -2410,7 +2414,7 @@ impl Engine {
                     detour: detour.clone(),
                     domain_resolver: domain_resolver.is_some(),
                 };
-                let data_directory = tor::validate(&params)?;
+                let tor_config = tor::validate(&params)?;
                 let cell = {
                     let mut clients = self.tor_clients.lock().await;
                     clients
@@ -2419,7 +2423,7 @@ impl Engine {
                         .clone()
                 };
                 let client = cell
-                    .get_or_try_init(|| tor::bootstrap(&data_directory))
+                    .get_or_try_init(|| tor::bootstrap(&tor_config))
                     .await?
                     .clone();
                 tor::dial(&client, target).await
@@ -3272,18 +3276,27 @@ impl Engine {
         })
     }
 
-    pub(crate) async fn listen_packet_leaf(
-        self: &Arc<Self>,
-        tag: &str,
-        dst: &UdpAddr,
-        inbound: &str,
+    // Boxed future: the ECH query handler installed in
+    // listen_packet_leaf_scoped calls back into the DNS
+    // router, whose detour path re-enters listen_packet_leaf;
+    // an opaque async-fn type makes Send inference cyclic
+    // (same as dial_leaf).
+    pub(crate) fn listen_packet_leaf<'a>(
+        self: &'a Arc<Self>,
+        tag: &'a str,
+        dst: &'a UdpAddr,
+        inbound: &'a str,
         depth: usize,
-    ) -> Result<PacketConn, CoreError> {
-        with_exchange_dial_guard(
-            &format!("listen_packet {tag}"),
-            Box::pin(self.listen_packet_leaf_scoped(tag, dst, inbound, depth)),
-        )
-        .await?
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PacketConn, CoreError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            with_exchange_dial_guard(
+                &format!("listen_packet {tag}"),
+                Box::pin(self.listen_packet_leaf_scoped(tag, dst, inbound, depth)),
+            )
+            .await?
+        })
     }
 
     async fn listen_packet_leaf_scoped(
@@ -3293,23 +3306,26 @@ impl Engine {
         inbound: &str,
         depth: usize,
     ) -> Result<PacketConn, CoreError> {
+        // Query-only ECH handler, same as dial_leaf_scoped:
+        // QUIC outbounds fetch the config list on this path.
+        // Boxed future type spelled out: the handler calls
+        // back into the DNS router (Send inference, E0283).
+        let ech_query = self.ech_config_query_handler(tag);
+        let dialer = self.dialer_for(tag);
+        let inner: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<PacketConn, CoreError>> + Send + '_>,
+        > = Box::pin(common::with_dialer_options(
+            dialer,
+            Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
+        ));
         if GROUP_CHAIN.try_with(|_| ()).is_ok() {
-            let dialer = self.dialer_for(tag);
-            return common::with_dialer_options(
-                dialer,
-                Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
-            )
-            .await;
+            return transport::tls::with_ech_config_query(ech_query, inner).await;
         }
         let chain = Arc::new(Mutex::new((Vec::new(), false)));
-        let dialer = self.dialer_for(tag);
         let conn = GROUP_CHAIN
             .scope(
                 chain.clone(),
-                common::with_dialer_options(
-                    dialer,
-                    Box::pin(self.listen_packet_leaf_inner(tag, dst, inbound, depth)),
-                ),
+                transport::tls::with_ech_config_query(ech_query, inner),
             )
             .await?;
         let groups = chain.lock().unwrap().0.clone();
@@ -3681,6 +3697,8 @@ impl Engine {
                 obfs_min_packet_size,
                 obfs_max_packet_size,
                 realm,
+                bbr_profile,
+                brutal_debug,
                 ..
             }) => {
                 let ports = expand_server_ports(&server_ports)?;
@@ -3722,6 +3740,8 @@ impl Engine {
                             },
                         )),
                         realm: realm.as_ref(),
+                        bbr_profile: &bbr_profile,
+                        brutal_debug,
                     },
                     inbound,
                 )
@@ -4922,7 +4942,7 @@ impl DialContext for Engine {
     fn options(&self) -> &Options {
         &self.options
     }
-    fn mux_inbound_padding(&self, tag: &str) -> Option<bool> {
+    fn mux_inbound_options(&self, tag: &str) -> Option<(bool, Option<(i64, i64)>)> {
         self.options
             .inbounds
             .iter()
@@ -4935,11 +4955,18 @@ impl DialContext for Engine {
                     | option::InboundKind::Trojan { multiplex, .. } => multiplex,
                     _ => return None,
                 };
-                mux.enabled.then_some(mux.padding)
+                mux.enabled.then_some((
+                    mux.padding,
+                    mux.brutal_enabled
+                        .then_some((mux.brutal_up_mbps, mux.brutal_down_mbps)),
+                ))
             })
     }
     fn log(&self, level: common::LogLevel, message: String) {
         Engine::log(self, level, message);
+    }
+    fn logger(&self) -> Option<std::sync::Arc<common::Logger>> {
+        Some(self.logger.clone())
     }
     fn resolve_domain<'a>(
         &'a self,

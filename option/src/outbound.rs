@@ -158,6 +158,10 @@ pub enum OutboundKind {
         server_ports: Vec<String>,
         hop_interval: Option<String>,
         hop_interval_max: Option<String>,
+        /// sing-quic congestion_meta2 profile name
+        /// (standard/conservative/aggressive), empty = unset.
+        bbr_profile: String,
+        brutal_debug: bool,
     },
     /// option/tuic.go TUICOutboundOptions.
     Tuic {
@@ -803,7 +807,6 @@ fn parse_outbound_kind(
             // required, unknown obfs type rejected. Gecko/realm/port
             // brutal-debug is unimplemented here; detour
             // rides the detour outbound's UDP relay.
-            let mut extra = Vec::new();
             let realm = parse_hy2_realm(obj, "hysteria2 outbound")?;
             if let Some(realm) = &realm {
                 realm.validate("hysteria2 outbound")?;
@@ -818,14 +821,17 @@ fn parse_outbound_kind(
                     ));
                 }
             }
-            // brutal_debug: debug logging only, no-op.
-            match get_str(obj, "bbr_profile").as_deref() {
-                None | Some("" | "standard") => {}
-                Some("conservative" | "aggressive") => extra.push("bbr_profile"),
-                Some(other) => {
-                    return Err(invalid(format!("unknown bbr_profile: {other}")));
+            // bbr_profile: transport::bbr_profile sender
+            // parameterized by the congestion_meta2 profile
+            // values; brutal_debug enables its 2s debug log.
+            let bbr_profile = get_str(obj, "bbr_profile").unwrap_or_default();
+            match bbr_profile.as_str() {
+                "" | "standard" | "conservative" | "aggressive" => {}
+                other => {
+                    return Err(invalid(format!("unsupported BBR profile: {other}")));
                 }
             }
+            let brutal_debug = get_bool(obj, "brutal_debug");
             let mut obfs_password = None;
             let (mut obfs_type, mut obfs_min_packet_size, mut obfs_max_packet_size) =
                 (String::new(), 0i64, 0i64);
@@ -882,7 +888,6 @@ fn parse_outbound_kind(
                     }
                 }
             }
-            collect_unimpl(obj, "hysteria2 outbound", &extra)?;
             let up_mbps = obj.get("up_mbps").and_then(Value::as_i64).unwrap_or(0);
             let down_mbps = obj.get("down_mbps").and_then(Value::as_i64).unwrap_or(0);
             if up_mbps < 0 || down_mbps < 0 {
@@ -933,6 +938,8 @@ fn parse_outbound_kind(
                 server_ports: get_str_list(obj, "server_ports"),
                 hop_interval,
                 hop_interval_max,
+                bbr_profile,
+                brutal_debug,
             }
         }
         "tuic" => {

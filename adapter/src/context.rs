@@ -20,10 +20,11 @@ pub type HandleTcpResult = Result<Option<(common::BoxStream, Vec<u8>)>, CoreErro
 
 pub trait DialContext: Send + Sync {
     fn options(&self) -> &Options;
-    /// Inbound multiplex padding requirement for `tag`
-    /// (common/mux/router.go): Some(padding) when the inbound
-    /// has multiplex enabled, None otherwise.
-    fn mux_inbound_padding(&self, tag: &str) -> Option<bool> {
+    /// Inbound multiplex options for `tag`
+    /// (common/mux/router.go): Some((padding, brutal
+    /// (up_mbps, down_mbps))) when the inbound has multiplex
+    /// enabled, None otherwise.
+    fn mux_inbound_options(&self, tag: &str) -> Option<(bool, Option<(i64, i64)>)> {
         let _ = tag;
         None
     }
@@ -31,6 +32,11 @@ pub trait DialContext: Send + Sync {
     /// DNS / packet failures must not be silently swallowed.
     fn log(&self, level: LogLevel, message: String) {
         let _ = (level, message);
+    }
+    /// Shared logger for long-lived data-plane components
+    /// (brutal_debug sender stats).
+    fn logger(&self) -> Option<std::sync::Arc<common::Logger>> {
+        None
     }
     fn resolve_domain<'a>(
         &'a self,

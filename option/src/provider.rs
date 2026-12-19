@@ -2441,6 +2441,8 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     server_ports: Vec::new(),
                     hop_interval: None,
                     hop_interval_max: None,
+                    bbr_profile: String::new(),
+                    brutal_debug: false,
                 },
                 network: Vec::new(),
                 dialer: Default::default(),

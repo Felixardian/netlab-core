@@ -9,8 +9,9 @@
 //! `address.go`/`crypto.go`/`obfs.go`, `legacy/` (v1 chacha20-
 //! poly1305, v2/v3 aes-128-gcm chunk stream), `snellv4/`
 //! (record layer with initial padding + padding/payload byte
-//! swap, reuse pool), `snellv6/` (unshaped + unsafe-raw record
-//! layers), `quic_proxy.go` (v5 / v6 quic_proxy_mode UDP init
+//! swap, reuse pool), `snellv6/` (default shaped profile in
+//! snell_shaped.rs + unshaped + unsafe-raw record layers),
+//! `quic_proxy.go` (v5 / v6 quic_proxy_mode UDP init
 //! frame), SBR `transport/simple-obfs` http/tls obfs.
 //!
 //! Key derivation (sing-snell crypto.go DeriveKey):
@@ -25,9 +26,10 @@
 //!   `snellv4` Client both accept ObfsModeTLS); SBR
 //!   `protocol/snell` validation rejects tls obfs for v4/v5
 //!   ("use ShadowTLS instead"). Wire format is identical.
-//! - v6 mode=default (shaped profile: sing-snell snellv6/
-//!   profile.go + shaped.go) is not ported and errors at dial
-//!   time; unshaped and unsafe-raw are implemented.
+//! - v6 mode=default (shaped profile) is implemented in
+//!   snell_shaped.rs; psk multi-user authentication combined
+//!   with shaped errors explicitly (per-user profiles make
+//!   trial decryption offset-dependent).
 //! - reuse keeps one idle session per outbound (official pool
 //!   may hold more); a session is only reused after a clean
 //!   zero-chunk EOF in both directions.
@@ -93,6 +95,38 @@ impl AeadKind {
                 .expect("chacha seal"),
         }
     }
+    fn seal_aad(&self, nonce: &[u8; 12], plain: &[u8], aad: &[u8]) -> Vec<u8> {
+        match self {
+            AeadKind::Aes128Gcm(c) => c
+                .encrypt(
+                    aes_gcm::Nonce::from_slice(nonce),
+                    aes_gcm::aead::Payload { msg: plain, aad },
+                )
+                .expect("aes-gcm seal"),
+            AeadKind::ChaCha(c) => c
+                .encrypt(
+                    chacha20poly1305::Nonce::from_slice(nonce),
+                    chacha20poly1305::aead::Payload { msg: plain, aad },
+                )
+                .expect("chacha seal"),
+        }
+    }
+    fn open_aad(&self, nonce: &[u8; 12], cipher: &[u8], aad: &[u8]) -> Result<Vec<u8>, CoreError> {
+        match self {
+            AeadKind::Aes128Gcm(c) => c
+                .decrypt(
+                    aes_gcm::Nonce::from_slice(nonce),
+                    aes_gcm::aead::Payload { msg: cipher, aad },
+                )
+                .map_err(|_| msg("snell: open record failed")),
+            AeadKind::ChaCha(c) => c
+                .decrypt(
+                    chacha20poly1305::Nonce::from_slice(nonce),
+                    chacha20poly1305::aead::Payload { msg: cipher, aad },
+                )
+                .map_err(|_| msg("snell: open record failed")),
+        }
+    }
     fn open(&self, nonce: &[u8; 12], cipher: &[u8]) -> Result<Vec<u8>, CoreError> {
         match self {
             AeadKind::Aes128Gcm(c) => c
@@ -119,6 +153,7 @@ enum RecordKind {
     LegacyV1,
     Legacy,
     V4,
+    V6Shaped,
     V6Unshaped,
     V6Raw,
 }
@@ -126,7 +161,7 @@ enum RecordKind {
 impl RecordKind {
     fn max_payload(&self) -> usize {
         match self {
-            RecordKind::V6Unshaped | RecordKind::V6Raw => 0xffff,
+            RecordKind::V6Shaped | RecordKind::V6Unshaped | RecordKind::V6Raw => 0xffff,
             _ => MAX_PAYLOAD_V4,
         }
     }
@@ -138,12 +173,11 @@ fn record_kind(params: &SnellParams) -> Result<RecordKind, CoreError> {
         2 | 3 => RecordKind::Legacy,
         4 | 5 => RecordKind::V4,
         6 => match params.mode.as_str() {
+            "" | "default" => RecordKind::V6Shaped,
             "unshaped" => RecordKind::V6Unshaped,
             "unsafe-raw" => RecordKind::V6Raw,
-            _ => {
-                return Err(msg(
-                    "snell outbound: version 6 mode default (shaped profile) unimplemented; use mode unshaped or unsafe-raw",
-                ))
+            other => {
+                return Err(msg(format!("snell: unknown v6 mode: {other}")));
             }
         },
         other => return Err(msg(format!("snell: unsupported version: {other}"))),
@@ -159,6 +193,11 @@ struct RecordWriter {
     initial_padding_len: usize,
     payload_limit: usize,
     last_write_unix: i64,
+    /// v6 shaped profile state (snellv6/shaped.go).
+    profile: Option<Arc<super::snell_shaped::ShapedProfile>>,
+    seq: u32,
+    chunk_size: i64,
+    shaped_salt: Option<[u8; 16]>,
 }
 
 impl RecordWriter {
@@ -173,6 +212,11 @@ impl RecordWriter {
             initial_padding_len: 0x100 + (random_bytes(1)[0] as usize),
             payload_limit: 0,
             last_write_unix: 0,
+            profile: (kind == RecordKind::V6Shaped)
+                .then(|| Arc::new(super::snell_shaped::ShapedProfile::new(psk))),
+            seq: 0,
+            chunk_size: 0,
+            shaped_salt: None,
         }
     }
 
@@ -181,7 +225,13 @@ impl RecordWriter {
             return;
         }
         let salt = random_bytes(SALT_LEN);
-        out.extend_from_slice(&salt);
+        if self.kind == RecordKind::V6Shaped {
+            // shaped.go: the salt rides shuffled/masked in the
+            // first record's salt block, not in clear.
+            self.shaped_salt = Some(salt.as_slice().try_into().unwrap());
+        } else {
+            out.extend_from_slice(&salt);
+        }
         self.salt_sent = true;
         self.aead = Some(match self.kind {
             RecordKind::LegacyV1 => AeadKind::ChaCha(Box::new(
@@ -251,9 +301,121 @@ impl RecordWriter {
         out.extend_from_slice(&cipher);
     }
 
+    /// snellv6/shaped.go payloadLimitFor: idle reset is
+    /// second-granular; the first record is capped tighter.
+    fn shaped_payload_limit(&mut self) -> usize {
+        let profile = self.profile.clone().expect("shaped profile");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if self.last_write_unix == 0 || now - self.last_write_unix > profile.idle_reset_sec {
+            self.chunk_size = profile.chunk_initial;
+        }
+        if self.chunk_size == 0 {
+            self.chunk_size = profile.chunk_initial;
+        }
+        let mut limit = profile.chunk_payload_limit(self.seq, self.chunk_size);
+        if self.seq == 0 {
+            limit = limit.min(profile.first_record_cap());
+        }
+        self.chunk_size = profile.next_chunk_size(self.chunk_size);
+        self.last_write_unix = now;
+        limit.clamp(1, 0xffff) as usize
+    }
+
+    /// snellv6/shaped.go makeSliceRecord: [salt block] prefix
+    /// header-cipher(AAD=prefix) padding payload-cipher
+    /// (AAD=padding), then padding/payload mixing.
+    fn shaped_record(&mut self, payload: &[u8]) -> Vec<u8> {
+        let profile = self.profile.clone().expect("shaped profile");
+        let mut init_sink = Vec::new();
+        self.init(&mut init_sink);
+        debug_assert!(init_sink.is_empty());
+        let aead = self.aead.clone().expect("writer initialized");
+        let prefix_len = profile.record_prefix_len(self.seq);
+        let (salt_block_len, salt_prefix_len) = if self.shaped_salt.is_some() {
+            (profile.salt_block_len, profile.salt_block_len - SALT_LEN)
+        } else {
+            (0, 0)
+        };
+        let padding_len = profile.padding_len(
+            self.seq,
+            payload.len() as i64,
+            prefix_len as i64,
+            salt_prefix_len as i64,
+            salt_block_len as i64,
+        );
+        let mut out =
+            Vec::with_capacity(salt_block_len + prefix_len + 23 + padding_len + payload.len() + 16);
+        if let Some(salt) = self.shaped_salt.take() {
+            let start = out.len();
+            out.resize(start + salt_block_len, 0);
+            profile.fill_padding(0xffffffff, &mut out[start..]);
+            profile.write_salt_block(&salt, &mut out[start..]);
+            self.salt_sent = true;
+        }
+        let prefix_start = out.len();
+        out.resize(prefix_start + prefix_len, 0);
+        profile.fill_padding(self.seq, &mut out[prefix_start..]);
+        let prefix = out[prefix_start..].to_vec();
+        let mut header = [0u8; 7];
+        header[0] = HEADER_VERSION;
+        header[3..5].copy_from_slice(&(padding_len as u16).to_be_bytes());
+        header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(&aead.seal_aad(&self.nonce, &header, &prefix));
+        increase_nonce(&mut self.nonce);
+        let padding_start = out.len();
+        out.resize(padding_start + padding_len, 0);
+        profile.fill_padding(self.seq, &mut out[padding_start..]);
+        if !payload.is_empty() {
+            let padding = out[padding_start..].to_vec();
+            let cipher_start = out.len();
+            out.extend_from_slice(&aead.seal_aad(&self.nonce, payload, &padding));
+            increase_nonce(&mut self.nonce);
+            let (padding_part, cipher_part) = out[padding_start..].split_at_mut(padding_len);
+            debug_assert_eq!(cipher_start, padding_start + padding_len);
+            profile.mix_padding_payload(self.seq, padding_part, cipher_part);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        out
+    }
+
+    fn encode_shaped(&mut self, payload: &[u8]) -> Vec<u8> {
+        if payload.is_empty() {
+            // shaped.go WriteZeroChunk advances chunk state.
+            self.shaped_payload_limit();
+            return self.shaped_record(&[]);
+        }
+        let mut out = Vec::new();
+        let mut rest = payload;
+        while !rest.is_empty() {
+            let limit = self.shaped_payload_limit();
+            let take = rest.len().min(limit);
+            out.extend_from_slice(&self.shaped_record(&rest[..take]));
+            rest = &rest[take..];
+        }
+        out
+    }
+
+    /// One record per packet (snellv6 shaped.go
+    /// WritePacketBuffer: chunk state advances, the datagram
+    /// is never split). Other kinds keep encode().
+    fn encode_packet(&mut self, payload: &[u8]) -> Vec<u8> {
+        if self.kind == RecordKind::V6Shaped {
+            self.shaped_payload_limit();
+            self.shaped_record(payload)
+        } else {
+            self.encode(payload)
+        }
+    }
+
     /// Encode one write (may split into records). Empty payload
     /// writes the zero chunk (EOF marker).
     fn encode(&mut self, payload: &[u8]) -> Vec<u8> {
+        if self.kind == RecordKind::V6Shaped {
+            return self.encode_shaped(payload);
+        }
         let mut out = Vec::new();
         match self.kind {
             RecordKind::LegacyV1 | RecordKind::Legacy => {
@@ -296,6 +458,7 @@ impl RecordWriter {
                 }
                 out
             }
+            RecordKind::V6Shaped => unreachable!("shaped handled above"),
             RecordKind::V6Unshaped => {
                 self.init(&mut out);
                 if payload.is_empty() {
@@ -333,6 +496,8 @@ struct RecordReader {
     aead: Option<AeadKind>,
     nonce: [u8; 12],
     cache: Vec<u8>,
+    profile: Option<Arc<super::snell_shaped::ShapedProfile>>,
+    seq: u32,
 }
 
 impl RecordReader {
@@ -343,6 +508,9 @@ impl RecordReader {
             aead: None,
             nonce: [0; 12],
             cache: Vec::new(),
+            profile: (kind == RecordKind::V6Shaped)
+                .then(|| Arc::new(super::snell_shaped::ShapedProfile::new(psk))),
+            seq: 0,
         }
     }
 
@@ -350,17 +518,26 @@ impl RecordReader {
         if self.aead.is_some() || self.kind == RecordKind::V6Raw {
             return Ok(());
         }
-        let mut salt = [0u8; SALT_LEN];
-        read.read_exact(&mut salt).await?;
+        let salt: Vec<u8> = if self.kind == RecordKind::V6Shaped {
+            let profile = self.profile.clone().expect("shaped profile");
+            let mut block = vec![0u8; profile.salt_block_len];
+            read.read_exact(&mut block).await?;
+            profile.extract_salt(&block).to_vec()
+        } else {
+            let mut salt = [0u8; SALT_LEN];
+            read.read_exact(&mut salt).await?;
+            salt.to_vec()
+        };
+        let salt = salt.as_slice();
         self.aead = Some(match self.kind {
             RecordKind::LegacyV1 => AeadKind::ChaCha(Box::new(
                 chacha20poly1305::ChaCha20Poly1305::new_from_slice(&derive_key(
-                    &self.psk, &salt, 32,
+                    &self.psk, salt, 32,
                 ))
                 .unwrap(),
             )),
             _ => AeadKind::Aes128Gcm(Box::new(
-                aes_gcm::Aes128Gcm::new_from_slice(&derive_key(&self.psk, &salt, 16)).unwrap(),
+                aes_gcm::Aes128Gcm::new_from_slice(&derive_key(&self.psk, salt, 16)).unwrap(),
             )),
         });
         Ok(())
@@ -408,6 +585,46 @@ impl RecordReader {
                 let mut body = vec![0u8; payload_len];
                 read.read_exact(&mut body).await?;
                 Ok(Some(body))
+            }
+            RecordKind::V6Shaped => {
+                // snellv6/shaped.go shapedReader.read.
+                let profile = self.profile.clone().expect("shaped profile");
+                let aead = self.aead.clone().unwrap();
+                let prefix_len = profile.record_prefix_len(self.seq);
+                let mut head = vec![0u8; prefix_len + 7 + 16];
+                read.read_exact(&mut head).await?;
+                let (prefix, header_cipher) = head.split_at(prefix_len);
+                let header = aead
+                    .open_aad(&self.nonce, header_cipher, prefix)
+                    .map_err(|_| msg("snell: open shaped header failed"))?;
+                increase_nonce(&mut self.nonce);
+                if header[0] != HEADER_VERSION {
+                    return Err(msg(format!("snell: bad header version {}", header[0])));
+                }
+                // The shaped reader ignores the reserved bytes.
+                let padding_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+                let payload_len = u16::from_be_bytes([header[5], header[6]]) as usize;
+                let seq = self.seq;
+                self.seq = self.seq.wrapping_add(1);
+                if payload_len == 0 {
+                    if padding_len > 0 {
+                        let mut discard = vec![0u8; padding_len];
+                        read.read_exact(&mut discard).await?;
+                    }
+                    return Ok(None);
+                }
+                let mut padding = vec![0u8; padding_len];
+                if padding_len > 0 {
+                    read.read_exact(&mut padding).await?;
+                }
+                let mut body = vec![0u8; payload_len + 16];
+                read.read_exact(&mut body).await?;
+                profile.mix_padding_payload(seq, &mut padding, &mut body);
+                let plain = aead
+                    .open_aad(&self.nonce, &body, &padding)
+                    .map_err(|_| msg("snell: open shaped payload failed"))?;
+                increase_nonce(&mut self.nonce);
+                Ok(Some(plain))
             }
             RecordKind::V4 | RecordKind::V6Unshaped => {
                 let aead = self.aead.clone().unwrap();
@@ -1057,7 +1274,7 @@ impl adapter::PacketConnection for SnellPacket {
                 return Err(msg("snell: payload length exceeds maximum"));
             }
             let mut session = self.session.lock().await;
-            let encoded = session.writer.encode(&packet);
+            let encoded = session.writer.encode_packet(&packet);
             session.write.write_all(&encoded).await?;
             Ok(())
         })
@@ -1761,8 +1978,7 @@ fn udp_response_record(src: &UdpAddr, payload: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Snell inbound connection (v5 record layer with none/http/
-/// tls obfs, v6 unshaped / unsafe-raw; shaped errors at
-/// option parse).
+/// tls obfs, v6 shaped / unshaped / unsafe-raw).
 /// Supports session reuse: after a clean zero-chunk EOF both
 /// ways the next request is read on the same record layer.
 #[allow(clippy::too_many_arguments)]
@@ -1806,6 +2022,14 @@ pub async fn handle_snell_server(
         if kind == RecordKind::V6Raw {
             return Err(msg(
                 "snell: psk multi-user authentication with unsafe-raw mode unimplemented",
+            ));
+        }
+        if kind == RecordKind::V6Shaped {
+            // Per-user shaped profiles place the salt block and
+            // first header at user-dependent offsets, so trial
+            // decryption cannot peek a fixed window.
+            return Err(msg(
+                "snell: psk multi-user authentication with shaped (default) mode unimplemented; use unshaped or userkey authentication",
             ));
         }
         let mut stream = stream;
@@ -1954,7 +2178,7 @@ pub async fn handle_snell_server(
                             continue;
                         };
                         let mut guard = reply_writer.lock().await;
-                        let encoded = guard.0.encode(&record);
+                        let encoded = guard.0.encode_packet(&record);
                         if guard.1.write_all(&encoded).await.is_err() {
                             break;
                         }

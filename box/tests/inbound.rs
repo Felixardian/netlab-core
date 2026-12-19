@@ -1131,3 +1131,131 @@ async fn snell_v5_http_obfs_server_chain() {
         assert!(option::parse(json).is_err(), "must reject: {json}");
     }
 }
+
+/// Snell v6 default (shaped) mode: own shaped client ->
+/// own shaped inbound -> echo, large payload across many
+/// shaped records and a second dial on the reuse session.
+/// Official interop is the
+/// snell-shaped matrix case (scripts/interop/run_matrix.py).
+#[tokio::test]
+async fn snell_v6_shaped_server_chain() {
+    let echo = echo_server().await;
+    let psk = "snell-psk-123456";
+    // No mode field: official default is shaped on both ends.
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"snell","tag":"snell-in","listen":"127.0.0.1",
+              "listen_port":0,"version":6,"psk":"{psk}"}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    ))
+    .await;
+    let port = addrs["snell-in"].port();
+    let (_client_engine, proxy) = client(format!(
+        r#"{{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "version":6,"psk":"{psk}","reuse":true}}"#
+    ))
+    .await;
+    let payload: Vec<u8> = (0..200_000usize).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        socks5_echo(proxy, echo, &payload).await,
+        payload,
+        "snell v6 shaped large echo"
+    );
+    assert_eq!(
+        socks5_echo(proxy, echo, b"snell-shaped-reuse").await,
+        b"snell-shaped-reuse",
+        "snell v6 shaped reuse echo"
+    );
+    // Unknown v6 mode stays an explicit parse error.
+    assert!(option::parse(
+        r#"{"inbounds":[{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":0,
+             "version":6,"psk":"snell-psk-123456","mode":"bogus"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#
+    )
+    .is_err());
+}
+
+/// Shaped UDP-over-TCP packet records (real UDP egress).
+#[tokio::test]
+#[ignore]
+async fn snell_v6_shaped_udp_chain() {
+    require_udp();
+    let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_echo_addr = udp_echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 65536];
+        loop {
+            let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await else {
+                return;
+            };
+            let _ = udp_echo.send_to(&buf[..n], peer).await;
+        }
+    });
+    let psk = "snell-psk-123456";
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"snell","tag":"snell-in","listen":"127.0.0.1",
+              "listen_port":0,"version":6,"psk":"{psk}"}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    ))
+    .await;
+    let port = addrs["snell-in"].port();
+    let (client_engine, _proxy) = client(format!(
+        r#"{{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":{port},
+            "version":6,"psk":"{psk}","reuse":true}}"#
+    ))
+    .await;
+    let dst = singbox::udp::UdpAddr::new("127.0.0.1".to_string(), udp_echo_addr.port());
+    let target = singbox::Target {
+        host: dst.host.clone(),
+        port: dst.port,
+        network: "udp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    let conn = client_engine.listen_packet(&target).await.unwrap();
+    conn.send_to(b"snell-shaped-udp", &dst).await.unwrap();
+    let (src, data) = tokio::time::timeout(std::time::Duration::from_secs(30), conn.recv_from())
+        .await
+        .expect("snell shaped udp timeout")
+        .unwrap();
+    assert_eq!(src.port, udp_echo_addr.port());
+    assert_eq!(data, b"snell-shaped-udp");
+}
+
+/// hy2 bbr_profile conservative (inbound) / aggressive
+/// (outbound) drive the profile BBR sender end to end;
+/// unknown profile is an explicit parse error.
+#[tokio::test]
+#[ignore]
+async fn hysteria2_bbr_profile_chains() {
+    require_udp();
+    let echo = echo_server().await;
+    let (_server, addrs) = start(&format!(
+        r#"{{"inbounds":[{{"type":"hysteria2","tag":"hy2-in","listen":"127.0.0.1","listen_port":0,
+              "bbr_profile":"conservative","brutal_debug":true,
+              "users":[{{"name":"alice","password":"secret"}}],"tls":{}}}] ,
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#,
+        tls_inbound_json()
+    ))
+    .await;
+    let port = addrs["hy2-in"].port();
+    for profile in ["conservative", "standard", "aggressive"] {
+        let (_client, proxy) = client(format!(
+            r#"{{"type":"hysteria2","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                "password":"secret","bbr_profile":"{profile}",
+                "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}}"#
+        ))
+        .await;
+        let payload: Vec<u8> = (0..100_000usize).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            socks5_echo(proxy, echo, &payload).await,
+            payload,
+            "{profile}"
+        );
+    }
+    assert!(option::parse(
+        r#"{"outbounds":[{"type":"hysteria2","tag":"h","server":"127.0.0.1","server_port":443,
+             "password":"x","bbr_profile":"bogus",
+             "tls":{"enabled":true,"insecure":true}}]}"#
+    )
+    .is_err());
+}

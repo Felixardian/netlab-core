@@ -261,7 +261,7 @@ fn ech_query_name(tls: &TlsOptions, server: &str) -> Option<String> {
 /// ECHConfigList via DNS HTTPS and return TLS options carrying
 /// it as inline config. `None` when no query is needed
 /// (ECH disabled or config/config_path configured, as official).
-async fn resolve_ech_query(
+pub async fn resolve_ech_query(
     tls: &TlsOptions,
     server: &str,
 ) -> Result<Option<TlsOptions>, CoreError> {
@@ -288,9 +288,10 @@ async fn resolve_ech_query(
 /// ECH config list bytes (common/tls/ech.go
 /// parseECHClientConfig): inline config/config_path PEM
 /// "ECH CONFIGS" (base64 also accepted). Query-only mode is
-/// resolved asynchronously in `tls_wrap` via
-/// `resolve_ech_query`; reaching here query-only means a
-/// synchronous config path (QUIC), which errors explicitly.
+/// resolved asynchronously before config construction
+/// (`resolve_ech_query` in tls_wrap / QUIC dial / xhttp h3);
+/// reaching here query-only means a synchronous config path
+/// that did not pre-resolve, which errors explicitly.
 fn ech_config_list(tls: &TlsOptions) -> Result<Option<Vec<u8>>, CoreError> {
     ech_legacy_check(tls)?;
     let Some(ech) = tls.ech.as_ref().filter(|e| e.enabled) else {

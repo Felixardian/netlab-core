@@ -30,4 +30,7 @@ pub use platform::{
     ConnectionOwner, DefaultInterface, DialerOptions, HostInterface, RouteDialerOverride,
     SocketProtector,
 };
-pub use stream::{current_vision_splice, with_vision_splice, BoxStream, Io, VisionSplice};
+pub use stream::{
+    box_stream_raw_fd, current_vision_splice, set_tcp_brutal, with_vision_splice, BoxStream, Io,
+    VisionSplice,
+};

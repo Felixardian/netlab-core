@@ -3,9 +3,98 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 
-pub trait Io: AsyncRead + AsyncWrite {}
-impl<T: AsyncRead + AsyncWrite> Io for T {}
+pub trait Io: AsyncRead + AsyncWrite {
+    /// Downcast hook (official sing common.Cast/Top upstream
+    /// walk, reduced to the bare-socket case): multiplex
+    /// brutal needs the underlying TCP fd for setsockopt.
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+impl<T: AsyncRead + AsyncWrite + 'static> Io for T {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 pub type BoxStream = std::pin::Pin<Box<dyn Io + Send + Unpin>>;
+
+/// Raw fd when the boxed stream is a bare tokio TcpStream
+/// (direct dial / accepted socket not yet protocol-wrapped).
+/// Protocol-wrapped streams return None, matching official
+/// sing-mux SetBrutalOptions failing its syscall.Conn cast
+/// for nested multiplexing.
+pub fn box_stream_raw_fd(stream: &BoxStream) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        stream
+            .as_ref()
+            .get_ref()
+            .as_any()
+            .downcast_ref::<tokio::net::TcpStream>()
+            .map(|tcp| tcp.as_raw_fd())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
+/// sing-mux brutal_linux.go SetBrutalOptions: select the
+/// "brutal" congestion control (tcp-brutal kernel module)
+/// and set rate + cwnd gain 20 via TCP_BRUTAL_PARAMS.
+pub fn set_tcp_brutal(fd: i32, send_bps: u64) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct TcpBrutalParams {
+            rate: u64,
+            cwnd_gain: u32,
+            _pad: u32,
+        }
+        let name = b"brutal\0";
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_CONGESTION,
+                name.as_ptr().cast(),
+                name.len() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "setsockopt IPPROTO_TCP TCP_CONGESTION brutal: {}; please make sure you have installed the tcp-brutal kernel module",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let params = TcpBrutalParams {
+            rate: send_bps,
+            cwnd_gain: 20,
+            _pad: 0,
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                23301, // TCP_BRUTAL_PARAMS
+                (&params as *const TcpBrutalParams).cast(),
+                std::mem::size_of::<TcpBrutalParams>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "setsockopt IPPROTO_TCP TCP_BRUTAL_PARAMS: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, send_bps);
+        Err("TCP Brutal is only supported on Linux".to_string())
+    }
+}
 
 /// XTLS Vision splice coordination between the TLS record
 /// layer and the Vision padding layer (official sing-box
