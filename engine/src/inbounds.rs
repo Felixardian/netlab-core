@@ -755,8 +755,17 @@ impl Engine {
                             }
                         });
                         let dst = common::UdpAddr::new(original.ip().to_string(), original.port());
+                        engine.log(
+                            common::LogLevel::Info,
+                            format!(
+                                "auto_redirect[{tag}] udp {source} -> {}:{} ({} bytes)",
+                                dst.host,
+                                dst.port,
+                                payload.len()
+                            ),
+                        );
                         let ctx: Arc<dyn DialContext> = engine.clone();
-                        let _ = server::forward_udp(
+                        let result = server::forward_udp(
                             &ctx,
                             &tag,
                             source,
@@ -766,6 +775,10 @@ impl Engine {
                             adapter::ReplySink::Channel(reply_tx),
                         )
                         .await;
+                        engine.log(
+                            common::LogLevel::Info,
+                            format!("auto_redirect[{tag}] udp forward result: {result:?}"),
+                        );
                     });
                 }
             });
