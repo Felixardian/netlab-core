@@ -13,8 +13,16 @@
 //!
 //! Deviations: unsolicited inbound TCP is only accepted when a
 //! forwarder is configured (server endpoints); ICMP echo is
-//! answered by smoltcp only for stack addresses; UDP mapping /
-//! filtering are endpoint-independent only (validated in option).
+//! answered by smoltcp only for stack addresses.
+//!
+//! Device options (option/{wireguard,masque,openvpn,
+//! openconnect,ikev2}.go): `tcp_congestion_control` reno/cubic
+//! select the smoltcp controller on inner TCP sockets ("" =
+//! stack default, cubic; bbr errors at endpoint start),
+//! `udp_mapping`/`udp_filtering` implement the sing-tun NAT
+//! behaviors (endpoint-independent / address-dependent /
+//! address-and-port-dependent) for client packet connections
+//! and are forwarded to the engine NAT for server flows.
 
 use adapter::{channel_pair, DialContext, NatBehavior, PacketConn, ReplySink};
 use common::{msg, BoxStream, CoreError, Target, UdpAddr};
@@ -22,7 +30,7 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,6 +39,68 @@ use tokio::sync::{mpsc, oneshot};
 use transport::stack::QueueDevice;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Inner-stack device options shared by all endpoints.
+#[derive(Debug, Clone, Default)]
+pub struct StackOptions {
+    pub tcp_congestion_control: String,
+    pub udp_mapping: String,
+    pub udp_filtering: String,
+}
+
+impl StackOptions {
+    pub fn from_common(common: &option::VpnCommon) -> Self {
+        Self {
+            tcp_congestion_control: common.tcp_congestion_control.clone(),
+            udp_mapping: common.udp_mapping.clone(),
+            udp_filtering: common.udp_filtering.clone(),
+        }
+    }
+    pub fn mapping(&self) -> NatBehavior {
+        nat_behavior(&self.udp_mapping)
+    }
+    pub fn filtering(&self) -> NatBehavior {
+        nat_behavior(&self.udp_filtering)
+    }
+}
+
+/// ListenOptions fields endpoint servers do not honor:
+/// inbound detour injection and PROXY protocol parsing are not
+/// implemented for endpoint listeners, so setting them errors
+/// explicitly instead of being silently ignored.
+pub fn listen_problems(listen: &option::ListenOptions) -> Vec<String> {
+    let mut problems = Vec::new();
+    if listen.detour.is_some() {
+        problems.push("detour (inbound detour unimplemented for endpoints)".into());
+    }
+    if listen.proxy_protocol {
+        problems.push("proxy_protocol".into());
+    }
+    if listen.proxy_protocol_accept_no_header {
+        problems.push("proxy_protocol_accept_no_header".into());
+    }
+    problems
+}
+
+pub fn nat_behavior(value: &str) -> NatBehavior {
+    match value {
+        "address_dependent" => NatBehavior::AddressDependent,
+        "address_and_port_dependent" => NatBehavior::AddressAndPortDependent,
+        _ => NatBehavior::EndpointIndependent,
+    }
+}
+
+/// Apply tcp_congestion_control to an inner TCP socket
+/// (option/tcp_congestion.go). "" keeps the smoltcp default
+/// (cubic with the socket-tcp-cubic feature); bbr is rejected
+/// at endpoint start before any socket is created.
+pub fn apply_congestion(socket: &mut tcp::Socket, algorithm: &str) {
+    match algorithm {
+        "reno" => socket.set_congestion_control(tcp::CongestionControl::Reno),
+        "cubic" => socket.set_congestion_control(tcp::CongestionControl::Cubic),
+        _ => {}
+    }
+}
 
 type UdpNatMap = HashMap<(IpAddr, u16), mpsc::Sender<(UdpAddr, Vec<u8>)>>;
 
@@ -135,6 +205,8 @@ pub struct Forwarder {
     pub inbound: String,
     pub udp_timeout: Duration,
     pub udp_nat_max: u32,
+    pub udp_mapping: NatBehavior,
+    pub udp_filtering: NatBehavior,
 }
 
 /// Start the inner stack. `packet_out` receives inner IP packets to
@@ -148,6 +220,7 @@ pub fn start_stack(
     udp_timeout: Duration,
     forwarder: Option<Forwarder>,
     packet_out: mpsc::Sender<Vec<u8>>,
+    stack_options: StackOptions,
 ) -> (Arc<StackHandle>, mpsc::Sender<Vec<u8>>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(1024);
     let (inner_tx, inner_rx) = mpsc::channel::<Vec<u8>>(1024);
@@ -170,6 +243,7 @@ pub fn start_stack(
             packet_out,
             cmd_rx,
             inner_rx,
+            stack_options,
         ));
     });
     (handle, inner_tx)
@@ -193,6 +267,22 @@ struct TcpFlow {
 struct UdpReg {
     tx: mpsc::Sender<(UdpAddr, Vec<u8>)>,
     last_seen: Instant,
+    /// Destinations sent to, for address(-and-port)-dependent
+    /// filtering (sing-tun udp_nat.go allowPeer).
+    sent: HashSet<(IpAddr, u16)>,
+    /// Mapping ports by destination key for address(-and-port)-
+    /// dependent mapping; endpoint-independent uses the base port.
+    mappings: HashMap<(IpAddr, u16), u16>,
+}
+
+impl UdpReg {
+    fn allows(&self, filtering: NatBehavior, src: IpAddr, src_port: u16) -> bool {
+        match filtering {
+            NatBehavior::EndpointIndependent => true,
+            NatBehavior::AddressDependent => self.sent.iter().any(|(ip, _)| *ip == src),
+            NatBehavior::AddressAndPortDependent => self.sent.contains(&(src, src_port)),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -205,6 +295,7 @@ async fn run_stack(
     packet_out: mpsc::Sender<Vec<u8>>,
     mut cmd_rx: mpsc::Receiver<Cmd>,
     mut inner_rx: mpsc::Receiver<Vec<u8>>,
+    stack_options: StackOptions,
 ) {
     let local_ips: Vec<IpAddr> = addresses.iter().map(|(ip, _)| *ip).collect();
     let mut device = QueueDevice {
@@ -236,6 +327,8 @@ async fn run_stack(
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows: HashMap<SocketHandle, TcpFlow> = HashMap::new();
     let mut udp_regs: HashMap<u16, UdpReg> = HashMap::new();
+    // Actual mapping port -> base registration port.
+    let mut udp_port_owner: HashMap<u16, u16> = HashMap::new();
     // Server UDP NAT reply channels keyed by client (ip, port):
     // replies are re-encapsulated as inner packets.
     let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<((IpAddr, u16), UdpAddr, Vec<u8>)>(1024);
@@ -349,7 +442,18 @@ async fn run_stack(
                 sockets.remove(handle);
             }
         }
-        udp_regs.retain(|_, reg| !reg.tx.is_closed() && reg.last_seen.elapsed() < udp_timeout);
+        let expired: Vec<u16> = udp_regs
+            .iter()
+            .filter(|(_, reg)| reg.tx.is_closed() || reg.last_seen.elapsed() >= udp_timeout)
+            .map(|(port, _)| *port)
+            .collect();
+        for port in expired {
+            if let Some(reg) = udp_regs.remove(&port) {
+                for actual in reg.mappings.values() {
+                    udp_port_owner.remove(actual);
+                }
+            }
+        }
         udp_nat.retain(|_, tx| !tx.is_closed());
 
         iface.poll(now, &mut device, &mut sockets);
@@ -379,6 +483,7 @@ async fn run_stack(
                             tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
                             tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
                         );
+                        apply_congestion(&mut socket, &stack_options.tcp_congestion_control);
                         let local = IpListenEndpoint {
                             addr: Some(IpAddress::from(src_ip)),
                             port: alloc_port(),
@@ -404,17 +509,56 @@ async fn run_stack(
                     Cmd::RegisterUdp { reply } => {
                         let local_port = alloc_port();
                         let (tx, rx) = mpsc::channel(1024);
-                        udp_regs.insert(local_port, UdpReg { tx, last_seen: Instant::now() });
+                        udp_regs.insert(
+                            local_port,
+                            UdpReg {
+                                tx,
+                                last_seen: Instant::now(),
+                                sent: HashSet::new(),
+                                mappings: HashMap::new(),
+                            },
+                        );
                         let _ = reply.send(UdpRegistration { local_port, rx });
                     }
                     Cmd::SendUdp { local_port, dst, payload } => {
-                        if let Some(reg) = udp_regs.get_mut(&local_port) {
-                            reg.last_seen = Instant::now();
-                        }
                         if let Ok(dst_ip) = dst.host.parse::<IpAddr>() {
+                            // NAT mapping (sing-tun udp_nat.go):
+                            // endpoint-independent reuses the base
+                            // port; address-dependent allocates per
+                            // destination address, address-and-port
+                            // per destination address+port.
+                            let mapping = stack_options.mapping();
+                            let mut actual_port = local_port;
+                            let taken: HashSet<u16> = udp_regs
+                                .keys()
+                                .copied()
+                                .chain(udp_port_owner.keys().copied())
+                                .collect();
+                            if let Some(reg) = udp_regs.get_mut(&local_port) {
+                                reg.last_seen = Instant::now();
+                                reg.sent.insert((dst_ip, dst.port));
+                                if mapping != NatBehavior::EndpointIndependent {
+                                    let key = match mapping {
+                                        NatBehavior::AddressDependent => (dst_ip, 0),
+                                        _ => (dst_ip, dst.port),
+                                    };
+                                    actual_port = match reg.mappings.get(&key) {
+                                        Some(port) => *port,
+                                        None => {
+                                            let mut port = alloc_port();
+                                            while taken.contains(&port) {
+                                                port = alloc_port();
+                                            }
+                                            reg.mappings.insert(key, port);
+                                            udp_port_owner.insert(port, local_port);
+                                            port
+                                        }
+                                    };
+                                }
+                            }
                             if let Some(src_ip) = src_for(dst_ip) {
                                 let packet = common::build_udp_packet(
-                                    src_ip, local_port, dst_ip, dst.port, &payload,
+                                    src_ip, actual_port, dst_ip, dst.port, &payload,
                                 );
                                 if !packet.is_empty() && packet.len() <= mtu {
                                     let _ = packet_out.try_send(packet);
@@ -428,7 +572,8 @@ async fn run_stack(
                 let Some(packet) = packet else { break };
                 handle_inner(
                     &tag, &mut device, &mut sockets, &mut flows, &flow_tx,
-                    &mut udp_regs, &mut udp_nat, &udp_reply_tx, &forwarder, packet,
+                    &mut udp_regs, &udp_port_owner, &mut udp_nat, &udp_reply_tx, &forwarder,
+                    &stack_options, packet,
                 );
             }
             reply = udp_reply_rx.recv() => {
@@ -477,9 +622,11 @@ fn handle_inner(
     flows: &mut HashMap<SocketHandle, TcpFlow>,
     flow_tx: &mpsc::Sender<FlowMsg>,
     udp_regs: &mut HashMap<u16, UdpReg>,
+    udp_port_owner: &HashMap<u16, u16>,
     udp_nat: &mut UdpNatMap,
     udp_reply_tx: &mpsc::Sender<((IpAddr, u16), UdpAddr, Vec<u8>)>,
     forwarder: &Option<Forwarder>,
+    stack_options: &StackOptions,
     packet: Vec<u8>,
 ) {
     let Some(parsed) = transport::stack::parse_ip(&packet) else {
@@ -489,12 +636,21 @@ fn handle_inner(
     if parsed.protocol == 17 && payload.len() >= 8 {
         let src_port = u16::from_be_bytes([payload[0], payload[1]]);
         let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
-        if let Some(reg) = udp_regs.get_mut(&dst_port) {
-            reg.last_seen = Instant::now();
-            let _ = reg.tx.try_send((
-                UdpAddr::new(parsed.src.to_string(), src_port),
-                payload[8..].to_vec(),
-            ));
+        let base_port = if udp_regs.contains_key(&dst_port) {
+            Some(dst_port)
+        } else {
+            udp_port_owner.get(&dst_port).copied()
+        };
+        if let Some(reg) = base_port.and_then(|port| udp_regs.get_mut(&port)) {
+            // Filtering: unsolicited peers are dropped, not
+            // forwarded (sing-tun udp_nat.go allowPeer).
+            if reg.allows(stack_options.filtering(), parsed.src, src_port) {
+                reg.last_seen = Instant::now();
+                let _ = reg.tx.try_send((
+                    UdpAddr::new(parsed.src.to_string(), src_port),
+                    payload[8..].to_vec(),
+                ));
+            }
             return;
         }
         if let Some(forwarder) = forwarder {
@@ -516,20 +672,15 @@ fn handle_inner(
             let inbound = forwarder.inbound.clone();
             let timeout = forwarder.udp_timeout;
             let nat_max = forwarder.udp_nat_max;
+            let mapping = forwarder.udp_mapping;
+            let filtering = forwarder.udp_filtering;
             let dst = UdpAddr::new(parsed.dst.to_string(), dst_port);
             let payload = payload[8..].to_vec();
             let sink = ReplySink::Channel(reply_tx.clone());
             tokio::spawn(async move {
                 let _ = engine
                     .udp_forward(
-                        &inbound,
-                        client,
-                        &dst,
-                        &payload,
-                        timeout,
-                        NatBehavior::EndpointIndependent,
-                        NatBehavior::EndpointIndependent,
-                        nat_max,
+                        &inbound, client, &dst, &payload, timeout, mapping, filtering, nat_max,
                         sink,
                     )
                     .await;
@@ -556,6 +707,7 @@ fn handle_inner(
                         tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
                         tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
                     );
+                    apply_congestion(&mut socket, &stack_options.tcp_congestion_control);
                     let listen = IpListenEndpoint {
                         addr: Some(IpAddress::from(parsed.dst)),
                         port: dst_port,

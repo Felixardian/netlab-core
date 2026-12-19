@@ -28,9 +28,16 @@
 //! unroutable packets (transport/masque/icmp.go) not implemented
 //! (packets dropped); address assignment is first-fit from the
 //! server `address` prefixes; route advertisement is exchanged
-//! but not enforced as a filter.
+//! but not enforced as a filter. Flattened QUIC/HTTP2 tuning
+//! (option/http.go) and `h3_congestion_control`
+//! (new_reno/cubic/bbr/none) map onto quinn/h2; version fallback
+//! tries lower HTTP versions unless disabled; detour works for
+//! all versions (QUIC over a detour packet connection); server
+//! versions default [1,2,3] with TLS required only for HTTP/3
+//! (plain HTTP/1.1 otherwise); users[].address reserves client
+//! addresses; warp peer_public_key pins the peer SPKI.
 
-use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle};
+use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle, StackOptions};
 use adapter::DialContext;
 use common::{msg, CoreError};
 use option::{MasqueClientOptions, MasqueServerOptions};
@@ -467,12 +474,107 @@ fn expand_path(path: &str) -> String {
     template.replace("{target}", "*").replace("{ipproto}", "*")
 }
 
-fn transport_config() -> quinn::TransportConfig {
+/// h3_congestion_control=none: unbounded window, loss ignored
+/// (option/h3_congestion.go).
+#[derive(Debug)]
+struct NoCongestionConfig;
+#[derive(Debug, Clone)]
+struct NoCongestion;
+impl quinn::congestion::Controller for NoCongestion {
+    fn on_congestion_event(
+        &mut self,
+        _now: std::time::Instant,
+        _sent: std::time::Instant,
+        _is_persistent_congestion: bool,
+        _lost_bytes: u64,
+    ) {
+    }
+    fn on_mtu_update(&mut self, _new_mtu: u16) {}
+    fn window(&self) -> u64 {
+        u64::MAX / 4
+    }
+    fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(self.clone())
+    }
+    fn initial_window(&self) -> u64 {
+        self.window()
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+impl quinn::congestion::ControllerFactory for NoCongestionConfig {
+    fn build(
+        self: Arc<Self>,
+        _now: std::time::Instant,
+        _current_mtu: u16,
+    ) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(NoCongestion)
+    }
+}
+
+/// QUIC transport from flattened QUICOptions (option/http.go)
+/// plus h3_congestion_control (option/h3_congestion.go).
+fn transport_config(
+    quic: &option::QuicOptions,
+    h3_congestion_control: &str,
+) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);
-    transport.max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap()));
-    transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    let idle = quic
+        .idle_timeout
+        .as_deref()
+        .and_then(option::parse_duration)
+        .unwrap_or(Duration::from_secs(60));
+    transport.max_idle_timeout(Some(idle.try_into().unwrap()));
+    let keep_alive = quic
+        .keep_alive_period
+        .as_deref()
+        .and_then(option::parse_duration)
+        .unwrap_or(Duration::from_secs(15));
+    transport.keep_alive_interval(Some(keep_alive));
+    if let Some(window) = quic.stream_receive_window {
+        if let Ok(window) = quinn::VarInt::from_u64(window) {
+            transport.stream_receive_window(window);
+        }
+    }
+    if let Some(window) = quic.connection_receive_window {
+        if let Ok(window) = quinn::VarInt::from_u64(window) {
+            transport.receive_window(window);
+        }
+    }
+    if quic.max_concurrent_streams > 0 {
+        if let Ok(streams) = quinn::VarInt::from_u64(quic.max_concurrent_streams as u64) {
+            transport.max_concurrent_bidi_streams(streams);
+            transport.max_concurrent_uni_streams(streams);
+        }
+    }
+    if quic.initial_packet_size > 0 {
+        transport.initial_mtu(quic.initial_packet_size.min(u16::MAX as i64) as u16);
+    }
+    if quic.disable_path_mtu_discovery {
+        transport.mtu_discovery_config(None);
+    }
+    match h3_congestion_control {
+        "new_reno" => {
+            transport.congestion_controller_factory(Arc::new(
+                quinn::congestion::NewRenoConfig::default(),
+            ));
+        }
+        "cubic" => {
+            transport
+                .congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
+        }
+        "bbr" => {
+            transport
+                .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        }
+        "none" => {
+            transport.congestion_controller_factory(Arc::new(NoCongestionConfig));
+        }
+        _ => {}
+    }
     transport
 }
 
@@ -611,16 +713,55 @@ pub async fn start_client(
     tag: String,
     options: MasqueClientOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
-    let mut problems = options.common.start_problems("masque-client");
-    if options.common.detour.is_some() {
-        problems.push("detour (QUIC detour unimplemented)".into());
-    }
+    let problems = options.common.start_problems("masque-client");
     if !problems.is_empty() {
         return Err(msg(format!(
             "masque-client endpoint {tag}: unimplemented fields: {}",
             problems.join(", ")
         )));
     }
+    // Version fallback (option/masque.go
+    // disable_version_fallback): try the resolved version, then
+    // lower HTTP versions; warp on version 2 never falls back.
+    let resolved = if options.version == 0 {
+        3
+    } else {
+        options.version
+    };
+    let warp_enabled = options.warp.as_ref().is_some_and(|w| w.enabled);
+    let disable_fallback = options.disable_version_fallback || (warp_enabled && resolved == 2);
+    let versions: Vec<i64> = if disable_fallback {
+        vec![resolved]
+    } else {
+        (1..=resolved).rev().collect()
+    };
+    let mut last_err = msg(format!("masque-client endpoint {tag}: no version"));
+    for version in versions {
+        let mut attempt = options.clone();
+        attempt.version = version;
+        match start_client_attempt(engine.clone(), tag.clone(), attempt).await {
+            Ok(handle) => return Ok(handle),
+            Err(e) => {
+                if version > 1 && !disable_fallback {
+                    engine.log(
+                        common::LogLevel::Warn,
+                        format!(
+                            "masque-client endpoint {tag}: HTTP/{version} failed ({e}), falling back"
+                        ),
+                    );
+                }
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn start_client_attempt(
+    engine: Arc<dyn DialContext>,
+    tag: String,
+    options: MasqueClientOptions,
+) -> Result<Arc<StackHandle>, CoreError> {
     let mut options = options;
     let warp_enabled = options.warp.as_ref().is_some_and(|w| w.enabled);
     if warp_enabled {
@@ -646,6 +787,7 @@ pub async fn start_client(
         }
         let warp = options.warp.clone().unwrap();
         let mut tls = options.tls.clone().unwrap_or_default();
+        tls.enabled = true;
         if tls.client_certificate.is_empty() && tls.client_key.is_empty() {
             // Self-signed client certificate from the warp EC key
             // (ui_warp.go enrollment shape).
@@ -664,6 +806,26 @@ pub async fn start_client(
         }
         if tls.server_name.is_none() {
             tls.server_name = Some("consumer-masque.cloudflareclient.com".into());
+        }
+        if !warp.peer_public_key.trim().is_empty() {
+            // SPKI pin: SHA256 of the DER SubjectPublicKeyInfo
+            // (PEM PUBLIC KEY or base64 DER).
+            let der = if warp.peer_public_key.contains("BEGIN") {
+                let body: String = warp
+                    .peer_public_key
+                    .lines()
+                    .filter(|line| !line.contains("-----"))
+                    .collect();
+                base64_decode(body.trim())
+            } else {
+                base64_decode(warp.peer_public_key.trim())
+            }
+            .ok_or_else(|| msg("masque-client warp peer_public_key: invalid base64"))?;
+            use sha2::Digest;
+            let pin = base64_encode(&sha2::Sha256::digest(&der));
+            if !tls.certificate_public_key_sha256.contains(&pin) {
+                tls.certificate_public_key_sha256.push(pin);
+            }
         }
         options.tls = Some(tls);
     }
@@ -700,19 +862,30 @@ pub async fn start_client(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
             .map_err(|e| msg(format!("masque-client tls: {e}")))?,
     ));
-    client_config.transport_config(Arc::new(transport_config()));
+    client_config.transport_config(Arc::new(transport_config(
+        &options.quic,
+        &options.h3_congestion_control,
+    )));
     let bind: SocketAddr = if addr.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
     let runtime = quinn::default_runtime().ok_or_else(|| msg("masque-client: no runtime"))?;
+    let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(detour) = &options.common.detour {
+        let leaf = engine.resolve_group_network(detour, 0, "udp")?;
+        let dst = common::UdpAddr::new(options.server.clone(), options.server_port);
+        let conn = Box::pin(engine.listen_packet_leaf(&leaf, &dst, &tag, 0)).await?;
+        Arc::new(transport::quic::PacketConnSocket::new(conn, bind))
+    } else {
+        Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
+            common::bind_udp(bind).await?,
+        )))
+    };
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
-        Arc::new(transport::quic::UdpSocketWrapper(Arc::new(
-            common::bind_udp(bind).await?,
-        ))),
+        socket,
         runtime,
     )
     .map_err(|e| msg(format!("masque-client: {e}")))?;
@@ -856,6 +1029,7 @@ pub async fn start_client(
         options.common.udp_timeout_duration(),
         None,
         packet_out_tx,
+        StackOptions::from_common(&options.common),
     );
     tokio::spawn(async move {
         while let Some(packet) = inner_buffer_rx.recv().await {
@@ -879,27 +1053,34 @@ pub async fn start_server(
     tag: String,
     options: MasqueServerOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
-    let problems = options.common.start_problems("masque-server");
+    let mut problems = options.common.start_problems("masque-server");
+    problems.extend(crate::stack::listen_problems(&options.listen));
     if !problems.is_empty() {
         return Err(msg(format!(
             "masque-server endpoint {tag}: unimplemented fields: {}",
             problems.join(", ")
         )));
     }
-    let tls = options
-        .tls
-        .clone()
-        .ok_or_else(|| msg(format!("masque-server endpoint {tag}: missing tls")))?;
-    if tls.ech_enabled {
-        return Err(msg(
-            "tls ech: server ECH in masque-server endpoint unimplemented (TCP inbounds supported)",
-        ));
-    }
+    // Versions default [1,2,3]; TLS is required only for
+    // HTTP/3, HTTP/1.1 may run plain (option/masque.go).
     let versions = if options.versions.is_empty() {
-        vec![3]
+        vec![1, 2, 3]
     } else {
         options.versions.clone()
     };
+    let tls = options.tls.clone().filter(|tls| tls.enabled);
+    if versions.contains(&3) && tls.is_none() {
+        return Err(msg(format!(
+            "masque-server endpoint {tag}: TLS is required for HTTP/3"
+        )));
+    }
+    if let Some(tls) = &tls {
+        if tls.ech_enabled {
+            return Err(msg(
+                "tls ech: server ECH in masque-server endpoint unimplemented (TCP inbounds supported)",
+            ));
+        }
+    }
     let (bind_host, bind_port) = options.listen.udp_bind();
     let bind: SocketAddr = format!("{bind_host}:{bind_port}").parse().map_err(|_| {
         msg(format!(
@@ -907,12 +1088,16 @@ pub async fn start_server(
         ))
     })?;
     let quic_endpoint = if versions.contains(&3) {
-        let tls_config = transport::tls::tls_server_config(&tls, &["h3"])?;
+        let tls = tls.as_ref().expect("checked above");
+        let tls_config = transport::tls::tls_server_config(tls, &["h3"])?;
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
                 .map_err(|e| msg(format!("masque-server tls: {e}")))?,
         ));
-        server_config.transport_config(Arc::new(transport_config()));
+        server_config.transport_config(Arc::new(transport_config(
+            &options.quic,
+            &options.h3_congestion_control,
+        )));
         Some(
             quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
@@ -961,6 +1146,8 @@ pub async fn start_server(
         inbound: tag.clone(),
         udp_timeout: options.common.udp_timeout_duration(),
         udp_nat_max: options.common.udp_nat_max,
+        udp_mapping: crate::stack::nat_behavior(&options.common.udp_mapping),
+        udp_filtering: crate::stack::nat_behavior(&options.common.udp_filtering),
     };
     let (handle, inner_tx) = start_stack(
         tag.clone(),
@@ -969,6 +1156,7 @@ pub async fn start_server(
         options.common.udp_timeout_duration(),
         Some(forwarder),
         packet_out_tx,
+        StackOptions::from_common(&options.common),
     );
     // Client session registry for return traffic.
     let sessions: SessionRegistry = Arc::new(Mutex::new(Vec::new()));
@@ -996,7 +1184,10 @@ pub async fn start_server(
         if versions.contains(&1) {
             alpn.push("http/1.1");
         }
-        let tcp_tls_config = transport::tls::tls_server_config(&tls, &alpn)?;
+        let tcp_tls_config = match &tls {
+            Some(tls) => Some(transport::tls::tls_server_config(tls, &alpn)?),
+            None => None,
+        };
         let tag_tcp = tag.clone();
         let options_tcp = options.clone();
         let addresses_tcp = addresses.clone();
@@ -1117,23 +1308,13 @@ async fn serve_connection(
             "masque-server {tag}: not a CONNECT-IP request"
         )));
     }
-    if !options.users.is_empty() {
-        let auth = header("authorization");
-        let ok = auth
-            .strip_prefix("Basic ")
-            .and_then(base64_decode)
-            .and_then(|decoded| String::from_utf8(decoded).ok())
-            .is_some_and(|credentials| {
-                options
-                    .users
-                    .iter()
-                    .any(|user| credentials == format!("{}:{}", user.username, user.password))
-            });
-        if !ok {
+    let username = match check_basic_auth(options, &header("authorization")) {
+        Some(username) => username,
+        None => {
             reject("401").await;
             return Err(msg(format!("masque-server {tag}: unauthorized")));
         }
-    }
+    };
     session
         .send
         .lock()
@@ -1147,20 +1328,7 @@ async fn serve_connection(
         ))
         .await
         .map_err(|e| msg(format!("masque-server write response: {e}")))?;
-    // Assign client addresses: next free host in each prefix.
-    let mut client_addresses: Vec<(u64, IpAddr, u8)> = Vec::new();
-    {
-        let mut assigned = assigned.lock().await;
-        for (index, (gateway, bits)) in addresses.iter().enumerate() {
-            let mut candidate = next_ip(*gateway);
-            while assigned.contains(&candidate) || addresses.iter().any(|(ip, _)| *ip == candidate)
-            {
-                candidate = next_ip(candidate);
-            }
-            assigned.insert(candidate);
-            client_addresses.push((index as u64, candidate, *bits));
-        }
-    }
+    let client_addresses = assign_client_addresses(options, addresses, &assigned, &username).await;
     session
         .write_capsules(&address_capsule(CAPSULE_ADDRESS_ASSIGN, &client_addresses))
         .await?;
@@ -1259,6 +1427,30 @@ pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     transport::tls::base64_decode(input)
 }
 
+fn apply_h2_tuning_client(builder: &mut h2::client::Builder, quic: &option::QuicOptions) {
+    if let Some(window) = quic.stream_receive_window {
+        builder.initial_window_size(window.min(u32::MAX as u64) as u32);
+    }
+    if let Some(window) = quic.connection_receive_window {
+        builder.initial_connection_window_size(window.min(u32::MAX as u64) as u32);
+    }
+    if quic.max_concurrent_streams > 0 {
+        builder.max_concurrent_streams(quic.max_concurrent_streams.min(u32::MAX as i64) as u32);
+    }
+}
+
+fn apply_h2_tuning_server(builder: &mut h2::server::Builder, quic: &option::QuicOptions) {
+    if let Some(window) = quic.stream_receive_window {
+        builder.initial_window_size(window.min(u32::MAX as u64) as u32);
+    }
+    if let Some(window) = quic.connection_receive_window {
+        builder.initial_connection_window_size(window.min(u32::MAX as u64) as u32);
+    }
+    if quic.max_concurrent_streams > 0 {
+        builder.max_concurrent_streams(quic.max_concurrent_streams.min(u32::MAX as i64) as u32);
+    }
+}
+
 /// HTTP/2 CONNECT-IP client (version 2; http2_connect_mode plain
 /// for cf-connect-ip, extended otherwise). Capsule protocol over
 /// the CONNECT stream DATA frames; datagrams as DATAGRAM capsules.
@@ -1267,44 +1459,31 @@ async fn start_client_http2(
     tag: String,
     options: MasqueClientOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
-    let resolver = options.common.domain_resolver.as_ref();
-    let ips = engine
-        .resolve_domain(
-            &options.server,
-            resolver.and_then(|r| r.server_tag()),
-            resolver.and_then(|r| r.strategy.as_deref()),
-            &tag,
-            false,
-        )
-        .await?;
-    let ip = ips.first().copied().ok_or_else(|| {
-        msg(format!(
-            "masque-client endpoint {tag}: server did not resolve"
-        ))
-    })?;
-    let addr = SocketAddr::new(ip, options.server_port);
-    let tcp = common::connect_tcp(addr)
-        .await
-        .map_err(|e| msg(format!("masque-client connect: {e}")))?;
-    let mut tls = options.tls.clone().unwrap_or_default();
-    tls.enabled = true;
+    // HTTP/2 requires TLS (official); without it the attempt
+    // fails and version fallback may try HTTP/1.1 plain.
+    let mut tls = options
+        .tls
+        .clone()
+        .filter(|tls| tls.enabled)
+        .ok_or_else(|| msg(format!("masque-client endpoint {tag}: HTTP/2 requires TLS")))?;
     if tls.alpn.is_empty() {
         tls.alpn = vec!["h2".to_string()];
     }
-    let tls_config = transport::tls::tls_client_config(&tls, &options.server, None)?;
-    let server_name = tls
-        .server_name
-        .clone()
-        .unwrap_or_else(|| options.server.clone());
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
-    let name = rustls::pki_types::ServerName::try_from(server_name.as_str())
-        .map_err(|e| msg(format!("masque-client server_name: {e}")))?
-        .to_owned();
-    let tls_stream = connector
-        .connect(name, tcp)
-        .await
-        .map_err(|e| msg(format!("masque-client tls: {e}")))?;
-    let (mut send_request, connection) = h2::client::handshake(tls_stream)
+    let target = common::Target {
+        host: options.server.clone(),
+        port: options.server_port,
+        network: "tcp".into(),
+        inbound: tag.clone(),
+        meta: Default::default(),
+    };
+    let stream = engine
+        .dial_detour(options.common.detour.as_deref(), &target)
+        .await?;
+    let tls_stream = transport::tls::tls_wrap(stream, &tls, &options.server).await?;
+    let mut builder = h2::client::Builder::new();
+    apply_h2_tuning_client(&mut builder, &options.quic);
+    let (mut send_request, connection) = builder
+        .handshake(tls_stream)
         .await
         .map_err(|e| msg(format!("masque-client h2: {e}")))?;
     tokio::spawn(async move {
@@ -1476,6 +1655,7 @@ async fn start_client_http2(
         options.common.udp_timeout_duration(),
         None,
         packet_out_tx,
+        StackOptions::from_common(&options.common),
     );
     tokio::spawn(async move {
         while let Some(packet) = inner_buffer_rx.recv().await {
@@ -1516,11 +1696,38 @@ fn drain_capsules(pending: &mut Vec<u8>) -> Vec<(u64, Vec<u8>)> {
 }
 
 async fn assign_client_addresses(
+    options: &MasqueServerOptions,
     addresses: &[(IpAddr, u8)],
     assigned: &Arc<Mutex<HashSet<IpAddr>>>,
+    username: &str,
 ) -> Vec<(u64, IpAddr, u8)> {
+    // users[].address reserves addresses for that user
+    // (option/masque.go); otherwise first-fit from prefixes.
+    let reserved: Vec<IpAddr> = options
+        .users
+        .iter()
+        .find(|user| user.username == username)
+        .map(|user| {
+            user.address
+                .iter()
+                .filter_map(|a| a.parse::<IpAddr>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut client_addresses = Vec::new();
     let mut assigned = assigned.lock().await;
+    if !reserved.is_empty() {
+        for (index, ip) in reserved.iter().enumerate() {
+            let bits = addresses
+                .iter()
+                .find(|(gateway, _)| gateway.is_ipv4() == ip.is_ipv4())
+                .map(|(_, bits)| *bits)
+                .unwrap_or(if ip.is_ipv6() { 128 } else { 32 });
+            assigned.insert(*ip);
+            client_addresses.push((index as u64, *ip, bits));
+        }
+        return client_addresses;
+    }
     for (index, (gateway, bits)) in addresses.iter().enumerate() {
         let mut candidate = next_ip(*gateway);
         while assigned.contains(&candidate) || addresses.iter().any(|(ip, _)| *ip == candidate) {
@@ -1532,19 +1739,21 @@ async fn assign_client_addresses(
     client_addresses
 }
 
-fn check_basic_auth(options: &MasqueServerOptions, auth: &str) -> bool {
+/// Authenticated username, or None when auth fails / no users
+/// configured (empty username means anonymous).
+fn check_basic_auth(options: &MasqueServerOptions, auth: &str) -> Option<String> {
     if options.users.is_empty() {
-        return true;
+        return Some(String::new());
     }
-    auth.strip_prefix("Basic ")
+    let credentials = auth
+        .strip_prefix("Basic ")
         .and_then(base64_decode)
-        .and_then(|decoded| String::from_utf8(decoded).ok())
-        .is_some_and(|credentials| {
-            options
-                .users
-                .iter()
-                .any(|user| credentials == format!("{}:{}", user.username, user.password))
-        })
+        .and_then(|decoded| String::from_utf8(decoded).ok())?;
+    options
+        .users
+        .iter()
+        .find(|user| credentials == format!("{}:{}", user.username, user.password))
+        .map(|user| user.username.clone())
 }
 
 /// Register a TCP (h1/h2) session and pump inbound capsules
@@ -1553,6 +1762,7 @@ fn check_basic_auth(options: &MasqueServerOptions, auth: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn serve_tcp_session(
     options: &MasqueServerOptions,
+    username: &str,
     addresses: &[(IpAddr, u8)],
     inner_tx: mpsc::Sender<Vec<u8>>,
     sessions: SessionRegistry,
@@ -1560,7 +1770,7 @@ async fn serve_tcp_session(
     capsule_out: mpsc::Sender<Vec<u8>>,
     mut inbound: mpsc::Receiver<Vec<u8>>,
 ) {
-    let client_addresses = assign_client_addresses(addresses, &assigned).await;
+    let client_addresses = assign_client_addresses(options, addresses, &assigned, username).await;
     let _ = capsule_out
         .send(address_capsule(CAPSULE_ADDRESS_ASSIGN, &client_addresses))
         .await;
@@ -1636,27 +1846,35 @@ async fn serve_tcp_connection(
     tag: String,
     options: MasqueServerOptions,
     addresses: Vec<(IpAddr, u8)>,
-    tls_config: Arc<rustls::ServerConfig>,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
     tcp: tokio::net::TcpStream,
     inner_tx: mpsc::Sender<Vec<u8>>,
     sessions: SessionRegistry,
     assigned: Arc<Mutex<HashSet<IpAddr>>>,
 ) -> Result<(), CoreError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
-    let mut tls_stream = acceptor
-        .accept(tcp)
-        .await
-        .map_err(|e| msg(format!("masque-server tls: {e}")))?;
-    let alpn = tls_stream
-        .get_ref()
-        .1
-        .alpn_protocol()
-        .map(|p| p.to_vec())
-        .unwrap_or_default();
+    // No TLS configured: plain HTTP/1.1 only.
+    let (mut tls_stream, alpn): (common::BoxStream, Vec<u8>) = match tls_config {
+        Some(tls_config) => {
+            let acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
+            let stream = acceptor
+                .accept(tcp)
+                .await
+                .map_err(|e| msg(format!("masque-server tls: {e}")))?;
+            let alpn = stream
+                .get_ref()
+                .1
+                .alpn_protocol()
+                .map(|p| p.to_vec())
+                .unwrap_or_default();
+            (Box::pin(stream), alpn)
+        }
+        None => (Box::pin(tcp), Vec::new()),
+    };
     if alpn == b"h2" {
         let mut builder = h2::server::Builder::new();
         builder.enable_connect_protocol();
+        apply_h2_tuning_server(&mut builder, &options.quic);
         let mut connection = builder
             .handshake(tls_stream)
             .await
@@ -1679,11 +1897,11 @@ async fn serve_tcp_connection(
                 let _ = respond.send_response(response, true);
                 continue;
             }
-            if !check_basic_auth(&options, &auth) {
+            let Some(username) = check_basic_auth(&options, &auth) else {
                 let response = http::Response::builder().status(401).body(()).unwrap();
                 let _ = respond.send_response(response, true);
                 continue;
-            }
+            };
             let response = http::Response::builder()
                 .status(200)
                 .header("capsule-protocol", "?1")
@@ -1725,6 +1943,7 @@ async fn serve_tcp_connection(
             tokio::spawn(async move {
                 serve_tcp_session(
                     &options,
+                    &username,
                     &addresses,
                     inner_tx,
                     sessions,
@@ -1774,12 +1993,12 @@ async fn serve_tcp_connection(
             .await;
         return Err(msg(format!("masque-server {tag}: not a CONNECT request")));
     }
-    if !check_basic_auth(&options, &auth) {
+    let Some(username) = check_basic_auth(&options, &auth) else {
         let _ = tls_stream
             .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
             .await;
         return Err(msg(format!("masque-server {tag}: unauthorized")));
-    }
+    };
     tls_stream
         .write_all(
             b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\n\r\n",
@@ -1815,6 +2034,7 @@ async fn serve_tcp_connection(
     });
     serve_tcp_session(
         &options,
+        &username,
         &addresses,
         inner_tx,
         sessions,
@@ -1834,43 +2054,26 @@ async fn start_client_http1(
     options: MasqueClientOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let resolver = options.common.domain_resolver.as_ref();
-    let ips = engine
-        .resolve_domain(
-            &options.server,
-            resolver.and_then(|r| r.server_tag()),
-            resolver.and_then(|r| r.strategy.as_deref()),
-            &tag,
-            false,
-        )
+    let target = common::Target {
+        host: options.server.clone(),
+        port: options.server_port,
+        network: "tcp".into(),
+        inbound: tag.clone(),
+        meta: Default::default(),
+    };
+    let stream = engine
+        .dial_detour(options.common.detour.as_deref(), &target)
         .await?;
-    let ip = ips.first().copied().ok_or_else(|| {
-        msg(format!(
-            "masque-client endpoint {tag}: server did not resolve"
-        ))
-    })?;
-    let addr = SocketAddr::new(ip, options.server_port);
-    let tcp = common::connect_tcp(addr)
-        .await
-        .map_err(|e| msg(format!("masque-client connect: {e}")))?;
-    let mut tls = options.tls.clone().unwrap_or_default();
-    tls.enabled = true;
-    if tls.alpn.is_empty() {
-        tls.alpn = vec!["http/1.1".to_string()];
-    }
-    let tls_config = transport::tls::tls_client_config(&tls, &options.server, None)?;
-    let server_name = tls
-        .server_name
-        .clone()
-        .unwrap_or_else(|| options.server.clone());
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
-    let name = rustls::pki_types::ServerName::try_from(server_name.as_str())
-        .map_err(|e| msg(format!("masque-client server_name: {e}")))?
-        .to_owned();
-    let mut tls_stream = connector
-        .connect(name, tcp)
-        .await
-        .map_err(|e| msg(format!("masque-client tls: {e}")))?;
+    // Plain HTTP/1.1 when TLS is not configured/enabled.
+    let mut tls_stream: common::BoxStream = match options.tls.clone().filter(|tls| tls.enabled) {
+        Some(mut tls) => {
+            if tls.alpn.is_empty() {
+                tls.alpn = vec!["http/1.1".to_string()];
+            }
+            transport::tls::tls_wrap(stream, &tls, &options.server).await?
+        }
+        None => stream,
+    };
     let protocol = if options.protocol.is_empty() {
         "connect-ip"
     } else {
@@ -2017,6 +2220,7 @@ async fn start_client_http1(
         options.common.udp_timeout_duration(),
         None,
         packet_out_tx,
+        StackOptions::from_common(&options.common),
     );
     tokio::spawn(async move {
         while let Some(packet) = inner_buffer_rx.recv().await {

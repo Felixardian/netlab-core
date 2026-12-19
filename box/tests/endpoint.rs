@@ -168,6 +168,139 @@ fn endpoint_config_validation_collects_problems() {
     .unwrap();
 }
 
+#[test]
+fn endpoint_device_fields_validation() {
+    let parse_err = |json: &str| option::parse(json).unwrap_err().to_string();
+    let wg = |extra: &str| {
+        format!(
+            r#"{{"endpoints": [{{"type": "wireguard", "tag": "wg",
+             "address": ["10.0.0.2/24"],
+             "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+             "peers": [{{"public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                         "allowed_ips": ["0.0.0.0/0"]}}]{extra}}}]}}"#
+        )
+    };
+    // Device common fields parse (EP1/EP2).
+    option::parse(&wg(r#", "tcp_congestion_control": "reno", "gso": false,
+            "inner_domain_resolver": {"server": "local"},
+            "name": "wg0", "udp_mapping": "address_dependent",
+            "udp_filtering": "address_and_port_dependent""#))
+    .unwrap();
+    // Empty/unknown tcp_congestion_control errors; network is
+    // not a WireGuard field (EP1/EP4).
+    assert!(parse_err(&wg(r#", "tcp_congestion_control": """#)).contains("tcp_congestion_control"));
+    assert!(
+        parse_err(&wg(r#", "tcp_congestion_control": "vegas""#)).contains("tcp_congestion_control")
+    );
+    assert!(parse_err(&wg(r#", "network": ["tcp"]"#)).contains("network"));
+
+    // Server endpoints reject client-only fields (EP3).
+    let err = parse_err(
+        r#"{"endpoints": [{"type": "masque-server", "tag": "m",
+             "listen_port": 443, "address": ["10.9.0.1/24"],
+             "detour": "proxy", "on_demand": true}]}"#,
+    );
+    assert!(err.contains("detour"), "{err}");
+    assert!(err.contains("on_demand"), "{err}");
+    // Reserved user addresses parse on masque-server (EP11),
+    // reject elsewhere.
+    option::parse(
+        r#"{"endpoints": [{"type": "masque-server", "tag": "m",
+             "listen_port": 443, "address": ["10.9.0.1/24"],
+             "users": [{"username": "alice", "password": "secret",
+                        "address": ["10.9.0.9"]}]}]}"#,
+    )
+    .unwrap();
+    assert!(parse_err(
+        r#"{"endpoints": [{"type": "openvpn-server", "tag": "o",
+             "listen_port": 1194, "address": ["10.8.0.1/24"],
+             "users": [{"username": "alice", "password": "secret",
+                        "address": ["10.8.0.9"]}]}]}"#
+    )
+    .contains("address"));
+
+    // MASQUE tuning is version-dependent (EP10); fields official
+    // does not have are unknown.
+    assert!(parse_err(
+        r#"{"endpoints": [{"type": "masque-client", "tag": "m",
+             "server": "example.com", "server_port": 443, "version": 1,
+             "idle_timeout": "30s"}]}"#
+    )
+    .contains("idle_timeout"));
+    assert!(parse_err(
+        r#"{"endpoints": [{"type": "masque-client", "tag": "m",
+             "server": "example.com", "server_port": 443, "version": 2,
+             "initial_packet_size": 1252}]}"#
+    )
+    .contains("initial_packet_size"));
+    assert!(parse_err(
+        r#"{"endpoints": [{"type": "masque-client", "tag": "m",
+             "server": "example.com", "server_port": 443,
+             "max_concurrent_bidirectional_streams": 10}]}"#
+    )
+    .contains("max_concurrent_bidirectional_streams"));
+    option::parse(
+        r#"{"endpoints": [{"type": "masque-client", "tag": "m",
+             "server": "example.com", "server_port": 443, "version": 3,
+             "idle_timeout": "30s", "initial_packet_size": 1252,
+             "h3_congestion_control": "none",
+             "tcp_congestion_control": "cubic"}]}"#,
+    )
+    .unwrap();
+    // h3_congestion_control requires HTTP/3 and a known value.
+    assert!(parse_err(
+        r#"{"endpoints": [{"type": "masque-client", "tag": "m",
+             "server": "example.com", "server_port": 443, "version": 2,
+             "h3_congestion_control": "bbr"}]}"#
+    )
+    .contains("h3_congestion_control"));
+    assert!(parse_err(
+        r#"{"endpoints": [{"type": "masque-client", "tag": "m",
+             "server": "example.com", "server_port": 443,
+             "h3_congestion_control": ""}]}"#
+    )
+    .contains("h3_congestion_control"));
+
+    // OpenVPN servers[] replaces top-level server (EP9).
+    option::parse(
+        r#"{"endpoints": [{"type": "openvpn-client", "tag": "o",
+             "remote_random": true,
+             "servers": [{"server": "a.example.com", "server_port": 1194},
+                         {"server": "b.example.com", "network": "tcp"}]}]}"#,
+    )
+    .unwrap();
+    assert!(parse_err(
+        r#"{"endpoints": [{"type": "openvpn-client", "tag": "o",
+             "servers": [{"server": "a.example.com", "bogus": 1}]}]}"#
+    )
+    .contains("bogus"));
+
+    // OpenConnect compression_mode enum (EP8); IKEv2
+    // post_quantum enum before unimplemented (EP7).
+    assert!(parse_err(
+        r#"{"endpoints": [{"type": "openconnect", "tag": "oc",
+             "server": "https://vpn.example.com",
+             "compression_mode": "bogus"}]}"#
+    )
+    .contains("compression_mode"));
+    option::parse(
+        r#"{"endpoints": [{"type": "openconnect", "tag": "oc",
+             "server": "https://vpn.example.com",
+             "compression_disabled": true, "no_udp": true}]}"#,
+    )
+    .unwrap();
+    assert!(parse_err(
+        r#"{"endpoints": [{"type": "ikev2-client", "tag": "i",
+             "server": "vpn.example.com", "post_quantum": "bogus"}]}"#
+    )
+    .contains("post_quantum"));
+    assert!(parse_err(
+        r#"{"endpoints": [{"type": "ikev2-client", "tag": "i",
+             "server": "vpn.example.com", "post_quantum": "preferred"}]}"#
+    )
+    .contains("post_quantum"));
+}
+
 #[tokio::test]
 async fn tailscale_start_errors_explicitly() {
     let engine = Engine::new(
@@ -807,4 +940,51 @@ async fn masque_http1_http2_real_chain() {
         )
         .await;
     }
+}
+
+/// Plain HTTP/1.1 MASQUE (no TLS either side, EP11) reached via
+/// version fallback from HTTP/2 without TLS (EP10).
+#[tokio::test]
+async fn masque_plain_http1_via_version_fallback() {
+    let echo_tcp = spawn_tcp_echo().await;
+    let server_port = free_port();
+    let server_json = serde_json::json!({
+        "endpoints": [{
+            "type": "masque-server", "tag": "masque-in",
+            "listen": "127.0.0.1", "listen_port": server_port,
+            "versions": [1],
+            "users": [{"username": "alice", "password": "secret",
+                       "address": ["10.9.0.9"]}],
+            "address": ["10.9.0.1/24"]
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"final": "direct"}
+    })
+    .to_string();
+    let server = Engine::new(option::parse(&server_json).unwrap());
+    server.start_endpoints().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let client_json = format!(
+        r#"{{
+          "inbounds": [{{"type": "mixed", "tag": "mixed-in",
+                         "listen": "127.0.0.1", "listen_port": 0}}],
+          "endpoints": [{{
+            "type": "masque-client", "tag": "masque",
+            "server": "127.0.0.1", "server_port": {server_port},
+            "version": 2,
+            "username": "alice", "password": "secret"
+          }}],
+          "outbounds": [{{"type": "selector", "tag": "proxy", "outbounds": ["masque"]}}],
+          "route": {{"final": "proxy"}}
+        }}"#
+    );
+    let client = std::sync::Arc::new(Engine::new(option::parse(&client_json).unwrap()));
+    let addrs = client.start_inbounds().await.unwrap();
+    socks_echo(
+        addrs["mixed-in"],
+        [127, 0, 0, 1],
+        echo_tcp,
+        b"hello plain masque",
+    )
+    .await;
 }

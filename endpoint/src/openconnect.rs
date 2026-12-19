@@ -18,14 +18,20 @@
 //! Deviations (explicit errors at parse/start, never silent):
 //! DTLS data channel unimplemented — pure CSTP is used (the
 //! standard AnyConnect UDP-blocked fallback); `no_udp=false`
-//! therefore still runs CSTP-only. Other flavors
-//! (gp/fortinet/f5/pulse/nc), token/mobile/CSD/HIP/TNCC,
-//! compression, SAML/SSO, legacy HTML form auth
-//! (xml_post_disabled), rekey and reconnect are unimplemented.
+//! therefore still runs CSTP-only and logs a warn at start
+//! (official tries DTLS first; transport/openconnect
+//! configuration.go DefaultMTU 1500 is the MTU default here).
+//! Other flavors (gp/fortinet/f5/pulse/nc), mobile/CSD/HIP/TNCC
+//! and fortinet host-check fields, token_password /
+//! token_device_id, form_entries[].form_id, compression_mode,
+//! SAML/SSO, legacy HTML form auth (xml_post_disabled), rekey
+//! and reconnect are unimplemented and error at start.
+//! `compression_disabled` is accepted: no compression is ever
+//! offered, and a compressed frame errors explicitly.
 //! `tls.peer_fingerprint` format unverified against
 //! sing-openconnect, so it errors explicitly.
 
-use crate::stack::{start_stack, StackHandle};
+use crate::stack::{start_stack, StackHandle, StackOptions};
 use adapter::DialContext;
 use common::{msg, BoxStream, CoreError, Target};
 use option::OpenConnectOptions;
@@ -303,7 +309,45 @@ pub async fn start_client(
     tag: String,
     options: OpenConnectOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
-    let problems = options.common.start_problems("openconnect");
+    let mut problems = options.common.start_problems("openconnect");
+    // Stored-but-unused fields error explicitly instead of being
+    // silently ignored (option/openconnect.go).
+    for (key, set) in [
+        ("token_password", !options.token_password.is_empty()),
+        ("token_device_id", !options.token_device_id.is_empty()),
+        (
+            "mobile_platform_version",
+            !options.mobile_platform_version.is_empty(),
+        ),
+        ("mobile_device_type", !options.mobile_device_type.is_empty()),
+        (
+            "mobile_device_unique_id",
+            !options.mobile_device_unique_id.is_empty(),
+        ),
+        ("csd_wrapper_path", !options.csd_wrapper_path.is_empty()),
+        ("hip_wrapper_path", !options.hip_wrapper_path.is_empty()),
+        ("tncc_wrapper_path", !options.tncc_wrapper_path.is_empty()),
+        ("tncc_device_id", !options.tncc_device_id.is_empty()),
+        ("tncc_user_agent", !options.tncc_user_agent.is_empty()),
+        (
+            "tncc_machine_identification_enabled",
+            options.tncc_machine_identification_enabled,
+        ),
+        ("tncc_certificates", !options.tncc_certificates.is_empty()),
+        ("fortinet_hostcheck", !options.fortinet_hostcheck.is_empty()),
+        (
+            "fortinet_check_virtual_desktop",
+            !options.fortinet_check_virtual_desktop.is_empty(),
+        ),
+        (
+            "form_entries.form_id",
+            options.form_entries.iter().any(|e| !e.form_id.is_empty()),
+        ),
+    ] {
+        if set {
+            problems.push(key.into());
+        }
+    }
     if !problems.is_empty() {
         return Err(msg(format!(
             "openconnect endpoint {tag}: unimplemented fields: {}",
@@ -314,6 +358,14 @@ pub async fn start_client(
         return Err(msg(format!(
             "openconnect endpoint {tag}: tls.peer_fingerprint unimplemented (format unverified against sing-openconnect)"
         )));
+    }
+    if !options.no_udp {
+        engine.log(
+            common::LogLevel::Warn,
+            format!(
+                "openconnect endpoint {tag}: DTLS unimplemented, running CSTP-only (set no_udp to silence)"
+            ),
+        );
     }
     let url = parse_server(&options.server)?;
     let user_agent = if options.user_agent.is_empty() {
@@ -419,7 +471,7 @@ pub async fn start_client(
             }
         };
         let mtu = if options.common.mtu == 0 {
-            1400
+            1500
         } else {
             options.common.mtu
         };
@@ -483,7 +535,7 @@ async fn finish(
     tag: &str,
 ) -> Result<Arc<StackHandle>, CoreError> {
     let mtu = if options.common.mtu == 0 {
-        1400
+        1500
     } else {
         options.common.mtu
     };
@@ -535,7 +587,7 @@ async fn finish_with_response(
         .header("x-cstp-mtu")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(if options.common.mtu == 0 {
-            1400
+            1500
         } else {
             options.common.mtu as usize
         });
@@ -564,6 +616,7 @@ async fn finish_with_response(
         options.common.udp_timeout_duration(),
         None,
         packet_out_tx,
+        StackOptions::from_common(&options.common),
     );
     let HttpConn { stream, buffer } = http;
     let mut initial = response.rest;

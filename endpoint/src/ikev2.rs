@@ -24,7 +24,7 @@
 //! run until DPD/delete; lifetimes are not enforced); ESP is
 //! always UDP-encapsulated (no raw IP proto 50).
 
-use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle};
+use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle, StackOptions};
 use adapter::DialContext;
 use aes_gcm::aead::{Aead, KeyInit, Payload as AeadPayload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -1041,15 +1041,55 @@ impl EspSa {
 
 // ---- Client ----
 
+/// UDP transport: direct socket, or a detour packet connection
+/// (DialerOptions.detour; NAT-D then hashes an unspecified local
+/// address, which reads as NAT detected and selects UDP
+/// encapsulation -- the safe outcome through a proxy).
+enum IkeTransport {
+    Socket(Arc<UdpSocket>),
+    Detour(adapter::PacketConn),
+}
+
+impl IkeTransport {
+    async fn send(&self, peer: SocketAddr, data: &[u8]) -> Result<(), CoreError> {
+        match self {
+            IkeTransport::Socket(socket) => socket
+                .send_to(data, peer)
+                .await
+                .map(|_| ())
+                .map_err(|e| msg(format!("ikev2: send: {e}"))),
+            IkeTransport::Detour(conn) => {
+                conn.send_to(
+                    data,
+                    &common::UdpAddr::new(peer.ip().to_string(), peer.port()),
+                )
+                .await
+            }
+        }
+    }
+    async fn recv(&self, buf: &mut [u8]) -> Result<usize, CoreError> {
+        match self {
+            IkeTransport::Socket(socket) => socket
+                .recv_from(buf)
+                .await
+                .map(|(n, _)| n)
+                .map_err(|e| msg(format!("ikev2: receive: {e}"))),
+            IkeTransport::Detour(conn) => {
+                let (_, data) = conn.recv_from().await?;
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                Ok(n)
+            }
+        }
+    }
+}
+
 pub async fn start_client(
     engine: Arc<dyn DialContext>,
     tag: String,
     options: IkeV2ClientOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
     let mut problems = options.common.start_problems("ikev2-client");
-    if options.common.detour.is_some() {
-        problems.push("detour (UDP detour unimplemented)".into());
-    }
     if !options.certificate.is_empty() || !options.certificate_path.is_empty() {
         problems.push("certificate (certificate authentication unimplemented)".into());
     }
@@ -1100,12 +1140,23 @@ pub async fn start_client(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let socket = Arc::new(
-        common::bind_udp(bind)
+    let (socket, local_addr) = if let Some(detour) = &options.common.detour {
+        let leaf = engine.resolve_group_network(detour, 0, "udp")?;
+        let conn = Box::pin(engine.listen_packet_leaf(
+            &leaf,
+            &common::UdpAddr::new(options.server.clone(), server_port),
+            &tag,
+            0,
+        ))
+        .await?;
+        (Arc::new(IkeTransport::Detour(conn)), bind)
+    } else {
+        let socket = common::bind_udp(bind)
             .await
-            .map_err(|e| msg(format!("ikev2-client bind: {e}")))?,
-    );
-    let local_addr = socket.local_addr().unwrap();
+            .map_err(|e| msg(format!("ikev2-client bind: {e}")))?;
+        let local_addr = socket.local_addr().unwrap();
+        (Arc::new(IkeTransport::Socket(Arc::new(socket))), local_addr)
+    };
 
     let spi_i = random_u64();
     let mut dh_group = DH_CURVE25519;
@@ -1377,6 +1428,7 @@ pub async fn start_client(
         options.common.udp_timeout_duration(),
         None,
         packet_out_tx,
+        StackOptions::from_common(&options.common),
     );
     let dpd_interval = options
         .dpd_interval
@@ -1398,7 +1450,7 @@ pub async fn start_client(
 }
 
 async fn exchange(
-    socket: &UdpSocket,
+    socket: &IkeTransport,
     peer: SocketAddr,
     request: &[u8],
     marker: bool,
@@ -1410,20 +1462,17 @@ async fn exchange(
     wire.extend_from_slice(request);
     let mut timeout = Duration::from_secs(2);
     for _ in 0..5 {
-        socket
-            .send_to(&wire, peer)
-            .await
-            .map_err(|e| msg(format!("ikev2: send: {e}")))?;
+        socket.send(peer, &wire).await?;
         let mut buf = vec![0u8; 65536];
-        match tokio::time::timeout(timeout, socket.recv_from(&mut buf)).await {
-            Ok(Ok((n, _))) => {
+        match tokio::time::timeout(timeout, socket.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
                 let data = &buf[..n];
                 if data.len() > 4 && data[..4] == [0, 0, 0, 0] {
                     return Ok(data[4..].to_vec());
                 }
                 return Ok(data.to_vec());
             }
-            Ok(Err(e)) => return Err(msg(format!("ikev2: receive: {e}"))),
+            Ok(Err(e)) => return Err(e),
             Err(_) => timeout *= 2,
         }
     }
@@ -1432,7 +1481,7 @@ async fn exchange(
 
 #[allow(clippy::too_many_arguments)]
 async fn client_pump(
-    socket: Arc<UdpSocket>,
+    socket: Arc<IkeTransport>,
     peer: SocketAddr,
     esp: Arc<EspSa>,
     keys: IkeKeys,
@@ -1450,8 +1499,8 @@ async fn client_pump(
     dpd.tick().await;
     loop {
         tokio::select! {
-            recv = socket.recv_from(&mut buf) => {
-                let Ok((n, _)) = recv else { break };
+            recv = socket.recv(&mut buf) => {
+                let Ok(n) = recv else { break };
                 let data = &buf[..n];
                 if data == [0xff] {
                     continue;
@@ -1467,7 +1516,7 @@ async fn client_pump(
                             );
                             let mut wire = vec![0, 0, 0, 0];
                             wire.extend_from_slice(&response);
-                            let _ = socket.send_to(&wire, peer).await;
+                            let _ = socket.send(peer, &wire).await;
                         }
                     }
                     continue;
@@ -1482,13 +1531,13 @@ async fn client_pump(
                 match packet {
                     Some(packet) => {
                         let encrypted = esp.encrypt(&packet);
-                        let _ = socket.send_to(&encrypted, peer).await;
+                        let _ = socket.send(peer, &encrypted).await;
                     }
                     None => break,
                 }
             }
             _ = keepalive.tick() => {
-                let _ = socket.send_to(&[0xff], peer).await;
+                let _ = socket.send(peer, &[0xff]).await;
             }
             _ = dpd.tick() => {
                 let request = build_sk_message(
@@ -1499,7 +1548,7 @@ async fn client_pump(
                 );
                 let mut wire = vec![0, 0, 0, 0];
                 wire.extend_from_slice(&request);
-                let _ = socket.send_to(&wire, peer).await;
+                let _ = socket.send(peer, &wire).await;
             }
         }
     }
@@ -1530,6 +1579,7 @@ pub async fn start_server(
     options: IkeV2ServerOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
     let mut problems = options.common.start_problems("ikev2-server");
+    problems.extend(crate::stack::listen_problems(&options.listen));
     if !options.certificate.is_empty() || !options.certificate_path.is_empty() {
         problems.push("certificate (certificate authentication unimplemented)".into());
     }
@@ -1573,6 +1623,8 @@ pub async fn start_server(
         inbound: tag.clone(),
         udp_timeout: options.common.udp_timeout_duration(),
         udp_nat_max: options.common.udp_nat_max,
+        udp_mapping: crate::stack::nat_behavior(&options.common.udp_mapping),
+        udp_filtering: crate::stack::nat_behavior(&options.common.udp_filtering),
     };
     let (handle, inner_tx) = start_stack(
         tag.clone(),
@@ -1581,6 +1633,7 @@ pub async fn start_server(
         options.common.udp_timeout_duration(),
         Some(forwarder),
         packet_out_tx,
+        StackOptions::from_common(&options.common),
     );
     let sessions: IkeSessions = Arc::new(Mutex::new(HashMap::new()));
     // Return traffic: route by destination IP to a session.

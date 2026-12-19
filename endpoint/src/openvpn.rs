@@ -17,23 +17,29 @@
 //!   tls-auth / tls-crypt control wrap, TLS via rustls over the
 //!   control stream, key method 2, username/password,
 //!   PUSH_REQUEST/PUSH_REPLY (ifconfig, peer-id, cipher, ping,
-//!   route, dhcp-option DNS), data channel AES-GCM /
+//!   route, dhcp-option DNS), `servers[]` remotes tried in
+//!   order (shuffled with `remote_random`), UDP/TCP detour,
+//!   data channel AES-GCM /
 //!   ChaCha20-Poly1305 (P_DATA_V2/V1) and AES-CBC fallback,
 //!   key derivation via TLS EKM (`EXPORTER-OpenVPN-datakeys`)
 //!   when negotiated, otherwise the legacy OpenVPN PRF.
 //! - Server: multiple TLS clients on one inner stack, address
-//!   assignment from `address` prefixes, push routes/DNS.
+//!   assignment from `address` prefixes, push routes/DNS/search
+//!   domains (dhcp-option DOMAIN-SEARCH).
 //!
 //! Deviations: renegotiation (soft reset ends the
 //! session), compression framing, fragment, epoch data format,
 //! static challenge, auth-token, and P_CONTROL_V2/AUX are
-//! unimplemented (explicit errors where configurable).
+//! unimplemented (explicit errors where configurable);
+//! `route_no_pull: true` errors (pushed routes/DNS are not
+//! installed in userspace); push.dns_servers resolver metadata
+//! (resolve_domains/dnssec/transport/sni) errors at parse.
 //! `key_direction`/`control_wrap.direction` mapping
 //! (server=slot0-send, client=slot1-send) follows the OpenVPN
 //! tls-auth convention; sing-openvpn's exact mapping is not
 //! documented upstream.
 
-use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle};
+use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle, StackOptions};
 use adapter::DialContext;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit as AesKeyInit};
 use aes_gcm::aead::{Aead, Payload as AeadPayload};
@@ -642,6 +648,33 @@ fn udp_io(socket: Arc<UdpSocket>, peer: Arc<Mutex<Option<SocketAddr>>>) -> Packe
         let mut buf = vec![0u8; 65536];
         while let Ok((n, addr)) = socket.recv_from(&mut buf).await {
             if rx_tx.send((addr, buf[..n].to_vec())).await.is_err() {
+                break;
+            }
+        }
+    });
+    PacketIo { tx, rx }
+}
+
+/// PacketIo over a detour packet connection (UDP detour).
+fn detour_io(conn: adapter::PacketConn, dst: common::UdpAddr) -> PacketIo {
+    let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (rx_tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
+    let conn_send = conn.clone();
+    tokio::spawn(async move {
+        while let Some(packet) = tx_rx.recv().await {
+            if conn_send.send_to(&packet, &dst).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Ok((src, data)) = conn.recv_from().await {
+            let addr = src
+                .host
+                .parse::<IpAddr>()
+                .map(|ip| SocketAddr::new(ip, src.port))
+                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+            if rx_tx.send((addr, data)).await.is_err() {
                 break;
             }
         }
@@ -1663,6 +1696,9 @@ async fn tls_handshake(
         for dns in &push.dns {
             reply += &format!(",dhcp-option DNS {dns}");
         }
+        for domain in &push.search_domains {
+            reply += &format!(",dhcp-option DOMAIN-SEARCH {domain}");
+        }
         reply.push('\0');
         tls_stream
             .write_all(reply.as_bytes())
@@ -1787,6 +1823,7 @@ struct PushConfig {
     ping_interval: Duration,
     routes: Vec<String>,
     dns: Vec<String>,
+    search_domains: Vec<String>,
 }
 
 struct PeerKeySource {
@@ -2024,27 +2061,102 @@ pub async fn start_client(
     tag: String,
     options: OpenVpnClientOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
-    let problems = options.common.start_problems("openvpn-client");
+    let mut problems = options.common.start_problems("openvpn-client");
+    if options.route_no_pull {
+        // Pushed routes/DNS are not installed in userspace, so
+        // route_no_pull=true cannot be honored distinctly.
+        problems.push("route_no_pull".into());
+    }
     if !problems.is_empty() {
         return Err(msg(format!(
             "openvpn-client endpoint {tag}: unimplemented fields: {}",
             problems.join(", ")
         )));
     }
-    let network = if options.network.is_empty() {
+    // Remotes: top-level server first, then servers[]
+    // (option/openvpn.go); remote_random shuffles the order.
+    // Each remote is tried until one connects.
+    let mut remotes: Vec<(String, u16, String)> = Vec::new();
+    if !options.server.is_empty() {
+        remotes.push((
+            options.server.clone(),
+            options.server_port,
+            options.network.clone(),
+        ));
+    }
+    for remote in &options.servers {
+        remotes.push((
+            remote.server.clone(),
+            remote.server_port,
+            if remote.network.is_empty() {
+                options.network.clone()
+            } else {
+                remote.network.clone()
+            },
+        ));
+    }
+    if options.remote_random && remotes.len() > 1 {
+        // Fisher-Yates with a time-seeded xorshift (no rand dep
+        // needed for ordering only).
+        let mut state = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e3779b97f4a7c15)
+            | 1;
+        for i in (1..remotes.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            remotes.swap(i, (state % (i as u64 + 1)) as usize);
+        }
+    }
+    let mut last_err = msg(format!("openvpn-client endpoint {tag}: no server"));
+    for (server, server_port, network) in remotes {
+        match start_client_attempt(
+            engine.clone(),
+            tag.clone(),
+            options.clone(),
+            server.clone(),
+            server_port,
+            network,
+        )
+        .await
+        {
+            Ok(handle) => return Ok(handle),
+            Err(e) => {
+                engine.log(
+                    common::LogLevel::Warn,
+                    format!("openvpn-client endpoint {tag}: remote {server} failed: {e}"),
+                );
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn start_client_attempt(
+    engine: Arc<dyn DialContext>,
+    tag: String,
+    options: OpenVpnClientOptions,
+    server: String,
+    server_port_option: u16,
+    network_option: String,
+) -> Result<Arc<StackHandle>, CoreError> {
+    let network = if network_option.is_empty() {
         "udp"
     } else {
-        options.network.as_str()
+        network_option.as_str()
     };
     let mode = if options.mode.is_empty() {
         "tls"
     } else {
         options.mode.as_str()
     };
-    let server_port = if options.server_port == 0 {
+    let server_port = if server_port_option == 0 {
         1194
     } else {
-        options.server_port
+        server_port_option
     };
     let ping_interval = options
         .ping_interval
@@ -2061,7 +2173,7 @@ pub async fn start_client(
     let peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     let io = if network.starts_with("tcp") {
         let target = Target {
-            host: options.server.clone(),
+            host: server.clone(),
             port: server_port,
             network: "tcp".into(),
             inbound: tag.clone(),
@@ -2116,16 +2228,16 @@ pub async fn start_client(
             }
         });
         PacketIo { tx, rx }
+    } else if let Some(detour) = &options.common.detour {
+        let leaf = engine.resolve_group_network(detour, 0, "udp")?;
+        let dst = common::UdpAddr::new(server.clone(), server_port);
+        let conn = Box::pin(engine.listen_packet_leaf(&leaf, &dst, &tag, 0)).await?;
+        detour_io(conn, dst)
     } else {
-        if options.common.detour.is_some() {
-            return Err(msg(format!(
-                "openvpn-client endpoint {tag}: detour over UDP unimplemented"
-            )));
-        }
         let resolver = options.common.domain_resolver.as_ref();
         let ips = engine
             .resolve_domain(
-                &options.server,
+                &server,
                 resolver.and_then(|r| r.server_tag()),
                 resolver.and_then(|r| r.strategy.as_deref()),
                 &tag,
@@ -2174,6 +2286,7 @@ pub async fn start_client(
             options.common.udp_timeout_duration(),
             None,
             packet_out_tx,
+            StackOptions::from_common(&options.common),
         );
         tokio::spawn(run_static_session(
             io,
@@ -2195,7 +2308,7 @@ pub async fn start_client(
     let wrap = control_wrap(&tls, auth, false)?;
     let candidates = cipher_candidates(&options.cipher, &options.data_ciphers)?;
     let server_name = if tls.server_name.is_empty() {
-        options.server.clone()
+        server.clone()
     } else {
         tls.server_name.clone()
     };
@@ -2234,6 +2347,7 @@ pub async fn start_client(
         options.common.udp_timeout_duration(),
         None,
         packet_out_tx,
+        StackOptions::from_common(&options.common),
     );
     let channel = result.channel;
     let io_tx = io.tx.clone();
@@ -2277,7 +2391,8 @@ pub async fn start_server(
     tag: String,
     options: OpenVpnServerOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
-    let problems = options.common.start_problems("openvpn-server");
+    let mut problems = options.common.start_problems("openvpn-server");
+    problems.extend(crate::stack::listen_problems(&options.listen));
     if !problems.is_empty() {
         return Err(msg(format!(
             "openvpn-server endpoint {tag}: unimplemented fields: {}",
@@ -2311,6 +2426,8 @@ pub async fn start_server(
         inbound: tag.clone(),
         udp_timeout: options.common.udp_timeout_duration(),
         udp_nat_max: options.common.udp_nat_max,
+        udp_mapping: crate::stack::nat_behavior(&options.common.udp_mapping),
+        udp_filtering: crate::stack::nat_behavior(&options.common.udp_filtering),
     };
     let (handle, inner_tx) = start_stack(
         tag.clone(),
@@ -2319,6 +2436,7 @@ pub async fn start_server(
         options.common.udp_timeout_duration(),
         Some(forwarder),
         packet_out_tx,
+        StackOptions::from_common(&options.common),
     );
     // Client sessions: client IPs -> (channel, io tx).
     type Sessions = Arc<Mutex<Vec<(Vec<IpAddr>, Arc<DataChannel>, mpsc::Sender<Vec<u8>>)>>>;
@@ -2458,6 +2576,7 @@ pub async fn start_server(
             let addresses = addresses.clone();
             let push_routes = options.push_routes.clone();
             let push_dns = options.push_dns.clone();
+            let push_search_domains = options.push_search_domains.clone();
             tokio::spawn(async move {
                 let wrap = match control_wrap(&tls, auth, true) {
                     Ok(wrap) => wrap,
@@ -2486,6 +2605,7 @@ pub async fn start_server(
                         .map(|route| route.replace('/', " "))
                         .collect(),
                     dns: push_dns,
+                    search_domains: push_search_domains,
                 };
                 let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(1024);
                 let peer = Arc::new(Mutex::new(peer_addr));

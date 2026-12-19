@@ -85,6 +85,8 @@ pub(crate) const LISTEN_KEYS: &[&str] = &[
     "disable_tcp_keep_alive",
     "tcp_keep_alive",
     "tcp_keep_alive_interval",
+    "tcp_keep_alive_count",
+    "udp_gso",
     "tcp_fast_open",
     "tcp_multi_path",
     "udp_fragment",

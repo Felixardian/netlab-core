@@ -321,6 +321,51 @@ impl adapter::PacketConnection for InterruptPacket {
     }
 }
 
+/// Packet connection through an endpoint that resolves domain
+/// destinations first (common/dialer NewInnerDNSQueryOptions:
+/// `inner_domain_resolver` forces the resolver for destinations
+/// dialed through the endpoint; unset follows DNS route rules).
+/// The inner stacks only accept IP destinations.
+struct InnerResolvingPacket {
+    inner: PacketConn,
+    engine: std::sync::Weak<Engine>,
+    resolver: Option<option::DomainResolver>,
+    inbound: String,
+}
+
+impl adapter::PacketConnection for InnerResolvingPacket {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a UdpAddr,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            if dst.host.parse::<IpAddr>().is_ok() {
+                return self.inner.send_to(payload, dst).await;
+            }
+            let engine = self.engine.upgrade().ok_or_else(|| msg("engine is gone"))?;
+            let ips = engine
+                .resolve_domain(
+                    &dst.host,
+                    self.resolver.as_ref().and_then(|r| r.server_tag()),
+                    self.resolver.as_ref().and_then(|r| r.strategy.as_deref()),
+                    &self.inbound,
+                    false,
+                )
+                .await?;
+            let ip = ips
+                .first()
+                .ok_or_else(|| msg(format!("no addresses for {}", dst.host)))?;
+            self.inner
+                .send_to(payload, &UdpAddr::new(ip.to_string(), dst.port))
+                .await
+        })
+    }
+    fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move { self.inner.recv_from().await })
+    }
+}
+
 /// HTTP outbound dial parts captured by the connect/http3
 /// closures (protocol/http/outbound.go).
 #[derive(Clone)]
@@ -871,9 +916,10 @@ impl Engine {
     /// Whether a group member supports a network (urltest
     /// Select(network) member filter; adapter Network lists).
     pub(crate) fn member_supports_network(&self, tag: &str, network: &str) -> bool {
-        if let Some(wg) = self.endpoint_options(tag) {
-            // protocol/wireguard/endpoint.go: tcp/udp/icmp adapter.
-            return wg.network.is_empty() || wg.network.iter().any(|n| n == network);
+        if self.endpoint_options(tag).is_some() {
+            // protocol/wireguard/endpoint.go: tcp/udp/icmp adapter
+            // (icmp dialing itself is not exposed by the engine).
+            return matches!(network, "tcp" | "udp" | "icmp");
         }
         if self.is_endpoint(tag) {
             // VPN endpoints serve tcp/udp through the inner stack.
@@ -4226,9 +4272,24 @@ impl Engine {
     ) -> Result<BoxStream, CoreError> {
         let endpoint = self.endpoint_node(tag).await?;
         // protocol/wireguard/endpoint.go DialContext: domain
-        // destinations are resolved through the DNS router first.
+        // destinations are resolved through the DNS router first;
+        // inner_domain_resolver forces a resolver for destinations
+        // dialed through the endpoint (common/dialer
+        // NewInnerDNSQueryOptions).
+        let resolver = self
+            .options
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.tag == tag)
+            .and_then(|endpoint| endpoint.inner_domain_resolver().cloned());
         let ips = self
-            .resolve_domain(&target.host, None, None, &target.inbound, true)
+            .resolve_domain(
+                &target.host,
+                resolver.as_ref().and_then(|r| r.server_tag()),
+                resolver.as_ref().and_then(|r| r.strategy.as_deref()),
+                &target.inbound,
+                true,
+            )
             .await?;
         let mut last_err = msg("wireguard: no addresses");
         for ip in ips {
@@ -4247,7 +4308,19 @@ impl Engine {
         self: &Arc<Self>,
         tag: &str,
     ) -> Result<PacketConn, CoreError> {
-        self.endpoint_node(tag).await?.listen_packet().await
+        let conn = self.endpoint_node(tag).await?.listen_packet().await?;
+        let resolver = self
+            .options
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.tag == tag)
+            .and_then(|endpoint| endpoint.inner_domain_resolver().cloned());
+        Ok(Arc::new(InnerResolvingPacket {
+            inner: conn,
+            engine: Arc::downgrade(self),
+            resolver,
+            inbound: tag.to_string(),
+        }))
     }
 }
 

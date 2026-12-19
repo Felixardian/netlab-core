@@ -58,6 +58,24 @@ impl Endpoint {
         }
     }
 
+    /// `inner_domain_resolver` (option/{wireguard,masque,openvpn,
+    /// openconnect,ikev2}.go): resolver for destination domains
+    /// dialed *through* the endpoint, distinct from the dialer
+    /// `domain_resolver` that resolves the endpoint server/peer.
+    pub fn inner_domain_resolver(&self) -> Option<&DomainResolver> {
+        match &self.kind {
+            EndpointKind::WireGuard(o) => o.inner_domain_resolver.as_ref(),
+            EndpointKind::MasqueClient(o) => o.common.inner_domain_resolver.as_ref(),
+            EndpointKind::MasqueServer(o) => o.common.inner_domain_resolver.as_ref(),
+            EndpointKind::OpenVpnClient(o) => o.common.inner_domain_resolver.as_ref(),
+            EndpointKind::OpenVpnServer(o) => o.common.inner_domain_resolver.as_ref(),
+            EndpointKind::OpenConnect(o) => o.common.inner_domain_resolver.as_ref(),
+            EndpointKind::IkeV2Client(o) => o.common.inner_domain_resolver.as_ref(),
+            EndpointKind::IkeV2Server(o) => o.common.inner_domain_resolver.as_ref(),
+            EndpointKind::Tailscale(_) => None,
+        }
+    }
+
     pub fn domain_resolver_mut(&mut self) -> Option<&mut Option<DomainResolver>> {
         match &mut self.kind {
             EndpointKind::WireGuard(o) => Some(&mut o.domain_resolver),
@@ -74,6 +92,14 @@ impl Endpoint {
 /// `option/wireguard.go` WireGuardEndpointOptions (+ DialerOptions).
 #[derive(Debug, Clone, Default)]
 pub struct WireGuardOptions {
+    /// option/tcp_congestion.go: "" (stack default) | reno |
+    /// cubic | bbr. reno/cubic map to the smoltcp controllers;
+    /// bbr errors explicitly at start (no BBR in smoltcp).
+    pub tcp_congestion_control: String,
+    /// Device GSO (official default: `system`); `Some(true)`
+    /// without a system interface errors at start.
+    pub gso: Option<bool>,
+    pub inner_domain_resolver: Option<DomainResolver>,
     pub system: bool,
     pub name: String,
     /// 0 = default 1408 (transport/wireguard/endpoint.go NewEndpoint).
@@ -92,7 +118,6 @@ pub struct WireGuardOptions {
     pub on_demand: bool,
     pub detour: Option<String>,
     pub domain_resolver: Option<DomainResolver>,
-    pub network: Vec<String>,
 }
 
 /// `option/wireguard.go` WireGuardPeer. Note the peer endpoint is
@@ -172,6 +197,9 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
     let mut keys = vec![
         "type",
         "tag",
+        "tcp_congestion_control",
+        "gso",
+        "inner_domain_resolver",
         "system",
         "name",
         "mtu",
@@ -187,7 +215,6 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
         "on_demand",
         "detour",
         "domain_resolver",
-        "network",
     ];
     keys.extend(DIALER_EXTRA_KEYS);
     let mut problems: Vec<String> = Vec::new();
@@ -213,9 +240,16 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
         udp_filtering: get_str(obj, "udp_filtering").unwrap_or_default(),
         on_demand: get_bool(obj, "on_demand"),
         detour: get_str(obj, "detour").filter(|d| !d.is_empty()),
-        network: get_str_list(obj, "network"),
         ..Default::default()
     };
+    parse_device_common(
+        obj,
+        "wireguard",
+        &mut problems,
+        &mut wg.tcp_congestion_control,
+        &mut wg.gso,
+        &mut wg.inner_domain_resolver,
+    );
     wg.mtu = match obj.get("mtu") {
         None => 0,
         Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
@@ -442,6 +476,9 @@ pub(crate) fn parse_wireguard_peer(v: &Value, index: usize) -> Result<WireGuardP
 /// DialerOptions detour/domain_resolver/network.
 #[derive(Debug, Clone, Default)]
 pub struct VpnCommon {
+    pub tcp_congestion_control: String,
+    pub gso: Option<bool>,
+    pub inner_domain_resolver: Option<DomainResolver>,
     pub system: bool,
     pub name: String,
     pub mtu: u32,
@@ -452,7 +489,6 @@ pub struct VpnCommon {
     pub on_demand: bool,
     pub detour: Option<String>,
     pub domain_resolver: Option<DomainResolver>,
-    pub network: Vec<String>,
 }
 
 impl VpnCommon {
@@ -463,24 +499,28 @@ impl VpnCommon {
             .unwrap_or(std::time::Duration::from_secs(300))
     }
     /// Start-time unimplemented common fields (userspace stack).
+    /// `system` (OS interface) and `on_demand` (idle
+    /// suspend/resume controller, adapter/endpoint/on_demand.go)
+    /// are not implemented and error explicitly; `name` alone is
+    /// a no-op without `system` upstream, so it is accepted.
+    /// `tcp_congestion_control=bbr` has no smoltcp controller
+    /// and errors; reno/cubic are applied to inner TCP sockets.
+    /// `gso=true` (device segmentation offload) likewise errors
+    /// instead of being silently ignored. UDP mapping/filtering
+    /// behaviors are implemented in the inner stack NAT.
     pub fn start_problems(&self, what: &str) -> Vec<String> {
         let mut problems = Vec::new();
         if self.system {
             problems.push("system".into());
         }
-        if !self.name.is_empty() {
-            problems.push("name".into());
-        }
         if self.on_demand {
             problems.push("on_demand".into());
         }
-        for (key, value) in [
-            ("udp_mapping", &self.udp_mapping),
-            ("udp_filtering", &self.udp_filtering),
-        ] {
-            if !matches!(value.as_str(), "" | "endpoint_independent") {
-                problems.push(format!("{key}={value}"));
-            }
+        if self.tcp_congestion_control == "bbr" {
+            problems.push("tcp_congestion_control=bbr".into());
+        }
+        if self.gso == Some(true) && !self.system {
+            problems.push("gso=true".into());
         }
         let _ = what;
         problems
@@ -491,6 +531,9 @@ impl VpnCommon {
 pub struct VpnUser {
     pub username: String,
     pub password: String,
+    /// MASQUE server reserved addresses (option/masque.go
+    /// MASQUEServerUser.address); empty for other endpoints.
+    pub address: Vec<String>,
 }
 
 /// `option/masque.go` MASQUEClientEndpointOptions.
@@ -514,8 +557,10 @@ pub struct MasqueClientOptions {
     pub capsule_include_context_id: Option<bool>,
     pub address_mode: String,
     pub warp: Option<MasqueWarpOptions>,
-    pub tcp_congestion_control: String,
     pub h3_congestion_control: String,
+    /// Flattened QUICOptions/HTTP2Options (option/http.go),
+    /// version-dependent; see parse_masque_client.
+    pub quic: QuicOptions,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -536,6 +581,8 @@ pub struct MasqueServerOptions {
     pub path: String,
     pub address: Vec<String>,
     pub advertise_routes: Vec<String>,
+    pub h3_congestion_control: String,
+    pub quic: QuicOptions,
 }
 
 /// `option/openvpn.go` OpenVPNClientEndpointOptions (subset).
@@ -544,6 +591,12 @@ pub struct OpenVpnClientOptions {
     pub common: VpnCommon,
     pub server: String,
     pub server_port: u16,
+    /// `servers[]` remotes (option/openvpn.go
+    /// OpenVPNRemoteOptions); tried in order, shuffled when
+    /// `remote_random`.
+    pub servers: Vec<OpenVpnRemote>,
+    pub remote_random: bool,
+    pub route_no_pull: bool,
     /// "" = tls (official default mode).
     pub mode: String,
     /// "" = udp.
@@ -561,6 +614,13 @@ pub struct OpenVpnClientOptions {
     pub data_ciphers: Vec<String>,
     pub auth: String,
     pub ping_interval: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OpenVpnRemote {
+    pub server: String,
+    pub server_port: u16,
+    pub network: String,
 }
 
 /// `option/openvpn.go` OpenVPNOutboundTLSOptions /
@@ -632,6 +692,7 @@ pub struct OpenConnectOptions {
     pub version: String,
     pub local_hostname: String,
     pub no_udp: bool,
+    pub compression_disabled: bool,
     pub ipv6_disabled: bool,
     pub base_mtu: u32,
     pub dpd_interval: Option<String>,
@@ -808,29 +869,138 @@ fn vpn_duration(
     }
 }
 
-const VPN_COMMON_KEYS: &[&str] = &[
+/// Device fields shared by client and server endpoints
+/// (MASQUE/OpenVPN/IKEv2EndpointOptions in option/*.go).
+const VPN_DEVICE_KEYS: &[&str] = &[
+    "tcp_congestion_control",
+    "gso",
+    "inner_domain_resolver",
     "system",
     "name",
     "mtu",
     "udp_mapping",
     "udp_filtering",
     "udp_nat_max",
-    "udp_timeout",
-    "on_demand",
-    "detour",
-    "domain_resolver",
 ];
 
-fn parse_vpn_common(obj: &Map<String, Value>, what: &str, problems: &mut Vec<String>) -> VpnCommon {
+/// Client-only common fields: DialerOptions detour/
+/// domain_resolver plus udp_timeout/on_demand. Server endpoints
+/// embed ListenOptions instead (its udp_timeout/detour are
+/// listen fields) and must not accept these (EP3).
+const VPN_CLIENT_KEYS: &[&str] = &["udp_timeout", "on_demand", "detour", "domain_resolver"];
+
+/// option/tcp_congestion.go + device gso/inner_domain_resolver
+/// parsing shared by wireguard and the VPN endpoints. Explicit
+/// empty tcp_congestion_control is an error upstream
+/// (UnmarshalJSON), as is a non-bool gso.
+#[allow(clippy::too_many_arguments)]
+fn parse_device_common(
+    obj: &Map<String, Value>,
+    what: &str,
+    problems: &mut Vec<String>,
+    tcp_congestion_control: &mut String,
+    gso: &mut Option<bool>,
+    inner_domain_resolver: &mut Option<DomainResolver>,
+) {
+    if let Some(value) = obj.get("tcp_congestion_control") {
+        match value.as_str() {
+            Some("") => {
+                problems.push("tcp_congestion_control must be a nonempty algorithm name".into())
+            }
+            Some(v @ ("reno" | "cubic" | "bbr")) => {
+                *tcp_congestion_control = v.to_string();
+            }
+            Some(other) => problems.push(format!("unknown tcp_congestion_control: \"{other}\"")),
+            None => problems.push(format!(
+                "{what} endpoint: tcp_congestion_control must be a string"
+            )),
+        }
+    }
+    if let Some(value) = obj.get("gso") {
+        match value.as_bool() {
+            Some(v) => *gso = Some(v),
+            None => problems.push(format!("{what} endpoint: gso must be a bool")),
+        }
+    }
+    if let Some(value) = obj.get("inner_domain_resolver") {
+        if !value.is_null() {
+            let wrapper: Map<String, Value> = [("domain_resolver".to_string(), value.clone())]
+                .into_iter()
+                .collect();
+            match opt_resolver(&wrapper) {
+                Ok(resolver) => *inner_domain_resolver = resolver,
+                Err(e) => problems.push(format!("inner domain resolver: {e}")),
+            }
+        }
+    }
+}
+
+/// option/h3_congestion.go validation: explicit values must be
+/// nonempty, known, and require HTTP/3 among `versions`.
+fn validate_h3_congestion(
+    obj: &Map<String, Value>,
+    what: &str,
+    versions: &[i64],
+    problems: &mut Vec<String>,
+) -> String {
+    let Some(value) = obj.get("h3_congestion_control") else {
+        return String::new();
+    };
+    match value.as_str() {
+        Some("") => {
+            problems.push("h3_congestion_control must be a nonempty algorithm name".into());
+            String::new()
+        }
+        Some(v @ ("new_reno" | "cubic" | "bbr" | "none")) => {
+            if !versions.contains(&3) {
+                problems.push("h3_congestion_control requires HTTP version 3".into());
+            }
+            v.to_string()
+        }
+        Some(other) => {
+            problems.push(format!("unknown h3_congestion_control: \"{other}\""));
+            String::new()
+        }
+        None => {
+            problems.push(format!(
+                "{what} endpoint: h3_congestion_control must be a string"
+            ));
+            String::new()
+        }
+    }
+}
+
+fn parse_vpn_common(
+    obj: &Map<String, Value>,
+    what: &str,
+    problems: &mut Vec<String>,
+    server: bool,
+) -> VpnCommon {
     let mut common = VpnCommon {
         system: get_bool(obj, "system"),
         name: get_str(obj, "name").unwrap_or_default(),
         udp_mapping: get_str(obj, "udp_mapping").unwrap_or_default(),
         udp_filtering: get_str(obj, "udp_filtering").unwrap_or_default(),
-        on_demand: get_bool(obj, "on_demand"),
-        detour: get_str(obj, "detour").filter(|d| !d.is_empty()),
+        // Server endpoints have no on_demand/detour/
+        // domain_resolver of their own (ListenOptions detour is
+        // parsed separately); those keys are unknown fields
+        // there and rejected by the allowed-key check.
+        on_demand: !server && get_bool(obj, "on_demand"),
+        detour: if server {
+            None
+        } else {
+            get_str(obj, "detour").filter(|d| !d.is_empty())
+        },
         ..Default::default()
     };
+    parse_device_common(
+        obj,
+        what,
+        problems,
+        &mut common.tcp_congestion_control,
+        &mut common.gso,
+        &mut common.inner_domain_resolver,
+    );
     common.mtu = match obj.get("mtu") {
         None => 0,
         Some(v) => v
@@ -870,14 +1040,18 @@ fn parse_vpn_common(obj: &Map<String, Value>, what: &str, problems: &mut Vec<Str
             ],
         );
     }
+    // udp_timeout: client field, or ListenOptions field on
+    // servers (same JSON key, same NAT semantics).
     common.udp_timeout = vpn_duration(obj, problems, what, "udp_timeout");
-    common.domain_resolver = match opt_resolver(obj) {
-        Ok(r) => r,
-        Err(e) => {
-            problems.push(e.to_string());
-            None
-        }
-    };
+    if !server {
+        common.domain_resolver = match opt_resolver(obj) {
+            Ok(r) => r,
+            Err(e) => {
+                problems.push(e.to_string());
+                None
+            }
+        };
+    }
     common
 }
 
@@ -885,6 +1059,7 @@ fn parse_vpn_users(
     obj: &Map<String, Value>,
     what: &str,
     problems: &mut Vec<String>,
+    allow_address: bool,
 ) -> Vec<VpnUser> {
     let mut users = Vec::new();
     if let Some(values) = obj.get("users") {
@@ -898,15 +1073,32 @@ fn parse_vpn_users(
                         }
                         Some(user) => {
                             for key in user.keys() {
-                                if !["username", "password"].contains(&key.as_str()) {
+                                let known = key == "username"
+                                    || key == "password"
+                                    || (allow_address && key == "address");
+                                if !known {
                                     problems.push(format!(
                                         "{what} endpoint: users[{i}]: unknown field: {key}"
                                     ));
                                 }
                             }
+                            let address = if allow_address {
+                                let address = get_str_list(user, "address");
+                                for value in &address {
+                                    if value.parse::<std::net::IpAddr>().is_err() {
+                                        problems.push(format!(
+                                            "{what} endpoint: users[{i}]: invalid address: {value}"
+                                        ));
+                                    }
+                                }
+                                address
+                            } else {
+                                Vec::new()
+                            };
                             users.push(VpnUser {
                                 username: get_str(user, "username").unwrap_or_default(),
                                 password: get_str(user, "password").unwrap_or_default(),
+                                address,
                             });
                         }
                     }
@@ -948,40 +1140,17 @@ pub(crate) fn parse_masque_client(
         "address_mode",
         "advertise_routes",
         "warp",
-        "tcp_congestion_control",
         "h3_congestion_control",
-        "network",
-        // QUICOptions flattened (option/http.go).
-        "initial_packet_size",
-        "disable_path_mtu_discovery",
-        "idle_timeout",
-        "keep_alive_period",
-        "stream_receive_window",
-        "connection_receive_window",
-        "max_concurrent_streams",
-        "max_concurrent_bidirectional_streams",
-        "max_concurrent_unidirectional_streams",
     ];
-    allowed.extend(VPN_COMMON_KEYS);
+    // QUICOptions flattened (option/http.go); which subset is
+    // accepted depends on the HTTP version (checked below).
+    allowed.extend(QUIC_KEYS);
+    allowed.extend(VPN_DEVICE_KEYS);
+    allowed.extend(VPN_CLIENT_KEYS);
     allowed.extend(DIALER_EXTRA_KEYS);
-    let mut problems = vpn_problems(
-        obj,
-        what,
-        &allowed,
-        &[
-            "initial_packet_size",
-            "disable_path_mtu_discovery",
-            "idle_timeout",
-            "keep_alive_period",
-            "stream_receive_window",
-            "connection_receive_window",
-            "max_concurrent_streams",
-            "max_concurrent_bidirectional_streams",
-            "max_concurrent_unidirectional_streams",
-        ],
-    );
+    let mut problems = vpn_problems(obj, what, &allowed, &[]);
     let mut out = MasqueClientOptions {
-        common: parse_vpn_common(obj, what, &mut problems),
+        common: parse_vpn_common(obj, what, &mut problems, false),
         server: get_str(obj, "server").unwrap_or_default(),
         server_port: get_u16(obj, "server_port").unwrap_or(0),
         username: get_str(obj, "username").unwrap_or_default(),
@@ -992,7 +1161,6 @@ pub(crate) fn parse_masque_client(
         advertise_routes: get_str_list(obj, "advertise_routes"),
         ..Default::default()
     };
-    out.common.network = get_str_list(obj, "network");
     if out.server.is_empty() {
         problems.push(format!("{what} endpoint: missing server"));
     }
@@ -1031,17 +1199,25 @@ pub(crate) fn parse_masque_client(
     if !out.address_mode.is_empty() && out.address.is_empty() {
         problems.push("address_mode requires address".into());
     }
-    out.tcp_congestion_control = get_str(obj, "tcp_congestion_control").unwrap_or_default();
-    if !matches!(
-        out.tcp_congestion_control.as_str(),
-        "" | "reno" | "cubic" | "bbr"
-    ) {
-        problems.push(format!(
-            "unknown tcp_congestion_control: {}",
-            out.tcp_congestion_control
-        ));
+    // Flattened HTTP2/QUIC tuning (option/http.go
+    // unmarshalHTTPVersionOptions): version 1 accepts none,
+    // version 2 the HTTP2 subset, version 0/3 all QUICOptions.
+    let resolved_version = if out.version == 0 { 3 } else { out.version };
+    for key in QUIC_KEYS {
+        if obj.get(*key).is_none() {
+            continue;
+        }
+        let quic_only = matches!(*key, "initial_packet_size" | "disable_path_mtu_discovery");
+        if resolved_version == 1 || (resolved_version == 2 && quic_only) {
+            problems.push(format!("{what} endpoint: unknown field: {key}"));
+        }
     }
-    out.h3_congestion_control = get_str(obj, "h3_congestion_control").unwrap_or_default();
+    match parse_quic(obj, what) {
+        Ok(quic) => out.quic = quic,
+        Err(e) => problems.push(e.to_string()),
+    }
+    out.h3_congestion_control =
+        validate_h3_congestion(obj, what, &[resolved_version], &mut problems);
     if let Some(warp) = obj.get("warp").and_then(Value::as_object) {
         check_keys(
             warp,
@@ -1110,37 +1286,15 @@ pub(crate) fn parse_masque_server(
         "path",
         "address",
         "advertise_routes",
-        "initial_packet_size",
-        "disable_path_mtu_discovery",
-        "idle_timeout",
-        "keep_alive_period",
-        "stream_receive_window",
-        "connection_receive_window",
-        "max_concurrent_streams",
-        "max_concurrent_bidirectional_streams",
-        "max_concurrent_unidirectional_streams",
+        "h3_congestion_control",
     ];
-    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(QUIC_KEYS);
+    allowed.extend(VPN_DEVICE_KEYS);
     allowed.extend(LISTEN_KEYS);
-    let mut problems = vpn_problems(
-        obj,
-        what,
-        &allowed,
-        &[
-            "initial_packet_size",
-            "disable_path_mtu_discovery",
-            "idle_timeout",
-            "keep_alive_period",
-            "stream_receive_window",
-            "connection_receive_window",
-            "max_concurrent_streams",
-            "max_concurrent_bidirectional_streams",
-            "max_concurrent_unidirectional_streams",
-        ],
-    );
+    let mut problems = vpn_problems(obj, what, &allowed, &[]);
     let mut out = MasqueServerOptions {
-        common: parse_vpn_common(obj, what, &mut problems),
-        users: parse_vpn_users(obj, what, &mut problems),
+        common: parse_vpn_common(obj, what, &mut problems, true),
+        users: parse_vpn_users(obj, what, &mut problems, true),
         path: get_str(obj, "path").unwrap_or_default(),
         address: get_str_list(obj, "address"),
         advertise_routes: get_str_list(obj, "advertise_routes"),
@@ -1170,6 +1324,54 @@ pub(crate) fn parse_masque_server(
             problems.push(format!(
                 "{what} endpoint: version: unknown value: {version}"
             ));
+        }
+    }
+    // Versions() default is [1, 2, 3] (option/masque.go).
+    let versions: Vec<i64> = if out.versions.is_empty() {
+        vec![1, 2, 3]
+    } else {
+        out.versions.clone()
+    };
+    for key in QUIC_KEYS {
+        if obj.get(*key).is_none() {
+            continue;
+        }
+        let quic_only = matches!(*key, "initial_packet_size" | "disable_path_mtu_discovery");
+        if !versions.contains(&2) && !versions.contains(&3) || (quic_only && !versions.contains(&3))
+        {
+            problems.push(format!("{what} endpoint: unknown field: {key}"));
+        }
+    }
+    match parse_quic(obj, what) {
+        Ok(quic) => out.quic = quic,
+        Err(e) => problems.push(e.to_string()),
+    }
+    out.h3_congestion_control = validate_h3_congestion(obj, what, &versions, &mut problems);
+    // Reserved user addresses (protocol/masque/server.go).
+    {
+        let mut reserved_users: Vec<&str> = Vec::new();
+        for user in &out.users {
+            if user.address.is_empty() {
+                continue;
+            }
+            if user.username.is_empty() {
+                problems
+                    .push("masque user with reserved address requires a non-empty username".into());
+            }
+            if reserved_users.contains(&user.username.as_str())
+                || out
+                    .users
+                    .iter()
+                    .filter(|other| other.username == user.username)
+                    .count()
+                    > 1
+            {
+                problems.push(format!(
+                    "duplicate username with reserved address: {}",
+                    user.username
+                ));
+            }
+            reserved_users.push(&user.username);
         }
     }
     if out.address.is_empty() {
@@ -1399,15 +1601,14 @@ pub(crate) fn parse_openvpn_client(
         "handshake_window",
         "explicit_exit_notify",
     ];
-    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(VPN_DEVICE_KEYS);
+    allowed.extend(VPN_CLIENT_KEYS);
     allowed.extend(DIALER_EXTRA_KEYS);
     let mut problems = vpn_problems(
         obj,
         what,
         &allowed,
         &[
-            "servers",
-            "remote_random",
             "peer_address_ipv6",
             "topology",
             "auth_retry",
@@ -1443,7 +1644,9 @@ pub(crate) fn parse_openvpn_client(
         ],
     );
     let mut out = OpenVpnClientOptions {
-        common: parse_vpn_common(obj, what, &mut problems),
+        common: parse_vpn_common(obj, what, &mut problems, false),
+        remote_random: get_bool(obj, "remote_random"),
+        route_no_pull: get_bool(obj, "route_no_pull"),
         server: get_str(obj, "server").unwrap_or_default(),
         server_port: get_u16(obj, "server_port").unwrap_or(0),
         mode: get_str(obj, "mode").unwrap_or_default(),
@@ -1462,11 +1665,50 @@ pub(crate) fn parse_openvpn_client(
     };
     out.ping_interval = vpn_duration(obj, &mut problems, what, "ping_interval");
     out.tls = parse_openvpn_tls(obj, what, false, &mut problems);
-    if out.server.is_empty() {
-        problems.push(format!("{what} endpoint: missing server"));
+    // servers[] remotes (option/openvpn.go OpenVPNRemoteOptions:
+    // ServerOptions + network). The top-level server/server_port
+    // is the first remote when set.
+    if let Some(servers) = obj.get("servers") {
+        match servers.as_array() {
+            None => problems.push(format!("{what} endpoint: servers must be an array")),
+            Some(servers) => {
+                for (i, server) in servers.iter().enumerate() {
+                    match server.as_object() {
+                        None => problems
+                            .push(format!("{what} endpoint: servers[{i}] must be an object")),
+                        Some(server) => {
+                            for key in server.keys() {
+                                if !["server", "server_port", "network"].contains(&key.as_str()) {
+                                    problems.push(format!(
+                                        "{what} endpoint: servers[{i}]: unknown field: {key}"
+                                    ));
+                                }
+                            }
+                            let remote = OpenVpnRemote {
+                                server: get_str(server, "server").unwrap_or_default(),
+                                server_port: get_u16(server, "server_port").unwrap_or(0),
+                                network: get_str(server, "network").unwrap_or_default(),
+                            };
+                            if remote.server.is_empty() {
+                                problems
+                                    .push(format!("{what} endpoint: servers[{i}]: missing server"));
+                            }
+                            vpn_enum(
+                                &mut problems,
+                                what,
+                                "servers.network",
+                                &remote.network,
+                                &["", "udp", "udp4", "udp6", "tcp", "tcp4", "tcp6"],
+                            );
+                            out.servers.push(remote);
+                        }
+                    }
+                }
+            }
+        }
     }
-    if out.server_port == 0 {
-        problems.push(format!("{what} endpoint: missing server_port"));
+    if out.server.is_empty() && out.servers.is_empty() {
+        problems.push(format!("{what} endpoint: missing server"));
     }
     vpn_enum(
         &mut problems,
@@ -1544,7 +1786,7 @@ pub(crate) fn parse_openvpn_server(
         "renegotiate_packets",
         "handshake_window",
     ];
-    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(VPN_DEVICE_KEYS);
     allowed.extend(LISTEN_KEYS);
     let mut problems = vpn_problems(
         obj,
@@ -1573,12 +1815,12 @@ pub(crate) fn parse_openvpn_server(
         ],
     );
     let mut out = OpenVpnServerOptions {
-        common: parse_vpn_common(obj, what, &mut problems),
+        common: parse_vpn_common(obj, what, &mut problems, true),
         mode: get_str(obj, "mode").unwrap_or_default(),
         network: get_str(obj, "network").unwrap_or_default(),
         address: get_str_list(obj, "address"),
         peer_address: get_str(obj, "peer_address").unwrap_or_default(),
-        users: parse_vpn_users(obj, what, &mut problems),
+        users: parse_vpn_users(obj, what, &mut problems, false),
         static_key: get_str_list(obj, "static_key"),
         static_key_path: get_str(obj, "static_key_path").unwrap_or_default(),
         key_direction: get_str(obj, "key_direction").unwrap_or_default(),
@@ -1652,6 +1894,21 @@ pub(crate) fn parse_openvpn_server(
                                 transport: get_str(server, "transport").unwrap_or_default(),
                                 sni: get_str(server, "sni").unwrap_or_default(),
                             };
+                            // Only plain addresses can be pushed
+                            // (dhcp-option DNS); resolver metadata
+                            // would be silently lost otherwise.
+                            for (key, value) in [
+                                ("resolve_domains", !entry.resolve_domains.is_empty()),
+                                ("dnssec", !entry.dnssec.is_empty()),
+                                ("transport", !entry.transport.is_empty()),
+                                ("sni", !entry.sni.is_empty()),
+                            ] {
+                                if value {
+                                    problems.push(format!(
+                                        "{what} endpoint: unimplemented field: push.dns_servers.{key}"
+                                    ));
+                                }
+                            }
                             out.push_dns.extend(entry.addresses.iter().cloned());
                             out.push_dns_servers.push(entry);
                         }
@@ -1743,7 +2000,8 @@ pub(crate) fn parse_openconnect(
         "tls",
         "form_entries",
     ];
-    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(VPN_DEVICE_KEYS);
+    allowed.extend(VPN_CLIENT_KEYS);
     allowed.extend(DIALER_EXTRA_KEYS);
     let mut problems = vpn_problems(
         obj,
@@ -1765,7 +2023,7 @@ pub(crate) fn parse_openconnect(
         ],
     );
     let mut out = OpenConnectOptions {
-        common: parse_vpn_common(obj, what, &mut problems),
+        common: parse_vpn_common(obj, what, &mut problems, false),
         server: get_str(obj, "server").unwrap_or_default(),
         flavor: get_str(obj, "flavor").unwrap_or_default(),
         username: get_str(obj, "username").unwrap_or_default(),
@@ -1777,6 +2035,7 @@ pub(crate) fn parse_openconnect(
         version: get_str(obj, "version").unwrap_or_default(),
         local_hostname: get_str(obj, "local_hostname").unwrap_or_default(),
         no_udp: get_bool(obj, "no_udp"),
+        compression_disabled: get_bool(obj, "compression_disabled"),
         ipv6_disabled: get_bool(obj, "ipv6_disabled"),
         ..Default::default()
     };
@@ -1786,6 +2045,13 @@ pub(crate) fn parse_openconnect(
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0);
     out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");
+    vpn_enum(
+        &mut problems,
+        what,
+        "post_quantum",
+        &get_str(obj, "post_quantum").unwrap_or_default(),
+        &["", "preferred", "required"],
+    );
     if out.server.is_empty() {
         problems.push(format!("{what} endpoint: missing server"));
     }
@@ -1795,6 +2061,13 @@ pub(crate) fn parse_openconnect(
         "flavor",
         &out.flavor,
         &["", "anyconnect", "gp", "fortinet", "f5", "pulse", "nc"],
+    );
+    vpn_enum(
+        &mut problems,
+        what,
+        "compression_mode",
+        &get_str(obj, "compression_mode").unwrap_or_default(),
+        &["", "stateless", "all"],
     );
     if !out.flavor.is_empty() && out.flavor != "anyconnect" {
         problems.push(format!(
@@ -2026,7 +2299,8 @@ pub(crate) fn parse_ikev2_client(
         "client_key_path",
         "eap_tls",
     ];
-    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(VPN_DEVICE_KEYS);
+    allowed.extend(VPN_CLIENT_KEYS);
     allowed.extend(DIALER_EXTRA_KEYS);
     let mut problems = vpn_problems(
         obj,
@@ -2047,7 +2321,7 @@ pub(crate) fn parse_ikev2_client(
     );
     let (ike_proposals, esp_proposals) = parse_ike_proposals(obj, what, &mut problems);
     let mut out = IkeV2ClientOptions {
-        common: parse_vpn_common(obj, what, &mut problems),
+        common: parse_vpn_common(obj, what, &mut problems, false),
         server: get_str(obj, "server").unwrap_or_default(),
         server_port: get_u16(obj, "server_port").unwrap_or(0),
         ike_proposals,
@@ -2064,11 +2338,15 @@ pub(crate) fn parse_ikev2_client(
         ..Default::default()
     };
     out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");
+    vpn_enum(
+        &mut problems,
+        what,
+        "post_quantum",
+        &get_str(obj, "post_quantum").unwrap_or_default(),
+        &["", "preferred", "required"],
+    );
     if out.server.is_empty() {
         problems.push(format!("{what} endpoint: missing server"));
-    }
-    if out.server_port == 0 {
-        problems.push(format!("{what} endpoint: missing server_port"));
     }
     vpn_enum(
         &mut problems,
@@ -2117,7 +2395,7 @@ pub(crate) fn parse_ikev2_server(
         "dns",
         "split_dns_domains",
     ];
-    allowed.extend(VPN_COMMON_KEYS);
+    allowed.extend(VPN_DEVICE_KEYS);
     allowed.extend(LISTEN_KEYS);
     let mut problems = vpn_problems(
         obj,
@@ -2138,7 +2416,7 @@ pub(crate) fn parse_ikev2_server(
     );
     let (ike_proposals, esp_proposals) = parse_ike_proposals(obj, what, &mut problems);
     let mut out = IkeV2ServerOptions {
-        common: parse_vpn_common(obj, what, &mut problems),
+        common: parse_vpn_common(obj, what, &mut problems, true),
         ike_proposals,
         esp_proposals,
         nat_traversal_port: get_u16(obj, "nat_traversal_port").unwrap_or(0),
@@ -2148,13 +2426,20 @@ pub(crate) fn parse_ikev2_server(
         key: get_str_list(obj, "key"),
         key_path: get_str(obj, "key_path").unwrap_or_default(),
         pre_shared_key: get_str(obj, "pre_shared_key").unwrap_or_default(),
-        users: parse_vpn_users(obj, what, &mut problems),
+        users: parse_vpn_users(obj, what, &mut problems, false),
         address: get_str_list(obj, "address"),
         advertise_routes: get_str_list(obj, "advertise_routes"),
         dns: get_str_list(obj, "dns"),
         ..Default::default()
     };
     out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");
+    vpn_enum(
+        &mut problems,
+        what,
+        "post_quantum",
+        &get_str(obj, "post_quantum").unwrap_or_default(),
+        &["", "preferred", "required"],
+    );
     match parse_listen(obj, what) {
         Ok(listen) => out.listen = listen,
         Err(e) => problems.push(e.to_string()),
