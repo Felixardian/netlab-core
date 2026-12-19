@@ -104,6 +104,36 @@ pub struct NtpOptions {
     pub dialer: common::DialerOptions,
 }
 
+impl NtpOptions {
+    /// sing `common/ntp` NewService: an empty/invalid server
+    /// defaults to `time.apple.com` (never a startup error).
+    pub fn server_or_default(&self) -> &str {
+        self.server
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("time.apple.com")
+    }
+
+    /// sing `common/ntp` NewService: port 0 defaults to 123.
+    pub fn server_port_or_default(&self) -> u16 {
+        match self.server_port {
+            Some(port) if port != 0 => port,
+            _ => 123,
+        }
+    }
+
+    /// sing `common/ntp` NewService: interval <= 0 (unset, "0",
+    /// or negative) defaults to 30 minutes; a positive interval
+    /// is used as-is.
+    pub fn interval_or_default(&self) -> std::time::Duration {
+        self.interval
+            .as_deref()
+            .and_then(parse_duration)
+            .filter(|d| !d.is_zero())
+            .unwrap_or(std::time::Duration::from_secs(30 * 60))
+    }
+}
+
 const DIALER_KEYS: &[&str] = &[
     "detour",
     "domain_resolver",
@@ -144,11 +174,14 @@ fn unimplemented_dialer(obj: &Map<String, Value>) -> Vec<String> {
 }
 
 fn domain_resolver_tag(obj: &Map<String, Value>) -> Option<String> {
+    // An empty server tag is "no explicit resolver" upstream
+    // (`common/dialer` NewWithOptions checks Server != "").
     match obj.get("domain_resolver") {
         Some(Value::String(s)) => Some(s.clone()),
         Some(Value::Object(o)) => get_str(o, "server"),
         _ => None,
     }
+    .filter(|s| !s.is_empty())
 }
 
 pub(crate) fn parse_ntp(v: &Value) -> Result<NtpOptions, ConfigError> {
@@ -162,19 +195,33 @@ pub(crate) fn parse_ntp(v: &Value) -> Result<NtpOptions, ConfigError> {
     ];
     allowed.extend_from_slice(DIALER_KEYS);
     check_keys(obj, &allowed, "ntp")?;
-    let interval = get_str(obj, "interval");
-    if let Some(interval) = &interval {
-        if parse_duration(interval).is_none() {
+    // badoption.Duration accepts negative values; sing
+    // `common/ntp` NewService maps interval <= 0 to 30m, so a
+    // negative interval is stored as unset (same effective
+    // value) instead of a parse error.
+    let interval = match get_str(obj, "interval") {
+        Some(interval) if parse_duration(&interval).is_some() => Some(interval),
+        Some(interval)
+            if interval
+                .strip_prefix('-')
+                .is_some_and(|rest| parse_duration(rest).is_some()) =>
+        {
+            None
+        }
+        Some(interval) => {
             return Err(invalid(format!("ntp: invalid interval: {interval}")));
         }
-    }
+        None => None,
+    };
     Ok(NtpOptions {
         enabled: get_bool(obj, "enabled"),
         interval,
         write_to_system: get_bool(obj, "write_to_system"),
         server: get_str(obj, "server").filter(|s| !s.is_empty()),
         server_port: get_u16(obj, "server_port"),
-        detour: get_str(obj, "detour"),
+        // Empty detour is "no detour" upstream
+        // (`common/dialer` NewWithOptions checks Detour != "").
+        detour: get_str(obj, "detour").filter(|s| !s.is_empty()),
         domain_resolver: domain_resolver_tag(obj),
         domain_strategy: opt_resolver(obj)?.and_then(|r| r.strategy),
         dialer: parse_dialer_options(obj, "ntp")?,

@@ -54,9 +54,28 @@
 //!   blocks startup (deviation: upstream downloads during
 //!   Start; backgrounding keeps a dead download URL from
 //!   stalling the VPN, the UI appears once fetched).
-//! - NTP: direct UDP only (detour rejected), write_to_system
-//!   rejected, synced offset is exposed via `ntp_status()` but
-//!   not yet fed into TLS verification (upstream TimeService).
+//! - NTP (sing `common/ntp` service.go/message.go/ntp.go,
+//!   wiring in `box.go`): server defaults to time.apple.com,
+//!   port 0 to 123, interval <= 0 to 30m; the first sync blocks
+//!   startup (failure only logs, as upstream Start), then a
+//!   ticker-grid loop re-syncs; detour dials UDP through the
+//!   named outbound (domain passed through unless an explicit
+//!   domain_resolver resolves it first, `common/dialer`
+//!   NewWithOptions); write_to_system sets the system clock
+//!   after each sync on Linux (clock_settime; upstream
+//!   settimeofday on linux/darwin, SetSystemTime on windows,
+//!   ErrInvalid elsewhere incl. Android — darwin/windows are
+//!   not implemented here and log the failure like upstream
+//!   logs a SetSystemTime error; no host SecurityPolicy is
+//!   modeled, matching upstream's nil-policy allow). The
+//!   synced offset is exposed via `ntp_status()` and
+//!   `time_now()` (upstream TimeService.TimeFunc), but is NOT
+//!   yet fed into the TLS/REALITY/uTLS/vmess/shadowsocks-2022/
+//!   IKEv2/MASQUE/urltest time consumers upstream wires via
+//!   `ntp.TimeFuncFromContext` — those still read the system
+//!   clock. There is no pause manager in this kernel, so the
+//!   upstream pause/wake re-sync (service/pause RegisterTicker)
+//!   does not happen; the ticker simply resumes after wake.
 
 use crate::{geo, Engine};
 use common::{msg, BoxStream, CoreError, LogLevel, Logger, Target};
@@ -101,8 +120,12 @@ pub struct ConnectionInfo {
 pub struct NtpStatus {
     pub server: Option<String>,
     pub last_sync_unix: Option<u64>,
-    /// Server time minus local time at last sync, milliseconds.
+    /// Clock offset at last sync, milliseconds (upstream
+    /// `clockOffset`; add to local time for corrected time).
     pub offset_ms: Option<i64>,
+    /// Same offset at nanosecond precision (upstream
+    /// time.Duration); `time_now()` applies this one.
+    pub offset_nanos: Option<i64>,
     pub last_error: Option<String>,
 }
 
@@ -559,6 +582,22 @@ impl Engine {
         self.ntp_status.lock().unwrap().clone()
     }
 
+    /// Upstream TimeService.TimeFunc (sing `common/ntp`
+    /// service.go): system time plus the last synced clock
+    /// offset; plain system time before the first sync or when
+    /// NTP is disabled. NOTE: the TLS/REALITY/uTLS/vmess/
+    /// shadowsocks-2022/IKEv2/MASQUE/urltest consumers upstream
+    /// feeds from this are not wired yet (see module docs).
+    pub fn time_now(&self) -> SystemTime {
+        let offset_nanos = self.ntp_status.lock().unwrap().offset_nanos.unwrap_or(0);
+        apply_offset(SystemTime::now(), offset_nanos)
+    }
+
+    /// Last synced clock offset in nanoseconds, if any.
+    pub fn time_offset_nanos(&self) -> Option<i64> {
+        self.ntp_status.lock().unwrap().offset_nanos
+    }
+
     /// Bound clash_api address once started (external_controller
     /// may use port 0 in tests; upstream requires a real port).
     pub fn clash_api_addr(&self) -> Option<SocketAddr> {
@@ -597,17 +636,9 @@ impl Engine {
         {
             bad.push("certificate store/custom roots unimplemented".into());
         }
-        if options.ntp.enabled {
-            if options.ntp.write_to_system {
-                bad.push("ntp.write_to_system unimplemented".into());
-            }
-            if options.ntp.detour.is_some() {
-                bad.push("ntp.detour unimplemented (direct UDP only)".into());
-            }
-            if options.ntp.server.is_none() {
-                bad.push("ntp.server is required when ntp.enabled".into());
-            }
-        }
+        // ntp: enabled/detour/write_to_system/default server
+        // are all implemented in start_ntp (sing common/ntp);
+        // nothing to reject here.
         let exp = &options.experimental;
         if let Some(cache) = &exp.cache_file {
             if cache.enabled && cache.buffer_size.is_some_and(|n| n > 0) {
@@ -679,7 +710,10 @@ impl Engine {
         }
         self.start_v2ray_api().await?;
         if self.options.ntp.enabled {
-            self.start_ntp();
+            // box.go start(): ntpService.Start() blocks on the
+            // first sync before inbounds start; a sync failure
+            // only logs (sing common/ntp Service.Start).
+            self.start_ntp().await;
         }
         if self.processing.active() {
             self.processing.clone().start_cron(self.clone());
@@ -1058,96 +1092,317 @@ impl Engine {
         })
     }
 
-    fn start_ntp(self: &Arc<Self>) {
-        let interval = self
-            .options
-            .ntp
-            .interval
-            .as_deref()
-            .and_then(option::parse_duration)
-            .filter(|d| !d.is_zero())
-            .unwrap_or(Duration::from_secs(30 * 60));
-        let engine = self.clone();
+    /// sing `common/ntp` Service.Start: first sync blocks
+    /// (failure only logs "initialize time"), then the ticker
+    /// loop re-syncs every interval on a fixed grid.
+    async fn start_ntp(self: &Arc<Self>) {
+        match self.ntp_update().await {
+            Ok(_) => self.log(
+                LogLevel::Info,
+                format!("updated time: {}", format_ntp_time(self.time_now())),
+            ),
+            Err(e) => self.log(LogLevel::Error, format!("initialize time: {e}")),
+        }
+        let interval = self.options.ntp.interval_or_default();
+        // Weak: no engine Close hook exists to cancel this loop
+        // (upstream Service.Close stops the ticker); holding a
+        // Weak lets the engine drop and the loop exit at the
+        // next wake check instead of leaking the engine.
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
+            let start = Instant::now();
+            let mut tick: u128 = 1;
             loop {
-                let _ = engine.ntp_sync_once().await;
-                tokio::time::sleep(interval).await;
+                // Wait for the next grid tick (start + tick *
+                // interval), waking at least once a minute to
+                // notice engine drop. Go time.Ticker grid: a
+                // slow sync does not shift later ticks, and
+                // ticks missed during a sync collapse into one
+                // immediate re-sync (channel buffer 1).
+                loop {
+                    let target = interval
+                        .checked_mul(u32::try_from(tick).unwrap_or(u32::MAX))
+                        .unwrap_or(Duration::MAX);
+                    let elapsed = start.elapsed();
+                    if elapsed >= target {
+                        break;
+                    }
+                    if weak.upgrade().is_none() {
+                        return;
+                    }
+                    tokio::time::sleep((target - elapsed).min(Duration::from_secs(60))).await;
+                }
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                match engine.ntp_update().await {
+                    Ok(_) => engine.log(
+                        LogLevel::Info,
+                        format!("updated time: {}", format_ntp_time(engine.time_now())),
+                    ),
+                    Err(e) => engine.log(LogLevel::Error, format!("update time: {e}")),
+                }
+                tick = ntp_next_tick(tick, start.elapsed(), interval);
             }
         });
     }
 
-    /// One NTP sync (RFC 5905 client request). Offset is stored in
-    /// `ntp_status()`; system clock is never touched.
+    /// One NTP sync, logged like the periodic update (sing
+    /// `common/ntp` updateOnce). Public for host/tests; the
+    /// startup sync goes through ntp_update directly so its
+    /// failure logs as "initialize time".
     pub async fn ntp_sync_once(self: &Arc<Self>) -> Result<NtpStatus, CoreError> {
-        let server = self
-            .options
-            .ntp
-            .server
-            .clone()
-            .ok_or_else(|| msg("ntp: server not configured"))?;
-        let port = self.options.ntp.server_port.unwrap_or(123);
+        match self.ntp_update().await {
+            Ok(status) => {
+                self.log(
+                    LogLevel::Info,
+                    format!("updated time: {}", format_ntp_time(self.time_now())),
+                );
+                Ok(status)
+            }
+            Err(e) => {
+                self.log(LogLevel::Error, format!("update time: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// sing `common/ntp` Service.update: exchange, store the
+    /// clock offset, then write_to_system if configured (a
+    /// write failure only logs, upstream behavior). No
+    /// response validation: upstream Exchange/update never
+    /// call Response.Validate, so kiss-of-death/stratum/mode
+    /// are not checked.
+    async fn ntp_update(self: &Arc<Self>) -> Result<NtpStatus, CoreError> {
+        let server = self.options.ntp.server_or_default().to_string();
+        let port = self.options.ntp.server_port_or_default();
         let result = self.ntp_exchange(&server, port).await;
         {
             let mut status = self.ntp_status.lock().unwrap();
             status.server = Some(format!("{server}:{port}"));
             match &result {
-                Ok(offset_ms) => {
+                Ok(offset_nanos) => {
                     status.last_sync_unix = Some(unix_now());
-                    status.offset_ms = Some(*offset_ms);
+                    status.offset_nanos = Some(*offset_nanos);
+                    status.offset_ms = Some(offset_nanos / 1_000_000);
                     status.last_error = None;
-                    self.log(
-                        LogLevel::Info,
-                        format!("ntp: synced with {server}:{port}, offset {offset_ms}ms"),
-                    );
                 }
                 Err(e) => {
                     status.last_error = Some(e.to_string());
-                    self.log(LogLevel::Warn, format!("ntp: sync failed: {e}"));
                 }
             }
         }
-        result.map(|_| self.ntp_status())
+        let _ = result?;
+        if self.options.ntp.write_to_system {
+            if let Err(e) = set_system_time(self.time_now()) {
+                self.log(LogLevel::Error, format!("write time to system: {e}"));
+            }
+        }
+        Ok(self.ntp_status())
     }
 
+    /// sing `common/ntp` Exchange over the configured dialer:
+    /// detour outbound UDP, or direct UDP with dialer socket
+    /// options. Returns the clock offset in nanoseconds.
     async fn ntp_exchange(self: &Arc<Self>, server: &str, port: u16) -> Result<i64, CoreError> {
+        if let Some(detour) = self.options.ntp.detour.as_deref() {
+            // common/dialer NewWithOptions: with a detour, a
+            // domain server is resolved locally only when an
+            // explicit domain_resolver is set; otherwise the
+            // domain is passed to the detour outbound. Other
+            // dialer socket options are ignored with a detour
+            // upstream too (only udp_gso is carried over).
+            let dst =
+                if ntp_detour_resolves_locally(server, self.options.ntp.domain_resolver.as_deref())
+                {
+                    let ip = self.ntp_resolve(server).await?;
+                    common::UdpAddr::new(ip.to_string(), port)
+                } else {
+                    common::UdpAddr::new(server.to_string(), port)
+                };
+            let leaf = self.resolve_group_network(detour, 0, "udp")?;
+            let conn = Box::pin(self.listen_packet_leaf(&leaf, &dst, "", 0)).await?;
+            let request = ntp_request();
+            // Exchange sets a 5s deadline covering write+read.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let sent = SystemTime::now();
+                conn.send_to(&request, &dst).await?;
+                let (_src, payload) = conn.recv_from().await?;
+                let received = SystemTime::now();
+                ntp_clock_offset_nanos(&payload, sent, received)
+            })
+            .await
+            .map_err(|_| msg("ntp: sync timeout"))?
+        } else {
+            let ip = self.ntp_resolve(server).await?;
+            let socket = common::with_dialer_options(
+                self.options.ntp.dialer.clone(),
+                common::bind_udp(
+                    if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }
+                        .parse()
+                        .unwrap(),
+                ),
+            )
+            .await?;
+            socket.connect((ip, port)).await?;
+            let request = ntp_request();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let sent = SystemTime::now();
+                socket.send(&request).await?;
+                let mut buf = [0u8; 512];
+                let n = socket.recv(&mut buf).await?;
+                let received = SystemTime::now();
+                ntp_clock_offset_nanos(&buf[..n], sent, received)
+            })
+            .await
+            .map_err(|_| msg("ntp: sync timeout"))?
+        }
+    }
+
+    async fn ntp_resolve(self: &Arc<Self>, server: &str) -> Result<std::net::IpAddr, CoreError> {
         let ips = self
             .resolve_domain(
                 server,
-                self.options.ntp.domain_resolver.as_deref(),
-                self.options.ntp.domain_strategy.as_deref(),
+                self.options
+                    .ntp
+                    .domain_resolver
+                    .as_deref()
+                    .filter(|s| !s.is_empty()),
+                self.options
+                    .ntp
+                    .domain_strategy
+                    .as_deref()
+                    .filter(|s| !s.is_empty()),
                 "",
                 true,
             )
             .await?;
-        let ip = *ips.first().ok_or_else(|| msg("ntp: no server address"))?;
-        let socket = common::with_dialer_options(
-            self.options.ntp.dialer.clone(),
-            common::bind_udp(
-                if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }
-                    .parse()
-                    .unwrap(),
-            ),
-        )
-        .await?;
-        socket.connect((ip, port)).await?;
-        let sent = SystemTime::now();
-        socket.send(&ntp_request(sent)).await?;
-        let mut buf = [0u8; 512];
-        let n = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut buf))
-            .await
-            .map_err(|_| msg("ntp: sync timeout"))??;
-        let received = SystemTime::now();
-        ntp_offset_ms(&buf[..n], sent, received)
+        ips.first()
+            .copied()
+            .ok_or_else(|| msg("ntp: no server address"))
     }
 }
 
-/// RFC 5905 client packet: LI=0, VN=4, Mode=3, transmit timestamp.
-pub(crate) fn ntp_request(now: SystemTime) -> [u8; 48] {
+/// Whether a detour NTP exchange resolves the server domain
+/// locally before dialing (common/dialer NewWithOptions:
+/// detour + explicit domain_resolver server).
+pub(crate) fn ntp_detour_resolves_locally(server: &str, domain_resolver: Option<&str>) -> bool {
+    server.parse::<std::net::IpAddr>().is_err()
+        && domain_resolver.is_some_and(|tag| !tag.is_empty())
+}
+
+/// Next ticker grid index after a sync that finished at
+/// `elapsed` (Go time.Ticker: missed ticks collapse into one
+/// queued tick, so at most one immediate re-sync).
+pub(crate) fn ntp_next_tick(tick: u128, elapsed: Duration, interval: Duration) -> u128 {
+    let next = tick + 1;
+    if interval.is_zero() {
+        return next;
+    }
+    // If at least one whole tick beyond `next` was missed,
+    // jump to the last grid point already reached: that tick
+    // fires immediately (the one queued tick), the following
+    // one is in the future again.
+    let reached = elapsed.as_nanos() / interval.as_nanos();
+    if reached > next {
+        reached
+    } else {
+        next
+    }
+}
+
+fn apply_offset(now: SystemTime, offset_nanos: i64) -> SystemTime {
+    // Checked: a bogus server can report an offset near the
+    // i64-nanosecond range; upstream time.Add saturates
+    // instead of panicking.
+    if offset_nanos >= 0 {
+        now.checked_add(Duration::from_nanos(offset_nanos as u64))
+            .unwrap_or(now)
+    } else {
+        now.checked_sub(Duration::from_nanos(offset_nanos.unsigned_abs()))
+            .unwrap_or(now)
+    }
+}
+
+/// sing `common/ntp` TimeLayout in local time:
+/// "2006-01-02 15:04:05 -0700".
+fn format_ntp_time(now: SystemTime) -> String {
+    let unix_secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(|e| -(e.duration().as_secs() as i64));
+    let Ok(timestamp) = jiff::Timestamp::from_second(unix_secs) else {
+        return format!("{unix_secs} (unix)");
+    };
+    let zoned = timestamp.to_zoned(jiff::tz::TimeZone::system());
+    let offset_secs = zoned.offset().seconds();
+    let sign = if offset_secs < 0 { '-' } else { '+' };
+    let offset_abs = offset_secs.unsigned_abs();
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {sign}{:02}{:02}",
+        zoned.year(),
+        zoned.month(),
+        zoned.day(),
+        zoned.hour(),
+        zoned.minute(),
+        zoned.second(),
+        offset_abs / 3600,
+        (offset_abs % 3600) / 60,
+    )
+}
+
+/// sing `common/ntp` SetSystemTime: settimeofday on
+/// linux/darwin, SetSystemTime on windows, ErrInvalid on
+/// other platforms (including Android). Implemented here for
+/// Linux via clock_settime(CLOCK_REALTIME) (same effect);
+/// darwin/windows return an explicit error, which the caller
+/// logs like upstream logs a SetSystemTime failure.
+fn set_system_time(now: SystemTime) -> Result<(), CoreError> {
+    #[cfg(target_os = "linux")]
+    {
+        let unix = now
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| msg("set system time: time before unix epoch"))?;
+        let timespec = libc::timespec {
+            tv_sec: unix.as_secs() as libc::time_t,
+            tv_nsec: i64::from(unix.subsec_nanos()) as _,
+        };
+        let rc = unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &timespec) };
+        if rc != 0 {
+            return Err(msg(format!(
+                "set system time: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = now;
+        Err(msg(
+            "set system time: unsupported on this platform (write_to_system)",
+        ))
+    }
+}
+
+/// sing `common/ntp` Exchange request packet: LI=3
+/// (LeapNotInSync), VN=4, Mode=3 (client), transmit timestamp
+/// filled with 8 random bytes (upstream anti-spoofing; falls
+/// back to the current timestamp if the RNG fails).
+pub(crate) fn ntp_request() -> [u8; 48] {
+    let mut transmit = [0u8; 8];
+    if getrandom::fill(&mut transmit).is_err() {
+        let (secs, frac) = ntp_timestamp(SystemTime::now());
+        transmit[0..4].copy_from_slice(&secs.to_be_bytes());
+        transmit[4..8].copy_from_slice(&frac.to_be_bytes());
+    }
+    ntp_request_with_transmit(transmit)
+}
+
+pub(crate) fn ntp_request_with_transmit(transmit: [u8; 8]) -> [u8; 48] {
     let mut packet = [0u8; 48];
-    packet[0] = 0b00_100_011;
-    let (secs, frac) = ntp_timestamp(now);
-    packet[40..44].copy_from_slice(&secs.to_be_bytes());
-    packet[44..48].copy_from_slice(&frac.to_be_bytes());
+    packet[0] = 0b11_100_011;
+    packet[40..48].copy_from_slice(&transmit);
     packet
 }
 
@@ -1159,43 +1414,44 @@ fn ntp_timestamp(now: SystemTime) -> (u32, u32) {
     (secs, frac)
 }
 
-fn ntp_to_unix_ms(secs: u32, frac: u32) -> i64 {
-    (secs as i64 - 2_208_988_800) * 1000 + ((frac as u64 * 1000) >> 32) as i64
+/// Unix nanoseconds for an NTP timestamp field (sing
+/// `common/ntp` ntpTime.Time: 1900 epoch plus the fixed-point
+/// duration, no era unwrapping).
+fn ntp_field_unix_nanos(field: &[u8]) -> i128 {
+    let secs = u32::from_be_bytes(field[0..4].try_into().unwrap()) as i128;
+    let frac = u32::from_be_bytes(field[4..8].try_into().unwrap()) as i128;
+    (secs - 2_208_988_800) * 1_000_000_000 + ((frac * 1_000_000_000) >> 32)
 }
 
-/// Offset from a server response: server transmit time minus the
-/// local midpoint of send/receive (simplified, no root-delay
-/// filtering; deviation from sing common/ntp).
-pub(crate) fn ntp_offset_ms(
+fn unix_nanos(now: SystemTime) -> i128 {
+    match now.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    }
+}
+
+/// Clock offset from a server response, sing `common/ntp`
+/// message.go offset(): ((receive - origin) + (transmit -
+/// destination)) / 2, where origin is the local send time
+/// (upstream overwrites the echoed origin timestamp with it)
+/// and destination is the local receive time. No validation
+/// of mode/stratum/leap/timestamps: upstream Exchange never
+/// calls Response.Validate. A short packet is the only error
+/// (upstream binary.Read unexpected EOF).
+pub(crate) fn ntp_clock_offset_nanos(
     response: &[u8],
     sent: SystemTime,
     received: SystemTime,
 ) -> Result<i64, CoreError> {
     if response.len() < 48 {
-        return Err(msg("ntp: short response"));
+        return Err(msg("unexpected EOF"));
     }
-    let mode = response[0] & 0b111;
-    if mode != 4 && mode != 5 {
-        return Err(msg(format!("ntp: unexpected mode {mode}")));
-    }
-    if response[1] == 0 {
-        return Err(msg("ntp: kiss-o'-death / unsynchronized response"));
-    }
-    let secs = u32::from_be_bytes(response[40..44].try_into().unwrap());
-    let frac = u32::from_be_bytes(response[44..48].try_into().unwrap());
-    if secs == 0 {
-        return Err(msg("ntp: zero transmit timestamp"));
-    }
-    let server_ms = ntp_to_unix_ms(secs, frac);
-    let sent_ms = sent
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let received_ms = received
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    Ok(server_ms - (sent_ms + received_ms) / 2)
+    let org = unix_nanos(sent);
+    let rec = ntp_field_unix_nanos(&response[32..40]);
+    let xmt = ntp_field_unix_nanos(&response[40..48]);
+    let dst = unix_nanos(received);
+    let offset = ((rec - org) + (xmt - dst)) / 2;
+    Ok(offset.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
 }
 
 // ---- clash_api (experimental/clashapi) ----
@@ -3076,5 +3332,66 @@ impl Engine {
             }
             _ => (12, None), // UNIMPLEMENTED
         }
+    }
+}
+
+#[cfg(test)]
+mod ntp_tests {
+    use super::*;
+
+    fn response(rec_unix_secs: i64, xmt_unix_secs: i64) -> [u8; 48] {
+        let mut packet = [0u8; 48];
+        // Deliberately invalid per RFC 5905 (LI=3, mode=3,
+        // stratum=0 kiss-of-death): upstream accepts it.
+        packet[0] = 0b11_100_011;
+        packet[1] = 0;
+        for (at, secs) in [(32, rec_unix_secs), (40, xmt_unix_secs)] {
+            let ntp_secs = (secs + 2_208_988_800) as u32;
+            packet[at..at + 4].copy_from_slice(&ntp_secs.to_be_bytes());
+        }
+        packet
+    }
+
+    #[test]
+    fn request_header_and_transmit() {
+        let packet = ntp_request_with_transmit([1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(packet[0], 0b11_100_011);
+        assert_eq!(&packet[40..48], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(packet[1..40].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn offset_formula_no_validation() {
+        // Sent at unix 1000, received at 1002 (2s RTT); server
+        // received at 1011 and transmitted at 1011 (server
+        // clock 10s ahead, no server processing time):
+        // offset = ((1011-1000) + (1011-1002)) / 2 = 10s.
+        let sent = UNIX_EPOCH + Duration::from_secs(1000);
+        let received = UNIX_EPOCH + Duration::from_secs(1002);
+        let offset = ntp_clock_offset_nanos(&response(1011, 1011), sent, received).unwrap();
+        assert_eq!(offset, 10_000_000_000);
+        // Short packet is the only rejection.
+        assert!(ntp_clock_offset_nanos(&[0u8; 47], sent, received).is_err());
+    }
+
+    #[test]
+    fn detour_resolve_locally_rule() {
+        assert!(ntp_detour_resolves_locally("time.apple.com", Some("local")));
+        assert!(!ntp_detour_resolves_locally("time.apple.com", None));
+        assert!(!ntp_detour_resolves_locally("time.apple.com", Some("")));
+        assert!(!ntp_detour_resolves_locally("127.0.0.1", Some("local")));
+    }
+
+    #[test]
+    fn ticker_grid_collapses_missed_ticks() {
+        let interval = Duration::from_secs(10);
+        // Sync for tick 1 finished at 15s: next is tick 2 (20s).
+        assert_eq!(ntp_next_tick(1, Duration::from_secs(15), interval), 2);
+        // Finished at 25s: tick 2 already due, fires now.
+        assert_eq!(ntp_next_tick(1, Duration::from_secs(25), interval), 2);
+        // Finished at 35s: ticks 2 and 3 missed, collapse to
+        // one immediate sync (tick 3), then tick 4 at 40s.
+        assert_eq!(ntp_next_tick(1, Duration::from_secs(35), interval), 3);
+        assert_eq!(ntp_next_tick(3, Duration::from_secs(35), interval), 4);
     }
 }

@@ -506,13 +506,17 @@ async fn ntp_sync_real_udp() {
         Ok("1"),
         "SINGBOX_RUST_UDP_TESTS=1 required for real UDP test"
     );
-    // Mock NTP server: mode 4, stratum 1, transmit = now.
+    // Mock NTP server: mode 4, stratum 1, receive/transmit =
+    // now (sing common/ntp offset uses both timestamps).
     let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = server.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = [0u8; 512];
         while let Ok((n, peer)) = server.recv_from(&mut buf).await {
             assert!(n >= 48);
+            // Request: LI=3, VN=4, Mode=3 (sing common/ntp
+            // Exchange).
+            assert_eq!(buf[0], 0b11_100_011);
             let mut resp = [0u8; 48];
             resp[0] = 0b00_100_100;
             resp[1] = 1;
@@ -520,6 +524,7 @@ async fn ntp_sync_real_udp() {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap();
             let secs = (unix.as_secs() + 2_208_988_800) as u32;
+            resp[32..36].copy_from_slice(&secs.to_be_bytes());
             resp[40..44].copy_from_slice(&secs.to_be_bytes());
             let _ = server.send_to(&resp, peer).await;
         }
@@ -534,9 +539,106 @@ async fn ntp_sync_real_udp() {
     );
     let engine: Arc<Engine> = Engine::new(option::parse(&config).unwrap());
     engine.start_services().await.unwrap();
+    // First sync blocks startup (sing common/ntp Service.Start):
+    // already synced before any manual sync.
+    let status = engine.ntp_status();
+    assert!(status.last_sync_unix.is_some(), "{status:?}");
+    assert!(status.offset_ms.unwrap().abs() < 5000, "{status:?}");
+    assert!(status.offset_nanos.is_some(), "{status:?}");
     let status = engine.ntp_sync_once().await.unwrap();
     assert!(status.last_sync_unix.is_some());
     assert!(status.offset_ms.unwrap().abs() < 5000, "{status:?}");
+}
+
+#[test]
+fn ntp_option_defaults() {
+    // sing common/ntp NewService defaults: time.apple.com,
+    // port 123, interval 30m for unset/0/negative.
+    let options = option::parse(r#"{"ntp": {"enabled": true}}"#).unwrap();
+    assert_eq!(options.ntp.server_or_default(), "time.apple.com");
+    assert_eq!(options.ntp.server_port_or_default(), 123);
+    assert_eq!(
+        options.ntp.interval_or_default(),
+        std::time::Duration::from_secs(30 * 60)
+    );
+    let options = option::parse(
+        r#"{"ntp": {"enabled": true, "server": "", "server_port": 0,
+                    "interval": "-5s", "detour": "",
+                    "domain_resolver": ""}}"#,
+    )
+    .unwrap();
+    assert_eq!(options.ntp.server_or_default(), "time.apple.com");
+    assert_eq!(options.ntp.server_port_or_default(), 123);
+    assert_eq!(
+        options.ntp.interval_or_default(),
+        std::time::Duration::from_secs(30 * 60)
+    );
+    assert!(options.ntp.detour.is_none());
+    assert!(options.ntp.domain_resolver.is_none());
+    let options = option::parse(r#"{"ntp": {"enabled": true, "interval": "0s"}}"#).unwrap();
+    assert_eq!(
+        options.ntp.interval_or_default(),
+        std::time::Duration::from_secs(30 * 60)
+    );
+    let options = option::parse(r#"{"ntp": {"enabled": true, "interval": "5m"}}"#).unwrap();
+    assert_eq!(
+        options.ntp.interval_or_default(),
+        std::time::Duration::from_secs(5 * 60)
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn ntp_detour_and_unvalidated_response_real_udp() {
+    assert_eq!(
+        std::env::var("SINGBOX_RUST_UDP_TESTS").as_deref(),
+        Ok("1"),
+        "SINGBOX_RUST_UDP_TESTS=1 required for real UDP test"
+    );
+    // Mock server replying with a kiss-of-death-shaped packet
+    // (stratum 0, LI=3) whose clock is 2s ahead: upstream
+    // Exchange never validates, offset = +2s.
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = server.recv_from(&mut buf).await {
+            assert!(n >= 48);
+            let mut resp = [0u8; 48];
+            resp[0] = 0b11_100_100;
+            resp[1] = 0;
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            let secs = (unix.as_secs() + 2 + 2_208_988_800) as u32;
+            resp[32..36].copy_from_slice(&secs.to_be_bytes());
+            resp[40..44].copy_from_slice(&secs.to_be_bytes());
+            let _ = server.send_to(&resp, peer).await;
+        }
+    });
+    // detour through the direct outbound; write_to_system off
+    // (enabling it would set the CI machine clock).
+    let config = format!(
+        r#"{{
+          "log": {{"disabled": true}},
+          "ntp": {{"enabled": true, "server": "127.0.0.1",
+                   "server_port": {}, "interval": "1h",
+                   "detour": "direct"}},
+          "outbounds": [{{"type": "direct", "tag": "direct"}}]
+        }}"#,
+        addr.port()
+    );
+    let engine: Arc<Engine> = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    let status = engine.ntp_status();
+    let offset_ms = status.offset_ms.expect("synced via detour");
+    assert!((1000..3000).contains(&offset_ms), "{status:?}");
+    // TimeService: corrected time is ~2s ahead of system time.
+    let ahead = engine
+        .time_now()
+        .duration_since(std::time::SystemTime::now())
+        .unwrap();
+    assert!(ahead.as_millis() > 1000, "{ahead:?}");
 }
 
 #[tokio::test]
