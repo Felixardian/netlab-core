@@ -47,16 +47,25 @@
 //!   creation (Android VpnService / desktop TUN fd) and hands us a
 //!   packet channel via [`TunPlatform`] or `start_tun`;
 //!   `interface_name` is passed to the platform, informational here.
+//! - TCP flow table is capped (sing-tun go stack
+//!   `flowCapacity` 16384, `stack_go_profile.go`): at capacity a
+//!   new SYN evicts the oldest half-open flow, and is dropped
+//!   silently when every flow is established
+//!   (`stack_go_tcp_input.go` evictFlow). Half-open flows expire
+//!   after the transitory timeout (4m, `flow_dispatch.go`).
 //! - Non-DNS UDP is NATed through the engine UDP session table
 //!   (sing-tun udp_nat.go mapping/filtering semantics,
 //!   udp_nat_max cap, udp_timeout default 5m); see `udp.rs` for
 //!   deviations (no egress-interface classify, no domain
 //!   unmapping). Unparseable UDP is dropped and counted in
 //!   [`TunStats::udp_dropped`].
-//! - ICMP echo is answered locally by the stack instead of being
-//!   forwarded to the destination through a ping socket
-//!   (sing-tun `ping/destination.go`); it proves stack reachability,
-//!   not destination reachability. A route reject rule matching the
+//! - ICMP echo to a tun interface / DNS-hijack address is
+//!   answered locally; echo to any other destination is
+//!   forwarded through the routed outbound via
+//!   [`DialContext::icmp_echo`] (sing-tun `ping/destination.go`
+//!   ping socket on the direct outbound) and dropped without a
+//!   fake reply when the outbound cannot carry ICMP or no reply
+//!   arrives. A route reject rule matching the
 //!   echo (network `icmp`) is honored first: method `default`
 //!   answers ICMP host-unreachable, `drop` discards, `reply`
 //!   answers the echo reply (option/rule_action.go reject).
@@ -65,9 +74,11 @@
 //!   the stack, which answers RST; `drop` discards the SYN
 //!   silently. UDP `default` answers ICMP port-unreachable,
 //!   `drop` discards. Non-tun inbounds just close, as upstream.
-//! - Fragmented IP packets are dropped and counted, including
-//!   IPv6 Fragment headers behind other extension headers
-//!   (extension chains are walked to the upper layer).
+//! - Fragmented IP packets are reassembled in a bounded cache
+//!   (sing-tun `flow_fragment.go`): IPv4 always, IPv6 when the
+//!   Fragment header directly follows the fixed header; other
+//!   IPv6 extension chains, overlaps and incomplete sets are
+//!   dropped and counted.
 //! - Ingress packets are validated before dispatch (IP total/
 //!   payload length and IPv4 header checksum, TCP data offset
 //!   and checksum, UDP length and checksum — zero checksum
@@ -76,8 +87,10 @@
 //!   [`TunStats::udp_dropped`]. The smoltcp device advertises
 //!   TX-only checksum offload, so without this the stack and
 //!   the UDP NAT path would accept corrupt packets.
-//! - `address` must be non-empty (the stack needs interface
-//!   addresses; official defers this to the platform interface).
+//! - `address` may be empty (official `option/tun.go` has no
+//!   default and no requirement; only the system stack errors,
+//!   sing-tun `stack_system.go`). Without addresses there are
+//!   no DNS-hijack addresses and no local ICMP answers.
 
 use adapter::{DialContext, PacketChannel, RouteDecision};
 use common::{
@@ -88,7 +101,7 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -179,12 +192,19 @@ pub struct TunStats {
     pub packets_out: u64,
     pub tcp_flows: u64,
     pub tcp_rejected: u64,
+    /// SYNs dropped at flow-table capacity (all established).
+    pub tcp_dropped_capacity: u64,
+    /// Half-open flows evicted/expired to admit new SYNs.
+    pub tcp_evicted: u64,
     pub udp_dropped: u64,
     pub udp_forwarded: u64,
     pub udp_rejected: u64,
     pub udp_dns_hijacked: u64,
     pub icmp_echo_requests: u64,
+    pub icmp_forwarded: u64,
+    pub icmp_dropped: u64,
     pub fragments_dropped: u64,
+    pub fragments_reassembled: u64,
 }
 
 #[derive(Default)]
@@ -193,12 +213,17 @@ struct StatsInner {
     packets_out: AtomicU64,
     tcp_flows: AtomicU64,
     tcp_rejected: AtomicU64,
+    tcp_dropped_capacity: AtomicU64,
+    tcp_evicted: AtomicU64,
     udp_dropped: AtomicU64,
     udp_forwarded: AtomicU64,
     udp_rejected: AtomicU64,
     udp_dns_hijacked: AtomicU64,
     icmp_echo_requests: AtomicU64,
+    icmp_forwarded: AtomicU64,
+    icmp_dropped: AtomicU64,
     fragments_dropped: AtomicU64,
+    fragments_reassembled: AtomicU64,
 }
 
 impl StatsInner {
@@ -208,12 +233,17 @@ impl StatsInner {
             packets_out: self.packets_out.load(Ordering::Relaxed),
             tcp_flows: self.tcp_flows.load(Ordering::Relaxed),
             tcp_rejected: self.tcp_rejected.load(Ordering::Relaxed),
+            tcp_dropped_capacity: self.tcp_dropped_capacity.load(Ordering::Relaxed),
+            tcp_evicted: self.tcp_evicted.load(Ordering::Relaxed),
             udp_dropped: self.udp_dropped.load(Ordering::Relaxed),
             udp_forwarded: self.udp_forwarded.load(Ordering::Relaxed),
             udp_rejected: self.udp_rejected.load(Ordering::Relaxed),
             udp_dns_hijacked: self.udp_dns_hijacked.load(Ordering::Relaxed),
             icmp_echo_requests: self.icmp_echo_requests.load(Ordering::Relaxed),
+            icmp_forwarded: self.icmp_forwarded.load(Ordering::Relaxed),
+            icmp_dropped: self.icmp_dropped.load(Ordering::Relaxed),
             fragments_dropped: self.fragments_dropped.load(Ordering::Relaxed),
+            fragments_reassembled: self.fragments_reassembled.load(Ordering::Relaxed),
         }
     }
 }
@@ -535,32 +565,83 @@ fn looks_like_dns_query(payload: &[u8]) -> bool {
     pos + 4 <= payload.len()
 }
 
+/// Bridge -> stack message on a per-flow bounded channel
+/// (capacity 8 x 16KiB): a fast upstream with a closed client
+/// window blocks its own bridge read (upstream TCP
+/// backpressure) instead of growing a shared inbound queue
+/// without bound or stalling other flows.
 enum FlowMsg {
-    Data(SocketHandle, Vec<u8>),
+    Data(Vec<u8>),
     /// Upstream EOF: half-close towards the client (FIN).
-    Eof(SocketHandle),
+    Eof,
     /// Dial/route failure: abort (RST).
-    Abort(SocketHandle),
+    Abort,
 }
 
 struct Flow {
     src: (IpAddr, u16),
     dst: (IpAddr, u16),
     to_bridge: mpsc::Sender<Vec<u8>>,
+    from_bridge: mpsc::Receiver<FlowMsg>,
     inbound: VecDeque<u8>,
     bridge_eof: bool,
     notified_eof: bool,
+    created: Instant,
+    /// Handshake completed (smoltcp Established or beyond);
+    /// half-open flows are the eviction candidates at capacity.
+    established: bool,
+}
+
+/// TCP flow-table capacity: sing-tun go stack full profile
+/// `flowCapacity` (`stack_go_profile.go`); the forward/system
+/// dispatcher uses the same 16384 (`flow_dispatch.go`
+/// flowTableCapacity). Each flow preallocates 64KiB+64KiB of
+/// smoltcp socket buffers, so this also bounds SYN-flood
+/// memory; established flows are never evicted for a SYN.
+pub const MAX_TCP_FLOWS: usize = 16384;
+/// Half-open (transitory) flow lifetime: sing-tun
+/// `tcpTransitoryTimeout` (`flow_dispatch.go`).
+const TCP_TRANSITORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4 * 60);
+
+type FlowKey = ((IpAddr, u16), (IpAddr, u16));
+
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Admit,
+    /// Evict this half-open flow, then admit.
+    Evict(SocketHandle),
+    /// Table full of established flows: drop the SYN silently
+    /// (sing-tun `handleTCPSyn` returns without answering).
+    Drop,
+}
+
+/// Capacity admission for a new SYN (sing-tun
+/// `stack_go_tcp_input.go`: `len(flows) >= flowCapacity &&
+/// !evictFlow()` drops; evictFlow prefers dead, then
+/// SynReceived). Dead flows are reaped by the service loop
+/// before this runs, so the oldest half-open flow is the
+/// victim here.
+fn admit_flow(flows: &HashMap<SocketHandle, Flow>, capacity: usize) -> Admission {
+    if flows.len() < capacity {
+        return Admission::Admit;
+    }
+    flows
+        .iter()
+        .filter(|(_, flow)| !flow.established)
+        .min_by_key(|(_, flow)| flow.created)
+        .map(|(handle, _)| Admission::Evict(*handle))
+        .unwrap_or(Admission::Drop)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn bridge_flow(
     engine: Arc<dyn DialContext>,
     tag: String,
-    handle: SocketHandle,
     src: (IpAddr, u16),
     dst: (IpAddr, u16),
     mut from_stack: mpsc::Receiver<Vec<u8>>,
     to_stack: mpsc::Sender<FlowMsg>,
+    wake: Arc<tokio::sync::Notify>,
     hijack_dns: bool,
 ) {
     let target = Target {
@@ -660,7 +741,8 @@ async fn bridge_flow(
                             target.host, target.port
                         ),
                     );
-                    let _ = to_stack.send(FlowMsg::Abort(handle)).await;
+                    let _ = to_stack.send(FlowMsg::Abort).await;
+                    wake.notify_one();
                     return;
                 }
             }
@@ -687,15 +769,17 @@ async fn bridge_flow(
                 match read {
                     Ok(0) | Err(_) => upstream_eof = true,
                     Ok(n) => {
-                        if to_stack.send(FlowMsg::Data(handle, buf[..n].to_vec())).await.is_err() {
+                        if to_stack.send(FlowMsg::Data(buf[..n].to_vec())).await.is_err() {
                             return;
                         }
+                        wake.notify_one();
                     }
                 }
             }
         }
     }
-    let _ = to_stack.send(FlowMsg::Eof(handle)).await;
+    let _ = to_stack.send(FlowMsg::Eof).await;
+    wake.notify_one();
 }
 
 async fn run_stack(
@@ -731,8 +815,19 @@ async fn run_stack(
         SmolInstant::from_millis(0),
     );
     iface.set_any_ip(true);
+    // Official: `address` has no default and is not required
+    // (only the system stack errors "missing interface
+    // address"). smoltcp drops packets with no interface
+    // address, so seed link-local placeholders internally;
+    // they derive no DNS hijack address, local ICMP answer,
+    // or platform route.
+    let effective_address: Vec<String> = if options.address.is_empty() {
+        vec!["169.254.0.1/32".to_string(), "fe80::1/128".to_string()]
+    } else {
+        options.address.clone()
+    };
     let mut cidrs: Vec<IpCidr> = Vec::new();
-    for prefix in &options.address {
+    for prefix in &effective_address {
         if let Some((addr, bits)) = prefix.split_once('/') {
             if let (Ok(ip), Ok(bits)) = (addr.parse::<IpAddr>(), bits.parse::<u8>()) {
                 cidrs.push(IpCidr::new(IpAddress::from(ip), bits));
@@ -744,9 +839,9 @@ async fn run_stack(
             let _ = addrs.push(cidr);
         }
     });
-    // Default routes so replies to arbitrary client addresses leave
-    // through this interface (any_ip acceptance + route lookup).
-    for prefix in &options.address {
+    // Default routes so replies to arbitrary client addresses
+    // leave through this interface (any_ip + route lookup).
+    for prefix in &effective_address {
         if let Some((addr, _)) = prefix.split_once('/') {
             match addr.parse::<IpAddr>() {
                 Ok(IpAddr::V4(v4)) => {
@@ -760,6 +855,12 @@ async fn run_stack(
         }
     }
     let hijack_addrs = dns_hijack_addresses(&options);
+    let local_addrs: Vec<IpAddr> = options
+        .address
+        .iter()
+        .filter_map(|prefix| prefix.split_once('/'))
+        .filter_map(|(addr, _)| addr.parse().ok())
+        .collect();
     // option/tun.go: udp_timeout default 5m (constant.UDPTimeout),
     // udp_mapping/udp_filtering default endpoint_independent.
     let udp_timeout = options
@@ -772,17 +873,44 @@ async fn run_stack(
     let udp_nat_max = options.udp_nat_max;
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows: HashMap<SocketHandle, Flow> = HashMap::new();
-    let (flow_tx, mut flow_rx) = mpsc::channel::<FlowMsg>(1024);
+    let mut flow_index: HashSet<FlowKey> = HashSet::new();
+    let mut fragments = FragmentCache::default();
+    let mut last_sweep = Instant::now();
+    let wake = Arc::new(tokio::sync::Notify::new());
     let started = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
         let now = SmolInstant::from_millis(started.elapsed().as_millis() as i64);
-        // Service sockets: stack -> bridge, bridge buffer -> stack.
+        // Service sockets: bridge buffer -> stack, stack -> bridge.
         let handles: Vec<SocketHandle> = flows.keys().copied().collect();
         for handle in handles {
             let socket = sockets.get_mut::<tcp::Socket>(handle);
             let mut remove = false;
             if let Some(flow) = flows.get_mut(&handle) {
+                for _ in 0..16 {
+                    match flow.from_bridge.try_recv() {
+                        Ok(FlowMsg::Data(data)) => flow.inbound.extend(data),
+                        Ok(FlowMsg::Eof) => flow.bridge_eof = true,
+                        Ok(FlowMsg::Abort) => {
+                            socket.abort();
+                            remove = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if matches!(
+                    socket.state(),
+                    tcp::State::Established
+                        | tcp::State::FinWait1
+                        | tcp::State::FinWait2
+                        | tcp::State::CloseWait
+                        | tcp::State::Closing
+                        | tcp::State::LastAck
+                        | tcp::State::TimeWait
+                ) {
+                    flow.established = true;
+                }
                 // Backpressure: recv_slice consumes and ACKs, so
                 // only read while the bridge channel has room;
                 // try_send into a full channel silently dropped
@@ -816,10 +944,9 @@ async fn run_stack(
                 if flow.bridge_eof && flow.inbound.is_empty() {
                     socket.close();
                 }
-                // Client half-closed and everything received: tell the
-                // bridge once (empty chunk = EOF sentinel).
-                // Peer FIN received (CloseWait and beyond); SynReceived
-                // also has may_recv()==false and must not count as EOF.
+                // Peer FIN received (CloseWait and beyond);
+                // SynReceived also has may_recv()==false and
+                // must not count as EOF.
                 if !flow.notified_eof
                     && matches!(
                         socket.state(),
@@ -839,10 +966,32 @@ async fn run_stack(
             }
             if remove {
                 if let Some(flow) = flows.remove(&handle) {
+                    flow_index.remove(&(flow.src, flow.dst));
                     let _ = flow.to_bridge.try_send(Vec::new());
                 }
                 sockets.remove(handle);
             }
+        }
+
+        if last_sweep.elapsed() >= std::time::Duration::from_secs(1) {
+            last_sweep = Instant::now();
+            let expired: Vec<SocketHandle> = flows
+                .iter()
+                .filter(|(_, flow)| {
+                    !flow.established && flow.created.elapsed() >= TCP_TRANSITORY_TIMEOUT
+                })
+                .map(|(handle, _)| *handle)
+                .collect();
+            for handle in expired {
+                if let Some(flow) = flows.remove(&handle) {
+                    flow_index.remove(&(flow.src, flow.dst));
+                    let _ = flow.to_bridge.try_send(Vec::new());
+                    sockets.get_mut::<tcp::Socket>(handle).abort();
+                    sockets.remove(handle);
+                    stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            fragments.sweep();
         }
 
         iface.poll(now, &mut device, &mut sockets);
@@ -858,36 +1007,38 @@ async fn run_stack(
             .map(|d| std::time::Duration::from_millis(d.total_millis()))
             .unwrap_or(std::time::Duration::from_millis(100))
             .min(std::time::Duration::from_millis(100));
+        // Do not sleep on poll_delay while work is pending:
+        // ingress backlog in device.rx, socket data waiting
+        // for the bridge (poll ingests after the service
+        // pass, so sleeping here waits out smoltcp's 10ms
+        // delayed-ACK timer per segment), or bridge data
+        // waiting for the socket.
+        let pending = !device.rx.is_empty()
+            || flows.iter().any(|(handle, flow)| {
+                !flow.inbound.is_empty() || sockets.get::<tcp::Socket>(*handle).can_recv()
+            });
+        let delay = if pending {
+            std::time::Duration::ZERO
+        } else {
+            delay
+        };
         tokio::select! {
+            biased;
             packet = host_rx.recv() => {
                 let Some(packet) = packet else { break };
-                stats.packets_in.fetch_add(1, Ordering::Relaxed); handle_packet(
-                    &engine, &tag, packet, &hijack_addrs, &mut device,
-                    &mut sockets, &mut flows, &flow_tx, &host_tx, &stats,
+                // One packet per iteration: batching ingress
+                // into device.rx panics smoltcp 0.12
+                // (window_to_update sequence underflow) under
+                // bulk load; see TUN.md baseline notes.
+                stats.packets_in.fetch_add(1, Ordering::Relaxed);
+                handle_packet(
+                    &engine, &tag, packet, &hijack_addrs, &local_addrs,
+                    &mut device, &mut sockets, &mut flows, &mut flow_index,
+                    &mut fragments, &wake, &host_tx, &stats,
                     udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
                 ).await;
             }
-            msg = flow_rx.recv() => {
-                match msg {
-                    Some(FlowMsg::Data(handle, data)) => {
-                        if let Some(flow) = flows.get_mut(&handle) {
-                            flow.inbound.extend(data);
-                        }
-                    }
-                    Some(FlowMsg::Eof(handle)) => {
-                        if let Some(flow) = flows.get_mut(&handle) {
-                            flow.bridge_eof = true;
-                        }
-                    }
-                    Some(FlowMsg::Abort(handle)) => {
-                        if flows.remove(&handle).is_some() {
-                            sockets.get_mut::<tcp::Socket>(handle).abort();
-                            sockets.remove(handle);
-                        }
-                    }
-                    None => break,
-                }
-            }
+            _ = wake.notified() => {}
             _ = tokio::time::sleep(delay) => {}
         }
     }
@@ -1034,16 +1185,201 @@ fn validate_ingress_packet(
     Some(packet)
 }
 
+/// Bounded IP fragment reassembly (sing-tun
+/// `flow_fragment.go`). IPv4 fragments always; IPv6 only when
+/// the Fragment header directly follows the fixed header
+/// (other extension chains are dropped, counted by the
+/// caller). Overlap discards the whole set (RFC 8200 section
+/// 4.5); incomplete sets expire after 30s (Linux
+/// ipfrag_time). Caps bound memory under fragment floods:
+/// 256 sets, 64KiB reassembled payload each.
+#[derive(Default)]
+struct FragmentCache {
+    sets: HashMap<FragKey, FragSet>,
+}
+
+type FragKey = (IpAddr, IpAddr, u32, u8);
+
+struct FragSet {
+    created: Instant,
+    /// First fragment's IP header (v4) / fixed header (v6),
+    /// patched on completion.
+    header: Vec<u8>,
+    /// (offset, data) pieces, non-overlapping.
+    pieces: Vec<(usize, Vec<u8>)>,
+    total: Option<usize>,
+    bytes: usize,
+}
+
+const FRAG_MAX_SETS: usize = 256;
+const FRAG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl FragmentCache {
+    fn sweep(&mut self) {
+        self.sets
+            .retain(|_, set| set.created.elapsed() < FRAG_TIMEOUT);
+    }
+
+    /// Feed one fragmented packet; `Some(packet)` when the set
+    /// completes. `None` = held, overlap, or unsupported.
+    fn push(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        let (key, header, offset, more, data) = parse_fragment(packet)?;
+        if data.is_empty() || offset + data.len() > 65535 {
+            return None;
+        }
+        // Non-final fragments carry a multiple of 8 bytes
+        // (RFC 791 / RFC 8200 section 4.5).
+        if more && data.len() % 8 != 0 {
+            return None;
+        }
+        if !self.sets.contains_key(&key) && self.sets.len() >= FRAG_MAX_SETS {
+            self.sweep();
+            if self.sets.len() >= FRAG_MAX_SETS {
+                return None;
+            }
+        }
+        let set = self.sets.entry(key).or_insert_with(|| FragSet {
+            created: Instant::now(),
+            header: Vec::new(),
+            pieces: Vec::new(),
+            total: None,
+            bytes: 0,
+        });
+        if offset == 0 {
+            set.header = header;
+        }
+        if !more {
+            set.total = Some(offset + data.len());
+        }
+        // Overlap (including exact retransmit of a piece with
+        // different bytes) discards the set.
+        for (piece_offset, piece) in &set.pieces {
+            if offset < piece_offset + piece.len() && *piece_offset < offset + data.len() {
+                if *piece_offset == offset && piece.as_slice() == data {
+                    return None; // exact duplicate: keep waiting
+                }
+                self.sets.remove(&key);
+                return None;
+            }
+        }
+        set.bytes += data.len();
+        if set.bytes > 65535 {
+            self.sets.remove(&key);
+            return None;
+        }
+        set.pieces.push((offset, data.to_vec()));
+        let total = set.total?;
+        if set.bytes != total || set.header.is_empty() {
+            return None;
+        }
+        let set = self.sets.remove(&key)?;
+        let mut payload = vec![0u8; total];
+        for (piece_offset, piece) in &set.pieces {
+            payload[*piece_offset..*piece_offset + piece.len()].copy_from_slice(piece);
+        }
+        let mut out = set.header;
+        match key.0 {
+            IpAddr::V4(_) => {
+                let total_len = out.len() + total;
+                out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+                // Clear MF + fragment offset, keep DF/reserved.
+                let field = u16::from_be_bytes([out[6], out[7]]) & 0x8000;
+                out[6..8].copy_from_slice(&field.to_be_bytes());
+                out[10..12].copy_from_slice(&[0, 0]);
+                let header_len = out.len();
+                let sum = packet_checksum(&out[..header_len]);
+                out[10..12].copy_from_slice(&sum.to_be_bytes());
+            }
+            IpAddr::V6(_) => {
+                out[4..6].copy_from_slice(&(total as u16).to_be_bytes());
+                out[6] = key.3;
+            }
+        }
+        out.extend_from_slice(&payload);
+        Some(out)
+    }
+}
+
+/// (key, header template, offset, more-fragments, data)
+#[allow(clippy::type_complexity)]
+fn parse_fragment(packet: &[u8]) -> Option<(FragKey, Vec<u8>, usize, bool, &[u8])> {
+    match packet.first()? >> 4 {
+        4 => {
+            let ihl = (packet[0] & 0x0f) as usize * 4;
+            if ihl < 20 || packet.len() < ihl {
+                return None;
+            }
+            let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            if total < ihl || total > packet.len() {
+                return None;
+            }
+            let field = u16::from_be_bytes([packet[6], packet[7]]);
+            let more = field & 0x2000 != 0;
+            let offset = (field & 0x1fff) as usize * 8;
+            let src = IpAddr::V4(Ipv4Addr::new(
+                packet[12], packet[13], packet[14], packet[15],
+            ));
+            let dst = IpAddr::V4(Ipv4Addr::new(
+                packet[16], packet[17], packet[18], packet[19],
+            ));
+            let id = u16::from_be_bytes([packet[4], packet[5]]) as u32;
+            Some((
+                (src, dst, id, packet[9]),
+                packet[..ihl].to_vec(),
+                offset,
+                more,
+                &packet[ihl..total],
+            ))
+        }
+        6 => {
+            // Only a Fragment header directly after the fixed
+            // header (next-header 44 at offset 40).
+            if packet.len() < 48 || packet[6] != 44 {
+                return None;
+            }
+            let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            let total = 40 + payload_len;
+            if total < 48 || total > packet.len() {
+                return None;
+            }
+            let field = u16::from_be_bytes([packet[42], packet[43]]);
+            let more = field & 0x0001 != 0;
+            let offset = ((field >> 3) & 0x1fff) as usize * 8;
+            let mut src = [0u8; 16];
+            let mut dst = [0u8; 16];
+            src.copy_from_slice(&packet[8..24]);
+            dst.copy_from_slice(&packet[24..40]);
+            let id = u32::from_be_bytes([packet[44], packet[45], packet[46], packet[47]]);
+            Some((
+                (
+                    IpAddr::V6(Ipv6Addr::from(src)),
+                    IpAddr::V6(Ipv6Addr::from(dst)),
+                    id,
+                    packet[40],
+                ),
+                packet[..40].to_vec(),
+                offset,
+                more,
+                &packet[48..total],
+            ))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_packet(
     engine: &Arc<dyn DialContext>,
     tag: &str,
     packet: Vec<u8>,
     hijack_addrs: &[IpAddr],
+    local_addrs: &[IpAddr],
     device: &mut QueueDevice,
     sockets: &mut SocketSet<'_>,
     flows: &mut HashMap<SocketHandle, Flow>,
-    flow_tx: &mpsc::Sender<FlowMsg>,
+    flow_index: &mut HashSet<FlowKey>,
+    fragments: &mut FragmentCache,
+    wake: &Arc<tokio::sync::Notify>,
     host_tx: &mpsc::Sender<Vec<u8>>,
     stats: &Arc<StatsInner>,
     udp_timeout: std::time::Duration,
@@ -1051,13 +1387,31 @@ async fn handle_packet(
     udp_filtering: adapter::NatBehavior,
     udp_nat_max: u32,
 ) {
-    let Some(parsed) = parse_ip(&packet) else {
+    let Some(mut parsed) = parse_ip(&packet) else {
         return;
     };
-    if parsed.fragmented {
-        stats.fragments_dropped.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
+    let packet = if parsed.fragmented {
+        match fragments.push(&packet) {
+            Some(reassembled) => {
+                stats.fragments_reassembled.fetch_add(1, Ordering::Relaxed);
+                let Some(reparsed) = parse_ip(&reassembled) else {
+                    stats.fragments_dropped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                parsed = reparsed;
+                reassembled
+            }
+            None => {
+                // Incomplete set (held) or unreassemblable
+                // (overlap / unsupported chain): either way no
+                // packet reaches dispatch yet.
+                stats.fragments_dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    } else {
+        packet
+    };
     let Some(packet) = validate_ingress_packet(packet, &parsed, stats) else {
         return;
     };
@@ -1069,9 +1423,7 @@ async fn handle_packet(
             let flags = payload[13];
             let syn = flags & 0x02 != 0;
             let ack = flags & 0x10 != 0;
-            let known = flows
-                .values()
-                .any(|f| f.src == (parsed.src, src_port) && f.dst == (parsed.dst, dst_port));
+            let known = flow_index.contains(&((parsed.src, src_port), (parsed.dst, dst_port)));
             if syn && !ack && !known {
                 // JudgeFlow (protocol/tun/inbound.go): reject verdict
                 // means no listening socket, stack answers RST;
@@ -1094,6 +1446,22 @@ async fn handle_packet(
                     }
                     return;
                 }
+                match admit_flow(flows, MAX_TCP_FLOWS) {
+                    Admission::Admit => {}
+                    Admission::Evict(victim) => {
+                        if let Some(flow) = flows.remove(&victim) {
+                            flow_index.remove(&(flow.src, flow.dst));
+                            let _ = flow.to_bridge.try_send(Vec::new());
+                            sockets.get_mut::<tcp::Socket>(victim).abort();
+                            sockets.remove(victim);
+                            stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Admission::Drop => {
+                        stats.tcp_dropped_capacity.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                }
                 let mut socket = tcp::Socket::new(
                     tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
                     tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
@@ -1108,15 +1476,20 @@ async fn handle_packet(
                 }
                 let handle = sockets.add(socket);
                 let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+                let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(8);
+                flow_index.insert(((parsed.src, src_port), (parsed.dst, dst_port)));
                 flows.insert(
                     handle,
                     Flow {
                         src: (parsed.src, src_port),
                         dst: (parsed.dst, dst_port),
                         to_bridge,
+                        from_bridge,
                         inbound: VecDeque::new(),
                         bridge_eof: false,
                         notified_eof: false,
+                        created: Instant::now(),
+                        established: false,
                     },
                 );
                 stats.tcp_flows.fetch_add(1, Ordering::Relaxed);
@@ -1124,11 +1497,11 @@ async fn handle_packet(
                 tokio::spawn(bridge_flow(
                     engine.clone(),
                     tag.to_string(),
-                    handle,
                     (parsed.src, src_port),
                     (parsed.dst, dst_port),
                     from_stack,
-                    flow_tx.clone(),
+                    to_stack,
+                    wake.clone(),
                     hijack,
                 ));
             }
@@ -1311,9 +1684,49 @@ async fn handle_packet(
                     }
                     return;
                 }
+                // Echo to the tun itself (interface or DNS-hijack
+                // address) is answered by the stack, as upstream;
+                // echo to any other destination is forwarded
+                // through the routed outbound (ping socket on
+                // direct, sing-tun ping/destination.go) and
+                // never faked locally.
+                if local_addrs.contains(&parsed.dst) || hijack_addrs.contains(&parsed.dst) {
+                    device.rx.push_back(packet);
+                    return;
+                }
+                let identifier = u16::from_be_bytes([payload[4], payload[5]]);
+                let sequence = u16::from_be_bytes([payload[6], payload[7]]);
+                let data = payload[8..].to_vec();
+                let engine = engine.clone();
+                let tag = tag.to_string();
+                let host_tx = host_tx.clone();
+                let stats = stats.clone();
+                let (src, dst) = (parsed.src, parsed.dst);
+                tokio::spawn(async move {
+                    match engine
+                        .icmp_echo(&tag, src, dst, identifier, sequence, &data)
+                        .await
+                    {
+                        Ok(Some(reply)) if !reply.is_empty() => {
+                            stats.icmp_forwarded.fetch_add(1, Ordering::Relaxed);
+                            stats.packets_out.fetch_add(1, Ordering::Relaxed);
+                            let _ = host_tx.try_send(reply);
+                        }
+                        Ok(_) => {
+                            stats.icmp_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(error) => {
+                            engine.log(
+                                common::LogLevel::Warn,
+                                format!("tun[{tag}] icmp echo {dst} failed: {error}"),
+                            );
+                            stats.icmp_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+                return;
             }
-            // Stack answers echo locally (deviation: official forwards
-            // via ping socket, sing-tun ping/destination.go).
+            // Non-echo ICMP (errors, PMTU) goes to the stack.
             device.rx.push_back(packet);
         }
         _ => {
@@ -1331,7 +1744,7 @@ pub async fn start_tun(
     options: TunOptions,
     channel: PacketChannel,
 ) -> Result<TunHandle, CoreError> {
-    start_tun_inner(engine, tag, options, channel, false).await
+    start_tun_inner(engine, tag, options, channel, false, &[]).await
 }
 
 /// Start one tun inbound whose host platform already applied the
@@ -1345,7 +1758,21 @@ pub async fn start_tun_host_applied(
     options: TunOptions,
     channel: PacketChannel,
 ) -> Result<TunHandle, CoreError> {
-    start_tun_inner(engine, tag, options, channel, true).await
+    start_tun_inner(engine, tag, options, channel, true, &[]).await
+}
+
+/// Like [`start_tun_host_applied`], plus the platform declares
+/// which kernel-unimplemented fields it applied itself inside
+/// `open_tun` ([`adapter::TunPlatform::handled_fields`], e.g.
+/// Linux netns/multi_queue/auto_redirect).
+pub async fn start_tun_platform_applied(
+    engine: Arc<dyn DialContext>,
+    tag: &str,
+    options: TunOptions,
+    channel: PacketChannel,
+    handled_fields: &[&str],
+) -> Result<TunHandle, CoreError> {
+    start_tun_inner(engine, tag, options, channel, true, handled_fields).await
 }
 
 async fn start_tun_inner(
@@ -1354,8 +1781,16 @@ async fn start_tun_inner(
     options: TunOptions,
     channel: PacketChannel,
     host_applied: bool,
+    handled_fields: &[&str],
 ) -> Result<TunHandle, CoreError> {
-    let mut unimplemented = unimplemented_platform_fields(&options);
+    let mut unimplemented: Vec<String> = unimplemented_platform_fields(&options)
+        .into_iter()
+        .filter(|field| {
+            !handled_fields
+                .iter()
+                .any(|handled| field == handled || field.starts_with(&format!("{handled} ")))
+        })
+        .collect();
     if !host_applied {
         for field in host_applied_fields(&options) {
             unimplemented.push(format!(
@@ -1369,11 +1804,9 @@ async fn start_tun_inner(
             unimplemented.join(", ")
         )));
     }
-    if options.address.is_empty() {
-        return Err(msg(format!(
-            "tun inbound {tag}: address is required for the userspace stack"
-        )));
-    }
+    // address may be empty: official option/tun.go has no
+    // default and no requirement (only the system stack errors
+    // on a missing interface address, sing-tun stack_system.go).
     let stats = Arc::new(StatsInner::default());
     let stop = Arc::new(AtomicBool::new(false));
     let tag = tag.to_string();
@@ -1387,7 +1820,106 @@ async fn start_tun_inner(
 
 #[cfg(test)]
 mod dns_hijack_tests {
-    use super::{dns_servfail, looks_like_dns_query};
+    use super::{admit_flow, dns_servfail, looks_like_dns_query, Admission, Flow, FragmentCache};
+    use std::collections::{HashMap, VecDeque};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::{Duration, Instant};
+
+    fn flow(established: bool, age: Duration) -> Flow {
+        let (to_bridge, _rx) = tokio::sync::mpsc::channel(1);
+        let (_tx, from_bridge) = tokio::sync::mpsc::channel(1);
+        Flow {
+            src: (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 1234),
+            dst: (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 80),
+            to_bridge,
+            from_bridge,
+            inbound: VecDeque::new(),
+            bridge_eof: false,
+            notified_eof: false,
+            created: Instant::now() - age,
+            established,
+        }
+    }
+
+    #[test]
+    fn flow_capacity_admission_evicts_oldest_half_open() {
+        // SocketHandles are opaque; build a real SocketSet to
+        // mint them.
+        let mut sockets = smoltcp::iface::SocketSet::new(Vec::new());
+        let mint = |sockets: &mut smoltcp::iface::SocketSet| {
+            sockets.add(smoltcp::socket::tcp::Socket::new(
+                smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; 64]),
+                smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; 64]),
+            ))
+        };
+        let established = mint(&mut sockets);
+        let young_half_open = mint(&mut sockets);
+        let old_half_open = mint(&mut sockets);
+        let mut flows: HashMap<_, _> = HashMap::new();
+        flows.insert(established, flow(true, Duration::from_secs(3600)));
+        flows.insert(young_half_open, flow(false, Duration::from_secs(5)));
+        // Below capacity: admit.
+        assert_eq!(admit_flow(&flows, 3), Admission::Admit);
+        flows.insert(old_half_open, flow(false, Duration::from_secs(60)));
+        // At capacity: oldest half-open is the victim, never
+        // the established flow.
+        assert_eq!(admit_flow(&flows, 3), Admission::Evict(old_half_open));
+        flows.remove(&old_half_open);
+        flows.remove(&young_half_open);
+        flows.insert(young_half_open, flow(true, Duration::from_secs(5)));
+        flows.insert(old_half_open, flow(true, Duration::from_secs(60)));
+        // All established at capacity: SYN dropped silently.
+        assert_eq!(admit_flow(&flows, 3), Admission::Drop);
+    }
+
+    fn ipv4_fragment(id: u16, offset_bytes: usize, more: bool, payload: &[u8]) -> Vec<u8> {
+        let total = 20 + payload.len();
+        let mut packet = vec![0x45, 0];
+        packet.extend_from_slice(&(total as u16).to_be_bytes());
+        packet.extend_from_slice(&id.to_be_bytes());
+        let field = ((more as u16) << 13) | ((offset_bytes / 8) as u16);
+        packet.extend_from_slice(&field.to_be_bytes());
+        packet.extend_from_slice(&[64, 17, 0, 0]);
+        packet.extend_from_slice(&[10, 0, 0, 2]);
+        packet.extend_from_slice(&[10, 0, 0, 3]);
+        let sum = super::packet_checksum(&packet);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn fragment_reassembly_ipv4_and_overlap_discard() {
+        let mut cache = FragmentCache::default();
+        let payload: Vec<u8> = (0..24u8).collect();
+        // Out of order: tail first, then head.
+        assert!(cache
+            .push(&ipv4_fragment(7, 16, false, &payload[16..]))
+            .is_none());
+        let whole = cache
+            .push(&ipv4_fragment(7, 0, true, &payload[..16]))
+            .expect("set completes");
+        assert_eq!(&whole[20..], &payload[..]);
+        assert_eq!(
+            u16::from_be_bytes([whole[2], whole[3]]) as usize,
+            whole.len()
+        );
+        assert_eq!(u16::from_be_bytes([whole[6], whole[7]]) & 0x3fff, 0);
+        assert_eq!(super::packet_checksum(&whole[..20]), 0);
+        // Overlap with different bytes discards the set.
+        assert!(cache
+            .push(&ipv4_fragment(8, 0, true, &payload[..16]))
+            .is_none());
+        assert!(cache
+            .push(&ipv4_fragment(8, 8, false, &payload[..8]))
+            .is_none());
+        assert!(
+            cache
+                .push(&ipv4_fragment(8, 16, false, &payload[16..]))
+                .is_none(),
+            "discarded set must not complete"
+        );
+    }
 
     fn query() -> Vec<u8> {
         let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];

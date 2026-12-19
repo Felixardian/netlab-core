@@ -96,6 +96,26 @@ pub trait DialContext: Send + Sync {
         nat_max: u32,
         reply: ReplySink,
     ) -> BoxFuture<'a, Result<(), CoreError>>;
+    /// Forward one ICMP echo request towards `dst` through the
+    /// routed outbound (official: sing-tun `ping/destination.go`
+    /// via the direct outbound's ping socket; proxy outbounds
+    /// carry it as a packet connection where supported).
+    /// `Ok(Some(reply_packet))` is a complete IP packet back to
+    /// `src`; `Ok(None)` means no reply arrived (timeout or the
+    /// outbound cannot carry ICMP) — the caller must not fake a
+    /// local reply. Default: unsupported.
+    fn icmp_echo<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: IpAddr,
+        dst: IpAddr,
+        identifier: u16,
+        sequence: u16,
+        payload: &'a [u8],
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, CoreError>> {
+        let _ = (inbound, src, dst, identifier, sequence, payload);
+        Box::pin(async { Ok(None) })
+    }
     /// Raw DNS wire query in, raw wire response out
     /// (official: `adapter.DNSRouter.Exchange`).
     fn dns_exchange_raw<'a>(

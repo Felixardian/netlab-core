@@ -1525,6 +1525,10 @@ fn bind_tproxy_tcp_in(addr: SocketAddr) -> io::Result<tokio::net::TcpListener> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: fd is the bound stream socket just created.
+    if unsafe { libc::listen(fd, 128) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     listener.set_nonblocking(true)?;
     tokio::net::TcpListener::from_std(listener)
 }

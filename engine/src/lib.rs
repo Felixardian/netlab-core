@@ -29,6 +29,7 @@ pub mod inbounds;
 #[cfg(target_os = "linux")]
 pub mod linux_tun;
 pub mod netns;
+pub mod ping;
 pub mod processing;
 pub mod provider;
 pub mod route;
@@ -4631,16 +4632,58 @@ impl Engine {
         platform: &dyn adapter::TunPlatform,
     ) -> Result<HashMap<String, proto::inbound::tun::TunHandle>, CoreError> {
         let mut handles: HashMap<String, proto::inbound::tun::TunHandle> = HashMap::new();
+        // Official RegisterAutoRedirectOutputMark: only one
+        // auto-redirect may be configured.
+        let auto_redirect_count = self
+            .options
+            .inbounds
+            .iter()
+            .filter(|inbound| {
+                matches!(&inbound.kind, InboundKind::Tun(options) if options.auto_redirect)
+            })
+            .count();
+        if auto_redirect_count > 1 {
+            return Err(msg("only one auto-redirect can be configured"));
+        }
         for inbound in &self.options.inbounds {
             if let InboundKind::Tun(options) = &inbound.kind {
                 let started = async {
+                    if options.auto_redirect {
+                        // Egress sockets carry the output mark so
+                        // nftables bypasses them (official
+                        // AutoRedirectOutputMarkFunc); a conflicting
+                        // route.default_mark cannot also apply.
+                        let output_mark = if options.auto_redirect_output_mark != 0 {
+                            options.auto_redirect_output_mark
+                        } else {
+                            0x2024
+                        };
+                        let default_mark = self.options.route.default_mark;
+                        if default_mark != 0 && default_mark != output_mark {
+                            return Err(msg(format!(
+                                "auto_redirect output mark {output_mark:#x} conflicts with route.default_mark {default_mark:#x}"
+                            )));
+                        }
+                        common::set_default_mark(output_mark);
+                        let want_v6 = options.address.iter().any(|a| a.contains(':'));
+                        let udp_timeout = options
+                            .udp_timeout
+                            .as_deref()
+                            .and_then(option::parse_duration)
+                            .unwrap_or(std::time::Duration::from_secs(5 * 60));
+                        let port = self
+                            .start_auto_redirect_listeners(&inbound.tag, want_v6, udp_timeout)
+                            .await?;
+                        platform.set_auto_redirect_port(port);
+                    }
                     let channel = platform.open_tun(&inbound.tag, options)?;
                     let ctx: Arc<dyn DialContext> = self.clone();
-                    proto::inbound::tun::start_tun_host_applied(
+                    proto::inbound::tun::start_tun_platform_applied(
                         ctx,
                         &inbound.tag,
                         (**options).clone(),
                         channel,
+                        platform.handled_fields(),
                     )
                     .await
                 }
@@ -5046,6 +5089,51 @@ impl DialContext for Engine {
                         }
                         Err(e) => Err(msg(format!("dial {}:{}: {e}", target.host, target.port))),
                     }
+                }
+            }
+        })
+    }
+    fn icmp_echo<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: std::net::IpAddr,
+        dst: std::net::IpAddr,
+        identifier: u16,
+        sequence: u16,
+        payload: &'a [u8],
+    ) -> adapter::BoxFuture<'a, Result<Option<Vec<u8>>, CoreError>> {
+        Box::pin(async move {
+            let target = Target {
+                host: dst.to_string(),
+                port: 0,
+                network: "icmp".into(),
+                inbound: inbound.to_string(),
+                meta: common::TargetMeta {
+                    source_ip: Some(src),
+                    ..Default::default()
+                },
+            };
+            let tag = match self.route(&target)? {
+                RouteDecision::Outbound(tag) => tag,
+                _ => return Ok(None),
+            };
+            let leaf = self.resolve_group_network(&tag, 0, "icmp")?;
+            // Only a plain direct outbound carries ICMP (ping
+            // socket, sing-tun ping/destination.go); a detour
+            // or proxy/endpoint leaf cannot here, and no reply
+            // is faked.
+            match self.kind_clone(&leaf) {
+                Some(OutboundKind::Direct { detour: None, .. }) => {
+                    ping::icmp_echo(src, dst, identifier, sequence, payload).await
+                }
+                _ => {
+                    self.log(
+                        common::LogLevel::Debug,
+                        format!(
+                            "icmp echo {dst} via outbound {leaf}: not carried (direct only), dropped"
+                        ),
+                    );
+                    Ok(None)
                 }
             }
         })

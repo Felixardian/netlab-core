@@ -9,9 +9,9 @@ pub mod platform;
 pub mod stream;
 
 pub use addr::{
-    build_icmp_echo_reply, build_icmp_unreachable, build_udp_packet, is_ip, parse_socksaddr,
-    socks_udp_decode, socks_udp_encode, socksaddr, split_host_port, HostEnvironment, Target,
-    TargetMeta, UdpAddr,
+    build_icmp_echo_packet, build_icmp_echo_reply, build_icmp_unreachable, build_udp_packet, is_ip,
+    parse_socksaddr, socks_udp_decode, socks_udp_encode, socksaddr, split_host_port,
+    HostEnvironment, Target, TargetMeta, UdpAddr,
 };
 pub use error::{msg, CoreError};
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};

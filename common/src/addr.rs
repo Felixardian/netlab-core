@@ -431,6 +431,34 @@ fn build_icmp_packet(src: IpAddr, dst: IpAddr, message: &[u8]) -> Vec<u8> {
     }
 }
 
+/// ICMP echo request/reply packet (RFC 792 / RFC 4443 section
+/// 4.1/4.2), checksums computed. Empty on family mismatch or
+/// an oversize payload (16-bit length fields must not wrap).
+pub fn build_icmp_echo_packet(
+    src: IpAddr,
+    dst: IpAddr,
+    identifier: u16,
+    sequence: u16,
+    payload: &[u8],
+    reply: bool,
+) -> Vec<u8> {
+    if payload.len() > u16::MAX as usize - 48 {
+        return Vec::new();
+    }
+    let kind = match (dst, reply) {
+        (IpAddr::V4(_), false) => 8,
+        (IpAddr::V4(_), true) => 0,
+        (IpAddr::V6(_), false) => 128,
+        (IpAddr::V6(_), true) => 129,
+    };
+    let mut message = Vec::with_capacity(8 + payload.len());
+    message.extend_from_slice(&[kind, 0, 0, 0]);
+    message.extend_from_slice(&identifier.to_be_bytes());
+    message.extend_from_slice(&sequence.to_be_bytes());
+    message.extend_from_slice(payload);
+    build_icmp_packet(src, dst, &message)
+}
+
 /// Source/destination and header length of an IP packet.
 fn ip_endpoints(packet: &[u8]) -> Option<(IpAddr, IpAddr, usize)> {
     match packet.first()? >> 4 {

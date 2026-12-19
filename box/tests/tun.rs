@@ -1469,3 +1469,216 @@ async fn tun_auto_redirect_subfields_inert_without_auto_redirect() {
         assert!(text.contains(needle), "missing {needle} in: {text}");
     }
 }
+
+#[tokio::test]
+async fn tun_empty_address_and_icmp_forwarding() {
+    // address may be empty (official option/tun.go: no default,
+    // no requirement outside the system stack); flows still
+    // work through the any_ip stack.
+    let echo = echo_server().await;
+    let json = r#"{
+      "inbounds": [{"type": "tun", "tag": "tun-in"}],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {"final": "direct"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    run_tcp_echo_flow(
+        &mut host,
+        Ipv4Addr::new(172, 19, 0, 3).into(),
+        40001,
+        echo.ip(),
+        echo.port(),
+        b"empty address flow",
+    )
+    .await;
+
+    // ICMP echo to a non-tun destination is forwarded through
+    // the direct outbound's ping socket, never answered
+    // locally: 127.0.0.1 replies for real where a ping socket
+    // is available (ping_group_range or CAP_NET_RAW); where it
+    // is not, the request is counted dropped, not faked.
+    host.tx
+        .send(icmp_echo_packet(
+            Ipv4Addr::new(172, 19, 0, 3).into(),
+            Ipv4Addr::LOCALHOST.into(),
+            0x1234,
+            7,
+            b"forward-me",
+        ))
+        .await
+        .unwrap();
+    let stats = wait_for_stats(&handle, "icmp forwarded or dropped", |s| {
+        s.icmp_forwarded + s.icmp_dropped >= 1
+    })
+    .await;
+    if stats.icmp_forwarded == 1 {
+        let reply = parse_icmp(&recv_packet(&mut host).await).expect("valid ICMP reply");
+        assert_eq!(reply.kind, 0);
+        assert_eq!(reply.src, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(reply.dst, IpAddr::V4(Ipv4Addr::new(172, 19, 0, 3)));
+    }
+    handle.shutdown().await;
+
+    // Non-direct outbound: no fake local reply, counted dropped.
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/24"]
+      }],
+      "outbounds": [{"type": "block", "tag": "block"}],
+      "route": {"final": "block"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    host.tx
+        .send(icmp_echo_packet(
+            Ipv4Addr::new(172, 19, 0, 3).into(),
+            Ipv4Addr::new(8, 8, 8, 8).into(),
+            1,
+            1,
+            b"ping",
+        ))
+        .await
+        .unwrap();
+    expect_silence(&mut host).await;
+    let stats = handle.stats();
+    assert_eq!(stats.icmp_forwarded, 0);
+    assert_eq!(stats.icmp_dropped, 1);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn tun_fragmented_udp_reassembled_and_syn_burst() {
+    let echo = udp_echo_server_on("127.0.0.1:0").await;
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/24"]
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {"final": "direct"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    let client: IpAddr = Ipv4Addr::new(172, 19, 0, 3).into();
+
+    // One UDP datagram split into two IPv4 fragments (split
+    // inside the UDP header+payload at an 8-byte boundary).
+    let whole = udp_packet(
+        client,
+        53002,
+        echo.ip(),
+        echo.port(),
+        b"fragmented-udp-payload",
+    );
+    let split = 20 + 16;
+    let make_fragment = |offset: usize, more: bool, data: &[u8]| {
+        let mut packet = vec![0x45, 0];
+        packet.extend_from_slice(&((20 + data.len()) as u16).to_be_bytes());
+        packet.extend_from_slice(&0x4242u16.to_be_bytes());
+        let field = ((more as u16) << 13) | ((offset / 8) as u16);
+        packet.extend_from_slice(&field.to_be_bytes());
+        packet.extend_from_slice(&[64, PROTO_UDP, 0, 0]);
+        packet.extend_from_slice(&[172, 19, 0, 3]);
+        packet.extend_from_slice(&match echo.ip() {
+            IpAddr::V4(v4) => v4.octets(),
+            _ => unreachable!(),
+        });
+        let sum = checksum(&packet);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet.extend_from_slice(data);
+        packet
+    };
+    host.tx
+        .send(make_fragment(16, false, &whole[split..]))
+        .await
+        .unwrap();
+    host.tx
+        .send(make_fragment(0, true, &whole[20..split]))
+        .await
+        .unwrap();
+    wait_for_stats(&handle, "fragment reassembled", |s| {
+        s.fragments_reassembled >= 1
+    })
+    .await;
+    // Some sandboxes EPERM UDP egress even on loopback; the
+    // reassembled datagram must be forwarded or explicitly
+    // rejected, never silently dropped. Where UDP works the
+    // echo reply must match.
+    let stats = wait_for_stats(&handle, "fragmented udp forwarded/rejected", |s| {
+        s.udp_forwarded + s.udp_rejected >= 1
+    })
+    .await;
+    if stats.udp_forwarded >= 1 {
+        let reply = parse_udp(&recv_packet(&mut host).await).expect("valid UDP reply");
+        assert_eq!(reply.payload, b"fragmented-udp-payload");
+    }
+
+    // SYN burst: 256 half-open flows to an unroutable target
+    // must not stall the stack; a normal flow still completes
+    // (capacity admission/eviction is unit-tested at the cap).
+    for i in 0..256u16 {
+        host.tx
+            .send(tcp_segment_ip(
+                client,
+                20000 + i,
+                Ipv4Addr::new(10, 255, 255, 1).into(),
+                9,
+                1000 + i as u32,
+                0,
+                0x02,
+                &[],
+            ))
+            .await
+            .unwrap();
+    }
+    let stats = wait_for_stats(&handle, "syn burst admitted", |s| s.tcp_flows >= 256).await;
+    assert_eq!(stats.tcp_dropped_capacity, 0);
+    let tcp_echo = echo_server().await;
+    // A real flow still completes after the burst. Burst
+    // SYN-ACK retransmits interleave, so drive this flow
+    // manually and ignore packets for other ports.
+    host.tx
+        .send(tcp_segment_ip(
+            client,
+            40002,
+            tcp_echo.ip(),
+            tcp_echo.port(),
+            1000,
+            0,
+            0x02,
+            &[],
+        ))
+        .await
+        .unwrap();
+    let synack = loop {
+        let view = recv_tcp(&mut host).await;
+        if view.dst_port == 40002 && view.flags & 0x12 == 0x12 {
+            break view;
+        }
+    };
+    host.tx
+        .send(tcp_segment_ip(
+            client,
+            40002,
+            tcp_echo.ip(),
+            tcp_echo.port(),
+            1001,
+            synack.seq + 1,
+            0x18,
+            b"after burst",
+        ))
+        .await
+        .unwrap();
+    let mut echoed = Vec::new();
+    while echoed.len() < 11 {
+        let view = recv_tcp(&mut host).await;
+        if view.dst_port == 40002 {
+            echoed.extend_from_slice(&view.payload);
+        }
+    }
+    assert_eq!(echoed, b"after burst");
+    handle.shutdown().await;
+}

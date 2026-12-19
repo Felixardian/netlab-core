@@ -6,14 +6,32 @@
 //! defaults 2022/9000, uid range parsing) module by module.
 //!
 //! Deviations, stated explicitly:
-//! - netlink is driven through iproute2 (`ip`) instead of raw
-//!   netlink messages; the installed routes/rules are the same.
-//! - No GSO/GRO offload, no systemd-resolved search domain, no
-//!   netns, no multi-queue: setting the corresponding options
-//!   errors explicitly (see `open_tun` unsupported list and
-//!   proto tun unimplemented fields) instead of being ignored.
-//! - `auto_redirect` (nftables mark mode) is not implemented
-//!   here and errors explicitly in proto tun.
+//! - netlink is driven through iproute2 (`ip`) and nftables
+//!   through the `nft` CLI instead of raw netlink messages;
+//!   the installed routes/rules are the same.
+//! - No GSO/GRO offload, no systemd-resolved search domain:
+//!   setting the corresponding options errors explicitly.
+//! - `netns`: the interface is created and configured inside
+//!   the named namespace (sing-tun `netns_linux.go`
+//!   runInNetworkNamespace around start/close); packet pumps
+//!   run in the host namespace on the returned fd.
+//! - `multi_queue`: IFF_MULTI_QUEUE with one queue fd per CPU
+//!   (sing-tun `tun_linux.go` open/openQueue,
+//!   `stack_go_io_linux.go` queueCount=GOMAXPROCS), EINVAL on a
+//!   persistent single-queue device falls back to one queue,
+//!   as upstream. Queues merge into the single stack channel
+//!   (upstream runs an engine per queue).
+//! - `auto_redirect` mark mode subset (sing-tun
+//!   `redirect_linux.go`/`redirect_nftables*.go`): inet table
+//!   `sing-box`, prerouting TPROXY + output marking, fwmark
+//!   policy rule to a local-delivery table, route_address /
+//!   route_exclude_address sets honored. Not implemented and
+//!   explicit errors: disable_mark_mode (nfqueue mode),
+//!   auto_redirect_nfqueue, loopback_address, route_*_set,
+//!   include/exclude interface/uid/mac combined with
+//!   auto_redirect, auto_redirect+netns, Docker/bridge-ingress
+//!   chains, DNS nfqueue interception (DNS is TPROXY-redirected
+//!   like other UDP and hijacked by route rule).
 //!
 //! Anti-loop is the official one, not fwmark: locally generated
 //! egress has iif=lo and a non-tun source, so it falls through
@@ -39,7 +57,281 @@ const DEFAULT_RULE_INDEX: i64 = 9000;
 /// sing-tun `tun_rules.go` userEnd.
 const USER_END: u32 = 0xFFFF_FFFE;
 
-pub struct LinuxTunPlatform;
+#[derive(Default)]
+pub struct LinuxTunPlatform {
+    redirect_port: std::sync::Mutex<Option<u16>>,
+}
+
+/// sing-tun `redirect.go` default marks.
+const DEFAULT_INPUT_MARK: u32 = 0x2023;
+const DEFAULT_OUTPUT_MARK: u32 = 0x2024;
+const DEFAULT_RESET_MARK: u32 = 0x2025;
+
+fn effective_marks(options: &TunOptions) -> (u32, u32, u32) {
+    (
+        if options.auto_redirect_input_mark != 0 {
+            options.auto_redirect_input_mark
+        } else {
+            DEFAULT_INPUT_MARK
+        },
+        if options.auto_redirect_output_mark != 0 {
+            options.auto_redirect_output_mark
+        } else {
+            DEFAULT_OUTPUT_MARK
+        },
+        if options.auto_redirect_reset_mark != 0 {
+            options.auto_redirect_reset_mark
+        } else {
+            DEFAULT_RESET_MARK
+        },
+    )
+}
+
+/// Run `f` inside the named network namespace (sing-tun
+/// `netns_linux.go` execInNetworkNamespace: LockOSThread +
+/// setns; here a dedicated thread, since setns is per-thread
+/// and `ip`/`nft` subprocesses inherit it).
+fn run_in_netns<T, F>(netns: Option<&str>, f: F) -> Result<T, CoreError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CoreError> + Send + 'static,
+{
+    let Some(netns) = netns else {
+        return f();
+    };
+    let path = common::resolve_netns_path(netns);
+    let netns = netns.to_string();
+    std::thread::spawn(move || -> Result<T, CoreError> {
+        use std::os::fd::AsRawFd;
+        let origin = std::fs::File::open("/proc/self/ns/net")
+            .map_err(|e| msg(format!("linux tun netns {netns}: open origin ns: {e}")))?;
+        let target = std::fs::File::open(&path)
+            .map_err(|e| msg(format!("linux tun netns {netns}: open {path}: {e}")))?;
+        // SAFETY: both fds are live namespace handles.
+        if unsafe { libc::setns(target.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(msg(format!(
+                "linux tun netns {netns}: setns: {} (CAP_SYS_ADMIN required)",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let result = f();
+        // SAFETY: origin fd kept open across the call.
+        unsafe { libc::setns(origin.as_raw_fd(), libc::CLONE_NEWNET) };
+        result
+    })
+    .join()
+    .map_err(|_| msg("linux tun netns thread panicked".to_string()))?
+}
+
+/// nftables ruleset for auto_redirect mark mode (subset, see
+/// module docs). Pure rendering so it is unit-testable without
+/// CAP_NET_ADMIN.
+fn render_auto_redirect_nft(options: &TunOptions, name: &str, port: u16) -> String {
+    let (input_mark, output_mark, reset_mark) = effective_marks(options);
+    let mut bypass = String::new();
+    let v4_exclude: Vec<&str> = options
+        .route_exclude_address
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.contains(':'))
+        .collect();
+    let v6_exclude: Vec<&str> = options
+        .route_exclude_address
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| s.contains(':'))
+        .collect();
+    if !v4_exclude.is_empty() {
+        bypass.push_str(&format!(
+            "    ip daddr {{ {} }} return\n",
+            v4_exclude.join(", ")
+        ));
+    }
+    if !v6_exclude.is_empty() {
+        bypass.push_str(&format!(
+            "    ip6 daddr {{ {} }} return\n",
+            v6_exclude.join(", ")
+        ));
+    }
+    let v4_include: Vec<&str> = options
+        .route_address
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.contains(':'))
+        .collect();
+    let v6_include: Vec<&str> = options
+        .route_address
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| s.contains(':'))
+        .collect();
+    let mut redirect = String::new();
+    let mut mark = String::new();
+    if v4_include.is_empty() && v6_include.is_empty() {
+        redirect.push_str(&format!(
+            "    meta l4proto {{ tcp, udp }} tproxy to :{port} meta mark set {input_mark:#x}\n"
+        ));
+        mark.push_str(&format!(
+            "    meta l4proto {{ tcp, udp }} meta mark set {input_mark:#x}\n"
+        ));
+    } else {
+        if !v4_include.is_empty() {
+            redirect.push_str(&format!(
+                "    ip daddr {{ {} }} meta l4proto {{ tcp, udp }} tproxy to :{port} meta mark set {input_mark:#x}\n",
+                v4_include.join(", ")
+            ));
+            mark.push_str(&format!(
+                "    ip daddr {{ {} }} meta l4proto {{ tcp, udp }} meta mark set {input_mark:#x}\n",
+                v4_include.join(", ")
+            ));
+        }
+        if !v6_include.is_empty() {
+            redirect.push_str(&format!(
+                "    ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} tproxy to :{port} meta mark set {input_mark:#x}\n",
+                v6_include.join(", ")
+            ));
+            mark.push_str(&format!(
+                "    ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} meta mark set {input_mark:#x}\n",
+                v6_include.join(", ")
+            ));
+        }
+    }
+    format!(
+        "table inet sing-box {{\n  chain prerouting {{\n    type filter hook prerouting priority mangle; policy accept;\n    iifname \"{name}\" return\n    meta mark {output_mark:#x} return\n    meta mark {reset_mark:#x} return\n{bypass}    fib daddr type local return\n{redirect}  }}\n  chain output {{\n    type route hook output priority mangle; policy accept;\n    meta mark {output_mark:#x} return\n    meta mark {reset_mark:#x} return\n{bypass}    fib daddr type local return\n{mark}  }}\n}}\n"
+    )
+}
+
+fn nft(args: &[&str], stdin: Option<&str>) -> Result<(), CoreError> {
+    use std::io::Write;
+    let mut child = Command::new("nft")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            msg(format!(
+                "linux tun auto_redirect: run `nft`: {e} (nftables required)"
+            ))
+        })?;
+    if let Some(ruleset) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(ruleset.as_bytes())
+            .map_err(|e| msg(format!("linux tun auto_redirect: write nft ruleset: {e}")))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| msg(format!("linux tun auto_redirect: wait nft: {e}")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(msg(format!(
+            "linux tun auto_redirect: `nft {}` failed: {} (CAP_NET_ADMIN required)",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+/// Install/remove the auto_redirect policy routing: fwmark
+/// rule into a local-delivery table (sing-tun
+/// `redirect_route_linux.go`), so output-marked packets are
+/// delivered locally and hit the prerouting TPROXY chain.
+fn auto_redirect_table(table: i64) -> i64 {
+    table + 1
+}
+
+fn install_auto_redirect(
+    options: &TunOptions,
+    name: &str,
+    table: i64,
+    rule_start: i64,
+    port: u16,
+) -> Result<(), CoreError> {
+    let (input_mark, _, _) = effective_marks(options);
+    let redirect_table = auto_redirect_table(table);
+    let priority = if options.auto_redirect_iproute2_fallback_rule_index != 0 {
+        options.auto_redirect_iproute2_fallback_rule_index
+    } else {
+        rule_start - 1
+    };
+    // Replace any stale table from a crashed previous run.
+    let _ = nft(&["delete", "table", "inet", "sing-box"], None);
+    nft(
+        &["-f", "-"],
+        Some(&render_auto_redirect_nft(options, name, port)),
+    )?;
+    let setup = (|| -> Result<(), CoreError> {
+        for family in ["-4", "-6"] {
+            ip(&[
+                family,
+                "route",
+                "add",
+                "local",
+                "default",
+                "dev",
+                "lo",
+                "table",
+                &redirect_table.to_string(),
+            ])?;
+            ip(&[
+                family,
+                "rule",
+                "add",
+                "priority",
+                &priority.to_string(),
+                "fwmark",
+                &format!("{input_mark:#x}"),
+                "table",
+                &redirect_table.to_string(),
+            ])?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = setup {
+        remove_auto_redirect(options, table, rule_start);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn remove_auto_redirect(options: &TunOptions, table: i64, rule_start: i64) {
+    let (input_mark, _, _) = effective_marks(options);
+    let redirect_table = auto_redirect_table(table);
+    let priority = if options.auto_redirect_iproute2_fallback_rule_index != 0 {
+        options.auto_redirect_iproute2_fallback_rule_index
+    } else {
+        rule_start - 1
+    };
+    let _ = nft(&["delete", "table", "inet", "sing-box"], None);
+    for family in ["-4", "-6"] {
+        ip_best_effort(&[
+            family,
+            "rule",
+            "del",
+            "priority",
+            &priority.to_string(),
+            "fwmark",
+            &format!("{input_mark:#x}"),
+            "table",
+            &redirect_table.to_string(),
+        ]);
+        ip_best_effort(&[
+            family,
+            "route",
+            "del",
+            "local",
+            "default",
+            "dev",
+            "lo",
+            "table",
+            &redirect_table.to_string(),
+        ]);
+    }
+}
 
 fn ip(args: &[&str]) -> Result<(), CoreError> {
     let output = Command::new("ip")
@@ -648,24 +940,186 @@ struct CleanupGuard {
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
-        for route in &self.routes {
-            ip_best_effort(&[
-                if route.is_v6() { "-6" } else { "-4" },
-                "route",
-                "del",
-                &route.to_string(),
-                "dev",
-                &self.name,
-                "table",
-                &self.table.to_string(),
-            ]);
-        }
-        unset_rules(&self.options, &self.name, self.table, self.rule_start);
+        // Teardown runs in the tun's namespace when netns is
+        // set (sing-tun Close under runInNetworkNamespace).
+        let options = self.options.clone();
+        let name = self.name.clone();
+        let table = self.table;
+        let rule_start = self.rule_start;
+        let routes = std::mem::take(&mut self.routes);
+        let netns = options.netns.clone();
+        let _ = run_in_netns(netns.as_deref(), move || {
+            if options.auto_redirect {
+                remove_auto_redirect(&options, table, rule_start);
+            }
+            for route in &routes {
+                ip_best_effort(&[
+                    if route.is_v6() { "-6" } else { "-4" },
+                    "route",
+                    "del",
+                    &route.to_string(),
+                    "dev",
+                    &name,
+                    "table",
+                    &table.to_string(),
+                ]);
+            }
+            unset_rules(&options, &name, table, rule_start);
+            Ok(())
+        });
     }
 }
 
 impl TunPlatform for LinuxTunPlatform {
+    fn handled_fields(&self) -> &'static [&'static str] {
+        &[
+            "netns",
+            "multi_queue",
+            "auto_redirect",
+            "auto_redirect_disable_mark_mode",
+            "auto_redirect_input_mark",
+            "auto_redirect_output_mark",
+            "auto_redirect_reset_mark",
+            "auto_redirect_nfqueue",
+            "auto_redirect_iproute2_fallback_rule_index",
+        ]
+    }
+
+    fn set_auto_redirect_port(&self, port: u16) {
+        *self.redirect_port.lock().unwrap() = Some(port);
+    }
+
     fn open_tun(&self, _tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
+        let redirect_port = *self.redirect_port.lock().unwrap();
+        let options = options.clone();
+        let netns = options.netns.clone();
+        run_in_netns(netns.as_deref(), move || {
+            open_tun_inner(&options, redirect_port)
+        })
+    }
+}
+
+/// Open one tun queue fd (sing-tun `tun_linux.go` openTun).
+fn open_queue(name: &str, multi_queue: bool) -> Result<(std::fs::File, String), CoreError> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")
+        .map_err(|e| {
+            msg(format!(
+                "linux tun: open /dev/net/tun: {e} (root/CAP_NET_ADMIN required, run with sudo)"
+            ))
+        })?;
+    let mut ifr = [0u8; 40];
+    ifr[..name.len()].copy_from_slice(name.as_bytes());
+    let mut flags: i16 = 0x0001 | 0x1000; // IFF_TUN | IFF_NO_PI
+    if multi_queue {
+        flags |= 0x0100; // IFF_MULTI_QUEUE
+    }
+    ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
+    // SAFETY: ifr is a valid ifreq buffer for the owned fd.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, ifr.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(msg(format!(
+            "linux tun: TUNSETIFF {name}: {} (root/CAP_NET_ADMIN required, run with sudo)",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let name_end = ifr.iter().position(|b| *b == 0).unwrap_or(16);
+    let actual = String::from_utf8_lossy(&ifr[..name_end]).into_owned();
+    Ok((file, actual))
+}
+
+/// Fragment an egress packet larger than the interface MTU
+/// (synthesized UDP/ICMP replies bypass the stack's MTU
+/// handling; writing them whole to the tun fd fails with
+/// EMSGSIZE and would kill the writer thread). IPv4: RFC 791
+/// fragmentation with DF cleared. IPv6: Fragment header
+/// inserted after the fixed header (RFC 8200 section 4.5);
+/// packets already carrying extension headers are returned
+/// whole (the kernel then decides).
+fn fragment_egress(packet: &[u8], mtu: usize) -> Vec<Vec<u8>> {
+    if packet.len() <= mtu || mtu < 576 {
+        return vec![packet.to_vec()];
+    }
+    match packet.first().map(|b| b >> 4) {
+        Some(4) if packet.len() >= 20 => {
+            let ihl = (packet[0] & 0x0f) as usize * 4;
+            if ihl < 20 || ihl >= packet.len() {
+                return vec![packet.to_vec()];
+            }
+            let payload = &packet[ihl..];
+            let chunk = (mtu - ihl) / 8 * 8;
+            if chunk == 0 {
+                return vec![packet.to_vec()];
+            }
+            let mut out = Vec::new();
+            let mut offset = 0usize;
+            while offset < payload.len() {
+                let end = (offset + chunk).min(payload.len());
+                let more = end < payload.len();
+                let mut fragment = packet[..ihl].to_vec();
+                let total = ihl + (end - offset);
+                fragment[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+                let field = ((more as u16) << 13) | ((offset / 8) as u16);
+                fragment[6..8].copy_from_slice(&field.to_be_bytes());
+                fragment[10..12].copy_from_slice(&[0, 0]);
+                let mut sum: u32 = 0;
+                let (chunks, _) = fragment.as_chunks::<2>();
+                for c in chunks {
+                    sum += u16::from_be_bytes(*c) as u32;
+                }
+                while sum >> 16 != 0 {
+                    sum = (sum & 0xffff) + (sum >> 16);
+                }
+                fragment[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+                fragment.extend_from_slice(&payload[offset..end]);
+                out.push(fragment);
+                offset = end;
+            }
+            out
+        }
+        Some(6) if packet.len() >= 40 => {
+            let payload = &packet[40..];
+            let chunk = (mtu - 48) / 8 * 8;
+            if chunk == 0 {
+                return vec![packet.to_vec()];
+            }
+            let id = u32::from_be_bytes([
+                packet[8] ^ packet[24],
+                packet[9] ^ packet[25],
+                packet[10] ^ packet[26],
+                packet[11] ^ packet[27],
+            ]) ^ (payload.len() as u32);
+            let mut out = Vec::new();
+            let mut offset = 0usize;
+            while offset < payload.len() {
+                let end = (offset + chunk).min(payload.len());
+                let more = end < payload.len();
+                let mut fragment = packet[..40].to_vec();
+                fragment[4..6].copy_from_slice(&((8 + end - offset) as u16).to_be_bytes());
+                let upper = fragment[6];
+                fragment[6] = 44;
+                fragment.push(upper);
+                fragment.push(0);
+                let field = (((offset / 8) as u16) << 3) | (more as u16);
+                fragment.extend_from_slice(&field.to_be_bytes());
+                fragment.extend_from_slice(&id.to_be_bytes());
+                fragment.extend_from_slice(&payload[offset..end]);
+                out.push(fragment);
+                offset = end;
+            }
+            out
+        }
+        _ => vec![packet.to_vec()],
+    }
+}
+
+fn open_tun_inner(
+    options: &TunOptions,
+    redirect_port: Option<u16>,
+) -> Result<PacketChannel, CoreError> {
+    {
         // Fields this platform cannot honor: explicit error.
         let mut unsupported = Vec::new();
         if !options.include_package.is_empty() {
@@ -683,14 +1137,57 @@ impl TunPlatform for LinuxTunPlatform {
         if !options.exclude_mac_address.is_empty() {
             unsupported.push("exclude_mac_address");
         }
-        if options.netns.is_some() {
-            unsupported.push("netns");
-        }
-        if options.multi_queue {
-            unsupported.push("multi_queue");
-        }
         if options.auto_redirect {
-            unsupported.push("auto_redirect");
+            // protocol/tun/inbound.go validations, then the
+            // subset narrowing (module docs): everything not
+            // honored by the nft chains errors explicitly.
+            if !options.auto_route {
+                return Err(msg("`auto_route` is required by `auto_redirect`"));
+            }
+            if options.auto_redirect_disable_mark_mode {
+                unsupported.push(
+                    "auto_redirect_disable_mark_mode (nfqueue mode not implemented, mark mode only)",
+                );
+            }
+            if options.auto_redirect_nfqueue != 0 {
+                unsupported.push("auto_redirect_nfqueue (DNS is TPROXY-redirected, no nfqueue)");
+            }
+            if options.netns.is_some() {
+                unsupported.push("auto_redirect+netns");
+            }
+            if !options.loopback_address.is_empty() {
+                unsupported.push("loopback_address+auto_redirect");
+            }
+            if !options.route_address_set.is_empty() {
+                unsupported.push("route_address_set+auto_redirect");
+            }
+            if !options.route_exclude_address_set.is_empty() {
+                unsupported.push("route_exclude_address_set+auto_redirect");
+            }
+            if !options.include_interface.is_empty() {
+                unsupported.push("include_interface+auto_redirect");
+            }
+            if !options.exclude_interface.is_empty() {
+                unsupported.push("exclude_interface+auto_redirect");
+            }
+            if !options.include_uid.is_empty() || !options.include_uid_range.is_empty() {
+                unsupported.push("include_uid+auto_redirect");
+            }
+            if !options.exclude_uid.is_empty() || !options.exclude_uid_range.is_empty() {
+                unsupported.push("exclude_uid+auto_redirect");
+            }
+            if options.exclude_mptcp {
+                unsupported.push("exclude_mptcp+auto_redirect");
+            }
+            let (input, output, reset) = effective_marks(options);
+            if input == output || input == reset || output == reset {
+                return Err(msg("auto_redirect marks must be distinct"));
+            }
+            if redirect_port.is_none() {
+                return Err(msg(
+                    "linux tun auto_redirect: redirect listener port not set (engine must bind TPROXY listeners first)",
+                ));
+            }
         }
         if !unsupported.is_empty() {
             return Err(msg(format!(
@@ -698,9 +1195,8 @@ impl TunPlatform for LinuxTunPlatform {
                 unsupported.join(", ")
             )));
         }
-        if options.address.is_empty() {
-            return Err(msg("linux tun: missing address"));
-        }
+        // address may be empty (official: no default, no
+        // requirement outside the system stack).
 
         let name = options
             .interface_name
@@ -731,29 +1227,37 @@ impl TunPlatform for LinuxTunPlatform {
         let routes = build_route_ranges(options)?;
         let rules = build_rules(options, &name, table, rule_start)?;
 
-        // /dev/net/tun + TUNSETIFF (IFF_TUN|IFF_NO_PI).
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/net/tun")
-            .map_err(|e| {
-                msg(format!(
-                    "linux tun: open /dev/net/tun: {e} (root/CAP_NET_ADMIN required, run with sudo)"
-                ))
-            })?;
-        let mut ifr = [0u8; 40];
-        ifr[..name.len()].copy_from_slice(name.as_bytes());
-        let flags: i16 = 0x0001 | 0x1000; // IFF_TUN | IFF_NO_PI
-        ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, ifr.as_mut_ptr()) };
-        if rc != 0 {
-            return Err(msg(format!(
-                "linux tun: TUNSETIFF {name}: {} (root/CAP_NET_ADMIN required, run with sudo)",
-                std::io::Error::last_os_error()
-            )));
+        // /dev/net/tun + TUNSETIFF. multi_queue: one queue fd
+        // per CPU (sing-tun queueCount=GOMAXPROCS); a persistent
+        // device created without IFF_MULTI_QUEUE refuses with
+        // EINVAL and stays single-queue, as upstream.
+        let (first_file, name) = if options.multi_queue {
+            match open_queue(&name, true) {
+                Ok(opened) => (opened.0, opened.1),
+                Err(error) if error.to_string().contains("Invalid argument") => {
+                    open_queue(&name, false)?
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            open_queue(&name, false)?
+        };
+        let mut queue_files = vec![first_file];
+        if options.multi_queue {
+            let queues = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 64);
+            for _ in 1..queues {
+                match open_queue(&name, true) {
+                    Ok((file, _)) => queue_files.push(file),
+                    // Fewer queues than CPUs is still correct;
+                    // upstream propagates openQueue errors from
+                    // its per-engine IO setup instead.
+                    Err(_) => break,
+                }
+            }
         }
-        let name_end = ifr.iter().position(|b| *b == 0).unwrap_or(16);
-        let name = String::from_utf8_lossy(&ifr[..name_end]).into_owned();
 
         // configure(): MTU (EPERM tolerated upstream), addresses
         // (EEXIST tolerated). start(): link up, rp_filter,
@@ -811,6 +1315,9 @@ impl TunPlatform for LinuxTunPlatform {
                 let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                 ip(&refs).map_err(|e| msg(format!("linux tun: set rules: {e}")))?;
             }
+            if options.auto_redirect {
+                install_auto_redirect(options, &name, table, rule_start, redirect_port.unwrap())?;
+            }
             Ok(())
         })();
         if let Err(e) = setup {
@@ -828,64 +1335,80 @@ impl TunPlatform for LinuxTunPlatform {
                     &table.to_string(),
                 ]);
             }
+            if options.auto_redirect {
+                remove_auto_redirect(options, table, rule_start);
+            }
             unset_rules(options, &name, table, rule_start);
             return Err(e);
         }
 
-        // Packet pumps: fd <-> channel on dedicated threads.
-        // The reader polls with a timeout and watches
+        // Packet pumps: queue fds <-> channel on dedicated
+        // threads. Readers poll with a timeout and watch
         // tx.is_closed(): a plain blocking read() on an idle
         // interface would leak the thread and keep the fd (and
         // interface) alive across stop/reload.
         let (to_kernel_tx, mut to_kernel_rx) = mpsc::channel::<Vec<u8>>(1024);
         let (from_kernel_tx, from_kernel_rx) = mpsc::channel::<Vec<u8>>(1024);
-        let mut read_file = file
-            .try_clone()
-            .map_err(|e| msg(format!("linux tun: dup fd: {e}")))?;
-        let mut write_file = file;
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; 65535];
-            loop {
-                if from_kernel_tx.is_closed() {
-                    break;
-                }
-                let mut pfd = libc::pollfd {
-                    fd: read_file.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: pfd is a valid pollfd for the owned fd.
-                let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
-                if rc < 0 {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+        let mut write_files = Vec::new();
+        for file in queue_files {
+            let mut read_file = file
+                .try_clone()
+                .map_err(|e| msg(format!("linux tun: dup fd: {e}")))?;
+            write_files.push(file);
+            let from_kernel_tx = from_kernel_tx.clone();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 65535];
+                loop {
+                    if from_kernel_tx.is_closed() {
+                        break;
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd: read_file.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: pfd is a valid pollfd for the owned fd.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+                    if rc < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    if rc == 0 {
                         continue;
                     }
-                    break;
-                }
-                if rc == 0 {
-                    continue;
-                }
-                if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
-                    && pfd.revents & libc::POLLIN == 0
-                {
-                    break;
-                }
-                match read_file.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if from_kernel_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
+                    if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                        && pfd.revents & libc::POLLIN == 0
+                    {
+                        break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    match read_file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if from_kernel_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
                 }
-            }
-        });
+            });
+        }
+        drop(from_kernel_tx);
+        let mtu = options.effective_mtu() as usize;
         std::thread::spawn(move || {
+            let mut index = 0usize;
             while let Some(packet) = to_kernel_rx.blocking_recv() {
-                if write_file.write_all(&packet).is_err() {
-                    break;
+                for fragment in fragment_egress(&packet, mtu) {
+                    let count = write_files.len();
+                    let file = &mut write_files[index % count];
+                    index = index.wrapping_add(1);
+                    if file.write_all(&fragment).is_err() {
+                        return;
+                    }
                 }
             }
         });
@@ -991,6 +1514,71 @@ mod tests {
         assert!(!rendered
             .iter()
             .any(|r| r.starts_with("-4") && r.contains("unreachable")));
+    }
+
+    #[test]
+    fn auto_redirect_nft_render_marks_and_sets() {
+        let opts = options(
+            r#"{"inbounds":[{"type":"tun","tag":"tun-in",
+              "address":["172.19.0.1/24"],"auto_route":true,
+              "auto_redirect":true,
+              "route_exclude_address":["10.0.0.0/8","fd00::/8"]}],
+              "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        );
+        let nft = render_auto_redirect_nft(&opts, "sbtun0", 12345);
+        assert!(nft.contains("table inet sing-box"));
+        assert!(nft.contains("iifname \"sbtun0\" return"));
+        assert!(nft.contains("meta mark 0x2024 return"), "{nft}");
+        assert!(nft.contains("ip daddr { 10.0.0.0/8 } return"), "{nft}");
+        assert!(nft.contains("ip6 daddr { fd00::/8 } return"), "{nft}");
+        assert!(
+            nft.contains("tproxy to :12345 meta mark set 0x2023"),
+            "{nft}"
+        );
+        assert!(nft.contains("type route hook output"), "{nft}");
+        // Custom marks win over defaults.
+        let custom = options(
+            r#"{"inbounds":[{"type":"tun","tag":"tun-in",
+              "address":["172.19.0.1/24"],"auto_route":true,
+              "auto_redirect":true,"auto_redirect_input_mark":4660,
+              "route_address":["203.0.113.0/24"]}],
+              "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        );
+        let nft = render_auto_redirect_nft(&custom, "sbtun0", 12345);
+        assert!(
+            nft.contains("ip daddr { 203.0.113.0/24 } meta l4proto"),
+            "{nft}"
+        );
+        assert!(nft.contains("meta mark set 0x1234"), "{nft}");
+        assert_eq!(effective_marks(&custom), (4660, 0x2024, 0x2025));
+    }
+
+    #[test]
+    fn egress_fragmentation_ipv4_ipv6() {
+        let mut packet = vec![0x45, 0];
+        packet.extend_from_slice(&2020u16.to_be_bytes());
+        packet.extend_from_slice(&[0, 1, 0x40, 0, 64, 17, 0, 0]);
+        packet.extend_from_slice(&[10, 0, 0, 1]);
+        packet.extend_from_slice(&[10, 0, 0, 2]);
+        packet.extend(std::iter::repeat_n(7u8, 2000));
+        let fragments = fragment_egress(&packet, 1500);
+        assert_eq!(fragments.len(), 2);
+        assert!(fragments.iter().all(|f| f.len() <= 1500));
+        let field = u16::from_be_bytes([fragments[1][6], fragments[1][7]]);
+        assert_eq!(field & 0x2000, 0, "last fragment MF clear");
+        assert_eq!((field & 0x1fff) as usize * 8, 1480);
+        assert_eq!(fragment_egress(&packet[..100], 1500).len(), 1);
+        let mut packet6 = vec![0x60, 0, 0, 0];
+        packet6.extend_from_slice(&2000u16.to_be_bytes());
+        packet6.extend_from_slice(&[17, 64]);
+        packet6.extend_from_slice(&[0xfd; 16]);
+        packet6.extend_from_slice(&[0xfd; 16]);
+        packet6.extend(std::iter::repeat_n(9u8, 2000));
+        let fragments = fragment_egress(&packet6, 1500);
+        assert_eq!(fragments.len(), 2);
+        assert!(fragments
+            .iter()
+            .all(|f| f.len() <= 1500 && f[6] == 44 && f[40] == 17));
     }
 
     #[test]

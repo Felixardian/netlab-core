@@ -201,6 +201,9 @@ stop_sb() {
 
 rules_clean() {
   local dirty=0
+  ip rule show | grep -q fwmark && dirty=1
+  command -v nft >/dev/null 2>&1 && nft list table inet sing-box >/dev/null 2>&1 && dirty=1
+  [ -n "$(ip route show table 2023)" ] && dirty=1
   ip rule show | grep -Eq '^(8999|900[0-9]|9010):' && dirty=1
   ip -6 rule show | grep -Eq '^(8999|900[0-9]|9010):' && dirty=1
   [ -n "$(ip route show table 2022)" ] && dirty=1
@@ -324,6 +327,115 @@ if start_sb; then
   check "D stop cleanup" rules_clean
 else
   bad "D start"
+fi
+
+
+echo "== case E: auto_redirect (nftables mark + tproxy) + multi_queue =="
+if command -v nft >/dev/null 2>&1; then
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "dns": {
+    "servers": [{"type": "hosts", "tag": "hosts",
+                 "predefined": {"host.test": ["10.99.0.2"]}}],
+    "final": "hosts"
+  },
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"],
+    "mtu": 1500, "auto_route": true, "auto_redirect": true,
+    "multi_queue": true
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {
+    "rules": [{"port": 53, "action": "hijack-dns"}],
+    "final": "direct"
+  }
+}
+EOF
+  if start_sb; then
+    check "E nft table inet sing-box with tproxy chain" sh -c \
+      'nft list table inet sing-box | grep -q tproxy && nft list table inet sing-box | grep -q "meta mark 0x00002024 return"'
+    check "E fwmark policy rule to local table" sh -c \
+      'ip rule show | grep -q "fwmark 0x2023 lookup 2023" && ip route show table 2023 | grep -q "local default dev lo"'
+    check_data "E TCP echo via auto_redirect" \
+      python3 "$WORK/probe.py" tcp 10.99.0.2 18080
+    check_data "E UDP echo via auto_redirect" \
+      python3 "$WORK/probe.py" udp 10.99.0.2 18081
+    check_data "E DNS hijack via auto_redirect (8.8.8.8)" \
+      python3 "$WORK/probe.py" dns 8.8.8.8 53
+    check_data "E IPv6 TCP echo via auto_redirect" \
+      python3 "$WORK/probe.py" tcp fd99::2 18080
+    check_data "E ICMP echo forwarded to veth peer" \
+      ping -c 1 -W 3 10.99.0.2
+    stop_sb
+    check "E stop cleanup: nft/fwmark/rules/interface gone" rules_clean
+  else
+    bad "E start"
+  fi
+else
+  SKIP=$((SKIP + 1)); echo "skip - E auto_redirect (nft not installed)"
+fi
+
+echo "== case F: tun inside named netns =="
+if ip netns add sbpeer 2>/dev/null; then
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24"], "mtu": 1500, "netns": "sbpeer"
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {"final": "direct"}
+}
+EOF
+  "$BIN" run -c "$WORK/config.json" >"$WORK/sb.log" 2>&1 &
+  SB_PID=$!
+  started=0
+  for _ in $(seq 1 50); do
+    grep -q "sing-box started" "$WORK/sb.log" 2>/dev/null && started=1 && break
+    kill -0 "$SB_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  if [ "$started" = 1 ]; then
+    check "F interface exists in sbpeer netns, not here" sh -c \
+      'ip netns exec sbpeer ip link show sbtun0 >/dev/null && ip netns exec sbpeer ip addr show sbtun0 | grep -q "172.19.0.1/24" && ! ip link show sbtun0 >/dev/null 2>&1'
+    stop_sb
+    check "F stop cleanup: interface gone from sbpeer" sh -c \
+      '! ip netns exec sbpeer ip link show sbtun0 >/dev/null 2>&1'
+  else
+    bad "F start"; tail -20 "$WORK/sb.log" >&2; stop_sb
+  fi
+  ip netns del sbpeer 2>/dev/null
+else
+  SKIP=$((SKIP + 1)); echo "skip - F netns (ip netns add unavailable)"
+fi
+
+echo "== case G: fragmentation (large UDP + large ping) =="
+write_config true false '[]'
+if start_sb; then
+  cat > "$WORK/frag.py" <<'FRAGPY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5)
+payload = b"f" * 4000
+s.sendto(payload, ("10.99.0.2", 18081))
+data, _ = s.recvfrom(65536)
+assert data == payload, len(data)
+print("frag ok")
+FRAGPY
+  check_data "G 4000-byte UDP echo via tun (fragmented)" \
+    python3 "$WORK/frag.py"
+  check_data "G large ICMP echo forwarded (2000-byte payload)" \
+    ping -c 1 -W 3 -s 2000 10.99.0.2
+  check_data "G ICMP echo forwarded to veth peer" \
+    ping -c 1 -W 3 10.99.0.2
+  check_data "G IPv6 ICMP echo forwarded to veth peer" \
+    ping -6 -c 1 -W 3 fd99::2
+  stop_sb
+  check "G stop cleanup" rules_clean
+else
+  bad "G start"
 fi
 
 echo

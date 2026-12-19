@@ -44,6 +44,19 @@ impl PacketChannel {
 /// VpnService.Builder) and returns the packet channel.
 pub trait TunPlatform: Send + Sync {
     fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError>;
+    /// Kernel-unimplemented tun fields this platform applies
+    /// itself inside `open_tun` (e.g. Linux netns/multi_queue/
+    /// auto_redirect in sing-tun `tun_linux.go`/`redirect_linux.go`).
+    /// Named fields are exempt from the proto start-time
+    /// unimplemented error; everything else still errors.
+    fn handled_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Engine bound the auto_redirect TPROXY listener(s) on
+    /// this port before `open_tun`; the platform's nftables
+    /// rules redirect to it (sing-tun `redirect_linux.go`
+    /// RedirectServer port). Default: ignore.
+    fn set_auto_redirect_port(&self, _port: u16) {}
 }
 
 /// Inbound lifecycle as seen by the box orchestrator
