@@ -1981,7 +1981,7 @@ const RESOLVE1_INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//D
       <arg name="name" type="s" direction="in"/>
       <arg name="family" type="i" direction="in"/>
       <arg name="flags" type="t" direction="in"/>
-      <arg name="addresses" type="a(iay)" direction="out"/>
+      <arg name="addresses" type="a(iiay)" direction="out"/>
       <arg name="canonical" type="s" direction="out"/>
       <arg name="flags" type="t" direction="out"/>
     </method>
@@ -2009,7 +2009,7 @@ const RESOLVE1_INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//D
       <arg name="domain" type="s" direction="in"/>
       <arg name="family" type="i" direction="in"/>
       <arg name="flags" type="t" direction="in"/>
-      <arg name="srv" type="a(qqqsa(iay)s)" direction="out"/>
+      <arg name="srv" type="a(qqqsa(iiay)s)" direction="out"/>
       <arg name="txt" type="aay" direction="out"/>
       <arg name="canonical_name" type="s" direction="out"/>
       <arg name="canonical_type" type="s" direction="out"/>
@@ -2247,7 +2247,7 @@ async fn resolve1_dispatch(
                 .collect();
             let canonical = format!("{}.", hostname.trim_end_matches('.'));
             Ok((
-                "a(iay)st".into(),
+                "a(iiay)st".into(),
                 vec![
                     DbusValue::Array(items),
                     DbusValue::Str(canonical),
@@ -2453,7 +2453,7 @@ async fn resolve1_dispatch(
                 .map(|record| dbus_bytes_value(&dns_pack_record(record)))
                 .collect();
             Ok((
-                "a(qqqsa(iay)s)aayssst".into(),
+                "a(qqqsa(iiay)s)aayssst".into(),
                 vec![
                     DbusValue::Array(srv_data),
                     DbusValue::Array(txt_data),
@@ -12180,7 +12180,7 @@ mod tests {
                 (3, "s", DbusValue::Str("ResolveHostname".into())),
                 (6, "s", DbusValue::Str("org.freedesktop.resolve1".into())),
             ],
-            "ista(iay)",
+            "ista(iiay)",
             &body,
         );
         let (message, consumed) = dbus_decode_message(&encoded)
@@ -12188,7 +12188,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("decode failed: {e}; encoded={encoded:02x?}"));
         assert_eq!(consumed, encoded.len());
         assert_eq!(message.member, "ResolveHostname");
-        assert_eq!(message.signature, "ista(iay)");
+        assert_eq!(message.signature, "ista(iiay)");
         assert_eq!(message.body, body);
         // Truncated input waits for more.
         assert!(dbus_decode_message(&encoded[..10]).is_none());
