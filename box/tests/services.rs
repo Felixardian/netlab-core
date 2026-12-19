@@ -372,8 +372,12 @@ async fn cache_file_persistence_across_restart() {
         r#"{{
           "log": {{"disabled": true}},
           "dns": {{
-            "servers": [{{"type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15"}}],
-            "final": "fake"
+            "servers": [
+              {{"type": "local", "tag": "local"}},
+              {{"type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15"}}
+            ],
+            "rules": [{{"domain_suffix": "example.com", "server": "fake"}}],
+            "final": "local"
           }},
           "outbounds": [
             {{"type": "direct", "tag": "direct"}},
@@ -961,8 +965,12 @@ async fn fakeip_mappings_survive_concurrent_queries_and_restart() {
         r#"{{
           "log": {{"disabled": true}},
           "dns": {{
-            "servers": [{{"type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15"}}],
-            "final": "fake"
+            "servers": [
+              {{"type": "local", "tag": "local"}},
+              {{"type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15"}}
+            ],
+            "rules": [{{"domain_suffix": "example.com", "server": "fake"}}],
+            "final": "local"
           }},
           "outbounds": [{{"type": "direct", "tag": "direct"}}],
           "experimental": {{
