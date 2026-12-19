@@ -29,13 +29,10 @@ server ECH over QUIC + retry_configs
 (TCP inbound server ECH implemented), bbr_profile
 conservative/aggressive, multiplex brutal,
 set_system_proxy, bridge L3 backend, provider endpoints.
-Runtime deviations (2026-12-18, real-device log driven): DNS
-remote exchanges are singleflighted per server+name+qtype and
-remote failures/SERVFAIL negative-cached 5s (not verified
-against official; local/fakeip/hosts excluded); identical warn
-logs rate-limited to one per 10s with suppressed count;
-duration fields accept d/w/y beyond Go units (client configs
-use e.g. update_interval "10d").
+Runtime deviations: duration fields accept d/w/y beyond Go
+units (client configs use e.g. update_interval "10d"). DNS
+failure negative-cache/detour breaker and warn rate limiting
+were removed 2026-12-19 for official parity (stage-1 D11/L3).
 Platform/decision items: cloudflared/tailcat/dns dhcp/mdns
 explicit errors; ebpf not doing (user decision); tailscale
 not for now (user decision 2026-12-17, tailscale-rs Android

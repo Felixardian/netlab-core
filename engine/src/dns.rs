@@ -61,16 +61,15 @@
 //! UDP server
 //! detour rides the detour outbound's packet connection, QUIC/H3
 //! detour only supports direct leaves; concurrent identical
-//! remote exchanges are singleflighted and remote failures /
-//! SERVFAIL are negative-cached for 5s (behavior not verified
-//! against official; local/fakeip/hosts servers are excluded);
-//! DNS server
-//! detour circuit breaker (single in-flight probe per detour,
-//! 15s cooldown after dial/TLS/UDP failure, waiters fail fast
-//! instead of each paying the full exchange deadline) is a
-//! deviation from official, which dials per exchange with only
-//! the dialer/DNS timeouts (`dns/transport/*.go`,
-//! `common/dialer`); DNS server
+//! remote exchanges are singleflighted (official
+//! `dns/client.go` cacheLock dedup covers every cacheable
+//! transport; local/fakeip/hosts/group servers are excluded
+//! here, and a follower whose leader failed or returned a
+//! non-cacheable rcode retries upstream itself — failures
+//! and SERVFAIL are not cached, the next query dials again);
+//! DNS server detour likewise dials per exchange with only
+//! the dialer/DNS timeouts, like official
+//! (`dns/transport/*.go`, `common/dialer`); DNS server
 //! given as domain requires a domain_resolver or detour; EDNS
 //! subset is OPT + ECS only. dhcp/mdns interface enumeration
 //! reads /sys/class/net + /proc/net/if_inet6 (Linux/Android);
@@ -515,7 +514,7 @@ pub(crate) fn cache_capacity(configured: Option<u32>) -> usize {
     configured.unwrap_or(0).max(1024) as usize
 }
 
-/// Singleflight/negative key: the cache key itself
+/// Singleflight key: the cache key itself
 /// (dns/client.go dnsExchangeKey embeds dnsCacheKey; the
 /// timeout component only splits waiters, ours share the
 /// leader result bounded by their own deadline).
@@ -952,9 +951,6 @@ impl Drop for RefreshGuard {
     }
 }
 
-/// Short negative-cache window for remote exchange failures /
-/// SERVFAIL (see module deviations).
-const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
 /// FakeIP mapping table cap; oldest mappings evict past this.
 const FAKEIP_MAX_MAPPINGS: usize = 65_536;
 
@@ -966,8 +962,6 @@ pub struct DnsState {
     /// In-flight remote exchanges: concurrent identical queries
     /// share one upstream exchange (singleflight).
     inflight: Mutex<HashMap<FlightKey, tokio::sync::broadcast::Sender<FlightResult>>>,
-    /// Recent remote failures / SERVFAIL responses.
-    negative: Mutex<HashMap<FlightKey, (Instant, FlightResult)>>,
     fakeip: Mutex<FakeIpState>,
     /// Hosts files by expanded path (dns/transport/hosts
     /// File: 5s cache, mtime+size hot reload).
@@ -993,74 +987,6 @@ pub struct DnsState {
     /// dial itself, and flooded the detour with 20 concurrent
     /// handshakes at probe concurrency 10.
     doh_pool: Mutex<HashMap<String, Vec<(Instant, DohStream)>>>,
-    /// Detour circuit breakers keyed by detour+network (see
-    /// DetourGuard): a dead hop (e.g. a LAN proxy only
-    /// reachable on cellular) otherwise charged every DNS
-    /// query the full connect timeout, and concurrent queries
-    /// for different names all dialed it at once because the
-    /// old cooldown was only written after a dial returned.
-    detour_breakers: Arc<Mutex<HashMap<String, DetourBreaker>>>,
-}
-
-/// Cooldown after a detour dial/TLS/UDP failure. Longer than
-/// the 5s negative cache: with a single-probe gate the TTL
-/// only sets probe frequency, and a 5s window measured from
-/// failure completion was missed by any client retrying
-/// slower than timeout+5s.
-const DETOUR_COOLDOWN: Duration = Duration::from_secs(15);
-
-#[derive(Default)]
-struct DetourBreaker {
-    /// Failed leaves under this detour (group rotation must
-    /// not bypass the breaker; a healthy leaf can still probe).
-    failed: HashMap<String, (Instant, String)>,
-    /// One dial/TLS probe in flight for this detour; other
-    /// queries wait for its verdict instead of stampeding.
-    probing: bool,
-}
-
-/// RAII detour probe: dropping (including cancellation)
-/// clears the probing flag without recording a failure, so a
-/// caller-side timeout cannot poison a healthy detour.
-struct DetourGuard {
-    breakers: Arc<Mutex<HashMap<String, DetourBreaker>>>,
-    key: String,
-    leaf: String,
-    probing: bool,
-}
-
-impl DetourGuard {
-    fn success(&mut self) {
-        let mut table = self.breakers.lock().unwrap();
-        if let Some(state) = table.get_mut(&self.key) {
-            state.failed.remove(&self.leaf);
-            if self.probing {
-                state.probing = false;
-                self.probing = false;
-            }
-        }
-    }
-    fn failure(&mut self, error: &str) {
-        let mut table = self.breakers.lock().unwrap();
-        let state = table.entry(self.key.clone()).or_default();
-        state
-            .failed
-            .insert(self.leaf.clone(), (Instant::now(), error.to_string()));
-        if self.probing {
-            state.probing = false;
-            self.probing = false;
-        }
-    }
-}
-
-impl Drop for DetourGuard {
-    fn drop(&mut self) {
-        if self.probing {
-            if let Some(state) = self.breakers.lock().unwrap().get_mut(&self.key) {
-                state.probing = false;
-            }
-        }
-    }
 }
 
 /// Error class for desensitized diagnostics: never log raw
@@ -1081,8 +1007,6 @@ pub(crate) fn error_class(error: &str) -> &'static str {
         "tls"
     } else if e.contains("dns") || e.contains("resolve") || e.contains("no such host") {
         "dns"
-    } else if e.contains("cooldown") || e.contains("circuit") {
-        "detour-cooldown"
     } else {
         "other"
     }
@@ -1497,7 +1421,6 @@ impl DnsState {
             cache: Mutex::new(LruCache::new(1024)),
             refreshing: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
-            negative: Mutex::new(HashMap::new()),
             fakeip: Mutex::new(FakeIpState::default()),
             hosts: Mutex::new(HashMap::new()),
             resolv: Mutex::new(None),
@@ -1505,7 +1428,6 @@ impl DnsState {
             dhcp: Mutex::new(HashMap::new()),
             ech: Mutex::new(HashMap::new()),
             doh_pool: Mutex::new(HashMap::new()),
-            detour_breakers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
@@ -1651,7 +1573,6 @@ impl DnsState {
         // dns/router.go ClearCache also purges the reverse
         // mapping table.
         self.reverse.lock().unwrap().clear();
-        self.negative.lock().unwrap().clear();
         // Also drop singleflight entries: a leader cancelled
         // before the guard existed (or racing clear) must not
         // poison later queries. Live leaders still deliver to
@@ -1660,7 +1581,6 @@ impl DnsState {
         // Pooled DoH connections may ride a detour selection
         // that the mode switch just invalidated.
         self.doh_pool.lock().unwrap().clear();
-        self.detour_breakers.lock().unwrap().clear();
     }
 
     /// clash_api POST /cache/fakeip/flush.
@@ -3291,11 +3211,11 @@ impl Engine {
                 }
             }
         }
-        // Singleflight + short negative cache for remote
-        // servers only: local/fakeip/hosts/group servers answer
-        // locally (or fan out to member exchanges, which are
-        // themselves singleflighted) and must not be negative-
-        // cached. Deviation from official, see module docs.
+        // Singleflight for remote servers only (official
+        // dns/client.go cacheLock dedup; local/fakeip/hosts/
+        // group servers are excluded here — group members are
+        // themselves singleflighted). Failures are not cached:
+        // the next query exchanges upstream again.
         let remote = matches!(
             server.kind,
             DnsServerKind::Udp(_)
@@ -3309,36 +3229,22 @@ impl Engine {
         // environment split concurrent exchanges exactly like
         // they split cache entries.
         let flight_key: FlightKey = key.clone();
-        if remote && cacheable {
-            let negative = self
-                .dns_state
-                .negative
-                .lock()
-                .unwrap()
-                .get(&flight_key)
-                .filter(|(until, _)| *until > Instant::now())
-                .map(|(_, result)| result.clone());
-            if let Some(result) = negative {
-                return match result {
-                    Ok(mut resp) => {
-                        resp.id = query.id;
-                        Ok(resp)
-                    }
-                    Err(error) => Err(msg(format!("{error} (negative cache)"))),
-                };
-            }
-        }
         enum Flight {
             Leader(tokio::sync::broadcast::Sender<FlightResult>),
             Follower(tokio::sync::broadcast::Receiver<FlightResult>),
             Solo,
         }
-        // Follower retry: if the leader is cancelled (its
-        // caller's timeout) the broadcast closes without a
-        // result; retry and become / follow a fresh leader
-        // instead of failing this query for someone else's
-        // cancellation.
-        for _attempt in 0..3 {
+        // Follower retry, mirroring the official cacheLock
+        // loop (dns/client.go beginExchange): waiters wake,
+        // re-check the cache, and on a miss become the next
+        // leader themselves. So a leader failure, a
+        // non-cacheable rcode (SERVFAIL etc. — finishExchange
+        // stores only NOERROR/NXDOMAIN), or a cancelled leader
+        // (broadcast closed without a result) makes the
+        // follower retry upstream instead of inheriting the
+        // failure, bounded by its own deadline. A cacheable
+        // success is shared directly.
+        loop {
             let flight = if remote {
                 let mut inflight = self.dns_state.inflight.lock().unwrap();
                 match inflight.get(&flight_key) {
@@ -3356,11 +3262,26 @@ impl Engine {
                 // Share the leader's upstream exchange; our own
                 // deadline still bounds the wait.
                 match tokio::time::timeout_at(deadline, receiver.recv()).await {
-                    Ok(Ok(Ok(mut resp))) => {
+                    Ok(Ok(Ok(mut resp))) if matches!(resp.rcode(), 0 | 3) => {
                         resp.id = query.id;
                         return Ok(resp);
                     }
-                    Ok(Ok(Err(error))) => return Err(msg(error)),
+                    // Non-cacheable rcode: retry upstream
+                    // ourselves unless our deadline already
+                    // passed, in which case surface it as-is.
+                    Ok(Ok(Ok(mut resp))) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            resp.id = query.id;
+                            return Ok(resp);
+                        }
+                        continue;
+                    }
+                    Ok(Ok(Err(error))) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(msg(error));
+                        }
+                        continue;
+                    }
                     // Leader cancelled: loop and retry as / behind
                     // a fresh leader (guard removed its entry).
                     Ok(Err(_)) => continue,
@@ -3379,23 +3300,6 @@ impl Engine {
                 self.exchange_via_upstream(query, tag, server, ctx, &key, cacheable, deadline),
             )
             .await;
-            if remote && cacheable {
-                let negative = match &result {
-                    Err(error) => Some(Err(error.to_string())),
-                    Ok(resp) if resp.rcode() == 2 => Some(Ok(resp.clone())),
-                    _ => None,
-                };
-                if let Some(negative) = negative {
-                    let mut table = self.dns_state.negative.lock().unwrap();
-                    if table.len() >= 4096 {
-                        table.retain(|_, (until, _)| *until > Instant::now());
-                    }
-                    table.insert(
-                        flight_key.clone(),
-                        (Instant::now() + NEGATIVE_CACHE_TTL, negative),
-                    );
-                }
-            }
             if let Flight::Leader(sender) = flight {
                 self.dns_state.inflight.lock().unwrap().remove(&flight_key);
                 let shared: FlightResult = match &result {
@@ -3406,9 +3310,6 @@ impl Engine {
             }
             return result;
         }
-        Err(msg(format!(
-            "dns: exchange via {tag} aborted (singleflight leader dropped)"
-        )))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3546,29 +3447,14 @@ impl Engine {
                 tcp_exchange(&mut stream, query, timeout).await
             }
             DnsServerKind::Tls(remote) => {
-                let (stream, mut guard) = self.dial_remote_guarded(remote, 853, ctx).await?;
-                let tls = tokio::time::timeout(
+                let stream = self.dial_remote(remote, 853, ctx).await?;
+                let mut tls = tokio::time::timeout(
                     self.ctx_remaining(ctx)
                         .saturating_sub(Duration::from_millis(50)),
                     tls_connect(stream, remote, &[]),
                 )
                 .await
-                .map_err(|_| msg("dns: tls handshake timeout"))
-                .and_then(|result| result);
-                let mut tls = match tls {
-                    Ok(tls) => {
-                        if let Some(guard) = &mut guard {
-                            guard.success();
-                        }
-                        tls
-                    }
-                    Err(error) => {
-                        if let Some(guard) = &mut guard {
-                            guard.failure(&error.to_string());
-                        }
-                        return Err(error);
-                    }
-                };
+                .map_err(|_| msg("dns: tls handshake timeout"))??;
                 tcp_exchange(&mut tls, query, timeout).await
             }
             DnsServerKind::Https {
@@ -3804,111 +3690,16 @@ impl Engine {
             })
     }
 
-    /// Acquire the detour circuit breaker for one dial probe.
-    /// Concurrent queries for different names used to all dial
-    /// a dead detour at once (singleflight is per name/qtype,
-    /// the old cooldown was written only after a dial
-    /// returned). Now one probe dials; waiters share its
-    /// verdict: success lets them dial, failure fails them
-    /// fast for DETOUR_COOLDOWN. Diagnostics are desensitized
-    /// (network + error class only, no tags/domains/addresses).
-    async fn detour_acquire(
-        &self,
-        detour: &str,
-        leaf: &str,
-        network: &'static str,
-        wait_budget: Duration,
-    ) -> Result<DetourGuard, CoreError> {
-        let key = format!("{detour}\0{network}");
-        let wait_deadline = Instant::now() + wait_budget;
-        let mut waited = false;
-        loop {
-            {
-                let mut table = self.dns_state.detour_breakers.lock().unwrap();
-                let state = table.entry(key.clone()).or_default();
-                if let Some((at, error)) = state.failed.get(leaf) {
-                    if at.elapsed() < DETOUR_COOLDOWN {
-                        let class = error_class(error);
-                        drop(table);
-                        self.log(
-                            common::LogLevel::Warn,
-                            format!(
-                                "dns detour circuit open network={network} class={class} cooldown_ms={} waited={waited}",
-                                DETOUR_COOLDOWN.as_millis()
-                            ),
-                        );
-                        return Err(msg(format!(
-                            "detour circuit open ({network}, {class}, cooldown)"
-                        )));
-                    }
-                }
-                if !state.probing {
-                    state.probing = true;
-                    return Ok(DetourGuard {
-                        breakers: self.dns_state.detour_breakers.clone(),
-                        key,
-                        leaf: leaf.to_string(),
-                        probing: true,
-                    });
-                }
-            }
-            if Instant::now() >= wait_deadline {
-                self.log(
-                    common::LogLevel::Warn,
-                    format!("dns detour probe wait timeout network={network}"),
-                );
-                return Err(msg(format!(
-                    "detour circuit probe in progress ({network}, timeout)"
-                )));
-            }
-            waited = true;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    fn detour_record_failure(&self, detour: &str, leaf: &str, network: &'static str, error: &str) {
-        let key = format!("{detour}\0{network}");
-        let mut table = self.dns_state.detour_breakers.lock().unwrap();
-        table
-            .entry(key)
-            .or_default()
-            .failed
-            .insert(leaf.to_string(), (Instant::now(), error.to_string()));
-        drop(table);
-        self.log(
-            common::LogLevel::Warn,
-            format!(
-                "dns detour circuit recorded network={network} class={} cooldown_ms={}",
-                error_class(error),
-                DETOUR_COOLDOWN.as_millis()
-            ),
-        );
-    }
-
+    /// Dial a remote DNS server. A detour dials per exchange
+    /// with only the dialer/DNS timeouts, like official
+    /// (dns/transport/*.go, common/dialer): no circuit
+    /// breaker, a dead detour is re-dialed by the next query.
     async fn dial_remote(
         self: &Arc<Self>,
         remote: &RemoteDns,
         default_port: u16,
         ctx: &QueryCtx<'_>,
     ) -> Result<crate::BoxStream, CoreError> {
-        let (stream, mut guard) = self.dial_remote_guarded(remote, default_port, ctx).await?;
-        if let Some(guard) = &mut guard {
-            guard.success();
-        }
-        Ok(stream)
-    }
-
-    /// Dial a remote DNS server, holding the detour breaker
-    /// probe until the caller confirms the next stage (TLS
-    /// handshake for https/tls transports): a detour that
-    /// accepts CONNECT then blackholes TLS must trip the
-    /// breaker, not clear it on dial success.
-    async fn dial_remote_guarded(
-        self: &Arc<Self>,
-        remote: &RemoteDns,
-        default_port: u16,
-        ctx: &QueryCtx<'_>,
-    ) -> Result<(crate::BoxStream, Option<DetourGuard>), CoreError> {
         let port = remote
             .server_port
             .filter(|port| *port != 0)
@@ -3922,18 +3713,10 @@ impl Engine {
         };
         if let Some(detour) = &remote.detour {
             let leaf = self.resolve_group(detour, 0)?;
-            let mut guard = self
-                .detour_acquire(
-                    detour,
-                    &leaf,
-                    "tcp",
-                    self.ctx_remaining(ctx)
-                        .saturating_sub(Duration::from_millis(50)),
-                )
-                .await?;
             // Inner timeout fires before the exchange deadline
-            // so the failure is recorded instead of the outer
-            // timeout dropping this future first.
+            // so the dial failure surfaces with its cause
+            // instead of the outer timeout dropping this
+            // future first.
             let result = tokio::time::timeout(
                 self.ctx_remaining(ctx)
                     .saturating_sub(Duration::from_millis(50)),
@@ -3943,15 +3726,13 @@ impl Engine {
             .map_err(|_| msg("dns connect timeout".to_string()))
             .and_then(|result| result.map_err(|e| msg(e.to_string())));
             return match result {
-                Ok(stream) => Ok((stream, Some(guard))),
+                Ok(stream) => Ok(stream),
                 Err(error) => {
-                    guard.failure(&error.to_string());
                     self.log(
                         common::LogLevel::Warn,
                         format!(
-                            "dns detour dial failed network=tcp class={} cooldown_ms={}",
-                            error_class(&error.to_string()),
-                            DETOUR_COOLDOWN.as_millis()
+                            "dns detour dial failed network=tcp class={}",
+                            error_class(&error.to_string())
                         ),
                     );
                     Err(msg(format!(
@@ -3969,7 +3750,7 @@ impl Engine {
         .await
         .map_err(|_| msg(format!("dns: connect {}:{port} timeout", remote.server)))?
         .map_err(|e| msg(format!("{}:{port}: {e}", remote.server)))?;
-        Ok((Box::pin(stream), None))
+        Ok(Box::pin(stream))
     }
 
     async fn https_exchange(
@@ -4032,8 +3813,7 @@ impl Engine {
         );
         // One retry on a fresh connection when a pooled
         // connection turns out stale (server closed it while
-        // idle): the failure must not surface as a DNS error
-        // (and negative-cache the name).
+        // idle): the failure must not surface as a DNS error.
         for attempt in 0..2 {
             let pooled = if attempt == 0 {
                 let mut pool = self.dns_state.doh_pool.lock().unwrap();
@@ -4052,29 +3832,14 @@ impl Engine {
             let mut tls = match pooled {
                 Some(stream) => stream,
                 None => {
-                    let (stream, mut guard) = self.dial_remote_guarded(remote, 443, ctx).await?;
-                    let tls = tokio::time::timeout(
+                    let stream = self.dial_remote(remote, 443, ctx).await?;
+                    tokio::time::timeout(
                         self.ctx_remaining(ctx)
                             .saturating_sub(Duration::from_millis(50)),
                         tls_connect(stream, remote, &[b"http/1.1"]),
                     )
                     .await
-                    .map_err(|_| msg("dns: tls handshake timeout"))
-                    .and_then(|result| result);
-                    match tls {
-                        Ok(tls) => {
-                            if let Some(guard) = &mut guard {
-                                guard.success();
-                            }
-                            tls
-                        }
-                        Err(error) => {
-                            if let Some(guard) = &mut guard {
-                                guard.failure(&error.to_string());
-                            }
-                            return Err(error);
-                        }
-                    }
+                    .map_err(|_| msg("dns: tls handshake timeout"))??
                 }
             };
             match self.https_round_trip(&mut tls, &request, ctx).await {
@@ -4108,19 +3873,10 @@ impl Engine {
                         // A pooled connection that stalls (not a
                         // clean idle close) means the detour
                         // path died: drain the rest of the pool
-                        // so each query does not burn one, and
-                        // trip the breaker so the fresh retry
-                        // fails fast instead of paying again.
+                        // so each query does not burn one; the
+                        // fresh retry dials again.
                         if error_class(&error.to_string()) == "timeout" {
                             self.dns_state.doh_pool.lock().unwrap().remove(&pool_key);
-                            if let Some(detour) = &remote.detour {
-                                self.detour_record_failure(
-                                    detour,
-                                    &pool_leaf,
-                                    "tcp",
-                                    &error.to_string(),
-                                );
-                            }
                         }
                         continue;
                     }
@@ -6000,15 +5756,7 @@ impl Engine {
         inbound: &str,
     ) -> Result<Message, CoreError> {
         let leaf = self.resolve_group_network(detour, 0, "udp")?;
-        let mut guard = self
-            .detour_acquire(
-                detour,
-                &leaf,
-                "udp",
-                timeout.saturating_sub(Duration::from_millis(50)),
-            )
-            .await?;
-        let result = async {
+        async {
             let dst = common::UdpAddr::new(addr.ip().to_string(), addr.port());
             let conn = Box::pin(self.listen_packet_leaf(&leaf, &dst, inbound, 0)).await?;
             conn.send_to(&query.encode(), &dst).await?;
@@ -6028,12 +5776,7 @@ impl Engine {
                 }
             }
         }
-        .await;
-        match &result {
-            Ok(_) => guard.success(),
-            Err(error) => guard.failure(&error.to_string()),
-        }
-        result
+        .await
     }
 
     // ---- mdns (dns/transport/mdns) ----
@@ -6853,9 +6596,9 @@ mod tests {
         // restarts allocation at network+2.
         let mut state = FakeIpState::default();
         let base = u128::from(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0));
-        let first = state.allocate("d0.test", TYPE_AAAA, base, 112, 128);
+        let first = state.allocate("d0.test", TYPE_AAAA, base, 111, 128);
         for index in 1..=FAKEIP_MAX_MAPPINGS {
-            state.allocate(&format!("d{index}.test"), TYPE_AAAA, base, 112, 128);
+            state.allocate(&format!("d{index}.test"), TYPE_AAAA, base, 111, 128);
         }
         assert_eq!(state.by_domain.len(), FAKEIP_MAX_MAPPINGS);
         assert!(!state

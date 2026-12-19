@@ -432,8 +432,8 @@ async fn fakeip_cache_not_served_to_real_resolution_and_dial_maps_back() {
 }
 
 /// UDP upstream that counts queries and answers after a delay
-/// (or never, when `answer` is false).
-async fn counting_udp_dns(answer: bool) -> (SocketAddr, Arc<AtomicUsize>) {
+/// with the given rcode (or never, when `rcode` is None).
+async fn counting_udp_dns(rcode: Option<u16>) -> (SocketAddr, Arc<AtomicUsize>) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let count = Arc::new(AtomicUsize::new(0));
@@ -445,16 +445,18 @@ async fn counting_udp_dns(answer: bool) -> (SocketAddr, Arc<AtomicUsize>) {
                 break;
             };
             counter.fetch_add(1, Ordering::SeqCst);
-            if !answer {
+            let Some(rcode) = rcode else {
                 continue;
-            }
+            };
             let query = Message::decode(&buf[..n]).unwrap();
-            let mut resp = query.response_to(0);
-            resp.answers.push(Record::a(
-                &query.questions[0].name,
-                300,
-                Ipv4Addr::new(127, 0, 0, 1),
-            ));
+            let mut resp = query.response_to(rcode);
+            if rcode == 0 {
+                resp.answers.push(Record::a(
+                    &query.questions[0].name,
+                    300,
+                    Ipv4Addr::new(127, 0, 0, 1),
+                ));
+            }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             let _ = socket.send_to(&resp.encode(), peer).await;
         }
@@ -463,9 +465,9 @@ async fn counting_udp_dns(answer: bool) -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 #[tokio::test]
-async fn dns_singleflight_and_negative_cache() {
+async fn dns_singleflight_and_failure_retry() {
     // Concurrent identical queries share one upstream exchange.
-    let (upstream, count) = counting_udp_dns(true).await;
+    let (upstream, count) = counting_udp_dns(Some(0)).await;
     let json = format!(
         r#"{{"dns":{{"servers":[{{"type":"udp","tag":"up","server":"127.0.0.1","server_port":{}}}],
                     "final":"up","strategy":"ipv4_only","timeout":"5s"}},
@@ -486,10 +488,11 @@ async fn dns_singleflight_and_negative_cache() {
         "singleflight must coalesce"
     );
 
-    // A dead upstream: first lookup pays the timeout, the next
-    // identical one fails fast from the negative cache without
-    // another upstream query.
-    let (dead, dead_count) = counting_udp_dns(false).await;
+    // A dead upstream: failures are not cached (official
+    // dns/client.go stores only NOERROR/NXDOMAIN), so the
+    // next identical lookup exchanges upstream again and
+    // pays the timeout again.
+    let (dead, dead_count) = counting_udp_dns(None).await;
     let json = format!(
         r#"{{"dns":{{"servers":[{{"type":"udp","tag":"up","server":"127.0.0.1","server_port":{}}}],
                     "final":"up","strategy":"ipv4_only","timeout":"400ms"}},
@@ -509,11 +512,77 @@ async fn dns_singleflight_and_negative_cache() {
         .unwrap_err()
         .to_string();
     assert!(
-        started.elapsed() < std::time::Duration::from_millis(200),
-        "{error}"
+        started.elapsed() >= std::time::Duration::from_millis(300),
+        "retry must pay the upstream timeout again: {error}"
     );
-    assert!(error.contains("negative cache"), "{error}");
-    assert_eq!(dead_count.load(Ordering::SeqCst), 1);
+    assert!(!error.contains("negative cache"), "{error}");
+    assert_eq!(
+        dead_count.load(Ordering::SeqCst),
+        2,
+        "failure must not be negative-cached; retry hits upstream"
+    );
+
+    // SERVFAIL is not cached either: an immediate repeat
+    // query exchanges upstream again.
+    let (servfail, servfail_count) = counting_udp_dns(Some(2)).await;
+    let json = format!(
+        r#"{{"dns":{{"servers":[{{"type":"udp","tag":"up","server":"127.0.0.1","server_port":{}}}],
+                    "final":"up","strategy":"ipv4_only","timeout":"5s"}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"direct"}}}}"#,
+        servfail.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    for id in [1, 2] {
+        let resp = engine
+            .dns_exchange(&Message::query(id, "servfail.test", TYPE_A), "in")
+            .await
+            .unwrap();
+        assert_eq!(resp.rcode(), 2);
+    }
+    assert_eq!(
+        servfail_count.load(Ordering::SeqCst),
+        2,
+        "SERVFAIL must not be negative-cached; retry hits upstream"
+    );
+}
+
+#[tokio::test]
+async fn dns_singleflight_follower_retries_after_leader_failure() {
+    // TCP upstream that accepts and immediately drops: the
+    // leader fails fast, and the concurrent follower retries
+    // upstream itself (official cacheLock loop) instead of
+    // inheriting the leader's error.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let counter = accepts.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let json = format!(
+        r#"{{"dns":{{"servers":[{{"type":"tcp","tag":"up","server":"127.0.0.1","server_port":{}}}],
+                    "final":"up","strategy":"ipv4_only","timeout":"5s"}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"direct"}}}}"#,
+        addr.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let (a, b) = tokio::join!(
+        engine.resolve_domain("drop.test", None, None, "in", true),
+        engine.resolve_domain("drop.test", None, None, "in", true),
+    );
+    assert!(a.is_err());
+    assert!(b.is_err());
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        2,
+        "follower must retry upstream after the leader fails"
+    );
 }
 
 /// Provider node domains can answer A with a bare CNAME and no
@@ -606,7 +675,7 @@ async fn dns_resolve_domain_chases_bare_cname() {
 }
 
 #[tokio::test]
-async fn dns_detour_breaker_single_probe_then_fast_fail() {
+async fn dns_detour_no_breaker_each_query_dials() {
     // Blackhole HTTP proxy: accepts, never answers CONNECT.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
@@ -638,8 +707,9 @@ async fn dns_detour_breaker_single_probe_then_fast_fail() {
         proxy_addr.port()
     );
     let engine = Arc::new(Engine::new(option::parse(&json).unwrap()));
-    // Concurrent queries for different names: only one probe
-    // may dial the dead detour; the rest share its verdict.
+    // No circuit breaker (official dials per exchange):
+    // concurrent queries for different names each dial the
+    // dead detour themselves.
     let started = std::time::Instant::now();
     let mut tasks = Vec::new();
     for i in 0..8 {
@@ -656,18 +726,22 @@ async fn dns_detour_breaker_single_probe_then_fast_fail() {
     }
     assert_eq!(
         accepts.load(Ordering::SeqCst),
-        1,
-        "concurrent first wave must dial the dead detour once"
+        8,
+        "every concurrent query must dial the detour itself"
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
-    // Within cooldown: fast fail, no new dial.
+    // A later query dials again and pays the timeout again:
+    // no cooldown fast-fail.
     let started = std::time::Instant::now();
     let error = engine
         .dns_exchange(&Message::query(99, "later.test", TYPE_A), "in")
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("circuit"), "unexpected error: {error}");
-    assert!(started.elapsed() < std::time::Duration::from_millis(300));
-    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert!(!error.contains("circuit"), "unexpected error: {error}");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(400),
+        "retry must pay the dial timeout again: {error}"
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 9);
 }
