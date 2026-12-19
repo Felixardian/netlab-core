@@ -1912,7 +1912,9 @@ fn client_tls_config(tls: &OpenVpnTlsOptions) -> Result<Arc<rustls::ClientConfig
             }
         }
         None => {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            // Top-level certificate store pool.
+            roots =
+                transport::cert_store::root_cert_store(&transport::cert_store::default_roots()?);
         }
     }
     let builder = builder.with_root_certificates(roots);

@@ -29,7 +29,8 @@
 //! Go either and unknown names error like official),
 //! curve_preferences (X25519/P256/P384 via ring; P521 and
 //! X25519MLKEM768 error explicitly), certificate/certificate_path
-//! custom roots, certificate_sha256/certificate_public_key_sha256
+//! custom roots (replacing the pool; otherwise the top-level
+//! `certificate` store pool from cert_store.rs applies), certificate_sha256/certificate_public_key_sha256
 //! pinning, client_certificate/client_key (PKCS#8; EC/RSA/Ed25519),
 //! fragment/record_fragment (common/tlsfragment SNI splitting),
 //! handshake_timeout (default TCPTimeout 15s in official; applied
@@ -126,17 +127,34 @@ fn read_pem_source(inline: &[String], path: &str, what: &str) -> Result<Option<S
     Ok(None)
 }
 
-/// Custom roots DER (certificate/certificate_path), empty = system.
-pub fn custom_roots(tls: &TlsOptions) -> Result<Vec<Vec<u8>>, CoreError> {
+/// Per-outbound custom roots DER (certificate/
+/// certificate_path); `None` when unset. Official
+/// `common/tls/std_client.go`: a per-outbound certificate
+/// replaces the root pool entirely, otherwise the top-level
+/// `certificate` store pool applies (RootPoolFromContext).
+pub fn custom_roots(tls: &TlsOptions) -> Result<Option<Vec<Vec<u8>>>, CoreError> {
     match read_pem_source(&tls.certificate, &tls.certificate_path, "certificate")? {
         Some(pem) => {
             let blocks = pem_blocks(&pem, "CERTIFICATE");
             if blocks.is_empty() {
                 return Err(msg(format!("tls: failed to parse certificate:\n\n{pem}")));
             }
-            Ok(blocks)
+            Ok(Some(blocks))
         }
-        None => Ok(Vec::new()),
+        None => Ok(None),
+    }
+}
+
+/// Effective root DER list for one TLS client: per-outbound
+/// custom roots when set, else the installed top-level
+/// certificate store (system/mozilla/chrome/none + custom
+/// roots, hot-reloaded), else the plain system store. An
+/// empty list is a real empty pool (`store: none` with no
+/// custom roots), never a fallback to Mozilla roots.
+pub fn effective_roots(tls: &TlsOptions) -> Result<Arc<Vec<Vec<u8>>>, CoreError> {
+    match custom_roots(tls)? {
+        Some(roots) => Ok(Arc::new(roots)),
+        None => crate::cert_store::default_roots(),
     }
 }
 
@@ -349,7 +367,7 @@ pub async fn tls_wrap_alpn(
                 unreachable!("select_client_path never picks boring without the feature")
             }
             TlsClientPath::Handwritten => {
-                let roots = custom_roots(tls)?;
+                let roots = effective_roots(tls)?;
                 let client = client_cert(tls)?;
                 crate::tls13::dial_tls13(stream, tls, server, &roots, client.as_ref()).await
             }
@@ -384,7 +402,12 @@ enum TlsClientPath {
 /// dropping it. (insecure/alpn/server_name/disable_sni/
 /// min/max_version 1.2-1.3/fragment are honored there.)
 fn boring_eligible(tls: &TlsOptions) -> bool {
-    tls.certificate.is_empty()
+    // BoringSSL verifies against its own system paths; an
+    // installed non-system store (mozilla/chrome/none or
+    // custom roots) must stay on the hand-written path.
+    crate::cert_store::current_certificate_store()
+        .is_none_or(|store| store.store_kind() == "system" && !store.has_custom_roots())
+        && tls.certificate.is_empty()
         && tls.certificate_path.is_empty()
         && tls.certificate_sha256.is_empty()
         && tls.certificate_public_key_sha256.is_empty()
@@ -656,7 +679,7 @@ enum VerifierMode {
         spki_pins: Vec<Vec<u8>>,
     },
     Roots {
-        roots_der: Vec<Vec<u8>>,
+        roots_der: Arc<Vec<Vec<u8>>>,
         verify_name: String,
     },
 }
@@ -880,7 +903,7 @@ pub fn tls_client_config(
         }
     } else {
         VerifierMode::Roots {
-            roots_der: custom_roots(tls)?,
+            roots_der: effective_roots(tls)?,
             verify_name,
         }
     };

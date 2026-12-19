@@ -613,10 +613,11 @@ impl Engine {
             bad.extend(crate::service_runtime::service_unimplemented(service));
         }
         for provider in &options.certificate_providers {
-            bad.push(format!(
-                "certificate_provider {}[{}] unimplemented",
-                provider.provider_type, provider.tag
-            ));
+            // Deep fields were validated/defaulted in option
+            // parsing like the official constructors; the
+            // provider runtimes (acme/cloudflare-origin-ca/
+            // tailscale) are not ported yet.
+            bad.push(provider.summary());
         }
         // http_clients are usable for provider/rule-set
         // downloads; unusable fields error at use listing them
@@ -628,14 +629,10 @@ impl Engine {
                 ns.ns_type, ns.tag
             ));
         }
-        let cert = &options.certificate;
-        if cert.store.as_deref().is_some_and(|s| s != "system")
-            || !cert.certificate.is_empty()
-            || !cert.certificate_path.is_empty()
-            || !cert.certificate_directory_path.is_empty()
-        {
-            bad.push("certificate store/custom roots unimplemented".into());
-        }
+        // certificate store (system/mozilla/chrome/none +
+        // custom roots/directories, hot reload) is
+        // implemented in transport::cert_store and installed
+        // in start_services; nothing to reject here.
         // ntp: enabled/detour/write_to_system/default server
         // are all implemented in start_ntp (sing common/ntp);
         // nothing to reject here.
@@ -695,6 +692,17 @@ impl Engine {
         }
         // log factory Start: open file output, flush pending.
         self.logger.start().map_err(msg)?;
+        // box.go: certificate store construction (eager load
+        // for non-system/custom/Android) fails startup on a
+        // bad pool; installed for every TLS client dial.
+        let logger = self.logger.clone();
+        let cert_store = transport::cert_store::CertificateStore::new(
+            self.options.certificate.clone(),
+            Some(std::sync::Arc::new(move |message: String| {
+                logger.log(common::LogLevel::Error, message);
+            })),
+        )?;
+        transport::cert_store::install_certificate_store(Some(cert_store));
         let bad = self.unimplemented_services();
         if !bad.is_empty() {
             return Err(msg(format!(

@@ -4124,8 +4124,10 @@ impl Engine {
                 .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
                 .with_no_client_auth()
         } else {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            // Top-level certificate store pool (official
+            // RootPoolFromContext), not Mozilla roots.
+            let roots =
+                transport::cert_store::root_cert_store(&transport::cert_store::default_roots()?);
             rustls::ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .map_err(|e| msg(format!("dns: tls config: {e}")))?
@@ -4949,8 +4951,8 @@ async fn tls_connect(
             .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
             .with_no_client_auth()
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let roots =
+            transport::cert_store::root_cert_store(&transport::cert_store::default_roots()?);
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| msg(format!("dns: tls config: {e}")))?

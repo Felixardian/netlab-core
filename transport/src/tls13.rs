@@ -1044,7 +1044,10 @@ pub(crate) fn decode_pins(pins: &[String]) -> Result<Vec<Vec<u8>>, CoreError> {
 }
 
 /// Certificate chain + name + CertificateVerify verification.
-/// `roots_der` empty = webpki roots.
+/// `roots_der` is the effective root pool (per-outbound
+/// custom roots or the top-level certificate store); an
+/// empty pool (`store: none`, no custom roots) verifies
+/// nothing, matching official's empty CertPool.
 pub(crate) fn verify_chain(
     tls: &TlsOptions,
     server: &str,
@@ -1069,14 +1072,10 @@ pub(crate) fn verify_chain(
         .iter()
         .filter_map(|der| webpki::anchor_from_trusted_cert(der).ok())
         .collect();
-    let anchor_refs: &[rustls::pki_types::TrustAnchor] = if roots_der.is_empty() {
-        webpki_roots::TLS_SERVER_ROOTS
-    } else {
-        if anchors.is_empty() {
-            return Err(msg("tls13: failed to parse certificate roots"));
-        }
-        &anchors
-    };
+    if !roots_der.is_empty() && anchors.is_empty() {
+        return Err(msg("tls13: failed to parse certificate roots"));
+    }
+    let anchor_refs: &[rustls::pki_types::TrustAnchor] = &anchors;
     ee.verify_for_usage(
         webpki::ALL_VERIFICATION_ALGS,
         anchor_refs,

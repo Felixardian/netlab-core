@@ -3647,9 +3647,12 @@ fn tls_client_config(skip_verify: bool, alpn: &[&str]) -> Arc<rustls::ClientConf
             .with_custom_certificate_verifier(Arc::new(NoVerify))
             .with_no_client_auth()
     } else {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
+        // Top-level certificate store pool; a load failure
+        // here means an empty pool (verify fails explicitly
+        // at handshake) rather than silent Mozilla roots.
+        let roots = transport::cert_store::default_roots()
+            .map(|der| transport::cert_store::root_cert_store(&der))
+            .unwrap_or_else(|_| rustls::RootCertStore::empty());
         builder.with_root_certificates(roots).with_no_client_auth()
     };
     config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();

@@ -1183,9 +1183,11 @@ impl Engine {
                     .with_no_client_auth()
             } else {
                 builder
-                    .with_root_certificates(rustls::RootCertStore {
-                        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-                    })
+                    .with_root_certificates(
+                        transport::cert_store::default_roots()
+                            .map(|der| transport::cert_store::root_cert_store(&der))
+                            .unwrap_or_else(|_| rustls::RootCertStore::empty()),
+                    )
                     .with_no_client_auth()
             };
             config.alpn_protocols = if parsed.mode == "https" {

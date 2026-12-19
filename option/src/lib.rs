@@ -2765,4 +2765,91 @@ mod tests {
             assert!(err.contains(want), "{err}, want {want}");
         }
     }
+    #[test]
+    fn certificate_store_and_providers() {
+        // store defaults to system; unknown store errors with
+        // the official NewStore text.
+        let options =
+            parse(r#"{"certificate":{"store":"chrome","certificate_path":"ca.pem"}}"#).unwrap();
+        assert_eq!(options.certificate.store_kind(), "chrome");
+        assert!(options.certificate.has_custom_roots());
+        let options = parse(r#"{}"#).unwrap();
+        assert_eq!(options.certificate.store_kind(), "system");
+        let err = parse(r#"{"certificate":{"store":"bogus"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown certificate store: bogus"), "{err}");
+
+        // acme defaults: letsencrypt, key_type lowercased,
+        // IP domain on letsencrypt -> shortlived profile.
+        let options = parse(
+            r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"203.0.113.1","key_type":"P256"}]}"#,
+        )
+        .unwrap();
+        let provider = &options.certificate_providers[0];
+        assert_eq!(provider.acme_provider, "letsencrypt");
+        assert_eq!(provider.key_type, "p256");
+        assert_eq!(provider.profile, "shortlived");
+
+        // origin-ca defaults + hostname normalization.
+        let options = parse(
+            r#"{"certificate_providers":[{"type":"cloudflare-origin-ca","tag":"o","domain":["B.Example.COM.","a.example.com","b.example.com"],"api_token":"x"}]}"#,
+        )
+        .unwrap();
+        let provider = &options.certificate_providers[0];
+        assert_eq!(provider.domain, ["a.example.com", "b.example.com"]);
+        assert_eq!(provider.request_type, "origin-rsa");
+        assert_eq!(provider.requested_validity, 5475);
+        assert!(provider.summary().contains("requested_validity=5475"));
+
+        for (config, want) in [
+            (
+                r#"{"certificate_providers":[{"type":"acme","tag":"a"}]}"#,
+                "missing domain",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","provider":"bogus"}]}"#,
+                "unsupported ACME provider: bogus",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","provider":"zerossl"}]}"#,
+                "email is required to use the ZeroSSL ACME endpoint",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","key_type":"rsa1024"}]}"#,
+                "unknown ACME key type: rsa1024",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","dns01_challenge":{}}]}"#,
+                "missing provider type",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","dns01_challenge":{"provider":"route53"}}]}"#,
+                "unknown provider type: route53",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"cloudflare-origin-ca","tag":"o","domain":"x.example.com"}]}"#,
+                "api_token or origin_ca_key is required",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"cloudflare-origin-ca","tag":"o","domain":"x.example.com","api_token":"x","origin_ca_key":"y"}]}"#,
+                "api_token and origin_ca_key are mutually exclusive",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"cloudflare-origin-ca","tag":"o","domain":"203.0.113.1","api_token":"x"}]}"#,
+                "hostname cannot be an IP address",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"cloudflare-origin-ca","tag":"o","domain":"x.example.com","api_token":"x","requested_validity":42}]}"#,
+                "unsupported Cloudflare Origin CA requested validity: 42",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"tailscale","tag":"t"}]}"#,
+                "missing tailscale endpoint tag",
+            ),
+        ] {
+            let err = parse(config).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}, want {want}");
+        }
+    }
 }

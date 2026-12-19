@@ -8,6 +8,7 @@
 #[cfg(feature = "boring-utls")]
 pub mod boring_utls;
 pub mod brutal;
+pub mod cert_store;
 pub mod ech_server;
 pub mod hpke;
 pub mod mux;

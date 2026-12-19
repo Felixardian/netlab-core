@@ -471,9 +471,20 @@ fn verify_certificate(
         .map(|c| rustls::pki_types::CertificateDer::from(c.clone()))
         .collect();
     let time = rustls::pki_types::UnixTime::now();
+    // Effective roots: per-outbound custom roots or the
+    // top-level certificate store pool.
+    let roots_der = transport::tls::effective_roots(tls)?;
+    let root_ders: Vec<rustls::pki_types::CertificateDer> = roots_der
+        .iter()
+        .map(|der| rustls::pki_types::CertificateDer::from(der.clone()))
+        .collect();
+    let anchors: Vec<rustls::pki_types::TrustAnchor> = root_ders
+        .iter()
+        .filter_map(|der| webpki::anchor_from_trusted_cert(der).ok())
+        .collect();
     ee.verify_for_usage(
         webpki::ALL_VERIFICATION_ALGS,
-        webpki_roots::TLS_SERVER_ROOTS,
+        &anchors,
         &intermediates,
         time,
         webpki::KeyUsage::server_auth(),
