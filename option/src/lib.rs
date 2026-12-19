@@ -2437,7 +2437,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("duplicate outbound tag: a"), "{err}");
-        assert!(err.contains("unknown outbound: nope"), "{err}");
+        assert!(err.contains("default outbound not found: nope"), "{err}");
     }
     #[test]
     fn reject_methods_and_auto_detect_interface() {
