@@ -720,10 +720,18 @@ mod linux {
                             {
                                 continue;
                             }
-                            routes.push((
-                                v6,
-                                vec![dst.to_string(), "dev".to_string(), egress.to_string()],
-                            ));
+                            let mut spec = vec![
+                                dst.to_string(),
+                                "dev".to_string(),
+                                egress.to_string(),
+                                "scope".to_string(),
+                                "link".to_string(),
+                            ];
+                            if let Some(prefsrc) = entry["prefsrc"].as_str() {
+                                spec.push("src".to_string());
+                                spec.push(prefsrc.to_string());
+                            }
+                            routes.push((v6, spec));
                         }
                     }
                 }
@@ -822,6 +830,7 @@ mod linux {
             if *self.last_routes.lock().unwrap() == rendered && current_count == desired.len() {
                 return;
             }
+            eprintln!("bridge: sync egress {egress:?} routes {rendered:?}");
             for family in ["-4", "-6"] {
                 let _ = run_best_effort(
                     "ip",
