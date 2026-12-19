@@ -25,7 +25,7 @@ use common::{build_icmp_echo_packet, msg, CoreError};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -246,4 +246,104 @@ fn icmp_checksum(data: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+/// Direct outbound ICMP flow port (sing-tun `ping.Port`):
+/// port addresses are the unspecified addresses, forwarded
+/// echo packets are originated from the ping socket and
+/// replies are offered to attached return paths with the
+/// NAT selector as identifier.
+pub struct PingPort {
+    returns: Mutex<Vec<Arc<dyn adapter::FlowReturn>>>,
+}
+
+pub fn ping_port() -> Arc<dyn adapter::FlowPort> {
+    static PORT: OnceLock<Arc<PingPort>> = OnceLock::new();
+    PORT.get_or_init(|| {
+        Arc::new(PingPort {
+            returns: Mutex::new(Vec::new()),
+        })
+    })
+    .clone()
+}
+
+impl adapter::FlowPort for PingPort {
+    fn port_addresses(&self) -> (Option<IpAddr>, Option<IpAddr>) {
+        (
+            Some(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+            Some(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)),
+        )
+    }
+    fn attach_return(&self, return_path: Arc<dyn adapter::FlowReturn>) -> Result<(), CoreError> {
+        let mut returns = self.returns.lock().unwrap();
+        if !returns.iter().any(|path| Arc::ptr_eq(path, &return_path)) {
+            returns.push(return_path);
+        }
+        Ok(())
+    }
+    fn detach_return(&self, return_path: &Arc<dyn adapter::FlowReturn>) {
+        self.returns
+            .lock()
+            .unwrap()
+            .retain(|path| !Arc::ptr_eq(path, return_path));
+    }
+    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), CoreError> {
+        for packet in packets {
+            let Some((src, dst, identifier, sequence, payload)) = parse_echo(packet) else {
+                continue;
+            };
+            let returns = self.returns.lock().unwrap().clone();
+            tokio::spawn(async move {
+                if let Ok(Some(reply)) = icmp_echo(src, dst, identifier, sequence, &payload).await {
+                    for return_path in &returns {
+                        if return_path.return_packet(&reply) {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+fn parse_echo(packet: &[u8]) -> Option<(IpAddr, IpAddr, u16, u16, Vec<u8>)> {
+    match packet.first()? >> 4 {
+        4 if packet.len() >= 28 && packet[9] == 1 => {
+            let ihl = (packet[0] & 0x0f) as usize * 4;
+            let payload = packet.get(ihl..)?;
+            if payload.len() < 8 || payload[0] != 8 || payload[1] != 0 {
+                return None;
+            }
+            Some((
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    packet[12], packet[13], packet[14], packet[15],
+                )),
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    packet[16], packet[17], packet[18], packet[19],
+                )),
+                u16::from_be_bytes([payload[4], payload[5]]),
+                u16::from_be_bytes([payload[6], payload[7]]),
+                payload[8..].to_vec(),
+            ))
+        }
+        6 if packet.len() >= 48 && packet[6] == 58 => {
+            let payload = packet.get(40..)?;
+            if payload.len() < 8 || payload[0] != 128 || payload[1] != 0 {
+                return None;
+            }
+            let mut src = [0u8; 16];
+            let mut dst = [0u8; 16];
+            src.copy_from_slice(&packet[8..24]);
+            dst.copy_from_slice(&packet[24..40]);
+            Some((
+                IpAddr::V6(std::net::Ipv6Addr::from(src)),
+                IpAddr::V6(std::net::Ipv6Addr::from(dst)),
+                u16::from_be_bytes([payload[4], payload[5]]),
+                u16::from_be_bytes([payload[6], payload[7]]),
+                payload[8..].to_vec(),
+            ))
+        }
+        _ => None,
+    }
 }

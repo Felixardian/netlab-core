@@ -70,11 +70,16 @@ pub struct RoutePlan {
     /// matchRule metadata assignments).
     pub options: option::RouteOptionsFields,
     /// A bypass action without outbound matched: normal matching
-    /// continued to a terminal decision (official matchRule);
-    /// TUN pre-match would return PreMatchBypass instead, which
-    /// the smoltcp stack cannot honor (no raw egress), so this is
-    /// informational for callers/logging.
+    /// continued to a terminal decision (official matchRule).
+    /// TUN pre-match returns PreMatchBypass at that rule instead
+    /// (see `bypass_rule`); L4 callers ignore it.
     pub bypass: bool,
+    /// First bypass-without-outbound rule matched in this walk
+    /// (route PreMatch returns bypass there; matchRule skips it).
+    pub bypass_rule: Option<usize>,
+    /// Terminal decision came from a bypass action with an
+    /// outbound (pre-match: flow if eligible, else bypass).
+    pub bypass_outbound: bool,
     /// Index of the route rule that produced the terminal
     /// decision (trafficcontrol TrackerMetadata.Rule); None
     /// for the final/default outbound.
@@ -91,6 +96,8 @@ impl RoutePlan {
             resolve: None,
             options: Default::default(),
             bypass: false,
+            bypass_rule: None,
+            bypass_outbound: false,
             matched_rule: None,
         }
     }

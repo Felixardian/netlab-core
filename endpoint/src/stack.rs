@@ -24,7 +24,9 @@
 //! address-and-port-dependent) for client packet connections
 //! and are forwarded to the engine NAT for server flows.
 
-use adapter::{channel_pair, DialContext, NatBehavior, PacketConn, ReplySink};
+use adapter::{
+    channel_pair, DialContext, FlowPort, FlowReturn, NatBehavior, PacketConn, ReplySink,
+};
 use common::{msg, BoxStream, CoreError, Target, UdpAddr};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
@@ -32,7 +34,7 @@ use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
@@ -124,6 +126,71 @@ pub struct UdpRegistration {
     pub rx: mpsc::Receiver<(UdpAddr, Vec<u8>)>,
 }
 
+/// L3 packet port for an endpoint device (official:
+/// endpoint device implements sing-tun Port; pre-match flow
+/// traffic is injected as inner packets and decapsulated
+/// packets are offered to the dispatcher return path before
+/// the inner stack/forwarder).
+pub struct EndpointFlowPort {
+    addresses: Vec<IpAddr>,
+    mtu: usize,
+    packet_out: mpsc::Sender<Vec<u8>>,
+    returns: Mutex<Vec<Arc<dyn FlowReturn>>>,
+}
+
+impl EndpointFlowPort {
+    pub fn new(addresses: Vec<IpAddr>, mtu: usize, packet_out: mpsc::Sender<Vec<u8>>) -> Arc<Self> {
+        Arc::new(Self {
+            addresses,
+            mtu,
+            packet_out,
+            returns: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Offer a decapsulated packet to dispatcher return
+    /// paths; true when consumed.
+    pub fn offer_return(&self, packet: &[u8]) -> bool {
+        let returns = self.returns.lock().unwrap().clone();
+        returns
+            .iter()
+            .any(|return_path| return_path.return_packet(packet))
+    }
+}
+
+impl FlowPort for EndpointFlowPort {
+    fn port_addresses(&self) -> (Option<IpAddr>, Option<IpAddr>) {
+        (
+            self.addresses.iter().copied().find(|ip| ip.is_ipv4()),
+            self.addresses.iter().copied().find(|ip| ip.is_ipv6()),
+        )
+    }
+    fn port_mtu(&self) -> u32 {
+        self.mtu.min(u32::MAX as usize) as u32
+    }
+    fn attach_return(&self, return_path: Arc<dyn FlowReturn>) -> Result<(), CoreError> {
+        let mut returns = self.returns.lock().unwrap();
+        if !returns.iter().any(|path| Arc::ptr_eq(path, &return_path)) {
+            returns.push(return_path);
+        }
+        Ok(())
+    }
+    fn detach_return(&self, return_path: &Arc<dyn FlowReturn>) {
+        self.returns
+            .lock()
+            .unwrap()
+            .retain(|path| !Arc::ptr_eq(path, return_path));
+    }
+    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), CoreError> {
+        for packet in packets {
+            self.packet_out
+                .try_send(packet.clone())
+                .map_err(|_| msg("endpoint packet queue full/closed"))?;
+        }
+        Ok(())
+    }
+}
+
 /// Endpoint node handle: dial/listen_packet over the inner stack.
 pub struct StackHandle {
     tag: String,
@@ -131,6 +198,7 @@ pub struct StackHandle {
     addresses: Vec<IpAddr>,
     prefixes: Vec<(IpAddr, u8)>,
     mtu: usize,
+    flow_port: Arc<EndpointFlowPort>,
 }
 
 impl StackHandle {
@@ -207,6 +275,12 @@ impl adapter::Endpoint for StackHandle {
     fn listen_packet<'a>(&'a self) -> adapter::BoxFuture<'a, Result<PacketConn, CoreError>> {
         Box::pin(async move { StackHandle::listen_packet(self).await })
     }
+    fn flow_port(&self) -> Option<Arc<dyn FlowPort>> {
+        Some(self.flow_port.clone() as Arc<dyn FlowPort>)
+    }
+    fn local_addresses(&self) -> Vec<IpAddr> {
+        self.addresses.clone()
+    }
 }
 
 /// Forwarder for server endpoints: accepted inner flows go to the
@@ -236,12 +310,18 @@ pub fn start_stack(
 ) -> (Arc<StackHandle>, mpsc::Sender<Vec<u8>>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(1024);
     let (inner_tx, inner_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let flow_port = EndpointFlowPort::new(
+        addresses.iter().map(|(ip, _)| *ip).collect(),
+        mtu,
+        packet_out.clone(),
+    );
     let handle = Arc::new(StackHandle {
         tag: tag.clone(),
         cmd_tx,
         addresses: addresses.iter().map(|(ip, _)| *ip).collect(),
         prefixes: addresses.clone(),
         mtu,
+        flow_port: flow_port.clone(),
     });
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -258,6 +338,7 @@ pub fn start_stack(
             cmd_rx,
             inner_rx,
             stack_options,
+            flow_port,
         ));
     });
     (handle, inner_tx)
@@ -310,6 +391,7 @@ async fn run_stack(
     mut cmd_rx: mpsc::Receiver<Cmd>,
     mut inner_rx: mpsc::Receiver<Vec<u8>>,
     stack_options: StackOptions,
+    flow_port: Arc<EndpointFlowPort>,
 ) {
     let local_ips: Vec<IpAddr> = addresses.iter().map(|(ip, _)| *ip).collect();
     let mut device = QueueDevice {
@@ -584,6 +666,9 @@ async fn run_stack(
             }
             packet = inner_rx.recv() => {
                 let Some(packet) = packet else { break };
+                if flow_port.offer_return(&packet) {
+                    continue;
+                }
                 handle_inner(
                     &tag, &mut device, &mut sockets, &mut flows, &flow_tx,
                     &mut udp_regs, &udp_port_owner, &mut udp_nat, &udp_reply_tx, &forwarder,

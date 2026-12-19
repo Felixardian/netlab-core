@@ -61,7 +61,8 @@
 //!   and an initial resolution failure no longer fails start.
 //! - `workers` is accepted and ignored (parallelism hint only).
 
-use adapter::{channel_pair, DialContext, NatBehavior, PacketConn, ReplySink};
+use crate::stack::EndpointFlowPort;
+use adapter::{channel_pair, DialContext, FlowPort, NatBehavior, PacketConn, ReplySink};
 use bytes::BytesMut;
 use common::UdpAddr;
 use common::{msg, BoxStream, CoreError, Target};
@@ -171,6 +172,7 @@ pub struct WgEndpoint {
     tag: String,
     cmd_tx: mpsc::Sender<Cmd>,
     addresses: Vec<IpAddr>,
+    flow_port: Arc<EndpointFlowPort>,
 }
 
 impl WgEndpoint {
@@ -453,6 +455,9 @@ pub async fn start_endpoint(
     // dedicated thread with a current-thread runtime (same
     // single-poll-task structure as the tun inbound stack).
     let stack_tag = tag.clone();
+    let (inject_tx, inject_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let flow_port = EndpointFlowPort::new(addresses.clone(), mtu, inject_tx);
+    let stack_flow_port = flow_port.clone();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -468,12 +473,15 @@ pub async fn start_endpoint(
             mtu,
             udp_timeout,
             cmd_rx,
+            inject_rx,
+            stack_flow_port,
         ));
     });
     Ok(Arc::new(WgEndpoint {
         tag,
         cmd_tx,
         addresses,
+        flow_port,
     }))
 }
 
@@ -736,6 +744,8 @@ async fn run_stack(
     mtu: usize,
     udp_timeout: Duration,
     mut cmd_rx: mpsc::Receiver<Cmd>,
+    mut inject_rx: mpsc::Receiver<Vec<u8>>,
+    flow_port: Arc<EndpointFlowPort>,
 ) {
     let addresses: Vec<IpAddr> = options
         .address
@@ -1035,6 +1045,9 @@ async fn run_stack(
                     Cmd::Datagram { peer, src, data } => {
                         let (inner, _handled) = stack.decapsulate(peer, src, data).await;
                         for packet in inner {
+                            if flow_port.offer_return(&packet) {
+                                continue;
+                            }
                             handle_inner(
                                 &engine, &tag, &addresses, udp_timeout, udp_nat_max,
                                 &mut device, &mut sockets, &mut flows, &flow_tx,
@@ -1043,6 +1056,11 @@ async fn run_stack(
                             );
                         }
                     }
+                }
+            }
+            injected = inject_rx.recv() => {
+                if let Some(packet) = injected {
+                    stack.encapsulate(&packet).await;
                 }
             }
             recv = async {
@@ -1075,6 +1093,9 @@ async fn run_stack(
                         let (inner, handled) =
                             stack.decapsulate(index, Some(src), data.clone()).await;
                         for packet in inner {
+                            if flow_port.offer_return(&packet) {
+                                continue;
+                            }
                             handle_inner(
                                 &engine, &tag, &addresses, udp_timeout, udp_nat_max,
                                 &mut device, &mut sockets, &mut flows, &flow_tx,
@@ -1381,5 +1402,11 @@ impl adapter::Endpoint for WgEndpoint {
     }
     fn listen_packet<'a>(&'a self) -> adapter::BoxFuture<'a, Result<PacketConn, CoreError>> {
         Box::pin(async move { WgEndpoint::listen_packet(self).await })
+    }
+    fn flow_port(&self) -> Option<Arc<dyn FlowPort>> {
+        Some(self.flow_port.clone() as Arc<dyn FlowPort>)
+    }
+    fn local_addresses(&self) -> Vec<IpAddr> {
+        self.addresses.clone()
     }
 }

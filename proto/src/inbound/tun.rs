@@ -20,6 +20,17 @@
 //!   socket, tracked by identifier/sequence).
 //! - Timeouts: `constant/timeout.go` (UDPTimeout 5m, ICMPTimeout 10s).
 //!
+//! Flow dispatcher (sing-tun `flow.go`/`flow_dispatch.go`/
+//! `flow_nat.go`/`flow_reject.go`/`flow_dns.go`, semantics
+//! compared): packets are judged once via
+//! [`DialContext::judge_flow`] (route pre-match), verdicts are
+//! cached with tombstones and sing-tun idle timeouts
+//! (established 2h4m, transitory 4m, closing 10s, UDP 5m,
+//! ICMP 1m, tombstone 4m), and flow verdicts (bridge /
+//! endpoint / direct-ICMP ports) are packet-forwarded with
+//! dispatcher NAT without terminating TCP. See
+//! `tun_dispatch.rs` for stated deviations.
+//!
 //! Userspace stack choice: `smoltcp` (generic crates.io library) with
 //! `any_ip` enabled, so one listening socket per intercepted flow can
 //! accept SYNs addressed to arbitrary destinations, with proper TCP
@@ -53,19 +64,19 @@
 //!   silently when every flow is established
 //!   (`stack_go_tcp_input.go` evictFlow). Half-open flows expire
 //!   after the transitory timeout (4m, `flow_dispatch.go`).
-//! - Non-DNS UDP is NATed through the engine UDP session table
+//! - Accepted non-DNS UDP is NATed through the engine UDP
+//!   session table
 //!   (sing-tun udp_nat.go mapping/filtering semantics,
 //!   udp_nat_max cap, udp_timeout default 5m); see `udp.rs` for
 //!   deviations (no egress-interface classify, no domain
 //!   unmapping). Unparseable UDP is dropped and counted in
 //!   [`TunStats::udp_dropped`].
 //! - ICMP echo to a tun interface / DNS-hijack address is
-//!   answered locally; echo to any other destination is
-//!   forwarded through the routed outbound via
-//!   [`DialContext::icmp_echo`] (sing-tun `ping/destination.go`
-//!   ping socket on the direct outbound) and dropped without a
-//!   fake reply when the outbound cannot carry ICMP or no reply
-//!   arrives. A route reject rule matching the
+//!   answered locally; echo to any other destination follows
+//!   the verdict (direct/bridge/endpoint packet port, else
+//!   [`DialContext::icmp_echo`] fallback) and is dropped
+//!   without a fake reply when the outbound cannot carry
+//!   ICMP or no reply arrives. A route reject rule matching the
 //!   echo (network `icmp`) is honored first: method `default`
 //!   answers ICMP host-unreachable, `drop` discards, `reply`
 //!   answers the echo reply (option/rule_action.go reject).
@@ -92,10 +103,11 @@
 //!   sing-tun `stack_system.go`). Without addresses there are
 //!   no DNS-hijack addresses and no local ICMP answers.
 
-use adapter::{DialContext, PacketChannel, RouteDecision};
-use common::{
-    build_icmp_echo_reply, build_icmp_unreachable, build_udp_packet, msg, CoreError, Target,
+use crate::inbound::tun_dispatch::{Begin, DispatchOutput, DispatcherConfig, FlowDispatcher};
+use adapter::{
+    DialContext, FlowAction, FlowJudgeRequest, FlowVerdict, PacketChannel, RouteDecision,
 };
+use common::{build_udp_packet, msg, CoreError, Target};
 use option::TunOptions;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
@@ -205,6 +217,14 @@ pub struct TunStats {
     pub icmp_dropped: u64,
     pub fragments_dropped: u64,
     pub fragments_reassembled: u64,
+    /// Flow dispatcher counters (tun_dispatch).
+    pub dispatcher_judged: u64,
+    pub dispatcher_cache_hits: u64,
+    pub dispatcher_held: u64,
+    pub dispatcher_flow_forwarded: u64,
+    pub dispatcher_flow_returned: u64,
+    pub dispatcher_tombstone_dropped: u64,
+    pub dispatcher_bypass_accepted: u64,
 }
 
 #[derive(Default)]
@@ -224,26 +244,42 @@ struct StatsInner {
     icmp_dropped: AtomicU64,
     fragments_dropped: AtomicU64,
     fragments_reassembled: AtomicU64,
+    dispatcher: std::sync::Mutex<Option<std::sync::Weak<FlowDispatcher>>>,
 }
 
 impl StatsInner {
     fn snapshot(&self) -> TunStats {
+        let dispatcher = self
+            .dispatcher
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .map(|dispatcher| dispatcher.stats())
+            .unwrap_or_default();
         TunStats {
             packets_in: self.packets_in.load(Ordering::Relaxed),
             packets_out: self.packets_out.load(Ordering::Relaxed),
             tcp_flows: self.tcp_flows.load(Ordering::Relaxed),
-            tcp_rejected: self.tcp_rejected.load(Ordering::Relaxed),
+            tcp_rejected: self.tcp_rejected.load(Ordering::Relaxed) + dispatcher.rejected_tcp,
             tcp_dropped_capacity: self.tcp_dropped_capacity.load(Ordering::Relaxed),
             tcp_evicted: self.tcp_evicted.load(Ordering::Relaxed),
             udp_dropped: self.udp_dropped.load(Ordering::Relaxed),
             udp_forwarded: self.udp_forwarded.load(Ordering::Relaxed),
-            udp_rejected: self.udp_rejected.load(Ordering::Relaxed),
+            udp_rejected: self.udp_rejected.load(Ordering::Relaxed) + dispatcher.rejected_udp,
             udp_dns_hijacked: self.udp_dns_hijacked.load(Ordering::Relaxed),
             icmp_echo_requests: self.icmp_echo_requests.load(Ordering::Relaxed),
             icmp_forwarded: self.icmp_forwarded.load(Ordering::Relaxed),
             icmp_dropped: self.icmp_dropped.load(Ordering::Relaxed),
             fragments_dropped: self.fragments_dropped.load(Ordering::Relaxed),
             fragments_reassembled: self.fragments_reassembled.load(Ordering::Relaxed),
+            dispatcher_judged: dispatcher.judged,
+            dispatcher_cache_hits: dispatcher.cache_hits,
+            dispatcher_held: dispatcher.held,
+            dispatcher_flow_forwarded: dispatcher.flow_forwarded,
+            dispatcher_flow_returned: dispatcher.flow_returned,
+            dispatcher_tombstone_dropped: dispatcher.tombstone_dropped,
+            dispatcher_bypass_accepted: dispatcher.bypass_accepted,
         }
     }
 }
@@ -535,6 +571,7 @@ fn dns_question_label(query: &[u8]) -> String {
 
 /// Whether a UDP payload looks like a DNS query (common/sniff
 /// dns packet sniffer shape): header + one question name.
+#[cfg(test)]
 fn looks_like_dns_query(payload: &[u8]) -> bool {
     if payload.len() < 17 {
         return false;
@@ -643,20 +680,35 @@ async fn bridge_flow(
     to_stack: mpsc::Sender<FlowMsg>,
     wake: Arc<tokio::sync::Notify>,
     hijack_dns: bool,
+    verdict: Option<FlowVerdict>,
 ) {
-    let target = Target {
-        host: dst.0.to_string(),
-        port: dst.1,
-        network: "tcp".into(),
-        inbound: tag.clone(),
-        meta: common::TargetMeta {
-            source_ip: Some(src.0),
-            source_port: Some(src.1),
-            // protocol/tun/inbound.go JudgeFlow: TCP to a DNS
-            // hijack address / port 53 is marked ProtocolDNS so
-            // protocol:dns rules match without stream sniffing.
-            protocol: (hijack_dns || dst.1 == 53).then(|| "dns".to_string()),
-            ..Default::default()
+    // Pre-match handoff: the judged target/leaf are reused so
+    // the L4 dial does not re-walk rules or re-pick a group
+    // member. Without a verdict (legacy path) route normally.
+    let (leaf, matched_rule, groups) = match &verdict {
+        Some(verdict) => (
+            verdict.leaf.clone(),
+            verdict.matched_rule,
+            verdict.groups.clone(),
+        ),
+        None => (None, None, Vec::new()),
+    };
+    let target = match verdict.and_then(|verdict| verdict.target) {
+        Some(target) => target,
+        None => Target {
+            host: dst.0.to_string(),
+            port: dst.1,
+            network: "tcp".into(),
+            inbound: tag.clone(),
+            meta: common::TargetMeta {
+                source_ip: Some(src.0),
+                source_port: Some(src.1),
+                // protocol/tun/inbound.go JudgeFlow: TCP to a DNS
+                // hijack address / port 53 is marked ProtocolDNS so
+                // protocol:dns rules match without stream sniffing.
+                protocol: (hijack_dns || dst.1 == 53).then(|| "dns".to_string()),
+                ..Default::default()
+            },
         },
     };
     // RouteDecision::HijackDns (rule action) or tun dns hijack address:
@@ -694,7 +746,10 @@ async fn bridge_flow(
                     .handle_tcp(Box::pin(server_side), &target2, Vec::new())
                     .await
                 {
-                    Ok(Some((mut stream, prefix))) => match engine2.dial(&target2).await {
+                    Ok(Some((mut stream, prefix))) => match engine2
+                        .dial_accepted(&target2, leaf.as_deref(), matched_rule, &groups)
+                        .await
+                    {
                         Ok(mut upstream) => {
                             if !prefix.is_empty() {
                                 let _ = upstream.write_all(&prefix).await;
@@ -731,7 +786,10 @@ async fn bridge_flow(
             });
             Box::pin(client_side)
         } else {
-            match engine.dial(&target).await {
+            match engine
+                .dial_accepted(&target, leaf.as_deref(), matched_rule, &groups)
+                .await
+            {
                 Ok(stream) => stream,
                 Err(error) => {
                     engine.log(
@@ -871,6 +929,22 @@ async fn run_stack(
     let udp_mapping = adapter::NatBehavior::parse(&options.udp_mapping);
     let udp_filtering = adapter::NatBehavior::parse(&options.udp_filtering);
     let udp_nat_max = options.udp_nat_max;
+    // Flow dispatcher in front of the stack (sing-tun
+    // flow_dispatch.go): verdict cache/tombstone/NAT for
+    // pre-match flow forwarding; accepted flows terminate in
+    // smoltcp below.
+    let dispatcher = FlowDispatcher::new(
+        DispatcherConfig {
+            mtu: mtu as u32,
+            udp_timeout,
+            udp_mapping,
+            udp_filtering,
+            icmp_timeout: std::time::Duration::from_secs(60),
+        },
+        host_tx.clone(),
+    );
+    *stats.dispatcher.lock().unwrap() = Some(Arc::downgrade(&dispatcher));
+    let (judged_tx, mut judged_rx) = mpsc::channel::<Vec<DispatchOutput>>(1024);
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows: HashMap<SocketHandle, Flow> = HashMap::new();
     let mut flow_index: HashSet<FlowKey> = HashSet::new();
@@ -992,6 +1066,13 @@ async fn run_stack(
                 }
             }
             fragments.sweep();
+            dispatcher.sweep();
+            if dispatcher.take_exhausted_log() {
+                engine.log(
+                    common::LogLevel::Warn,
+                    format!("tun[{tag}] port selector range exhausted, rejecting flow"),
+                );
+            }
         }
 
         iface.poll(now, &mut device, &mut sockets);
@@ -1036,7 +1117,18 @@ async fn run_stack(
                     &mut device, &mut sockets, &mut flows, &mut flow_index,
                     &mut fragments, &wake, &host_tx, &stats,
                     udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
+                    &dispatcher, &judged_tx,
                 ).await;
+            }
+            outputs = judged_rx.recv() => {
+                if let Some(outputs) = outputs {
+                    execute_outputs(
+                        &engine, &tag, outputs, &hijack_addrs,
+                        &mut device, &mut sockets, &mut flows, &mut flow_index,
+                        &wake, &host_tx, &stats,
+                        udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
+                    );
+                }
             }
             _ = wake.notified() => {}
             _ = tokio::time::sleep(delay) => {}
@@ -1386,6 +1478,8 @@ async fn handle_packet(
     udp_mapping: adapter::NatBehavior,
     udp_filtering: adapter::NatBehavior,
     udp_nat_max: u32,
+    dispatcher: &Arc<FlowDispatcher>,
+    judged_tx: &mpsc::Sender<Vec<DispatchOutput>>,
 ) {
     let Some(mut parsed) = parse_ip(&packet) else {
         return;
@@ -1402,9 +1496,6 @@ async fn handle_packet(
                 reassembled
             }
             None => {
-                // Incomplete set (held) or unreassemblable
-                // (overlap / unsupported chain): either way no
-                // packet reaches dispatch yet.
                 stats.fragments_dropped.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -1416,157 +1507,238 @@ async fn handle_packet(
         return;
     };
     let payload = &packet[parsed.payload_offset.min(packet.len())..];
-    match parsed.protocol {
-        PROTO_TCP if payload.len() >= 20 => {
-            let src_port = u16::from_be_bytes([payload[0], payload[1]]);
-            let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
-            let flags = payload[13];
-            let syn = flags & 0x02 != 0;
-            let ack = flags & 0x10 != 0;
-            let known = flow_index.contains(&((parsed.src, src_port), (parsed.dst, dst_port)));
-            if syn && !ack && !known {
-                // JudgeFlow (protocol/tun/inbound.go): reject verdict
-                // means no listening socket, stack answers RST;
-                // method drop discards the SYN silently instead.
-                let target = Target {
-                    host: parsed.dst.to_string(),
-                    port: dst_port,
-                    network: "tcp".into(),
-                    inbound: tag.to_string(),
-                    meta: common::TargetMeta {
-                        source_ip: Some(parsed.src),
-                        source_port: Some(src_port),
-                        ..Default::default()
-                    },
-                };
-                if let Ok(RouteDecision::Reject { method, .. }) = engine.route(&target) {
-                    stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
-                    if method != option::RejectMethod::Drop {
-                        device.rx.push_back(packet);
-                    }
-                    return;
-                }
-                match admit_flow(flows, MAX_TCP_FLOWS) {
-                    Admission::Admit => {}
-                    Admission::Evict(victim) => {
-                        if let Some(flow) = flows.remove(&victim) {
-                            flow_index.remove(&(flow.src, flow.dst));
-                            let _ = flow.to_bridge.try_send(Vec::new());
-                            sockets.get_mut::<tcp::Socket>(victim).abort();
-                            sockets.remove(victim);
-                            stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    Admission::Drop => {
-                        stats.tcp_dropped_capacity.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                }
-                let mut socket = tcp::Socket::new(
-                    tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
-                    tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
-                );
-                let listen = IpListenEndpoint {
-                    addr: Some(IpAddress::from(parsed.dst)),
-                    port: dst_port,
-                };
-                if socket.listen(listen).is_err() {
-                    device.rx.push_back(packet);
-                    return;
-                }
-                let handle = sockets.add(socket);
-                let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
-                let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(8);
-                flow_index.insert(((parsed.src, src_port), (parsed.dst, dst_port)));
-                flows.insert(
-                    handle,
-                    Flow {
-                        src: (parsed.src, src_port),
-                        dst: (parsed.dst, dst_port),
-                        to_bridge,
-                        from_bridge,
-                        inbound: VecDeque::new(),
-                        bridge_eof: false,
-                        notified_eof: false,
-                        created: Instant::now(),
-                        established: false,
-                    },
-                );
-                stats.tcp_flows.fetch_add(1, Ordering::Relaxed);
-                let hijack = hijack_addrs.contains(&parsed.dst);
-                tokio::spawn(bridge_flow(
-                    engine.clone(),
-                    tag.to_string(),
-                    (parsed.src, src_port),
-                    (parsed.dst, dst_port),
-                    from_stack,
-                    to_stack,
-                    wake.clone(),
-                    hijack,
-                ));
-            }
+    // Established TCP flows are owned by the stack; the
+    // dispatcher only sees new flows (sing-tun go engine
+    // handles known conns before dispatch).
+    if parsed.protocol == PROTO_TCP && payload.len() >= 20 {
+        let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+        let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+        if flow_index.contains(&((parsed.src, src_port), (parsed.dst, dst_port))) {
+            device.rx.push_back(packet);
+            return;
+        }
+    }
+    if parsed.protocol == PROTO_ICMPV4 || parsed.protocol == PROTO_ICMPV6 {
+        let echo = match parsed.protocol {
+            PROTO_ICMPV4 => payload.first() == Some(&8),
+            _ => payload.first() == Some(&128),
+        };
+        if echo {
+            stats.icmp_echo_requests.fetch_add(1, Ordering::Relaxed);
+            // Echo to the tun itself is answered by the stack
+            // via a local_stack accept verdict; JudgeFlow still
+            // applies route reject first, as before.
+        }
+    }
+    match dispatcher.begin(packet) {
+        Begin::Unhandled(packet) => {
+            // Non-flow packet (other protocol / non-echo
+            // ICMP): stack path (PMTU etc.).
             device.rx.push_back(packet);
         }
-        PROTO_UDP if payload.len() >= 8 => {
-            let src_port = u16::from_be_bytes([payload[0], payload[1]]);
-            let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
-            let dns_payload = &payload[8..];
-            let target = Target {
-                host: parsed.dst.to_string(),
-                port: dst_port,
-                network: "udp".into(),
-                inbound: tag.to_string(),
-                meta: common::TargetMeta {
-                    source_ip: Some(parsed.src),
-                    source_port: Some(src_port),
-                    // JudgeFlow ProtocolDNS marking: hijack
-                    // address, port 53, or a sniffed DNS payload
-                    // makes protocol:dns rules match on TUN UDP
-                    // (no stream sniffing exists for packets).
-                    protocol: (hijack_addrs.contains(&parsed.dst)
-                        || dst_port == 53
-                        || looks_like_dns_query(dns_payload))
-                    .then(|| "dns".to_string()),
-                    ..Default::default()
-                },
+        Begin::Outputs(outputs) => execute_outputs(
+            engine,
+            tag,
+            outputs,
+            hijack_addrs,
+            device,
+            sockets,
+            flows,
+            flow_index,
+            wake,
+            host_tx,
+            stats,
+            udp_timeout,
+            udp_mapping,
+            udp_filtering,
+            udp_nat_max,
+        ),
+        Begin::Judge { key, first_packet } => {
+            // JudgeFlow runs off the stack loop; later packets
+            // of the flow are held by the dispatcher meanwhile.
+            let Some(parsed) = parse_ip(&first_packet) else {
+                return;
             };
-            let decision = engine.route(&target);
-            let hijack = hijack_addrs.contains(&parsed.dst)
-                || matches!(decision, Ok(RouteDecision::HijackDns));
-            if !hijack {
-                if let Ok(RouteDecision::Reject { method, .. }) = decision {
-                    // JudgeFlow reject: default answers ICMP
-                    // port-unreachable, drop discards silently.
-                    stats.udp_rejected.fetch_add(1, Ordering::Relaxed);
-                    if method != option::RejectMethod::Drop {
-                        let reply = build_icmp_unreachable(&packet, true);
-                        if !reply.is_empty() {
-                            stats.packets_out.fetch_add(1, Ordering::Relaxed);
-                            let _ = host_tx.try_send(reply);
-                        }
+            let payload = &first_packet[parsed.payload_offset.min(first_packet.len())..];
+            let (network, src_port, dst_port, first_payload) = match parsed.protocol {
+                PROTO_TCP => (
+                    "tcp",
+                    u16::from_be_bytes([payload[0], payload[1]]),
+                    u16::from_be_bytes([payload[2], payload[3]]),
+                    Vec::new(),
+                ),
+                PROTO_UDP => (
+                    "udp",
+                    u16::from_be_bytes([payload[0], payload[1]]),
+                    u16::from_be_bytes([payload[2], payload[3]]),
+                    payload[8..].to_vec(),
+                ),
+                _ => ("icmp", 0, 0, Vec::new()),
+            };
+            let request = FlowJudgeRequest {
+                inbound: tag.to_string(),
+                network: network.to_string(),
+                source: std::net::SocketAddr::new(parsed.src, src_port),
+                destination: std::net::SocketAddr::new(parsed.dst, dst_port),
+                dns_hijack_address: hijack_addrs.contains(&parsed.dst),
+                local_address: local_addrs.contains(&parsed.dst),
+                first_payload,
+            };
+            let engine = engine.clone();
+            let dispatcher = dispatcher.clone();
+            let judged_tx = judged_tx.clone();
+            let wake = wake.clone();
+            let tag = tag.to_string();
+            tokio::spawn(async move {
+                let verdict = match engine.judge_flow(&request).await {
+                    Ok(verdict) => verdict,
+                    Err(error) => {
+                        engine.log(
+                            common::LogLevel::Warn,
+                            format!(
+                                "tun[{tag}] judge flow {} {} -> {} failed: {error}",
+                                request.network, request.source, request.destination
+                            ),
+                        );
+                        FlowVerdict::new(FlowAction::Drop)
                     }
-                    return;
+                };
+                let outputs = dispatcher.finish(key, verdict);
+                if judged_tx.send(outputs).await.is_ok() {
+                    wake.notify_one();
+                }
+            });
+        }
+    }
+}
+
+/// Execute dispatcher outputs on the stack loop: accepted TCP
+/// creates the smoltcp flow, accepted UDP/ICMP spawn the
+/// engine paths, DNS hijack spawns the exchange, synthesized
+/// replies go back to the host.
+#[allow(clippy::too_many_arguments)]
+fn execute_outputs(
+    engine: &Arc<dyn DialContext>,
+    tag: &str,
+    outputs: Vec<DispatchOutput>,
+    hijack_addrs: &[IpAddr],
+    device: &mut QueueDevice,
+    sockets: &mut SocketSet<'_>,
+    flows: &mut HashMap<SocketHandle, Flow>,
+    flow_index: &mut HashSet<FlowKey>,
+    wake: &Arc<tokio::sync::Notify>,
+    host_tx: &mpsc::Sender<Vec<u8>>,
+    stats: &Arc<StatsInner>,
+    udp_timeout: std::time::Duration,
+    udp_mapping: adapter::NatBehavior,
+    udp_filtering: adapter::NatBehavior,
+    udp_nat_max: u32,
+) {
+    for output in outputs {
+        match output {
+            DispatchOutput::Consumed => {}
+            DispatchOutput::Reply(reply) => {
+                if !reply.is_empty() {
+                    stats.packets_out.fetch_add(1, Ordering::Relaxed);
+                    let _ = host_tx.try_send(reply);
                 }
             }
-            if hijack {
-                // NewDNSPacket -> router.HijackDNSPacket; reply is a
-                // synthesized UDP packet (sing-tun flow_dns.go).
-                // Spawned with a timeout: an inline await here
-                // stalls the whole smoltcp stack loop while DNS
-                // resolves; failure/timeout answers SERVFAIL.
+            DispatchOutput::Stack { packet, verdict } => {
+                let Some(parsed) = parse_ip(&packet) else {
+                    continue;
+                };
+                let payload = &packet[parsed.payload_offset.min(packet.len())..];
+                let is_syn = parsed.protocol == PROTO_TCP
+                    && payload.len() >= 20
+                    && payload[13] & 0x02 != 0
+                    && payload[13] & 0x10 == 0;
+                if is_syn && verdict.is_some() {
+                    let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+                    let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+                    let known =
+                        flow_index.contains(&((parsed.src, src_port), (parsed.dst, dst_port)));
+                    if !known {
+                        match admit_flow(flows, MAX_TCP_FLOWS) {
+                            Admission::Admit => {}
+                            Admission::Evict(victim) => {
+                                if let Some(flow) = flows.remove(&victim) {
+                                    flow_index.remove(&(flow.src, flow.dst));
+                                    let _ = flow.to_bridge.try_send(Vec::new());
+                                    sockets.get_mut::<tcp::Socket>(victim).abort();
+                                    sockets.remove(victim);
+                                    stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Admission::Drop => {
+                                stats.tcp_dropped_capacity.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                        let mut socket = tcp::Socket::new(
+                            tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                            tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                        );
+                        let listen = IpListenEndpoint {
+                            addr: Some(IpAddress::from(parsed.dst)),
+                            port: dst_port,
+                        };
+                        if socket.listen(listen).is_err() {
+                            device.rx.push_back(packet);
+                            continue;
+                        }
+                        let handle = sockets.add(socket);
+                        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+                        let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(8);
+                        flow_index.insert(((parsed.src, src_port), (parsed.dst, dst_port)));
+                        flows.insert(
+                            handle,
+                            Flow {
+                                src: (parsed.src, src_port),
+                                dst: (parsed.dst, dst_port),
+                                to_bridge,
+                                from_bridge,
+                                inbound: VecDeque::new(),
+                                bridge_eof: false,
+                                notified_eof: false,
+                                created: Instant::now(),
+                                established: false,
+                            },
+                        );
+                        stats.tcp_flows.fetch_add(1, Ordering::Relaxed);
+                        let hijack = hijack_addrs.contains(&parsed.dst);
+                        tokio::spawn(bridge_flow(
+                            engine.clone(),
+                            tag.to_string(),
+                            (parsed.src, src_port),
+                            (parsed.dst, dst_port),
+                            from_stack,
+                            to_stack,
+                            wake.clone(),
+                            hijack,
+                            verdict,
+                        ));
+                    }
+                }
+                device.rx.push_back(packet);
+            }
+            DispatchOutput::Dns { packet } => {
+                let Some(parsed) = parse_ip(&packet) else {
+                    continue;
+                };
+                let payload = &packet[parsed.payload_offset.min(packet.len())..];
+                if payload.len() < 8 {
+                    continue;
+                }
+                let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+                let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
                 stats.udp_dns_hijacked.fetch_add(1, Ordering::Relaxed);
                 let engine = engine.clone();
                 let tag = tag.to_string();
                 let host_tx = host_tx.clone();
                 let stats = stats.clone();
-                let query = dns_payload.to_vec();
+                let query = payload[8..].to_vec();
                 let (dst_ip, src_ip) = (parsed.dst, parsed.src);
                 tokio::spawn(async move {
-                    // Outer bound aligned with the DNS layer's own
-                    // total deadline (configured dns/action
-                    // timeouts), never below it: the old hardcoded
-                    // 5s cut exchanges the DNS layer would have
-                    // completed within its 10s default.
                     let bound = engine.dns_hijack_timeout();
                     let question = dns_question_label(&query);
                     let resp = match tokio::time::timeout(
@@ -1603,27 +1775,43 @@ async fn handle_packet(
                         }
                     }
                 });
-            } else {
-                // NAT through the engine UDP session table
-                // (sing-tun udp_nat.go + routePacketConnection).
-                // Spawned so session creation does not stall the
-                // stack loop; the session table serializes
-                // first-packet creation per session key.
+            }
+            DispatchOutput::Udp { packet, verdict } => {
+                let Some(parsed) = parse_ip(&packet) else {
+                    continue;
+                };
+                let payload = &packet[parsed.payload_offset.min(packet.len())..];
+                if payload.len() < 8 {
+                    continue;
+                }
+                let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+                let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
                 let engine = engine.clone();
                 let tag = tag.to_string();
                 let host_tx = host_tx.clone();
                 let stats = stats.clone();
                 let src = (parsed.src, src_port);
-                let dst = common::UdpAddr::new(parsed.dst.to_string(), dst_port);
-                let payload = dns_payload.to_vec();
+                // Pre-match handoff destination (override /
+                // FakeIP domain) wins over the packet address.
+                let dst = match &verdict.target {
+                    Some(target) => common::UdpAddr::new(target.host.clone(), target.port),
+                    None => common::UdpAddr::new(parsed.dst.to_string(), dst_port),
+                };
+                let payload = payload[8..].to_vec();
+                let route_timeout = verdict.udp_timeout;
+                let leaf = verdict.leaf.clone();
+                let matched_rule = verdict.matched_rule;
+                let groups = verdict.groups.clone();
+                let accepted_target = verdict.target.clone();
                 tokio::spawn(async move {
                     let reply_tx = host_tx.clone();
                     let result = engine
-                        .udp_forward(
+                        .udp_forward_accepted(
                             &tag,
                             src,
                             &dst,
                             &payload,
+                            route_timeout,
                             udp_timeout,
                             udp_mapping,
                             udp_filtering,
@@ -1632,6 +1820,10 @@ async fn handle_packet(
                                 host_tx: reply_tx,
                                 client: src,
                             },
+                            leaf.as_deref(),
+                            matched_rule,
+                            &groups,
+                            accepted_target.as_ref(),
                         )
                         .await;
                     match result {
@@ -1651,48 +1843,13 @@ async fn handle_packet(
                     }
                 });
             }
-        }
-        PROTO_ICMPV4 | PROTO_ICMPV6 => {
-            let echo = match parsed.protocol {
-                PROTO_ICMPV4 => payload.first() == Some(&8),
-                _ => payload.first() == Some(&128),
-            };
-            if echo {
-                stats.icmp_echo_requests.fetch_add(1, Ordering::Relaxed);
-                // Route reject for ICMP echo (rule_action.go):
-                // default = host-unreachable, drop = discard,
-                // reply = echo reply.
-                let target = Target {
-                    host: parsed.dst.to_string(),
-                    port: 0,
-                    network: "icmp".into(),
-                    inbound: tag.to_string(),
-                    meta: common::TargetMeta {
-                        source_ip: Some(parsed.src),
-                        ..Default::default()
-                    },
+            DispatchOutput::Icmp { packet, verdict: _ } => {
+                let Some(parsed) = parse_ip(&packet) else {
+                    continue;
                 };
-                if let Ok(RouteDecision::Reject { method, .. }) = engine.route(&target) {
-                    let reply = match method {
-                        option::RejectMethod::Default => build_icmp_unreachable(&packet, false),
-                        option::RejectMethod::Drop => Vec::new(),
-                        option::RejectMethod::Reply => build_icmp_echo_reply(&packet),
-                    };
-                    if !reply.is_empty() {
-                        stats.packets_out.fetch_add(1, Ordering::Relaxed);
-                        let _ = host_tx.try_send(reply);
-                    }
-                    return;
-                }
-                // Echo to the tun itself (interface or DNS-hijack
-                // address) is answered by the stack, as upstream;
-                // echo to any other destination is forwarded
-                // through the routed outbound (ping socket on
-                // direct, sing-tun ping/destination.go) and
-                // never faked locally.
-                if local_addrs.contains(&parsed.dst) || hijack_addrs.contains(&parsed.dst) {
-                    device.rx.push_back(packet);
-                    return;
+                let payload = &packet[parsed.payload_offset.min(packet.len())..];
+                if payload.len() < 8 {
+                    continue;
                 }
                 let identifier = u16::from_be_bytes([payload[4], payload[5]]);
                 let sequence = u16::from_be_bytes([payload[6], payload[7]]);
@@ -1724,13 +1881,7 @@ async fn handle_packet(
                         }
                     }
                 });
-                return;
             }
-            // Non-echo ICMP (errors, PMTU) goes to the stack.
-            device.rx.push_back(packet);
-        }
-        _ => {
-            device.rx.push_back(packet);
         }
     }
 }

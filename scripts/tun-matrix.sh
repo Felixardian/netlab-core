@@ -446,6 +446,58 @@ else
   bad "G start"
 fi
 
+echo "== case H: pre-match bypass to bridge outbound (packet forwarding) =="
+if command -v nft >/dev/null 2>&1; then
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"],
+    "mtu": 1500, "auto_route": true
+  }],
+  "outbounds": [
+    {"type": "bridge", "tag": "bridge", "interface": "veth0"},
+    {"type": "direct", "tag": "direct"}
+  ],
+  "route": {
+    "rules": [
+      {"ip_cidr": ["10.99.0.0/24", "fd99::/64"],
+       "action": "bypass", "outbound": "bridge"}
+    ],
+    "final": "direct"
+  }
+}
+EOF
+  if start_sb; then
+    check "H bridge interface bridge0 up" sh -c \
+      'ip link show bridge0 | grep -q "state UNKNOWN\|state UP"'
+    check "H nft masquerade table for bridge port" sh -c \
+      'nft list table inet sing-box-bridge0 | grep -q "ip saddr 192.0.2.1 masquerade"'
+    check "H policy rule iif bridge0 lookup 2200" sh -c \
+      'ip rule show | grep -q "^100:.*iif bridge0 lookup 2200" && ip rule show | grep -q "^101:.*to 192.0.2.1 lookup main"'
+    check "H bridge table has connected upstream route" sh -c \
+      'ip route show table 2200 | grep -q "^10.99.0.0/24 dev veth0"'
+    check_data "H TCP echo via bridge packet forwarding" \
+      python3 "$WORK/probe.py" tcp 10.99.0.2 18080
+    check_data "H UDP echo via bridge packet forwarding" \
+      python3 "$WORK/probe.py" udp 10.99.0.2 18081
+    check_data "H ICMP echo via bridge packet forwarding" \
+      ping -c 1 -W 3 10.99.0.2
+    check_data "H IPv6 TCP echo via bridge packet forwarding" \
+      python3 "$WORK/probe.py" tcp fd99::2 18080
+    stop_sb
+    check "H stop cleanup: bridge interface/nft/rules/table gone" sh -c \
+      '! ip link show bridge0 >/dev/null 2>&1 && ! nft list table inet sing-box-bridge0 >/dev/null 2>&1 && ! ip rule show | grep -q "iif bridge0" && [ -z "$(ip route show table 2200)" ]'
+    check "H stop cleanup: tun residue" rules_clean
+  else
+    bad "H start"
+    tail -30 "$WORK/sb.log" >&2
+  fi
+else
+  SKIP=$((SKIP + 1)); echo "skip - H bridge pre-match (nft not installed)"
+fi
+
 echo
 echo "tun-matrix: $PASS passed, $FAIL failed, $SKIP skipped${FAILED_CASES:+ (failed:$FAILED_CASES)}"
 [ "$FAIL" -eq 0 ]

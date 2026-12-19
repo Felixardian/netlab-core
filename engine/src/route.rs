@@ -63,6 +63,8 @@ impl Engine {
             resolve: None,
             options: Default::default(),
             bypass: false,
+            bypass_rule: None,
+            bypass_outbound: false,
             matched_rule: None,
         };
         // Apply a matched action's route options to the plan and
@@ -129,11 +131,15 @@ impl Engine {
                     // (only TUN pre-match returns PreMatchBypass).
                     None => {
                         plan.bypass = true;
+                        if plan.bypass_rule.is_none() {
+                            plan.bypass_rule = Some(index);
+                        }
                     }
                     Some(outbound) => {
                         apply_options(&mut plan, &mut target, options);
                         let leaf = self.resolve_group_network(outbound, 0, &target.network)?;
                         plan.matched_rule = Some(index);
+                        plan.bypass_outbound = true;
                         plan.decision = Some(RouteDecision::Outbound(leaf));
                         return Ok(plan);
                     }
@@ -298,6 +304,7 @@ impl Engine {
         let mut override_port = 0u16;
         let mut options = option::RouteOptionsFields::default();
         let mut bypass = false;
+        let mut bypass_rule = None;
         loop {
             let mut plan = self.route_plan(target, from, true)?;
             if plan.override_address.is_some() {
@@ -308,6 +315,9 @@ impl Engine {
             }
             options.merge(&plan.options);
             bypass |= plan.bypass;
+            if bypass_rule.is_none() {
+                bypass_rule = plan.bypass_rule;
+            }
             // Destination override persists into later rules
             // (metadata mutation upstream).
             plan.apply_override(target);
@@ -338,6 +348,9 @@ impl Engine {
             merged.merge(&plan.options);
             plan.options = merged;
             plan.bypass |= bypass;
+            if plan.bypass_rule.is_none() {
+                plan.bypass_rule = bypass_rule;
+            }
             return Ok(plan);
         }
     }

@@ -1,16 +1,63 @@
 # TUN platform layer and performance baseline
 
 Reference: official sing-box `option/tun.go`,
-`protocol/tun/inbound.go`; sing-tun `tun_linux.go`,
-`redirect_linux.go`, `netns_linux.go`, `ping/destination.go`,
-`flow_dispatch.go`, `flow_fragment.go`, `stack_go_profile.go`,
+`protocol/tun/inbound.go`, `route/route.go` (PreMatch),
+`adapter/router.go`/`adapter/outbound.go` (FlowOutbound),
+`protocol/bridge/{outbound,backend_linux,netfilter_linux,packet}.go`,
+`protocol/direct/outbound.go` (PreMatchFlow),
+`common/trafficcontrol/tracker.go`; sing-tun `tun_linux.go`,
+`redirect_linux.go`, `netns_linux.go`, `ping/{port,destination}.go`,
+`flow.go`, `flow_dispatch.go`, `flow_nat.go`, `flow_reject.go`,
+`flow_dns.go`, `flow_parse.go`, `flow_fragment.go`,
+`nfqueue_linux.go`, `stack_go_profile.go`,
 `stack_go_tcp_input.go` (semantics compared, not copied).
 
 ## Data plane (userspace stack, all platforms)
 
-- Stack: smoltcp with `any_ip`, one listening socket per flow.
-  This is a semantic alignment with sing-tun's go stack, not a
-  1:1 reproduction (see replacement split below).
+- Flow dispatcher in front of the stack
+  (`proto/src/inbound/tun_dispatch.rs`, batch 1 of the 1:1
+  order below): every TCP/UDP/ICMP-echo packet is keyed by
+  4-tuple (+protocol) and judged once (JudgeFlow,
+  `engine/src/flow.rs`); the verdict is cached
+  (accept/flow/reject/drop/hijack-dns) with sing-tun timeouts
+  — TCP established 2h4m, transitory 4m, closing (both FINs)
+  10s, UDP 5m or route `udp_timeout`, ICMP 1m, tombstone 4m,
+  table cap 16384, sweep 30s/2048, judging hold 512 total /
+  128 per flow. Closed/RST/handle-closed flows tombstone
+  (later packets dropped, return packets consumed). New TCP
+  non-pure-SYN without an entry is unhandled to the stack.
+  Flow verdicts packet-forward through a `FlowPort` with
+  dispatcher NAT (selector 49152-65535, client selector
+  preserved when claimable, UDP mapping/filtering modes,
+  DNAT destination rewrite, MSS clamp, oversized TCP
+  segmentation, IPv4 fragmentation / ICMP PTB, ICMP-error
+  return translation) and flow-tracker callbacks
+  (attach/forward/reverse packet-length counts/established/
+  close reason; group interrupt + clash close tear the flow
+  down). Deviations: fragments are reassembled before
+  dispatch (not judged per fragment), hijack-dns verdicts
+  are cached, no inspector callbacks, no batch/GSO relay
+  buffers (packet-IO batch).
+- Pre-match bypass: route/bypass to a flow outbound
+  packet-forwards without terminating TCP — bridge outbound
+  (Linux backend below), endpoints (WireGuard + generic
+  stack endpoints expose a packet port; decapsulated packets
+  are offered to the dispatcher return path before the inner
+  stack/forwarder), direct+ICMP (ping port). Bypass without
+  outbound returns a bypass verdict at that rule; the plain
+  TUN dispatcher falls back to accept and L4 matching skips
+  the bypass rule, exactly as upstream — true kernel bypass
+  needs the auto_redirect nfqueue stage (platform batch).
+  Accepted verdicts hand the resolved leaf/target/groups to
+  L4 (no second rule walk or group pick). TCP sniff stops
+  pre-match; UDP sniff uses the first payload; resolve and
+  FakeIP/override destinations resolve for DNAT. Deep
+  processing (MitM) forces accept. Loadbalance peek/commit
+  is approximated by one pick + handoff.
+- Stack: smoltcp with `any_ip`, one listening socket per
+  accepted flow. This is a semantic alignment with
+  sing-tun's go stack, not a 1:1 reproduction (see
+  replacement split below).
 - TCP flow table cap 16384 (sing-tun full-profile
   `flowCapacity` / dispatcher `flowTableCapacity`). At
   capacity a new SYN evicts the oldest half-open flow; if all
@@ -19,13 +66,14 @@ Reference: official sing-box `option/tun.go`,
   Half-open flows expire after 4m (transitory timeout).
   Each flow preallocates 64KiB+64KiB socket buffers, so the
   cap also bounds SYN-flood memory.
-- ICMP echo: tun/DNS-hijack addresses answered locally; other
-  destinations forwarded through the routed outbound. Only a
-  plain direct outbound carries it (Linux/Android ping
-  socket, `SOCK_DGRAM` IPPROTO_ICMP(V6) with `SOCK_RAW`
-  fallback, 10s timeout, 4096 pending cap). Proxy/endpoint
-  outbounds and socket failures drop without a fake reply
-  (`icmp_forwarded` / `icmp_dropped`).
+- ICMP echo: tun/DNS-hijack addresses answered locally
+  (route reject still applies first); other destinations
+  follow the verdict — direct leaf packet-forwards through
+  the ping port (Linux/Android ping socket, `SOCK_DGRAM`
+  IPPROTO_ICMP(V6) with `SOCK_RAW` fallback, 10s timeout,
+  4096 pending cap), bridge/endpoint leaves packet-forward
+  through their port, other leaves drop without a fake
+  reply (`icmp_forwarded` / `icmp_dropped`).
 - Fragmentation: ingress reassembly in a bounded cache
   (256 sets, 30s, overlap discards; IPv6 only when the
   Fragment header directly follows the fixed header).
@@ -59,13 +107,37 @@ marked into the TUN stack like other UDP and hijacked by
 route rule (no nfqueue DNS interception, no
 Docker/bridge-ingress chains).
 
+Bridge outbound backend (`engine/src/bridge.rs`, Linux):
+second TUN (MTU 65535, name = bridge_name + next suffix),
+port addresses 192.0.2.1+index / 2001:db8::1+index (index
+0..253), nft inet table `sing-box-<tun>` (postrouting
+masquerade for the port addresses, forward-chain MSS clamp
+to egress MTU), forwarding sysctls enabled/restored
+(accept_ra raised to 2 first), policy rules at
+iproute2_rule_index (default 100; prefer-main only when no
+bound interface) to route table iproute2_table_index
+(default 2200+index) synced from the bound/default egress
+(connected routes copied, default via resolved gateway
+with onlink when needed, unreachable/blackhole fallback),
+main-table host route to the port address, return packets
+checksum-fixed and offered to dispatcher return paths.
+Started before TUN inbounds; startup failure is explicit.
+Deviations: no iptables fallback, no full-cone NAT, no
+GSO/batch IO, no platform bridge session, darwin pf /
+Windows WinDivert unimplemented (explicit start error),
+egress resync is a 5s poll, IPv6 setup failure disables
+the IPv6 port (as upstream).
+
 Verification: `scripts/tun-matrix.sh` (CI `tun-matrix` job,
 sudo netns): auto_route/strict/DNS/IPv6/cleanup, exclude
 subtraction, auto_redirect+multi_queue (nft table, fwmark
 rule, TCP/UDP/DNS/IPv6, ICMP forward), named-netns device,
 fragmentation (4000-byte UDP, 2000-byte ping), ICMP forward
-v4/v6. Sandboxes that EPERM non-loopback connect skip the
-data-plane cases loudly; control-plane and cleanup still run.
+v4/v6, pre-match bypass to bridge (interface/nft/policy
+layout, TCP/UDP/ICMP/IPv6 echo through packet forwarding,
+cleanup). Sandboxes that EPERM non-loopback connect skip
+the data-plane cases loudly; control-plane and cleanup
+still run.
 
 ## Performance baseline harness
 
@@ -92,7 +164,7 @@ Baseline numbers are recorded in the stage-4 report with
 their environment; re-run before/after any stack change and
 compare on the same host.
 
-## sing-tun 1:1 gap list (user requirement; not done this batch)
+## sing-tun 1:1 gap list (batch 1 done; rest pending)
 
 Target: sing-tun as shipped in the SBR fork — default `go`
 stack is sing-tun's own engine on a gVisor-derived TCP/IP
@@ -104,7 +176,13 @@ internals.
 ### Already equivalent (semantics)
 - Flow capacity/eviction/timeouts: 16384 cap, half-open
   eviction, silent SYN drop at full-established, 4m
-  transitory expiry (this batch).
+  transitory expiry; dispatcher verdict cache/tombstone
+  with established 2h4m / closing 10s / UDP 5m / ICMP 1m /
+  tombstone 4m, judging hold, tracking callbacks
+  (batch 1).
+- Pre-match bypass packet forwarding for bridge (Linux),
+  endpoints, direct-ICMP; bypass-without-outbound TUN
+  accept fallback (batch 1).
 - JudgeFlow reject semantics (TCP RST vs drop, UDP/ICMP
   unreachable vs drop vs reply), DNS-hijack addressing and
   SERVFAIL, ProtocolDNS marking.
@@ -127,21 +205,14 @@ internals.
   memory-pressure response), retransmission/RTO/delayed-ACK
   tuning, TCP options (timestamps, window scaling, MSS
   clamping, ECN, MPTCP exclusion), splice/zero-copy path.
-- Flow dispatcher: verdict caching with tombstones,
-  established/closing idle timeouts (2h4m/10s), flow
-  tracking callbacks, pre-match bypass: `FlowOutbound`
-  (bridge) flows are forwarded at packet level without TCP
-  termination (`adapter.PreMatchFlow`, JudgeFlow verdicts
-  ActionFlow vs ActionStack) — today every TCP flow is
-  terminated by smoltcp and re-dialed, bridge outbound
-  errors explicitly.
-- UDP: dispatcher-integrated NAT with port return path and
-  ICMP-error translation to sessions; today engine session
-  table, no egress-interface classification, no domain
-  unmapping.
+- UDP: accepted flows still use the engine session table
+  (flow-forwarded UDP uses dispatcher NAT); no
+  egress-interface classification, no domain unmapping,
+  ICMP-error translation to accepted sessions incomplete.
 - ICMP: non-echo forwarding, ICMP errors generated from
-  flow state (PMTU, unreachable quoting), echo via proxy/
-  endpoint packet connections; today echo+direct only.
+  flow state beyond dispatcher PTB/return translation,
+  echo via proxy packet connections; today echo via
+  direct/bridge/endpoint ports only.
 - Packet IO: GSO/GRO (IFF_VNET_HDR, offload segmentation),
   batch read/write, multi-queue engines with flow hashing
   and per-engine flow tables, slab/arena buffer management,
@@ -172,14 +243,16 @@ internals.
   search domains, darwin/windows route/rule backends.
 - DNS hijack: native mode (system resolver takeover) is
   host-owned; redirect DNS via nfqueue absent.
-- Bridge L3 outbound (packet forwarding with NAT/netfilter
-  backend, `protocol/bridge`) unimplemented.
+- Bridge L3 outbound: Linux nftables backend implemented
+  (batch 1); iptables fallback, full-cone NAT, platform
+  session (Android), darwin pf, Windows WinDivert remain.
 
 ### Batch order for 1:1
-1. Flow dispatcher + verdict/tombstone table in front of
-   the current stack (pre-match bypass hook, timeouts,
-   tracking) — enables bridge/pre-match without replacing
-   TCP yet. Gate: admission/burst tests, bench, matrix.
+1. DONE (batch 1): flow dispatcher + verdict/tombstone in
+   front of the current stack, pre-match bypass hook
+   (bridge Linux backend, endpoint ports, direct-ICMP),
+   timeouts, tracking. Gate: packet golden tests, bench,
+   matrix case H.
 2. Own TCP engine (SYN table, retransmit/RTO, SACK, window
    scaling/dynamic buffers, cubic then BBR, options/ECN)
    behind the dispatcher, smoltcp kept as fallback until

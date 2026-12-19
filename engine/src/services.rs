@@ -1822,6 +1822,82 @@ impl adapter::PacketConnection for CountingPacket {
     }
 }
 
+/// Flow tracker for packet-forwarded flows (sing-tun
+/// FlowTracker + route/flow_tracker.go): counts full IP packet
+/// lengths into the same trafficcontrol/v2ray/observability
+/// counters as L4 connections, and tears the flow down on
+/// group interrupt or clash API close.
+pub struct EngineFlowTracker {
+    engine: std::sync::Weak<Engine>,
+    info: Arc<ConnectionInfo>,
+    extra_up: Vec<Arc<AtomicU64>>,
+    extra_down: Vec<Arc<AtomicU64>>,
+    total_up: Arc<AtomicU64>,
+    total_down: Arc<AtomicU64>,
+    interrupt: Mutex<Option<Arc<crate::InterruptHandle>>>,
+    handle: Mutex<Option<Arc<dyn adapter::FlowHandle>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl EngineFlowTracker {
+    pub(crate) fn set_interrupt(&self, interrupt: Option<Arc<crate::InterruptHandle>>) {
+        *self.interrupt.lock().unwrap() = interrupt;
+    }
+}
+
+impl adapter::FlowTracker for EngineFlowTracker {
+    fn attach_flow(&self, handle: Arc<dyn adapter::FlowHandle>) {
+        *self.handle.lock().unwrap() = Some(handle.clone());
+        // Watch for group interrupt / clash API close and tear
+        // the dispatcher flow down (common/interrupt +
+        // trafficcontrol close).
+        let interrupt = self.interrupt.lock().unwrap().clone();
+        let closed_flag = self.info.closed.clone();
+        let tracker_closed = self.closed.clone();
+        tokio::spawn(async move {
+            loop {
+                if tracker_closed.load(Ordering::Relaxed) {
+                    return;
+                }
+                let interrupted = interrupt.as_ref().is_some_and(|handle| handle.is_closed());
+                if interrupted || closed_flag.load(Ordering::Relaxed) {
+                    handle.close_flow();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+    }
+    fn count_forward(&self, bytes: usize) {
+        let n = bytes as u64;
+        self.info.upload.fetch_add(n, Ordering::Relaxed);
+        self.total_up.fetch_add(n, Ordering::Relaxed);
+        for counter in &self.extra_up {
+            counter.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+    fn count_reverse(&self, bytes: usize) {
+        let n = bytes as u64;
+        self.info.download.fetch_add(n, Ordering::Relaxed);
+        self.total_down.fetch_add(n, Ordering::Relaxed);
+        for counter in &self.extra_down {
+            counter.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+    fn flow_established(&self) {}
+    fn close_flow(&self, _reason: adapter::FlowCloseReason) {
+        if self.closed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Some(engine) = self.engine.upgrade() {
+            engine.unregister_connection(&self.info);
+        }
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 impl Engine {
     pub fn logger(&self) -> &Arc<Logger> {
         &self.logger
@@ -2608,6 +2684,39 @@ impl Engine {
                     engine.unregister_connection(&info_on_drop);
                 }
             }))),
+        })
+    }
+
+    /// Create + register a flow tracker for a pre-match
+    /// packet-forwarded flow.
+    pub(crate) fn new_flow_tracker(
+        self: &Arc<Self>,
+        target: &Target,
+        leaf: &str,
+        matched_rule: Option<usize>,
+    ) -> Arc<dyn adapter::FlowTracker> {
+        let info = self.new_connection_info(target, &target.network, leaf, matched_rule);
+        self.logger.log_with_id(
+            LogLevel::Info,
+            &format!("inbound/{}[{}]", info.inbound_type, info.inbound),
+            info.seq,
+            info.created,
+            format!(
+                "inbound {} flow to {}:{}",
+                target.network, target.host, target.port
+            ),
+        );
+        let (extra_up, extra_down) = self.register_connection(&info, target, leaf);
+        Arc::new(EngineFlowTracker {
+            engine: Arc::downgrade(self),
+            info,
+            extra_up,
+            extra_down,
+            total_up: self.traffic_up.clone(),
+            total_down: self.traffic_down.clone(),
+            interrupt: Mutex::new(None),
+            handle: Mutex::new(None),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 

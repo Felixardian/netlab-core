@@ -21,7 +21,9 @@
 //! in dns.rs/provider.rs do not register for interruption.
 
 pub mod bbolt;
+pub mod bridge;
 pub mod dns;
+pub mod flow;
 pub mod geo;
 pub mod host;
 pub mod http_client;
@@ -267,6 +269,10 @@ pub struct Engine {
     /// Closed connections retained for observability recent
     /// queries (trafficcontrol closedConnections).
     pub(crate) recent_connections: Mutex<std::collections::VecDeque<Arc<services::ConnectionInfo>>>,
+    /// Bridge outbound backends by tag (protocol/bridge),
+    /// started before TUN inbounds.
+    pub(crate) bridge_ports: Mutex<HashMap<String, Arc<dyn adapter::FlowPort>>>,
+    pub(crate) bridge_started: Mutex<bool>,
 }
 
 // ---- group connection interruption (common/interrupt) ----
@@ -579,6 +585,10 @@ struct HttpParts {
     h3_congestion_control: String,
 }
 
+/// Pre-match handoff for an accepted UDP flow:
+/// (leaf, matched rule, groups, target).
+pub(crate) type AcceptedUdp = (String, Option<usize>, Vec<String>, Option<Target>);
+
 impl Engine {
     pub fn new(options: Options) -> Arc<Self> {
         let urltest = Self::build_urltest_states(&options);
@@ -730,6 +740,8 @@ impl Engine {
             external_ui_state: Mutex::new(services::ExternalUiState::default()),
             external_ui_lock: tokio::sync::Mutex::new(()),
             recent_connections: Mutex::new(std::collections::VecDeque::new()),
+            bridge_ports: Mutex::new(HashMap::new()),
+            bridge_started: Mutex::new(false),
         });
         *engine.weak.lock().unwrap() = Arc::downgrade(&engine);
         // Inline providers hold their nodes from construction
@@ -1441,6 +1453,80 @@ impl Engine {
         }
     }
 
+    /// Dial an accepted TUN flow whose leaf pre-match already
+    /// resolved (handoff: no second rule walk/group pick).
+    pub(crate) async fn dial_accepted(
+        self: &Arc<Self>,
+        target: &Target,
+        leaf: Option<&str>,
+        matched_rule: Option<usize>,
+        groups: &[String],
+    ) -> Result<BoxStream, CoreError> {
+        let Some(leaf) = leaf else {
+            return self.dial(target).await;
+        };
+        self.urltest_touch();
+        let stream = common::with_route_dialer_override(
+            common::RouteDialerOverride {
+                network_strategy: target.meta.route_network_strategy.clone(),
+                fallback_delay: target.meta.route_fallback_delay,
+            },
+            transport::tls::with_route_tls_fragment(
+                transport::tls::RouteTlsFragment {
+                    fragment: target.meta.tls_fragment,
+                    record_fragment: target.meta.tls_record_fragment,
+                    fallback_delay: target.meta.tls_fragment_fallback_delay,
+                },
+                Box::pin(self.dial_leaf(leaf, target, 0)),
+            ),
+        )
+        .await
+        .map_err(|error| {
+            self.log(
+                common::LogLevel::Warn,
+                format!(
+                    "dial {}:{} via {leaf} failed: {error}",
+                    target.host, target.port
+                ),
+            );
+            error
+        })?;
+        let stream = self.track_connection(stream, target, leaf, matched_rule);
+        Ok(self.wrap_group_stream(stream, groups, true))
+    }
+
+    /// Listen packet for an accepted TUN UDP flow (handoff).
+    pub(crate) async fn listen_packet_accepted(
+        self: &Arc<Self>,
+        target: &Target,
+        leaf: &str,
+        matched_rule: Option<usize>,
+        groups: &[String],
+    ) -> Result<PacketConn, CoreError> {
+        self.urltest_touch();
+        let dst = UdpAddr::new(target.host.clone(), target.port);
+        let conn = common::with_route_dialer_override(
+            common::RouteDialerOverride {
+                network_strategy: target.meta.route_network_strategy.clone(),
+                fallback_delay: target.meta.route_fallback_delay,
+            },
+            self.listen_packet_leaf(leaf, &dst, &target.inbound, 0),
+        )
+        .await
+        .map_err(|error| {
+            self.log(
+                common::LogLevel::Warn,
+                format!(
+                    "udp listen {}:{} via {leaf} failed: {error}",
+                    target.host, target.port
+                ),
+            );
+            error
+        })?;
+        let conn = self.track_packet_connection(conn, target, leaf, matched_rule);
+        Ok(self.wrap_group_packet(conn, groups, true))
+    }
+
     // Boxed future: the ECH query handler installed below calls
     // back into the DNS router, whose detour path re-enters
     // dial_leaf; an opaque async-fn type here makes Send
@@ -1587,11 +1673,9 @@ impl Engine {
             }) => {
                 if let Some(detour) = detour {
                     let leaf = self.resolve_group(&detour, 0)?;
-                    let mut stream =
-                        Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await?;
+                    let mut stream = Box::pin(self.dial_leaf(&leaf, target, depth + 1)).await?;
                     if proxy_protocol != 0 {
-                        write_proxy_protocol(&mut stream, proxy_protocol, target, None)
-                            .await?;
+                        write_proxy_protocol(&mut stream, proxy_protocol, target, None).await?;
                     }
                     return Ok(stream);
                 }
@@ -1626,8 +1710,7 @@ impl Engine {
                         let mut stream: BoxStream = Box::pin(stream);
                         if proxy_protocol != 0 {
                             let dst = addrs.first().copied();
-                            write_proxy_protocol(&mut stream, proxy_protocol, target, dst)
-                                .await?;
+                            write_proxy_protocol(&mut stream, proxy_protocol, target, dst).await?;
                         }
                         Ok(stream)
                     }
@@ -1670,11 +1753,7 @@ impl Engine {
                             let resolver = inner_domain_resolver
                                 .as_ref()
                                 .or(domain_resolver.as_ref())
-                                .or(self
-                                    .options
-                                    .route
-                                    .default_domain_resolver
-                                    .as_ref());
+                                .or(self.options.route.default_domain_resolver.as_ref());
                             let ips = self
                                 .resolve_domain(
                                     &target.host,
@@ -1763,13 +1842,9 @@ impl Engine {
                             let host = transport::sip003::opt_get(&opts, "obfs-host")
                                 .unwrap_or_default()
                                 .to_string();
-                            match transport::sip003::opt_get(&opts, "obfs")
-                                .unwrap_or("http")
-                            {
+                            match transport::sip003::opt_get(&opts, "obfs").unwrap_or("http") {
                                 "tls" => transport::sip003::tls_obfs_wrap(raw, host),
-                                _ => transport::sip003::http_obfs_wrap(
-                                    raw, host, server_port,
-                                ),
+                                _ => transport::sip003::http_obfs_wrap(raw, host, server_port),
                             }
                         }
                         "v2ray-plugin" => {
@@ -1780,22 +1855,16 @@ impl Engine {
                             let path = transport::sip003::opt_get(&opts, "path")
                                 .unwrap_or("/")
                                 .to_string();
-                            let tls = if transport::sip003::opt_get(&opts, "tls")
-                                .is_some()
-                            {
+                            let tls = if transport::sip003::opt_get(&opts, "tls").is_some() {
                                 let mut tls = option::TlsOptions {
                                     enabled: true,
                                     server_name: Some(host.clone()),
                                     ..Default::default()
                                 };
-                                if let Some(cert) =
-                                    transport::sip003::opt_get(&opts, "cert")
-                                {
+                                if let Some(cert) = transport::sip003::opt_get(&opts, "cert") {
                                     tls.certificate_path = cert.to_string();
                                 }
-                                if let Some(raw) =
-                                    transport::sip003::opt_get(&opts, "certRaw")
-                                {
+                                if let Some(raw) = transport::sip003::opt_get(&opts, "certRaw") {
                                     tls.certificate = vec![format!(
                                         "-----BEGIN CERTIFICATE-----\n{raw}\n-----END CERTIFICATE-----"
                                     )];
@@ -1880,11 +1949,10 @@ impl Engine {
                             depth,
                         )
                         .await?;
-                    let stream =
-                        match self.vless_encryption_client(tag, encryption.as_deref())? {
-                            Some(client) => client.handshake(stream).await?,
-                            None => stream,
-                        };
+                    let stream = match self.vless_encryption_client(tag, encryption.as_deref())? {
+                        Some(client) => client.handshake(stream).await?,
+                        None => stream,
+                    };
                     protocol::vless_dial(stream, &uuid, flow.as_deref(), target).await
                 });
                 match splice {
@@ -2073,10 +2141,7 @@ impl Engine {
                         domain_resolver: domain_resolver.as_ref(),
                         detour: detour.as_deref(),
                         server_ports: &ports,
-                        hop_interval: parse_hop_interval(
-                            hop_interval.as_deref(),
-                            "hop_interval",
-                        )?,
+                        hop_interval: parse_hop_interval(hop_interval.as_deref(), "hop_interval")?,
                         hop_interval_max: parse_hop_interval(
                             hop_interval_max.as_deref(),
                             "hop_interval_max",
@@ -2350,10 +2415,7 @@ impl Engine {
                         server: &server,
                         server_port,
                         server_ports: &ports,
-                        hop_interval: parse_hop_interval(
-                            hop_interval.as_deref(),
-                            "hop_interval",
-                        )?,
+                        hop_interval: parse_hop_interval(hop_interval.as_deref(), "hop_interval")?,
                         send_bps,
                         receive_bps,
                         obfs: &obfs,
@@ -2429,9 +2491,7 @@ impl Engine {
                     .clone();
                 tor::dial(&client, target).await
             }
-            Some(OutboundKind::Bridge { .. }) => Err(msg(
-                "only L3 traffic is supported by bridge (protocol/bridge/outbound.go; platform backend unimplemented)",
-            )),
+            Some(OutboundKind::Bridge { .. }) => Err(msg("only L3 traffic is supported by bridge")),
             Some(_) => {
                 let key = (
                     target
@@ -3122,7 +3182,71 @@ impl Engine {
         mapping: adapter::NatBehavior,
         filtering: adapter::NatBehavior,
         nat_max: u32,
+        reply: ReplySink,
+    ) -> Result<(), CoreError> {
+        self.udp_forward_inner(
+            inbound, src, dst, payload, None, timeout, mapping, filtering, nat_max, reply, None,
+        )
+        .await
+    }
+
+    /// Accepted TUN UDP packet with pre-match handoff.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn udp_forward_accepted(
+        self: &Arc<Self>,
+        inbound: &str,
+        src: (IpAddr, u16),
+        dst: &UdpAddr,
+        payload: &[u8],
+        route_timeout: Option<std::time::Duration>,
+        tun_timeout: std::time::Duration,
+        mapping: adapter::NatBehavior,
+        filtering: adapter::NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+        leaf: Option<&str>,
+        matched_rule: Option<usize>,
+        groups: &[String],
+        target: Option<&Target>,
+    ) -> Result<(), CoreError> {
+        let accepted = leaf.map(|leaf| {
+            (
+                leaf.to_string(),
+                matched_rule,
+                groups.to_vec(),
+                target.cloned(),
+            )
+        });
+        self.udp_forward_inner(
+            inbound,
+            src,
+            dst,
+            payload,
+            route_timeout,
+            tun_timeout,
+            mapping,
+            filtering,
+            nat_max,
+            reply,
+            accepted,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn udp_forward_inner(
+        self: &Arc<Self>,
+        inbound: &str,
+        src: (IpAddr, u16),
+        dst: &UdpAddr,
+        payload: &[u8],
+        route_timeout: Option<std::time::Duration>,
+        timeout: std::time::Duration,
+        mapping: adapter::NatBehavior,
+        filtering: adapter::NatBehavior,
+        nat_max: u32,
         mut reply: ReplySink,
+        accepted: Option<AcceptedUdp>,
     ) -> Result<(), CoreError> {
         self.urltest_touch();
         // SBR MitM QUIC hook (http3.go HandleQUIC / proxy.go
@@ -3167,11 +3291,15 @@ impl Engine {
                 | option::RuleAction::Bypass { options, .. } => options.udp_timeout.is_some(),
                 _ => false,
             });
-        let route_udp_timeout = any_udp_timeout
-            .then(|| self.route_plan(&route_target, 0, false).ok())
-            .flatten()
-            .and_then(|plan| plan.options.udp_timeout)
-            .filter(|timeout| !timeout.is_zero());
+        let route_udp_timeout = route_timeout
+            .filter(|timeout| !timeout.is_zero())
+            .or_else(|| {
+                (accepted.is_none() && any_udp_timeout)
+                    .then(|| self.route_plan(&route_target, 0, false).ok())
+                    .flatten()
+                    .and_then(|plan| plan.options.udp_timeout)
+                    .filter(|timeout| !timeout.is_zero())
+            });
         let timeout = match route_udp_timeout {
             Some(route_timeout) => route_timeout,
             None => match udp::protocol_timeout(dst.port) {
@@ -3194,19 +3322,29 @@ impl Engine {
                 nat_max,
                 move || reply,
                 || async move {
-                    let target = Target {
-                        host: dst_owned.host.clone(),
-                        port: dst_owned.port,
-                        network: "udp".into(),
-                        inbound: inbound_owned,
-                        meta: common::TargetMeta {
-                            source_ip: Some(src.0),
-                            source_port: Some(src.1),
-                            protocol: (dst_owned.port == 53).then(|| "dns".to_string()),
-                            ..Default::default()
+                    let target = match accepted.as_ref().and_then(|accepted| accepted.3.clone()) {
+                        Some(target) => target,
+                        None => Target {
+                            host: dst_owned.host.clone(),
+                            port: dst_owned.port,
+                            network: "udp".into(),
+                            inbound: inbound_owned,
+                            meta: common::TargetMeta {
+                                source_ip: Some(src.0),
+                                source_port: Some(src.1),
+                                protocol: (dst_owned.port == 53).then(|| "dns".to_string()),
+                                ..Default::default()
+                            },
                         },
                     };
-                    engine.listen_packet(&target).await
+                    match accepted {
+                        Some((leaf, matched_rule, groups, _)) => {
+                            engine
+                                .listen_packet_accepted(&target, &leaf, matched_rule, &groups)
+                                .await
+                        }
+                        None => engine.listen_packet(&target).await,
+                    }
                 },
             )
             .await
@@ -3720,10 +3858,7 @@ impl Engine {
                         domain_resolver: domain_resolver.as_ref(),
                         detour: detour.as_deref(),
                         server_ports: &ports,
-                        hop_interval: parse_hop_interval(
-                            hop_interval.as_deref(),
-                            "hop_interval",
-                        )?,
+                        hop_interval: parse_hop_interval(hop_interval.as_deref(), "hop_interval")?,
                         hop_interval_max: parse_hop_interval(
                             hop_interval_max.as_deref(),
                             "hop_interval_max",
@@ -3770,28 +3905,28 @@ impl Engine {
                 let cache = self.quic_cache(tag);
                 let tls = tls.as_ref().expect("config requires tls");
                 let params = quic::TuicParams {
-                        server: &server,
-                        server_port,
-                        uuid: &uuid,
-                        password: &password,
-                        congestion_control: &congestion_control,
-                        udp_relay_mode: &udp_relay_mode,
-                        udp_over_stream,
-                        zero_rtt_handshake,
-                        heartbeat: heartbeat.as_deref(),
-                        tls,
-                        quic: &quic_options,
-                        domain_resolver: domain_resolver.as_ref(),
-                        detour: detour.as_deref(),
+                    server: &server,
+                    server_port,
+                    uuid: &uuid,
+                    password: &password,
+                    congestion_control: &congestion_control,
+                    udp_relay_mode: &udp_relay_mode,
+                    udp_over_stream,
+                    zero_rtt_handshake,
+                    heartbeat: heartbeat.as_deref(),
+                    tls,
+                    quic: &quic_options,
+                    domain_resolver: domain_resolver.as_ref(),
+                    detour: detour.as_deref(),
                 };
                 if udp_over_stream {
                     // protocol/tuic/outbound.go: UoT v2 over a
                     // TUIC stream to the magic destination.
                     let conn =
                         quic::tuic_udp_over_stream(&ctx, &cache, &params, dst, inbound).await?;
-                    return Ok(proto_udp::packet_conn(
-                        proto_udp::PacketConnKind::Generic(conn),
-                    ));
+                    return Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Generic(
+                        conn,
+                    )));
                 }
                 let session = quic::tuic_listen_packet(&ctx, &cache, &params, inbound).await?;
                 Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Quic(
@@ -4057,9 +4192,7 @@ impl Engine {
                 ..
             }) => {
                 if !udp_over_tcp_enabled {
-                    return Err(msg(
-                        "UDP is not supported unless UDP over TCP is enabled",
-                    ));
+                    return Err(msg("UDP is not supported unless UDP over TCP is enabled"));
                 }
                 if naive_quic {
                     // protocol/naive/outbound.go: the UoT client
@@ -4092,11 +4225,9 @@ impl Engine {
                         &magic,
                     )
                     .await?;
-                    return Ok(proto_udp::packet_conn(
-                        proto_udp::PacketConnKind::Generic(proto_udp::uot_packet_conn(
-                            stream, dst,
-                        )),
-                    ));
+                    return Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Generic(
+                        proto_udp::uot_packet_conn(stream, dst),
+                    )));
                 }
                 let client = {
                     let mut clients = self.naive_clients.lock().unwrap();
@@ -4245,11 +4376,15 @@ impl Engine {
                                 .await
                         })
                     });
-                    let conn =
-                        snell::SnellQuicProxyPacket::new(params, dst.clone(), udp_connect, tcp_connect);
-                    return Ok(proto_udp::packet_conn(
-                        proto_udp::PacketConnKind::Generic(Arc::new(conn)),
-                    ));
+                    let conn = snell::SnellQuicProxyPacket::new(
+                        params,
+                        dst.clone(),
+                        udp_connect,
+                        tcp_connect,
+                    );
+                    return Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Generic(
+                        Arc::new(conn),
+                    )));
                 }
                 let engine = self.clone();
                 let target = Target {
@@ -4303,10 +4438,7 @@ impl Engine {
                         server: &server,
                         server_port,
                         server_ports: &ports,
-                        hop_interval: parse_hop_interval(
-                            hop_interval.as_deref(),
-                            "hop_interval",
-                        )?,
+                        hop_interval: parse_hop_interval(hop_interval.as_deref(), "hop_interval")?,
                         send_bps,
                         receive_bps,
                         obfs: &obfs,
@@ -4338,9 +4470,11 @@ impl Engine {
                 let dst_ip = if dst.host.parse::<IpAddr>().is_ok() {
                     dst.clone()
                 } else {
-                    let resolver = domain_resolver
-                        .as_ref()
-                        .or(self.options.route.default_domain_resolver.as_ref());
+                    let resolver = domain_resolver.as_ref().or(self
+                        .options
+                        .route
+                        .default_domain_resolver
+                        .as_ref());
                     let ips = self
                         .resolve_domain(
                             &dst.host,
@@ -4392,9 +4526,7 @@ impl Engine {
             Some(OutboundKind::Tor { .. }) => Err(msg(
                 "tor outbound: UDP unsupported (protocol/tor ListenPacket returns os.ErrInvalid)",
             )),
-            Some(OutboundKind::Bridge { .. }) => Err(msg(
-                "only L3 traffic is supported by bridge (protocol/bridge/outbound.go; platform backend unimplemented)",
-            )),
+            Some(OutboundKind::Bridge { .. }) => Err(msg("only L3 traffic is supported by bridge")),
             Some(_) => {
                 let key = (String::new(), dst.host.clone());
                 let leaf = self.resolve_group_network_key(tag, 0, "udp", Some(&key))?;
@@ -4510,6 +4642,12 @@ impl Engine {
         let stage = std::time::Instant::now();
         let result = self.start_endpoints().await;
         self.log_startup_stage("endpoints", stage, &result);
+        result?;
+        // Bridge backends (protocol/bridge Start stage) before
+        // TUN inbounds judge flows towards them.
+        let stage = std::time::Instant::now();
+        let result = self.start_bridges();
+        self.log_startup_stage("bridge", stage, &result);
         result?;
         // urltest initial checks are PostStart upstream (box.go
         // postStart stage, after inbounds): touching here spawned
@@ -4714,6 +4852,7 @@ impl Engine {
         let options = self
             .tun_options(tag)
             .ok_or_else(|| msg(format!("tun inbound not found: {tag}")))?;
+        self.start_bridges()?;
         let ctx: Arc<dyn DialContext> = self.clone();
         proto::inbound::tun::start_tun(ctx, tag, options, channel).await
     }
@@ -5136,6 +5275,69 @@ impl DialContext for Engine {
                     Ok(None)
                 }
             }
+        })
+    }
+    fn judge_flow<'a>(
+        &'a self,
+        request: &'a adapter::FlowJudgeRequest,
+    ) -> adapter::BoxFuture<'a, Result<adapter::FlowVerdict, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine.judge_flow(request).await
+        })
+    }
+    fn dial_accepted<'a>(
+        &'a self,
+        target: &'a Target,
+        leaf: Option<&'a str>,
+        matched_rule: Option<usize>,
+        groups: &'a [String],
+    ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine
+                .dial_accepted(target, leaf, matched_rule, groups)
+                .await
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn udp_forward_accepted<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: (std::net::IpAddr, u16),
+        dst: &'a UdpAddr,
+        payload: &'a [u8],
+        route_timeout: Option<std::time::Duration>,
+        tun_timeout: std::time::Duration,
+        mapping: adapter::NatBehavior,
+        filtering: adapter::NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+        leaf: Option<&'a str>,
+        matched_rule: Option<usize>,
+        groups: &'a [String],
+        target: Option<&'a Target>,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine
+                .udp_forward_accepted(
+                    inbound,
+                    src,
+                    dst,
+                    payload,
+                    route_timeout,
+                    tun_timeout,
+                    mapping,
+                    filtering,
+                    nat_max,
+                    reply,
+                    leaf,
+                    matched_rule,
+                    groups,
+                    target,
+                )
+                .await
         })
     }
     fn route(&self, target: &Target) -> Result<RouteDecision, CoreError> {

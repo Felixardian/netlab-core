@@ -1,0 +1,618 @@
+//! Packet-level golden tests for the flow dispatcher:
+//! verdict caching, judging hold, NAT rewrite both ways,
+//! tombstone, timeouts, reject synthesis, UDP mapping /
+//! filtering, selector exhaustion, tracker callbacks.
+
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Default)]
+struct FakePort {
+    v4: Option<IpAddr>,
+    v6: Option<IpAddr>,
+    mtu: u32,
+    written: Mutex<Vec<Vec<u8>>>,
+    returns: Mutex<Vec<Arc<dyn FlowReturn>>>,
+}
+
+impl FakePort {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            v4: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            v6: Some(IpAddr::V6(Ipv6Addr::from([
+                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ]))),
+            mtu: 0,
+            written: Mutex::new(Vec::new()),
+            returns: Mutex::new(Vec::new()),
+        })
+    }
+    fn written(&self) -> Vec<Vec<u8>> {
+        self.written.lock().unwrap().clone()
+    }
+    fn deliver_return(&self, packet: &[u8]) -> bool {
+        let returns = self.returns.lock().unwrap().clone();
+        returns.iter().any(|path| path.return_packet(packet))
+    }
+}
+
+impl FlowPort for FakePort {
+    fn port_addresses(&self) -> (Option<IpAddr>, Option<IpAddr>) {
+        (self.v4, self.v6)
+    }
+    fn port_mtu(&self) -> u32 {
+        self.mtu
+    }
+    fn attach_return(&self, return_path: Arc<dyn FlowReturn>) -> Result<(), common::CoreError> {
+        self.returns.lock().unwrap().push(return_path);
+        Ok(())
+    }
+    fn detach_return(&self, return_path: &Arc<dyn FlowReturn>) {
+        self.returns
+            .lock()
+            .unwrap()
+            .retain(|path| !Arc::ptr_eq(path, return_path));
+    }
+    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), common::CoreError> {
+        self.written.lock().unwrap().extend(packets.iter().cloned());
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FakeTracker {
+    forward: AtomicUsize,
+    reverse: AtomicUsize,
+    established: AtomicUsize,
+    closed: Mutex<Vec<FlowCloseReason>>,
+    handle: Mutex<Option<Arc<dyn FlowHandle>>>,
+}
+
+impl FlowTracker for FakeTracker {
+    fn attach_flow(&self, handle: Arc<dyn FlowHandle>) {
+        *self.handle.lock().unwrap() = Some(handle);
+    }
+    fn count_forward(&self, bytes: usize) {
+        self.forward.fetch_add(bytes, Ordering::Relaxed);
+    }
+    fn count_reverse(&self, bytes: usize) {
+        self.reverse.fetch_add(bytes, Ordering::Relaxed);
+    }
+    fn flow_established(&self) {
+        self.established.fetch_add(1, Ordering::Relaxed);
+    }
+    fn close_flow(&self, reason: FlowCloseReason) {
+        self.closed.lock().unwrap().push(reason);
+    }
+}
+
+fn dispatcher() -> (Arc<FlowDispatcher>, mpsc::Receiver<Vec<u8>>) {
+    let (host_tx, host_rx) = mpsc::channel(64);
+    (
+        FlowDispatcher::new(DispatcherConfig::default(), host_tx),
+        host_rx,
+    )
+}
+
+fn ipv4_packet(src: [u8; 4], dst: [u8; 4], protocol: u8, payload: &[u8]) -> Vec<u8> {
+    let total = 20 + payload.len();
+    let mut packet = vec![0x45, 0];
+    packet.extend_from_slice(&(total as u16).to_be_bytes());
+    packet.extend_from_slice(&[0, 1, 0x40, 0, 64, protocol, 0, 0]);
+    packet.extend_from_slice(&src);
+    packet.extend_from_slice(&dst);
+    let sum = checksum(&packet);
+    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+fn tcp_segment(
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut segment = Vec::new();
+    segment.extend_from_slice(&src_port.to_be_bytes());
+    segment.extend_from_slice(&dst_port.to_be_bytes());
+    segment.extend_from_slice(&seq.to_be_bytes());
+    segment.extend_from_slice(&ack.to_be_bytes());
+    segment.extend_from_slice(&[0x50, flags]);
+    segment.extend_from_slice(&65535u16.to_be_bytes());
+    segment.extend_from_slice(&[0, 0, 0, 0]);
+    segment.extend_from_slice(payload);
+    segment
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tcp_packet(
+    src: [u8; 4],
+    src_port: u16,
+    dst: [u8; 4],
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let segment = tcp_segment(src_port, dst_port, seq, ack, flags, payload);
+    let mut packet = ipv4_packet(src, dst, PROTO_TCP, &segment);
+    let info = packet_info(&packet).unwrap();
+    fix_checksums(&mut packet, &info, false);
+    packet
+}
+
+fn udp_packet(src: [u8; 4], src_port: u16, dst: [u8; 4], dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut segment = Vec::new();
+    segment.extend_from_slice(&src_port.to_be_bytes());
+    segment.extend_from_slice(&dst_port.to_be_bytes());
+    segment.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    segment.extend_from_slice(&[0, 0]);
+    segment.extend_from_slice(payload);
+    let mut packet = ipv4_packet(src, dst, PROTO_UDP, &segment);
+    let info = packet_info(&packet).unwrap();
+    fix_checksums(&mut packet, &info, false);
+    packet
+}
+
+fn judge(
+    dispatcher: &Arc<FlowDispatcher>,
+    packet: Vec<u8>,
+    verdict: FlowVerdict,
+) -> Vec<DispatchOutput> {
+    match dispatcher.begin(packet) {
+        Begin::Judge { key, .. } => dispatcher.finish(key, verdict),
+        Begin::Outputs(outputs) => outputs,
+        Begin::Unhandled(_) => panic!("flow packet must dispatch"),
+    }
+}
+
+fn flow_verdict(port: &Arc<FakePort>, tracker: Option<Arc<FakeTracker>>) -> FlowVerdict {
+    let mut verdict = FlowVerdict::new(FlowAction::Flow);
+    verdict.port = Some(port.clone());
+    verdict.tracker = tracker.map(|tracker| tracker as Arc<dyn FlowTracker>);
+    verdict
+}
+
+const CLIENT: [u8; 4] = [10, 0, 0, 2];
+const SERVER: [u8; 4] = [203, 0, 113, 7];
+
+#[test]
+fn tcp_flow_nat_rewrite_and_return_golden() {
+    let (dispatcher, mut host_rx) = dispatcher();
+    let port = FakePort::new();
+    let tracker = Arc::new(FakeTracker::default());
+    // SYN client:1234 -> server:443, judged flow.
+    let syn = tcp_packet(CLIENT, 1234, SERVER, 443, 100, 0, 0x02, &[]);
+    let outputs = judge(
+        &dispatcher,
+        syn.clone(),
+        flow_verdict(&port, Some(tracker.clone())),
+    );
+    assert!(matches!(outputs[0], DispatchOutput::Consumed));
+    let written = port.written();
+    assert_eq!(written.len(), 1);
+    let forwarded = &written[0];
+    // Source NATed to the port address; selector preserved
+    // (1234 was claimable); destination untouched.
+    assert_eq!(&forwarded[12..16], &[192, 0, 2, 1]);
+    assert_eq!(&forwarded[16..20], &SERVER);
+    assert_eq!(u16::from_be_bytes([forwarded[20], forwarded[21]]), 1234);
+    assert_eq!(u16::from_be_bytes([forwarded[22], forwarded[23]]), 443);
+    // Checksums valid after rewrite.
+    assert_eq!(checksum(&forwarded[..20]), 0);
+    let info = packet_info(forwarded).unwrap();
+    let mut probe = forwarded.clone();
+    fix_checksums(&mut probe, &info, false);
+    assert_eq!(probe, *forwarded, "transport checksum must be exact");
+    assert_eq!(tracker.forward.load(Ordering::Relaxed), syn.len());
+
+    // Second packet hits the verdict cache: no re-judge.
+    let ack = tcp_packet(CLIENT, 1234, SERVER, 443, 101, 201, 0x10, b"hi");
+    match dispatcher.begin(ack) {
+        Begin::Outputs(outputs) => assert!(matches!(outputs[0], DispatchOutput::Consumed)),
+        Begin::Judge { .. } | Begin::Unhandled(_) => panic!("cache hit must not re-judge"),
+    }
+    assert_eq!(port.written().len(), 2);
+    assert_eq!(dispatcher.stats().judged, 1);
+    assert_eq!(dispatcher.stats().cache_hits, 1);
+
+    // SYN-ACK return: rewritten back to the client tuple,
+    // tracker established + reverse count.
+    let syn_ack = tcp_packet(SERVER, 443, [192, 0, 2, 1], 1234, 200, 101, 0x12, &[]);
+    assert!(port.deliver_return(&syn_ack));
+    let reply = host_rx.try_recv().expect("reply to host");
+    assert_eq!(&reply[12..16], &SERVER);
+    assert_eq!(&reply[16..20], &CLIENT);
+    assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), 1234);
+    assert_eq!(tracker.established.load(Ordering::Relaxed), 1);
+    assert_eq!(tracker.reverse.load(Ordering::Relaxed), syn_ack.len());
+
+    // Unmatched return packet is not consumed.
+    let stray = tcp_packet(SERVER, 443, [192, 0, 2, 1], 9999, 1, 1, 0x10, &[]);
+    assert!(!port.deliver_return(&stray));
+}
+
+#[test]
+fn rst_tombstones_flow() {
+    let (dispatcher, _host_rx) = dispatcher();
+    let port = FakePort::new();
+    let tracker = Arc::new(FakeTracker::default());
+    let syn = tcp_packet(CLIENT, 2000, SERVER, 80, 1, 0, 0x02, &[]);
+    judge(&dispatcher, syn, flow_verdict(&port, Some(tracker.clone())));
+    // Client RST: forwarded once, tracker reset, tombstone.
+    let rst = tcp_packet(CLIENT, 2000, SERVER, 80, 2, 0, 0x04, &[]);
+    match dispatcher.begin(rst) {
+        Begin::Outputs(_) => {}
+        Begin::Judge { .. } | Begin::Unhandled(_) => panic!("hit expected"),
+    }
+    assert_eq!(port.written().len(), 2, "RST itself is forwarded");
+    assert_eq!(
+        tracker.closed.lock().unwrap().as_slice(),
+        &[FlowCloseReason::Reset]
+    );
+    // A new SYN on the same tuple is dropped by the tombstone,
+    // not re-judged.
+    let syn2 = tcp_packet(CLIENT, 2000, SERVER, 80, 50, 0, 0x02, &[]);
+    match dispatcher.begin(syn2) {
+        Begin::Outputs(outputs) => assert!(matches!(outputs[0], DispatchOutput::Consumed)),
+        Begin::Judge { .. } | Begin::Unhandled(_) => panic!("tombstone must not re-judge"),
+    }
+    assert_eq!(port.written().len(), 2);
+    assert_eq!(dispatcher.stats().tombstone_dropped, 1);
+    // After the tombstone timeout + sweep the tuple is free.
+    dispatcher.sweep_at(Instant::now() + TOMBSTONE_TIMEOUT + Duration::from_secs(1));
+    assert_eq!(dispatcher.entry_count(), 0);
+    let syn3 = tcp_packet(CLIENT, 2000, SERVER, 80, 60, 0, 0x02, &[]);
+    match dispatcher.begin(syn3) {
+        Begin::Judge { .. } => {}
+        Begin::Outputs(_) | Begin::Unhandled(_) => panic!("expired tombstone must re-judge"),
+    }
+}
+
+#[test]
+fn fin_both_sides_closing_timeout_and_finished() {
+    let (dispatcher, mut host_rx) = dispatcher();
+    let port = FakePort::new();
+    let tracker = Arc::new(FakeTracker::default());
+    judge(
+        &dispatcher,
+        tcp_packet(CLIENT, 3000, SERVER, 80, 1, 0, 0x02, &[]),
+        flow_verdict(&port, Some(tracker.clone())),
+    );
+    assert!(port.deliver_return(&tcp_packet(
+        SERVER,
+        80,
+        [192, 0, 2, 1],
+        3000,
+        1,
+        2,
+        0x12,
+        &[]
+    )));
+    let _ = host_rx.try_recv();
+    // FIN both ways, then final ACK reports finished.
+    let _ = dispatcher.begin(tcp_packet(CLIENT, 3000, SERVER, 80, 2, 2, 0x11, &[]));
+    assert!(port.deliver_return(&tcp_packet(
+        SERVER,
+        80,
+        [192, 0, 2, 1],
+        3000,
+        2,
+        3,
+        0x11,
+        &[]
+    )));
+    let _ = host_rx.try_recv();
+    let _ = dispatcher.begin(tcp_packet(CLIENT, 3000, SERVER, 80, 3, 3, 0x10, &[]));
+    assert_eq!(
+        tracker.closed.lock().unwrap().as_slice(),
+        &[FlowCloseReason::Finished]
+    );
+    // Closing entry expires after 10s (not 2h4m).
+    dispatcher.sweep_at(Instant::now() + TCP_CLOSING_TIMEOUT + Duration::from_secs(1));
+    assert_eq!(dispatcher.entry_count(), 0);
+}
+
+#[test]
+fn established_idle_timeout_is_2h4m() {
+    assert_eq!(TCP_ESTABLISHED_TIMEOUT, Duration::from_secs(7440));
+    assert_eq!(TCP_TRANSITORY_TIMEOUT, Duration::from_secs(240));
+    assert_eq!(TCP_CLOSING_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(TOMBSTONE_TIMEOUT, Duration::from_secs(240));
+    let (dispatcher, mut host_rx) = dispatcher();
+    let port = FakePort::new();
+    let tracker = Arc::new(FakeTracker::default());
+    judge(
+        &dispatcher,
+        tcp_packet(CLIENT, 4000, SERVER, 80, 1, 0, 0x02, &[]),
+        flow_verdict(&port, Some(tracker.clone())),
+    );
+    // Half-open: transitory 4m expiry.
+    dispatcher.sweep_at(Instant::now() + TCP_TRANSITORY_TIMEOUT + Duration::from_secs(1));
+    assert_eq!(dispatcher.entry_count(), 0);
+    assert_eq!(
+        tracker.closed.lock().unwrap().as_slice(),
+        &[FlowCloseReason::Timeout]
+    );
+
+    // Established: survives 4m, expires at 2h4m idle.
+    let tracker = Arc::new(FakeTracker::default());
+    judge(
+        &dispatcher,
+        tcp_packet(CLIENT, 4001, SERVER, 80, 1, 0, 0x02, &[]),
+        flow_verdict(&port, Some(tracker.clone())),
+    );
+    assert!(port.deliver_return(&tcp_packet(
+        SERVER,
+        80,
+        [192, 0, 2, 1],
+        4001,
+        1,
+        2,
+        0x12,
+        &[]
+    )));
+    let _ = host_rx.try_recv();
+    dispatcher.sweep_at(Instant::now() + Duration::from_secs(3600));
+    assert_eq!(dispatcher.entry_count(), 1, "established survives 1h idle");
+    dispatcher.sweep_at(Instant::now() + TCP_ESTABLISHED_TIMEOUT + Duration::from_secs(60));
+    assert_eq!(dispatcher.entry_count(), 0);
+}
+
+#[test]
+fn judging_holds_later_packets_in_order() {
+    let (dispatcher, _host_rx) = dispatcher();
+    let port = FakePort::new();
+    let syn = tcp_packet(CLIENT, 5000, SERVER, 80, 1, 0, 0x02, &[]);
+    let key = match dispatcher.begin(syn) {
+        Begin::Judge { key, .. } => key,
+        Begin::Outputs(_) | Begin::Unhandled(_) => panic!("first packet judges"),
+    };
+    // Retransmitted SYN + data while judging: held, consumed.
+    for packet in [
+        tcp_packet(CLIENT, 5000, SERVER, 80, 1, 0, 0x02, &[]),
+        tcp_packet(CLIENT, 5000, SERVER, 80, 2, 1, 0x18, b"data"),
+    ] {
+        match dispatcher.begin(packet) {
+            Begin::Outputs(outputs) => {
+                assert!(matches!(outputs[0], DispatchOutput::Consumed))
+            }
+            Begin::Judge { .. } | Begin::Unhandled(_) => panic!("held packet must not re-judge"),
+        }
+    }
+    assert_eq!(dispatcher.stats().held, 2);
+    let outputs = dispatcher.finish(key, flow_verdict(&port, None));
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(port.written().len(), 3, "held packets forwarded in order");
+}
+
+#[test]
+fn reject_verdicts_preserve_method_semantics() {
+    let (dispatcher, _host_rx) = dispatcher();
+    // TCP reject default: SYN goes to the stack (RST there),
+    // cached for retransmits.
+    let mut verdict = FlowVerdict::new(FlowAction::Reject {
+        method: option::RejectMethod::Default,
+        no_drop: false,
+    });
+    let outputs = judge(
+        &dispatcher,
+        tcp_packet(CLIENT, 6000, SERVER, 80, 1, 0, 0x02, &[]),
+        verdict.clone(),
+    );
+    assert!(matches!(outputs[0], DispatchOutput::Stack { .. }));
+    // TCP reject drop: silent.
+    verdict.action = FlowAction::Reject {
+        method: option::RejectMethod::Drop,
+        no_drop: false,
+    };
+    let outputs = judge(
+        &dispatcher,
+        tcp_packet(CLIENT, 6001, SERVER, 80, 1, 0, 0x02, &[]),
+        verdict.clone(),
+    );
+    assert!(matches!(outputs[0], DispatchOutput::Consumed));
+    // UDP reject default: ICMP port-unreachable golden shape.
+    verdict.action = FlowAction::Reject {
+        method: option::RejectMethod::Default,
+        no_drop: false,
+    };
+    let outputs = judge(
+        &dispatcher,
+        udp_packet(CLIENT, 6002, SERVER, 53, b"query"),
+        verdict,
+    );
+    match &outputs[0] {
+        DispatchOutput::Reply(reply) => {
+            assert_eq!(&reply[12..16], &SERVER);
+            assert_eq!(&reply[16..20], &CLIENT);
+            assert_eq!(reply[20], 3, "ICMP destination unreachable");
+            assert_eq!(reply[21], 3, "port unreachable");
+            assert_eq!(checksum(&reply[20..]), 0);
+        }
+        _ => panic!("expected ICMP reply"),
+    }
+}
+
+#[test]
+fn bypass_without_port_accepts_with_port_flows() {
+    let (dispatcher, _host_rx) = dispatcher();
+    // Bypass, no port: plain TUN falls back to accept.
+    let outputs = judge(
+        &dispatcher,
+        tcp_packet(CLIENT, 7000, SERVER, 80, 1, 0, 0x02, &[]),
+        FlowVerdict::new(FlowAction::Bypass),
+    );
+    assert!(matches!(outputs[0], DispatchOutput::Stack { .. }));
+    // Bypass with port: packet forwarding.
+    let port = FakePort::new();
+    let mut verdict = FlowVerdict::new(FlowAction::Bypass);
+    verdict.port = Some(port.clone());
+    let outputs = judge(
+        &dispatcher,
+        tcp_packet(CLIENT, 7001, SERVER, 80, 1, 0, 0x02, &[]),
+        verdict,
+    );
+    assert!(matches!(outputs[0], DispatchOutput::Consumed));
+    assert_eq!(port.written().len(), 1);
+}
+
+#[test]
+fn udp_mapping_reuse_and_filtering() {
+    let (host_tx, mut host_rx) = mpsc::channel(64);
+    let dispatcher = FlowDispatcher::new(
+        DispatcherConfig {
+            udp_mapping: NatBehavior::EndpointIndependent,
+            udp_filtering: NatBehavior::AddressAndPortDependent,
+            ..Default::default()
+        },
+        host_tx,
+    );
+    let port = FakePort::new();
+    // Two destinations from one client socket share a selector.
+    judge(
+        &dispatcher,
+        udp_packet(CLIENT, 8000, SERVER, 53, b"a"),
+        flow_verdict(&port, None),
+    );
+    judge(
+        &dispatcher,
+        udp_packet(CLIENT, 8000, [198, 51, 100, 9], 53, b"b"),
+        flow_verdict(&port, None),
+    );
+    let written = port.written();
+    let selector = |packet: &[u8]| u16::from_be_bytes([packet[20], packet[21]]);
+    assert_eq!(selector(&written[0]), selector(&written[1]));
+    assert_eq!(selector(&written[0]), 8000);
+    // Exact peer reply consumed and rewritten to the client.
+    assert!(port.deliver_return(&udp_packet(SERVER, 53, [192, 0, 2, 1], 8000, b"r")));
+    let reply = host_rx.try_recv().unwrap();
+    assert_eq!(&reply[16..20], &CLIENT);
+    // Address-and-port filtering: unknown peer not consumed.
+    assert!(!port.deliver_return(&udp_packet(
+        [203, 0, 113, 99],
+        53,
+        [192, 0, 2, 1],
+        8000,
+        b"x"
+    )));
+}
+
+#[test]
+fn dnat_destination_rewrite_both_ways() {
+    let (dispatcher, mut host_rx) = dispatcher();
+    let port = FakePort::new();
+    let mut verdict = flow_verdict(&port, None);
+    verdict.destination = Some(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+        8080,
+    ));
+    judge(
+        &dispatcher,
+        tcp_packet(CLIENT, 9000, SERVER, 80, 1, 0, 0x02, &[]),
+        verdict,
+    );
+    let written = port.written();
+    assert_eq!(&written[0][16..20], &[198, 51, 100, 20]);
+    assert_eq!(u16::from_be_bytes([written[0][22], written[0][23]]), 8080);
+    assert!(port.deliver_return(&tcp_packet(
+        [198, 51, 100, 20],
+        8080,
+        [192, 0, 2, 1],
+        9000,
+        1,
+        2,
+        0x12,
+        &[]
+    )));
+    let reply = host_rx.try_recv().unwrap();
+    // Client sees the original destination again.
+    assert_eq!(&reply[12..16], &SERVER);
+    assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 80);
+    assert_eq!(&reply[16..20], &CLIENT);
+}
+
+#[test]
+fn unsupported_family_falls_back_to_accept_and_closes_tracker() {
+    let (dispatcher, _host_rx) = dispatcher();
+    let port = Arc::new(FakePort {
+        v4: None,
+        v6: None,
+        mtu: 0,
+        written: Mutex::new(Vec::new()),
+        returns: Mutex::new(Vec::new()),
+    });
+    let tracker = Arc::new(FakeTracker::default());
+    let outputs = judge(
+        &dispatcher,
+        tcp_packet(CLIENT, 10000, SERVER, 80, 1, 0, 0x02, &[]),
+        flow_verdict(&port, Some(tracker.clone())),
+    );
+    assert!(matches!(outputs[0], DispatchOutput::Stack { .. }));
+    assert_eq!(
+        tracker.closed.lock().unwrap().as_slice(),
+        &[FlowCloseReason::Reset],
+        "fallback must not leak the tracker registration"
+    );
+}
+
+#[test]
+fn tracker_handle_closes_flow() {
+    let (dispatcher, _host_rx) = dispatcher();
+    let port = FakePort::new();
+    let tracker = Arc::new(FakeTracker::default());
+    judge(
+        &dispatcher,
+        tcp_packet(CLIENT, 11000, SERVER, 80, 1, 0, 0x02, &[]),
+        flow_verdict(&port, Some(tracker.clone())),
+    );
+    let handle = tracker.handle.lock().unwrap().clone().unwrap();
+    handle.close_flow();
+    assert_eq!(
+        tracker.closed.lock().unwrap().as_slice(),
+        &[FlowCloseReason::Reset]
+    );
+    // Tombstoned afterwards.
+    match dispatcher.begin(tcp_packet(CLIENT, 11000, SERVER, 80, 9, 0, 0x02, &[])) {
+        Begin::Outputs(outputs) => assert!(matches!(outputs[0], DispatchOutput::Consumed)),
+        Begin::Judge { .. } | Begin::Unhandled(_) => panic!("closed flow tombstones"),
+    }
+}
+
+#[test]
+fn mss_clamp_and_oversized_tcp_segmentation() {
+    let (host_tx, _host_rx) = mpsc::channel(64);
+    let dispatcher = FlowDispatcher::new(
+        DispatcherConfig {
+            mtu: 576,
+            ..Default::default()
+        },
+        host_tx,
+    );
+    let port = FakePort::new();
+    // SYN with MSS 1460 option: clamped to 576-40=536.
+    let mut segment = tcp_segment(12000, 80, 1, 0, 0x02, &[]);
+    segment[12] = 0x60; // data offset 24
+    segment.extend_from_slice(&[2, 4, 0x05, 0xb4]);
+    let mut syn = ipv4_packet(CLIENT, SERVER, PROTO_TCP, &segment);
+    let info = packet_info(&syn).unwrap();
+    fix_checksums(&mut syn, &info, false);
+    judge(&dispatcher, syn, flow_verdict(&port, None));
+    let written = port.written();
+    let mss = u16::from_be_bytes([written[0][42], written[0][43]]);
+    assert_eq!(mss, 536);
+    // Oversized data packet segmented to the MTU.
+    let payload = vec![7u8; 2000];
+    let _ = dispatcher.begin(tcp_packet(CLIENT, 12000, SERVER, 80, 2, 1, 0x18, &payload));
+    let written = port.written();
+    assert!(written.len() > 2);
+    for segment in &written[1..] {
+        assert!(segment.len() <= 576, "segment {} > mtu", segment.len());
+    }
+    let total_payload: usize = written[1..].iter().map(|s| s.len() - 40).sum();
+    assert_eq!(total_payload, 2000);
+}

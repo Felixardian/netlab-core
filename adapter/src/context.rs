@@ -4,6 +4,7 @@
 //! The engine implements this; proto/endpoint only depend on
 //! the trait, which breaks the engine<->proto cycle.
 
+use crate::flow::{FlowJudgeRequest, FlowVerdict};
 use crate::route::{NatBehavior, ReplySink, RouteDecision, RoutePlan};
 use common::{BoxStream, CoreError, LogLevel, Target, UdpAddr};
 use option::Options;
@@ -69,6 +70,66 @@ pub trait DialContext: Send + Sync {
     ) -> Result<RoutePlan, CoreError> {
         let _ = (from_index, allow_sniff);
         Ok(RoutePlan::terminal(self.route(target)?))
+    }
+    /// Judge one TUN flow before it reaches the stack
+    /// (protocol/tun/inbound.go JudgeFlow -> route PreMatch):
+    /// reject/drop/hijack-dns verdicts, packet-forward verdicts
+    /// for flow outbounds (bridge/endpoint/direct-ICMP), bypass,
+    /// or accept into the L4 stack. Default: accept everything
+    /// (hosts without a router pre-match).
+    fn judge_flow<'a>(
+        &'a self,
+        request: &'a FlowJudgeRequest,
+    ) -> BoxFuture<'a, Result<FlowVerdict, CoreError>> {
+        let _ = request;
+        Box::pin(async { Ok(FlowVerdict::accept()) })
+    }
+    /// Dial an accepted flow whose leaf pre-match already
+    /// resolved (handoff: no second rule walk / group pick).
+    /// `leaf: None` routes normally.
+    fn dial_accepted<'a>(
+        &'a self,
+        target: &'a Target,
+        leaf: Option<&'a str>,
+        matched_rule: Option<usize>,
+        groups: &'a [String],
+    ) -> BoxFuture<'a, Result<BoxStream, CoreError>> {
+        let _ = (leaf, matched_rule, groups);
+        self.dial(target)
+    }
+    /// Forward one accepted UDP packet whose leaf pre-match
+    /// already resolved. Default ignores the handoff.
+    #[allow(clippy::too_many_arguments)]
+    fn udp_forward_accepted<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: (IpAddr, u16),
+        dst: &'a UdpAddr,
+        payload: &'a [u8],
+        route_timeout: Option<Duration>,
+        tun_timeout: Duration,
+        mapping: NatBehavior,
+        filtering: NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+        leaf: Option<&'a str>,
+        matched_rule: Option<usize>,
+        groups: &'a [String],
+        target: Option<&'a Target>,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        let _ = (leaf, matched_rule, groups, target);
+        let _ = route_timeout;
+        self.udp_forward(
+            inbound,
+            src,
+            dst,
+            payload,
+            tun_timeout,
+            mapping,
+            filtering,
+            nat_max,
+            reply,
+        )
     }
     fn resolve_group_network(
         &self,

@@ -1682,3 +1682,45 @@ async fn tun_fragmented_udp_reassembled_and_syn_burst() {
     assert_eq!(echoed, b"after burst");
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn tun_pre_match_bypass_without_outbound_accepts_and_continues() {
+    // Official pre-match: bypass without outbound returns a
+    // bypass verdict at that rule; the plain TUN dispatcher
+    // falls back to accept and L4 matching skips the bypass
+    // rule, so the final direct outbound still carries the
+    // flow (true kernel bypass needs auto_redirect nfqueue).
+    let tcp_echo = echo_server().await;
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in",
+        "address": ["172.19.0.1/24"], "mtu": 1500, "stack": "go"
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {
+        "rules": [{"ip_cidr": ["127.0.0.0/8"], "action": "bypass"}],
+        "final": "direct"
+      }
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    let client: IpAddr = Ipv4Addr::new(172, 19, 0, 3).into();
+    let server: IpAddr = Ipv4Addr::LOCALHOST.into();
+    run_tcp_echo_flow(
+        &mut host,
+        client,
+        23456,
+        server,
+        tcp_echo.port(),
+        b"bypass accept",
+    )
+    .await;
+    let stats = handle.stats();
+    assert!(
+        stats.dispatcher_bypass_accepted >= 1,
+        "bypass verdict accepted by dispatcher: {stats:?}"
+    );
+    assert!(stats.dispatcher_judged >= 1, "{stats:?}");
+    handle.shutdown().await;
+}
