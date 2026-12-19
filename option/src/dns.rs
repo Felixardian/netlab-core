@@ -9,6 +9,9 @@ pub struct DnsOptions {
     pub strategy: Option<String>,
     pub timeout: Option<String>,
     pub disable_cache: bool,
+    /// Deprecated upstream (dns/router.go only reports it):
+    /// the cache key always contains the transport tag, so
+    /// this is parsed and ignored.
     pub independent_cache: bool,
     pub cache_capacity: Option<u32>,
     /// option/dns.go RawDNSOptions.reverse_mapping.
@@ -418,6 +421,14 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
         if parse_signed_duration(t).is_none() {
             return Err(invalid(format!("dns: invalid timeout: {t}")));
         }
+    }
+    // dns/router.go NewRouter: optimistic conflicts with
+    // disable_cache / disable_expire are startup errors.
+    if optimistic && get_bool(obj, "disable_cache") {
+        return Err(invalid("`optimistic` is conflict with `disable_cache`"));
+    }
+    if optimistic && get_bool(obj, "disable_expire") {
+        return Err(invalid("`optimistic` is conflict with `disable_expire`"));
     }
     let mut dns = DnsOptions {
         // RawDNSOptions.Final "" is unset: the first server is
@@ -1230,6 +1241,32 @@ mod tests {
                 "rules":[{"domain":["example.com"],"server":"a","timeout":"bogus"}]}}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn optimistic_conflicts_rejected() {
+        // Stage-1 D19 (dns/router.go NewRouter): optimistic
+        // conflicts with disable_cache / disable_expire.
+        let err = parse(r#"{"dns":{"optimistic":true,"disable_cache":true}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`optimistic` is conflict with `disable_cache`"),
+            "{err}"
+        );
+        let err = parse(
+            r#"{"dns":{"optimistic":{"enabled":true,"timeout":"1h"},"disable_expire":true}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("`optimistic` is conflict with `disable_expire`"),
+            "{err}"
+        );
+        // Disabled optimistic does not conflict; timeout 0 is
+        // the 3-day default applied in the engine.
+        dns_of(r#"{"dns":{"optimistic":false,"disable_cache":true}}"#);
+        dns_of(r#"{"dns":{"optimistic":{"enabled":true,"timeout":"0s"}}}"#);
     }
 
     #[test]

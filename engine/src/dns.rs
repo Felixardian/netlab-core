@@ -13,7 +13,14 @@
 //!
 //! Also: quic (DoQ, ALPN doq) and h3 (DoH3) transports
 //! (`dns/transport/quic/`), evaluate/respond/route-options
-//! actions, reverse_mapping, optimistic/disable_expire cache,
+//! actions, reverse_mapping (LRU 1024 + per-record TTL,
+//! fakeip excluded, recorded on cache hits too),
+//! optimistic/disable_expire cache (`dns/client.go`: key =
+//! question + transport tag + client subnet + environment,
+//! `independent_cache` deprecated no-op, LRU capacity floor
+//! 1024, NXDOMAIN/SOA negative caching, TTL normalization
+//! across all sections, remaining-TTL rewrite on hits with
+//! stale = 1, A/AAAA round-robin on hits only),
 //! client_subnet EDNS ECS, EDNS OPT echo + TC-bit TCP retry,
 //! dhcp (`dns/transport/dhcp/`: DISCOVER/OFFER discovery of DNS
 //! servers + search domains, 1h cache, sequential attempts) and
@@ -56,7 +63,8 @@
 use crate::Engine;
 use common::{msg, CoreError, Target};
 use option::{DnsAction, DnsRule, DnsServerKind, RemoteDns};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -413,10 +421,469 @@ fn decode_name(buf: &[u8], mut pos: usize) -> Result<(String, usize), CoreError>
     Ok((labels.join("."), next.unwrap()))
 }
 
-type CacheKey = (String, String, u16);
-/// Singleflight/negative key: (server tag, name, qtype, ECS).
-type FlightKey = (String, String, u16, Option<String>);
+/// Cache key (`dns/client.go` dnsCacheKey): the question
+/// (name/qtype/qclass) plus transport tag, effective client
+/// subnet and transport environment. The tag is always
+/// present: `independent_cache` is deprecated and a no-op
+/// upstream (dns/router.go only reports it), so answers never
+/// leak across servers by default.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CacheKey {
+    transport: String,
+    name: String,
+    qtype: u16,
+    qclass: u16,
+    client_subnet: Option<String>,
+    environment: u64,
+}
+
+impl CacheKey {
+    /// Persistent form for the cache_file store_dns bucket
+    /// (dns/client.go dnsCacheKey.persistentName carries the
+    /// tag/subnet/environment; name/qtype are bucket keys
+    /// there, folded into this string here).
+    fn persistent_key(&self) -> String {
+        format!(
+            "v2\n{}\n{}\n{}\n{}\n{}\n{}",
+            self.transport,
+            self.name,
+            self.qtype,
+            self.qclass,
+            self.client_subnet.as_deref().unwrap_or_default(),
+            self.environment
+        )
+    }
+}
+
+/// Inverse of `CacheKey::persistent_key`. Legacy
+/// `server\nname\nqtype` entries restore as qclass IN with no
+/// subnet/environment, except the empty-server form written
+/// when `independent_cache` was off: those answers are not
+/// attributable to a transport and are dropped instead of
+/// being served cross-server.
+pub(crate) fn parse_persistent_cache_key(key: &str) -> Option<CacheKey> {
+    let parts: Vec<&str> = key.split('\n').collect();
+    match parts.as_slice() {
+        ["v2", transport, name, qtype, qclass, subnet, environment] => Some(CacheKey {
+            transport: (*transport).to_string(),
+            name: (*name).to_string(),
+            qtype: qtype.parse().ok()?,
+            qclass: qclass.parse().ok()?,
+            client_subnet: (!subnet.is_empty()).then(|| (*subnet).to_string()),
+            environment: environment.parse().ok()?,
+        }),
+        [transport, name, qtype] if !transport.is_empty() => Some(CacheKey {
+            transport: (*transport).to_string(),
+            name: (*name).to_string(),
+            qtype: qtype.parse().ok()?,
+            qclass: 1,
+            client_subnet: None,
+            environment: 0,
+        }),
+        _ => None,
+    }
+}
+
+/// dns/client.go NewClient: cache capacity floor is 1024,
+/// whatever `cache_capacity` says (0/unset included).
+pub(crate) fn cache_capacity(configured: Option<u32>) -> usize {
+    configured.unwrap_or(0).max(1024) as usize
+}
+
+/// Singleflight/negative key: the cache key itself
+/// (dns/client.go dnsExchangeKey embeds dnsCacheKey; the
+/// timeout component only splits waiters, ours share the
+/// leader result bounded by their own deadline).
+type FlightKey = CacheKey;
 type FlightResult = Result<Message, String>;
+
+/// Bounded LRU map (official: sing/contrab/freelru). Access
+/// order is a sequence-numbered queue with stale entries
+/// skipped on eviction and periodic compaction, so hits stay
+/// O(1) amortized instead of scanning the queue.
+struct LruCache<K, V> {
+    map: HashMap<K, (V, u64)>,
+    order: VecDeque<(K, u64)>,
+    seq: u64,
+    capacity: usize,
+}
+
+impl<K: Clone + Eq + Hash, V> LruCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            seq: 0,
+            capacity: capacity.max(1),
+        }
+    }
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+    fn peek(&self, key: &K) -> Option<&V> {
+        self.map.get(key).map(|(value, _)| value)
+    }
+    fn remove(&mut self, key: &K) -> Option<V> {
+        self.map.remove(key).map(|(value, _)| value)
+    }
+    fn touch(&mut self, key: &K) {
+        self.seq += 1;
+        let seq = self.seq;
+        if let Some(entry) = self.map.get_mut(key) {
+            entry.1 = seq;
+            self.order.push_back((key.clone(), seq));
+        }
+        self.compact();
+    }
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        if !self.map.contains_key(key) {
+            return None;
+        }
+        self.touch(key);
+        self.map.get_mut(key).map(|(value, _)| value)
+    }
+    fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        self.evict_excess();
+    }
+    fn insert(&mut self, key: K, value: V) {
+        self.seq += 1;
+        let seq = self.seq;
+        self.map.insert(key.clone(), (value, seq));
+        self.order.push_back((key, seq));
+        self.evict_excess();
+        self.compact();
+    }
+    fn evict_excess(&mut self) {
+        while self.map.len() > self.capacity {
+            match self.order.pop_front() {
+                Some((key, seq)) => {
+                    if self
+                        .map
+                        .get(&key)
+                        .is_some_and(|(_, current)| *current == seq)
+                    {
+                        self.map.remove(&key);
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+    fn compact(&mut self) {
+        if self.order.len() > self.map.len() * 4 + 1024 {
+            let mut entries: Vec<(K, u64)> = self
+                .map
+                .iter()
+                .map(|(key, (_, seq))| (key.clone(), *seq))
+                .collect();
+            entries.sort_by_key(|(_, seq)| *seq);
+            self.order = entries.into();
+        }
+    }
+}
+
+/// One cached response (dns/client.go dnsMsg): the message as
+/// stored (TTL-normalized at store time) plus the A/AAAA
+/// round-robin counters, which live outside the message so
+/// rotation never rewrites the stored answers.
+struct CachedEntry {
+    expiry: Instant,
+    message: Message,
+    ipv4_index: u32,
+    ipv6_index: u32,
+}
+
+struct ReverseEntry {
+    domain: String,
+    expiry: Instant,
+}
+
+/// dns/client.go computeTimeToLive: empty answers take the
+/// SOA negative TTL min(soa TTL, SOA minimum); otherwise the
+/// smallest positive TTL across answer/authority/additional
+/// (OPT excluded — it is not a record here), 0 when there is
+/// nothing positive to cache by.
+fn compute_time_to_live(response: &Message) -> u32 {
+    if response.answers.is_empty() {
+        for record in &response.authority {
+            if record.rtype == 6 {
+                // SOA minimum is the last u32 of the rdata,
+                // regardless of name compression inside it.
+                if record.rdata.len() >= 4 {
+                    let tail = &record.rdata[record.rdata.len() - 4..];
+                    let minimum = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
+                    return record.ttl.min(minimum);
+                }
+                return record.ttl;
+            }
+        }
+    }
+    let mut time_to_live = 0u32;
+    for record in response
+        .answers
+        .iter()
+        .chain(&response.authority)
+        .chain(&response.additional)
+    {
+        if time_to_live == 0 || (record.ttl > 0 && record.ttl < time_to_live) {
+            time_to_live = record.ttl;
+        }
+    }
+    time_to_live
+}
+
+/// dns/client.go normalizeTTL: every record in all three
+/// sections gets the same TTL.
+fn normalize_ttl(response: &mut Message, time_to_live: u32) {
+    for record in response
+        .answers
+        .iter_mut()
+        .chain(&mut response.authority)
+        .chain(&mut response.additional)
+    {
+        record.ttl = time_to_live;
+    }
+}
+
+/// dns/client.go applyResponseOptions TTL order (plus the
+/// NewClient min>max clamp: max is raised to min): computed
+/// TTL floored at min_cache_ttl, capped at max_cache_ttl,
+/// then rewrite_ttl overrides both. An empty answer computed
+/// as 0 is rescued by min_cache_ttl.
+fn effective_cache_ttl(
+    response: &Message,
+    min_cache_ttl: u32,
+    max_cache_ttl: u32,
+    rewrite_ttl: Option<u32>,
+) -> u32 {
+    let mut time_to_live = compute_time_to_live(response).max(min_cache_ttl);
+    let max_cache_ttl = if max_cache_ttl > 0 && min_cache_ttl > max_cache_ttl {
+        min_cache_ttl
+    } else {
+        max_cache_ttl
+    };
+    if max_cache_ttl > 0 {
+        time_to_live = time_to_live.min(max_cache_ttl);
+    }
+    if let Some(rewrite_ttl) = rewrite_ttl {
+        time_to_live = rewrite_ttl;
+    }
+    time_to_live
+}
+
+/// dns/client.go nextRotation/reverseRotateSlice.
+fn next_rotation(index: &mut u32, length: usize) -> usize {
+    let next = ((*index as usize) % length + 1) % length;
+    *index = next as u32;
+    next
+}
+
+fn reverse_rotate<T: Clone>(slice: &[T], steps: usize) -> Vec<T> {
+    if slice.len() <= 1 {
+        return slice.to_vec();
+    }
+    let steps = steps % slice.len();
+    slice[slice.len() - steps..]
+        .iter()
+        .chain(&slice[..slice.len() - steps])
+        .cloned()
+        .collect()
+}
+
+/// dns/client.go dnsMsg.applyRoundRobin: A and AAAA rotate
+/// independently (own counters), each family is moved to the
+/// end of the answer section in rotated order. Applied to a
+/// clone on cache hits only; the stored message is untouched.
+fn apply_round_robin(message: &mut Message, ipv4_index: &mut u32, ipv6_index: &mut u32) {
+    for (rtype, index) in [(TYPE_A, ipv4_index), (TYPE_AAAA, ipv6_index)] {
+        let family: Vec<Record> = message
+            .answers
+            .iter()
+            .filter(|record| record.rtype == rtype)
+            .cloned()
+            .collect();
+        if family.len() > 1 {
+            let steps = next_rotation(index, family.len());
+            let rotated = reverse_rotate(&family, steps);
+            message.answers.retain(|record| record.rtype != rtype);
+            message.answers.extend(rotated);
+        }
+    }
+}
+
+/// Mask host bits off a client subnet and render the
+/// canonical `addr/prefix` key form (netip.Prefix). A bare IP
+/// is a host prefix (/32, /128). Out-of-range prefixes are
+/// invalid, matching netip.Prefix validity.
+fn normalize_client_subnet(subnet: &str) -> Option<String> {
+    let (addr, prefix) = match subnet.split_once('/') {
+        Some((addr, prefix)) => (addr, prefix.parse::<u8>().ok()?),
+        None => (subnet, if subnet.contains(':') { 128 } else { 32 }),
+    };
+    let ip: IpAddr = addr.parse().ok()?;
+    let masked = match ip {
+        IpAddr::V4(v4) => {
+            if prefix > 32 {
+                return None;
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask))
+        }
+        IpAddr::V6(v6) => {
+            if prefix > 128 {
+                return None;
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    };
+    Some(format!("{masked}/{prefix}"))
+}
+
+/// dns/extension_edns0_subnet.go clientSubnetFromMessage: the
+/// ECS option already on the query, when no configured subnet
+/// overrides it.
+fn client_subnet_from_message(query: &Message) -> Option<String> {
+    let edns = query.edns.as_ref()?;
+    let (_, value) = edns.options.iter().find(|(code, _)| *code == 8)?;
+    if value.len() < 4 {
+        return None;
+    }
+    let family = u16::from_be_bytes([value[0], value[1]]);
+    let prefix = value[2];
+    let addr_bytes = &value[4..];
+    let ip = match family {
+        1 if prefix <= 32 && addr_bytes.len() <= 4 => {
+            let mut octets = [0u8; 4];
+            octets[..addr_bytes.len()].copy_from_slice(addr_bytes);
+            IpAddr::V4(Ipv4Addr::from(octets))
+        }
+        2 if prefix <= 128 && addr_bytes.len() <= 16 => {
+            let mut octets = [0u8; 16];
+            octets[..addr_bytes.len()].copy_from_slice(addr_bytes);
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+        _ => return None,
+    };
+    normalize_client_subnet(&format!("{ip}/{prefix}"))
+}
+
+/// dns/client.go environmentHash: FNV-1a over each entry plus
+/// a NUL, then the network-environment hash. No entries means
+/// just the network environment; this port has no network
+/// manager feeding gateway/SSID/MAC, so that term is 0 and an
+/// empty entry list hashes to 0.
+fn environment_hash(entries: &[String]) -> u64 {
+    if entries.is_empty() {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut write = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for entry in entries {
+        write(entry.as_bytes());
+        write(&[0]);
+    }
+    write(&0u64.to_be_bytes());
+    hash
+}
+
+/// dns/client.go finishCacheKey: a response is only stored
+/// when the transport environment did not change under the
+/// exchange; an initially-unknown (0) environment adopts the
+/// one observed at store time (e.g. DHCP discovery finishing
+/// during the first exchange).
+fn finish_cache_key(key: &CacheKey, environment: u64) -> Option<CacheKey> {
+    if environment == key.environment || key.environment == 0 {
+        let mut key = key.clone();
+        key.environment = environment;
+        Some(key)
+    } else {
+        None
+    }
+}
+
+/// dns/client.go beginExchange isSimpleRequest: only a
+/// single question with no authority records and at most an
+/// ECS-only OPT is cacheable/deduped; anything richer (DO
+/// bit, other EDNS options, extra records) bypasses the
+/// cache entirely.
+fn is_simple_request(query: &Message) -> bool {
+    query.questions.len() == 1
+        && query.authority.is_empty()
+        && query.additional.is_empty()
+        && query.edns.as_ref().is_none_or(|edns| {
+            edns.udp_size > 0
+                && edns.extended_rcode == 0
+                && edns.version == 0
+                && edns.flags == 0
+                && edns.options.iter().all(|(code, _)| *code == 8)
+        })
+}
+
+/// adapter.AppendDNSRecordAddresses: A/AAAA addresses plus
+/// HTTPS ipv4hint/ipv6hint addresses.
+fn record_addresses(record: &Record) -> Vec<IpAddr> {
+    if let Some(ip) = record.ip() {
+        return vec![ip];
+    }
+    let mut addresses = Vec::new();
+    if record.rtype != 65 || record.rdata.len() < 3 {
+        return addresses;
+    }
+    let priority = u16::from_be_bytes([record.rdata[0], record.rdata[1]]);
+    if priority == 0 {
+        return addresses;
+    }
+    let Ok((_, mut pos)) = decode_name(&record.rdata, 2) else {
+        return addresses;
+    };
+    while pos + 4 <= record.rdata.len() {
+        let key = u16::from_be_bytes([record.rdata[pos], record.rdata[pos + 1]]);
+        let len = u16::from_be_bytes([record.rdata[pos + 2], record.rdata[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > record.rdata.len() {
+            break;
+        }
+        let value = &record.rdata[pos..pos + len];
+        match key {
+            4 => {
+                for chunk in value.chunks_exact(4) {
+                    addresses.push(IpAddr::V4(Ipv4Addr::new(
+                        chunk[0], chunk[1], chunk[2], chunk[3],
+                    )));
+                }
+            }
+            6 => {
+                for chunk in value.chunks_exact(16) {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(chunk);
+                    addresses.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                }
+            }
+            _ => {}
+        }
+        pos += len;
+    }
+    addresses
+}
 
 /// Removes a singleflight leader's inflight entry when the
 /// leader future is dropped (probe/dial timeout cancelling the
@@ -444,15 +911,36 @@ impl Drop for FlightGuard {
     }
 }
 
+/// Removes an optimistic background-refresh dedup entry when
+/// the refresh thread ends (dns/client.go backgroundRefresh
+/// LoadOrStore/Delete), including on panic.
+struct RefreshGuard {
+    engine: std::sync::Arc<crate::Engine>,
+    key: CacheKey,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.engine
+            .dns_state
+            .refreshing
+            .lock()
+            .unwrap()
+            .remove(&self.key);
+    }
+}
+
 /// Short negative-cache window for remote exchange failures /
 /// SERVFAIL (see module deviations).
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
 /// FakeIP mapping table cap; oldest mappings evict past this.
 const FAKEIP_MAX_MAPPINGS: usize = 65_536;
 
-#[derive(Default)]
 pub struct DnsState {
-    cache: Mutex<HashMap<CacheKey, (Instant, Message)>>,
+    cache: Mutex<LruCache<CacheKey, CachedEntry>>,
+    /// Optimistic background refreshes in flight, deduped by
+    /// cache key (dns/client.go backgroundRefresh).
+    refreshing: Mutex<HashSet<CacheKey>>,
     /// In-flight remote exchanges: concurrent identical queries
     /// share one upstream exchange (singleflight).
     inflight: Mutex<HashMap<FlightKey, tokio::sync::broadcast::Sender<FlightResult>>>,
@@ -460,7 +948,9 @@ pub struct DnsState {
     negative: Mutex<HashMap<FlightKey, (Instant, FlightResult)>>,
     fakeip: Mutex<FakeIpState>,
     hosts: Mutex<Option<HashMap<String, Vec<IpAddr>>>>,
-    reverse: Mutex<HashMap<IpAddr, String>>,
+    /// reverse_mapping table: LRU 1024 with per-record TTL
+    /// expiry (dns/router.go dnsReverseMapping).
+    reverse: Mutex<LruCache<IpAddr, ReverseEntry>>,
     /// DHCP-discovered servers per interface ("" = auto),
     /// dns/transport/dhcp transportState.
     dhcp: Mutex<HashMap<String, DhcpState>>,
@@ -672,12 +1162,13 @@ impl FakeIpState {
 impl DnsState {
     pub fn new() -> Self {
         Self {
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(LruCache::new(1024)),
+            refreshing: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
             negative: Mutex::new(HashMap::new()),
             fakeip: Mutex::new(FakeIpState::default()),
             hosts: Mutex::new(None),
-            reverse: Mutex::new(HashMap::new()),
+            reverse: Mutex::new(LruCache::new(1024)),
             dhcp: Mutex::new(HashMap::new()),
             ech: Mutex::new(HashMap::new()),
             doh_pool: Mutex::new(HashMap::new()),
@@ -685,13 +1176,136 @@ impl DnsState {
         }
     }
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
-        self.reverse.lock().unwrap().get(&ip).cloned()
+        self.reverse_lookup_at(ip, Instant::now())
     }
-    pub fn record_reverse(&self, domain: &str, ips: &[IpAddr]) {
-        let mut map = self.reverse.lock().unwrap();
-        for ip in ips {
-            map.insert(*ip, domain.to_string());
+
+    fn reverse_lookup_at(&self, ip: IpAddr, now: Instant) -> Option<String> {
+        let mut reverse = self.reverse.lock().unwrap();
+        let expired = reverse.peek(&ip).is_some_and(|entry| entry.expiry <= now);
+        if expired {
+            reverse.remove(&ip);
+            return None;
         }
+        reverse.get_mut(&ip).map(|entry| entry.domain.clone())
+    }
+
+    /// dns/router.go recordReverseMapping store step: an
+    /// existing mapping for the same domain with at least as
+    /// much lifetime left is kept (not shortened); anything
+    /// else replaces it with the record's lifetime.
+    fn record_reverse_at(&self, ip: IpAddr, domain: &str, lifetime: Duration, now: Instant) {
+        let mut reverse = self.reverse.lock().unwrap();
+        let keep = reverse.peek(&ip).is_some_and(|entry| {
+            entry.domain == domain && entry.expiry.saturating_duration_since(now) >= lifetime
+        });
+        if keep {
+            reverse.touch(&ip);
+            return;
+        }
+        reverse.insert(
+            ip,
+            ReverseEntry {
+                domain: domain.to_string(),
+                expiry: now + lifetime,
+            },
+        );
+    }
+
+    /// dns/client.go loadResponseWithOptions (memory cache):
+    /// fresh hits rewrite every TTL to the remaining lifetime,
+    /// stale hits inside the optimistic window rewrite to 1
+    /// and report `stale` so the caller refreshes in the
+    /// background; expired entries past the window are
+    /// removed. `serve_stale` is the per-query
+    /// disable_optimistic_cache gate: a stale entry inside the
+    /// window is kept for later queries but not served.
+    /// disable_expire serves the stored TTLs untouched.
+    /// Round-robin rotation applies to the returned clone.
+    #[allow(clippy::too_many_arguments)]
+    fn cache_load(
+        &self,
+        key: &CacheKey,
+        now: Instant,
+        disable_expire: bool,
+        optimistic_window: Option<Duration>,
+        serve_stale: bool,
+        round_robin: bool,
+    ) -> Option<(Message, bool)> {
+        let mut cache = self.cache.lock().unwrap();
+        let entry = cache.get_mut(key)?;
+        if disable_expire {
+            let mut response = entry.message.clone();
+            if round_robin {
+                apply_round_robin(&mut response, &mut entry.ipv4_index, &mut entry.ipv6_index);
+            }
+            return Some((response, false));
+        }
+        if now < entry.expiry {
+            let remaining = entry.expiry.saturating_duration_since(now).as_secs();
+            let mut response = entry.message.clone();
+            if round_robin {
+                apply_round_robin(&mut response, &mut entry.ipv4_index, &mut entry.ipv6_index);
+            }
+            normalize_ttl(&mut response, remaining.min(u64::from(u32::MAX)) as u32);
+            return Some((response, false));
+        }
+        if let Some(window) = optimistic_window {
+            if now < entry.expiry + window {
+                if !serve_stale {
+                    return None;
+                }
+                let mut response = entry.message.clone();
+                if round_robin {
+                    apply_round_robin(&mut response, &mut entry.ipv4_index, &mut entry.ipv6_index);
+                }
+                normalize_ttl(&mut response, 1);
+                return Some((response, true));
+            }
+        }
+        cache.remove(key);
+        None
+    }
+
+    /// dns/client.go storeCache: TTL 0 stores nothing (even
+    /// under disable_expire); the LRU bound is the configured
+    /// capacity with its 1024 floor.
+    fn cache_store(
+        &self,
+        key: &CacheKey,
+        message: Message,
+        time_to_live: u32,
+        capacity: usize,
+        now: Instant,
+    ) {
+        if time_to_live == 0 {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap();
+        cache.set_capacity(capacity);
+        cache.insert(
+            key.clone(),
+            CachedEntry {
+                expiry: now + Duration::from_secs(u64::from(time_to_live)),
+                message,
+                ipv4_index: 0,
+                ipv6_index: 0,
+            },
+        );
+    }
+
+    /// Peek (no LRU touch, no rotation consumed) whether a
+    /// cached answer contains an address matching `predicate`
+    /// — the skip_fakeip guard against group/restored entries
+    /// holding fake addresses.
+    fn cache_answers_any(&self, key: &CacheKey, predicate: impl Fn(IpAddr) -> bool) -> bool {
+        self.cache.lock().unwrap().peek(key).is_some_and(|entry| {
+            entry
+                .message
+                .answers
+                .iter()
+                .filter_map(|record| record.ip())
+                .any(&predicate)
+        })
     }
     pub fn fakeip_reverse(&self, ip: IpAddr) -> Option<String> {
         self.fakeip.lock().unwrap().by_ip.get(&ip).cloned()
@@ -701,6 +1315,9 @@ impl DnsState {
     /// (experimental/clashmode/manager.go).
     pub fn clear_cache(&self) {
         self.cache.lock().unwrap().clear();
+        // dns/router.go ClearCache also purges the reverse
+        // mapping table.
+        self.reverse.lock().unwrap().clear();
         self.negative.lock().unwrap().clear();
         // Also drop singleflight entries: a leader cancelled
         // before the guard existed (or racing clear) must not
@@ -770,11 +1387,24 @@ impl DnsState {
 
     /// Restore one persisted DNS cache entry (cache_file
     /// store_dns, experimental/cachefile/dns_cache.go).
-    pub fn restore_dns_cache(&self, key: CacheKey, ttl: Duration, message: Message) {
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(key, (Instant::now() + ttl, message));
+    pub fn restore_dns_cache(
+        &self,
+        key: CacheKey,
+        ttl: Duration,
+        message: Message,
+        capacity: usize,
+    ) {
+        let mut cache = self.cache.lock().unwrap();
+        cache.set_capacity(capacity);
+        cache.insert(
+            key,
+            CachedEntry {
+                expiry: Instant::now() + ttl,
+                message,
+                ipv4_index: 0,
+                ipv6_index: 0,
+            },
+        );
     }
 }
 
@@ -888,6 +1518,243 @@ impl Engine {
         match ctx.deadline {
             Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
             None => ctx.timeout.unwrap_or_else(|| self.dns_timeout()),
+        }
+    }
+
+    /// dns/router.go optimistic timeout: 0/unset becomes 3
+    /// days; negative disables the stale window (client.go
+    /// only serves stale while the timeout is > 0). None when
+    /// optimistic is off entirely.
+    fn optimistic_window(&self) -> Option<Duration> {
+        if !self.options.dns.optimistic {
+            return None;
+        }
+        Some(
+            match self
+                .options
+                .dns
+                .optimistic_timeout
+                .as_deref()
+                .and_then(parse_signed_timeout)
+            {
+                Some((true, _)) => Duration::ZERO,
+                Some((false, magnitude)) if !magnitude.is_zero() => magnitude,
+                _ => Duration::from_secs(3 * 24 * 3600),
+            },
+        )
+    }
+
+    /// Effective client subnet for the cache key
+    /// (dns/client.go newCacheKey): remove_client_subnet
+    /// clears it, the action subnet wins over the global one,
+    /// and the ECS already on the query is the fallback.
+    fn effective_client_subnet(&self, query: &Message, ctx: &QueryCtx<'_>) -> Option<String> {
+        if ctx.remove_client_subnet {
+            return None;
+        }
+        match ctx
+            .client_subnet
+            .as_deref()
+            .or(self.options.dns.client_subnet.as_deref())
+        {
+            Some(subnet) => normalize_client_subnet(subnet),
+            None => client_subnet_from_message(query),
+        }
+    }
+
+    /// Transport environment entries for the cache key
+    /// (adapter.DNSTransportWithEnvironment implementations):
+    /// local reports the default interface, dhcp the
+    /// discovered servers + search domains, mdns its
+    /// interfaces. Other transports have no environment.
+    /// Residual: official local/mdns report the resolv.conf
+    /// signature and every environment also mixes in the
+    /// network-manager gateway/SSID/MAC hash; neither source
+    /// exists in this port, so those terms are absent.
+    fn transport_environment(&self, kind: &DnsServerKind) -> u64 {
+        let entries: Vec<String> = match kind {
+            DnsServerKind::Local { .. } => {
+                let interface = common::default_interface();
+                if interface.name.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![interface.name, interface.index.to_string()]
+                }
+            }
+            DnsServerKind::Dhcp { interface, .. } => {
+                let key = interface.as_deref().unwrap_or_default();
+                match self.dns_state.dhcp.lock().unwrap().get(key) {
+                    Some(state) if state.error.is_none() => state
+                        .servers
+                        .iter()
+                        .map(|server| server.to_string())
+                        .chain(state.search.iter().cloned())
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            }
+            DnsServerKind::Mdns { interface, .. } => {
+                if interface.is_empty() {
+                    let name = common::default_interface().name;
+                    if name.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![name]
+                    }
+                } else {
+                    interface.clone()
+                }
+            }
+            _ => Vec::new(),
+        };
+        environment_hash(&entries)
+    }
+
+    fn cache_key(
+        &self,
+        tag: &str,
+        kind: &DnsServerKind,
+        query: &Message,
+        ctx: &QueryCtx<'_>,
+    ) -> CacheKey {
+        let question = &query.questions[0];
+        CacheKey {
+            transport: tag.to_string(),
+            name: question.name.to_ascii_lowercase(),
+            qtype: question.qtype,
+            qclass: question.qclass,
+            client_subnet: self.effective_client_subnet(query, ctx),
+            environment: self.transport_environment(kind),
+        }
+    }
+
+    /// dns/router.go recordReverseMapping: successful
+    /// responses only, never from the fakeip transport (and
+    /// never a fake-range address, which a group wrapping a
+    /// fakeip member would otherwise leak in), A/AAAA plus
+    /// HTTPS ipv4/ipv6 hints, lifetime = max(record TTL, 1).
+    /// Called for every exchange_via result, cache hits
+    /// included, mirroring the router-level recording.
+    fn record_reverse_mapping(
+        &self,
+        query: &Message,
+        response: &Message,
+        transport_is_fakeip: bool,
+    ) {
+        if !self.options.dns.reverse_mapping
+            || transport_is_fakeip
+            || response.rcode() != 0
+            || query.questions.is_empty()
+        {
+            return;
+        }
+        let question = &query.questions[0];
+        let mut domain = question.name.trim_end_matches('.').to_string();
+        if question.qtype == TYPE_HTTPS {
+            // _443._https.example.com records as example.com.
+            let lower = domain.to_ascii_lowercase();
+            if let Some(at) = lower.find("._https.") {
+                if domain[..at].starts_with('_') {
+                    domain = domain[at + "._https.".len()..].to_string();
+                }
+            }
+        }
+        let now = Instant::now();
+        for record in &response.answers {
+            let lifetime = Duration::from_secs(u64::from(record.ttl.max(1)));
+            for ip in record_addresses(record) {
+                if self.is_fakeip_ip(ip) {
+                    continue;
+                }
+                self.dns_state.record_reverse_at(ip, &domain, lifetime, now);
+            }
+        }
+    }
+
+    /// dns/client.go backgroundRefreshDNS: deduped by cache
+    /// key, exchanges directly with the transport (no cache
+    /// lookup, no singleflight) and writes the fresh response
+    /// back through the normal store path, so the stale entry
+    /// actually refreshes. Runs on its own thread with its
+    /// own runtime: the exchange future is not Send (h3
+    /// client), so it cannot tokio::spawn. The inbound tag is
+    /// owned by the thread — no leaked strings.
+    fn spawn_optimistic_refresh(
+        self: &Arc<Self>,
+        key: CacheKey,
+        tag: String,
+        query: Message,
+        ctx: &QueryCtx<'_>,
+    ) {
+        {
+            let mut refreshing = self.dns_state.refreshing.lock().unwrap();
+            if !refreshing.insert(key.clone()) {
+                return;
+            }
+        }
+        let engine = self.clone();
+        let inbound = ctx.inbound.to_string();
+        let client_subnet = ctx.client_subnet.clone();
+        let remove_client_subnet = ctx.remove_client_subnet;
+        let rewrite_ttl = ctx.rewrite_ttl;
+        let timeout = ctx.timeout.unwrap_or_else(|| self.dns_timeout());
+        let refresh_key = key.clone();
+        let spawned = std::thread::Builder::new()
+            .name("dns-optimistic-refresh".into())
+            .spawn(move || {
+                let _guard = RefreshGuard {
+                    engine: engine.clone(),
+                    key: refresh_key.clone(),
+                };
+                let Some(server) = engine
+                    .options
+                    .dns
+                    .servers
+                    .iter()
+                    .find(|server| server.tag == tag)
+                else {
+                    return;
+                };
+                let refresh_ctx = QueryCtx {
+                    inbound: &inbound,
+                    server: None,
+                    disable_cache: false,
+                    rewrite_ttl,
+                    skip_fakeip: false,
+                    client_subnet,
+                    remove_client_subnet,
+                    disable_optimistic_cache: false,
+                    timeout: Some(timeout),
+                    deadline: None,
+                    used_server: None,
+                };
+                let deadline = tokio::time::Instant::now() + timeout;
+                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    let result = runtime.block_on(engine.exchange_via_upstream(
+                        &query,
+                        &tag,
+                        server,
+                        &refresh_ctx,
+                        &refresh_key,
+                        true,
+                        deadline,
+                    ));
+                    if let Err(error) = result {
+                        engine.log(
+                            common::LogLevel::Debug,
+                            format!(
+                                "dns: optimistic refresh failed for {}: {error}",
+                                refresh_key.name
+                            ),
+                        );
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.dns_state.refreshing.lock().unwrap().remove(&key);
         }
     }
 
@@ -1072,6 +1939,10 @@ impl Engine {
                         resp.additional
                             .push(parse_record_line(line, &question.name)?);
                     }
+                    // dns/router.go Exchange records reverse
+                    // mappings for predefined responses too
+                    // (transport is nil there, not fakeip).
+                    self.record_reverse_mapping(query, &resp, false);
                     return Ok(resp);
                 }
             }
@@ -1116,11 +1987,22 @@ impl Engine {
         tag: &str,
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
-        crate::with_exchange_dial_guard(
+        let result = crate::with_exchange_dial_guard(
             &format!("dns exchange via {tag}"),
             Box::pin(self.exchange_via_inner(query, tag, ctx)),
         )
-        .await?
+        .await?;
+        if let Ok(response) = &result {
+            let transport_is_fakeip = self
+                .options
+                .dns
+                .servers
+                .iter()
+                .find(|server| server.tag == tag)
+                .is_some_and(|server| matches!(server.kind, DnsServerKind::FakeIp { .. }));
+            self.record_reverse_mapping(query, response, transport_is_fakeip);
+        }
+        result
     }
 
     async fn exchange_via_inner(
@@ -1154,104 +2036,47 @@ impl Engine {
         let deadline = ctx.deadline.unwrap_or_else(|| {
             tokio::time::Instant::now() + ctx.timeout.unwrap_or_else(|| self.dns_timeout())
         });
-        let question = &query.questions[0];
-        // FakeIP answers must never enter the shared DNS cache:
-        // with independent_cache off the key has no server tag,
-        // so a cached fake address was later served to real
-        // resolution (skip_fakeip: direct dial, route resolve,
-        // domain_resolver) and dialed literally, timing out.
-        // The fakeip transport keeps its own mapping table.
+        // FakeIP answers must never enter the DNS cache: the
+        // fakeip transport keeps its own mapping table, and a
+        // cached fake address served to real resolution
+        // (skip_fakeip: direct dial, route resolve,
+        // domain_resolver) would be dialed literally and time
+        // out. The key always carries the transport tag
+        // (independent_cache is a deprecated no-op upstream),
+        // so other servers' answers cannot leak across either.
         let cacheable = !self.options.dns.disable_cache
             && !ctx.disable_cache
+            && is_simple_request(query)
             && !matches!(server.kind, DnsServerKind::FakeIp { .. });
-        let key: CacheKey = (
-            if self.options.dns.independent_cache {
-                tag.to_string()
-            } else {
-                String::new()
-            },
-            question.name.to_ascii_lowercase(),
-            question.qtype,
-        );
+        let key = self.cache_key(tag, &server.kind, query, ctx);
         if cacheable {
-            let cached = self
-                .dns_state
-                .cache
-                .lock()
-                .unwrap()
-                .get(&key)
-                .map(|(expiry, cached)| (*expiry, cached.clone()));
-            // A cached fake address (e.g. restored from a
-            // store_dns cache file written before the bypass
-            // above) must not satisfy real resolution either.
-            let cached = cached.filter(|(_, cached)| {
-                !(ctx.skip_fakeip
-                    && cached
-                        .answers
-                        .iter()
-                        .filter_map(|rr| rr.ip())
-                        .any(|ip| self.is_fakeip_ip(ip)))
-            });
-            if let Some((expiry, cached)) = cached {
-                if self.options.dns.disable_expire || expiry > Instant::now() {
-                    let mut resp = cached;
+            // A cached fake address (group wrapping a fakeip
+            // member, or a store_dns entry restored from an
+            // older cache file) must not satisfy real
+            // resolution.
+            let fake_cached = ctx.skip_fakeip
+                && self
+                    .dns_state
+                    .cache_answers_any(&key, |ip| self.is_fakeip_ip(ip));
+            if !fake_cached {
+                if let Some((mut resp, stale)) = self.dns_state.cache_load(
+                    &key,
+                    Instant::now(),
+                    self.options.dns.disable_expire,
+                    self.optimistic_window(),
+                    !ctx.disable_optimistic_cache,
+                    self.options.dns.round_robin_cache,
+                ) {
                     resp.id = query.id;
-                    if self.options.dns.round_robin_cache && resp.answers.len() > 1 {
-                        resp.answers.rotate_left(1);
-                        if let Some(entry) = self.dns_state.cache.lock().unwrap().get_mut(&key) {
-                            entry.1.answers = resp.answers.clone();
-                        }
+                    if stale {
+                        self.spawn_optimistic_refresh(
+                            key.clone(),
+                            tag.to_string(),
+                            query.clone(),
+                            ctx,
+                        );
                     }
                     return Ok(resp);
-                }
-                // Optimistic cache (dns/client.go): serve the
-                // stale entry and refresh in the background,
-                // bounded by the optimistic timeout window.
-                let optimistic = self.options.dns.optimistic && !ctx.disable_optimistic_cache;
-                if optimistic {
-                    // dns/router.go: optimistic timeout
-                    // 0/unset becomes 3 days; negative disables
-                    // the stale window (client.go checks > 0).
-                    let window = match self
-                        .options
-                        .dns
-                        .optimistic_timeout
-                        .as_deref()
-                        .and_then(parse_signed_timeout)
-                    {
-                        Some((true, _)) => Duration::ZERO,
-                        Some((false, magnitude)) if !magnitude.is_zero() => magnitude,
-                        _ => Duration::from_secs(3 * 24 * 3600),
-                    };
-                    if Instant::now() < expiry + window {
-                        let engine = self.clone();
-                        let refresh_query = query.clone();
-                        let tag = tag.to_string();
-                        let inbound = ctx.inbound.to_string();
-                        // Background refresh on its own thread:
-                        // the exchange future is not Send (h3
-                        // client), so it cannot tokio::spawn.
-                        std::thread::spawn(move || {
-                            let inbound: &'static str = Box::leak(inbound.into_boxed_str());
-                            let refresh_ctx = QueryCtx {
-                                disable_cache: true,
-                                ..QueryCtx::basic(inbound)
-                            };
-                            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                            {
-                                let _ = runtime.block_on(engine.exchange_via(
-                                    &refresh_query,
-                                    &tag,
-                                    &refresh_ctx,
-                                ));
-                            }
-                        });
-                        let mut resp = cached;
-                        resp.id = query.id;
-                        return Ok(resp);
-                    }
                 }
             }
         }
@@ -1269,18 +2094,10 @@ impl Engine {
                 | DnsServerKind::Quic(_)
                 | DnsServerKind::H3 { .. }
         );
-        let flight_key: FlightKey = (
-            tag.to_string(),
-            question.name.to_ascii_lowercase(),
-            question.qtype,
-            if ctx.remove_client_subnet {
-                None
-            } else {
-                ctx.client_subnet
-                    .clone()
-                    .or_else(|| self.options.dns.client_subnet.clone())
-            },
-        );
+        // The flight key is the cache key, so ECS/qclass/
+        // environment split concurrent exchanges exactly like
+        // they split cache entries.
+        let flight_key: FlightKey = key.clone();
         if remote && cacheable {
             let negative = self
                 .dns_state
@@ -1394,7 +2211,6 @@ impl Engine {
         cacheable: bool,
         deadline: tokio::time::Instant,
     ) -> Result<Message, CoreError> {
-        let question = &query.questions[0];
         // client_subnet EDNS ECS injection (option/dns.go
         // DNSClientOptions.client_subnet; action-level wins,
         // remove_client_subnet strips).
@@ -1416,7 +2232,10 @@ impl Engine {
                 ..Default::default()
             });
             edns.options.retain(|(code, _)| *code != 8);
-            if let Some(ecs) = ecs_option(subnet) {
+            // Inject the masked prefix so the wire ECS and
+            // the cache-key subnet are the same value.
+            let normalized = normalize_client_subnet(subnet);
+            if let Some(ecs) = ecs_option(normalized.as_deref().unwrap_or(subnet)) {
                 edns.options.push((8, ecs));
             }
             &wire_query
@@ -1430,57 +2249,36 @@ impl Engine {
         )
         .await
         .map_err(|_| msg(format!("dns: exchange via {tag} timeout")))??;
-        if self.options.dns.reverse_mapping {
-            let ips: Vec<IpAddr> = resp.answers.iter().filter_map(|rr| rr.ip()).collect();
-            if !ips.is_empty() {
-                self.dns_state.record_reverse(&question.name, &ips);
-            }
-        }
         resp.id = query.id;
-        if let Some(ttl) = ctx.rewrite_ttl {
-            for rr in resp.answers.iter_mut() {
-                rr.ttl = ttl;
-            }
-        }
-        if cacheable && resp.rcode() == 0 && !resp.answers.is_empty() {
-            let mut ttl = resp.answers.iter().map(|r| r.ttl).min().unwrap_or(600);
-            if self.options.dns.min_cache_ttl > 0 {
-                ttl = ttl.max(self.options.dns.min_cache_ttl);
-            }
-            if self.options.dns.max_cache_ttl > 0 {
-                ttl = ttl.min(self.options.dns.max_cache_ttl);
-            }
-            if ttl > 0 || self.options.dns.disable_expire {
-                let mut cache = self.dns_state.cache.lock().unwrap();
-                if let Some(cap) = self.options.dns.cache_capacity {
-                    while cache.len() >= cap as usize && !cache.is_empty() {
-                        let oldest = cache
-                            .iter()
-                            .min_by_key(|(_, (exp, _))| *exp)
-                            .map(|(k, _)| k.clone());
-                        match oldest {
-                            Some(k) => {
-                                cache.remove(&k);
-                            }
-                            None => break,
-                        }
-                    }
-                }
-                cache.insert(
-                    key.clone(),
-                    (
-                        Instant::now() + Duration::from_secs(ttl as u64),
-                        resp.clone(),
-                    ),
+        // dns/client.go finishExchange + applyResponseOptions:
+        // TTLs are normalized across all sections on every
+        // response (rewrite_ttl included), and NOERROR plus
+        // NXDOMAIN (SOA negative TTL) are cacheable; other
+        // rcodes are not stored. TTL 0 stores nothing.
+        let time_to_live = effective_cache_ttl(
+            &resp,
+            self.options.dns.min_cache_ttl,
+            self.options.dns.max_cache_ttl,
+            ctx.rewrite_ttl,
+        );
+        normalize_ttl(&mut resp, time_to_live);
+        if cacheable && matches!(resp.rcode(), 0 | 3) && time_to_live > 0 {
+            if let Some(store_key) = finish_cache_key(key, self.transport_environment(&server.kind))
+            {
+                self.dns_state.cache_store(
+                    &store_key,
+                    resp.clone(),
+                    time_to_live,
+                    cache_capacity(self.options.dns.cache_capacity),
+                    Instant::now(),
                 );
-                drop(cache);
                 // cache_file store_dns persistence
                 // (experimental/cachefile/dns_cache.go).
                 if let Some(cache_file) = self.cache_file() {
                     if cache_file.store_dns {
                         cache_file.store_dns_entry(
-                            &format!("{}\n{}\n{}", key.0, key.1, key.2),
-                            crate::services::unix_now() + ttl as u64,
+                            &store_key.persistent_key(),
+                            crate::services::unix_now() + u64::from(time_to_live),
                             &crate::services::hex_encode(&resp.encode()),
                         );
                     }
@@ -4709,5 +5507,452 @@ mod tests {
         assert_eq!(parse_signed_timeout("0s"), Some((false, Duration::ZERO)));
         assert_eq!(parse_signed_timeout("-0s"), Some((false, Duration::ZERO)));
         assert_eq!(parse_signed_timeout("bogus"), None);
+    }
+
+    fn test_key(transport: &str, name: &str) -> CacheKey {
+        CacheKey {
+            transport: transport.into(),
+            name: name.into(),
+            qtype: TYPE_A,
+            qclass: 1,
+            client_subnet: None,
+            environment: 0,
+        }
+    }
+
+    fn a_response(name: &str, ttl: u32, ips: &[(u8, u8, u8, u8)]) -> Message {
+        let mut resp = Message::query(1, name, TYPE_A).response_to(0);
+        for ip in ips {
+            resp.answers
+                .push(Record::a(name, ttl, Ipv4Addr::new(ip.0, ip.1, ip.2, ip.3)));
+        }
+        resp
+    }
+
+    #[test]
+    fn cache_key_components_and_persistent_form() {
+        // Stage-1 D13/D14: transport tag, qclass, ECS and
+        // environment all split entries.
+        let base = test_key("a", "example.com");
+        let mut other = base.clone();
+        other.transport = "b".into();
+        assert_ne!(base, other);
+        let mut other = base.clone();
+        other.qclass = 3;
+        assert_ne!(base, other);
+        let mut other = base.clone();
+        other.client_subnet = Some("1.2.3.0/24".into());
+        assert_ne!(base, other);
+        let mut other = base.clone();
+        other.environment = 7;
+        assert_ne!(base, other);
+        // Persistent roundtrip keeps every component.
+        let mut full = base.clone();
+        full.qclass = 3;
+        full.client_subnet = Some("2001:db8::/32".into());
+        full.environment = 42;
+        assert_eq!(
+            parse_persistent_cache_key(&full.persistent_key()),
+            Some(full)
+        );
+        // Legacy keys: named server restores with defaults,
+        // the empty-server (independent_cache off) form drops.
+        let legacy = parse_persistent_cache_key("a\nexample.com\n28").unwrap();
+        assert_eq!(legacy.transport, "a");
+        assert_eq!(legacy.qtype, 28);
+        assert_eq!(legacy.qclass, 1);
+        assert_eq!(parse_persistent_cache_key("\nexample.com\n1"), None);
+    }
+
+    #[test]
+    fn client_subnet_normalization_and_message_ecs() {
+        assert_eq!(
+            normalize_client_subnet("1.2.3.4").as_deref(),
+            Some("1.2.3.4/32")
+        );
+        assert_eq!(
+            normalize_client_subnet("1.2.3.4/24").as_deref(),
+            Some("1.2.3.0/24")
+        );
+        assert_eq!(
+            normalize_client_subnet("2001:db8::1/32").as_deref(),
+            Some("2001:db8::/32")
+        );
+        assert_eq!(normalize_client_subnet("1.2.3.4/33"), None);
+        // ECS already on the query feeds the key when nothing
+        // is configured (clientSubnetFromMessage).
+        let mut query = Message::query(1, "example.com", TYPE_A);
+        query.edns = Some(Edns {
+            udp_size: 1232,
+            options: vec![(8, ecs_option("1.2.3.0/24").unwrap())],
+            ..Default::default()
+        });
+        assert_eq!(
+            client_subnet_from_message(&query).as_deref(),
+            Some("1.2.3.0/24")
+        );
+        assert_eq!(
+            client_subnet_from_message(&Message::query(1, "x.test", TYPE_A)),
+            None
+        );
+        // Only simple requests are cacheable: ECS-only OPT is
+        // simple, the DO bit is not.
+        assert!(is_simple_request(&query));
+        let mut do_query = query.clone();
+        do_query.edns.as_mut().unwrap().flags = 0x8000;
+        assert!(!is_simple_request(&do_query));
+    }
+
+    #[test]
+    fn environment_hash_and_finish_key() {
+        assert_eq!(environment_hash(&[]), 0);
+        let one = environment_hash(&["192.168.1.1".into()]);
+        assert_ne!(one, 0);
+        assert_ne!(one, environment_hash(&["192.168.0.1".into()]));
+        assert_ne!(
+            environment_hash(&["a".into(), "b".into()]),
+            environment_hash(&["ab".into()])
+        );
+        // Unknown environment adopts the store-time one; a
+        // changed known environment refuses the store.
+        let key = test_key("dhcp", "example.com");
+        assert_eq!(finish_cache_key(&key, 9).unwrap().environment, 9);
+        let mut known = key.clone();
+        known.environment = 9;
+        assert!(finish_cache_key(&known, 9).is_some());
+        assert!(finish_cache_key(&known, 10).is_none());
+    }
+
+    #[test]
+    fn ttl_computation_and_min_max_order() {
+        // D15/D17: smallest positive TTL across sections,
+        // zero-TTL records do not pin the entry to 0.
+        let mut resp = a_response("example.com", 300, &[(1, 2, 3, 4)]);
+        resp.authority.push(Record {
+            name: "example.com".into(),
+            rtype: 2,
+            class: 1,
+            ttl: 60,
+            rdata: vec![0],
+        });
+        resp.additional.push(Record {
+            name: "ns.example.com".into(),
+            rtype: TYPE_A,
+            class: 1,
+            ttl: 0,
+            rdata: vec![5, 6, 7, 8],
+        });
+        assert_eq!(compute_time_to_live(&resp), 60);
+        // NXDOMAIN: SOA negative TTL is min(SOA TTL, minimum).
+        let mut nx = Message::query(1, "nope.example", TYPE_A).response_to(3);
+        let mut soa_rdata = vec![0u8; 20];
+        soa_rdata[16..].copy_from_slice(&120u32.to_be_bytes());
+        nx.authority.push(Record {
+            name: "example".into(),
+            rtype: 6,
+            class: 1,
+            ttl: 3600,
+            rdata: soa_rdata,
+        });
+        assert_eq!(compute_time_to_live(&nx), 120);
+        // Empty answer without SOA computes 0, min rescues it.
+        let empty = Message::query(1, "example.com", TYPE_A).response_to(0);
+        assert_eq!(compute_time_to_live(&empty), 0);
+        assert_eq!(effective_cache_ttl(&empty, 30, 0, None), 30);
+        // Order: floor at min, cap at max, min>max raises max,
+        // rewrite_ttl overrides both.
+        assert_eq!(effective_cache_ttl(&resp, 100, 0, None), 100);
+        assert_eq!(effective_cache_ttl(&resp, 0, 30, None), 30);
+        assert_eq!(effective_cache_ttl(&resp, 100, 30, None), 100);
+        assert_eq!(effective_cache_ttl(&resp, 100, 30, Some(7)), 7);
+        // Normalization touches every section.
+        normalize_ttl(&mut resp, 45);
+        assert!(resp.answers.iter().all(|rr| rr.ttl == 45));
+        assert!(resp.authority.iter().all(|rr| rr.ttl == 45));
+        assert!(resp.additional.iter().all(|rr| rr.ttl == 45));
+    }
+
+    #[test]
+    fn cache_load_ttl_decrement_stale_and_expire() {
+        // D16/D19: remaining-TTL rewrite, stale = 1 inside the
+        // optimistic window, removal past it.
+        let state = DnsState::new();
+        let key = test_key("a", "example.com");
+        let now = Instant::now();
+        state.cache_store(
+            &key,
+            a_response("example.com", 300, &[(1, 2, 3, 4)]),
+            300,
+            1024,
+            now,
+        );
+        let (resp, stale) = state
+            .cache_load(
+                &key,
+                now + Duration::from_secs(61),
+                false,
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+        assert!(!stale);
+        assert_eq!(resp.answers[0].ttl, 239);
+        // Stored message keeps its normalized TTL.
+        let (resp, _) = state
+            .cache_load(&key, now, false, None, true, false)
+            .unwrap();
+        assert_eq!(resp.answers[0].ttl, 300);
+        // Expired but inside the optimistic window: stale, TTL 1.
+        let (resp, stale) = state
+            .cache_load(
+                &key,
+                now + Duration::from_secs(301),
+                false,
+                Some(Duration::from_secs(3600)),
+                true,
+                false,
+            )
+            .unwrap();
+        assert!(stale);
+        assert_eq!(resp.answers[0].ttl, 1);
+        // disable_optimistic_cache: not served, entry kept.
+        assert!(state
+            .cache_load(
+                &key,
+                now + Duration::from_secs(301),
+                false,
+                Some(Duration::from_secs(3600)),
+                false,
+                false,
+            )
+            .is_none());
+        assert!(state
+            .cache_load(
+                &key,
+                now + Duration::from_secs(302),
+                false,
+                Some(Duration::from_secs(3600)),
+                true,
+                false,
+            )
+            .is_some());
+        // Past the window (or no window): removed.
+        assert!(state
+            .cache_load(
+                &key,
+                now + Duration::from_secs(300 + 3601),
+                false,
+                Some(Duration::from_secs(3600)),
+                true,
+                false,
+            )
+            .is_none());
+        state.cache_store(
+            &key,
+            a_response("example.com", 10, &[(1, 2, 3, 4)]),
+            10,
+            1024,
+            now,
+        );
+        assert!(state
+            .cache_load(
+                &key,
+                now + Duration::from_secs(11),
+                false,
+                None,
+                true,
+                false,
+            )
+            .is_none());
+        // disable_expire serves stored TTLs forever.
+        state.cache_store(
+            &key,
+            a_response("example.com", 10, &[(1, 2, 3, 4)]),
+            10,
+            1024,
+            now,
+        );
+        let (resp, stale) = state
+            .cache_load(
+                &key,
+                now + Duration::from_secs(86_400),
+                true,
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+        assert!(!stale);
+        assert_eq!(resp.answers[0].ttl, 10);
+        // TTL 0 stores nothing, even for disable_expire.
+        let zero = test_key("a", "zero.example");
+        state.cache_store(
+            &zero,
+            a_response("zero.example", 0, &[(1, 2, 3, 4)]),
+            0,
+            1024,
+            now,
+        );
+        assert!(state
+            .cache_load(&zero, now, true, None, true, false)
+            .is_none());
+    }
+
+    #[test]
+    fn cache_lru_capacity_floor_and_eviction() {
+        // D18: capacity floor 1024, LRU (not earliest-expiry)
+        // eviction.
+        assert_eq!(cache_capacity(None), 1024);
+        assert_eq!(cache_capacity(Some(0)), 1024);
+        assert_eq!(cache_capacity(Some(10)), 1024);
+        assert_eq!(cache_capacity(Some(4096)), 4096);
+        let mut lru: LruCache<String, u32> = LruCache::new(3);
+        lru.insert("a".into(), 1);
+        lru.insert("b".into(), 2);
+        lru.insert("c".into(), 3);
+        // Touch a: b becomes least recently used.
+        assert_eq!(lru.get_mut(&"a".to_string()), Some(&mut 1));
+        lru.insert("d".into(), 4);
+        assert_eq!(lru.len(), 3);
+        assert!(lru.peek(&"b".to_string()).is_none());
+        assert!(lru.peek(&"a".to_string()).is_some());
+        // Reinserting an existing key refreshes its position.
+        lru.insert("c".into(), 30);
+        lru.insert("e".into(), 5);
+        assert!(lru.peek(&"a".to_string()).is_none());
+        assert_eq!(lru.peek(&"c".to_string()), Some(&30));
+    }
+
+    #[test]
+    fn round_robin_families_rotate_independently() {
+        // D20: A and AAAA rotate on their own counters, the
+        // stored order never changes.
+        let state = DnsState::new();
+        let key = test_key("a", "example.com");
+        let now = Instant::now();
+        let mut resp = Message::query(1, "example.com", TYPE_A).response_to(0);
+        for last in [1u8, 2, 3] {
+            resp.answers
+                .push(Record::a("example.com", 300, Ipv4Addr::new(10, 0, 0, last)));
+        }
+        for last in [1u8, 2] {
+            resp.answers.push(Record::aaaa(
+                "example.com",
+                300,
+                Ipv6Addr::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]),
+            ));
+        }
+        state.cache_store(&key, resp, 300, 1024, now);
+        let order = |resp: &Message| -> Vec<String> {
+            resp.answers
+                .iter()
+                .map(|rr| rr.ip().unwrap().to_string())
+                .collect()
+        };
+        let (first, _) = state
+            .cache_load(&key, now, false, None, true, true)
+            .unwrap();
+        assert_eq!(
+            order(&first),
+            ["10.0.0.3", "10.0.0.1", "10.0.0.2", "::2", "::1"]
+        );
+        let (second, _) = state
+            .cache_load(&key, now, false, None, true, true)
+            .unwrap();
+        assert_eq!(
+            order(&second),
+            ["10.0.0.2", "10.0.0.3", "10.0.0.1", "::1", "::2"]
+        );
+        let (third, _) = state
+            .cache_load(&key, now, false, None, true, true)
+            .unwrap();
+        assert_eq!(
+            order(&third),
+            ["10.0.0.1", "10.0.0.2", "10.0.0.3", "::2", "::1"]
+        );
+        // Without round_robin the stored order comes back as-is
+        // (rotation never rewrote storage).
+        let (plain, _) = state
+            .cache_load(&key, now, false, None, true, false)
+            .unwrap();
+        assert_eq!(
+            order(&plain),
+            ["10.0.0.1", "10.0.0.2", "10.0.0.3", "::1", "::2"]
+        );
+    }
+
+    #[test]
+    fn reverse_mapping_ttl_lru_and_no_shorten() {
+        // D22: TTL expiry, same-domain lifetime never
+        // shortened, LRU bound 1024.
+        let state = DnsState::new();
+        let now = Instant::now();
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        state.record_reverse_at(ip, "example.com", Duration::from_secs(300), now);
+        assert_eq!(
+            state.reverse_lookup_at(ip, now + Duration::from_secs(10)),
+            Some("example.com".into())
+        );
+        // A later hit with less remaining TTL must not shorten.
+        state.record_reverse_at(
+            ip,
+            "example.com",
+            Duration::from_secs(60),
+            now + Duration::from_secs(10),
+        );
+        assert_eq!(
+            state.reverse_lookup_at(ip, now + Duration::from_secs(100)),
+            Some("example.com".into())
+        );
+        // Expiry removes it.
+        assert_eq!(
+            state.reverse_lookup_at(ip, now + Duration::from_secs(301)),
+            None
+        );
+        // A different domain replaces immediately.
+        state.record_reverse_at(ip, "other.example", Duration::from_secs(60), now);
+        assert_eq!(
+            state.reverse_lookup_at(ip, now),
+            Some("other.example".into())
+        );
+        // Capacity: 1025 inserts evict the least recent.
+        for i in 0..1025u32 {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i));
+            state.record_reverse_at(ip, "bulk.example", Duration::from_secs(300), now);
+        }
+        assert_eq!(
+            state.reverse_lookup_at(IpAddr::V4(Ipv4Addr::from(0x0a00_0000)), now),
+            None
+        );
+        assert_eq!(
+            state.reverse_lookup_at(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + 1024)), now),
+            Some("bulk.example".into())
+        );
+    }
+
+    #[test]
+    fn https_hint_addresses_for_reverse_mapping() {
+        // adapter.AppendDNSRecordAddresses: HTTPS hints count.
+        let mut rdata = vec![0, 1, 0];
+        rdata.extend_from_slice(&[0, 4, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8]);
+        rdata.extend_from_slice(&[0, 6, 0, 16]);
+        rdata.extend_from_slice(&[0u8; 15]);
+        rdata.push(1);
+        let record = Record {
+            name: "example.com".into(),
+            rtype: 65,
+            class: 1,
+            ttl: 300,
+            rdata,
+        };
+        assert_eq!(
+            record_addresses(&record),
+            vec![
+                "1.2.3.4".parse::<IpAddr>().unwrap(),
+                "5.6.7.8".parse::<IpAddr>().unwrap(),
+                "::1".parse::<IpAddr>().unwrap(),
+            ]
+        );
     }
 }

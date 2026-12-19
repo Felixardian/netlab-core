@@ -878,19 +878,18 @@ impl Engine {
                 let Ok(message) = crate::dns::Message::decode(&raw) else {
                     continue;
                 };
-                let mut parts = key.splitn(3, '\n');
-                let (Some(server), Some(name), Some(qtype)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                let Ok(qtype) = qtype.parse::<u16>() else {
+                // Key carries transport/name/qtype/qclass/
+                // client-subnet/environment (dns/client.go
+                // dnsCacheKey); legacy keys restore with
+                // defaults, unattributable ones are dropped.
+                let Some(key) = crate::dns::parse_persistent_cache_key(&key) else {
                     continue;
                 };
                 self.dns_state.restore_dns_cache(
-                    (server.to_string(), name.to_string(), qtype),
+                    key,
                     Duration::from_secs(expire - now),
                     message,
+                    crate::dns::cache_capacity(self.options.dns.cache_capacity),
                 );
             }
         }
