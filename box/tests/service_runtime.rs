@@ -1540,7 +1540,7 @@ async fn v2ray_api_stats_grpc() {
       "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}],
       "outbounds": [{"type": "direct", "tag": "direct"}],
       "experimental": {
-        "v2ray_api": {"listen": "127.0.0.1:0", "stats": {"enabled": true}}
+        "v2ray_api": {"listen": "127.0.0.1:0", "stats": {"enabled": true, "inbounds": ["in"], "outbounds": ["direct"]}}
       }
     }"#;
     let engine = Arc::new(Engine::new(option::parse(config).unwrap()));
@@ -1577,7 +1577,8 @@ async fn v2ray_api_stats_grpc() {
         out.extend_from_slice(value.as_bytes());
         out
     }
-    let message = proto_string(1, "traffic");
+    // QueryStats patterns is field 3 (field 1 pattern is deprecated/ignored upstream).
+    let message = proto_string(3, "traffic");
     let mut frame = vec![0u8];
     frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
     frame.extend_from_slice(&message);

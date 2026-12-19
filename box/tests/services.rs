@@ -196,14 +196,14 @@ async fn clash_api_http_chain() {
     // rules + connections + traffic + logs shapes
     let (status, body) = http(api, "GET", "/rules", Some("s3cret"), None).await;
     assert_eq!(status, 200);
-    // clash type names + final Match (panels blank on unknown types)
+    // Official clashapi/rules.go getRules: type is the rule
+    // kind (default/logical), payload the rule String, proxy
+    // the action String; no synthetic final/Match entry.
     let rules: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(rules["rules"][0]["type"], "ClashMode", "{body}");
-    assert_eq!(rules["rules"][0]["payload"], "Global", "{body}");
-    assert_eq!(rules["rules"][0]["proxy"], "block", "{body}");
-    let last = rules["rules"].as_array().unwrap().last().unwrap();
-    assert_eq!(last["type"], "Match", "{body}");
-    assert_eq!(last["proxy"], "sel", "{body}");
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(rules["rules"][0]["type"], "default", "{body}");
+    assert_eq!(rules["rules"][0]["payload"], "clash_mode=Global", "{body}");
+    assert_eq!(rules["rules"][0]["proxy"], "route(block)", "{body}");
     let (status, body) = http(api, "GET", "/providers/rules", Some("s3cret"), None).await;
     assert_eq!(status, 200);
     assert!(body.contains("\"providers\""), "{body}");
@@ -292,7 +292,8 @@ async fn clash_api_http_chain() {
     assert_eq!(&got, b"ping");
     let (status, body) = http(api, "GET", "/connections", Some("s3cret"), None).await;
     assert_eq!(status, 200);
-    assert!(body.contains("\"chains\":[\"direct\"]"), "{body}");
+    // trafficcontrol tracker Chain = full OutboundChain tags.
+    assert!(body.contains("\"chains\":[\"sel\",\"direct\"]"), "{body}");
     assert!(body.contains("\"upload\":4"), "{body}");
     drop(stream);
 

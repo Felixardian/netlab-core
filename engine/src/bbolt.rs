@@ -365,7 +365,7 @@ pub fn serialize(root: &Bucket, txid: u64) -> Vec<u8> {
         pages: vec![Vec::new(), Vec::new(), Vec::new()],
     };
     // Page 2: empty freelist.
-    writer.pages[2] = page_bytes(2, FREELIST_FLAG, 0, &[]);
+    writer.set_page(2, page_bytes(2, FREELIST_FLAG, 0, &[]));
     let root_page = writer.write_bucket(root);
     let high_water = writer.pages.len() as u64;
     for (index, page_txid) in [(0usize, txid & !1), (1usize, txid | 1)] {
@@ -378,12 +378,15 @@ pub fn serialize(root: &Bucket, txid: u64) -> Vec<u8> {
             txid.saturating_sub(1)
         };
         let _ = page_txid;
-        writer.pages[index] = meta_page(
+        writer.set_page(
             index as u64,
-            root_page,
-            root.sequence,
-            high_water,
-            this_txid,
+            meta_page(
+                index as u64,
+                root_page,
+                root.sequence,
+                high_water,
+                this_txid,
+            ),
         );
     }
     writer.pages.concat()
@@ -427,6 +430,23 @@ impl Writer {
         (self.pages.len() - 1) as u64
     }
 
+    /// Store a (possibly overflowing) page at its id: each
+    /// PAGE_SIZE chunk occupies its own slot so later page
+    /// ids still match their file offset (id * PAGE_SIZE).
+    /// Overflow slots are appended here and therefore never
+    /// handed out by `alloc` afterwards.
+    fn set_page(&mut self, id: u64, bytes: Vec<u8>) {
+        debug_assert_eq!(bytes.len() % PAGE_SIZE, 0);
+        let start = id as usize;
+        let chunks = bytes.len() / PAGE_SIZE;
+        if self.pages.len() < start + chunks {
+            self.pages.resize(start + chunks, Vec::new());
+        }
+        for (i, chunk) in bytes.chunks(PAGE_SIZE).enumerate() {
+            self.pages[start + i] = chunk.to_vec();
+        }
+    }
+
     /// Write one bucket's B+tree; returns its root page id.
     fn write_bucket(&mut self, bucket: &Bucket) -> u64 {
         // Materialize leaf entries first: sub-buckets recurse
@@ -465,7 +485,7 @@ impl Writer {
         for leaf in leaves {
             let first_key = leaf.first().map(|item| item.0.clone()).unwrap_or_default();
             let id = self.alloc();
-            self.pages[id as usize] = leaf_page(id, &leaf);
+            self.set_page(id, leaf_page(id, &leaf));
             level.push((first_key, id));
         }
         // Branch levels until one root page remains.
@@ -515,7 +535,7 @@ impl Writer {
                         .map(|item| item.0.clone())
                         .unwrap_or_default();
                     let id = self.alloc();
-                    self.pages[id as usize] = branch_page(id, &branch);
+                    self.set_page(id, branch_page(id, &branch));
                     (first_key, id)
                 })
                 .collect();

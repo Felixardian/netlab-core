@@ -1667,16 +1667,25 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
                     .ok_or_else(|| invalid("experimental.debug: invalid memory_limit"))?,
             ),
         };
-        out.debug = Some(DebugOptions {
-            listen: get_str(debug, "listen").filter(|s| !s.is_empty()),
-            gc_percent: debug.get("gc_percent").and_then(Value::as_i64),
-            max_stack: debug.get("max_stack").and_then(Value::as_i64),
-            max_threads: debug.get("max_threads").and_then(Value::as_i64),
-            panic_on_fault: debug.get("panic_on_fault").and_then(Value::as_bool),
-            trace_back: get_str(debug, "trace_back").filter(|s| !s.is_empty()),
-            memory_limit,
-            oom_killer: debug.get("oom_killer").and_then(Value::as_bool),
-        });
+        out.debug =
+            Some(DebugOptions {
+                listen: get_str(debug, "listen").filter(|s| !s.is_empty()),
+                gc_percent: debug.get("gc_percent").and_then(Value::as_i64),
+                max_stack: debug.get("max_stack").and_then(Value::as_i64),
+                max_threads: debug.get("max_threads").and_then(Value::as_i64),
+                panic_on_fault: debug.get("panic_on_fault").and_then(Value::as_bool),
+                trace_back: get_str(debug, "trace_back").filter(|s| !s.is_empty()),
+                memory_limit,
+                oom_killer: match debug.get("oom_killer") {
+                    None => None,
+                    // option/debug.go: *bool; a non-bool is a parse
+                    // error upstream, never silently dropped (the
+                    // presence check in checkDebugOptions must see it).
+                    Some(v) => Some(v.as_bool().ok_or_else(|| {
+                        invalid("experimental.debug: oom_killer must be a boolean")
+                    })?),
+                },
+            });
     }
     if let Some(v) = obj.get("observability") {
         let obs = obj_of(v, "experimental.observability")?;

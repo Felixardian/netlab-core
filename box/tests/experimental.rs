@@ -217,7 +217,7 @@ async fn debug_listen_server_and_oom_killer_rejection() {
     let config = r#"{
       "log": {"disabled": true},
       "outbounds": [{"type": "direct", "tag": "direct"}],
-      "experimental": {"debug": {"oom_killer": {"enabled": true}}}
+      "experimental": {"debug": {"oom_killer": true}}
     }"#;
     let engine = Engine::new(option::parse(config).unwrap());
     let err = engine.start_services().await.unwrap_err().to_string();
