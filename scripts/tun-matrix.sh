@@ -330,7 +330,7 @@ else
 fi
 
 
-echo "== case E: auto_redirect (nftables mark + tproxy) + multi_queue =="
+echo "== case E: auto_redirect (nftables tcp redirect + udp mark) + multi_queue =="
 if command -v nft >/dev/null 2>&1; then
   cat > "$WORK/config.json" <<EOF
 {
@@ -354,10 +354,10 @@ if command -v nft >/dev/null 2>&1; then
 }
 EOF
   if start_sb; then
-    check "E nft table inet sing-box with tproxy chain" sh -c \
-      'nft list table inet sing-box | grep -q tproxy && nft list table inet sing-box | grep -q "meta mark 0x00002024 return"'
-    check "E fwmark policy rule to local table" sh -c \
-      'ip rule show | grep -q "fwmark 0x2023 lookup 2023" && ip route show table 2023 | grep -q "local default dev lo"'
+    check "E nft table inet sing-box with redirect+mark chains" sh -c \
+      'nft list table inet sing-box | grep -q redirect && nft list table inet sing-box | grep -q "meta mark 0x00002024 return"'
+    check "E fwmark policy rule to tun table" sh -c \
+      'ip rule show | grep -q "fwmark 0x2023 lookup 2022"'
     check_data "E TCP echo via auto_redirect" \
       python3 "$WORK/probe.py" tcp 10.99.0.2 18080
     check_data "E UDP echo via auto_redirect" \

@@ -23,15 +23,16 @@
 //!   (upstream runs an engine per queue).
 //! - `auto_redirect` mark mode subset (sing-tun
 //!   `redirect_linux.go`/`redirect_nftables*.go`): inet table
-//!   `sing-box`, prerouting TPROXY + output marking, fwmark
-//!   policy rule to a local-delivery table, route_address /
+//!   `sing-box`, TCP REDIRECT to the redirect server
+//!   (SO_ORIGINAL_DST), UDP marked + fwmark policy rule into
+//!   the tun table/stack, route_address /
 //!   route_exclude_address sets honored. Not implemented and
 //!   explicit errors: disable_mark_mode (nfqueue mode),
 //!   auto_redirect_nfqueue, loopback_address, route_*_set,
 //!   include/exclude interface/uid/mac combined with
 //!   auto_redirect, auto_redirect+netns, Docker/bridge-ingress
-//!   chains, DNS nfqueue interception (DNS is TPROXY-redirected
-//!   like other UDP and hijacked by route rule).
+//!   chains, DNS nfqueue interception (DNS is marked into
+//!   the tun stack like other UDP and hijacked by route rule).
 //!
 //! Anti-loop is the official one, not fwmark: locally generated
 //! egress has iif=lo and a non-tun source, so it falls through
@@ -124,11 +125,17 @@ where
 }
 
 /// nftables ruleset for auto_redirect mark mode (subset, see
-/// module docs). Pure rendering so it is unit-testable without
-/// CAP_NET_ADMIN.
+/// module docs), following sing-tun's mark-mode structure
+/// (`redirect_nftables.go`): TCP is REDIRECTed to the redirect
+/// server (original destination via SO_ORIGINAL_DST), UDP is
+/// marked with the input mark and policy-routed into the TUN
+/// stack (fwmark rule to the tun table). A TPROXY-everything
+/// variant counted packets in tun-matrix but the kernel never
+/// assigned them to the transparent listener, so it was
+/// replaced with the official structure. Pure rendering so it
+/// is unit-testable without CAP_NET_ADMIN.
 fn render_auto_redirect_nft(options: &TunOptions, name: &str, port: u16) -> String {
     let (input_mark, output_mark, reset_mark) = effective_marks(options);
-    let mut bypass = String::new();
     let v4_exclude: Vec<&str> = options
         .route_exclude_address
         .iter()
@@ -141,6 +148,7 @@ fn render_auto_redirect_nft(options: &TunOptions, name: &str, port: u16) -> Stri
         .map(|s| s.as_str())
         .filter(|s| s.contains(':'))
         .collect();
+    let mut bypass = String::new();
     if !v4_exclude.is_empty() {
         bypass.push_str(&format!(
             "    ip daddr {{ {} }} return\n",
@@ -165,43 +173,38 @@ fn render_auto_redirect_nft(options: &TunOptions, name: &str, port: u16) -> Stri
         .map(|s| s.as_str())
         .filter(|s| s.contains(':'))
         .collect();
+    // (family match prefix, include set) per family; empty
+    // include means all destinations of that family.
+    let families: [(&str, &Vec<&str>); 2] = [("ip", &v4_include), ("ip6", &v6_include)];
     let mut redirect = String::new();
     let mut mark = String::new();
-    // In an inet table the tproxy target must name the
-    // family address explicitly; a bare `tproxy to :port`
-    // counts packets but never assigns them to the
-    // transparent listener (tun-matrix case E).
-    if v4_include.is_empty() && v6_include.is_empty() {
+    for (family, include) in families {
+        if include.is_empty() && (!v4_include.is_empty() || !v6_include.is_empty()) {
+            continue;
+        }
+        let daddr = if include.is_empty() {
+            format!(
+                "meta nfproto {} ",
+                if family == "ip" { "ipv4" } else { "ipv6" }
+            )
+        } else {
+            format!("{family} daddr {{ {} }} ", include.join(", "))
+        };
         redirect.push_str(&format!(
-            "    meta nfproto ipv4 meta l4proto {{ tcp, udp }} counter tproxy ip to 127.0.0.1:{port} meta mark set {input_mark:#x}\n    meta nfproto ipv6 meta l4proto {{ tcp, udp }} counter tproxy ip6 to [::1]:{port} meta mark set {input_mark:#x}\n"
+            "    {daddr}meta l4proto tcp counter redirect to :{port}\n"
         ));
         mark.push_str(&format!(
-            "    meta l4proto {{ tcp, udp }} counter meta mark set {input_mark:#x}\n"
+            "    {daddr}meta l4proto udp counter meta mark set {input_mark:#x}\n"
         ));
-    } else {
-        if !v4_include.is_empty() {
-            redirect.push_str(&format!(
-                "    ip daddr {{ {} }} meta l4proto {{ tcp, udp }} counter tproxy ip to 127.0.0.1:{port} meta mark set {input_mark:#x}\n",
-                v4_include.join(", ")
-            ));
-            mark.push_str(&format!(
-                "    ip daddr {{ {} }} meta l4proto {{ tcp, udp }} counter meta mark set {input_mark:#x}\n",
-                v4_include.join(", ")
-            ));
-        }
-        if !v6_include.is_empty() {
-            redirect.push_str(&format!(
-                "    ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} counter tproxy ip6 to [::1]:{port} meta mark set {input_mark:#x}\n",
-                v6_include.join(", ")
-            ));
-            mark.push_str(&format!(
-                "    ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} counter meta mark set {input_mark:#x}\n",
-                v6_include.join(", ")
-            ));
-        }
     }
+    let excludes = format!(
+        "    iifname \"{name}\" return\n    meta mark {output_mark:#x} return\n    meta mark {reset_mark:#x} return\n{bypass}    fib daddr type local return\n"
+    );
+    let output_excludes = format!(
+        "    meta mark {output_mark:#x} return\n    meta mark {reset_mark:#x} return\n{bypass}    fib daddr type local return\n"
+    );
     format!(
-        "table inet sing-box {{\n  chain prerouting {{\n    type filter hook prerouting priority mangle; policy accept;\n    iifname \"{name}\" return\n    meta mark {output_mark:#x} return\n    meta mark {reset_mark:#x} return\n{bypass}    fib daddr type local return\n{redirect}  }}\n  chain output {{\n    type route hook output priority mangle; policy accept;\n    meta mark {output_mark:#x} return\n    meta mark {reset_mark:#x} return\n{bypass}    fib daddr type local return\n{mark}  }}\n}}\n"
+        "table inet sing-box {{\n  chain prerouting {{\n    type nat hook prerouting priority dstnat + 2; policy accept;\n{excludes}{redirect}  }}\n  chain prerouting_mark {{\n    type filter hook prerouting priority mangle; policy accept;\n{excludes}{mark}  }}\n  chain output {{\n    type nat hook output priority mangle + 2; policy accept;\n{output_excludes}{redirect}  }}\n  chain output_mark {{\n    type route hook output priority mangle + 2; policy accept;\n{output_excludes}{mark}  }}\n}}\n"
     )
 }
 
@@ -256,7 +259,6 @@ fn install_auto_redirect(
     port: u16,
 ) -> Result<(), CoreError> {
     let (input_mark, _, _) = effective_marks(options);
-    let redirect_table = auto_redirect_table(table);
     let priority = if options.auto_redirect_iproute2_fallback_rule_index != 0 {
         options.auto_redirect_iproute2_fallback_rule_index
     } else {
@@ -268,19 +270,11 @@ fn install_auto_redirect(
         &["-f", "-"],
         Some(&render_auto_redirect_nft(options, name, port)),
     )?;
+    // Marked UDP policy-routes into the TUN stack table
+    // (sing-tun mark mode); TCP never reaches the rule, it is
+    // REDIRECTed in the NAT chains.
     let setup = (|| -> Result<(), CoreError> {
         for family in ["-4", "-6"] {
-            ip(&[
-                family,
-                "route",
-                "add",
-                "local",
-                "default",
-                "dev",
-                "lo",
-                "table",
-                &redirect_table.to_string(),
-            ])?;
             ip(&[
                 family,
                 "rule",
@@ -290,7 +284,7 @@ fn install_auto_redirect(
                 "fwmark",
                 &format!("{input_mark:#x}"),
                 "table",
-                &redirect_table.to_string(),
+                &table.to_string(),
             ])?;
         }
         Ok(())
@@ -321,8 +315,9 @@ fn remove_auto_redirect(options: &TunOptions, table: i64, rule_start: i64) {
             "fwmark",
             &format!("{input_mark:#x}"),
             "table",
-            &redirect_table.to_string(),
+            &table.to_string(),
         ]);
+        // Legacy local-table route from the TPROXY variant.
         ip_best_effort(&[
             family,
             "route",
@@ -1536,7 +1531,8 @@ mod tests {
         assert!(nft.contains("ip daddr { 10.0.0.0/8 } return"), "{nft}");
         assert!(nft.contains("ip6 daddr { fd00::/8 } return"), "{nft}");
         assert!(
-            nft.contains("tproxy ip to 127.0.0.1:12345 meta mark set 0x2023"),
+            nft.contains("meta l4proto tcp counter redirect to :12345")
+                && nft.contains("meta l4proto udp counter meta mark set 0x2023"),
             "{nft}"
         );
         assert!(nft.contains("type route hook output"), "{nft}");

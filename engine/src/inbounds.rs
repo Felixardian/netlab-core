@@ -642,40 +642,31 @@ impl Engine {
     }
 
     /// auto_redirect redirect server (sing-tun
-    /// `redirect_server.go`): TPROXY TCP+UDP listeners on one
-    /// port; nftables (platform) redirects marked traffic
-    /// here, original destination is the local address (TCP)
-    /// / IP_RECVORIGDSTADDR (UDP). Returns the bound port.
+    /// `redirect_server.go` mark mode): TCP listeners on one
+    /// port; nftables REDIRECTs TCP here (original destination
+    /// via SO_ORIGINAL_DST) while UDP is marked and
+    /// policy-routed into the TUN stack. Returns the port.
     pub(crate) async fn start_auto_redirect_listeners(
         self: &Arc<Self>,
         tag: &str,
         want_v6: bool,
-        udp_timeout: std::time::Duration,
+        _udp_timeout: std::time::Duration,
     ) -> Result<u16, CoreError> {
         let dialer = common::DialerOptions::default();
         let tcp4 = common::bind_tproxy_tcp("0.0.0.0:0".parse().unwrap(), &dialer).map_err(|e| {
             msg(format!(
-                "auto_redirect tproxy tcp listen: {e} (CAP_NET_ADMIN required)"
+                "auto_redirect redirect tcp listen: {e} (CAP_NET_ADMIN required)"
             ))
         })?;
         let port = tcp4.local_addr()?.port();
-        let udp4 = common::bind_tproxy_udp(SocketAddr::from(([0, 0, 0, 0], port)), &dialer)
-            .map_err(|e| msg(format!("auto_redirect tproxy udp listen: {e}")))?;
         let mut tcp_listeners = vec![tcp4];
-        let mut udp_sockets = vec![udp4];
         if want_v6 {
             let tcp6 = common::bind_tproxy_tcp(
                 SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
                 &dialer,
             )
-            .map_err(|e| msg(format!("auto_redirect tproxy tcp6 listen: {e}")))?;
-            let udp6 = common::bind_tproxy_udp(
-                SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
-                &dialer,
-            )
-            .map_err(|e| msg(format!("auto_redirect tproxy udp6 listen: {e}")))?;
+            .map_err(|e| msg(format!("auto_redirect redirect tcp6 listen: {e}")))?;
             tcp_listeners.push(tcp6);
-            udp_sockets.push(udp6);
         }
         for listener in tcp_listeners {
             let engine = self.clone();
@@ -683,6 +674,9 @@ impl Engine {
             tokio::spawn(async move {
                 while let Ok((stream, source)) = listener.accept().await {
                     let local = stream.local_addr().unwrap_or(source);
+                    // REDIRECT rewrites dst to the listener;
+                    // SO_ORIGINAL_DST recovers the real target.
+                    let target = common::original_destination(&stream).unwrap_or(local);
                     let engine = engine.clone();
                     let tag = tag.clone();
                     tokio::spawn(async move {
@@ -692,7 +686,7 @@ impl Engine {
                             Box::pin(stream),
                             &tag,
                             source,
-                            local,
+                            target,
                             None,
                             0,
                         )
@@ -700,85 +694,9 @@ impl Engine {
                         {
                             engine.log(
                                 common::LogLevel::Debug,
-                                format!("auto_redirect[{tag}] tcp {local} ended: {error}"),
+                                format!("auto_redirect[{tag}] tcp {target} ended: {error}"),
                             );
                         }
-                    });
-                }
-            });
-        }
-        for socket in udp_sockets {
-            let engine = self.clone();
-            let tag = tag.to_string();
-            let socket = Arc::new(socket);
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                loop {
-                    let (n, source, original) =
-                        match common::recv_tproxy_udp(&socket, &mut buf).await {
-                            Ok(value) => value,
-                            Err(error) => {
-                                engine.log(
-                                    common::LogLevel::Warn,
-                                    format!("auto_redirect udp recv error: {error}"),
-                                );
-                                continue;
-                            }
-                        };
-                    let payload = buf[..n].to_vec();
-                    let engine = engine.clone();
-                    let tag = tag.clone();
-                    tokio::spawn(async move {
-                        let (reply_tx, mut reply_rx) =
-                            tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(64);
-                        let engine_log = engine.clone();
-                        tokio::spawn(async move {
-                            let writeback = common::bind_tproxy_writeback(
-                                original,
-                                &common::DialerOptions::default(),
-                            );
-                            while let Some((_src, data)) = reply_rx.recv().await {
-                                match &writeback {
-                                    Ok(socket) => {
-                                        let _ = socket.send_to(&data, source).await;
-                                    }
-                                    Err(error) => {
-                                        engine_log.log(
-                                            common::LogLevel::Warn,
-                                            format!(
-                                                "auto_redirect udp writeback bind error: {error}"
-                                            ),
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-                        let dst = common::UdpAddr::new(original.ip().to_string(), original.port());
-                        engine.log(
-                            common::LogLevel::Info,
-                            format!(
-                                "auto_redirect[{tag}] udp {source} -> {}:{} ({} bytes)",
-                                dst.host,
-                                dst.port,
-                                payload.len()
-                            ),
-                        );
-                        let ctx: Arc<dyn DialContext> = engine.clone();
-                        let result = server::forward_udp(
-                            &ctx,
-                            &tag,
-                            source,
-                            &dst,
-                            &payload,
-                            udp_timeout,
-                            adapter::ReplySink::Channel(reply_tx),
-                        )
-                        .await;
-                        engine.log(
-                            common::LogLevel::Info,
-                            format!("auto_redirect[{tag}] udp forward result: {result:?}"),
-                        );
                     });
                 }
             });

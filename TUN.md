@@ -44,9 +44,10 @@ created/configured/torn down inside the named namespace),
 `multi_queue` (IFF_MULTI_QUEUE, one queue per CPU, EINVAL
 fallback to single queue on persistent devices),
 `auto_redirect` mark-mode subset (nftables inet table
-`sing-box`, prerouting TPROXY + output marking, fwmark rule
-to a local-delivery table, TPROXY TCP/UDP redirect server in
-the engine, egress sockets carry the output mark).
+`sing-box`, sing-tun mark-mode structure: TCP REDIRECT to
+the redirect server with SO_ORIGINAL_DST, UDP marked and
+fwmark policy-routed into the TUN stack, egress sockets
+carry the output mark).
 
 Explicit errors (never silent): `auto_redirect_disable_mark_mode`
 (nfqueue mode), `auto_redirect_nfqueue`, auto_redirect
@@ -54,9 +55,9 @@ combined with netns/loopback_address/route_*_set/
 include/exclude interface/uid/mac/exclude_mptcp,
 include/exclude package/android_user/mac, stack
 system/gvisor/mixed, GSO. DNS under auto_redirect is
-TPROXY-redirected like other UDP and hijacked by route rule
-(no nfqueue DNS interception, no Docker/bridge-ingress
-chains).
+marked into the TUN stack like other UDP and hijacked by
+route rule (no nfqueue DNS interception, no
+Docker/bridge-ingress chains).
 
 Verification: `scripts/tun-matrix.sh` (CI `tun-matrix` job,
 sudo netns): auto_route/strict/DNS/IPv6/cleanup, exclude
