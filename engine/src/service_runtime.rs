@@ -7498,155 +7498,119 @@ async fn handle_api_h2(engine: Arc<Engine>, stream: PrefixStream, service: Arc<o
     let Ok(mut connection) = h2::server::handshake(stream).await else {
         return;
     };
+    // Per-request tasks: the accept loop keeps polling the
+    // connection, which is what flushes streaming responses
+    // (handling inline would deadlock server-streaming).
     while let Some(request) = connection.accept().await {
-        let Ok((request, mut respond)) = request else {
+        let Ok((request, respond)) = request else {
             break;
         };
-        let path = request.uri().path().to_string();
-        let authorized = match &service.secret {
-            None => true,
-            Some(secret) => {
-                request
-                    .headers()
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    == Some(&format!("Bearer {secret}"))
-            }
-        };
-        let mut body = request.into_body();
-        let mut raw = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let Ok(chunk) = chunk else { break };
-            let _ = body.flow_control().release_capacity(chunk.len());
-            raw.extend_from_slice(&chunk);
-            // Server-streaming requests are one message; do not
-            // wait for a half-close bidi clients never send.
-            if raw.len() >= 5 {
-                let len = u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
-                if raw.len() >= 5 + len {
-                    break;
-                }
+        let engine = engine.clone();
+        let service = service.clone();
+        tokio::spawn(handle_api_h2_request(engine, request, respond, service));
+    }
+}
+
+async fn handle_api_h2_request(
+    engine: Arc<Engine>,
+    request: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<bytes::Bytes>,
+    service: Arc<option::Service>,
+) {
+    let path = request.uri().path().to_string();
+    let authorized = match &service.secret {
+        None => true,
+        Some(secret) => {
+            request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                == Some(&format!("Bearer {secret}"))
+        }
+    };
+    let mut body = request.into_body();
+    let mut raw = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let Ok(chunk) = chunk else { break };
+        let _ = body.flow_control().release_capacity(chunk.len());
+        raw.extend_from_slice(&chunk);
+        // Server-streaming requests are one message; do not
+        // wait for a half-close bidi clients never send.
+        if raw.len() >= 5 {
+            let len = u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
+            if raw.len() >= 5 + len {
+                break;
             }
         }
-        let payload = grpc_web_unframe(&raw).unwrap_or_default();
-        let method = path.rsplit('/').next().unwrap_or_default().to_string();
-        let method = method.as_str();
-        if api_is_streaming_method(method) {
-            // Native gRPC server streaming: one DATA frame per
-            // message, grpc-status in trailers.
-            let known_service =
-                path.contains("daemon.StartedService") || path.contains("grpc.health.v1.Health");
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-            let producer = if authorized && known_service && method == "ProvideUSBDevices" {
-                // Bidi: keep reading client messages from the
-                // request body stream.
-                let (client_tx, client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-                if !payload.is_empty() {
-                    let _ = client_tx.try_send(payload.clone());
-                }
-                let mut leftover = raw.clone();
-                if leftover.len() >= 5 {
-                    let len = u32::from_be_bytes(leftover[1..5].try_into().unwrap()) as usize;
-                    if leftover.len() >= 5 + len {
-                        leftover.drain(..5 + len);
-                    } else {
-                        leftover.clear();
-                    }
+    }
+    let payload = grpc_web_unframe(&raw).unwrap_or_default();
+    let method = path.rsplit('/').next().unwrap_or_default().to_string();
+    let method = method.as_str();
+    if api_is_streaming_method(method) {
+        // Native gRPC server streaming: one DATA frame per
+        // message, grpc-status in trailers.
+        let known_service =
+            path.contains("daemon.StartedService") || path.contains("grpc.health.v1.Health");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let producer = if authorized && known_service && method == "ProvideUSBDevices" {
+            // Bidi: keep reading client messages from the
+            // request body stream.
+            let (client_tx, client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+            if !payload.is_empty() {
+                let _ = client_tx.try_send(payload.clone());
+            }
+            let mut leftover = raw.clone();
+            if leftover.len() >= 5 {
+                let len = u32::from_be_bytes(leftover[1..5].try_into().unwrap()) as usize;
+                if leftover.len() >= 5 + len {
+                    leftover.drain(..5 + len);
                 } else {
                     leftover.clear();
                 }
-                tokio::spawn(async move {
-                    let mut buffer = leftover;
+            } else {
+                leftover.clear();
+            }
+            tokio::spawn(async move {
+                let mut buffer = leftover;
+                loop {
                     loop {
-                        loop {
-                            if buffer.len() < 5 {
-                                break;
-                            }
-                            let len = u32::from_be_bytes(buffer[1..5].try_into().unwrap()) as usize;
-                            if buffer.len() < 5 + len {
-                                break;
-                            }
-                            let message = buffer[5..5 + len].to_vec();
-                            buffer.drain(..5 + len);
-                            if client_tx.send(message).await.is_err() {
-                                return;
-                            }
+                        if buffer.len() < 5 {
+                            break;
                         }
-                        match body.data().await {
-                            Some(Ok(chunk)) => {
-                                let _ = body.flow_control().release_capacity(chunk.len());
-                                buffer.extend_from_slice(&chunk);
-                            }
-                            _ => return,
+                        let len = u32::from_be_bytes(buffer[1..5].try_into().unwrap()) as usize;
+                        if buffer.len() < 5 + len {
+                            break;
+                        }
+                        let message = buffer[5..5 + len].to_vec();
+                        buffer.drain(..5 + len);
+                        if client_tx.send(message).await.is_err() {
+                            return;
                         }
                     }
-                });
-                Some(tokio::spawn(api_provide_usb_devices(
-                    engine.clone(),
-                    client_rx,
-                    tx,
-                )))
-            } else if authorized && known_service {
-                Some(tokio::spawn(api_stream_produce(
-                    engine.clone(),
-                    method.to_string(),
-                    payload.clone(),
-                    tx,
-                )))
-            } else {
-                drop(tx);
-                None
-            };
-            let http_response = http::Response::builder()
-                .status(200)
-                .header("content-type", "application/grpc")
-                .body(())
-                .unwrap();
-            let Ok(mut send) = respond.send_response(http_response, false) else {
-                continue;
-            };
-            while let Some(message) = rx.recv().await {
-                if send
-                    .send_data(bytes::Bytes::from(grpc_web_frame(&message, false)), false)
-                    .is_err()
-                {
-                    break;
+                    match body.data().await {
+                        Some(Ok(chunk)) => {
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            buffer.extend_from_slice(&chunk);
+                        }
+                        _ => return,
+                    }
                 }
-            }
-            drop(rx);
-            let (status, message) = match producer {
-                Some(producer) => producer.await.unwrap_or((GRPC_OK, String::new())),
-                None if !authorized => (GRPC_UNAUTHENTICATED, "invalid authorization".to_string()),
-                None => (GRPC_UNIMPLEMENTED, format!("unknown service {path}")),
-            };
-            let mut trailers = http::HeaderMap::new();
-            trailers.insert("grpc-status", status.to_string().parse().unwrap());
-            if !message.is_empty() {
-                if let Ok(value) = message.parse() {
-                    trailers.insert("grpc-message", value);
-                }
-            }
-            let _ = send.send_trailers(trailers);
-            continue;
-        }
-        let (status, message, response) = if !authorized {
-            (
-                GRPC_UNAUTHENTICATED,
-                "invalid authorization".to_string(),
-                Vec::new(),
-            )
-        } else if path.contains("grpc.health.v1.Health") && method == "Check" {
-            let mut out = Vec::new();
-            proto_wire::int32(&mut out, 1, 1);
-            (GRPC_OK, String::new(), out)
-        } else if path.contains("daemon.StartedService") {
-            api_dispatch(&engine, method, &payload).await
+            });
+            Some(tokio::spawn(api_provide_usb_devices(
+                engine.clone(),
+                client_rx,
+                tx,
+            )))
+        } else if authorized && known_service {
+            Some(tokio::spawn(api_stream_produce(
+                engine.clone(),
+                method.to_string(),
+                payload.clone(),
+                tx,
+            )))
         } else {
-            (
-                GRPC_UNIMPLEMENTED,
-                format!("unknown service {path}"),
-                Vec::new(),
-            )
+            drop(tx);
+            None
         };
         let http_response = http::Response::builder()
             .status(200)
@@ -7654,11 +7618,22 @@ async fn handle_api_h2(engine: Arc<Engine>, stream: PrefixStream, service: Arc<o
             .body(())
             .unwrap();
         let Ok(mut send) = respond.send_response(http_response, false) else {
-            continue;
+            return;
         };
-        if status == GRPC_OK {
-            let _ = send.send_data(bytes::Bytes::from(grpc_web_frame(&response, false)), false);
+        while let Some(message) = rx.recv().await {
+            if send
+                .send_data(bytes::Bytes::from(grpc_web_frame(&message, false)), false)
+                .is_err()
+            {
+                break;
+            }
         }
+        drop(rx);
+        let (status, message) = match producer {
+            Some(producer) => producer.await.unwrap_or((GRPC_OK, String::new())),
+            None if !authorized => (GRPC_UNAUTHENTICATED, "invalid authorization".to_string()),
+            None => (GRPC_UNIMPLEMENTED, format!("unknown service {path}")),
+        };
         let mut trailers = http::HeaderMap::new();
         trailers.insert("grpc-status", status.to_string().parse().unwrap());
         if !message.is_empty() {
@@ -7667,7 +7642,46 @@ async fn handle_api_h2(engine: Arc<Engine>, stream: PrefixStream, service: Arc<o
             }
         }
         let _ = send.send_trailers(trailers);
+        return;
     }
+    let (status, message, response) = if !authorized {
+        (
+            GRPC_UNAUTHENTICATED,
+            "invalid authorization".to_string(),
+            Vec::new(),
+        )
+    } else if path.contains("grpc.health.v1.Health") && method == "Check" {
+        let mut out = Vec::new();
+        proto_wire::int32(&mut out, 1, 1);
+        (GRPC_OK, String::new(), out)
+    } else if path.contains("daemon.StartedService") {
+        api_dispatch(&engine, method, &payload).await
+    } else {
+        (
+            GRPC_UNIMPLEMENTED,
+            format!("unknown service {path}"),
+            Vec::new(),
+        )
+    };
+    let http_response = http::Response::builder()
+        .status(200)
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let Ok(mut send) = respond.send_response(http_response, false) else {
+        return;
+    };
+    if status == GRPC_OK {
+        let _ = send.send_data(bytes::Bytes::from(grpc_web_frame(&response, false)), false);
+    }
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("grpc-status", status.to_string().parse().unwrap());
+    if !message.is_empty() {
+        if let Ok(value) = message.parse() {
+            trailers.insert("grpc-message", value);
+        }
+    }
+    let _ = send.send_trailers(trailers);
 }
 
 /// Peek the h2c client preface; native gRPC clients send

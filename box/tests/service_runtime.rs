@@ -879,24 +879,36 @@ async fn dbus_test_read_message(
     }
 }
 
-async fn dbus_test_auth(stream: &mut tokio::net::UnixStream) {
-    // Read AUTH line, reply OK, read BEGIN.
+async fn dbus_test_auth(stream: &mut tokio::net::UnixStream) -> Vec<u8> {
+    // Read AUTH line, reply OK, read BEGIN; return any bytes
+    // read past the BEGIN line (the peer may pipeline its
+    // first message).
     let mut buffered = Vec::new();
     let mut chunk = [0u8; 1024];
-    while !buffered.windows(2).any(|w| w == b"\r\n") {
+    let auth_end = loop {
+        if let Some(pos) = buffered.windows(2).position(|w| w == b"\r\n") {
+            break pos + 2;
+        }
         let n = stream.read(&mut chunk).await.unwrap();
+        assert!(n > 0);
         buffered.extend_from_slice(&chunk[..n]);
-    }
+    };
+    buffered.drain(..auth_end);
     stream
         .write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")
         .await
         .unwrap();
-    let mut begin = Vec::new();
-    while !begin.windows(2).any(|w| w == b"\r\n") {
+    let begin_end = loop {
+        if let Some(pos) = buffered.windows(2).position(|w| w == b"\r\n") {
+            break pos + 2;
+        }
         let n = stream.read(&mut chunk).await.unwrap();
-        begin.extend_from_slice(&chunk[..n]);
-    }
-    assert!(String::from_utf8_lossy(&begin).contains("BEGIN"));
+        assert!(n > 0);
+        buffered.extend_from_slice(&chunk[..n]);
+    };
+    assert!(String::from_utf8_lossy(&buffered[..begin_end]).contains("BEGIN"));
+    buffered.drain(..begin_end);
+    buffered
 }
 
 /// Mock system bus: engine connection (Hello/RequestName,
@@ -910,8 +922,7 @@ fn spawn_mock_system_bus(path: std::path::PathBuf) {
     tokio::spawn(async move {
         // Engine connection.
         let (mut engine_stream, _) = listener.accept().await.unwrap();
-        dbus_test_auth(&mut engine_stream).await;
-        let mut buffered = Vec::new();
+        let mut buffered = dbus_test_auth(&mut engine_stream).await;
         // Hello -> ":1.0"
         let hello = dbus_test_read_message(&mut engine_stream, &mut buffered).await;
         let serial = u32::from_le_bytes(hello[8..12].try_into().unwrap());
@@ -939,8 +950,7 @@ fn spawn_mock_system_bus(path: std::path::PathBuf) {
         engine_stream.write_all(&reply).await.unwrap();
         // Client connection.
         let (mut client_stream, _) = listener.accept().await.unwrap();
-        dbus_test_auth(&mut client_stream).await;
-        let mut client_buffered = Vec::new();
+        let mut client_buffered = dbus_test_auth(&mut client_stream).await;
         let call = dbus_test_read_message(&mut client_stream, &mut client_buffered).await;
         engine_stream.write_all(&call).await.unwrap();
         let reply = dbus_test_read_message(&mut engine_stream, &mut buffered).await;
