@@ -718,7 +718,7 @@ pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
                 Some(v) => parse_http_client_ref(v, "remote rule_set http_client")?,
                 None => None,
             };
-            if http_client.is_some() && download_detour.is_some() {
+            if http_client.as_ref().is_some_and(|c| !c.is_empty()) && download_detour.is_some() {
                 // route/rule/rule_set_remote.go httpClient().
                 return Err(invalid(
                     "http_client is conflict with deprecated download_detour field",

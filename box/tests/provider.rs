@@ -739,8 +739,9 @@ async fn remote_provider_http_client_default_reference_and_inline() {
     assert_eq!(engine.provider_nodes("p"), ["p/node"]);
     assert_eq!(state.lock().unwrap().seen_user_agent, "client-agent");
 
-    // Inline detour actually used: detour to block fails download,
-    // detour to direct succeeds.
+    // Inline detour actually used: detour to block fails download.
+    // (Detour to an empty direct outbound errors upstream; see
+    // http_client.rs tests.)
     let json = format!(
         r#"{{
           "outbounds":[{{"type":"direct","tag":"direct"}},{{"type":"block","tag":"block"}}],

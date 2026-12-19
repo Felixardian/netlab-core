@@ -619,10 +619,10 @@ impl Engine {
             // tailscale) are not ported yet.
             bad.push(provider.summary());
         }
-        // http_clients are usable for provider/rule-set
-        // downloads; unusable fields error at use listing them
-        // (resolve_http_client), and an unused client never
-        // blocks startup (upstream lazy manager).
+        // http_clients: the default client is resolved at
+        // start (start_http_client_manager); other clients are
+        // lazy and an unused one never blocks startup
+        // (upstream lazy manager).
         for ns in &options.network_namespaces {
             bad.push(format!(
                 "network_namespace {}[{}] unimplemented",
@@ -710,6 +710,9 @@ impl Engine {
                 bad.join("; ")
             )));
         }
+        // common/httpclient manager Start: resolve (validate)
+        // the default http client before anything downloads.
+        self.start_http_client_manager()?;
         self.start_cache_file()?;
         self.ensure_geo_databases().await?;
         self.start_service_runtimes().await?;
@@ -1691,11 +1694,7 @@ impl Engine {
         );
         let client = self.resolve_http_client(
             &api.external_ui_http_client,
-            if api.external_ui_http_client.is_some() {
-                None
-            } else {
-                api.external_ui_download_detour.as_deref()
-            },
+            api.external_ui_download_detour.as_deref(),
         )?;
         // Conditional re-download only when content is present;
         // an empty directory must not accept a 304.

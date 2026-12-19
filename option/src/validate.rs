@@ -365,8 +365,64 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             check_dns_ref(tag, &format!("{what} domain_resolver"), problems);
         }
     };
+    // common/httpclient manager is lazy: only the default
+    // client (route.default_http_client, else the first
+    // entry) is resolved at Start, others at first use. An
+    // unreferenced client with a dangling detour/resolver
+    // therefore never blocks startup upstream; only check
+    // clients that are the default or referenced somewhere.
+    let mut referenced_http_clients: HashSet<String> = HashSet::new();
+    let mut collect_ref = |reference: &Option<HttpClientRef>| {
+        if let Some(HttpClientRef::Tag(tag)) = reference {
+            referenced_http_clients.insert(tag.clone());
+        }
+    };
+    for provider in &options.providers {
+        if let ProviderKind::Remote { http_client, .. } = &provider.kind {
+            collect_ref(http_client);
+        }
+    }
+    for set in &options.route.rule_sets {
+        if let RuleSetKind::Remote { http_client, .. } = &set.kind {
+            collect_ref(http_client);
+        }
+    }
+    for inbound in &options.inbounds {
+        if let crate::InboundKind::Hysteria2 {
+            realm: Some(realm), ..
+        } = &inbound.kind
+        {
+            collect_ref(&realm.http_client);
+        }
+    }
+    for outbound in &options.outbounds {
+        if let crate::OutboundKind::Hysteria2 {
+            realm: Some(realm), ..
+        } = &outbound.kind
+        {
+            collect_ref(&realm.http_client);
+        }
+    }
+    for service in &options.services {
+        collect_ref(&service.dashboard_http_client);
+        for verify in &service.verify_client_url {
+            collect_ref(&verify.http_client);
+        }
+    }
+    if let Some(api) = &options.experimental.clash_api {
+        collect_ref(&api.external_ui_http_client);
+    }
+    let default_http_client_tag = options
+        .route
+        .default_http_client
+        .as_deref()
+        .or_else(|| options.http_clients.first().map(|c| c.tag.as_str()));
     for client in &options.http_clients {
-        check_http_client(client, &format!("http_clients[{}]", client.tag), problems);
+        if Some(client.tag.as_str()) == default_http_client_tag
+            || referenced_http_clients.contains(client.tag.as_str())
+        {
+            check_http_client(client, &format!("http_clients[{}]", client.tag), problems);
+        }
     }
     if let Some(tag) = &options.route.default_http_client {
         if !http_client_tags.contains(tag.as_str()) {
@@ -457,6 +513,13 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                 problems,
             );
         }
+    }
+    if let Some(api) = &options.experimental.clash_api {
+        check_http_client_ref(
+            &api.external_ui_http_client,
+            "experimental.clash_api external_ui_http_client",
+            problems,
+        );
     }
     for server in &options.dns.servers {
         match &server.kind {

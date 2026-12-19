@@ -7,11 +7,14 @@
 //! Deviations: realm + dialer detour errors explicitly
 //! (official ListenPacket rides the detour; our detour packet
 //! relay has no stable local address for STUN/punch); control
-//! HTTP is HTTP/1.1 (see transport::realm).
+//! HTTP is HTTP/1.1 (see transport::realm), so an http_client
+//! with version 2/3 and disable_version_fallback, or engine
+//! "apple", errors explicitly instead of speaking h2/h3;
+//! versions with fallback use HTTP/1.1.
 
 use adapter::DialContext;
 use common::{msg, BoxStream, CoreError, LogLevel, Target};
-use option::{HttpClient, HttpClientRef, Hy2Realm, TlsOptions};
+use option::{HttpClient, HttpClientRef, Hy2Realm};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -27,6 +30,8 @@ fn resolve_http_client(
     engine: &Arc<dyn DialContext>,
     realm: &Hy2Realm,
 ) -> Result<HttpClient, CoreError> {
+    // common/httpclient ResolveTransport: an empty client is a
+    // fresh direct transport; the route default does not apply.
     let options = engine.options();
     let client = match &realm.http_client {
         Some(HttpClientRef::Tag(tag)) => options
@@ -36,29 +41,23 @@ fn resolve_http_client(
             .cloned()
             .ok_or_else(|| msg(format!("http_client not found: {tag}")))?,
         Some(HttpClientRef::Inline(client)) => (**client).clone(),
-        None => {
-            if let Some(tag) = &options.route.default_http_client {
-                options
-                    .http_clients
-                    .iter()
-                    .find(|c| &c.tag == tag)
-                    .cloned()
-                    .ok_or_else(|| msg(format!("http_client not found: {tag}")))?
-            } else {
-                HttpClient::default()
-            }
-        }
+        None => HttpClient::default(),
     };
-    let problems = client.unimplemented_problems();
-    if !problems.is_empty() {
+    if client.engine.as_deref() == Some("apple") {
+        return Err(msg(
+            "Apple HTTP engine is not available on non-Apple platforms \
+             (engine \"apple\" unimplemented in this kernel)",
+        ));
+    }
+    if client.version >= 2 && client.disable_version_fallback {
         return Err(msg(format!(
-            "http_client{}: unimplemented fields: {}",
+            "http_client{}: version({}) with disable_version_fallback              unimplemented for realm control HTTP (HTTP/1.1 only)",
             if client.tag.is_empty() {
                 String::new()
             } else {
                 format!("[{}]", client.tag)
             },
-            problems.join(", ")
+            client.version
         )));
     }
     Ok(client)
@@ -84,7 +83,55 @@ pub fn control_client(
                 meta: Default::default(),
             };
             let mut stream: BoxStream = if let Some(detour) = &client.detour {
-                engine.dial_detour(Some(detour), &target).await?
+                // common/dialer/detour.go: detour to an empty
+                // direct outbound errors (explicit http_client
+                // detours are not exempt).
+                if let Some(outbound) = engine.options().outbounds.iter().find(|o| &o.tag == detour)
+                {
+                    if let option::OutboundKind::Direct {
+                        detour: inner,
+                        domain_resolver,
+                    } = &outbound.kind
+                    {
+                        let resolver_empty = domain_resolver
+                            .as_ref()
+                            .is_none_or(|r| r.server.is_none() && r.strategy.is_none());
+                        if inner.is_none()
+                            && resolver_empty
+                            && outbound.dialer.is_empty()
+                            && outbound.network.is_empty()
+                        {
+                            return Err(msg("detour to an empty direct outbound makes no sense"));
+                        }
+                    }
+                }
+                // Detour with a domain_resolver resolves first,
+                // then dials the IP through the detour.
+                let resolver = client.domain_resolver.as_ref();
+                if let Some(server) = resolver.and_then(|r| r.server_tag()) {
+                    let strategy = resolver.and_then(|r| r.strategy.as_deref());
+                    let ips = engine
+                        .resolve_domain(&host, Some(server), strategy, "", true)
+                        .await?;
+                    let mut last_err = msg("realm control host did not resolve");
+                    let mut connected = None;
+                    for ip in ips {
+                        let ip_target = Target {
+                            host: ip.to_string(),
+                            ..target.clone()
+                        };
+                        match engine.dial_detour(Some(detour), &ip_target).await {
+                            Ok(stream) => {
+                                connected = Some(stream);
+                                break;
+                            }
+                            Err(e) => last_err = e,
+                        }
+                    }
+                    connected.ok_or(last_err)?
+                } else {
+                    engine.dial_detour(Some(detour), &target).await?
+                }
             } else {
                 let resolver = client.domain_resolver.as_ref();
                 let default_resolver = engine.options().route.default_domain_resolver.as_ref();
@@ -116,18 +163,11 @@ pub fn control_client(
                 Box::pin(connected.ok_or(last_err)?)
             };
             if https {
-                let mut tls =
-                    client
-                        .tls
-                        .clone()
-                        .filter(|t| t.enabled)
-                        .unwrap_or_else(|| TlsOptions {
-                            enabled: true,
-                            ..Default::default()
-                        });
-                if tls.alpn.is_empty() {
-                    tls.alpn = vec!["http/1.1".into()];
-                }
+                // client.go: TLS forced enabled, fields
+                // retained; ALPN overwritten per version.
+                let mut tls = client.tls.clone().unwrap_or_default();
+                tls.enabled = true;
+                tls.alpn = vec!["http/1.1".into()];
                 stream = transport::tls::tls_wrap(stream, &tls, &host).await?;
             }
             Ok(stream)

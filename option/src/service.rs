@@ -44,8 +44,9 @@
 use crate::inbound::{parse_inbound_tls, parse_listen};
 use crate::{
     check_keys, get_bool, get_str, get_str_list, get_u16, invalid, obj_of, opt_resolver,
-    parse_dialer_options, parse_duration, parse_headers, parse_memory_bytes, parse_tls,
-    ConfigError, DomainResolver, InboundTlsOptions, ListenOptions, TlsOptions, DIALER_UNIMPL,
+    parse_dialer_options, parse_duration, parse_headers, parse_memory_bytes, parse_quic, parse_tls,
+    ConfigError, DomainResolver, InboundTlsOptions, ListenOptions, QuicOptions, TlsOptions,
+    DIALER_UNIMPL,
 };
 use serde_json::{Map, Value};
 
@@ -657,14 +658,13 @@ pub(crate) fn parse_certificate_provider(
 /// tag/engine/version/disable_version_fallback/headers +
 /// HTTP2/QUIC tuning + outbound TLS + DialerOptions).
 ///
-/// Runtime (engine provider/rule-set downloads): headers, detour,
-/// domain_resolver/domain_strategy and tls are honored over
-/// HTTP/1.1. Deviations (explicit at use, never silent): engine
-/// "apple" (platform URLSession) and version 2/3 with
-/// disable_version_fallback are unimplemented — without the
-/// disable flag, version 0/2/3 fall back to HTTP/1.1 as Go's
-/// version fallback would; HTTP2/QUIC tuning fields and
-/// unimplemented dialer fields error listing all of them.
+/// Runtime: `engine::http_client` (common/httpclient): version
+/// 0/2 = HTTP/2 with HTTP/1.1 fallback + per-authority fallback
+/// memory, version 3 = HTTP/3 racing the HTTP/2 fallback after
+/// `fallback_delay` (default 300ms) with broken-authority
+/// backoff, version 1 = HTTP/1.1; `disable_version_fallback`
+/// pins the version. Deviation (explicit at use): engine
+/// "apple" (Darwin URLSession) is not ported and errors.
 #[derive(Debug, Clone, Default)]
 pub struct HttpClient {
     pub tag: String,
@@ -672,27 +672,55 @@ pub struct HttpClient {
     pub version: i64,
     pub disable_version_fallback: bool,
     pub headers: Vec<(String, String)>,
+    /// HTTP2Options + QUICOptions flattened (option/http.go);
+    /// which fields are accepted depends on `version`.
+    pub quic: QuicOptions,
     pub tls: Option<TlsOptions>,
     pub detour: Option<String>,
     pub domain_resolver: Option<DomainResolver>,
     pub dialer: common::DialerOptions,
-    /// Fields set in config that the download runtime cannot
-    /// honor (HTTP2/QUIC tuning, dialer socket options, ...).
-    pub unimplemented: Vec<String>,
+    /// Internal (option/http.go DefaultOutbound): the implicit
+    /// default client dials through the default outbound
+    /// (route.final, else first outbound, else implicit
+    /// direct) instead of directly. Never set from JSON.
+    pub default_outbound: bool,
+    /// Internal (DisableEmptyDirectCheck): legacy
+    /// download_detour clients may detour to an empty direct
+    /// outbound; explicit http_client detours may not
+    /// (common/dialer/detour.go). Never set from JSON.
+    pub disable_empty_direct_check: bool,
 }
 
 impl HttpClient {
-    /// Problems that make this client unusable for a download,
-    /// listed all at once (empty = usable).
-    pub fn unimplemented_problems(&self) -> Vec<String> {
-        let mut problems = self.unimplemented.clone();
-        if self.engine.as_deref() == Some("apple") {
-            problems.push("engine(apple)".to_string());
-        }
-        if self.version >= 2 && self.disable_version_fallback {
-            problems.push(format!("version({})", self.version));
-        }
-        problems
+    /// option/http.go HTTPClientOptions.IsEmpty: an empty
+    /// inline client means "no explicit client" (the default
+    /// transport applies where the caller uses one). The
+    /// internal flags do not count, mirroring upstream.
+    pub fn is_empty(&self) -> bool {
+        self.tag.is_empty()
+            && self.engine.is_none()
+            && self.version == 0
+            && !self.disable_version_fallback
+            && self.headers.is_empty()
+            && self.quic.idle_timeout.is_none()
+            && self.quic.keep_alive_period.is_none()
+            && self.quic.stream_receive_window.is_none()
+            && self.quic.connection_receive_window.is_none()
+            && self.quic.max_concurrent_streams == 0
+            && self.quic.initial_packet_size == 0
+            && !self.quic.disable_path_mtu_discovery
+            && self.tls.is_none()
+            && self.detour.is_none()
+            && self.domain_resolver.as_ref().is_none_or(|r| {
+                r.server.is_none()
+                    && r.strategy.is_none()
+                    && !r.disable_cache
+                    && r.rewrite_ttl.is_none()
+                    && r.timeout.is_none()
+                    && !r.disable_optimistic_cache
+                    && r.client_subnet.is_none()
+            })
+            && self.dialer.is_empty()
     }
 }
 
@@ -703,6 +731,17 @@ impl HttpClient {
 pub enum HttpClientRef {
     Tag(String),
     Inline(Box<HttpClient>),
+}
+
+impl HttpClientRef {
+    /// A tag reference is never empty (IsEmpty checks Tag
+    /// first); an inline client is empty when all fields are.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            HttpClientRef::Tag(_) => false,
+            HttpClientRef::Inline(client) => client.is_empty(),
+        }
+    }
 }
 
 fn parse_http_client_object(
@@ -735,7 +774,8 @@ fn parse_http_client_object(
     let engine = get_str(obj, "engine").filter(|s| !s.is_empty());
     if let Some(engine) = &engine {
         if !["go", "apple"].contains(&engine.as_str()) {
-            return Err(invalid(format!("{what}: unknown engine: {engine}")));
+            // common/httpclient NewTransport.
+            return Err(invalid(format!("unknown HTTP engine: {engine}")));
         }
     }
     let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
@@ -743,41 +783,41 @@ fn parse_http_client_object(
         // option/http.go unmarshalHTTPVersionOptions.
         return Err(invalid(format!("unknown HTTP version: {version}")));
     }
-    // option/http.go: version 1 takes no HTTP2/QUIC fields,
-    // version 0/2 no QUIC-only fields. Setting them is an
-    // upstream unknown-field error; here they are recorded as
-    // unimplemented (the download runtime is HTTP/1.1).
-    let unimplemented: Vec<String> = [
-        "idle_timeout",
-        "keep_alive_period",
-        "stream_receive_window",
-        "connection_receive_window",
-        "max_concurrent_streams",
-        "initial_packet_size",
-        "disable_path_mtu_discovery",
-    ]
-    .into_iter()
-    .filter(|k| {
-        obj.get(*k).is_some_and(|v| {
-            !v.is_null()
-                && v != &Value::Bool(false)
-                && v != &Value::from(0)
-                && v != &Value::String(String::new())
-        })
-    })
-    .map(str::to_string)
-    .collect();
+    // option/http.go unmarshalHTTPVersionOptions: version 1
+    // takes no HTTP2/QUIC tuning fields, version 0/2 no
+    // QUIC-only fields; setting one is an unknown-field error
+    // upstream (presence counts, even at the zero value).
+    let tuning: &[&str] = match version {
+        1 => &[
+            "idle_timeout",
+            "keep_alive_period",
+            "stream_receive_window",
+            "connection_receive_window",
+            "max_concurrent_streams",
+            "initial_packet_size",
+            "disable_path_mtu_discovery",
+        ],
+        0 | 2 => &["initial_packet_size", "disable_path_mtu_discovery"],
+        _ => &[],
+    };
+    for field in tuning {
+        if obj.get(*field).is_some_and(|v| !v.is_null()) {
+            return Err(invalid(format!("{what}: unknown field \"{field}\"")));
+        }
+    }
     Ok(HttpClient {
         tag: if require_tag { tag } else { String::new() },
         engine,
         version,
         disable_version_fallback: get_bool(obj, "disable_version_fallback"),
         headers: parse_headers(obj, what)?,
+        quic: parse_quic(obj, what)?,
         tls: parse_tls(obj, what)?,
         detour: get_str(obj, "detour").filter(|s| !s.is_empty()),
         domain_resolver: opt_resolver(obj)?,
         dialer: parse_dialer_options(obj, what)?,
-        unimplemented,
+        default_outbound: false,
+        disable_empty_direct_check: false,
     })
 }
 

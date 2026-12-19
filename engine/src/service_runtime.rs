@@ -1540,7 +1540,7 @@ struct DerpState {
     clients: Mutex<HashMap<[u8; 32], Arc<DerpClient>>>,
     watchers: Mutex<Vec<tokio::sync::mpsc::Sender<Vec<u8>>>>,
     verify_keys: Vec<[u8; 32]>,
-    verify_urls: Vec<(String, option::HttpClient)>,
+    verify_urls: Vec<(String, crate::http_client::HttpTransport)>,
     /// Remote peer key -> (mesh connection id, frame sender)
     /// (derpserver AddPacketForwarder).
     #[allow(clippy::type_complexity)]
@@ -2377,7 +2377,7 @@ async fn start_derp(engine: &Arc<Engine>, service: &option::Service) -> Result<(
     let mut verify_urls = Vec::new();
     for (index, verify) in service.verify_client_url.iter().enumerate() {
         let client = engine
-            .resolve_http_client(&verify.http_client, None)
+            .resolve_http_client_direct(&verify.http_client)
             .map_err(|e| msg(format!("verify_client_url[{index}]: {e}")))?;
         verify_urls.push((verify.url.clone(), client));
     }
@@ -4104,7 +4104,7 @@ async fn dashboard_fetch(
         format!("dashboard: updating dashboard from URL: {url}"),
     );
     let client = engine
-        .resolve_http_client(&service.dashboard_http_client, None)
+        .resolve_http_client_direct(&service.dashboard_http_client)
         .map_err(|e| msg(format!("create dashboard http client: {e}")))?;
     let response = engine.http_get(&url, None, etag, &client).await?;
     match response.status {

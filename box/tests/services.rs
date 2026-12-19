@@ -872,7 +872,7 @@ async fn external_ui_download_serve_and_failure_does_not_block() {
               "external_controller": "127.0.0.1:0",
               "external_ui": {ui:?},
               "external_ui_download_url": "http://{server_addr}/gh-pages.zip",
-              "external_ui_http_client": {{"detour": "direct"}}
+              "external_ui_http_client": {{"headers": {{"X-Test": "ui"}}}}
             }}
           }}
         }}"#,

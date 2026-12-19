@@ -23,6 +23,7 @@
 pub mod dns;
 pub mod geo;
 pub mod host;
+pub mod http_client;
 pub mod inbounds;
 #[cfg(target_os = "linux")]
 pub mod linux_tun;
@@ -80,6 +81,10 @@ pub struct Engine {
         tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<tor::TorClient>>>>>,
     naive_clients: Mutex<HashMap<String, Arc<naive::NaiveClient>>>,
     http_clients: Mutex<HashMap<String, Arc<protocol::HttpClient>>>,
+    /// Shared http_client transports by tag (common/httpclient
+    /// manager sharedTransports + implicit default): connection
+    /// pools, HTTP/2 fallback memory, HTTP/3 broken backoff.
+    pub(crate) http_transports: Mutex<HashMap<String, Arc<http_client::SharedHttpTransport>>>,
     pub(crate) quic_clients: Mutex<HashMap<String, Arc<quic::QuicCache>>>,
     /// Provider-injected nodes by full tag (`<provider>/<node>`).
     pub(crate) dynamic: Mutex<HashMap<String, option::Outbound>>,
@@ -379,6 +384,7 @@ impl Engine {
             tor_clients: tokio::sync::Mutex::new(HashMap::new()),
             naive_clients: Mutex::new(HashMap::new()),
             http_clients: Mutex::new(HashMap::new()),
+            http_transports: Mutex::new(HashMap::new()),
             quic_clients: Mutex::new(HashMap::new()),
             dynamic: Mutex::new(HashMap::new()),
             providers_state: Mutex::new(HashMap::new()),

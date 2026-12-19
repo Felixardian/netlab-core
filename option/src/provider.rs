@@ -435,7 +435,7 @@ pub(crate) fn parse_provider(v: &Value, index: usize) -> Result<Provider, Config
                 Some(v) => parse_http_client_ref(v, "remote provider http_client")?,
                 None => None,
             };
-            let http_client_nonempty = http_client.is_some();
+            let http_client_nonempty = http_client.as_ref().is_some_and(|c| !c.is_empty());
             if user_agent.is_some() && http_client_nonempty {
                 return Err(invalid(
                     "user_agent conflicts with http_client: configure User-Agent via http_client.headers instead",
