@@ -215,9 +215,22 @@ async fn clash_api_http_chain() {
     let (status, body) = http(api, "GET", "/traffic", Some("s3cret"), None).await;
     assert_eq!(status, 200);
     assert!(body.contains("\"up\""), "{body}");
-    let (status, body) = http(api, "GET", "/logs?level=info", Some("s3cret"), None).await;
+    // /logs is a live observable subscription upstream: entries
+    // from before subscribing are not replayed.
+    let logs = tokio::spawn(http(api, "GET", "/logs?level=info", Some("s3cret"), None));
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        engine
+            .logger()
+            .log(singbox::LogLevel::Info, "live log probe");
+        if logs.is_finished() {
+            break;
+        }
+    }
+    let (status, body) = logs.await.unwrap();
     assert_eq!(status, 200);
-    assert!(body.contains("sing-box started"), "{body}");
+    assert!(body.contains("live log probe"), "{body}");
+    assert!(!body.contains("sing-box started"), "{body}");
     let (status, _) = http(api, "GET", "/logs?level=bogus", Some("s3cret"), None).await;
     assert_eq!(status, 400);
     // panel endpoints: memory/providers/group shapes
