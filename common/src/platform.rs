@@ -1375,14 +1375,25 @@ pub async fn bind_tcp_listener(
 /// (clash_api/v2ray_api/derp/...) use this instead of raw
 /// `TcpListener::bind`.
 pub async fn bind_tcp_listener_str(listen: &str) -> io::Result<tokio::net::TcpListener> {
+    bind_tcp_listener_str_with_options(listen, &DialerOptions::default()).await
+}
+
+/// Like [`bind_tcp_listener_str`], honoring listen dialer
+/// options (netns / bind_interface / routing mark ...):
+/// service listen options carry them in `ListenOptions.dialer`
+/// (common/netns: the listener lives in the named namespace).
+pub async fn bind_tcp_listener_str_with_options(
+    listen: &str,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::TcpListener> {
     let (host, port) = crate::addr::split_host_port(listen, 0);
     let host = if host.is_empty() { "0.0.0.0" } else { &host };
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return bind_tcp_listener(SocketAddr::new(ip, port), &DialerOptions::default()).await;
+        return bind_tcp_listener(SocketAddr::new(ip, port), options).await;
     }
     let mut last_err = io::Error::new(io::ErrorKind::NotFound, "listen host did not resolve");
     for addr in tokio::net::lookup_host((host, port)).await? {
-        match bind_tcp_listener(addr, &DialerOptions::default()).await {
+        match bind_tcp_listener(addr, options).await {
             Ok(listener) => return Ok(listener),
             Err(error) => last_err = error,
         }
@@ -1394,13 +1405,23 @@ pub async fn bind_tcp_listener_str(listen: &str) -> io::Result<tokio::net::TcpLi
 /// (resolved service, derp STUN, ...). Listener-facing: no
 /// protect, like [`bind_udp_listener`].
 pub async fn bind_udp_listener_host(host: &str, port: u16) -> io::Result<tokio::net::UdpSocket> {
+    bind_udp_listener_host_with_options(host, port, &DialerOptions::default()).await
+}
+
+/// Like [`bind_udp_listener_host`], honoring listen dialer
+/// options (netns / bind_interface / routing mark ...).
+pub async fn bind_udp_listener_host_with_options(
+    host: &str,
+    port: u16,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::UdpSocket> {
     let host = if host.is_empty() { "0.0.0.0" } else { host };
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return bind_udp_listener(SocketAddr::new(ip, port), &DialerOptions::default()).await;
+        return bind_udp_listener(SocketAddr::new(ip, port), options).await;
     }
     let mut last_err = io::Error::new(io::ErrorKind::NotFound, "listen host did not resolve");
     for addr in tokio::net::lookup_host((host, port)).await? {
-        match bind_udp_listener(addr, &DialerOptions::default()).await {
+        match bind_udp_listener(addr, options).await {
             Ok(socket) => return Ok(socket),
             Err(error) => last_err = error,
         }

@@ -339,7 +339,7 @@ pub(crate) async fn start_derp(
     if service.stun_enabled {
         let listen = service.stun_listen.clone().unwrap_or_default();
         let (host, port) = listen.udp_bind();
-        let socket = common::bind_udp_listener_host(&host, port)
+        let socket = common::bind_udp_listener_host_with_options(&host, port, &listen.dialer)
             .await
             .map_err(|e| msg(format!("derp stun listen error: {e}")))?;
         tokio::spawn(async move {

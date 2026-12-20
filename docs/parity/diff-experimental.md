@@ -211,3 +211,10 @@ never intercepts a query. E15 subject deleted by user
 decision (see removal update above); explicit parse
 errors stand.
 Pending coordinator merge + CI/Interop evidence.
+
+### Update (stage-3 re-inventory, 2026-12-21)
+
+E14 residual narrowed:
+`singbox_outbound_urltest_timestamp_seconds` emits
+per-outbound series from the urltest history store.
+Remaining E14: multiplex warm, `go_version="rust"` (A).

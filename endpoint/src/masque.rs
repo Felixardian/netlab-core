@@ -402,6 +402,38 @@ fn expand_path(path: &str) -> String {
     template.replace("{target}", "*").replace("{ipproto}", "*")
 }
 
+/// Server-side template match (transport/masque template):
+/// the configured path is a URI template whose
+/// {target}/{ipproto} variables (and literal `*` from an
+/// expanded client path) match one path segment each;
+/// every other segment must match exactly. Query strings
+/// are not part of the template.
+fn path_matches(template: &str, actual: &str) -> bool {
+    let template = if template.is_empty() {
+        DEFAULT_PATH
+    } else {
+        template
+    };
+    let actual = actual.split('?').next().unwrap_or(actual);
+    let mut template_segments = template.split('/');
+    let mut actual_segments = actual.split('/');
+    loop {
+        match (template_segments.next(), actual_segments.next()) {
+            (None, None) => return true,
+            (Some(expected), Some(got)) => {
+                if matches!(expected, "{target}" | "{ipproto}" | "*") {
+                    if got.is_empty() {
+                        return false;
+                    }
+                } else if expected != got {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// h3_congestion_control=none: unbounded window, loss ignored
 /// (option/h3_congestion.go).
 #[derive(Debug)]
@@ -1220,6 +1252,12 @@ async fn serve_connection(
             "masque-server {tag}: not a CONNECT-IP request"
         )));
     }
+    if !path_matches(&options.path, &header(":path")) {
+        reject("404").await;
+        return Err(msg(format!(
+            "masque-server {tag}: path does not match the configured template"
+        )));
+    }
     let username = match check_basic_auth(options, &header("authorization")) {
         Some(username) => username,
         None => {
@@ -1809,6 +1847,14 @@ async fn serve_tcp_connection(
                 let _ = respond.send_response(response, true);
                 continue;
             }
+            if !path_matches(
+                &options.path,
+                request.uri().path_and_query().map_or("", |pq| pq.as_str()),
+            ) {
+                let response = http::Response::builder().status(404).body(()).unwrap();
+                let _ = respond.send_response(response, true);
+                continue;
+            }
             let Some(username) = check_basic_auth(&options, &auth) else {
                 let response = http::Response::builder().status(401).body(()).unwrap();
                 let _ = respond.send_response(response, true);
@@ -1904,6 +1950,15 @@ async fn serve_tcp_connection(
             .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
             .await;
         return Err(msg(format!("masque-server {tag}: not a CONNECT request")));
+    }
+    let request_path = request_line.split_whitespace().nth(1).unwrap_or_default();
+    if !path_matches(&options.path, request_path) {
+        let _ = tls_stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Err(msg(format!(
+            "masque-server {tag}: path does not match the configured template"
+        )));
     }
     let Some(username) = check_basic_auth(&options, &auth) else {
         let _ = tls_stream
@@ -2177,6 +2232,21 @@ mod tests {
             .decode(&[0x00, 0x00, 0xc0 | 25], None)
             .unwrap();
         assert_eq!(decoded, vec![(":status".to_string(), "200".to_string())]);
+    }
+
+    #[test]
+    fn server_path_template_match() {
+        // Default template: {target}/{ipproto} are segment
+        // wildcards, expanded `*` from our own client too.
+        assert!(path_matches("", "/.well-known/masque/ip/*/*/"));
+        assert!(path_matches("", "/.well-known/masque/ip/1.2.3.4/17/"));
+        assert!(!path_matches("", "/other/ip/*/*/"));
+        assert!(!path_matches("", "/.well-known/masque/ip/*/"));
+        assert!(!path_matches("", "/.well-known/masque/ip//17/"));
+        assert!(path_matches("/custom/{target}/", "/custom/example/"));
+        assert!(!path_matches("/custom/{target}/", "/custom/a/b/"));
+        assert!(path_matches("/fixed", "/fixed?x=1"));
+        assert!(!path_matches("/fixed", "/fixed/"));
     }
 
     #[test]

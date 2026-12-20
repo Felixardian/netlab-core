@@ -303,11 +303,27 @@ impl Engine {
                 })
                 .collect(),
         );
+        let mut timestamps: Vec<(String, i64)> = self
+            .urltest_history
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(tag, entry)| entry.map(|(unix_ms, _)| (tag.clone(), unix_ms / 1000)))
+            .collect();
+        timestamps.sort();
         series(
             "Unix timestamp of the latest outbound URL test.",
             "singbox_outbound_urltest_timestamp_seconds",
             "gauge",
-            Vec::new(),
+            timestamps
+                .iter()
+                .map(|(tag, seconds)| {
+                    format!(
+                        "singbox_outbound_urltest_timestamp_seconds{{outbound=\"{}\"}} {seconds}",
+                        label(tag)
+                    )
+                })
+                .collect(),
         );
         let mut api_rows: Vec<_> = state
             .api_metrics

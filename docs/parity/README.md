@@ -80,3 +80,170 @@ be removed without changing behaviour; none were deleted
 blindly. The smoltcp TUN fallback was removed 2026-12-21
 at the user's direction; the real-device TUN matrix in
 `docs/vm-verification.md` gates the own engine directly.
+
+## Stage-3 residual re-inventory (2026-12-21)
+
+Re-counted every residual sub-item named in the per-segment
+status lines and Update sections above, verified against the
+tree at `38519fb` (stale entries already closed by the
+stage-4/5 lines are listed separately below and not counted).
+Classification: **A** documented superset/deviation kept,
+**B** explicit error (named field/type, never silent),
+**C** blocked on real-device/privileged/other-OS evidence,
+**D** directly fixable in code. User decisions stand and are
+not reopened: tailscale/tailcat/cloudflared/ebpf/MitM/
+modules/scripts deleted-or-explicit-error, SSTP pending
+(explicit error).
+
+### D — fixed in this pass (6 sub-items)
+
+- EP11 masque-server `path` template now enforced on
+  v1 (404), v2 (404) and v3 (404) handlers
+  (`endpoint/src/masque.rs::path_matches`, unit test
+  `server_path_template_match`).
+- S2 `Status.goroutines` reports the OS thread count
+  (NumGoroutine equivalent, same source clash/
+  observability/v2ray already used) instead of 0.
+- S2 `GroupItem.urlTestTime` filled from the urltest
+  history store (`history.Time.Unix()` seconds, field 3;
+  delay from the same entry), real-tag keyed like
+  `readGroups`.
+- E14 `singbox_outbound_urltest_timestamp_seconds` now
+  emits per-outbound series from the history store
+  instead of an empty family.
+- NN7 service listen netns: service TCP listeners
+  (`serve_tcp_inner`), derp STUN and resolved UDP now bind
+  through `bind_*_with_options` with `ListenOptions.dialer`
+  (netns/bind/mark), like inbound listeners.
+- NN7 socks/mixed UDP-associate relay socket binds with
+  the inbound listen dialer instead of defaults.
+  Remaining NN7: TUN inbound netns stays explicit-error
+  (B), real netns creation still needs CAP_SYS_ADMIN
+  evidence (C).
+
+### A — documented superset/deviation kept (40)
+
+L5 per-instance log tags only on connection logs; D12
+legacy-mode detection approximate; D23 rcode names
+case-insensitive (superset); D27 local default resolver
+synthesis; C2 process-global certificate store (last
+engine wins); C4 provider validation at parse time vs
+official construction time; H5 referenced http_client
+validation at parse time vs official lazy; EP5 WireGuard
+`workers` accepted-and-ignored (documented); EP10 MASQUE
+client no pool/reconnect, no ICMP error synthesis, route
+advertisement not enforced; EP12+S1 no build-tag surface
+(superset); GEN-03 `w`/`y` durations in provider fields;
+OUT-03 `del_host` extension; OUT-09 anytls default
+`client_metadata` shape matches, exact upstream string
+unverified; OUT-11 snell v4/v5 tls-obfs accepted
+(superset); OUT-15 hy2 bbr_profile BBRv1-style sender,
+server brutal_debug not per-connection; OUT-21/IN-35
+multiplex brutal not set on protocol-wrapped underlay
+(no fd); OUT-22 `udp_gso` no-op (wire-identical);
+R2 `udp_connect` carried to metadata, no consumer;
+R5 host protect mandatory (awaiting user confirmation);
+S2 auth-pending never surfaces (config-credential sync
+auth); S2 tunnelInfo.dns empty (negotiated DNS not
+retained); S2 network-quality not the official parallel
+load algorithm; S2 SubscribeServiceStatus only STARTED;
+S6 heap-dump/GC-release no Rust equivalent; S7 h2 bridge
+64MiB body cap (413) and RFC 8441 upgrade superset;
+S8 ssm/ccm/ocm per-field deep-check may still have
+unexamined corners; E1 bbolt buckets not inline,
+whole-tree rewrite, no lock off-unix; E3 rdrc stored,
+no responseChecker consumer (no legacy address-limit
+DNS condition modeled); E5 no runtime resetDB; E6
+external_ui download behind startup with 300s cap
+(prism.13 startup-stall deviation); E8 clash memory is
+RSS, version string pinned to the locked baseline;
+E10 v2ray stats user taken from auth_user; E13 debug
+runtime knobs accepted-and-logged, pprof profiles 501;
+E14 observability multiplex-warm absent,
+`go_version="rust"`; N3 NTP detour via provider node may
+miss first sync, periodic recovery; N4 NTP offset seam
+process-global (last sync wins); N6 no pause/wake
+re-sync or Close hook (Weak loop exits on engine drop);
+IN-30/IN-33 TUN data-plane residuals in `TUN.md` gap
+list (RACK/FRTO, BBR pacing, literal netstack, non-echo
+ICMP generation, IPv6 extension-chain fragments, …);
+EP2 on-demand endpoint controller exists, no reference
+manager drives it; S3 resolved SetLink bind interface
+name unmodeled.
+
+### B — explicit error (34)
+
+User-decision group (8): tailscale endpoint, tailcat
+(inbound/outbound/service refs), cloudflared, ebpf
+inbound (removed), experimental.mitm, http_rewrite,
+scripts, modules — plus SSTP pending decision (9th,
+counted in the 34). D5 DNS-server tls sub-fields;
+D27 endpoint-class DNS servers; EP1 endpoint
+`tcp_congestion_control=bbr` / `gso` off-system;
+EP2 endpoint `system` (and on_demand at start);
+EP7 IKEv2 rekey/MOBIKE/transport-mode/AH/ESN/CBC/TCP/
+post_quantum; EP8 OpenConnect non-anyconnect flavors,
+mobile/csd/hip/tncc/fortinet/token, compression frames;
+EP9 OpenVPN renegotiation, route_no_pull, push
+dns_servers metadata; IN-06/X8 vless inbound
+`decryption`; IN-17 `set_system_proxy`; IN-34/OUT-20
+kernel TLS, tls spoof, ECH residue (QUIC server ECH,
+retry_configs, client-auth/provider combos, ECH+uTLS
+fingerprint, P-256/P-384 KEMs), non-go TLS engines;
+OUT-12 bridge off Linux; OUT-13 tor pluggable
+transports and external-process fields; OUT-14 http
+`udp_fast_open`; OUT-11 snell psk multi-user shaped;
+R2 `tls_spoof`; S2 tailscale ssh/taildrop send;
+S4 derp verify against real tailscale/tailcat;
+X2 REALITY HelloRetryRequest; X3 ShadowTLS v3 TLS 1.2
+fallback; X4 TLS 1.0/1.1; X5 curve_preferences
+P521/X25519MLKEM768 (mixed lists error naming them);
+X6 QUIC `disable_sni` without insecure; X9 v2ray-plugin
+`mode=quic`; GEN-01 official fields Rust does not model
+(unknown/unimplemented, never silent); NN7 TUN inbound
+netns; IN-32 TUN platform surface off Linux
+(darwin/windows route backends, Android variants);
+C3 tailscale certificate provider; H6 http_client
+`engine=apple`.
+
+### C — real-device / privileged / other-OS evidence (16)
+
+NN1 unshare netns creation (CAP_SYS_ADMIN; CI sudo only);
+C1 Android JNI KeyStore / per-app network-security-config
+and Windows system store; C3 real ACME CA issuance;
+EP7/EP8 real IKEv2/OpenConnect server interop;
+IN-33 Android ping socket; IN-35/OUT-21 TCP Brutal
+kernel module; S3 real system D-Bus resolve1 (mock bus
+tested) and Android no-bus path; S5 usbip default
+provider usbfs URB + VHCI attach on real hardware;
+R5 macOS/Windows interface self-listen; R7 Android
+override_android_vpn effect; R8 Android default owner
+find-process level; N3 macOS/Windows `write_to_system`;
+H15 OS interface-change self-listen (host callback
+wired); TUN real-device matrix (GSO/GRO, multi_queue,
+nfqueue, system stack, bridge — `docs/vm-verification.md`);
+OUT-12 bridge Linux backend under root on a real
+gateway; E1 cache_file lock behaviour off-unix.
+
+### Stale-closed, verified in tree (not counted)
+
+S2 Group.isExpand persists to the cache_file
+group_expand bucket; X1 QPACK dynamic table; X14/N4 NTP
+offset consumers; C3 ACME + cloudflare-origin-ca runtime;
+EP8 OpenConnect DTLS; EP7 IKEv2 certificate/EAP;
+OUT-12 bridge Linux L3 backend; smoltcp TUN fallback
+deleted 2026-12-21; R1 TUN pre-match bypass packet
+forwarding (batch 1); H15 http pool is refcounted/shared,
+no per-fetch close found. X11 (vmess provider link
+transports) and X12 (predefined SRV/SOA/CAA/HTTPS/SVCB +
+base64 wire) had uncommitted parallel work in the tree at
+inventory time — not counted closed here; whoever lands
+them should flip this note.
+
+### Count change
+
+Residual sub-items at inventory: 40 A + 34 B + 16 C +
+6 D = **96**. After this pass: **90** (40/34/16/0).
+Evidence for the D fixes: local fmt+clippy clean;
+CI + Interop run ids recorded in the commit/PR thread
+for this change (not claimed here until green).

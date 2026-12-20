@@ -12,9 +12,7 @@
 //!   websocket; gRPC-Web carries a single message).
 //!   Tailscale/taildrop methods resolve the endpoint with the
 //!   official errors, then return Unimplemented (tsnet not
-//!   ported). Deviations: Status.goroutines is 0,
-//!   GroupItem.urlTestTime omitted, Group.isExpand is
-//!   process-local, SubscribeServiceStatus only reports
+//!   ported). Deviations: SubscribeServiceStatus only reports
 //!   STARTED, tunnelInfo.dns empty (negotiated DNS not
 //!   retained), network-quality is a simplified single-flow
 //!   measurement reporting Low accuracy.

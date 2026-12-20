@@ -120,3 +120,13 @@ first dial — deviation from official UpdateNodes eager start
 and the expanded CLI (api/tools/schema/generate) landed.
 GetEBPFDiagnostics returns schemaVersion 40 with empty
 inbounds (eBPF inbound removed). Evidence: CI loopback.
+
+### Update (stage-3 re-inventory, 2026-12-21)
+
+S2 residuals narrowed: `Status.goroutines` now reports
+the OS thread count and `GroupItem.urlTestTime` is
+filled from the urltest history store; Group.isExpand
+already persisted to cache_file (stale entry). Remaining
+S2: auth-pending, tunnelInfo.dns, network-quality
+algorithm, SubscribeServiceStatus STARTED-only (all A),
+tailscale ssh/taildrop (B). See README re-inventory.

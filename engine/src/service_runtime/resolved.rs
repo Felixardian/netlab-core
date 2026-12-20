@@ -45,7 +45,7 @@ pub(crate) async fn start_resolved_inner(
     let listen = service.listen.clone().unwrap_or_default();
     let (host, port) = listen.udp_bind();
     let socket = Arc::new(
-        common::bind_udp_listener_host(&host, port)
+        common::bind_udp_listener_host_with_options(&host, port, &listen.dialer)
             .await
             .map_err(|e| msg(format!("resolved listen error: {e}")))?,
     );

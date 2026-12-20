@@ -35,6 +35,7 @@ pub async fn handle_mixed(
     source: SocketAddr,
     local: SocketAddr,
     domain_resolver: Option<&option::DomainResolver>,
+    listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
     let mut first = [0u8; 1];
     stream.read_exact(&mut first).await?;
@@ -49,6 +50,7 @@ pub async fn handle_mixed(
             source,
             local,
             domain_resolver,
+            listen_dialer,
         )
         .await
     } else {
@@ -69,6 +71,7 @@ pub async fn handle_socks(
     source: SocketAddr,
     local: SocketAddr,
     domain_resolver: Option<&option::DomainResolver>,
+    listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
     let mut first = [0u8; 1];
     stream.read_exact(&mut first).await?;
@@ -85,6 +88,7 @@ pub async fn handle_socks(
             source,
             local,
             domain_resolver,
+            listen_dialer,
         )
         .await
     }
@@ -162,6 +166,7 @@ async fn handle_socks5(
     source: SocketAddr,
     local: SocketAddr,
     domain_resolver: Option<&option::DomainResolver>,
+    listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await?;
@@ -230,7 +235,15 @@ async fn handle_socks5(
         // on the TCP connection's local address, port 0, and relay
         // until the control connection closes or the first packet
         // misses the udp timeout.
-        return handle_socks5_udp_associate(engine, stream, inbound_tag, udp_timeout, local).await;
+        return handle_socks5_udp_associate(
+            engine,
+            stream,
+            inbound_tag,
+            udp_timeout,
+            local,
+            listen_dialer,
+        )
+        .await;
     }
     let mut target = target_of(
         inbound_tag,
@@ -273,14 +286,12 @@ async fn handle_socks5_udp_associate(
     inbound_tag: &str,
     udp_timeout: std::time::Duration,
     local: SocketAddr,
+    listen_dialer: &common::DialerOptions,
 ) -> Result<(), CoreError> {
-    let socket = Arc::new(
-        common::bind_udp_listener(
-            SocketAddr::new(local.ip(), 0),
-            &common::DialerOptions::default(),
-        )
-        .await?,
-    );
+    // The relay socket is a listen socket: inbound listen
+    // options (netns/bind/mark) apply, like the TCP listener.
+    let socket =
+        Arc::new(common::bind_udp_listener(SocketAddr::new(local.ip(), 0), listen_dialer).await?);
     let bound = socket.local_addr()?;
     // Reply with the relay bind address (unspecified listen IPs
     // are reported as-is; clients on the same host substitute the

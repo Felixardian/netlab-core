@@ -167,3 +167,11 @@ OpenConnect DTLS (`endpoint/src/dtls.rs`, CSTP TLS exporter
 PSK) landed. Evidence: CI loopback tests only; real
 IKEv2/OpenConnect server and real-device verification remain
 open — not claimed usable against real servers.
+
+### Update (stage-3 re-inventory, 2026-12-21)
+
+EP11 residual "path not enforced" closed in code:
+masque-server v1/v2/v3 handlers match the request path
+against the configured template (`{target}`/`{ipproto}`/
+`*` segment wildcards, 404 on mismatch). See README
+stage-3 re-inventory for the full classification.

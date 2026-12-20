@@ -13,10 +13,9 @@ use super::*;
 // the observers would report (250ms, the official
 // groupsPushMinInterval) and send only on change; the wire
 // messages and their ordering follow the official code.
-// Deviations: Status.goroutines is 0 (no Go runtime),
-// GroupItem.urlTestTime is omitted (only delays are kept),
-// Group.isExpand is process-local instead of cache_file
-// persisted, and SubscribeServiceStatus only ever reports
+// Deviations: Status.goroutines reports the OS thread
+// count (NumGoroutine equivalent, as clash/observability
+// already do); SubscribeServiceStatus only ever reports
 // STARTED (the api service only serves once started).
 
 pub(crate) const GRPC_NOT_FOUND: i32 = 5;
@@ -111,8 +110,22 @@ pub(crate) fn api_group_item(engine: &Engine, delay: Option<u16>, tag: &str) -> 
     let mut item = Vec::new();
     pw::string(&mut item, 1, tag);
     pw::string(&mut item, 2, type_name);
-    // urlTestTime (3) omitted: history timestamps are not kept.
-    if let Some(delay) = delay {
+    // daemon readGroups: urlTestTime (3) is
+    // history.Time.Unix() (seconds), urlTestDelay (4) the
+    // recorded delay; both only with a history entry. The
+    // history store keys by real tag; fall back to the
+    // member tag like proxyInfo does.
+    let real = engine.real_tag(tag);
+    let entry = if real.is_empty() {
+        None
+    } else {
+        engine.urltest_history_entry(&real)
+    }
+    .or_else(|| engine.urltest_history_entry(tag));
+    if let Some(Some((unix_ms, history_delay))) = entry {
+        pw::int64(&mut item, 3, unix_ms / 1000);
+        pw::int32(&mut item, 4, history_delay as i32);
+    } else if let Some(delay) = delay {
         pw::int32(&mut item, 4, delay as i32);
     }
     Some(item)
@@ -254,7 +267,9 @@ pub(crate) fn api_status_message(engine: &Engine, uplink: i64, downlink: i64) ->
     let connections = engine.connections.lock().unwrap().len() as i32;
     let mut out = Vec::new();
     pw::uint64(&mut out, 1, process_rss_bytes().unwrap_or(0));
-    // goroutines (2): no Go runtime equivalent, left 0.
+    // goroutines (2): OS thread count, the NumGoroutine
+    // equivalent clash/observability/v2ray already report.
+    pw::int32(&mut out, 2, crate::services::process_thread_count() as i32);
     pw::int32(&mut out, 3, connections);
     pw::int32(&mut out, 4, connections);
     pw::boolean(&mut out, 5, true);

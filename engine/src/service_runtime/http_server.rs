@@ -227,14 +227,17 @@ where
 {
     let listen = service.listen.clone().unwrap_or_default();
     let (host, port) = listen.tcp_bind();
-    let listener = common::bind_tcp_listener_str(&format!("{host}:{port}"))
-        .await
-        .map_err(|e| {
-            msg(format!(
-                "service {}[{}] listen error: {e}",
-                service.service_type, service.tag
-            ))
-        })?;
+    // Listen dialer options (netns/bind/mark) apply to the
+    // service listener, as inbound listeners already do.
+    let listener =
+        common::bind_tcp_listener_str_with_options(&format!("{host}:{port}"), &listen.dialer)
+            .await
+            .map_err(|e| {
+                msg(format!(
+                    "service {}[{}] listen error: {e}",
+                    service.service_type, service.tag
+                ))
+            })?;
     let addr = listener.local_addr()?;
     engine
         .service_addrs

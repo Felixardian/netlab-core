@@ -976,6 +976,10 @@ impl Engine {
                         source,
                         local,
                         domain_resolver.as_ref(),
+                        &inbound
+                            .listen()
+                            .map(|l| l.dialer.clone())
+                            .unwrap_or_default(),
                     )
                     .await
                 }
@@ -993,6 +997,10 @@ impl Engine {
                         source,
                         local,
                         domain_resolver.as_ref(),
+                        &inbound
+                            .listen()
+                            .map(|l| l.dialer.clone())
+                            .unwrap_or_default(),
                     )
                     .await
                 }

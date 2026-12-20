@@ -98,3 +98,12 @@
 | 是否确认偏差 | 已源码验证 |
 | 修复优先级/处理决定 | P2 + 已修复（`68c2080`，缺 tag/path 改构造期校验经 `construction_error()` 在 check 与首次 start surfacing，未知 type 保持 parse 期） |
 
+
+### Update (stage-3 re-inventory, 2026-12-21)
+
+NN7 residuals narrowed: service TCP listeners, derp
+STUN and resolved UDP bind with `ListenOptions.dialer`
+(netns/bind/mark); socks/mixed UDP-associate relay
+socket binds with the inbound listen dialer. Remaining:
+TUN inbound netns explicit-error (B), real netns
+creation evidence needs CAP_SYS_ADMIN (C).
