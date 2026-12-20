@@ -600,6 +600,12 @@ async fn spawn_openconnect_gateway(
             }
             let mut chunk = [0u8; 16384];
             tokio::select! {
+                // Wake periodically until the DTLS handshake
+                // channel is picked up: client data arrives
+                // only over DTLS, so without this the gateway
+                // deadlocks waiting on CSTP.
+                _ = tokio::time::sleep(Duration::from_millis(50)),
+                    if dtls_channel.is_none() && dtls_ready.is_some() => {}
                 read = tls.read(&mut chunk) => {
                     match read {
                         Ok(0) | Err(_) => return,
