@@ -805,11 +805,11 @@ impl ServiceInner {
             },
         );
         self.refresh_platform_state_locked(&engine);
-        let platform = CallbackTunPlatform {
+        let platform: Arc<dyn adapter::TunPlatform> = Arc::new(CallbackTunPlatform {
             callbacks: self.callbacks,
-        };
+        });
         let start_stage = std::time::Instant::now();
-        let result = runtime.block_on(engine.start_with_platform(Some(&platform)));
+        let result = runtime.block_on(engine.start_with_platform(Some(platform)));
         engine.logger().log(
             common::LogLevel::Info,
             format!(

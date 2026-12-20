@@ -28,8 +28,13 @@
 //!   dispatcher return paths until consumed.
 //!
 //! Deviations, stated explicitly:
-//! - No iptables fallback, no full-cone NAT, no platform
-//!   bridge session
+//! - iptables fallback (batch 6, netfilter_linux.go):
+//!   DISABLE_NFTABLES or nft failure installs nat
+//!   masquerade / mangle TCPMSS clamp / filter forward-accept
+//!   chains. Full-cone NAT is probed (out-of-tree `fullcone`
+//!   nft verb, probe table like upstream) and used instead
+//!   of masquerade when the kernel module exists; stock
+//!   kernels masquerade. No platform bridge session
 //!   (Android/host-provided fd), no darwin pf / Windows
 //!   WinDivert backend (explicit start error off Linux).
 //!   Packet IO is burst-batched (batch 4); GSO stays off —
@@ -106,6 +111,17 @@ impl Engine {
     pub(crate) fn bridge_port(&self, tag: &str) -> Option<Arc<dyn FlowPort>> {
         self.bridge_ports.lock().unwrap().get(tag).cloned()
     }
+
+    /// Bridge TUN interface names for auto_redirect ingress
+    /// return rules (networkManager.BridgeInterfaces).
+    pub(crate) fn bridge_interface_names(&self) -> Vec<String> {
+        self.bridge_ports
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|port| port.interface_name())
+            .collect()
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -120,7 +136,7 @@ mod linux {
         _rule_index: i64,
     ) -> Result<Arc<dyn FlowPort>, CoreError> {
         Err(msg(format!(
-            "bridge outbound {tag}: platform backend unimplemented on this OS (Linux nftables backend only; darwin pf / Windows WinDivert not ported)"
+            "bridge outbound {tag}: platform backend unimplemented on this OS (Linux nftables/iptables backend only; darwin pf / Windows WinDivert not ported)"
         )))
     }
 }
@@ -250,6 +266,7 @@ mod linux {
         sysctl_restore: Mutex<Vec<(String, String)>>,
         clamp_mtu: Mutex<u32>,
         last_routes: Mutex<Vec<String>>,
+        iptables_backend: Mutex<bool>,
     }
 
     pub fn start_bridge(
@@ -346,6 +363,7 @@ mod linux {
             sysctl_restore: Mutex::new(Vec::new()),
             clamp_mtu: Mutex::new(0),
             last_routes: Mutex::new(Vec::new()),
+            iptables_backend: Mutex::new(false),
         });
 
         let setup = (|| -> Result<(), CoreError> {
@@ -359,20 +377,11 @@ mod linux {
             ]);
             ip(&["link", "set", "dev", &tun_name, "up"])
                 .map_err(|e| msg(format!("bridge outbound {tag}: link up: {e}")))?;
-            // Netfilter: masquerade + forward clamp chain. IPv6
+            // Netfilter: masquerade/full-cone + forward clamp
+            // (netfilter_linux.go backend selection). IPv6
             // failure disables the v6 port, as upstream.
-            let _ = run_best_effort("nft", &["delete", "table", "inet", &table_name]);
-            let ruleset = format!(
-                "table inet {table_name} {{\n  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n    ip saddr {v4} masquerade\n    ip6 saddr {v6} masquerade\n  }}\n  chain forward {{\n    type filter hook forward priority mangle; policy accept;\n  }}\n}}\n"
-            );
-            if nft_stdin(&ruleset).is_err() {
-                let v4_only = format!(
-                    "table inet {table_name} {{\n  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n    ip saddr {v4} masquerade\n  }}\n  chain forward {{\n    type filter hook forward priority mangle; policy accept;\n  }}\n}}\n"
-                );
-                nft_stdin(&v4_only)
-                    .map_err(|e| msg(format!("bridge outbound {tag}: netfilter: {e}")))?;
-                *port.v6.lock().unwrap() = None;
-            }
+            port.install_netfilter()
+                .map_err(|e| msg(format!("bridge outbound {tag}: netfilter: {e}")))?;
             port.enable_forwarding();
             port.sync_egress();
             // Policy routing per family; v6 failure disables v6.
@@ -670,6 +679,129 @@ mod linux {
             BRIDGE_MTU
         }
 
+        fn iptables_chain(&self) -> String {
+            format!("sb-bridge-{}", self.tun_name)
+        }
+
+        /// Full-cone NAT probe (netfilter_linux.go
+        /// fullConeAvailable): the `fullcone` verb is an
+        /// out-of-tree nft module; a throwaway table with a
+        /// fake-interface rule proves the kernel accepts it.
+        fn fullcone_available() -> bool {
+            static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *PROBE.get_or_init(|| {
+                let ruleset = "table inet sing-box-fullcone-probe {\n  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n    oifname \"sing-box-fullcone-probe\" fullcone\n  }\n}\n";
+                let ok = nft_stdin(ruleset).is_ok();
+                let _ = run_best_effort(
+                    "nft",
+                    &["delete", "table", "inet", "sing-box-fullcone-probe"],
+                );
+                ok
+            })
+        }
+
+        /// netfilter_linux.go backend selection: nftables
+        /// unless DISABLE_NFTABLES, iptables on nft failure.
+        fn install_netfilter(&self) -> Result<(), CoreError> {
+            let v6 = *self.v6.lock().unwrap();
+            if std::env::var_os("DISABLE_NFTABLES").is_none() {
+                let _ = run_best_effort("nft", &["delete", "table", "inet", &self.table_name]);
+                let nat = if Self::fullcone_available() {
+                    "fullcone"
+                } else {
+                    "masquerade"
+                };
+                let render = |with_v6: bool| {
+                    let v6_rule = match (with_v6, v6) {
+                        (true, Some(v6)) => format!("    ip6 saddr {v6} {nat}\n"),
+                        _ => String::new(),
+                    };
+                    format!(
+                        "table inet {} {{\n  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n    ip saddr {} {nat}\n{v6_rule}  }}\n  chain forward {{\n    type filter hook forward priority mangle; policy accept;\n  }}\n}}\n",
+                        self.table_name, self.v4
+                    )
+                };
+                if nft_stdin(&render(true)).is_ok() {
+                    return Ok(());
+                }
+                if v6.is_some() && nft_stdin(&render(false)).is_ok() {
+                    *self.v6.lock().unwrap() = None;
+                    return Ok(());
+                }
+                eprintln!(
+                    "bridge {}: nftables unavailable, falling back to iptables",
+                    self.tun_name
+                );
+            }
+            *self.iptables_backend.lock().unwrap() = true;
+            self.remove_iptables();
+            let chain = self.iptables_chain();
+            let install_family = |program: &str, source: &str| -> Result<(), CoreError> {
+                for (table, hook) in [
+                    ("nat", "POSTROUTING"),
+                    ("mangle", "FORWARD"),
+                    ("filter", "FORWARD"),
+                ] {
+                    run(program, &["-w", "-t", table, "-N", &chain])?;
+                    run(program, &["-w", "-t", table, "-I", hook, "1", "-j", &chain])?;
+                }
+                run(
+                    program,
+                    &[
+                        "-w",
+                        "-t",
+                        "nat",
+                        "-A",
+                        &chain,
+                        "-s",
+                        source,
+                        "-j",
+                        "MASQUERADE",
+                    ],
+                )?;
+                for direction in ["-i", "-o"] {
+                    run(
+                        program,
+                        &[
+                            "-w",
+                            "-t",
+                            "filter",
+                            "-A",
+                            &chain,
+                            direction,
+                            &self.tun_name,
+                            "-j",
+                            "ACCEPT",
+                        ],
+                    )?;
+                }
+                Ok(())
+            };
+            install_family("iptables", &self.v4.to_string())?;
+            if let Some(v6) = v6 {
+                if install_family("ip6tables", &v6.to_string()).is_err() {
+                    *self.v6.lock().unwrap() = None;
+                }
+            }
+            Ok(())
+        }
+
+        fn remove_iptables(&self) {
+            let chain = self.iptables_chain();
+            for program in ["iptables", "ip6tables"] {
+                for (table, hook) in [
+                    ("nat", "POSTROUTING"),
+                    ("mangle", "FORWARD"),
+                    ("filter", "FORWARD"),
+                ] {
+                    while run_best_effort(program, &["-w", "-t", table, "-D", hook, "-j", &chain]) {
+                    }
+                    let _ = run_best_effort(program, &["-w", "-t", table, "-F", &chain]);
+                    let _ = run_best_effort(program, &["-w", "-t", table, "-X", &chain]);
+                }
+            }
+        }
+
         fn update_clamp(&self, egress: &str) {
             let mtu = if egress.is_empty() {
                 BRIDGE_MTU
@@ -680,6 +812,48 @@ mod linux {
                 return;
             }
             let v6_active = self.v6.lock().unwrap().is_some();
+            if *self.iptables_backend.lock().unwrap() {
+                // mangle FORWARD TCPMSS clamp (netfilter_linux.go).
+                let chain = self.iptables_chain();
+                let mut ok = true;
+                for (program, overhead, active) in
+                    [("iptables", 40u32, true), ("ip6tables", 60, v6_active)]
+                {
+                    let _ = run_best_effort(program, &["-w", "-t", "mangle", "-F", &chain]);
+                    if active && mtu > overhead {
+                        let mss = (mtu - overhead).to_string();
+                        ok &= run_best_effort(
+                            program,
+                            &[
+                                "-w",
+                                "-t",
+                                "mangle",
+                                "-A",
+                                &chain,
+                                "-i",
+                                &self.tun_name,
+                                "-p",
+                                "tcp",
+                                "--tcp-flags",
+                                "SYN,RST",
+                                "SYN",
+                                "-m",
+                                "tcpmss",
+                                "--mss",
+                                &format!("{}:", mtu - overhead + 1),
+                                "-j",
+                                "TCPMSS",
+                                "--set-mss",
+                                &mss,
+                            ],
+                        );
+                    }
+                }
+                if ok {
+                    *self.clamp_mtu.lock().unwrap() = mtu;
+                }
+                return;
+            }
             let mut ruleset = format!("flush chain inet {} forward\n", self.table_name);
             if mtu > 40 {
                 ruleset.push_str(&format!(
@@ -910,6 +1084,9 @@ mod linux {
         fn port_mtu(&self) -> u32 {
             0
         }
+        fn interface_name(&self) -> Option<String> {
+            Some(self.tun_name.clone())
+        }
         fn attach_return(&self, return_path: Arc<dyn FlowReturn>) -> Result<(), CoreError> {
             let mut returns = self.returns.lock().unwrap();
             if !returns.iter().any(|path| Arc::ptr_eq(path, &return_path)) {
@@ -963,6 +1140,7 @@ mod linux {
                 );
             }
             let _ = run_best_effort("nft", &["delete", "table", "inet", &self.table_name]);
+            self.remove_iptables();
             for (path, value) in self.sysctl_restore.lock().unwrap().drain(..) {
                 let _ = std::fs::write(path, value);
             }

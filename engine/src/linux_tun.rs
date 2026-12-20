@@ -17,8 +17,7 @@
 //!   to MTU packets, egress batches GRO-coalesce; transmit
 //!   offload is probed on first use and disabled on
 //!   EINVAL/EIO/EOPNOTSUPP (sing-tun
-//!   `stack_go_io_linux.go`). No systemd-resolved search
-//!   domain (explicit error where applicable).
+//!   `stack_go_io_linux.go`).
 //! - `netns`: the interface is created and configured inside
 //!   the named namespace (sing-tun `netns_linux.go`
 //!   runInNetworkNamespace around start/close); packet pumps
@@ -30,18 +29,16 @@
 //!   as upstream. Each queue is its own packet channel; the
 //!   stack runs an engine per queue with flow hashing
 //!   (batch 4).
-//! - `auto_redirect` mark mode subset (sing-tun
-//!   `redirect_linux.go`/`redirect_nftables*.go`): inet table
-//!   `sing-box`, TCP REDIRECT to the redirect server
-//!   (SO_ORIGINAL_DST), UDP marked + fwmark policy rule into
-//!   the tun table/stack, route_address /
-//!   route_exclude_address sets honored. Not implemented and
-//!   explicit errors: disable_mark_mode (nfqueue mode),
-//!   auto_redirect_nfqueue, loopback_address, route_*_set,
-//!   include/exclude interface/uid/mac combined with
-//!   auto_redirect, auto_redirect+netns, Docker/bridge-ingress
-//!   chains, DNS nfqueue interception (DNS is marked into
-//!   the tun stack like other UDP and hijacked by route rule).
+//! - `auto_redirect` (batch 6, `crate::auto_redirect`):
+//!   nfqueue pre-match verdicts (true kernel bypass without
+//!   an outbound, reject/reset, flow/hijack into the tun),
+//!   mark mode and disable-mark mode, nftables with dynamic
+//!   route/local/loopback sets, MAC/uid/interface matching,
+//!   Docker DOCKER-USER + bridge-ingress return, iptables
+//!   fallback (DISABLE_NFTABLES / nft probe failure), DNS
+//!   hijack DNAT and DNS native systemd-resolved takeover.
+//!   Remaining explicit errors: include/exclude package and
+//!   android_user on desktop Linux.
 //!
 //! Anti-loop is the official one, not fwmark: locally generated
 //! egress has iif=lo and a non-tun source, so it falls through
@@ -51,7 +48,8 @@
 //! into the tun table by the `not dport 53 lookup main
 //! suppress_prefixlength 0` rule ordering.
 
-use adapter::{PacketChannel, PacketQueue, TunPlatform};
+use crate::auto_redirect::{self, RedirectState};
+use adapter::{AutoRedirectContext, PacketChannel, PacketQueue, TunPlatform};
 use common::{msg, CoreError};
 use option::TunOptions;
 use std::io::Write;
@@ -76,32 +74,8 @@ const USER_END: u32 = 0xFFFF_FFFE;
 
 #[derive(Default)]
 pub struct LinuxTunPlatform {
-    redirect_port: std::sync::Mutex<Option<u16>>,
-}
-
-/// sing-tun `redirect.go` default marks.
-const DEFAULT_INPUT_MARK: u32 = 0x2023;
-const DEFAULT_OUTPUT_MARK: u32 = 0x2024;
-const DEFAULT_RESET_MARK: u32 = 0x2025;
-
-fn effective_marks(options: &TunOptions) -> (u32, u32, u32) {
-    (
-        if options.auto_redirect_input_mark != 0 {
-            options.auto_redirect_input_mark
-        } else {
-            DEFAULT_INPUT_MARK
-        },
-        if options.auto_redirect_output_mark != 0 {
-            options.auto_redirect_output_mark
-        } else {
-            DEFAULT_OUTPUT_MARK
-        },
-        if options.auto_redirect_reset_mark != 0 {
-            options.auto_redirect_reset_mark
-        } else {
-            DEFAULT_RESET_MARK
-        },
-    )
+    context: std::sync::Mutex<Option<AutoRedirectContext>>,
+    redirect: std::sync::Mutex<Option<Arc<RedirectState>>>,
 }
 
 /// Run `f` inside the named network namespace (sing-tun
@@ -138,214 +112,6 @@ where
     })
     .join()
     .map_err(|_| msg("linux tun netns thread panicked".to_string()))?
-}
-
-/// nftables ruleset for auto_redirect mark mode (subset, see
-/// module docs), following sing-tun's mark-mode structure
-/// (`redirect_nftables.go`): TCP is REDIRECTed to the redirect
-/// server (original destination via SO_ORIGINAL_DST), UDP is
-/// marked with the input mark and policy-routed into the TUN
-/// stack (fwmark rule to the tun table). A TPROXY-everything
-/// variant counted packets in tun-matrix but the kernel never
-/// assigned them to the transparent listener, so it was
-/// replaced with the official structure. Pure rendering so it
-/// is unit-testable without CAP_NET_ADMIN.
-fn render_auto_redirect_nft(options: &TunOptions, name: &str, port: u16) -> String {
-    let (input_mark, output_mark, reset_mark) = effective_marks(options);
-    let v4_exclude: Vec<&str> = options
-        .route_exclude_address
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|s| !s.contains(':'))
-        .collect();
-    let v6_exclude: Vec<&str> = options
-        .route_exclude_address
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|s| s.contains(':'))
-        .collect();
-    let mut bypass = String::new();
-    if !v4_exclude.is_empty() {
-        bypass.push_str(&format!(
-            "    ip daddr {{ {} }} return\n",
-            v4_exclude.join(", ")
-        ));
-    }
-    if !v6_exclude.is_empty() {
-        bypass.push_str(&format!(
-            "    ip6 daddr {{ {} }} return\n",
-            v6_exclude.join(", ")
-        ));
-    }
-    let v4_include: Vec<&str> = options
-        .route_address
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|s| !s.contains(':'))
-        .collect();
-    let v6_include: Vec<&str> = options
-        .route_address
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|s| s.contains(':'))
-        .collect();
-    // (family match prefix, include set) per family; empty
-    // include means all destinations of that family.
-    let families: [(&str, &Vec<&str>); 2] = [("ip", &v4_include), ("ip6", &v6_include)];
-    let mut redirect = String::new();
-    let mut mark = String::new();
-    for (family, include) in families {
-        if include.is_empty() && (!v4_include.is_empty() || !v6_include.is_empty()) {
-            continue;
-        }
-        let daddr = if include.is_empty() {
-            format!(
-                "meta nfproto {} ",
-                if family == "ip" { "ipv4" } else { "ipv6" }
-            )
-        } else {
-            format!("{family} daddr {{ {} }} ", include.join(", "))
-        };
-        redirect.push_str(&format!(
-            "    {daddr}meta l4proto tcp counter redirect to :{port}\n"
-        ));
-        mark.push_str(&format!(
-            "    {daddr}meta l4proto udp counter meta mark set {input_mark:#x}\n"
-        ));
-    }
-    let excludes = format!(
-        "    iifname \"{name}\" return\n    meta mark {output_mark:#x} return\n    meta mark {reset_mark:#x} return\n{bypass}    fib daddr type local return\n"
-    );
-    let output_excludes = format!(
-        "    meta mark {output_mark:#x} return\n    meta mark {reset_mark:#x} return\n{bypass}    fib daddr type local return\n"
-    );
-    format!(
-        "table inet sing-box {{\n  chain prerouting {{\n    type nat hook prerouting priority dstnat + 2; policy accept;\n{excludes}{redirect}  }}\n  chain prerouting_mark {{\n    type filter hook prerouting priority mangle; policy accept;\n{excludes}{mark}  }}\n  chain output {{\n    type nat hook output priority mangle + 2; policy accept;\n{output_excludes}{redirect}  }}\n  chain output_mark {{\n    type route hook output priority mangle + 2; policy accept;\n{output_excludes}{mark}  }}\n}}\n"
-    )
-}
-
-fn nft(args: &[&str], stdin: Option<&str>) -> Result<(), CoreError> {
-    use std::io::Write;
-    let mut child = Command::new("nft")
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            msg(format!(
-                "linux tun auto_redirect: run `nft`: {e} (nftables required)"
-            ))
-        })?;
-    if let Some(ruleset) = stdin {
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(ruleset.as_bytes())
-            .map_err(|e| msg(format!("linux tun auto_redirect: write nft ruleset: {e}")))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| msg(format!("linux tun auto_redirect: wait nft: {e}")))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(msg(format!(
-            "linux tun auto_redirect: `nft {}` failed: {} (CAP_NET_ADMIN required)",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
-    }
-}
-
-/// Install/remove the auto_redirect policy routing: fwmark
-/// rule into a local-delivery table (sing-tun
-/// `redirect_route_linux.go`), so output-marked packets are
-/// delivered locally and hit the prerouting TPROXY chain.
-fn auto_redirect_table(table: i64) -> i64 {
-    table + 1
-}
-
-fn install_auto_redirect(
-    options: &TunOptions,
-    name: &str,
-    table: i64,
-    rule_start: i64,
-    port: u16,
-) -> Result<(), CoreError> {
-    let (input_mark, _, _) = effective_marks(options);
-    let priority = if options.auto_redirect_iproute2_fallback_rule_index != 0 {
-        options.auto_redirect_iproute2_fallback_rule_index
-    } else {
-        rule_start - 1
-    };
-    // Replace any stale table from a crashed previous run.
-    let _ = nft(&["delete", "table", "inet", "sing-box"], None);
-    nft(
-        &["-f", "-"],
-        Some(&render_auto_redirect_nft(options, name, port)),
-    )?;
-    // Marked UDP policy-routes into the TUN stack table
-    // (sing-tun mark mode); TCP never reaches the rule, it is
-    // REDIRECTed in the NAT chains.
-    let setup = (|| -> Result<(), CoreError> {
-        for family in ["-4", "-6"] {
-            ip(&[
-                family,
-                "rule",
-                "add",
-                "priority",
-                &priority.to_string(),
-                "fwmark",
-                &format!("{input_mark:#x}"),
-                "table",
-                &table.to_string(),
-            ])?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = setup {
-        remove_auto_redirect(options, table, rule_start);
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn remove_auto_redirect(options: &TunOptions, table: i64, rule_start: i64) {
-    let (input_mark, _, _) = effective_marks(options);
-    let redirect_table = auto_redirect_table(table);
-    let priority = if options.auto_redirect_iproute2_fallback_rule_index != 0 {
-        options.auto_redirect_iproute2_fallback_rule_index
-    } else {
-        rule_start - 1
-    };
-    let _ = nft(&["delete", "table", "inet", "sing-box"], None);
-    for family in ["-4", "-6"] {
-        ip_best_effort(&[
-            family,
-            "rule",
-            "del",
-            "priority",
-            &priority.to_string(),
-            "fwmark",
-            &format!("{input_mark:#x}"),
-            "table",
-            &table.to_string(),
-        ]);
-        // Legacy local-table route from the TPROXY variant.
-        ip_best_effort(&[
-            family,
-            "route",
-            "del",
-            "local",
-            "default",
-            "dev",
-            "lo",
-            "table",
-            &redirect_table.to_string(),
-        ]);
-    }
 }
 
 fn ip(args: &[&str]) -> Result<(), CoreError> {
@@ -951,6 +717,7 @@ struct CleanupGuard {
     table: i64,
     rule_start: i64,
     routes: Vec<Prefix>,
+    redirect: Option<Arc<RedirectState>>,
 }
 
 impl Drop for CleanupGuard {
@@ -962,11 +729,13 @@ impl Drop for CleanupGuard {
         let table = self.table;
         let rule_start = self.rule_start;
         let routes = std::mem::take(&mut self.routes);
+        let redirect = self.redirect.take();
         let netns = options.netns.clone();
         let _ = run_in_netns(netns.as_deref(), move || {
-            if options.auto_redirect {
-                remove_auto_redirect(&options, table, rule_start);
+            if let Some(redirect) = redirect {
+                redirect.close();
             }
+            auto_redirect::dns_resolved_teardown(&options, &name);
             for route in &routes {
                 ip_best_effort(&[
                     if route.is_v6() { "-6" } else { "-4" },
@@ -997,20 +766,43 @@ impl TunPlatform for LinuxTunPlatform {
             "auto_redirect_reset_mark",
             "auto_redirect_nfqueue",
             "auto_redirect_iproute2_fallback_rule_index",
+            "exclude_mptcp",
+            "route_address_set",
+            "route_exclude_address_set",
+            "include_mac_address",
+            "exclude_mac_address",
         ]
     }
 
-    fn set_auto_redirect_port(&self, port: u16) {
-        *self.redirect_port.lock().unwrap() = Some(port);
+    fn set_auto_redirect_context(&self, context: AutoRedirectContext) {
+        *self.context.lock().unwrap() = Some(context);
     }
 
-    fn open_tun(&self, _tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
-        let redirect_port = *self.redirect_port.lock().unwrap();
+    fn update_route_address_set(
+        &self,
+        include: &[String],
+        exclude: &[String],
+    ) -> Result<(), CoreError> {
+        let mut context = self.context.lock().unwrap().clone().unwrap_or_default();
+        context.route_include = include.to_vec();
+        context.route_exclude = exclude.to_vec();
+        *self.context.lock().unwrap() = Some(context.clone());
+        if let Some(redirect) = self.redirect.lock().unwrap().as_ref() {
+            redirect.update_sets(&context)?;
+        }
+        Ok(())
+    }
+
+    fn open_tun(&self, tag: &str, options: &TunOptions) -> Result<PacketChannel, CoreError> {
+        let context = self.context.lock().unwrap().clone().unwrap_or_default();
         let options = options.clone();
+        let tag = tag.to_string();
         let netns = options.netns.clone();
-        run_in_netns(netns.as_deref(), move || {
-            open_tun_inner(&options, redirect_port)
-        })
+        let (channel, redirect) = run_in_netns(netns.as_deref(), move || {
+            open_tun_inner(&tag, &options, &context)
+        })?;
+        *self.redirect.lock().unwrap() = redirect;
+        Ok(channel)
     }
 }
 
@@ -1267,11 +1059,15 @@ fn probe_transmit_offload(file: &std::fs::File) -> bool {
 }
 
 fn open_tun_inner(
+    tag: &str,
     options: &TunOptions,
-    redirect_port: Option<u16>,
-) -> Result<PacketChannel, CoreError> {
+    context: &AutoRedirectContext,
+) -> Result<(PacketChannel, Option<Arc<RedirectState>>), CoreError> {
     {
         // Fields this platform cannot honor: explicit error.
+        // Package/android-user filters are Android host
+        // surface (protocol/tun/inbound.go BuildAndroidRules);
+        // desktop Linux has no package manager to match.
         let mut unsupported = Vec::new();
         if !options.include_package.is_empty() {
             unsupported.push("include_package");
@@ -1282,61 +1078,17 @@ fn open_tun_inner(
         if !options.include_android_user.is_empty() {
             unsupported.push("include_android_user");
         }
-        if !options.include_mac_address.is_empty() {
-            unsupported.push("include_mac_address");
-        }
-        if !options.exclude_mac_address.is_empty() {
-            unsupported.push("exclude_mac_address");
-        }
         if options.auto_redirect {
-            // protocol/tun/inbound.go validations, then the
-            // subset narrowing (module docs): everything not
-            // honored by the nft chains errors explicitly.
             if !options.auto_route {
                 return Err(msg("`auto_route` is required by `auto_redirect`"));
             }
-            if options.auto_redirect_disable_mark_mode {
-                unsupported.push(
-                    "auto_redirect_disable_mark_mode (nfqueue mode not implemented, mark mode only)",
-                );
-            }
-            if options.auto_redirect_nfqueue != 0 {
-                unsupported.push("auto_redirect_nfqueue (DNS is TPROXY-redirected, no nfqueue)");
-            }
-            if options.netns.is_some() {
-                unsupported.push("auto_redirect+netns");
-            }
-            if !options.loopback_address.is_empty() {
-                unsupported.push("loopback_address+auto_redirect");
-            }
-            if !options.route_address_set.is_empty() {
-                unsupported.push("route_address_set+auto_redirect");
-            }
-            if !options.route_exclude_address_set.is_empty() {
-                unsupported.push("route_exclude_address_set+auto_redirect");
-            }
-            if !options.include_interface.is_empty() {
-                unsupported.push("include_interface+auto_redirect");
-            }
-            if !options.exclude_interface.is_empty() {
-                unsupported.push("exclude_interface+auto_redirect");
-            }
-            if !options.include_uid.is_empty() || !options.include_uid_range.is_empty() {
-                unsupported.push("include_uid+auto_redirect");
-            }
-            if !options.exclude_uid.is_empty() || !options.exclude_uid_range.is_empty() {
-                unsupported.push("exclude_uid+auto_redirect");
-            }
-            if options.exclude_mptcp {
-                unsupported.push("exclude_mptcp+auto_redirect");
-            }
-            let (input, output, reset) = effective_marks(options);
+            let (input, output, reset) = auto_redirect::effective_marks(options);
             if input == output || input == reset || output == reset {
                 return Err(msg("auto_redirect marks must be distinct"));
             }
-            if redirect_port.is_none() {
+            if context.port == 0 {
                 return Err(msg(
-                    "linux tun auto_redirect: redirect listener port not set (engine must bind TPROXY listeners first)",
+                    "linux tun auto_redirect: redirect listener port not set (engine must bind redirect listeners first)",
                 ));
             }
         }
@@ -1375,7 +1127,21 @@ fn open_tun_inner(
         } else {
             DEFAULT_RULE_INDEX
         };
-        let routes = build_route_ranges(options)?;
+        // route_*_set prefixes merge into the tun table
+        // ranges (protocol/tun/inbound.go merges them into
+        // tunOptions without auto_redirect; with it, upstream
+        // uses nft sets + a fallback default route — merging
+        // gives the same table reachability for marked
+        // traffic, and the nft/iptables sets still gate
+        // judging/redirect).
+        let mut effective_options = options.clone();
+        effective_options
+            .route_address
+            .extend(context.route_include.iter().cloned());
+        effective_options
+            .route_exclude_address
+            .extend(context.route_exclude.iter().cloned());
+        let routes = build_route_ranges(&effective_options)?;
         let rules = build_rules(options, &name, table, rule_start)?;
 
         // /dev/net/tun + TUNSETIFF. multi_queue: one queue fd
@@ -1415,7 +1181,7 @@ fn open_tun_inner(
         // configure(): MTU (EPERM tolerated upstream), addresses
         // (EEXIST tolerated). start(): link up, rp_filter,
         // setRoute, unsetRules (stale cleanup), setRules.
-        let setup = (|| -> Result<(), CoreError> {
+        let setup = (|| -> Result<Option<Arc<RedirectState>>, CoreError> {
             let _ = ip(&[
                 "link",
                 "set",
@@ -1468,32 +1234,45 @@ fn open_tun_inner(
                 let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                 ip(&refs).map_err(|e| msg(format!("linux tun: set rules: {e}")))?;
             }
-            if options.auto_redirect {
-                install_auto_redirect(options, &name, table, rule_start, redirect_port.unwrap())?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = setup {
-            // Close() equivalent: unsetRoute + unsetRules; the
-            // fd drop below deletes the interface.
-            for route in &routes {
-                ip_best_effort(&[
-                    if route.is_v6() { "-6" } else { "-4" },
-                    "route",
-                    "del",
-                    &route.to_string(),
-                    "dev",
+            let redirect = if options.auto_redirect {
+                Some(auto_redirect::install(
+                    options,
                     &name,
-                    "table",
-                    &table.to_string(),
-                ]);
+                    table,
+                    rule_start,
+                    context.port,
+                    context,
+                    tag,
+                )?)
+            } else {
+                None
+            };
+            // DNS native/hijack resolver takeover
+            // (setSearchDomainForSystemdResolved).
+            auto_redirect::dns_resolved_setup(options, &name);
+            Ok(redirect)
+        })();
+        let redirect = match setup {
+            Ok(redirect) => redirect,
+            Err(e) => {
+                // Close() equivalent: unsetRoute + unsetRules; the
+                // fd drop below deletes the interface.
+                for route in &routes {
+                    ip_best_effort(&[
+                        if route.is_v6() { "-6" } else { "-4" },
+                        "route",
+                        "del",
+                        &route.to_string(),
+                        "dev",
+                        &name,
+                        "table",
+                        &table.to_string(),
+                    ]);
+                }
+                unset_rules(options, &name, table, rule_start);
+                return Err(e);
             }
-            if options.auto_redirect {
-                remove_auto_redirect(options, table, rule_start);
-            }
-            unset_rules(options, &name, table, rule_start);
-            return Err(e);
-        }
+        };
 
         // Packet pumps: one reader + one writer thread per
         // queue fd (sing-tun per-queue platform IO). Readers
@@ -1700,19 +1479,23 @@ fn open_tun_inner(
         }
         let mut queues = queues.into_iter();
         let first_queue = queues.next().expect("at least one tun queue");
-        Ok(PacketChannel {
-            tx: first_queue.tx,
-            rx: first_queue.rx,
-            extra_queues: queues.collect(),
-            memory_pressure: None,
-            close_guard: Some(Box::new(CleanupGuard {
-                options: options.clone(),
-                name,
-                table,
-                rule_start,
-                routes,
-            })),
-        })
+        Ok((
+            PacketChannel {
+                tx: first_queue.tx,
+                rx: first_queue.rx,
+                extra_queues: queues.collect(),
+                memory_pressure: None,
+                close_guard: Some(Box::new(CleanupGuard {
+                    options: options.clone(),
+                    name,
+                    table,
+                    rule_start,
+                    routes,
+                    redirect: redirect.clone(),
+                })),
+            },
+            redirect,
+        ))
     }
 }
 
@@ -1804,44 +1587,6 @@ mod tests {
         assert!(!rendered
             .iter()
             .any(|r| r.starts_with("-4") && r.contains("unreachable")));
-    }
-
-    #[test]
-    fn auto_redirect_nft_render_marks_and_sets() {
-        let opts = options(
-            r#"{"inbounds":[{"type":"tun","tag":"tun-in",
-              "address":["172.19.0.1/24"],"auto_route":true,
-              "auto_redirect":true,
-              "route_exclude_address":["10.0.0.0/8","fd00::/8"]}],
-              "outbounds":[{"type":"direct","tag":"direct"}]}"#,
-        );
-        let nft = render_auto_redirect_nft(&opts, "sbtun0", 12345);
-        assert!(nft.contains("table inet sing-box"));
-        assert!(nft.contains("iifname \"sbtun0\" return"));
-        assert!(nft.contains("meta mark 0x2024 return"), "{nft}");
-        assert!(nft.contains("ip daddr { 10.0.0.0/8 } return"), "{nft}");
-        assert!(nft.contains("ip6 daddr { fd00::/8 } return"), "{nft}");
-        assert!(
-            nft.contains("meta l4proto tcp counter redirect to :12345")
-                && nft.contains("meta l4proto udp counter meta mark set 0x2023"),
-            "{nft}"
-        );
-        assert!(nft.contains("type route hook output"), "{nft}");
-        // Custom marks win over defaults.
-        let custom = options(
-            r#"{"inbounds":[{"type":"tun","tag":"tun-in",
-              "address":["172.19.0.1/24"],"auto_route":true,
-              "auto_redirect":true,"auto_redirect_input_mark":4660,
-              "route_address":["203.0.113.0/24"]}],
-              "outbounds":[{"type":"direct","tag":"direct"}]}"#,
-        );
-        let nft = render_auto_redirect_nft(&custom, "sbtun0", 12345);
-        assert!(
-            nft.contains("ip daddr { 203.0.113.0/24 } meta l4proto"),
-            "{nft}"
-        );
-        assert!(nft.contains("meta mark set 0x1234"), "{nft}");
-        assert_eq!(effective_marks(&custom), (4660, 0x2024, 0x2025));
     }
 
     #[test]

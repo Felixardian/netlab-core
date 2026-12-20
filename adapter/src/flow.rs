@@ -93,6 +93,11 @@ pub trait FlowPort: Send + Sync {
     fn port_mtu(&self) -> u32 {
         0
     }
+    /// Kernel interface name when the port is a TUN device
+    /// (bridge backend; sing-box `RegisterBridgeInterface`).
+    fn interface_name(&self) -> Option<String> {
+        None
+    }
     /// Routed ports preserve the client source address (only
     /// the selector is NAT-managed). Default is NAT to the
     /// port address, as bridge/endpoint ports do.

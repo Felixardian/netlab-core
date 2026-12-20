@@ -555,6 +555,63 @@ impl Engine {
             .and_then(|s| s.last_updated)
     }
 
+    /// Destination `ip_cidr` prefixes of a rule-set
+    /// (`adapter.RuleSet.ExtractIPSet` /
+    /// route/rule/rule_set.go extractIPSetFromRule: default
+    /// rules' destination CIDR items, recursing into logical
+    /// rules; source CIDRs and other conditions do not
+    /// contribute). Used for tun `route_*_set`.
+    pub(crate) fn rule_set_ip_prefixes(&self, tag: &str) -> Vec<String> {
+        fn collect(rules: &[HeadlessRule], out: &mut Vec<String>) {
+            for rule in rules {
+                match rule {
+                    HeadlessRule::Default(conditions) => {
+                        out.extend(conditions.ip_cidr.iter().cloned());
+                    }
+                    HeadlessRule::Logical { rules, .. } => collect(rules, out),
+                }
+            }
+        }
+        let state = self.rule_sets_state.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(state) = state.get(tag) {
+            collect(&state.rules, &mut out);
+        }
+        out
+    }
+
+    /// Resolve tun `route_address_set` /
+    /// `route_exclude_address_set` tags to prefixes
+    /// (protocol/tun/inbound.go: unknown tag is a start
+    /// error; a set without destination CIDRs only warns).
+    pub(crate) fn route_address_set_prefixes(
+        &self,
+        include_tags: &[String],
+        exclude_tags: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), CoreError> {
+        let resolve = |tags: &[String], field: &str| -> Result<Vec<String>, CoreError> {
+            let mut out = Vec::new();
+            for tag in tags {
+                if self.rule_set_def(tag).is_none() {
+                    return Err(msg(format!("parse {field}: rule-set not found: {tag}")));
+                }
+                let prefixes = self.rule_set_ip_prefixes(tag);
+                if prefixes.is_empty() {
+                    self.log(
+                        common::LogLevel::Warn,
+                        format!("{field}: no destination IP CIDR rules found in rule-set: {tag}"),
+                    );
+                }
+                out.extend(prefixes);
+            }
+            Ok(out)
+        };
+        Ok((
+            resolve(include_tags, "route_address_set")?,
+            resolve(exclude_tags, "route_exclude_address_set")?,
+        ))
+    }
+
     pub fn rule_set_rule_count(&self, tag: &str) -> usize {
         self.rule_sets_state
             .lock()

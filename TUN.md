@@ -300,23 +300,41 @@ fallback to single queue on persistent devices, one
 engine per queue with flow hashing), GSO/GRO offload
 (IFF_VNET_HDR/TUNSETOFFLOAD under the inbound.go
 enablement rule),
-`auto_redirect` mark-mode subset (nftables inet table
-`sing-box`, sing-tun mark-mode structure: TCP REDIRECT to
-the redirect server with SO_ORIGINAL_DST, UDP marked and
-fwmark policy-routed into the TUN stack, egress sockets
-carry the output mark).
+`auto_redirect` (batch 6, `engine/src/auto_redirect.rs`,
+sing-tun `redirect_linux.go`/`redirect_nftables*.go`/
+`redirect_iptables.go`/`nfqueue_linux.go` semantics):
+nfqueue pre-match judging (queue default 100) in both mark
+mode (TCP/UDP/ICMP-echo queued) and
+`auto_redirect_disable_mark_mode` (forwarded TCP queued,
+local TCP via output NAT `oif tun` REDIRECT, UDP via the
+TUN stack); kernel verdicts — bypass without outbound =
+NF_REPEAT + output mark with an fwmark goto-nop rule
+skipping the tun policy rules (true kernel bypass),
+reject = reset/input mark, drop = NF_DROP, flow/hijack =
+input mark into the TUN; nftables inet table `sing-box`
+with dynamic named sets (route_address_set /
+route_exclude_address_set with live rule-set update,
+local-address set reconciled by poll, loopback_address
+sets), MAC/uid/interface matching, exclude_mptcp return
+(MPTCP drop in NAT otherwise), Docker DOCKER-USER
+accept rules with sing-box comments + bridge-ingress
+return, DNS hijack UDP DNAT to the tun DNS server;
+iptables fallback on DISABLE_NFTABLES or nft probe
+failure (prematch/mark/nat/reset/forward chains, NFQUEUE
+address filter for route_*_set, DNS judge destination
+rewrite; exclude_mptcp/netns require nftables, explicit
+errors as upstream); auto_redirect inside netns;
+route_*_set without auto_redirect merges prefixes into
+the tun table ranges. DNS `native` and `hijack` both do
+the systemd-resolved takeover (resolvectl, no-op without
+it, skipped in netns, reverted on close); native differs
+only in not intercepting arbitrary port 53.
 
-Explicit errors (never silent): `auto_redirect_disable_mark_mode`
-(nfqueue mode), `auto_redirect_nfqueue`, auto_redirect
-combined with netns/loopback_address/route_*_set/
-include/exclude interface/uid/mac/exclude_mptcp,
-include/exclude package/android_user/mac, system/mixed
-with netns (listener-in-netns). Stack system/mixed/gvisor
-run (batch 5; system/mixed get no GSO, multi_queue with
-them errors). DNS under auto_redirect is
-marked into the TUN stack like other UDP and hijacked by
-route rule (no nfqueue DNS interception, no
-Docker/bridge-ingress chains).
+Explicit errors (never silent): include/exclude
+package/android_user on desktop Linux (Android host
+surface), system/mixed with netns (listener-in-netns).
+Stack system/mixed/gvisor run (batch 5; system/mixed get
+no GSO, multi_queue with them errors).
 
 Bridge outbound backend (`engine/src/bridge.rs`, Linux):
 second TUN (MTU 65535, name = bridge_name + next suffix),
@@ -333,11 +351,15 @@ with onlink when needed, unreachable/blackhole fallback),
 main-table host route to the port address, return packets
 checksum-fixed and offered to dispatcher return paths.
 Started before TUN inbounds; startup failure is explicit.
-Deviations: no iptables fallback, no full-cone NAT, no
-platform bridge session, darwin pf /
-Windows WinDivert unimplemented (explicit start error),
-egress resync is a 5s poll, IPv6 setup failure disables
-the IPv6 port (as upstream).
+Batch 6: iptables fallback (DISABLE_NFTABLES or nft
+failure: nat masquerade / mangle TCPMSS clamp / filter
+forward-accept chains) and full-cone NAT probe
+(out-of-tree `fullcone` nft verb; used instead of
+masquerade only when the kernel module accepts it, stock
+kernels masquerade). Deviations: no platform bridge
+session, darwin pf / Windows WinDivert unimplemented
+(explicit start error), egress resync is a 5s poll, IPv6
+setup failure disables the IPv6 port (as upstream).
 
 Verification: `scripts/tun-matrix.sh` (CI `tun-matrix` job,
 sudo netns): auto_route/strict/DNS/IPv6/cleanup, exclude
@@ -355,7 +377,17 @@ queues, 4x1MiB TCP bulk + 50x1200B UDP, IPv6 echo;
 all matrix configs use MTU 1500, so every case now also
 runs the vnet-hdr data plane), stack options (cases
 K system / L mixed / M gvisor, batch 5: stack log,
-TCP/UDP/ICMP/DNS/IPv6 TCP+UDP through auto_route). Sandboxes that EPERM non-loopback connect skip
+TCP/UDP/ICMP/DNS/IPv6 TCP+UDP through auto_route),
+batch 6 cases against a routed peer netns (non-local
+destination, so pre-match actually judges): N nfqueue
+true bypass (stack rejects everything else) + drop
+verdict + DNS DNAT, O disable_mark_mode, P
+route_address_set static table + auto_redirect live set
+update after local rule-set file change, Q iptables
+fallback auto_redirect + bridge masquerade, R Docker
+DOCKER-USER comments + bridge-ingress return + cleanup,
+S DNS native (no DNAT), T loopback/mptcp/mac/uid/
+interface nft matching. Sandboxes that EPERM non-loopback connect skip
 the data-plane cases loudly; control-plane and cleanup
 still run.
 
@@ -415,7 +447,7 @@ the batch-4 range, no regression (default go stack path
 unchanged; system/mixed kernel TCP is not in this
 harness).
 
-## sing-tun 1:1 gap list (batches 1-5 done; rest pending)
+## sing-tun 1:1 gap list (batches 1-6 done; rest pending)
 
 Target: sing-tun as shipped in the SBR fork — default `go`
 stack is sing-tun's own engine on a gVisor-derived TCP/IP
@@ -505,23 +537,37 @@ internals.
   integration (ResetNetwork on network change) remain.
 
 ### Platform-layer gaps
-- auto_redirect: mark-mode subset only. Missing nfqueue
-  mode (`auto_redirect_disable_mark_mode`, DNS nfqueue
-  interception, pre-match verdicts in nfqueue handler),
-  iptables fallback (DISABLE_NFTABLES), Docker/bridge-
-  ingress chains, loopback_address sets, route_*_set
-  dynamic sets with live update, MAC/uid/interface matching
-  in nft chains, Android mark-mode/VPN-service variant,
-  bypass route table management.
-- auto_route: route_address_set/route_exclude_address_set
-  live updates, include/exclude MAC, android_user/package
-  rules in-kernel (host-owned today), systemd-resolved
-  search domains, darwin/windows route/rule backends.
-- DNS hijack: native mode (system resolver takeover) is
-  host-owned; redirect DNS via nfqueue absent.
-- Bridge L3 outbound: Linux nftables backend implemented
-  (batch 1); iptables fallback, full-cone NAT, platform
-  session (Android), darwin pf, Windows WinDivert remain.
+- auto_redirect (batch 6 landed nfqueue mark/no-mark,
+  iptables fallback, Docker/bridge-ingress, loopback and
+  route_*_set dynamic sets with live update, MAC/uid/
+  interface matching). Residuals: exact-match marks (no
+  upstream mark-mask algebra; ct mark carries the verdict
+  instead of the full connmark restore structure), DNS
+  hijack DNAT is UDP-only (TCP/53 reaches the stack via
+  redirect + hijack-dns rule), iptables DNS-hijack source
+  classification is approximated (loopback/link-local/
+  private/tun-prefix), Docker/local-set reconcile is a 5s
+  poll (no nftables monitor), no per-interface connected
+  bypass route table (output-mark goto-nop + main table
+  instead), no OpenWRT/Android VPN-service variant, no
+  TPROXY listener (iptables v6 TCP accept repeats with
+  input mark into NAT redirect), forwarded-traffic
+  pre-match beyond the matrix peer case is unverified on
+  a real gateway.
+- auto_route: include/exclude MAC only matches in
+  auto_redirect chains (plain auto_route has no MAC
+  surface upstream either), android_user/package rules
+  are Android host surface (explicit error on desktop),
+  darwin/windows route/rule backends unimplemented
+  (explicit error; CI cross-checks adapter/option crates
+  for darwin/windows targets only — engine needs a C
+  cross toolchain, no device evidence).
+- DNS: native/hijack systemd-resolved takeover done on
+  Linux; search-domain handling beyond `~.` and
+  non-systemd resolvers remain host territory.
+- Bridge L3 outbound: Linux nftables + iptables +
+  full-cone probe (batch 6); platform session (Android),
+  darwin pf, Windows WinDivert remain explicit errors.
 
 ### Batch order for 1:1
 1. DONE (batch 1): flow dispatcher + verdict/tombstone in
@@ -562,6 +608,15 @@ internals.
    stack tests, tun-matrix cases K/L/M, bench, interop.
    Residuals above (literal netstack not portable,
    listener-in-netns).
-6. Platform completion: auto_redirect nfqueue/iptables/
-   sets/docker, bridge L3 backend, darwin/windows routes,
-   DNS native mode.
+6. DONE (batch 6): platform completion — auto_redirect
+   nfqueue (mark + disable-mark, true kernel bypass),
+   iptables fallback, route_*_set dynamic sets + live
+   update, Docker/bridge-ingress, MAC/uid/interface,
+   loopback sets, bridge iptables/full-cone probe, DNS
+   native systemd-resolved takeover, darwin/windows
+   explicit-error narrowing + CI cross-check of the
+   platform-independent crates. Gate: auto_redirect unit
+   tests, tun-matrix cases N-T, bench, CI/Interop.
+   Residuals above; 1:1 is not claimed complete —
+   literal netstack, listener-in-netns, Android variants
+   and darwin/windows backends remain.

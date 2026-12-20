@@ -1,3 +1,5 @@
+use crate::context::BoxFuture;
+use crate::flow::{FlowJudgeRequest, FlowVerdict};
 use common::CoreError;
 use option::TunOptions;
 use std::sync::atomic::AtomicU8;
@@ -73,6 +75,34 @@ impl PacketChannel {
     }
 }
 
+/// JudgeFlow callback handed to an auto_redirect platform
+/// (sing-tun `AutoRedirectHandler.JudgeFlow`, called from the
+/// nfqueue pre-match handler in `nfqueue_linux.go`).
+pub type AutoRedirectJudge = Arc<
+    dyn Fn(FlowJudgeRequest) -> BoxFuture<'static, Result<FlowVerdict, CoreError>> + Send + Sync,
+>;
+
+/// Everything the engine resolves before `open_tun` for the
+/// auto_redirect / route-address-set platform stage
+/// (`protocol/tun/inbound.go` Start: RedirectServer port,
+/// `RouteAddressSet` callback prefixes from
+/// `ExtractIPSet`, bridge interfaces registered by bridge
+/// outbounds for the ingress-return rules).
+#[derive(Clone, Default)]
+pub struct AutoRedirectContext {
+    /// Redirect-server TCP port (0 when auto_redirect is off).
+    pub port: u16,
+    /// Pre-match judge; `None` only when auto_redirect is off.
+    pub judge: Option<AutoRedirectJudge>,
+    /// `route_address_set` prefixes (CIDR strings, both families).
+    pub route_include: Vec<String>,
+    /// `route_exclude_address_set` prefixes.
+    pub route_exclude: Vec<String>,
+    /// Bridge outbound TUN names (ingress must not be
+    /// re-judged / re-marked, sing-tun BridgeInterface).
+    pub bridge_interfaces: Vec<String>,
+}
+
 /// Platform interface abstraction (official: `adapter.PlatformInterface`
 /// `OpenInterface`, `protocol/tun/inbound.go` Start). The host creates
 /// the interface (applying address/mtu/routes itself, e.g. Android
@@ -87,11 +117,23 @@ pub trait TunPlatform: Send + Sync {
     fn handled_fields(&self) -> &'static [&'static str] {
         &[]
     }
-    /// Engine bound the auto_redirect TPROXY listener(s) on
-    /// this port before `open_tun`; the platform's nftables
-    /// rules redirect to it (sing-tun `redirect_linux.go`
-    /// RedirectServer port). Default: ignore.
-    fn set_auto_redirect_port(&self, _port: u16) {}
+    /// Engine bound the auto_redirect redirect listener(s) and
+    /// resolved the route-address-set prefixes before
+    /// `open_tun` (sing-tun `redirect_linux.go` Start /
+    /// `protocol/tun/inbound.go` RouteAddressSet callback).
+    /// Default: ignore (host platforms own auto_redirect).
+    fn set_auto_redirect_context(&self, _context: AutoRedirectContext) {}
+    /// Live `route_*_set` update (sing-tun
+    /// `AutoRedirect.UpdateRouteAddressSet`, driven by the
+    /// rule-set update callback upstream; here the engine
+    /// polls the extracted prefixes). Default: ignore.
+    fn update_route_address_set(
+        &self,
+        _include: &[String],
+        _exclude: &[String],
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// Inbound lifecycle as seen by the box orchestrator

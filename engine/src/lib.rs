@@ -20,6 +20,8 @@
 //! Deviation (explicit): detours pre-resolved outside dial_leaf
 //! in dns.rs/provider.rs do not register for interruption.
 
+#[cfg(target_os = "linux")]
+pub mod auto_redirect;
 pub mod bbolt;
 pub mod bridge;
 pub mod dns;
@@ -4583,7 +4585,7 @@ impl Engine {
 
     pub async fn start_with_platform(
         self: &Arc<Self>,
-        platform: Option<&dyn adapter::TunPlatform>,
+        platform: Option<Arc<dyn adapter::TunPlatform>>,
     ) -> Result<
         (
             HashMap<String, SocketAddr>,
@@ -4767,7 +4769,7 @@ impl Engine {
     /// Start every tun inbound through a host platform implementation.
     pub async fn start_tun_with_platform(
         self: &Arc<Self>,
-        platform: &dyn adapter::TunPlatform,
+        platform: Arc<dyn adapter::TunPlatform>,
     ) -> Result<HashMap<String, proto::inbound::tun::TunHandle>, CoreError> {
         let mut handles: HashMap<String, proto::inbound::tun::TunHandle> = HashMap::new();
         // Official RegisterAutoRedirectOutputMark: only one
@@ -4785,7 +4787,30 @@ impl Engine {
         }
         for inbound in &self.options.inbounds {
             if let InboundKind::Tun(options) = &inbound.kind {
+                let platform = platform.clone();
                 let started = async {
+                    // protocol/tun/inbound.go: route_*_set tags
+                    // resolve against loaded rule-sets; mark
+                    // mode cannot be disabled with them.
+                    let (route_include, route_exclude) = self.route_address_set_prefixes(
+                        &options.route_address_set,
+                        &options.route_exclude_address_set,
+                    )?;
+                    if options.auto_redirect
+                        && options.auto_redirect_disable_mark_mode
+                        && (!options.route_address_set.is_empty()
+                            || !options.route_exclude_address_set.is_empty())
+                    {
+                        return Err(msg(
+                            "`auto_redirect` mark mode cannot be disabled with `route_address_set` or `route_exclude_address_set`",
+                        ));
+                    }
+                    let mut context = adapter::AutoRedirectContext {
+                        route_include: route_include.clone(),
+                        route_exclude: route_exclude.clone(),
+                        bridge_interfaces: self.bridge_interface_names(),
+                        ..Default::default()
+                    };
                     if options.auto_redirect {
                         // Egress sockets carry the output mark so
                         // nftables bypasses them (official
@@ -4812,9 +4837,56 @@ impl Engine {
                         let port = self
                             .start_auto_redirect_listeners(&inbound.tag, want_v6, udp_timeout)
                             .await?;
-                        platform.set_auto_redirect_port(port);
+                        context.port = port;
+                        // nfqueue pre-match judge (sing-tun
+                        // AutoRedirectHandler.JudgeFlow).
+                        let engine = self.clone();
+                        context.judge = Some(Arc::new(move |request| {
+                            let engine = engine.clone();
+                            Box::pin(async move { engine.judge_flow(&request).await })
+                        }));
                     }
+                    platform.set_auto_redirect_context(context);
                     let mut channel = platform.open_tun(&inbound.tag, options)?;
+                    // Live route_*_set updates under
+                    // auto_redirect (UpdateRouteAddressSet on
+                    // rule-set change upstream; 1s poll of the
+                    // extracted prefixes here, matching the
+                    // local rule-set watcher cadence).
+                    if options.auto_redirect
+                        && (!options.route_address_set.is_empty()
+                            || !options.route_exclude_address_set.is_empty())
+                    {
+                        let weak = Arc::downgrade(self);
+                        let platform = platform.clone();
+                        let include_tags = options.route_address_set.clone();
+                        let exclude_tags = options.route_exclude_address_set.clone();
+                        let mut last = (route_include, route_exclude);
+                        tokio::spawn(async move {
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                let Some(engine) = weak.upgrade() else {
+                                    return;
+                                };
+                                let Ok(current) = engine
+                                    .route_address_set_prefixes(&include_tags, &exclude_tags)
+                                else {
+                                    continue;
+                                };
+                                if current != last {
+                                    match platform
+                                        .update_route_address_set(&current.0, &current.1)
+                                    {
+                                        Ok(()) => last = current,
+                                        Err(error) => engine.log(
+                                            common::LogLevel::Error,
+                                            format!("update route address set: {error}"),
+                                        ),
+                                    }
+                                }
+                            }
+                        });
+                    }
                     // protocol/tun/inbound.go: the oom-killer
                     // service state is the stack memory-
                     // pressure source (nil upstream when the

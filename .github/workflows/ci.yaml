@@ -148,9 +148,30 @@ jobs:
           shared-key: tun-matrix
       - uses: rui314/setup-mold@v1
       - run: cargo build -p sing-box-box --bin sing-box
-      - name: Install nftables for auto_redirect matrix case
-        run: sudo apt-get update && sudo apt-get install -y nftables
+      - name: Install nftables/iptables for auto_redirect matrix cases
+        run: sudo apt-get update && sudo apt-get install -y nftables iptables iputils-ping
       - name: TUN performance baseline smoke (regression harness)
         run: cargo run -p sing-box-box --example tun_bench -- --flows 4 --seconds 2 --rtt-rounds 50
       - name: Real TUN matrix (netns, auto_route/strict/DNS/IPv6/cleanup)
         run: sudo bash scripts/tun-matrix.sh target/debug/sing-box
+
+  cross-check:
+    # darwin/windows routing backends are explicit errors
+    # (no pf/WinDivert port, no device evidence); this job
+    # only proves the platform-independent crates type-check
+    # for those targets. The engine crate needs a C cross
+    # toolchain (aws-lc-sys) and is not checked here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        target: [x86_64-apple-darwin, aarch64-apple-darwin, x86_64-pc-windows-msvc]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cross-${{ matrix.target }}
+      - run: cargo check -p sing-box-adapter -p sing-box-option --target ${{ matrix.target }}

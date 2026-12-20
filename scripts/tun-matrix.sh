@@ -164,7 +164,7 @@ EOF
 }
 
 start_sb() {
-  "$BIN" run -c "$WORK/config.json" >"$WORK/sb.log" 2>&1 &
+  env ${SB_ENV:-} "$BIN" run -c "$WORK/config.json" >"$WORK/sb.log" 2>&1 &
   SB_PID=$!
   # Readiness is the "sing-box started" line, logged only after
   # every stage (incl. TUN route/rule installation) completes.
@@ -210,6 +210,11 @@ rules_clean() {
   [ -n "$(ip route show table 2022)" ] && dirty=1
   [ -n "$(ip -6 route show table 2022)" ] && dirty=1
   ip link show sbtun0 >/dev/null 2>&1 && dirty=1
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -t mangle -L sing-box-prematch >/dev/null 2>&1 && dirty=1
+    iptables -t nat -L sing-box-nat >/dev/null 2>&1 && dirty=1
+    iptables -t nat -L sb-bridge-bridge0 >/dev/null 2>&1 && dirty=1
+  fi
   if [ "$dirty" = 1 ]; then
     echo "residue: rules:"; ip rule show; ip -6 rule show
     echo "residue: table 2022:"; ip route show table 2022; ip -6 route show table 2022
@@ -685,6 +690,370 @@ EOF
     tail -30 "$WORK/sb.log" >&2
   fi
 done
+
+
+# ---- batch 6: auto_redirect nfqueue/sets/iptables/docker/DNS ----
+# Peer namespace with a non-local destination (10.98.0.2):
+# fib-local destinations skip pre-match entirely, so true
+# kernel bypass / redirect verdicts need a routed peer.
+PEER=0
+if ip netns add sbpeer2 2>/dev/null; then
+  ip link add veth2 type veth peer name veth3
+  ip addr add 10.98.0.1/24 dev veth2
+  ip link set veth2 up
+  ip link set veth3 netns sbpeer2
+  ip netns exec sbpeer2 ip addr add 10.98.0.2/24 dev veth3
+  ip netns exec sbpeer2 ip addr add 10.98.0.3/24 dev veth3
+  ip netns exec sbpeer2 ip link set lo up
+  ip netns exec sbpeer2 ip link set veth3 up
+  ip netns exec sbpeer2 ip route add default via 10.98.0.1
+  cat > "$WORK/peer_echo.py" <<'PEERPY'
+import socket, threading
+def tcp():
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("10.98.0.2", 18080)); s.listen(16)
+    while True:
+        c, _ = s.accept()
+        def h(c=c):
+            try:
+                while True:
+                    d = c.recv(65536)
+                    if not d: break
+                    c.sendall(d)
+            except OSError: pass
+            c.close()
+        threading.Thread(target=h, daemon=True).start()
+def udp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("10.98.0.2", 18081))
+    while True:
+        d, a = s.recvfrom(65536)
+        s.sendto(d, a)
+threading.Thread(target=tcp, daemon=True).start()
+threading.Thread(target=udp, daemon=True).start()
+threading.Event().wait()
+PEERPY
+  ip netns exec sbpeer2 python3 "$WORK/peer_echo.py" >"$WORK/peer.log" 2>&1 &
+  PEER_PID=$!
+  sleep 0.5
+  PEER=1
+fi
+
+cat > "$WORK/drop_probe.py" <<'DROPPY'
+import socket, sys
+# Connect must time out (drop verdict), not refuse/succeed.
+s = socket.socket(); s.settimeout(2.5)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+    raise SystemExit("connect unexpectedly succeeded")
+except socket.timeout:
+    print("drop ok")
+except ConnectionRefusedError:
+    raise SystemExit("connect refused, expected drop timeout")
+DROPPY
+
+if [ "$PEER" = 1 ] && command -v nft >/dev/null 2>&1; then
+  echo "== case N: nfqueue pre-match true bypass + drop verdict =="
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "dns": {"servers": [{"type": "hosts", "tag": "hosts",
+           "predefined": {"host.test": ["10.99.0.2"]}}], "final": "hosts"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"],
+    "mtu": 1500, "auto_route": true, "auto_redirect": true
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {
+    "rules": [
+      {"port": 53, "action": "hijack-dns"},
+      {"ip_cidr": ["10.98.0.3/32"], "action": "reject", "method": "drop"},
+      {"ip_cidr": ["10.98.0.0/24"], "action": "bypass"}
+    ],
+    "final": "direct"
+  }
+}
+EOF
+  # final direct would also reach the peer; make bypass the
+  # only path by rejecting everything else at the stack:
+  # (bypass verdict is kernel-side, stack never sees it)
+  python3 - "$WORK/config.json" <<'PYEOF'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+cfg["route"]["rules"].append({"action": "reject"})
+cfg["route"]["final"] = "direct"
+json.dump(cfg, open(sys.argv[1], "w"))
+PYEOF
+  if start_sb; then
+    check "N nft prematch queue rules (tcp/udp/icmp)" sh -c \
+      'nft list table inet sing-box | grep -q "queue num 100 bypass" && nft list chain inet sing-box output_prematch | grep -q queue'
+    check_data "N TCP echo to peer via kernel bypass (stack rejects rest)" \
+      python3 "$WORK/probe.py" tcp 10.98.0.2 18080
+    check_data "N UDP echo to peer via kernel bypass" \
+      python3 "$WORK/probe.py" udp 10.98.0.2 18081
+    check_data "N drop verdict times out (10.98.0.3)" \
+      python3 "$WORK/drop_probe.py" 10.98.0.3 18080
+    check_data "N DNS hijack DNAT (8.8.8.8)" \
+      python3 "$WORK/probe.py" dns 8.8.8.8 53
+    stop_sb
+    check "N stop cleanup" rules_clean
+  else
+    bad "N start"; tail -30 "$WORK/sb.log" >&2
+  fi
+
+  echo "== case O: auto_redirect disable_mark_mode (nfqueue forwarded TCP only) =="
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "dns": {"servers": [{"type": "hosts", "tag": "hosts",
+           "predefined": {"host.test": ["10.99.0.2"]}}], "final": "hosts"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"],
+    "mtu": 1500, "auto_route": true, "auto_redirect": true,
+    "auto_redirect_disable_mark_mode": true
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {"rules": [{"port": 53, "action": "hijack-dns"}], "final": "direct"}
+}
+EOF
+  if start_sb; then
+    check "O no output_prematch/mark chains, prerouting queue only" sh -c \
+      '! nft list table inet sing-box | grep -q output_prematch && ! nft list table inet sing-box | grep -q prerouting_mark && nft list chain inet sing-box prerouting_prematch | grep -q "queue num 100"'
+    check_data "O TCP echo to peer via output NAT redirect" \
+      python3 "$WORK/probe.py" tcp 10.98.0.2 18080
+    check_data "O UDP echo to peer via tun stack" \
+      python3 "$WORK/probe.py" udp 10.98.0.2 18081
+    check_data "O DNS hijack DNAT (8.8.8.8)" \
+      python3 "$WORK/probe.py" dns 8.8.8.8 53
+    stop_sb
+    check "O stop cleanup" rules_clean
+  else
+    bad "O start"; tail -30 "$WORK/sb.log" >&2
+  fi
+
+  echo "== case P: route_address_set static + auto_redirect live set update =="
+  cat > "$WORK/route-set.json" <<'EOF'
+{"version": 3, "rules": [{"ip_cidr": ["10.98.0.0/24"]}]}
+EOF
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24"], "mtu": 1500, "auto_route": true,
+    "route_address_set": ["route-set"]
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {
+    "rule_set": [{"type": "local", "tag": "route-set", "path": "$WORK/route-set.json"}],
+    "final": "direct"
+  }
+}
+EOF
+  if start_sb; then
+    check "P1 table 2022 only set prefix, no default" sh -c \
+      'ip route show table 2022 | grep -q "^10.98.0.0/24 dev sbtun0" && ! ip route show table 2022 | grep -q "^default"'
+    check_data "P1 TCP echo to peer in set prefix" \
+      python3 "$WORK/probe.py" tcp 10.98.0.2 18080
+    stop_sb
+    check "P1 stop cleanup" rules_clean
+  else
+    bad "P1 start"; tail -30 "$WORK/sb.log" >&2
+  fi
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24"], "mtu": 1500, "auto_route": true,
+    "auto_redirect": true, "route_address_set": ["route-set"]
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {
+    "rule_set": [{"type": "local", "tag": "route-set", "path": "$WORK/route-set.json"}],
+    "final": "direct"
+  }
+}
+EOF
+  if start_sb; then
+    check "P2 nft named set has initial prefix" sh -c \
+      'nft list set inet sing-box inet4_route_address_set | grep -q "10.98.0.0/24"'
+    check_data "P2 TCP echo to peer (set-gated redirect)" \
+      python3 "$WORK/probe.py" tcp 10.98.0.2 18080
+    sleep 1.2
+    cat > "$WORK/route-set.json" <<'EOF'
+{"version": 3, "rules": [{"ip_cidr": ["10.97.0.0/24"]}]}
+EOF
+    check "P2 live set update after rule-set file change" sh -c '
+      for _ in $(seq 1 40); do
+        nft list set inet sing-box inet4_route_address_set 2>/dev/null | grep -q "10.97.0.0/24" && exit 0
+        sleep 0.25
+      done
+      nft list set inet sing-box inet4_route_address_set; exit 1'
+    stop_sb
+    check "P2 stop cleanup" rules_clean
+  else
+    bad "P2 start"; tail -30 "$WORK/sb.log" >&2
+  fi
+
+  echo "== case R: Docker DOCKER-USER + bridge-ingress return =="
+  iptables -t filter -N DOCKER-USER 2>/dev/null
+  iptables -t filter -A DOCKER-USER -j DROP 2>/dev/null
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24"], "mtu": 1500,
+    "auto_route": true, "auto_redirect": true
+  }],
+  "outbounds": [
+    {"type": "bridge", "tag": "bridge", "interface": "veth0"},
+    {"type": "direct", "tag": "direct"}
+  ],
+  "route": {
+    "rules": [{"ip_cidr": ["10.99.0.0/24"], "action": "bypass", "outbound": "bridge"}],
+    "final": "direct"
+  }
+}
+EOF
+  if start_sb; then
+    check "R DOCKER-USER accept rules with sing-box comments" sh -c \
+      'iptables -t filter -S DOCKER-USER | grep -q "sing-box: Docker compatibility output to tun" && iptables -t filter -S DOCKER-USER | grep -q "sing-box: Docker compatibility input from tun"'
+    check "R bridge-ingress return in prematch" sh -c \
+      'nft list chain inet sing-box prerouting_prematch | grep -q "iifname \"bridge0\" return"'
+    check_data "R TCP echo to peer via auto_redirect+bridge config" \
+      python3 "$WORK/probe.py" tcp 10.98.0.2 18080
+    stop_sb
+    check "R DOCKER-USER sing-box rules removed on stop" sh -c \
+      '! iptables -t filter -S DOCKER-USER | grep -q "sing-box: Docker"'
+    check "R stop cleanup" rules_clean
+  else
+    bad "R start"; tail -30 "$WORK/sb.log" >&2
+  fi
+  iptables -t filter -F DOCKER-USER 2>/dev/null
+  iptables -t filter -X DOCKER-USER 2>/dev/null
+
+  echo "== case S: DNS native (no DNAT) vs hijack =="
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "dns": {"servers": [{"type": "hosts", "tag": "hosts",
+           "predefined": {"host.test": ["10.99.0.2"]}}], "final": "hosts"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24"], "mtu": 1500,
+    "auto_route": true, "auto_redirect": true, "dns_mode": "native"
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {"final": "direct"}
+}
+EOF
+  if start_sb; then
+    check "S native: no DNS DNAT rule in nft table" sh -c \
+      '! nft list table inet sing-box | grep -q "dnat"'
+    check_data "S DNS query to tun DNS address answered" \
+      python3 "$WORK/probe.py" dns 172.19.0.2 53
+    check_data "S TCP echo to peer still works" \
+      python3 "$WORK/probe.py" tcp 10.98.0.2 18080
+    stop_sb
+    check "S stop cleanup" rules_clean
+  else
+    bad "S start"; tail -30 "$WORK/sb.log" >&2
+  fi
+
+  echo "== case T: loopback/mptcp/mac/uid/interface nft matching =="
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24"], "mtu": 1500,
+    "auto_route": true, "auto_redirect": true,
+    "loopback_address": ["127.0.0.1"],
+    "exclude_mptcp": true,
+    "exclude_interface": ["veth9"],
+    "exclude_uid_range": ["60000:60010"],
+    "exclude_mac_address": ["02:00:00:00:00:99"]
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {"final": "direct"}
+}
+EOF
+  if start_sb; then
+    check "T nft loopback set + skuid + ether + multipath return" sh -c '
+      nft list table inet sing-box > /tmp/sb-t-nft.txt
+      grep -q "inet4_loopback_address_set" /tmp/sb-t-nft.txt &&
+      grep -q "meta skuid" /tmp/sb-t-nft.txt &&
+      grep -q "ether saddr" /tmp/sb-t-nft.txt &&
+      grep -q "tcp option multipath exists return" /tmp/sb-t-nft.txt &&
+      grep -q "veth9" /tmp/sb-t-nft.txt ||
+      { cat /tmp/sb-t-nft.txt; false; }'
+    check_data "T TCP echo to peer with excludes configured" \
+      python3 "$WORK/probe.py" tcp 10.98.0.2 18080
+    stop_sb
+    check "T stop cleanup" rules_clean
+  else
+    bad "T start"; tail -30 "$WORK/sb.log" >&2
+  fi
+else
+  SKIP=$((SKIP + 1)); echo "skip - N/O/P/R/S/T batch6 nft cases (peer netns or nft unavailable)"
+fi
+
+if [ "$PEER" = 1 ] && command -v iptables >/dev/null 2>&1; then
+  echo "== case Q: iptables fallback (DISABLE_NFTABLES) auto_redirect + bridge =="
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "dns": {"servers": [{"type": "hosts", "tag": "hosts",
+           "predefined": {"host.test": ["10.99.0.2"]}}], "final": "hosts"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24"], "mtu": 1500,
+    "auto_route": true, "auto_redirect": true,
+    "exclude_uid_range": ["60000:60010"]
+  }],
+  "outbounds": [
+    {"type": "bridge", "tag": "bridge", "interface": "veth0"},
+    {"type": "direct", "tag": "direct"}
+  ],
+  "route": {
+    "rules": [
+      {"port": 53, "action": "hijack-dns"},
+      {"ip_cidr": ["10.99.0.0/24"], "action": "bypass", "outbound": "bridge"}
+    ],
+    "final": "direct"
+  }
+}
+EOF
+  SB_ENV="DISABLE_NFTABLES=1"
+  if start_sb; then
+    check "Q iptables prematch/nat chains, no nft table" sh -c \
+      'iptables -t mangle -L sing-box-prematch >/dev/null && iptables -t nat -L sing-box-nat >/dev/null && ! nft list table inet sing-box >/dev/null 2>&1'
+    check "Q bridge iptables masquerade chain" sh -c \
+      'iptables -t nat -S sb-bridge-bridge0 | grep -qi masquerade'
+    check_data "Q TCP echo to peer via iptables auto_redirect" \
+      python3 "$WORK/probe.py" tcp 10.98.0.2 18080
+    check_data "Q UDP echo to peer via iptables auto_redirect" \
+      python3 "$WORK/probe.py" udp 10.98.0.2 18081
+    check_data "Q DNS hijack via iptables (8.8.8.8)" \
+      python3 "$WORK/probe.py" dns 8.8.8.8 53
+    stop_sb
+    check "Q stop cleanup (iptables chains gone)" rules_clean
+  else
+    bad "Q start"; tail -30 "$WORK/sb.log" >&2
+  fi
+  SB_ENV=""
+else
+  SKIP=$((SKIP + 1)); echo "skip - Q iptables fallback (peer netns or iptables unavailable)"
+fi
+
+if [ "$PEER" = 1 ]; then
+  [ -n "${PEER_PID:-}" ] && kill "$PEER_PID" 2>/dev/null
+  ip netns del sbpeer2 2>/dev/null
+fi
 
 echo
 echo "tun-matrix: $PASS passed, $FAIL failed, $SKIP skipped${FAILED_CASES:+ (failed:$FAILED_CASES)}"
