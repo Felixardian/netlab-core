@@ -110,3 +110,13 @@
 |是否确认偏差|已源码验证|
 |修复优先级/处理决定|P1；已销项（清单原说法纠正：官方 service 直服 listener、detour 元数据从不产生，实际接受并忽略；Rust 去掉启动报错与官方一致，ccm/ocm/usbip-client detour 与 derp mesh detour/domain_resolver 引用校验补齐）|
 
+
+### Update (s5-api merged)
+
+API streaming, provider-injected endpoints (dynamic/stale
+endpoint registry; later provider updates start lazily on
+first dial — deviation from official UpdateNodes eager start
++ rollback), config precheck/smooth reload, cache_file/format
+and the expanded CLI (api/tools/schema/generate) landed.
+GetEBPFDiagnostics returns schemaVersion 40 with empty
+inbounds (eBPF inbound removed). Evidence: CI loopback.

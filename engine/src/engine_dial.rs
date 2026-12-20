@@ -77,7 +77,6 @@ impl Engine {
         Ok(())
     }
 
-
     pub(crate) async fn dial_routed(
         self: &Arc<Self>,
         target: &Target,
