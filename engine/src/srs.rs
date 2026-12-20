@@ -590,6 +590,32 @@ fn write_domain_matcher(out: &mut Vec<u8>, domains: &[String], suffixes: &[Strin
     write_succinct_set(out, &keys);
 }
 
+/// Inverse of dump_adguard (adguard_matcher.go Add).
+fn write_adguard_matcher(out: &mut Vec<u8>, lines: &[String]) {
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    for line in lines {
+        let (prefix, rest) = if let Some(rest) = line.strip_prefix("||") {
+            ("\n", rest)
+        } else if let Some(rest) = line.strip_prefix('|') {
+            ("", rest)
+        } else {
+            ("\r", line.as_str())
+        };
+        let (domain, end_anchor) = match rest.strip_suffix('^') {
+            Some(domain) => (domain, true),
+            None => (rest, false),
+        };
+        let mut plain = format!("{prefix}{domain}");
+        if !end_anchor {
+            plain.push('\u{8}');
+        }
+        keys.push(reverse_domain(plain.as_bytes()));
+    }
+    keys.sort();
+    keys.dedup();
+    write_succinct_set(out, &keys);
+}
+
 fn write_ip_set(out: &mut Vec<u8>, cidrs: &[String]) -> Result<(), CoreError> {
     // ip_set.go writeIPSet: ranges from CIDRs (unmerged is fine for
     // readers; official merges via netipx).
@@ -701,6 +727,10 @@ fn write_rule(out: &mut Vec<u8>, rule: &HeadlessRule) -> Result<(), CoreError> {
             }
             if !c.package_name_regex.is_empty() {
                 write_string_list(out, ITEM_PACKAGE_NAME_REGEX, &c.package_name_regex);
+            }
+            if !c.adguard_domain.is_empty() {
+                out.push(ITEM_ADGUARD);
+                write_adguard_matcher(out, &c.adguard_domain);
             }
             if !c.network_type.is_empty() {
                 out.push(ITEM_NETWORK_TYPE);

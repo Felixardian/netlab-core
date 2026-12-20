@@ -778,38 +778,37 @@ impl Engine {
         if !c.client.is_empty() {
             check(meta.client.as_ref().is_some_and(|p| c.client.contains(p)));
         }
-        if !c.domain.is_empty() {
-            check(c.domain.iter().any(|d| d.eq_ignore_ascii_case(&host)));
-        }
-        if !c.domain_suffix.is_empty() {
-            check(c.domain_suffix.iter().any(|s| {
-                let s = s.trim_start_matches('.').to_ascii_lowercase();
-                host == s || host.ends_with(&format!(".{s}"))
-            }));
-        }
-        if !c.domain_keyword.is_empty() {
-            check(
+        // Destination-address items are one OR group
+        // (rule_abstract.go evaluateGroups matchAnyItem):
+        // domain/domain_suffix/domain_keyword/domain_regex/
+        // adguard_domain alternatives, not AND.
+        let domain_group = [
+            (!c.domain.is_empty()).then(|| c.domain.iter().any(|d| d.eq_ignore_ascii_case(&host))),
+            (!c.domain_suffix.is_empty()).then(|| {
+                c.domain_suffix.iter().any(|s| {
+                    let s = s.trim_start_matches('.').to_ascii_lowercase();
+                    host == s || host.ends_with(&format!(".{s}"))
+                })
+            }),
+            (!c.domain_keyword.is_empty()).then(|| {
                 c.domain_keyword
                     .iter()
-                    .any(|k| host.contains(&k.to_ascii_lowercase())),
-            );
-        }
-        if !c.domain_regex.is_empty() {
-            check(
+                    .any(|k| host.contains(&k.to_ascii_lowercase()))
+            }),
+            (!c.domain_regex.is_empty()).then(|| {
                 c.domain_regex
                     .iter()
-                    .any(|pattern| regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&host))),
-            );
-        }
-        if c.domain_is_ech {
-            check(meta.domain_is_ech);
-        }
-        if !c.adguard_domain.is_empty() {
-            check(
+                    .any(|pattern| regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&host)))
+            }),
+            c.domain_is_ech.then_some(meta.domain_is_ech),
+            (!c.adguard_domain.is_empty()).then(|| {
                 c.adguard_domain
                     .iter()
-                    .any(|line| adguard_match(line, &host)),
-            );
+                    .any(|line| adguard_match(line, &host))
+            }),
+        ];
+        if domain_group.iter().any(|item| item.is_some()) {
+            check(domain_group.iter().any(|item| *item == Some(true)));
         }
         if !c.source_ip_cidr.is_empty() {
             check(

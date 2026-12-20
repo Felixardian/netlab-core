@@ -859,9 +859,9 @@ proxies:
         serde_json::to_string(&path.to_string_lossy()).unwrap()
     );
     let engine = Engine::new(option::parse(&json).unwrap());
-    // on_demand endpoint start is explicit-error, proving the
-    // override reached the endpoint options.
-    let err = engine.pre_start().await.err().unwrap().to_string();
-    assert!(err.contains("on_demand"), "{err}");
+    // on_demand endpoint controller (s5-misc) accepts the
+    // override; pre_start succeeds with the endpoint registered.
+    engine.pre_start().await.unwrap();
+    assert!(engine.endpoint_options("p/wg-node").is_some());
     let _ = std::fs::remove_file(&path);
 }

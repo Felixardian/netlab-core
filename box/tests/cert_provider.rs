@@ -435,7 +435,18 @@ async fn acme_obtain_http01_and_cache_reuse() {
         mock.addr
     );
     let engine = Engine::new(option::parse(&config).unwrap());
-    let addrs = engine.start_inbounds().await.unwrap();
+    // Previous engine's listener may take a moment to release.
+    let mut addrs = None;
+    for _ in 0..50 {
+        match engine.start_inbounds().await {
+            Ok(found) => {
+                addrs = Some(found);
+                break;
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+        }
+    }
+    let addrs = addrs.expect("restart inbounds never bound");
     let inbound_addr = addrs["in"];
     // ManageAsync: poll until the obtained certificate serves.
     let mut leaf = None;

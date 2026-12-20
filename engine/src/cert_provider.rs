@@ -558,7 +558,11 @@ impl SigningKey {
                     .map_err(|_| err())
             }
             KeyKind::Rsa2048 | KeyKind::Rsa4096 => {
-                let key = aws_lc_rs::rsa::KeyPair::from_der(&self.pkcs8_der).map_err(|_| err())?;
+                // aws-lc from_der wants PKCS#1; unwrap PKCS#8.
+                let (_, content, _) = der_read(&self.pkcs8_der).ok_or_else(|| err())?;
+                let parts = der_children(content);
+                let pkcs1 = parts.get(2).map(|p| p.1).ok_or_else(|| err())?;
+                let key = aws_lc_rs::rsa::KeyPair::from_der(pkcs1).map_err(|_| err())?;
                 let mut signature = vec![0u8; key.public_modulus_len()];
                 key.sign(
                     &aws_lc_rs::signature::RSA_PKCS1_SHA256,
@@ -2977,15 +2981,19 @@ mod tests {
             .unwrap()
             .self_signed(&server_key)
             .unwrap();
-        let mut config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![rustls::pki_types::CertificateDer::from(
-                    server_cert.der().to_vec(),
-                )],
-                rustls::pki_types::PrivateKeyDer::try_from(server_key.serialize_der()).unwrap(),
-            )
-            .unwrap();
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(
+                server_cert.der().to_vec(),
+            )],
+            rustls::pki_types::PrivateKeyDer::try_from(server_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3057,7 +3065,7 @@ mod tests {
                   "type":"cloudflare-origin-ca","tag":"o",
                   "domain":["example.test"],"api_token":"test-token",
                   "request_type":"origin-ecc","requested_validity":90,
-                  "http_client":{"tls":{"insecure":true}}}],
+                  "http_client":{"version":1,"tls":{"insecure":true}}}],
                 "outbounds":[{"type":"direct","tag":"direct"}]}"#,
         )
         .unwrap();
