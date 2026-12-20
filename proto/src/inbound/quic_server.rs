@@ -289,27 +289,83 @@ async fn hy2_connection_raw(
             }
         });
     }
-    // HTTP/3 control stream with empty SETTINGS (RFC 9114
-    // §6.2.1): clients may wait for it before auth completes.
+    // HTTP/3 control stream SETTINGS advertising QPACK
+    // dynamic-table capacity/blocked streams (RFC 9114
+    // §6.2.1, RFC 9204 §5), plus our QPACK decoder stream
+    // for acknowledgment instructions.
+    let qpack = QpackPeer::new();
     {
-        let conn = conn.clone();
+        let control_conn = conn.clone();
+        let qpack = qpack.clone();
         tokio::spawn(async move {
-            if let Ok(mut send) = conn.open_uni().await {
-                // stream type 0x00, SETTINGS frame 0x04 len 0.
-                let _ = send.write_all(&[0x00, 0x04, 0x00]).await;
+            if let Ok(mut send) = control_conn.open_uni().await {
+                let mut settings = Vec::new();
+                transport::quic::varint_encode(0x01, &mut settings);
+                transport::quic::varint_encode(
+                    transport::qpack::QPACK_MAX_TABLE_CAPACITY,
+                    &mut settings,
+                );
+                transport::quic::varint_encode(0x07, &mut settings);
+                transport::quic::varint_encode(
+                    transport::qpack::QPACK_BLOCKED_STREAMS,
+                    &mut settings,
+                );
+                let mut frame = vec![0x00];
+                transport::quic::varint_encode(0x04, &mut frame);
+                transport::quic::varint_encode(settings.len() as u64, &mut frame);
+                frame.extend_from_slice(&settings);
+                let _ = send.write_all(&frame).await;
                 // Hold the control stream open for the connection.
                 std::future::pending::<()>().await;
             }
         });
-    }
-    // Uni streams: h3 control/QPACK streams; drain them.
-    {
         let conn = conn.clone();
         tokio::spawn(async move {
+            if let Ok(mut send) = conn.open_uni().await {
+                // QPACK decoder stream type 0x03.
+                if send.write_all(&[0x03]).await.is_ok() {
+                    *qpack.decoder_send.lock().await = Some(send);
+                    qpack.flush().await;
+                }
+            }
+        });
+    }
+    // Uni streams: feed the QPACK encoder stream (type 0x02)
+    // into the decoder, drain control/decoder streams.
+    {
+        let conn = conn.clone();
+        let qpack = qpack.clone();
+        tokio::spawn(async move {
             while let Ok(mut recv) = conn.accept_uni().await {
+                let qpack = qpack.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
-                    while let Ok(Some(_)) = recv.read(&mut buf).await {}
+                    let mut stream_type: Option<u64> = None;
+                    let mut pending: Vec<u8> = Vec::new();
+                    while let Ok(Some(n)) = recv.read(&mut buf).await {
+                        if stream_type.is_none() {
+                            pending.extend_from_slice(&buf[..n]);
+                            // Stream type is a QUIC varint; the
+                            // h3 types we care about are < 64.
+                            if pending[0] >= 0x40 {
+                                stream_type = Some(u64::MAX);
+                                pending.clear();
+                                continue;
+                            }
+                            stream_type = Some(pending[0] as u64);
+                            pending.drain(..1);
+                            if stream_type == Some(0x02) && !pending.is_empty() {
+                                let data = std::mem::take(&mut pending);
+                                let _ = qpack.decoder.lock().await.feed_encoder(&data);
+                                qpack.flush().await;
+                            }
+                            continue;
+                        }
+                        if stream_type == Some(0x02) {
+                            let _ = qpack.decoder.lock().await.feed_encoder(&buf[..n]);
+                            qpack.flush().await;
+                        }
+                    }
                 });
             }
         });
@@ -330,6 +386,8 @@ async fn hy2_connection_raw(
         let auth = auth.clone();
         let users = params.users.clone();
         let masquerade = params.masquerade.clone();
+        let qpack = qpack.clone();
+        let stream_id = send.id().index() * 4;
         tokio::spawn(async move {
             if first[0] == 0x44 {
                 // 0x401 varint starts 0x44 0x01.
@@ -346,8 +404,17 @@ async fn hy2_connection_raw(
                     );
                 }
             } else {
-                if let Err(e) =
-                    hy2_h3_request(send, recv, first[0], &users, &masquerade, &auth).await
+                if let Err(e) = hy2_h3_request(
+                    send,
+                    recv,
+                    first[0],
+                    &users,
+                    &masquerade,
+                    &auth,
+                    &qpack,
+                    stream_id,
+                )
+                .await
                 {
                     engine.log(
                         common::LogLevel::Warn,
@@ -446,13 +513,63 @@ async fn hy2_tcp_stream(
     .await
 }
 
+/// Per-connection QPACK decoder + decoder-stream sender
+/// (transport::qpack dynamic table).
+#[derive(Clone)]
+struct QpackPeer {
+    decoder: Arc<tokio::sync::Mutex<transport::qpack::QpackDecoder>>,
+    decoder_send: Arc<tokio::sync::Mutex<Option<quinn::SendStream>>>,
+}
+
+impl QpackPeer {
+    fn new() -> Self {
+        Self {
+            decoder: Arc::new(tokio::sync::Mutex::new(
+                transport::qpack::QpackDecoder::new(),
+            )),
+            decoder_send: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
+    async fn flush(&self) {
+        let instructions = self.decoder.lock().await.take_decoder_instructions();
+        if instructions.is_empty() {
+            return;
+        }
+        if let Some(send) = self.decoder_send.lock().await.as_mut() {
+            let _ = send.write_all(&instructions).await;
+        }
+    }
+
+    async fn decode(
+        &self,
+        block: &[u8],
+        stream_id: u64,
+    ) -> Result<Vec<(String, String)>, CoreError> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            {
+                let mut decoder = self.decoder.lock().await;
+                if decoder.required_insert_count(block)? <= decoder.insert_count() {
+                    let headers = decoder.decode(block, Some(stream_id))?;
+                    drop(decoder);
+                    self.flush().await;
+                    return Ok(headers);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(msg("qpack: header block blocked on encoder stream"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+}
+
 /// Minimal HTTP/3 request handling for hy2 auth/masquerade:
-/// HEADERS frame with QPACK literal fields (the h3 client in
-/// our outbound and official clients send literal/dynamic
-/// references; we decode the subset QPACK produces for these
-/// headers via the `h3` crate's qpack decoder is not public,
-/// so this parses literal-with-name-reference and literal
-/// forms, which is what encoders emit for unknown headers).
+/// HEADERS frame decoded by transport::qpack (full dynamic
+/// table; encoder stream fed from the connection's uni
+/// streams, acknowledgments returned on our decoder stream).
+#[allow(clippy::too_many_arguments)]
 async fn hy2_h3_request(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
@@ -460,6 +577,8 @@ async fn hy2_h3_request(
     users: &[option::NamedUser],
     masquerade: &Option<option::Masquerade>,
     auth: &Arc<tokio::sync::Mutex<Option<Option<String>>>>,
+    qpack: &QpackPeer,
+    stream_id: u64,
 ) -> Result<(), CoreError> {
     // Read the HEADERS frame: first_byte is frame type varint
     // start; h3 HEADERS = 0x01 single byte.
@@ -476,7 +595,7 @@ async fn hy2_h3_request(
     recv.read_exact(&mut block)
         .await
         .map_err(|e| msg(format!("quic stream read: {e}")))?;
-    let headers = qpack_decode(&block)?;
+    let headers = qpack.decode(&block, stream_id).await?;
     let path = headers
         .iter()
         .find(|(n, _)| n == ":path")
@@ -619,214 +738,6 @@ fn qpack_string(out: &mut Vec<u8>, pattern: u8, prefix_bits: u8, value: &str) {
         out.push(rest as u8);
     }
     out.extend_from_slice(value.as_bytes());
-}
-
-/// QPACK field section decoder subset: indexed static table
-/// (common entries), literal with name reference (static),
-/// literal with literal name. Dynamic table references error.
-fn qpack_decode(block: &[u8]) -> Result<Vec<(String, String)>, CoreError> {
-    let mut pos = 0usize;
-    let read_int = |block: &[u8], pos: &mut usize, prefix_bits: u8| -> Result<u64, CoreError> {
-        if *pos >= block.len() {
-            return Err(msg("qpack: truncated"));
-        }
-        let mask = (1u16 << prefix_bits) - 1;
-        let mut value = (block[*pos] as u16 & mask) as u64;
-        *pos += 1;
-        if value == mask as u64 {
-            let mut shift = 0;
-            loop {
-                if *pos >= block.len() {
-                    return Err(msg("qpack: truncated int"));
-                }
-                let byte = block[*pos];
-                *pos += 1;
-                value += ((byte & 0x7f) as u64) << shift;
-                shift += 7;
-                if byte & 0x80 == 0 {
-                    break;
-                }
-            }
-        }
-        Ok(value)
-    };
-    let read_string =
-        |block: &[u8], pos: &mut usize, prefix_bits: u8| -> Result<String, CoreError> {
-            if *pos >= block.len() {
-                return Err(msg("qpack: truncated string"));
-            }
-            // H flag sits just above the length prefix: name
-            // (3-bit prefix) -> bit 3, value (7-bit) -> bit 7.
-            let huffman = block[*pos] & (1u8 << prefix_bits) != 0;
-            let len = read_int(block, pos, prefix_bits)? as usize;
-            if *pos + len > block.len() {
-                return Err(msg("qpack: string overrun"));
-            }
-            let bytes = &block[*pos..*pos + len];
-            *pos += len;
-            if huffman {
-                huffman_decode(bytes)
-            } else {
-                Ok(String::from_utf8_lossy(bytes).into_owned())
-            }
-        };
-    // Prefix: required insert count + sign/delta base.
-    let _ric = read_int(block, &mut pos, 8)?;
-    if pos >= block.len() {
-        return Err(msg("qpack: truncated prefix"));
-    }
-    pos += 1; // sign + delta base (assumed small; dynamic table unused by our clients)
-    let mut headers = Vec::new();
-    while pos < block.len() {
-        let byte = block[pos];
-        if byte & 0x80 != 0 {
-            // Indexed: T bit 0x40 static.
-            let is_static = byte & 0x40 != 0;
-            let index = read_int(block, &mut pos, 6)? as usize;
-            if !is_static {
-                return Err(msg("qpack: dynamic table reference unsupported"));
-            }
-            let (name, value) = qpack_static(index)
-                .ok_or_else(|| msg(format!("qpack: static index {index} unknown")))?;
-            headers.push((name.to_string(), value.to_string()));
-        } else if byte & 0x40 != 0 {
-            // Literal with name reference: 01 N T, 4-bit index.
-            let is_static = byte & 0x10 != 0;
-            let index = read_int(block, &mut pos, 4)? as usize;
-            if !is_static {
-                return Err(msg("qpack: dynamic name reference unsupported"));
-            }
-            let (name, _) = qpack_static(index)
-                .ok_or_else(|| msg(format!("qpack: static index {index} unknown")))?;
-            let value = read_string(block, &mut pos, 7)?;
-            headers.push((name.to_string(), value));
-        } else if byte & 0x20 != 0 {
-            // Literal with literal name: 001 N H, 3-bit name len.
-            let name = read_string(block, &mut pos, 3)?;
-            let value = read_string(block, &mut pos, 7)?;
-            headers.push((name, value));
-        } else {
-            return Err(msg(format!("qpack: unsupported field line {byte:#x}")));
-        }
-    }
-    Ok(headers)
-}
-
-// RFC 9204 Appendix A static table (full; index 4 is
-// content-length, which Go h3 clients reference by name
-// in the hysteria2 auth request).
-const QPACK_STATIC: &[(&str, &str)] = &[
-    (":authority", ""),
-    (":path", "/"),
-    ("age", "0"),
-    ("content-disposition", ""),
-    ("content-length", "0"),
-    ("cookie", ""),
-    ("date", ""),
-    ("etag", ""),
-    ("if-modified-since", ""),
-    ("if-none-match", ""),
-    ("last-modified", ""),
-    ("link", ""),
-    ("location", ""),
-    ("referer", ""),
-    ("set-cookie", ""),
-    (":method", "CONNECT"),
-    (":method", "DELETE"),
-    (":method", "GET"),
-    (":method", "HEAD"),
-    (":method", "OPTIONS"),
-    (":method", "POST"),
-    (":method", "PUT"),
-    (":scheme", "http"),
-    (":scheme", "https"),
-    (":status", "103"),
-    (":status", "200"),
-    (":status", "304"),
-    (":status", "404"),
-    (":status", "503"),
-    ("accept", "*/*"),
-    ("accept", "application/dns-message"),
-    ("accept-encoding", "gzip, deflate, br"),
-    ("accept-ranges", "bytes"),
-    ("access-control-allow-headers", "cache-control"),
-    ("access-control-allow-headers", "content-type"),
-    ("access-control-allow-origin", "*"),
-    ("cache-control", "max-age=0"),
-    ("cache-control", "max-age=2592000"),
-    ("cache-control", "max-age=604800"),
-    ("cache-control", "no-cache"),
-    ("cache-control", "no-store"),
-    ("cache-control", "public, max-age=31536000"),
-    ("content-encoding", "br"),
-    ("content-encoding", "gzip"),
-    ("content-type", "application/dns-message"),
-    ("content-type", "application/javascript"),
-    ("content-type", "application/json"),
-    ("content-type", "application/x-www-form-urlencoded"),
-    ("content-type", "image/gif"),
-    ("content-type", "image/jpeg"),
-    ("content-type", "image/png"),
-    ("content-type", "text/css"),
-    ("content-type", "text/html; charset=utf-8"),
-    ("content-type", "text/plain"),
-    ("content-type", "text/plain;charset=utf-8"),
-    ("range", "bytes=0-"),
-    (
-        "strict-transport-security",
-        "max-age=31536000; includesubdomains; preload",
-    ),
-    (
-        "strict-transport-security",
-        "max-age=31536000; includesubdomains",
-    ),
-    ("vary", "accept-encoding"),
-    ("vary", "origin"),
-    ("x-content-type-options", "nosniff"),
-    ("x-xss-protection", "1; mode=block"),
-    (":status", "100"),
-    (":status", "204"),
-    (":status", "206"),
-    (":status", "302"),
-    (":status", "400"),
-    (":status", "403"),
-    (":status", "421"),
-    (":status", "425"),
-    (":status", "500"),
-    ("accept-language", ""),
-    ("access-control-allow-credentials", "FALSE"),
-    ("access-control-allow-credentials", "TRUE"),
-    ("access-control-allow-headers", "*"),
-    ("access-control-allow-methods", "get"),
-    ("access-control-allow-methods", "get, post, options"),
-    ("access-control-allow-methods", "options"),
-    ("access-control-expose-headers", "content-length"),
-    ("access-control-request-headers", "content-type"),
-    ("access-control-request-method", "get"),
-    ("access-control-request-method", "post"),
-    ("alt-svc", "clear"),
-    ("authorization", ""),
-    (
-        "content-security-policy",
-        "script-src 'none'; object-src 'none'; base-uri 'none';",
-    ),
-    ("early-data", "1"),
-    ("expect-ct", ""),
-    ("forwarded", ""),
-    ("if-range", ""),
-    ("origin", ""),
-    ("purpose", "prefetch"),
-    ("server", ""),
-    ("timing-allow-origin", "*"),
-    ("upgrade-insecure-requests", "1"),
-    ("user-agent", ""),
-    ("x-forwarded-for", ""),
-    ("x-frame-options", "deny"),
-    ("x-frame-options", "sameorigin"),
-];
-
-fn qpack_static(index: usize) -> Option<(&'static str, &'static str)> {
-    QPACK_STATIC.get(index).copied()
 }
 
 // ---- hysteria (v1) server ----
@@ -1571,299 +1482,6 @@ async fn naive_h3_request(
     Ok(())
 }
 
-/// HPACK Huffman code table (RFC 7541 Appendix B): (code, bits)
-/// per symbol 0..=255. QPACK strings from h3 clients are
-/// Huffman-coded; decoding is required for hy2 auth headers.
-const HPACK_HUFFMAN: [(u32, u8); 256] = [
-    (0xff18, 13),
-    (0xffff58, 23),
-    (0xfffffe02, 28),
-    (0xfffffe03, 28),
-    (0xfffffe04, 28),
-    (0xfffffe05, 28),
-    (0xfffffe06, 28),
-    (0xfffffe07, 28),
-    (0xfffffe08, 28),
-    (0xffffea, 24),
-    (0xffffff3c, 30),
-    (0xfffffe09, 28),
-    (0xfffffe0a, 28),
-    (0xffffff3d, 30),
-    (0xfffffe0b, 28),
-    (0xfffffe0c, 28),
-    (0xfffffe0d, 28),
-    (0xfffffe0e, 28),
-    (0xfffffe0f, 28),
-    (0xffffff00, 28),
-    (0xffffff01, 28),
-    (0xffffff02, 28),
-    (0xffffff3e, 30),
-    (0xffffff03, 28),
-    (0xffffff04, 28),
-    (0xffffff05, 28),
-    (0xffffff06, 28),
-    (0xffffff07, 28),
-    (0xffffff08, 28),
-    (0xffffff09, 28),
-    (0xffffff0a, 28),
-    (0xffffff0b, 28),
-    (0x14, 6),
-    (0xfe00, 10),
-    (0xfe01, 10),
-    (0xff0a, 12),
-    (0xff19, 13),
-    (0x15, 6),
-    (0xf8, 8),
-    (0xff02, 11),
-    (0xfe02, 10),
-    (0xfe03, 10),
-    (0xf9, 8),
-    (0xff03, 11),
-    (0xfa, 8),
-    (0x16, 6),
-    (0x17, 6),
-    (0x18, 6),
-    (0x0, 5),
-    (0x1, 5),
-    (0x2, 5),
-    (0x19, 6),
-    (0x1a, 6),
-    (0x1b, 6),
-    (0x1c, 6),
-    (0x1d, 6),
-    (0x1e, 6),
-    (0x1f, 6),
-    (0x5c, 7),
-    (0xfb, 8),
-    (0xff7c, 15),
-    (0x20, 6),
-    (0xff0b, 12),
-    (0xff00, 10),
-    (0xff1a, 13),
-    (0x21, 6),
-    (0x5d, 7),
-    (0x5e, 7),
-    (0x5f, 7),
-    (0x60, 7),
-    (0x61, 7),
-    (0x62, 7),
-    (0x63, 7),
-    (0x64, 7),
-    (0x65, 7),
-    (0x66, 7),
-    (0x67, 7),
-    (0x68, 7),
-    (0x69, 7),
-    (0x6a, 7),
-    (0x6b, 7),
-    (0x6c, 7),
-    (0x6d, 7),
-    (0x6e, 7),
-    (0x6f, 7),
-    (0x70, 7),
-    (0x71, 7),
-    (0x72, 7),
-    (0xfc, 8),
-    (0x73, 7),
-    (0xfd, 8),
-    (0xff1b, 13),
-    (0xfffe00, 19),
-    (0xff1c, 13),
-    (0xff3c, 14),
-    (0x22, 6),
-    (0xff7d, 15),
-    (0x3, 5),
-    (0x23, 6),
-    (0x4, 5),
-    (0x24, 6),
-    (0x5, 5),
-    (0x25, 6),
-    (0x26, 6),
-    (0x27, 6),
-    (0x6, 5),
-    (0x74, 7),
-    (0x75, 7),
-    (0x28, 6),
-    (0x29, 6),
-    (0x2a, 6),
-    (0x7, 5),
-    (0x2b, 6),
-    (0x76, 7),
-    (0x2c, 6),
-    (0x8, 5),
-    (0x9, 5),
-    (0x2d, 6),
-    (0x77, 7),
-    (0x78, 7),
-    (0x79, 7),
-    (0x7a, 7),
-    (0x7b, 7),
-    (0xff7e, 15),
-    (0xff04, 11),
-    (0xff3d, 14),
-    (0xff1d, 13),
-    (0xffffff0c, 28),
-    (0xfffe06, 20),
-    (0xffff12, 22),
-    (0xfffe07, 20),
-    (0xfffe08, 20),
-    (0xffff13, 22),
-    (0xffff14, 22),
-    (0xffff15, 22),
-    (0xffff59, 23),
-    (0xffff16, 22),
-    (0xffff5a, 23),
-    (0xffff5b, 23),
-    (0xffff5c, 23),
-    (0xffff5d, 23),
-    (0xffff5e, 23),
-    (0xffffeb, 24),
-    (0xffff5f, 23),
-    (0xffffec, 24),
-    (0xffffed, 24),
-    (0xffff17, 22),
-    (0xffff60, 23),
-    (0xffffee, 24),
-    (0xffff61, 23),
-    (0xffff62, 23),
-    (0xffff63, 23),
-    (0xffff64, 23),
-    (0xfffe1c, 21),
-    (0xffff18, 22),
-    (0xffff65, 23),
-    (0xffff19, 22),
-    (0xffff66, 23),
-    (0xffff67, 23),
-    (0xffffef, 24),
-    (0xffff1a, 22),
-    (0xfffe1d, 21),
-    (0xfffe09, 20),
-    (0xffff1b, 22),
-    (0xffff1c, 22),
-    (0xffff68, 23),
-    (0xffff69, 23),
-    (0xfffe1e, 21),
-    (0xffff6a, 23),
-    (0xffff1d, 22),
-    (0xffff1e, 22),
-    (0xfffff0, 24),
-    (0xfffe1f, 21),
-    (0xffff1f, 22),
-    (0xffff6b, 23),
-    (0xffff6c, 23),
-    (0xffff00, 21),
-    (0xffff01, 21),
-    (0xffff20, 22),
-    (0xffff02, 21),
-    (0xffff6d, 23),
-    (0xffff21, 22),
-    (0xffff6e, 23),
-    (0xffff6f, 23),
-    (0xfffe0a, 20),
-    (0xffff22, 22),
-    (0xffff23, 22),
-    (0xffff24, 22),
-    (0xffff70, 23),
-    (0xffff25, 22),
-    (0xffff26, 22),
-    (0xffff71, 23),
-    (0xfffff800, 26),
-    (0xfffff801, 26),
-    (0xfffe0b, 20),
-    (0xfffe01, 19),
-    (0xffff27, 22),
-    (0xffff72, 23),
-    (0xffff28, 22),
-    (0xfffff600, 25),
-    (0xfffff802, 26),
-    (0xfffff803, 26),
-    (0xfffff900, 26),
-    (0xfffffb06, 27),
-    (0xfffffb07, 27),
-    (0xfffff901, 26),
-    (0xfffff1, 24),
-    (0xfffff601, 25),
-    (0xfffe02, 19),
-    (0xffff03, 21),
-    (0xfffff902, 26),
-    (0xfffffc00, 27),
-    (0xfffffc01, 27),
-    (0xfffff903, 26),
-    (0xfffffc02, 27),
-    (0xfffff2, 24),
-    (0xffff04, 21),
-    (0xffff05, 21),
-    (0xfffffa00, 26),
-    (0xfffffa01, 26),
-    (0xffffff0d, 28),
-    (0xfffffc03, 27),
-    (0xfffffc04, 27),
-    (0xfffffc05, 27),
-    (0xfffe0c, 20),
-    (0xfffff3, 24),
-    (0xfffe0d, 20),
-    (0xffff06, 21),
-    (0xffff29, 22),
-    (0xffff07, 21),
-    (0xffff08, 21),
-    (0xffff73, 23),
-    (0xffff2a, 22),
-    (0xffff2b, 22),
-    (0xfffff700, 25),
-    (0xfffff701, 25),
-    (0xfffff4, 24),
-    (0xfffff5, 24),
-    (0xfffffa02, 26),
-    (0xffff74, 23),
-    (0xfffffa03, 26),
-    (0xfffffc06, 27),
-    (0xfffffb00, 26),
-    (0xfffffb01, 26),
-    (0xfffffc07, 27),
-    (0xfffffd00, 27),
-    (0xfffffd01, 27),
-    (0xfffffd02, 27),
-    (0xfffffd03, 27),
-    (0xffffff0e, 28),
-    (0xfffffd04, 27),
-    (0xfffffd05, 27),
-    (0xfffffd06, 27),
-    (0xfffffd07, 27),
-    (0xfffffe00, 27),
-    (0xfffffb02, 26),
-];
-
-fn huffman_decode(data: &[u8]) -> Result<String, CoreError> {
-    let mut out = Vec::new();
-    let mut acc: u32 = 0;
-    let mut acc_bits: u8 = 0;
-    for &byte in data {
-        for shift in (0..8).rev() {
-            acc = (acc << 1) | ((byte >> shift) & 1) as u32;
-            acc_bits += 1;
-            if acc_bits >= 5 {
-                if let Some(symbol) = HPACK_HUFFMAN
-                    .iter()
-                    .position(|&(code, bits)| bits == acc_bits && code == acc)
-                {
-                    out.push(symbol as u8);
-                    acc = 0;
-                    acc_bits = 0;
-                    continue;
-                }
-            }
-            if acc_bits > 30 {
-                return Err(msg("qpack: invalid huffman code"));
-            }
-        }
-    }
-    // Remaining bits must be EOS-prefix padding (all ones).
-    if acc_bits > 0 && acc != (1u32 << acc_bits) - 1 {
-        return Err(msg("qpack: invalid huffman padding"));
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
-}
-
 /// transport/v2rayquic server: QUIC connection (ALPN h3),
 /// each bidirectional stream is one proxy connection handed
 /// to `handler` with the peer address (official
@@ -1918,7 +1536,9 @@ pub async fn serve_xhttp_h3(
 
 #[cfg(test)]
 mod qpack_tests {
-    use super::qpack_decode;
+    fn qpack_decode(block: &[u8]) -> Result<Vec<(String, String)>, common::CoreError> {
+        transport::qpack::QpackDecoder::new().decode(block, None)
+    }
 
     #[test]
     fn decodes_huffman_auth_headers() {

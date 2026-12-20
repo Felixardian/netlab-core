@@ -15,11 +15,11 @@
 //! over quinn: control stream SETTINGS (H3_DATAGRAM +
 //! ENABLE_CONNECT_PROTOCOL), extended CONNECT, capsule stream,
 //! QUIC datagrams with quarter-stream-id + context-id 0.
-//! QPACK: encoder uses literal field lines (no dynamic table);
-//! decoder handles indexed/literal static-table forms and
-//! Huffman strings (RFC 7541 App. B); dynamic-table
-//! references are rejected explicitly (capacity 0 advertised,
-//! so peers must not use them).
+//! QPACK (transport::qpack): encoder uses literal/static
+//! field lines; decoder implements the full dynamic table
+//! (encoder-stream instructions, post-base references,
+//! eviction) with capacity/blocked-streams advertised in
+//! SETTINGS and decoder-stream acknowledgments returned.
 //!
 //! HTTP/1.1 (version 1, CONNECT upgrade) and HTTP/2 (version 2,
 //! extended CONNECT) run capsule protocol over TCP; version 3
@@ -77,178 +77,56 @@ pub(crate) fn get_varint(buf: &[u8]) -> Option<(u64, usize)> {
     Some((value, len))
 }
 
-// ---- QPACK subset (RFC 9204) ----
-
-include!("qpack_static.rs");
-include!("huffman.rs");
-
-fn qpack_prefix_int(out: &mut Vec<u8>, prefix_bits: u32, first: u8, mut value: u64) {
-    let max = (1u64 << prefix_bits) - 1;
-    if value < max {
-        out.push(first | value as u8);
-        return;
-    }
-    out.push(first | max as u8);
-    value -= max;
-    while value >= 128 {
-        out.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn qpack_read_prefix_int(buf: &[u8], pos: &mut usize, prefix_bits: u32) -> Result<u64, CoreError> {
-    let first = *buf
-        .get(*pos)
-        .ok_or_else(|| msg("qpack: truncated integer"))?;
-    *pos += 1;
-    let max = (1u64 << prefix_bits) - 1;
-    let mut value = (first as u64) & max;
-    if value < max {
-        return Ok(value);
-    }
-    let mut shift = 0;
-    loop {
-        let byte = *buf
-            .get(*pos)
-            .ok_or_else(|| msg("qpack: truncated integer"))?;
-        *pos += 1;
-        value += ((byte & 0x7f) as u64) << shift;
-        shift += 7;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
-        if shift > 56 {
-            return Err(msg("qpack: integer too large"));
-        }
-    }
-}
-
-fn qpack_string(out: &mut Vec<u8>, prefix_bits: u32, first: u8, value: &[u8]) {
-    // H=0 (no Huffman) in the bit above the length prefix.
-    qpack_prefix_int(out, prefix_bits, first, value.len() as u64);
-    out.extend_from_slice(value);
-}
-
-fn qpack_read_string(buf: &[u8], pos: &mut usize, prefix_bits: u32) -> Result<Vec<u8>, CoreError> {
-    let first = *buf
-        .get(*pos)
-        .ok_or_else(|| msg("qpack: truncated string"))?;
-    let huffman = first & (1 << prefix_bits) != 0;
-    let len = qpack_read_prefix_int(buf, pos, prefix_bits)? as usize;
-    if buf.len() < *pos + len {
-        return Err(msg("qpack: truncated string value"));
-    }
-    let raw = &buf[*pos..*pos + len];
-    *pos += len;
-    if huffman {
-        huffman_decode(raw)
-    } else {
-        Ok(raw.to_vec())
-    }
-}
-
-/// RFC 7541 §5.2 Huffman decoding: padding must be a prefix
-/// of EOS (all ones, < 8 bits); EOS symbol is an error.
-fn huffman_decode(data: &[u8]) -> Result<Vec<u8>, CoreError> {
-    let mut out = Vec::new();
-    let mut code: u32 = 0;
-    let mut bits: u8 = 0;
-    for byte in data {
-        for shift in (0..8).rev() {
-            code = (code << 1) | ((byte >> shift) & 1) as u32;
-            bits += 1;
-            if bits > 30 {
-                return Err(msg("qpack: invalid Huffman code"));
-            }
-            if let Some(symbol) = HUFFMAN.iter().position(|(c, l)| *l == bits && *c == code) {
-                if symbol == 256 {
-                    return Err(msg("qpack: Huffman EOS in string"));
-                }
-                out.push(symbol as u8);
-                code = 0;
-                bits = 0;
-            }
-        }
-    }
-    if bits > 0 {
-        // Remaining bits must be all-ones padding shorter
-        // than a byte and a prefix of EOS.
-        if bits >= 8 || code != (1u32 << bits) - 1 {
-            return Err(msg("qpack: invalid Huffman padding"));
-        }
-    }
-    Ok(out)
-}
+// ---- QPACK (RFC 9204, transport::qpack) ----
 
 pub(crate) fn qpack_encode(headers: &[(String, String)]) -> Vec<u8> {
-    let mut out = vec![0x00, 0x00]; // Required Insert Count=0, Base=0
-    for (name, value) in headers {
-        if let Some(index) = QPACK_STATIC
-            .iter()
-            .position(|(n, v)| *n == name && *v == value)
-        {
-            qpack_prefix_int(&mut out, 6, 0xc0, index as u64);
-        } else if let Some(index) = QPACK_STATIC.iter().position(|(n, _)| *n == name) {
-            qpack_prefix_int(&mut out, 4, 0x50, index as u64);
-            qpack_string(&mut out, 7, 0x00, value.as_bytes());
-        } else {
-            qpack_string(&mut out, 3, 0x20, name.as_bytes());
-            qpack_string(&mut out, 7, 0x00, value.as_bytes());
-        }
-    }
-    out
+    transport::qpack::encode(headers)
 }
 
-pub(crate) fn qpack_decode(buf: &[u8]) -> Result<Vec<(String, String)>, CoreError> {
-    let mut pos = 0usize;
-    let _required_insert_count = qpack_read_prefix_int(buf, &mut pos, 8)?;
-    let base_byte = *buf.get(pos).ok_or_else(|| msg("qpack: truncated base"))?;
-    let _base = qpack_read_prefix_int(buf, &mut pos, 7)?;
-    if base_byte & 0x80 != 0 {
-        return Err(msg("qpack: negative base unimplemented"));
-    }
-    let mut headers = Vec::new();
-    while pos < buf.len() {
-        let byte = buf[pos];
-        if byte & 0x80 != 0 {
-            // Indexed field line.
-            let static_table = byte & 0x40 != 0;
-            let index = qpack_read_prefix_int(buf, &mut pos, 6)? as usize;
-            if !static_table {
-                return Err(msg("qpack: dynamic table references unimplemented"));
-            }
-            let (name, value) = QPACK_STATIC
-                .get(index)
-                .ok_or_else(|| msg(format!("qpack: static index out of range: {index}")))?;
-            headers.push((name.to_string(), value.to_string()));
-        } else if byte & 0x40 != 0 {
-            // Literal with name reference.
-            let static_table = byte & 0x10 != 0;
-            let index = qpack_read_prefix_int(buf, &mut pos, 4)? as usize;
-            if !static_table {
-                return Err(msg("qpack: dynamic table references unimplemented"));
-            }
-            let name = QPACK_STATIC
-                .get(index)
-                .ok_or_else(|| msg(format!("qpack: static index out of range: {index}")))?
-                .0
-                .to_string();
-            let value = qpack_read_string(buf, &mut pos, 7)?;
-            headers.push((name, String::from_utf8_lossy(&value).into_owned()));
-        } else if byte & 0x20 != 0 {
-            // Literal with literal name.
-            let name = qpack_read_string(buf, &mut pos, 3)?;
-            let value = qpack_read_string(buf, &mut pos, 7)?;
-            headers.push((
-                String::from_utf8_lossy(&name).into_owned(),
-                String::from_utf8_lossy(&value).into_owned(),
-            ));
-        } else {
-            return Err(msg("qpack: post-base field lines unimplemented"));
+/// Per-connection QPACK decoder state plus the decoder-stream
+/// sender for acknowledgment instructions.
+#[derive(Clone)]
+struct QpackPeer {
+    decoder: Arc<Mutex<transport::qpack::QpackDecoder>>,
+    decoder_send: Arc<Mutex<Option<quinn::SendStream>>>,
+}
+
+impl QpackPeer {
+    async fn flush_instructions(&self) {
+        let instructions = self.decoder.lock().await.take_decoder_instructions();
+        if instructions.is_empty() {
+            return;
+        }
+        if let Some(send) = self.decoder_send.lock().await.as_mut() {
+            let _ = send.write_all(&instructions).await;
         }
     }
-    Ok(headers)
+
+    /// Decode a header block, waiting briefly for encoder-stream
+    /// inserts it references (blocked streams, RFC 9204 §2.1.2).
+    async fn decode(
+        &self,
+        block: &[u8],
+        stream_id: u64,
+    ) -> Result<Vec<(String, String)>, CoreError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let mut decoder = self.decoder.lock().await;
+                let required = decoder.required_insert_count(block)?;
+                if required <= decoder.insert_count() {
+                    let headers = decoder.decode(block, Some(stream_id))?;
+                    drop(decoder);
+                    self.flush_instructions().await;
+                    return Ok(headers);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(msg("qpack: header block blocked on encoder stream"));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }
 
 // ---- HTTP/3 frames ----
@@ -256,7 +134,9 @@ pub(crate) fn qpack_decode(buf: &[u8]) -> Result<Vec<(String, String)>, CoreErro
 const FRAME_DATA: u64 = 0x00;
 const FRAME_HEADERS: u64 = 0x01;
 const FRAME_SETTINGS: u64 = 0x04;
+const SETTING_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
 const SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
+const SETTING_QPACK_BLOCKED_STREAMS: u64 = 0x07;
 const SETTING_H3_DATAGRAM: u64 = 0x33;
 const STREAM_CONTROL: u64 = 0x00;
 const STREAM_QPACK_ENCODER: u64 = 0x02;
@@ -272,6 +152,10 @@ fn h3_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
 
 fn settings_frame() -> Vec<u8> {
     let mut payload = Vec::new();
+    put_varint(&mut payload, SETTING_QPACK_MAX_TABLE_CAPACITY);
+    put_varint(&mut payload, transport::qpack::QPACK_MAX_TABLE_CAPACITY);
+    put_varint(&mut payload, SETTING_QPACK_BLOCKED_STREAMS);
+    put_varint(&mut payload, transport::qpack::QPACK_BLOCKED_STREAMS);
     put_varint(&mut payload, SETTING_H3_DATAGRAM);
     put_varint(&mut payload, 1);
     put_varint(&mut payload, SETTING_ENABLE_CONNECT_PROTOCOL);
@@ -279,7 +163,11 @@ fn settings_frame() -> Vec<u8> {
     h3_frame(FRAME_SETTINGS, &payload)
 }
 
-async fn open_control_streams(conn: &quinn::Connection) -> Result<(), CoreError> {
+async fn open_control_streams(conn: &quinn::Connection) -> Result<QpackPeer, CoreError> {
+    let peer = QpackPeer {
+        decoder: Arc::new(Mutex::new(transport::qpack::QpackDecoder::new())),
+        decoder_send: Arc::new(Mutex::new(None)),
+    };
     for stream_type in [STREAM_CONTROL, STREAM_QPACK_ENCODER, STREAM_QPACK_DECODER] {
         let mut send = conn
             .open_uni()
@@ -293,18 +181,58 @@ async fn open_control_streams(conn: &quinn::Connection) -> Result<(), CoreError>
         send.write_all(&data)
             .await
             .map_err(|e| msg(format!("masque: write control stream: {e}")))?;
-        // Keep streams open for the connection lifetime.
-        tokio::spawn(async move {
-            let _ = send.stopped().await;
-        });
+        if stream_type == STREAM_QPACK_DECODER {
+            *peer.decoder_send.lock().await = Some(send);
+        } else {
+            // Keep streams open for the connection lifetime.
+            tokio::spawn(async move {
+                let _ = send.stopped().await;
+            });
+        }
     }
-    Ok(())
+    // Peer uni streams: feed the QPACK encoder stream into the
+    // decoder, drain control/decoder streams.
+    let conn_uni = conn.clone();
+    let peer_uni = peer.clone();
+    tokio::spawn(async move {
+        while let Ok(mut recv) = conn_uni.accept_uni().await {
+            let peer = peer_uni.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut stream_type: Option<u64> = None;
+                let mut pending: Vec<u8> = Vec::new();
+                while let Ok(Some(n)) = recv.read(&mut buf).await {
+                    if stream_type.is_none() {
+                        pending.extend_from_slice(&buf[..n]);
+                        let Some((kind, used)) = get_varint(&pending) else {
+                            continue;
+                        };
+                        stream_type = Some(kind);
+                        pending.drain(..used);
+                        if kind == STREAM_QPACK_ENCODER && !pending.is_empty() {
+                            let data = std::mem::take(&mut pending);
+                            let _ = peer.decoder.lock().await.feed_encoder(&data);
+                            peer.flush_instructions().await;
+                        }
+                        continue;
+                    }
+                    if stream_type == Some(STREAM_QPACK_ENCODER) {
+                        let _ = peer.decoder.lock().await.feed_encoder(&buf[..n]);
+                        peer.flush_instructions().await;
+                    }
+                }
+            });
+        }
+    });
+    Ok(peer)
 }
 
 /// Read one H3 frame from a stream buffer reader.
 struct FrameReader {
     recv: quinn::RecvStream,
     buf: Vec<u8>,
+    qpack: QpackPeer,
+    stream_id: u64,
 }
 
 impl FrameReader {
@@ -344,7 +272,7 @@ impl FrameReader {
         loop {
             let (frame_type, payload) = self.read_frame().await?;
             if frame_type == FRAME_HEADERS {
-                return qpack_decode(&payload);
+                return self.qpack.decode(&payload, self.stream_id).await;
             }
             // Skip unknown frames before HEADERS (RFC 9114 §7.2).
         }
@@ -899,7 +827,7 @@ async fn start_client_attempt(
         .map_err(|e| msg(format!("masque-client: {e}")))?
         .await
         .map_err(|e| msg(format!("masque-client connect: {e}")))?;
-    open_control_streams(&conn).await?;
+    let qpack = open_control_streams(&conn).await?;
     let (send, recv) = conn
         .open_bi()
         .await
@@ -949,6 +877,8 @@ async fn start_client_attempt(
     let mut reader = FrameReader {
         recv,
         buf: Vec::new(),
+        qpack,
+        stream_id,
     };
     let response = tokio::time::timeout(Duration::from_secs(15), reader.read_headers())
         .await
@@ -1241,17 +1171,7 @@ async fn serve_connection(
     let conn = incoming
         .await
         .map_err(|e| msg(format!("masque-server accept: {e}")))?;
-    open_control_streams(&conn).await?;
-    // Drain peer uni streams (control/qpack).
-    let conn_uni = conn.clone();
-    tokio::spawn(async move {
-        while let Ok(mut recv) = conn_uni.accept_uni().await {
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                while let Ok(Some(_)) = recv.read(&mut buf).await {}
-            });
-        }
-    });
+    let qpack = open_control_streams(&conn).await?;
     let (send, recv) = conn
         .accept_bi()
         .await
@@ -1260,6 +1180,8 @@ async fn serve_connection(
     let mut reader = FrameReader {
         recv,
         buf: Vec::new(),
+        qpack,
+        stream_id,
     };
     let headers = tokio::time::timeout(Duration::from_secs(15), reader.read_headers())
         .await
@@ -2244,9 +2166,16 @@ mod tests {
             ),
         ];
         let encoded = qpack_encode(&headers);
-        assert_eq!(qpack_decode(&encoded).unwrap(), headers);
+        assert_eq!(
+            transport::qpack::QpackDecoder::new()
+                .decode(&encoded, None)
+                .unwrap(),
+            headers
+        );
         // :status 200 is static index 25 (indexed form).
-        let decoded = qpack_decode(&[0x00, 0x00, 0xc0 | 25]).unwrap();
+        let decoded = transport::qpack::QpackDecoder::new()
+            .decode(&[0x00, 0x00, 0xc0 | 25], None)
+            .unwrap();
         assert_eq!(decoded, vec![(":status".to_string(), "200".to_string())]);
     }
 
@@ -2262,17 +2191,6 @@ mod tests {
         let (len, used2) = get_varint(&encoded[used..]).unwrap();
         let payload = &encoded[used + used2..used + used2 + len as usize];
         assert_eq!(parse_address_capsule(payload).unwrap(), addresses);
-    }
-
-    #[test]
-    fn huffman_rfc7541_example() {
-        // RFC 7541 C.4.1: "www.example.com".
-        let encoded = [
-            0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
-        ];
-        assert_eq!(huffman_decode(&encoded).unwrap(), b"www.example.com");
-        // Bad padding (not all ones).
-        assert!(huffman_decode(&[0xf1, 0xe3, 0x00]).is_err());
     }
 
     #[test]

@@ -35,13 +35,22 @@
 //! cryptokey routing, roaming, timers).
 //!
 //! Explicit deviations / unimplemented (error, never silent):
-//! - `system: true` (OS interface) and `on_demand: true` are
-//!   unimplemented and error at start; `name` alone is accepted
-//!   (no-op without a system interface, as official).
+//! - `system: true` (OS interface + host routes) is
+//!   unimplemented and errors at start; `name` alone is
+//!   accepted (no-op without a system interface, as official).
+//! - `on_demand: true` runs the OnDemandController
+//!   (adapter/endpoint/on_demand.go): dial/listen hold
+//!   activity leases, suspension stops peer timers and
+//!   encapsulation (device Down analog), inbound packets
+//!   wake it (WakeForPacket). No reference manager drives
+//!   keep-idle false yet, so it stays referenced by default,
+//!   as official before unreferencing.
 //! - `tcp_congestion_control` reno/cubic/bbr select the own
 //!   TCP engine controller on inner sockets ("" = cubic);
-//!   `gso: true` without system errors
-//!   (official defaults gso to system).
+//!   `gso` only reaches the system device upstream
+//!   (device_system.go tun Options.GSO; protocol/wireguard
+//!   defaults it to `system`), so userspace `gso: true` is
+//!   the same no-op as official.
 //! - `inner_domain_resolver` is honored by the engine when
 //!   dialing through the endpoint (see engine dial_endpoint).
 //! - Empty `address` is accepted (server-only peers); dialing
@@ -64,6 +73,7 @@
 //!   and an initial resolution failure no longer fails start.
 //! - `workers` is accepted and ignored (parallelism hint only).
 
+use crate::on_demand::{OnDemandController, OnDemandLease};
 use crate::stack::{nat_behavior, start_stack, Forwarder, StackHandle, StackOptions};
 use adapter::{DialContext, FlowPort, PacketConn};
 use bytes::BytesMut;
@@ -148,6 +158,66 @@ pub struct WgEndpoint {
     handle: Arc<StackHandle>,
     addresses: Vec<IpAddr>,
     allowed_ips: Vec<(u128, u32, bool)>,
+    on_demand: Arc<OnDemandController>,
+}
+
+/// Stream holding an on-demand activity lease for its
+/// lifetime (official WrapConn).
+struct LeaseStream {
+    inner: BoxStream,
+    _lease: OnDemandLease,
+}
+
+impl tokio::io::AsyncRead for LeaseStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for LeaseStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Packet conn holding an on-demand activity lease
+/// (official WrapPacketConn).
+struct LeasePacketConn {
+    inner: PacketConn,
+    _lease: OnDemandLease,
+}
+
+impl adapter::PacketConnection for LeasePacketConn {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a UdpAddr,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        self.inner.send_to(payload, dst)
+    }
+    fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        self.inner.recv_from()
+    }
 }
 
 impl WgEndpoint {
@@ -166,13 +236,43 @@ impl WgEndpoint {
                 self.tag
             )));
         }
-        self.handle.dial_tcp(dst).await
+        let lease = self
+            .on_demand
+            .acquire()
+            .ok_or_else(|| msg(format!("wireguard endpoint {}: closed", self.tag)))?;
+        let stream = self.handle.dial_tcp(dst).await?;
+        if self.on_demand.enabled() {
+            Ok(Box::pin(LeaseStream {
+                inner: stream,
+                _lease: lease,
+            }))
+        } else {
+            Ok(stream)
+        }
+    }
+
+    /// Reference-manager keep-idle policy (official
+    /// SetKeepIdleConnections).
+    pub fn set_keep_idle_connections(&self, keep: bool) {
+        self.on_demand.set_keep_idle_connections(keep);
     }
 
     /// UDP packet connection through the endpoint (generic
     /// stack NAT registration).
     pub async fn listen_packet(&self) -> Result<PacketConn, CoreError> {
-        self.handle.listen_packet().await
+        let lease = self
+            .on_demand
+            .acquire()
+            .ok_or_else(|| msg(format!("wireguard endpoint {}: closed", self.tag)))?;
+        let conn = self.handle.listen_packet().await?;
+        if self.on_demand.enabled() {
+            Ok(Arc::new(LeasePacketConn {
+                inner: conn,
+                _lease: lease,
+            }))
+        } else {
+            Ok(conn)
+        }
     }
 }
 
@@ -199,22 +299,29 @@ pub async fn start_endpoint(
     tag: String,
     options: WireGuardOptions,
 ) -> Result<Arc<WgEndpoint>, CoreError> {
-    let mut unimplemented: Vec<String> = Vec::new();
     if options.system {
-        unimplemented.push("system".into());
-    }
-    if options.on_demand {
-        unimplemented.push("on_demand".into());
-    }
-    if options.gso == Some(true) && !options.system {
-        unimplemented.push("gso".into());
-    }
-    if !unimplemented.is_empty() {
         return Err(msg(format!(
-            "wireguard endpoint {tag}: unimplemented fields: {}",
-            unimplemented.join(", ")
+            "wireguard endpoint {tag}: unimplemented fields: system"
         )));
     }
+    // on_demand controller (protocol/wireguard/endpoint.go):
+    // suspend = device Down (timers/encapsulation stop),
+    // resume = device Up.
+    let suspended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let on_demand = {
+        let suspend_flag = suspended.clone();
+        let resume_flag = suspended.clone();
+        OnDemandController::new(
+            options.on_demand,
+            move || {
+                suspend_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            },
+            move || {
+                resume_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+    };
     let private_key = key32(&options.private_key)
         .ok_or_else(|| msg(format!("wireguard endpoint {tag}: invalid private key")))?;
     let mtu = if options.mtu == 0 {
@@ -447,6 +554,7 @@ pub async fn start_endpoint(
         },
     );
     // gotatun transport loop on a dedicated thread.
+    let on_demand_transport = on_demand.clone();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -460,6 +568,8 @@ pub async fn start_endpoint(
             cmd_rx,
             packet_out_rx,
             inner_tx,
+            suspended,
+            on_demand_transport,
         ));
     });
     Ok(Arc::new(WgEndpoint {
@@ -467,6 +577,7 @@ pub async fn start_endpoint(
         handle,
         addresses,
         allowed_ips,
+        on_demand,
     }))
 }
 
@@ -678,6 +789,7 @@ impl Stack {
 /// gotatun transport loop: encapsulate inner packets from
 /// the generic stack, decapsulate outer datagrams back into
 /// it, drive peer timers.
+#[allow(clippy::too_many_arguments)]
 async fn run_transport(
     peers: Vec<Peer>,
     rate_limiter: Arc<RateLimiter>,
@@ -686,7 +798,10 @@ async fn run_transport(
     mut cmd_rx: mpsc::Receiver<Cmd>,
     mut packet_out_rx: mpsc::Receiver<Vec<u8>>,
     inner_tx: mpsc::Sender<Vec<u8>>,
+    suspended: Arc<std::sync::atomic::AtomicBool>,
+    on_demand: Arc<OnDemandController>,
 ) {
+    let is_suspended = || suspended.load(std::sync::atomic::Ordering::SeqCst);
     let mut stack = Stack {
         peers,
         rate_limiter,
@@ -713,6 +828,9 @@ async fn run_transport(
                         }
                     }
                     Cmd::Datagram { peer, src, data } => {
+                        // Inbound packet wakes a suspended device
+                        // (WakeForPacket) and arms the grace window.
+                        on_demand.touch_packet(is_suspended());
                         let (inner, _handled) = stack.decapsulate(peer, src, data).await;
                         for packet in inner {
                             if inner_tx.send(packet).await.is_err() {
@@ -724,7 +842,11 @@ async fn run_transport(
             }
             packet = packet_out_rx.recv() => {
                 let Some(packet) = packet else { break };
-                stack.encapsulate(&packet).await;
+                // Suspended (device Down): inner packets drop
+                // until a lease/packet wake resumes.
+                if !is_suspended() {
+                    stack.encapsulate(&packet).await;
+                }
             }
             recv = async {
                 match &socket {
@@ -733,6 +855,7 @@ async fn run_transport(
                 }
             } => {
                 if let Ok((n, src)) = recv {
+                    on_demand.touch_packet(is_suspended());
                     if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
                         eprintln!("wg recv {n} bytes type={} from {src}", recv_buf.first().copied().unwrap_or(0));
                     }
@@ -767,6 +890,9 @@ async fn run_transport(
                 }
             }
             _ = timer.tick() => {
+                if is_suspended() {
+                    continue;
+                }
                 // gotatun timers: handshake retransmit, keepalive,
                 // rekey (wireguard-go device timers).
                 for index in 0..stack.peers.len() {

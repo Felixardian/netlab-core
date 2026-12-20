@@ -65,10 +65,15 @@
 //! each pooled connection carries one POST at a time on both
 //! versions, so max_concurrency bounds parallel POSTs rather
 //! than streams per h2 connection; c_max_reuse_times is
-//! therefore satisfied by construction; sc_max_buffered_posts/
-//! sc_stream_up_server_secs/server_max_header_bytes are
-//! server-side knobs accepted here; user_agent browser header
-//! sets are reduced to a User-Agent header only.
+//! therefore satisfied by construction. Server knobs:
+//! sc_max_buffered_posts bounds the packet-up reassembly
+//! buffer (default 30, upload_queue.go), sc_stream_up_server_secs
+//! drives periodic X padding on the stream-up response
+//! (default 20-80s, server.go handleStreamUp),
+//! server_max_header_bytes caps request heads. user_agent
+//! browser names (and the no-UA default) expand to the full
+//! masquerade header set (browser.go tryDefaultHeadersWith,
+//! fetch variant) with date-extrapolated versions.
 
 use common::{msg, BoxStream, CoreError};
 use option::{TlsOptions, XHttpOptions};
@@ -556,6 +561,230 @@ impl XHttpRequest {
     }
 }
 
+/// Browser masquerade header sets (browser.go
+/// applyMasqueradedHeaders + tryDefaultHeadersWith, fetch
+/// variant): no User-Agent -> chrome set; a browser name
+/// (chrome/firefox/safari/edge/curl/golang) -> that set with
+/// the UA replaced; a literal UA is untouched. Versions are
+/// extrapolated from the date with a per-machine stable
+/// offset (hostname/os/arch/cpu FNV seed), as upstream.
+fn apply_browser_headers(headers: &mut Vec<(String, String)>) {
+    let ua = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, v)| v.clone());
+    let browser = match ua.as_deref() {
+        None => "chrome",
+        Some(name @ ("chrome" | "firefox" | "safari" | "edge" | "curl" | "golang")) => name,
+        Some(_) => return,
+    };
+    let set = |headers: &mut Vec<(String, String)>, name: &str, value: String| {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        headers.push((name.to_string(), value));
+    };
+    let set_if_absent = |headers: &mut Vec<(String, String)>, name: &str, value: &str| {
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            headers.push((name.to_string(), value.to_string()));
+        }
+    };
+    let versions = browser_versions();
+    match browser {
+        "chrome" | "edge" => {
+            let fork = if browser == "chrome" {
+                "Google Chrome"
+            } else {
+                "Microsoft Edge"
+            };
+            set(headers, "Sec-CH-UA", greased_ch_ua(versions.chrome, fork));
+            set(headers, "Sec-CH-UA-Mobile", "?0".into());
+            set(headers, "Sec-CH-UA-Platform", "\"Windows\"".into());
+            set(headers, "DNT", "1".into());
+            let ua = if browser == "chrome" {
+                versions.chrome_ua.clone()
+            } else {
+                format!("{} Edg/{}.0.0.0", versions.chrome_ua, versions.chrome)
+            };
+            set(headers, "User-Agent", ua);
+            set(headers, "Accept-Language", "en-US,en;q=0.9".into());
+        }
+        "firefox" => {
+            set(headers, "User-Agent", versions.firefox_ua.clone());
+            set(headers, "DNT", "1".into());
+            set(headers, "Accept-Language", "en-US,en;q=0.5".into());
+        }
+        "safari" => {
+            set(headers, "User-Agent", versions.safari_ua.clone());
+            set(headers, "Accept-Language", "en-US,en;q=0.9".into());
+        }
+        "curl" => {
+            set(headers, "User-Agent", versions.curl_ua.clone());
+            return;
+        }
+        _ => {
+            // golang: expose the default Go UA (no header here;
+            // the h1/h2/h3 stacks add their own defaults).
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("user-agent"));
+            return;
+        }
+    }
+    // fetch variant.
+    set(headers, "Sec-Fetch-Mode", "cors".into());
+    set(headers, "Sec-Fetch-Dest", "empty".into());
+    set(headers, "Sec-Fetch-Site", "same-origin".into());
+    let priority = match browser {
+        "chrome" | "edge" => "u=1, i",
+        "firefox" => "u=4",
+        _ => "u=3, i",
+    };
+    set_if_absent(headers, "Priority", priority);
+    set_if_absent(headers, "Cache-Control", "no-cache");
+    set_if_absent(headers, "Pragma", "no-cache");
+    set_if_absent(headers, "Accept", "*/*");
+}
+
+struct BrowserVersions {
+    chrome: i64,
+    chrome_ua: String,
+    firefox_ua: String,
+    safari_ua: String,
+    curl_ua: String,
+}
+
+fn browser_versions() -> &'static BrowserVersions {
+    static VERSIONS: std::sync::OnceLock<BrowserVersions> = std::sync::OnceLock::new();
+    VERSIONS.get_or_init(|| {
+        // Stable per-machine seed (browser.go getRandomizer).
+        let hostname = std::fs::read_to_string("/etc/hostname")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in format!(
+            "{hostname}{}{}{cpus}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+        .bytes()
+        {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        // xorshift64* floats in [0,1), consumed in a fixed order.
+        let mut state = hash | 1;
+        let mut next_float = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let days = |year: i64, month: u32, day: u32| -> i64 {
+            let now_days = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| (d.as_secs() / 86400) as i64)
+                .unwrap_or(0);
+            now_days - days_from_civil(year, month, day)
+        };
+        // Chrome 144 on 2026-01-13, ~35 days per major.
+        let chrome_diff = (days(2026, 1, 13) - 35) - (next_float().powi(2) * 105.0).floor() as i64;
+        let chrome = 144 + chrome_diff / 35;
+        // curl 8.0.0 on 2023-03-20, ~57 days per minor.
+        let curl_diff = (days(2023, 3, 20) - 60) - (next_float().powi(2) * 165.0).floor() as i64;
+        let curl_ua = format!("curl/8.{}.0", curl_diff / 57);
+        // Firefox 128 on 2024-07-29, ~30 days per major.
+        let firefox_diff = days(2024, 7, 29) - 25 - (next_float().powi(2) * 50.0).floor() as i64;
+        let firefox = firefox_diff / 30 + 128;
+        // Safari: yearly major each late September.
+        let safari = safari_version(next_float().powi(3));
+        BrowserVersions {
+            chrome,
+            chrome_ua: format!(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome}.0.0.0 Safari/537.36"
+            ),
+            firefox_ua: format!(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{firefox}.0) Gecko/20100101 Firefox/{firefox}.0"
+            ),
+            safari_ua: format!(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{safari} Safari/605.1.15"
+            ),
+            curl_ua,
+        }
+    })
+}
+
+/// Days since Unix epoch for a civil date (Howard Hinnant's
+/// algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn safari_version(delay_fraction: f64) -> String {
+    const MINOR: [i64; 25] = [
+        0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6,
+    ];
+    let now_days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86400) as i64)
+        .unwrap_or(0);
+    // Release year from the civil date (approx via days).
+    let mut year = 1970 + now_days / 365;
+    while days_from_civil(year + 1, 1, 1) <= now_days {
+        year += 1;
+    }
+    while days_from_civil(year, 1, 1) > now_days {
+        year -= 1;
+    }
+    let delayed = (delay_fraction * 75.0).floor() as i64;
+    let mut release_year = year;
+    let mut split = days_from_civil(release_year, 9, 23) + delayed;
+    if now_days < split {
+        release_year -= 1;
+        split = days_from_civil(release_year, 9, 23) + delayed;
+    }
+    let index = (((now_days - split) * 86400) / 1296000).clamp(0, 24) as usize;
+    format!("{}.{}", release_year - 1999, MINOR[index])
+}
+
+/// Chromium Sec-CH-UA GREASE brand list (browser.go).
+fn greased_ch_ua(major: i64, fork: &str) -> String {
+    const GREASE: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+    const VERSIONS: [&str; 3] = ["8", "99", "24"];
+    let seed = major.unsigned_abs() as usize;
+    let invalid = format!(
+        "\"Not{}A{}Brand\";v=\"{}\"",
+        GREASE[seed % GREASE.len()],
+        GREASE[(seed + 1) % GREASE.len()],
+        VERSIONS[seed % VERSIONS.len()]
+    );
+    let brands = [
+        invalid,
+        format!("\"Chromium\";v=\"{major}\""),
+        format!("\"{fork}\";v=\"{major}\""),
+    ];
+    const SHUFFLE: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let order = SHUFFLE[seed % SHUFFLE.len()];
+    let mut shuffled = vec![String::new(); 3];
+    for (i, brand) in brands.into_iter().enumerate() {
+        shuffled[order[i]] = brand;
+    }
+    shuffled.join(", ")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_request(
     options: &XHttpOptions,
@@ -661,18 +890,6 @@ fn build_request(
     if let Some(content_type) = content_type {
         headers.push(("Content-Type".to_string(), content_type.to_string()));
     }
-    if !options.user_agent.is_empty() {
-        let ua = match options.user_agent.as_str() {
-            "chrome" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "firefox" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
-            "safari" => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
-            "edge" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
-            "curl" => "curl/8.11.0",
-            "golang" => "Go-http-client/2.0",
-            other => other,
-        };
-        headers.push(("User-Agent".to_string(), ua.to_string()));
-    }
     for (k, v) in options
         .headers
         .iter()
@@ -681,6 +898,18 @@ fn build_request(
     {
         headers.push((k.clone(), v.clone()));
     }
+    // config.go: user_agent fills User-Agent only when headers
+    // carry none; then tryDefaultHeadersWith(fetch) expands a
+    // browser name (or the missing-UA default, chrome) into
+    // the full masquerade set. A literal UA is left untouched.
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        && !options.user_agent.is_empty()
+    {
+        headers.push(("User-Agent".to_string(), options.user_agent.clone()));
+    }
+    apply_browser_headers(&mut headers);
     placement.cookies.extend(padding_cookies);
     Ok(XHttpRequest {
         method: method.to_string(),
@@ -1683,6 +1912,8 @@ where
 struct XHttpSession {
     upload_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     seq: std::sync::Mutex<(u64, std::collections::BTreeMap<u64, Vec<u8>>)>,
+    /// sc_max_buffered_posts (config.go default 30).
+    max_buffered_posts: usize,
 }
 
 fn xhttp_sessions(
@@ -1935,6 +2166,7 @@ fn placed_uplink_data(options: &XHttpOptions, headers: &[(String, String)]) -> O
 /// download read half.
 fn register_session(
     key: &str,
+    options: &XHttpOptions,
     handler: &crate::stream::H2StreamHandler,
 ) -> tokio::io::ReadHalf<tokio::io::DuplexStream> {
     let (app, bridge) = tokio::io::duplex(64 * 1024);
@@ -1953,6 +2185,11 @@ fn register_session(
         std::sync::Arc::new(XHttpSession {
             upload_tx,
             seq: std::sync::Mutex::new((0, std::collections::BTreeMap::new())),
+            max_buffered_posts: if options.sc_max_buffered_posts > 0 {
+                options.sc_max_buffered_posts as usize
+            } else {
+                30
+            },
         }),
     );
     let handler = handler.clone();
@@ -1966,12 +2203,17 @@ fn lookup_session(key: &str) -> Option<std::sync::Arc<XHttpSession>> {
     xhttp_sessions().lock().unwrap().get(key).cloned()
 }
 
-/// packet-up delivery: buffer by seq, forward the in-order run.
-async fn deliver_packet(session: &XHttpSession, seq: u64, body: Vec<u8>) {
+/// packet-up delivery: buffer by seq, forward the in-order
+/// run. Out-of-order buffering beyond sc_max_buffered_posts
+/// tears the session down (upload_queue.go Read: "packet
+/// queue is too large").
+async fn deliver_packet(session: &XHttpSession, seq: u64, body: Vec<u8>) -> Result<(), CoreError> {
     let mut deliver = Vec::new();
     {
         let mut state = session.seq.lock().unwrap();
-        state.1.insert(seq, body);
+        if seq >= state.0 {
+            state.1.insert(seq, body);
+        }
         while let Some(data) = {
             let next = state.0;
             state.1.remove(&next)
@@ -1979,10 +2221,40 @@ async fn deliver_packet(session: &XHttpSession, seq: u64, body: Vec<u8>) {
             state.0 += 1;
             deliver.push(data);
         }
+        if state.1.len() > session.max_buffered_posts {
+            return Err(msg("xhttp: packet queue is too large"));
+        }
     }
     for data in deliver {
         let _ = session.upload_tx.send(data).await;
     }
+    Ok(())
+}
+
+/// Stream-up response padding (server.go handleStreamUp):
+/// periodic X writes of x_padding_bytes length every
+/// sc_stream_up_server_secs (default 20-80), only for clients
+/// carrying the Referer compat marker or obfs padding.
+/// Returns the (interval range, padding length) to use.
+fn stream_up_padding(
+    options: &XHttpOptions,
+    headers: &[(String, String)],
+) -> Option<((i64, i64), usize)> {
+    let marker = header_get(headers, "referer").is_some() || options.x_padding_obfs_mode;
+    let range = if options.sc_stream_up_server_secs.1 == 0 {
+        (20, 80)
+    } else {
+        options.sc_stream_up_server_secs
+    };
+    if !marker || range.1 <= 0 {
+        return None;
+    }
+    let padding_len = rand_range(options.x_padding_bytes, (100, 1000)).max(0) as usize;
+    Some((range, padding_len))
+}
+
+fn stream_up_interval(range: (i64, i64)) -> std::time::Duration {
+    std::time::Duration::from_secs(rand_range(range, (20, 80)).max(1) as u64)
 }
 
 /// XHTTP server entry (server.go): dispatch on the negotiated
@@ -2103,7 +2375,7 @@ async fn xhttp_serve_h1(
                 return Ok(());
             };
             let key = format!("{base}\0{session_id}");
-            let mut bridge_rd = register_session(&key, &handler);
+            let mut bridge_rd = register_session(&key, options, &handler);
             stream.write_all(download_head(options).as_bytes()).await?;
             let mut buf = [0u8; 16 * 1024];
             loop {
@@ -2192,25 +2464,66 @@ async fn xhttp_serve_h1(
                 .await;
                 body = collected.lock().unwrap().clone();
             }
-            deliver_packet(&session_state, seq, body).await;
+            if deliver_packet(&session_state, seq, body).await.is_err() {
+                xhttp_sessions().lock().unwrap().remove(&key);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Ok(());
+            }
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
                 .await;
             continue;
         }
-        // stream-up: chunked upload body into the session.
-        let _ = stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-            .await;
+        // stream-up: chunked upload body into the session;
+        // response carries periodic X padding when enabled
+        // (handleStreamUp), else an empty 200.
         if let Some(data) = placed_data {
             let _ = session_state.upload_tx.send(data).await;
         }
         let upload_tx = session_state.upload_tx.clone();
-        pump_body(&mut stream, &headers, leftover, move |data| {
-            let upload_tx = upload_tx.clone();
-            async move { upload_tx.send(data).await.is_ok() }
-        })
-        .await;
+        match stream_up_padding(options, &headers) {
+            Some((range, padding_len)) => {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nX-Accel-Buffering: no\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                let (mut rd, wr) = tokio::io::split(stream);
+                let wr = std::sync::Arc::new(tokio::sync::Mutex::new(wr));
+                let padding_wr = wr.clone();
+                let padding_task = tokio::spawn(async move {
+                    loop {
+                        let chunk = vec![b'X'; padding_len];
+                        if write_chunk(&mut *padding_wr.lock().await, &chunk)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(stream_up_interval(range)).await;
+                    }
+                });
+                pump_body(&mut rd, &headers, leftover, move |data| {
+                    let upload_tx = upload_tx.clone();
+                    async move { upload_tx.send(data).await.is_ok() }
+                })
+                .await;
+                padding_task.abort();
+                let _ = wr.lock().await.write_all(b"0\r\n\r\n").await;
+            }
+            None => {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                pump_body(&mut stream, &headers, leftover, move |data| {
+                    let upload_tx = upload_tx.clone();
+                    async move { upload_tx.send(data).await.is_ok() }
+                })
+                .await;
+            }
+        }
         return Ok(());
     }
 }
@@ -2330,7 +2643,7 @@ async fn xhttp_handle_h2_request(
             return;
         };
         let key = format!("{base}\0{session_id}");
-        let mut bridge_rd = register_session(&key, handler);
+        let mut bridge_rd = register_session(&key, options, handler);
         let Some(mut send_stream) = h2_respond_download(&mut respond, options) else {
             xhttp_sessions().lock().unwrap().remove(&key);
             return;
@@ -2427,7 +2740,11 @@ async fn xhttp_handle_h2_request(
             .await;
             packet = collected.lock().unwrap().clone();
         }
-        deliver_packet(&session_state, seq, packet).await;
+        if deliver_packet(&session_state, seq, packet).await.is_err() {
+            xhttp_sessions().lock().unwrap().remove(&key);
+            h2_respond_status(&mut respond, http::StatusCode::INTERNAL_SERVER_ERROR);
+            return;
+        }
         h2_respond_status(&mut respond, http::StatusCode::OK);
         return;
     }
@@ -2438,20 +2755,39 @@ async fn xhttp_handle_h2_request(
         .status(http::StatusCode::OK)
         .body(())
         .unwrap();
-    let mut send_stream = match respond.send_response(response, false) {
+    let send_stream = match respond.send_response(response, false) {
         Ok(send_stream) => send_stream,
         Err(_) => return,
     };
     if let Some(data) = placed_data {
         let _ = session_state.upload_tx.send(data).await;
     }
+    let send_stream = std::sync::Arc::new(std::sync::Mutex::new(send_stream));
+    let padding_task = stream_up_padding(options, &headers).map(|(range, padding_len)| {
+        let send_stream = send_stream.clone();
+        tokio::spawn(async move {
+            loop {
+                let chunk = bytes::Bytes::from(vec![b'X'; padding_len]);
+                if send_stream.lock().unwrap().send_data(chunk, false).is_err() {
+                    return;
+                }
+                tokio::time::sleep(stream_up_interval(range)).await;
+            }
+        })
+    });
     let upload_tx = session_state.upload_tx.clone();
     pump_body_h2(body, move |data| {
         let upload_tx = upload_tx.clone();
         async move { upload_tx.send(data).await.is_ok() }
     })
     .await;
-    let _ = send_stream.send_data(bytes::Bytes::new(), true);
+    if let Some(task) = padding_task {
+        task.abort();
+    }
+    let _ = send_stream
+        .lock()
+        .unwrap()
+        .send_data(bytes::Bytes::new(), true);
 }
 
 /// HTTP/3 server (h3.go serveH3): one QUIC connection, every
@@ -2570,7 +2906,7 @@ async fn xhttp_handle_h3_request(
             return;
         };
         let key = format!("{base}\0{session_id}");
-        let mut bridge_rd = register_session(&key, handler);
+        let mut bridge_rd = register_session(&key, options, handler);
         if !h3_respond_download(&mut send, options).await {
             xhttp_sessions().lock().unwrap().remove(&key);
             return;
@@ -2668,7 +3004,11 @@ async fn xhttp_handle_h3_request(
             .await;
             packet = collected.lock().unwrap().clone();
         }
-        deliver_packet(&session_state, seq, packet).await;
+        if deliver_packet(&session_state, seq, packet).await.is_err() {
+            xhttp_sessions().lock().unwrap().remove(&key);
+            h3_respond_status(&mut send, http::StatusCode::INTERNAL_SERVER_ERROR).await;
+            return;
+        }
         h3_respond_status(&mut send, http::StatusCode::OK).await;
         return;
     }
@@ -2683,18 +3023,37 @@ async fn xhttp_handle_h3_request(
     if let Some(data) = placed_data {
         let _ = session_state.upload_tx.send(data).await;
     }
+    let send = std::sync::Arc::new(tokio::sync::Mutex::new(send));
+    let padding_task = stream_up_padding(options, &headers).map(|(range, padding_len)| {
+        let send = send.clone();
+        tokio::spawn(async move {
+            loop {
+                let chunk = bytes::Bytes::from(vec![b'X'; padding_len]);
+                if send.lock().await.send_data(chunk).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(stream_up_interval(range)).await;
+            }
+        })
+    });
     let upload_tx = session_state.upload_tx.clone();
     pump_body_h3(recv, move |data| {
         let upload_tx = upload_tx.clone();
         async move { upload_tx.send(data).await.is_ok() }
     })
     .await;
-    let _ = send.finish().await;
+    if let Some(task) = padding_task {
+        task.abort();
+    }
+    let _ = send.lock().await.finish().await;
 }
 
 #[cfg(test)]
 mod version_tests {
-    use super::{decide_http_version, effective_version, XHttpVersion};
+    use super::{
+        apply_browser_headers, decide_http_version, effective_version, stream_up_padding,
+        XHttpVersion,
+    };
     use option::TlsOptions;
 
     fn tls(alpn: &[&str]) -> TlsOptions {
@@ -2770,5 +3129,61 @@ mod version_tests {
             XHttpVersion::H2
         );
         assert!(effective_version(XHttpVersion::H2, Some("spdy/3")).is_err());
+    }
+
+    #[test]
+    fn browser_header_sets() {
+        let get = |headers: &[(String, String)], name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        // No UA -> chrome masquerade set (fetch variant).
+        let mut headers = Vec::new();
+        apply_browser_headers(&mut headers);
+        assert!(get(&headers, "user-agent").unwrap().contains("Chrome/"));
+        assert!(get(&headers, "sec-ch-ua")
+            .unwrap()
+            .contains("Google Chrome"));
+        assert_eq!(get(&headers, "sec-fetch-mode").as_deref(), Some("cors"));
+        assert_eq!(get(&headers, "priority").as_deref(), Some("u=1, i"));
+        // Firefox name -> firefox set, no client hints.
+        let mut headers = vec![("User-Agent".into(), "firefox".into())];
+        apply_browser_headers(&mut headers);
+        assert!(get(&headers, "user-agent").unwrap().contains("Firefox/"));
+        assert!(get(&headers, "sec-ch-ua").is_none());
+        assert_eq!(
+            get(&headers, "accept-language").as_deref(),
+            Some("en-US,en;q=0.5")
+        );
+        // Literal UA untouched.
+        let mut headers = vec![("User-Agent".into(), "my-client/1.0".into())];
+        apply_browser_headers(&mut headers);
+        assert_eq!(headers.len(), 1);
+        // golang drops the UA header.
+        let mut headers = vec![("User-Agent".into(), "golang".into())];
+        apply_browser_headers(&mut headers);
+        assert!(get(&headers, "user-agent").is_none());
+    }
+
+    #[test]
+    fn stream_up_padding_gating() {
+        let options = option::XHttpOptions::default();
+        // No Referer marker and no obfs -> no padding.
+        assert!(stream_up_padding(&options, &[]).is_none());
+        let headers = vec![("referer".into(), "https://example.com/".into())];
+        let (range, len) = stream_up_padding(&options, &headers).unwrap();
+        assert_eq!(range, (20, 80));
+        assert!((100..=1000).contains(&len));
+        // Explicit range respected.
+        let options = option::XHttpOptions {
+            sc_stream_up_server_secs: (1, 1),
+            x_padding_bytes: (10, 10),
+            ..Default::default()
+        };
+        let (range, len) = stream_up_padding(&options, &headers).unwrap();
+        assert_eq!(range, (1, 1));
+        assert_eq!(len, 10);
     }
 }

@@ -12,6 +12,7 @@
 
 pub mod ikev2;
 pub mod masque;
+pub mod on_demand;
 pub mod openconnect;
 pub mod openvpn;
 pub mod stack;

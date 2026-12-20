@@ -505,8 +505,10 @@ impl VpnCommon {
     /// a no-op without `system` upstream, so it is accepted.
     /// `tcp_congestion_control` reno/cubic/bbr select the own
     /// TCP engine controller on inner sockets.
-    /// `gso=true` (device segmentation offload) likewise errors
-    /// instead of being silently ignored. UDP mapping/filtering
+    /// `gso` only reaches the system device upstream
+    /// (transport/device/system.go tun Options.GSO, defaulted
+    /// to `system` in protocol/*), so userspace `gso: true`
+    /// is the same no-op as official. UDP mapping/filtering
     /// behaviors are implemented in the inner stack NAT.
     pub fn start_problems(&self, what: &str) -> Vec<String> {
         let mut problems = Vec::new();
@@ -515,9 +517,6 @@ impl VpnCommon {
         }
         if self.on_demand {
             problems.push("on_demand".into());
-        }
-        if self.gso == Some(true) && !self.system {
-            problems.push("gso=true".into());
         }
         let _ = what;
         problems

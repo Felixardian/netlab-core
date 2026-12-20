@@ -157,9 +157,32 @@ async fn wireguard_system_unimplemented_at_start() {
     );
     let engine = Engine::new(option::parse(&json).unwrap());
     let err = engine.start_endpoints().await.err().unwrap().to_string();
-    for needle in ["system", "on_demand"] {
-        assert!(err.contains(needle), "missing {needle} in: {err}");
-    }
+    assert!(err.contains("system"), "{err}");
+    assert!(!err.contains("on_demand"), "{err}");
+}
+
+#[tokio::test]
+async fn wireguard_on_demand_and_gso_start_userspace() {
+    // on_demand runs the controller (keep-idle default true);
+    // gso is system-device-only upstream, userspace no-op.
+    let (_, client_priv, _) = keypair(5);
+    let (_, _, peer_pub) = keypair(6);
+    let json = format!(
+        r#"{{
+          "endpoints": [{{
+            "type": "wireguard", "tag": "wg", "on_demand": true,
+            "gso": true, "address": ["10.0.0.2/24"],
+            "private_key": "{client_priv}",
+            "peers": [{{"address": "127.0.0.1", "port": 51821,
+                        "public_key": "{peer_pub}",
+                        "allowed_ips": ["0.0.0.0/0"]}}]
+          }}],
+          "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "route": {{"final": "wg"}}
+        }}"#
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_endpoints().await.unwrap();
 }
 
 // ---- self-implemented WireGuard peer (responder + inner stack) ----

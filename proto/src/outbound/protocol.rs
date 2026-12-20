@@ -2394,6 +2394,43 @@ mod ss_stream_tests {
     }
 
     #[tokio::test]
+    async fn del_host_omits_host_header_on_wire() {
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let n = server_side.read(&mut buf).await.unwrap();
+            server_side
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let params = HttpParams {
+            username: "",
+            password: "",
+            path: "",
+            headers: &[("Host".to_string(), "camouflage.example".to_string())],
+            del_host: true,
+        };
+        let target = Target {
+            host: "example.com".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: "in".into(),
+            meta: Default::default(),
+        };
+        let _stream = http_connect_dial(Box::pin(client_side), &params, &target)
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+        assert!(
+            request.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(!request.to_ascii_lowercase().contains("host:"), "{request}");
+    }
+
+    #[tokio::test]
     async fn connect_skips_1xx_and_accepts_bare_lf() {
         let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
