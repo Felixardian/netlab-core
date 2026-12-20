@@ -345,6 +345,19 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Configured health-check link of a urltest/loadbalance
+    /// group. Clash getGroupDelay calls the group's own
+    /// URLTest(ctx) for these (api_meta_group.go), so the
+    /// panel query url is ignored and the group link —
+    /// http included — is probed; only selector groups use
+    /// the query url.
+    pub(crate) fn group_test_link(&self, group: &str) -> Option<String> {
+        if let Some(state) = self.urltest.get(group) {
+            return Some(state.url.clone());
+        }
+        self.loadbalance.get(group).map(|s| s.url.clone())
+    }
+
     pub fn urltest_latencies(&self, group: &str) -> HashMap<String, u16> {
         self.urltest
             .get(group)
@@ -525,6 +538,10 @@ impl Engine {
                 if let Some(failure) = failure {
                     *failures.entry(failure).or_default() += 1;
                 }
+                // HistoryStorage: success stores (now, delay),
+                // failure deletes (tombstone here) so clash
+                // history/alive track the last probe.
+                self.record_urltest_history(&member, delay);
                 on_result(&member, delay);
                 results.insert(member, delay);
             }

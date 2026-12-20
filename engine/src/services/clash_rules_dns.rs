@@ -129,86 +129,110 @@ impl Engine {
                     .unwrap_or(Value::Null);
                 self.respond_json(stream, api, 200, value).await;
             }
-            "PUT" => match self.refresh_rule_set(name).await {
-                Ok(()) => self.respond(stream, api, 204, "text/plain", b"", "").await,
-                Err(e) => self.respond_error(stream, api, 503, &e.to_string()).await,
-            },
+            "PUT" => {
+                // ruleprovider.go updateRuleProvider: local
+                // Update() is a no-op and inline sets have no
+                // update, both 204; a remote fetch failure is
+                // 500, not 503.
+                let is_remote = self.options.route.rule_sets.iter().any(|set| {
+                    set.tags.iter().any(|t| t == name)
+                        && matches!(set.kind, option::RuleSetKind::Remote { .. })
+                });
+                if !is_remote {
+                    self.respond(stream, api, 204, "text/plain", b"", "").await;
+                } else {
+                    match self.refresh_rule_set(name).await {
+                        Ok(()) => self.respond(stream, api, 204, "text/plain", b"", "").await,
+                        Err(e) => self.respond_error(stream, api, 500, &e.to_string()).await,
+                    }
+                }
+            }
             _ => {
                 self.respond(stream, api, 405, "text/plain", b"", "").await;
             }
         }
     }
 
-    /// GET /dns/query?name=&type= (clash dns.go shape).
+    /// GET /dns/query?name=&type= (clashapi/dns.go queryDNS):
+    /// type is a miekg/dns StringToType name (default A,
+    /// unknown is 400 "invalid query type"), the response
+    /// carries Status/Question/Server/TC/RD/RA/AD/CD and
+    /// Answer/Authority/Additional only when non-empty;
+    /// exchange failure is 500.
     pub(crate) async fn handle_dns_query(
         self: &Arc<Self>,
         stream: &mut TcpStream,
         api: &option::ClashApiOptions,
         request: &Request,
     ) {
-        let Some(name) = request.query.get("name").filter(|n| !n.is_empty()) else {
-            self.respond_error(stream, api, 400, "Body invalid").await;
-            return;
-        };
-        let qtype = match request
+        let name = request.query.get("name").cloned().unwrap_or_default();
+        let qtype_text = request
             .query
             .get("type")
-            .map(|t| t.to_ascii_uppercase())
-            .as_deref()
-        {
-            Some("AAAA") => 28,
-            Some("CNAME") => 5,
-            Some("MX") => 15,
-            Some("TXT") => 16,
-            Some("NS") => 2,
-            Some("SOA") => 6,
-            Some("SRV") => 33,
-            Some("HTTPS") => 65,
-            Some(other) => other.parse().unwrap_or(1),
-            None => 1,
+            .filter(|t| !t.is_empty())
+            .map(String::as_str)
+            .unwrap_or("A");
+        let Some(qtype) = dns_type_from_name(qtype_text) else {
+            self.respond_error(stream, api, 400, "invalid query type")
+                .await;
+            return;
         };
-        let query = crate::dns::Message::query(0, name, qtype);
+        let query = crate::dns::Message::query(0, &name, qtype);
         match self.dns_exchange(&query, "").await {
             Ok(response) => {
-                let answers: Vec<Value> = response
-                    .answers
-                    .iter()
-                    .map(|record| {
-                        let data = match record.ip() {
-                            Some(ip) => ip.to_string(),
-                            None => record
-                                .rdata
-                                .iter()
-                                .map(|b| format!("{b:02x}"))
-                                .collect::<String>(),
-                        };
-                        json!({
-                            "name": record.name,
-                            "type": record.rtype,
-                            "TTL": record.ttl,
-                            "data": data,
+                let questions: Vec<Value> = if response.questions.is_empty() {
+                    vec![json!({
+                        "Name": format!("{}.", name.trim_end_matches('.')),
+                        "Qtype": qtype,
+                        "Qclass": 1,
+                    })]
+                } else {
+                    response
+                        .questions
+                        .iter()
+                        .map(|q| {
+                            json!({
+                                "Name": format!("{}.", q.name.trim_end_matches('.')),
+                                "Qtype": q.qtype,
+                                "Qclass": q.qclass,
+                            })
                         })
-                    })
-                    .collect();
-                self.respond_json(
-                    stream,
-                    api,
-                    200,
-                    json!({
-                        "Status": response.flags & 0x000f,
-                        "TC": response.flags & 0x0200 != 0,
-                        "RD": response.flags & 0x0100 != 0,
-                        "RA": response.flags & 0x0080 != 0,
-                        "AD": false,
-                        "CD": false,
-                        "Question": [{"Name": name, "type": qtype}],
-                        "Answer": answers,
-                    }),
-                )
-                .await;
+                        .collect()
+                };
+                let mut body = Map::new();
+                body.insert("Status".into(), json!(response.flags & 0x000f));
+                body.insert("Question".into(), json!(questions));
+                body.insert("Server".into(), json!("internal"));
+                body.insert("TC".into(), json!(response.flags & 0x0200 != 0));
+                body.insert("RD".into(), json!(response.flags & 0x0100 != 0));
+                body.insert("RA".into(), json!(response.flags & 0x0080 != 0));
+                body.insert("AD".into(), json!(response.flags & 0x0020 != 0));
+                body.insert("CD".into(), json!(response.flags & 0x0010 != 0));
+                for (key, records) in [
+                    ("Answer", &response.answers),
+                    ("Authority", &response.authority),
+                    ("Additional", &response.additional),
+                ] {
+                    if !records.is_empty() {
+                        let values: Vec<Value> = records
+                            .iter()
+                            .map(|record| {
+                                json!({
+                                    "name": format!("{}.", record.name.trim_end_matches('.')),
+                                    "type": record.rtype,
+                                    "TTL": record.ttl,
+                                    "data": dns_rdata_string(record),
+                                })
+                            })
+                            .collect();
+                        body.insert(key.into(), json!(values));
+                    }
+                }
+                self.respond_json(stream, api, 200, Value::Object(body))
+                    .await;
             }
             Err(e) => {
-                self.respond_error(stream, api, 503, &e.to_string()).await;
+                self.respond_error(stream, api, 500, &e.to_string()).await;
             }
         }
     }
@@ -274,4 +298,169 @@ impl Engine {
             "memory": process_memory_bytes(),
         })
     }
+}
+
+/// miekg/dns StringToType (common types panels query).
+pub(crate) fn dns_type_from_name(name: &str) -> Option<u16> {
+    Some(match name {
+        "A" => 1,
+        "NS" => 2,
+        "MD" => 3,
+        "MF" => 4,
+        "CNAME" => 5,
+        "SOA" => 6,
+        "MB" => 7,
+        "MG" => 8,
+        "MR" => 9,
+        "NULL" => 10,
+        "PTR" => 12,
+        "HINFO" => 13,
+        "MINFO" => 14,
+        "MX" => 15,
+        "TXT" => 16,
+        "RP" => 17,
+        "AFSDB" => 18,
+        "SIG" => 24,
+        "KEY" => 25,
+        "AAAA" => 28,
+        "LOC" => 29,
+        "SRV" => 33,
+        "NAPTR" => 35,
+        "KX" => 36,
+        "CERT" => 37,
+        "DNAME" => 39,
+        "OPT" => 41,
+        "APL" => 42,
+        "DS" => 43,
+        "SSHFP" => 44,
+        "IPSECKEY" => 45,
+        "RRSIG" => 46,
+        "NSEC" => 47,
+        "DNSKEY" => 48,
+        "DHCID" => 49,
+        "NSEC3" => 50,
+        "NSEC3PARAM" => 51,
+        "TLSA" => 52,
+        "SMIMEA" => 53,
+        "HIP" => 55,
+        "CDS" => 59,
+        "CDNSKEY" => 60,
+        "OPENPGPKEY" => 61,
+        "CSYNC" => 62,
+        "ZONEMD" => 63,
+        "SVCB" => 64,
+        "HTTPS" => 65,
+        "SPF" => 99,
+        "UINFO" => 100,
+        "UID" => 101,
+        "GID" => 102,
+        "UNSPEC" => 103,
+        "NID" => 104,
+        "L32" => 105,
+        "L64" => 106,
+        "LP" => 107,
+        "EUI48" => 108,
+        "EUI64" => 109,
+        "TKEY" => 249,
+        "TSIG" => 250,
+        "IXFR" => 251,
+        "AXFR" => 252,
+        "MAILB" => 253,
+        "MAILA" => 254,
+        "ANY" => 255,
+        "URI" => 256,
+        "CAA" => 257,
+        "TA" => 32768,
+        "DLV" => 32769,
+        _ => return None,
+    })
+}
+
+/// dns.go rr2Json data: the rdata presentation format
+/// (rr.String() past the header). Common types decode;
+/// anything else falls back to hex.
+pub(crate) fn dns_rdata_string(record: &crate::dns::Record) -> String {
+    if let Some(ip) = record.ip() {
+        return ip.to_string();
+    }
+    let rdata = &record.rdata;
+    let name_at = |pos: usize| {
+        crate::dns::decode_name(rdata, pos)
+            .ok()
+            .map(|(name, next)| (format!("{}.", name.trim_end_matches('.')), next))
+    };
+    match record.rtype {
+        // CNAME/NS/PTR/DNAME: single domain name.
+        5 | 2 | 12 | 39 => {
+            if let Some((name, _)) = name_at(0) {
+                return name;
+            }
+        }
+        // MX: preference + name.
+        15 if rdata.len() > 2 => {
+            if let Some((name, _)) = name_at(2) {
+                return format!("{} {name}", u16::from_be_bytes([rdata[0], rdata[1]]));
+            }
+        }
+        // SOA: mname rname serial refresh retry expire minimum.
+        6 => {
+            if let Some((mname, next)) = name_at(0) {
+                if let Some((rname, next)) = name_at(next) {
+                    if rdata.len() >= next + 20 {
+                        let word = |i: usize| {
+                            u32::from_be_bytes([
+                                rdata[next + i * 4],
+                                rdata[next + i * 4 + 1],
+                                rdata[next + i * 4 + 2],
+                                rdata[next + i * 4 + 3],
+                            ])
+                        };
+                        return format!(
+                            "{mname} {rname} {} {} {} {} {}",
+                            word(0),
+                            word(1),
+                            word(2),
+                            word(3),
+                            word(4)
+                        );
+                    }
+                }
+            }
+        }
+        // SRV: priority weight port target.
+        33 if rdata.len() > 6 => {
+            if let Some((name, _)) = name_at(6) {
+                let word = |i: usize| u16::from_be_bytes([rdata[i], rdata[i + 1]]);
+                return format!("{} {} {} {name}", word(0), word(2), word(4));
+            }
+        }
+        // TXT: quoted character-strings.
+        16 => {
+            let mut parts = Vec::new();
+            let mut pos = 0;
+            while pos < rdata.len() {
+                let len = rdata[pos] as usize;
+                pos += 1;
+                let end = (pos + len).min(rdata.len());
+                parts.push(format!("\"{}\"", String::from_utf8_lossy(&rdata[pos..end])));
+                pos = end;
+            }
+            if !parts.is_empty() {
+                return parts.join(" ");
+            }
+        }
+        // HTTPS/SVCB: priority + target (+ params, hex tail).
+        64 | 65 if rdata.len() > 2 => {
+            if let Some((name, next)) = name_at(2) {
+                let priority = u16::from_be_bytes([rdata[0], rdata[1]]);
+                if next >= rdata.len() {
+                    return format!("{priority} {name}");
+                }
+                let tail: String = rdata[next..].iter().map(|b| format!("{b:02x}")).collect();
+                return format!("{priority} {name} {tail}");
+            }
+        }
+        _ => {}
+    }
+    rdata.iter().map(|b| format!("{b:02x}")).collect()
 }

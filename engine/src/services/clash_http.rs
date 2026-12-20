@@ -14,7 +14,21 @@ pub(crate) struct Request {
     pub(crate) body: Vec<u8>,
 }
 
+/// Query-component decoding (url.ParseQuery): `+` is a space.
 pub(crate) fn url_decode(s: &str) -> String {
+    decode_component(s, true)
+}
+
+/// Path decoding (url.PathUnescape, clashapi/common.go
+/// getEscapeParam): `+` stays a literal plus — a tag like
+/// `a+b` must not become `a b`. Percent escapes decode once,
+/// so `%2F` in a tag becomes `/` and route matching resolves
+/// the ambiguity against known tags.
+pub(crate) fn path_decode(s: &str) -> String {
+    decode_component(s, false)
+}
+
+fn decode_component(s: &str, plus_as_space: bool) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -33,7 +47,7 @@ pub(crate) fn url_decode(s: &str) -> String {
                     }
                 }
             }
-            b'+' => {
+            b'+' if plus_as_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -87,14 +101,14 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> Option<Request> {
     body.truncate(content_length);
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (
-            url_decode(path),
+            path_decode(path),
             query
                 .split('&')
                 .filter_map(|pair| pair.split_once('='))
                 .map(|(k, v)| (url_decode(k), url_decode(v)))
                 .collect(),
         ),
-        None => (url_decode(&target), HashMap::new()),
+        None => (path_decode(&target), HashMap::new()),
     };
     Some(Request {
         method,
@@ -115,6 +129,8 @@ pub(crate) fn status_text(status: u16) -> &'static str {
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Request Entity Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",

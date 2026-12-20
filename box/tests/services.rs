@@ -1021,18 +1021,27 @@ async fn clash_group_delay_returns_member_map() {
             });
         }
     });
-    let config = r#"{
-      "log": {"disabled": true},
-      "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}],
+    // urltest group: clash getGroupDelay probes the group's
+    // configured link (api_meta_group.go URLTest(ctx)); the
+    // panel query url below is http and would be discarded
+    // for a selector group, so the group link carries the
+    // local probe target.
+    let config = format!(
+        r#"{{
+      "log": {{"disabled": true}},
+      "inbounds": [{{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}}],
       "outbounds": [
-        {"type": "direct", "tag": "di/rect"},
-        {"type": "block", "tag": "block"},
-        {"type": "selector", "tag": "sel/ect", "outbounds": ["di/rect", "block"],
-         "default": "di/rect"}
+        {{"type": "direct", "tag": "di/rect"}},
+        {{"type": "block", "tag": "block"}},
+        {{"type": "urltest", "tag": "sel/ect", "outbounds": ["di/rect", "block"],
+         "url": "http://127.0.0.1:{}/", "interval": "1h", "idle_timeout": "2h"}}
       ],
-      "route": {"final": "sel/ect"},
-      "experimental": {"clash_api": {"external_controller": "127.0.0.1:0"}}
-    }"#;
+      "route": {{"final": "sel/ect"}},
+      "experimental": {{"clash_api": {{"external_controller": "127.0.0.1:0"}}}}
+    }}"#,
+        probe.port()
+    );
+    let config = config.as_str();
     let engine = Engine::new(option::parse(config).unwrap());
     engine.start_inbounds().await.unwrap();
     let api = engine.clash_api_addr().expect("clash api bound");
@@ -1058,18 +1067,28 @@ async fn clash_group_delay_returns_member_map() {
     let groups = engine.groups_info();
     let sel = groups.iter().find(|g| g.tag == "sel/ect").unwrap();
     assert!(sel.delays.contains_key("di/rect"), "{:?}", sel.delays);
-    // Single-node delay with a slash tag also routes.
+    // Single-node delay with a slash tag routes, but an
+    // http:// query url is discarded upstream
+    // (proxies.go getProxyDelay url = ""), so this probes
+    // the default generate_204 link through direct and
+    // cannot succeed against the local target; the fixed
+    // failure text must not leak probe internals.
     let (status, body) = http(
         api,
         "GET",
-        &format!("/proxies/di%2Frect/delay?url={url}&timeout=5000"),
+        &format!("/proxies/di%2Frect/delay?url={url}&timeout=1"),
         None,
         None,
     )
     .await;
-    assert_eq!(status, 200, "{body}");
-    let single: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert!(single["delay"].as_u64().is_some_and(|d| d >= 1), "{body}");
+    assert!(
+        status == 503 || status == 504,
+        "http url must be discarded, got {status}: {body}"
+    );
+    assert!(
+        body.contains("An error occurred in the delay test") || body.contains("Timeout"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -1499,4 +1518,191 @@ async fn cache_file_reused_while_previous_engine_alive() {
         second.selections().get("sel").map(String::as_str),
         Some("block")
     );
+}
+
+/// reF1nd clashapi alignment batch: /group key + non-group
+/// 404, vehicleType Remote/Local/Inline, provider
+/// single-node healthcheck, inline/local update 204,
+/// rule-provider remote failure 500, PUT /configs reload
+/// gating, /dns/query shape errors, `+` in path tags,
+/// endpoint type names, alive/history truthfulness.
+#[tokio::test]
+async fn clash_api_refind_alignment() {
+    let dir = temp_dir("clash-align");
+    let local_path = dir.join("provider.json");
+    std::fs::write(
+        &local_path,
+        r#"{"outbounds":[{"type":"socks","tag":"loc-node","server":"127.0.0.1","server_port":1080}]}"#,
+    )
+    .unwrap();
+    let config = r#"{
+      "log": {"disabled": true},
+      "dns": {"servers": [{"type": "hosts", "tag": "hosts",
+                "predefined": {"example.com": ["192.0.2.1"]}}],
+              "final": "hosts"},
+      "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}],
+      "outbounds": [
+        {"type": "direct", "tag": "a+b"},
+        {"type": "block", "tag": "block"},
+        {"type": "selector", "tag": "sel", "outbounds": ["a+b", "block"],
+         "providers": ["inl"], "default": "a+b"},
+        {"type": "loadbalance", "tag": "lb", "outbounds": ["a+b"]}
+      ],
+      "providers": [
+        {"type": "inline", "tag": "inl", "outbounds": [
+          {"type": "direct", "tag": "node-a"}]},
+        {"type": "local", "tag": "loc", "path": "__LOCAL__"}
+      ],
+      "route": {
+        "rule_set": [
+          {"type": "inline", "tag": "inl-rs", "rules": [{"domain": ["example.com"]}]},
+          {"type": "remote", "tag": "rem-rs", "format": "source",
+           "url": "http://127.0.0.1:1/rs.json", "update_interval": "1h",
+           "download_detour": "a+b"}
+        ],
+        "rules": [{"rule_set": ["inl-rs"], "outbound": "a+b"}],
+        "final": "sel"
+      },
+      "experimental": {"clash_api": {"external_controller": "127.0.0.1:0"}}
+    }"#
+    .replace("__LOCAL__", &local_path.display().to_string());
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api bound");
+
+    // getGroups: "proxies" key, groups only.
+    let (status, body) = http(api, "GET", "/group", None, None).await;
+    assert_eq!(status, 200, "{body}");
+    let groups: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let names: Vec<&str> = groups["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["sel", "lb"], "{body}");
+    assert!(groups.get("groups").is_none(), "{body}");
+    // loadbalance now is "" (Selected() is nil upstream).
+    assert_eq!(groups["proxies"][1]["now"], "", "{body}");
+
+    // getGroup: non-group outbound is 404, group is 200.
+    let (status, _) = http(api, "GET", "/group/a%2Bb", None, None).await;
+    assert_eq!(status, 404);
+    let (status, _) = http(api, "GET", "/group/a%2Bb/delay?timeout=100", None, None).await;
+    assert_eq!(status, 404);
+    let (status, body) = http(api, "GET", "/group/sel", None, None).await;
+    assert_eq!(status, 200, "{body}");
+
+    // `+` in a path tag is a literal plus, not a space.
+    let (status, body) = http(api, "GET", "/proxies/a+b", None, None).await;
+    assert_eq!(status, 200, "{body}");
+    let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(info["name"], "a+b", "{body}");
+    // alive/history reflect real probes (the loadbalance
+    // group may already have probed this member).
+    assert!(info["alive"].is_boolean(), "{body}");
+    assert!(info["history"].is_array(), "{body}");
+
+    // vehicleType Remote/Local/Inline + inline/local PUT 204.
+    let (status, body) = http(api, "GET", "/providers/proxies", None, None).await;
+    assert_eq!(status, 200, "{body}");
+    let providers: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        providers["providers"]["inl"]["vehicleType"], "Inline",
+        "{body}"
+    );
+    assert_eq!(
+        providers["providers"]["loc"]["vehicleType"], "Local",
+        "{body}"
+    );
+    for path in ["/providers/proxies/inl", "/providers/proxies/loc"] {
+        let (status, body) = http(api, "PUT", path, None, None).await;
+        assert_eq!(status, 204, "PUT {path}: {body}");
+    }
+
+    // Single-node healthcheck routes to getProxyDelay;
+    // unknown node/provider 404. https to a dead port fails
+    // fast with the fixed text; alive flips false.
+    let (status, body) = http(
+        api,
+        "GET",
+        "/providers/proxies/inl/inl%2Fnode-a/healthcheck?url=https%3A%2F%2F127.0.0.1%3A1%2F&timeout=3000",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        body.contains("An error occurred in the delay test"),
+        "{body}"
+    );
+    let (status, body) = http(api, "GET", "/proxies/inl%2Fnode-a", None, None).await;
+    assert_eq!(status, 200, "{body}");
+    let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(info["alive"], false, "{body}");
+    assert_eq!(info["history"], serde_json::json!([]), "{body}");
+    let (status, _) = http(
+        api,
+        "GET",
+        "/providers/proxies/inl/nope/healthcheck?timeout=100",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    // Rule providers: inline PUT 204, remote failure 500.
+    let (status, _) = http(api, "PUT", "/providers/rules/inl-rs", None, None).await;
+    assert_eq!(status, 204);
+    let (status, body) = http(api, "PUT", "/providers/rules/rem-rs", None, None).await;
+    assert_eq!(status, 500, "{body}");
+
+    // PUT /configs without a checker is 405; with one it
+    // validates body, checks, answers 204 and notifies.
+    let (status, _) = http(api, "PUT", "/configs", None, Some("{}")).await;
+    assert_eq!(status, 405);
+    let notify = engine.config_reload_notify();
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    engine.set_config_reload_checker(Some(std::sync::Arc::new(|| Ok(()))));
+    let (status, body) = http(
+        api,
+        "PUT",
+        "/configs",
+        None,
+        Some(r#"{"path":"/tmp/other.json"}"#),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("only reloading"), "{body}");
+    let (status, _) = http(api, "PUT", "/configs", None, Some("{}")).await;
+    assert_eq!(status, 204);
+    tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+        .await
+        .expect("reload notify fired");
+    engine.set_config_reload_checker(Some(std::sync::Arc::new(|| Err("bad config".to_string()))));
+    let (status, body) = http(api, "PUT", "/configs", None, Some("")).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("bad config"), "{body}");
+
+    // /dns/query: invalid type 400, shape on success.
+    let (status, body) = http(
+        api,
+        "GET",
+        "/dns/query?name=example.com&type=BOGUS",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid query type"), "{body}");
+    let (status, body) = http(api, "GET", "/dns/query?name=example.com&type=A", None, None).await;
+    assert_eq!(status, 200, "{body}");
+    let dns: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(dns["Server"], "internal", "{body}");
+    assert_eq!(dns["Question"][0]["Name"], "example.com.", "{body}");
+    assert_eq!(dns["Question"][0]["Qtype"], 1, "{body}");
+    assert_eq!(dns["Answer"][0]["data"], "192.0.2.1", "{body}");
+    assert_eq!(dns["Answer"][0]["name"], "example.com.", "{body}");
 }

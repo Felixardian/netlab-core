@@ -9,10 +9,13 @@ impl Engine {
         // providers.go getProviders shape (panel subset).
         let mut providers = Map::new();
         for provider in &self.options.providers {
+            // constant/provider.go ProviderDisplayName
+            // (reF1nd): Remote/Local/Inline, not the mihomo
+            // HTTP/File/Compatible vehicle names.
             let vehicle = match &provider.kind {
-                option::ProviderKind::Remote { .. } => "HTTP",
-                option::ProviderKind::Local { .. } => "File",
-                option::ProviderKind::Inline { .. } => "Compatible",
+                option::ProviderKind::Remote { .. } => "Remote",
+                option::ProviderKind::Local { .. } => "Local",
+                option::ProviderKind::Inline { .. } => "Inline",
             };
             // provider.go providerInfo: updatedAt is the
             // provider's real UpdatedAt, subscriptionInfo is
@@ -20,8 +23,7 @@ impl Engine {
             let updated_at = self
                 .provider_updated_at(&provider.tag)
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+                .map(|d| d.as_millis() as i64);
             // provider.go providerInfo.proxies: the provider's own
             // nodes. group_members(provider.tag) was wrong here —
             // a provider tag is not a group outbound, so it always
@@ -45,7 +47,8 @@ impl Engine {
                 "name": provider.tag,
                 "type": "Proxy",
                 "vehicleType": vehicle,
-                "updatedAt": jiff::Timestamp::from_second(updated_at).map(|t| t.to_string()).unwrap_or_default(),
+                // Go zero time when never updated.
+                "updatedAt": updated_at.map(|ms| rfc3339_ms(ms.max(0) as u64)).unwrap_or_else(|| "0001-01-01T00:00:00Z".to_string()),
                 "proxies": proxies,
                 "testUrl": test_url,
                 "expectedStatus": "",
@@ -70,61 +73,96 @@ impl Engine {
         request: &Request,
         rest: &str,
     ) {
-        // provider.go: chi /{name}[/healthcheck] +
-        // getEscapeParam; provider tags may contain '/'
-        // (percent-encoded by panels, decoded with our path).
-        // Prefer a whole-rest known tag, then a known tag
-        // before a trailing /healthcheck, over splitting at
-        // the first '/' (which 404'd slash tags).
+        // provider.go routes: /{name}, /{name}/healthcheck,
+        // /{name}/{proxyName}/healthcheck (single-node delay,
+        // getProxyDelay). Provider and node tags may contain
+        // '/' (percent-encoded by panels, decoded with our
+        // path), so resolve against known tags instead of
+        // splitting at the first '/': whole-rest provider,
+        // then provider + /healthcheck, then every split of
+        // provider/proxy before a trailing /healthcheck where
+        // the proxy belongs to that provider.
         let known = |tag: &str| self.options.providers.iter().any(|p| p.tag == tag);
-        let (name, sub) = if known(rest) {
-            (rest, None)
-        } else if let Some(name) = rest.strip_suffix("/healthcheck").filter(|name| known(name)) {
-            (name, Some("healthcheck"))
-        } else {
-            match rest.split_once('/') {
-                Some((name, sub)) => (name, Some(sub)),
-                None => (rest, None),
-            }
-        };
-        let exists = self.options.providers.iter().any(|p| p.tag == name);
-        if !exists {
-            self.respond_error(stream, api, 404, "Resource not found")
-                .await;
-            return;
-        }
-        match (request.method.as_str(), sub) {
-            ("GET", None) => {
-                let value = self
-                    .providers_json()
-                    .get("providers")
-                    .and_then(|p| p.get(name))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                self.respond_json(stream, api, 200, value).await;
-            }
-            ("PUT", None) => match self.refresh_provider(name).await {
-                Ok(()) => self.respond(stream, api, 204, "text/plain", b"", "").await,
-                Err(e) => self.respond_error(stream, api, 503, &e.to_string()).await,
-            },
-            ("GET", Some("healthcheck")) => {
-                // provider.go healthcheck: actually probe every
-                // node (delays land in history, which panels
-                // count as alive x/y). Returning 204 without
-                // probing left providers at 0/N forever.
-                match self.provider_health_check(name).await {
-                    Ok(_) => self.respond(stream, api, 204, "text/plain", b"", "").await,
-                    Err(e) => self.respond_error(stream, api, 503, &e.to_string()).await,
+        if known(rest) {
+            match request.method.as_str() {
+                "GET" => {
+                    let value = self
+                        .providers_json()
+                        .get("providers")
+                        .and_then(|p| p.get(rest))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    self.respond_json(stream, api, 200, value).await;
+                }
+                "PUT" => {
+                    // provider.go updateProvider: only remote
+                    // providers implement ProviderUpdater;
+                    // local/inline answer 204 without action
+                    // (their watchers reload on change), a
+                    // remote failure is 503.
+                    let is_remote = self.options.providers.iter().any(|p| {
+                        p.tag == rest && matches!(p.kind, option::ProviderKind::Remote { .. })
+                    });
+                    if !is_remote {
+                        self.respond(stream, api, 204, "text/plain", b"", "").await;
+                    } else {
+                        match self.refresh_provider(rest).await {
+                            Ok(()) => self.respond(stream, api, 204, "text/plain", b"", "").await,
+                            Err(e) => self.respond_error(stream, api, 503, &e.to_string()).await,
+                        }
+                    }
+                }
+                _ => {
+                    self.respond(stream, api, 405, "text/plain", b"", "").await;
                 }
             }
-            (_, None) | (_, Some("healthcheck")) => {
+            return;
+        }
+        if let Some(name) = rest.strip_suffix("/healthcheck").filter(|name| known(name)) {
+            // provider.go healthcheckProvider: probe every
+            // node, always 204.
+            if request.method != "GET" {
                 self.respond(stream, api, 405, "text/plain", b"", "").await;
+                return;
             }
-            _ => {
-                self.respond_error(stream, api, 404, "Resource not found")
-                    .await;
+            let _ = self.provider_health_check(name).await;
+            self.respond(stream, api, 204, "text/plain", b"", "").await;
+            return;
+        }
+        if let Some(inner) = rest.strip_suffix("/healthcheck") {
+            // {name}/{proxyName}: try splits longest-provider
+            // first so slash tags on either side resolve.
+            let mut splits: Vec<usize> = inner.match_indices('/').map(|(i, _)| i).collect();
+            splits.reverse();
+            for at in splits {
+                let (name, proxy) = (&inner[..at], &inner[at + 1..]);
+                if !known(name) {
+                    continue;
+                }
+                // Panels send the full node tag from the
+                // provider's proxies list (`<provider>/<node>`);
+                // accept the bare node name too.
+                let nodes = self.provider_nodes(name);
+                let full = format!("{name}/{proxy}");
+                let target = if nodes.iter().any(|n| n == proxy) {
+                    Some(proxy.to_string())
+                } else if nodes.iter().any(|n| n == &full) {
+                    Some(full)
+                } else {
+                    None
+                };
+                if let Some(target) = target {
+                    if request.method != "GET" {
+                        self.respond(stream, api, 405, "text/plain", b"", "").await;
+                        return;
+                    }
+                    self.handle_proxy_delay(stream, api, request, &target).await;
+                    return;
+                }
             }
         }
+        self.respond_error(stream, api, 404, "Resource not found")
+            .await;
     }
 
     pub(crate) async fn stream_traffic(

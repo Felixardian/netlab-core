@@ -97,6 +97,20 @@ pub struct Engine {
     /// Manual URLTest delays for selector/loadbalance groups
     /// (libbox URLTest probes any group; history shown in UI).
     pub(crate) manual_delays: Mutex<HashMap<String, HashMap<String, u16>>>,
+    /// common/urltest HistoryStorage: last probe per tag,
+    /// `Some((unix_ms, delay))` on success, `None` when the
+    /// last probe failed (history deleted upstream; the
+    /// tombstone keeps clash `alive` truthful). Absent =
+    /// never probed.
+    pub(crate) urltest_history: Mutex<HashMap<String, Option<(i64, u16)>>>,
+    /// adapter.ConfigChecker (cmd_run.go registers it only for
+    /// `sing-box run`): clash PUT /configs reload is mounted
+    /// only when a checker is installed; the checker re-reads
+    /// and prechecks the startup config files, then
+    /// `config_reload_notify` wakes the run loop like SIGHUP
+    /// (route/router.go Reload -> reloadChan).
+    pub(crate) config_reload_checker: Mutex<Option<host::ConfigReloadChecker>>,
+    pub(crate) config_reload_notify: Arc<tokio::sync::Notify>,
     pub(crate) urltest: HashMap<String, Arc<urltest::UrlTestState>>,
     pub(crate) loadbalance: HashMap<String, Arc<urltest::LoadBalanceState>>,
     /// Existing connections per selector/urltest group, for

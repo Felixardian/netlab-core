@@ -6,8 +6,22 @@ use super::*;
 
 impl Engine {
     pub(crate) fn outbound_type_name(&self, tag: &str) -> Option<&'static str> {
-        if self.is_endpoint(tag) {
-            return Some("WireGuard");
+        if let Some(endpoint) = self.endpoint_clone(tag) {
+            // constant/proxy.go ProxyDisplayName per endpoint
+            // type; reporting every endpoint as WireGuard made
+            // MASQUE/OpenVPN/OpenConnect/IKEv2 nodes lie to
+            // panels.
+            return Some(match endpoint.kind {
+                option::EndpointKind::WireGuard(_) => "WireGuard",
+                option::EndpointKind::MasqueClient(_) => "MASQUE Client",
+                option::EndpointKind::MasqueServer(_) => "MASQUE Server",
+                option::EndpointKind::OpenVpnClient(_) => "OpenVPN Client",
+                option::EndpointKind::OpenVpnServer(_) => "OpenVPN Server",
+                option::EndpointKind::OpenConnect(_) => "OpenConnect",
+                option::EndpointKind::IkeV2Client(_) => "IKEv2 Client",
+                option::EndpointKind::IkeV2Server(_) => "IKEv2 Server",
+                option::EndpointKind::Tailscale(_) => "Tailscale",
+            });
         }
         // constant/proxy.go ProxyDisplayName; block -> Reject
         // (proxies.go proxyInfo).
@@ -38,32 +52,133 @@ impl Engine {
         })
     }
 
+    /// adapter.OutboundGroup membership by kind (selector /
+    /// urltest / loadbalance), including provider-injected
+    /// groups. `/group` and `/group/{name}` 404 for anything
+    /// else (api_meta_group.go getGroup).
+    pub(crate) fn is_group(&self, tag: &str) -> bool {
+        matches!(
+            self.kind_clone(tag),
+            Some(
+                OutboundKind::Selector { .. }
+                    | OutboundKind::UrlTest { .. }
+                    | OutboundKind::LoadBalance { .. }
+            )
+        )
+    }
+
+    /// protocol/group/selector.go RealTag: follow group
+    /// selections to the leaf (loadbalance keeps its own tag,
+    /// it has no single selection).
+    pub(crate) fn real_tag(&self, tag: &str) -> String {
+        let mut current = tag.to_string();
+        for _ in 0..16 {
+            match self.kind_clone(&current) {
+                Some(OutboundKind::Selector { default, .. }) => {
+                    let members = self.group_members(&current);
+                    let picked = self
+                        .selections
+                        .lock()
+                        .unwrap()
+                        .get(&current)
+                        .cloned()
+                        .filter(|m| members.contains(m))
+                        .or_else(|| default.filter(|d| members.contains(d)))
+                        .or_else(|| members.first().cloned());
+                    match picked {
+                        Some(next) => current = next,
+                        None => return String::new(),
+                    }
+                }
+                Some(OutboundKind::UrlTest { .. }) => {
+                    let members = self.group_members(&current);
+                    let picked = self
+                        .urltest_selected(&current)
+                        .filter(|m| members.contains(m))
+                        .or_else(|| members.first().cloned());
+                    match picked {
+                        Some(next) => current = next,
+                        None => return String::new(),
+                    }
+                }
+                _ => return current,
+            }
+        }
+        current
+    }
+
     pub(crate) fn proxy_info_json(&self, tag: &str) -> Option<Value> {
         let type_name = self.outbound_type_name(tag)?;
-        // Panels render delay from history[-1].delay; an always
-        // empty history made every node look untested in the web
-        // UI even after urltest/manual checks completed.
-        let history = match self.known_delay(tag) {
-            Some(delay) => json!([{
-                "time": jiff::Timestamp::now().to_string(),
-                "delay": delay,
-            }]),
-            None => json!([]),
+        // proxies.go proxyInfo: history is the single
+        // URLTestHistory of RealTag(tag) with its real probe
+        // time; a failed probe deletes it. `alive`/`extra`
+        // are panel-compat fields reF1nd does not emit: alive
+        // is false only after a recorded failure, true when
+        // never probed or last probe succeeded.
+        let real = self.real_tag(tag);
+        let entry = if real.is_empty() {
+            None
+        } else {
+            self.urltest_history_entry(&real)
+                .or_else(|| self.urltest_history_entry(tag))
+        };
+        let (history, alive) = match entry {
+            Some(Some((unix_ms, delay))) => (
+                json!([{
+                    "time": rfc3339_ms(unix_ms.max(0) as u64),
+                    "delay": delay,
+                }]),
+                true,
+            ),
+            Some(None) => (json!([]), false),
+            None => match self.known_delay(tag) {
+                // Delays recorded before the history store
+                // existed in this process (urltest/provider
+                // state) still surface, without inventing a
+                // probe time: epoch would lie, so reuse the
+                // group/provider record only as alive+delay
+                // with the current time omitted is impossible
+                // in the shape; panels key on delay. Use the
+                // earliest honest value available: none, so
+                // report delay with time of this read is the
+                // old fake. Instead seed history now.
+                Some(delay) => {
+                    self.record_urltest_history(tag, Some(delay));
+                    let seeded = self.urltest_history_entry(tag).flatten();
+                    match seeded {
+                        Some((unix_ms, delay)) => (
+                            json!([{
+                                "time": rfc3339_ms(unix_ms.max(0) as u64),
+                                "delay": delay,
+                            }]),
+                            true,
+                        ),
+                        None => (json!([]), true),
+                    }
+                }
+                None => (json!([]), true),
+            },
         };
         let mut info = json!({
             "type": type_name,
             "name": tag,
             "udp": self.member_supports_network(tag, "udp"),
             "history": history,
-            "alive": true,
+            "alive": alive,
             "extra": {},
         });
-        let members = self.group_members(tag);
-        if !members.is_empty() {
+        if self.is_group(tag) {
+            let members = self.group_members(tag);
+            // proxyInfo now = Selected(TCP) tag, "" when the
+            // group has no selection (empty group); selector
+            // and urltest fall back to their default/first
+            // member, loadbalance has no single selection.
             let now = match self.kind_clone(tag) {
                 Some(OutboundKind::UrlTest { .. }) => self
                     .urltest_selected(tag)
-                    .unwrap_or_else(|| members[0].clone()),
+                    .filter(|m| members.contains(m))
+                    .or_else(|| members.first().cloned())
+                    .unwrap_or_default(),
                 Some(OutboundKind::Selector { default, .. }) => self
                     .selections
                     .lock()
@@ -72,8 +187,9 @@ impl Engine {
                     .cloned()
                     .filter(|m| members.contains(m))
                     .or_else(|| default.filter(|d| members.contains(d)))
-                    .unwrap_or_else(|| members[0].clone()),
-                _ => members[0].clone(),
+                    .or_else(|| members.first().cloned())
+                    .unwrap_or_default(),
+                _ => String::new(),
             };
             info["now"] = json!(now);
             info["all"] = json!(members);
@@ -135,28 +251,55 @@ impl Engine {
                 proxies.insert(tag.clone(), info);
             }
         }
+        // proxies.go getProxies: the implicit Compatible
+        // fallback gets its own entry when the default
+        // outbound or any group's member list references it
+        // and no real outbound carries the tag; otherwise
+        // panels render a dangling now/all reference.
+        let need_compatible = default_tag == "Compatible"
+            || tags.iter().any(|tag| {
+                self.is_group(tag) && self.group_members(tag).iter().any(|m| m == "Compatible")
+            });
+        if need_compatible && !proxies.contains_key("Compatible") {
+            if let Some(info) = self.proxy_info_json("Compatible") {
+                proxies.insert("Compatible".into(), info);
+            }
+        }
         json!({"proxies": proxies})
     }
 
-    /// proxies.go delay query: `timeout` (ms, required) and
-    /// `url` (default the generate_204 link). The panel's url
-    /// is used as given — panels commonly configure an http://
-    /// test url to skip the TLS handshake, and silently
-    /// rewriting it to https made probes slower and fail on
-    /// nodes that pass plain HTTP fine.
-    pub(crate) fn delay_params(request: &Request) -> Option<(String, u64)> {
-        let timeout_ms: u64 = request.query.get("timeout").and_then(|v| v.parse().ok())?;
-        let url = request
-            .query
-            .get("url")
-            .filter(|u| !u.is_empty())
-            .cloned()
-            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into());
-        Some((url, timeout_ms))
+    /// proxies.go getProxyDelay / api_meta_group.go
+    /// getGroupDelay query: `timeout` (ms, required) and
+    /// `url`. An `http://` url is discarded upstream
+    /// (url = ""), falling back to the default
+    /// generate_204 link in common/urltest.URLTest; only
+    /// https (or empty) panel urls are honored.
+    /// getProxyDelay parses timeout as ParseInt(_, 10, 16),
+    /// getGroupDelay as ParseInt(_, 10, 32): out-of-range is
+    /// 400 Body invalid. Negative parses and immediately
+    /// expires the probe context (504).
+    pub(crate) fn delay_params_bits(request: &Request, bits: u32) -> Option<(String, i64)> {
+        let timeout: i64 = request.query.get("timeout")?.parse().ok()?;
+        let (min, max) = if bits == 16 {
+            (i16::MIN as i64, i16::MAX as i64)
+        } else {
+            (i32::MIN as i64, i32::MAX as i64)
+        };
+        if !(min..=max).contains(&timeout) {
+            return None;
+        }
+        let url = request.query.get("url").cloned().unwrap_or_default();
+        let url = if url.starts_with("http://") || url.is_empty() {
+            "https://www.gstatic.com/generate_204".to_string()
+        } else {
+            url
+        };
+        Some((url, timeout))
     }
 
-    /// proxies.go getGroupDelay: probe every member, respond
-    /// with the member -> delay map (reachable members only).
+    /// api_meta_group.go getGroupDelay: probe every member,
+    /// respond with the member -> delay map (reachable
+    /// members only); an error answers 504, not 503.
     pub(crate) async fn handle_group_delay(
         self: &Arc<Self>,
         stream: &mut TcpStream,
@@ -164,19 +307,94 @@ impl Engine {
         request: &Request,
         name: &str,
     ) {
-        let Some((url, timeout_ms)) = Self::delay_params(request) else {
+        let Some((url, timeout_ms)) = Self::delay_params_bits(request, 32) else {
             self.respond_error(stream, api, 400, "Body invalid").await;
             return;
         };
+        if timeout_ms <= 0 {
+            self.respond_error(stream, api, 504, "Timeout").await;
+            return;
+        }
+        // urltest/loadbalance groups probe their configured
+        // link (their URLTest(ctx)); selector groups probe
+        // the query url.
+        let url = self.group_test_link(name).unwrap_or(url);
         match self
-            .group_delay_check(name, &url, Duration::from_millis(timeout_ms))
+            .group_delay_check(name, &url, Duration::from_millis(timeout_ms as u64))
             .await
         {
             Ok(delays) => {
                 self.respond_json(stream, api, 200, json!(delays)).await;
             }
             Err(e) => {
-                self.respond_error(stream, api, 503, &e.to_string()).await;
+                self.respond_error(stream, api, 504, &e.to_string()).await;
+            }
+        }
+    }
+
+    /// proxies.go getProxyDelay, shared by
+    /// /proxies/{name}/delay and the provider single-node
+    /// healthcheck. Failure text is the fixed upstream
+    /// string — the raw probe error can carry node
+    /// server/credential details and must not leak to panels.
+    pub(crate) async fn handle_proxy_delay(
+        self: &Arc<Self>,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        request: &Request,
+        name: &str,
+    ) {
+        let Some((url, timeout_ms)) = Self::delay_params_bits(request, 16) else {
+            self.respond_error(stream, api, 400, "Body invalid").await;
+            return;
+        };
+        if timeout_ms <= 0 {
+            self.record_urltest_history(&self.real_tag(name), None);
+            self.respond_error(stream, api, 504, "Timeout").await;
+            return;
+        }
+        let timeout = Duration::from_millis(timeout_ms as u64);
+        let started = Instant::now();
+        match self.probe_timeout(name, &url, timeout).await {
+            Ok(delay) => {
+                self.manual_delays
+                    .lock()
+                    .unwrap()
+                    .entry("__clash__".to_string())
+                    .or_default()
+                    .insert(name.to_string(), delay);
+                let real = self.real_tag(name);
+                self.record_urltest_history(&real, Some(delay));
+                if real != name {
+                    self.record_urltest_history(name, Some(delay));
+                }
+                self.respond_json(stream, api, 200, json!({"delay": delay}))
+                    .await;
+            }
+            Err(error) => {
+                self.log_tagged(
+                    LogLevel::Warn,
+                    "clash-api",
+                    format!(
+                        "urltest probe failed {} {}",
+                        crate::urltest::member_descriptor(self, name),
+                        crate::urltest::probe_error_summary(&error.to_string())
+                    ),
+                );
+                if let Some(entry) = self.manual_delays.lock().unwrap().get_mut("__clash__") {
+                    entry.remove(name);
+                }
+                let real = self.real_tag(name);
+                self.record_urltest_history(&real, None);
+                if real != name {
+                    self.record_urltest_history(name, None);
+                }
+                if started.elapsed() >= timeout {
+                    self.respond_error(stream, api, 504, "Timeout").await;
+                } else {
+                    self.respond_error(stream, api, 503, "An error occurred in the delay test")
+                        .await;
+                }
             }
         }
     }
@@ -238,51 +456,7 @@ impl Engine {
                 }
             }
             ("GET", Some("delay")) => {
-                // proxies.go getProxyDelay.
-                let Some((url, timeout_ms)) = Self::delay_params(request) else {
-                    self.respond_error(stream, api, 400, "Body invalid").await;
-                    return;
-                };
-                let started = Instant::now();
-                match self
-                    .probe_timeout(name, &url, Duration::from_millis(timeout_ms))
-                    .await
-                {
-                    Ok(delay) => {
-                        self.manual_delays
-                            .lock()
-                            .unwrap()
-                            .entry("__clash__".to_string())
-                            .or_default()
-                            .insert(name.to_string(), delay);
-                        self.respond_json(stream, api, 200, json!({"delay": delay}))
-                            .await;
-                    }
-                    Err(error) => {
-                        // A failed probe must not leave a stale
-                        // success in history: panels render the
-                        // node alive with the old delay.
-                        self.log_tagged(
-                            LogLevel::Warn,
-                            "clash-api",
-                            format!(
-                                "urltest probe failed {} {}",
-                                crate::urltest::member_descriptor(self, name),
-                                crate::urltest::probe_error_summary(&error.to_string())
-                            ),
-                        );
-                        if let Some(entry) = self.manual_delays.lock().unwrap().get_mut("__clash__")
-                        {
-                            entry.remove(name);
-                        }
-                        if started.elapsed() >= Duration::from_millis(timeout_ms) {
-                            self.respond_error(stream, api, 504, "Timeout").await;
-                        } else {
-                            self.respond_error(stream, api, 503, &error.to_string())
-                                .await;
-                        }
-                    }
-                }
+                self.handle_proxy_delay(stream, api, request, name).await;
             }
             (_, None) | (_, Some("delay")) => {
                 // chi: /proxies/{name}[/delay] known, method not.

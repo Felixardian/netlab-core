@@ -55,7 +55,7 @@ pub const VERSION: &str = concat!("sing-box-rust ", env!("CARGO_PKG_VERSION"));
 
 const USAGE: &str = "Usage: sing-box [flags] <command>\n\nCommands:\n  run            Run service\n  check          Check configuration\n  format         Format configuration (-w write in place)\n  merge <output> Merge configurations\n  version        Print current version (-n name only)\n  generate       Generate things (uuid, rand, wg-keypair,\n                 reality-keypair, vapid-keypair, tls-keypair,\n                 ech-keypair, tailcat-keypair, pinsha256)\n  rule-set       Manage rule-sets (compile, decompile,\n                 format, match, merge, convert, upgrade)\n  tools          Experimental tools (connect, fetch,\n                 synctime, stun, networkquality)\n  api            API service client (--url/--secret)\n  schema         Generate configuration JSON schema\n\nFlags:\n  -c, --config <path>            set configuration file path (repeatable)\n  -C, --config-directory <path>  set configuration directory path (repeatable)\n  -D, --directory <path>         set working directory\n      --disable-color            disable color output\n  -h, --help                     show this help";
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Global {
     configs: Vec<String>,
     directories: Vec<String>,
@@ -326,8 +326,25 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
+    let global_owned = global.clone();
     let result = runtime.block_on(async move {
         let engine = engine::Engine::new(options);
+        // cmd_run.go create(): register the ConfigChecker so
+        // clash PUT /configs reload mounts; it re-reads and
+        // prechecks the startup files (check()) and stashes
+        // the replacement options for wait_signal, which the
+        // reload notify wakes like SIGHUP (router.Reload).
+        let reload_stash: std::sync::Arc<std::sync::Mutex<Option<option::Options>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let stash = reload_stash.clone();
+            let checker_global = global_owned.clone();
+            engine.set_config_reload_checker(Some(std::sync::Arc::new(move || {
+                let options = read_merged_options(&checker_global).and_then(precheck_options)?;
+                *stash.lock().unwrap() = Some(options);
+                Ok(())
+            })));
+        }
         // cmd_run.go create(): only `sing-box run` supplies the
         // unshare holder command.
         engine.set_netns_holder_args(vec![
@@ -347,7 +364,7 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
             .start_with_platform(platform_ref)
             .await
             .map_err(|e| format!("start service: {e}"))?;
-        let signal = wait_signal(&engine, global).await;
+        let signal = wait_signal(&engine, &global_owned, &reload_stash).await;
         // Shut TUN stacks down explicitly: dropping the handles
         // neither aborts the stack tasks nor runs platform
         // teardown, so Linux auto_route rules/routes survived
@@ -365,14 +382,26 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
 }
 
 #[cfg(unix)]
-async fn wait_signal(engine: &std::sync::Arc<engine::Engine>, global: &Global) -> RunSignal {
+async fn wait_signal(
+    engine: &std::sync::Arc<engine::Engine>,
+    global: &Global,
+    reload_stash: &std::sync::Arc<std::sync::Mutex<Option<option::Options>>>,
+) -> RunSignal {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate()).expect("sigterm");
     let mut hup = signal(SignalKind::hangup()).expect("sighup");
+    let reload_notify = engine.config_reload_notify();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => { engine.close_all_connections(); return RunSignal::Close; }
             _ = term.recv() => { engine.close_all_connections(); return RunSignal::Close; }
+            _ = reload_notify.notified() => {
+                // PUT /configs: the checker already prechecked
+                // and stashed the replacement options.
+                if let Some(options) = reload_stash.lock().unwrap().take() {
+                    return RunSignal::Reload(Box::new(options));
+                }
+            }
             _ = hup.recv() => {
                 // cmd_run.go reload: check() first, while the
                 // old instance keeps serving; a failed check
@@ -390,10 +419,28 @@ async fn wait_signal(engine: &std::sync::Arc<engine::Engine>, global: &Global) -
 }
 
 #[cfg(not(unix))]
-async fn wait_signal(engine: &std::sync::Arc<engine::Engine>, _global: &Global) -> RunSignal {
-    let _ = tokio::signal::ctrl_c().await;
-    engine.close_all_connections();
-    RunSignal::Close
+async fn wait_signal(
+    engine: &std::sync::Arc<engine::Engine>,
+    _global: &Global,
+    reload_stash: &std::sync::Arc<std::sync::Mutex<Option<option::Options>>>,
+) -> RunSignal {
+    let reload_notify = engine.config_reload_notify();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            engine.close_all_connections();
+            RunSignal::Close
+        }
+        _ = reload_notify.notified() => {
+            match reload_stash.lock().unwrap().take() {
+                Some(options) => RunSignal::Reload(Box::new(options)),
+                None => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    engine.close_all_connections();
+                    RunSignal::Close
+                }
+            }
+        }
+    }
 }
 
 fn cmd_run(global: &Global) -> ExitCode {

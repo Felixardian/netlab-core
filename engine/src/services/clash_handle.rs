@@ -204,6 +204,72 @@ impl Engine {
                         .await;
                 }
             },
+            ("PUT", "/configs") => {
+                // configs.go configRouter + reload.go: PUT is
+                // mounted only with a ConfigChecker (CLI run);
+                // without one chi answers 405. Body is capped
+                // at 64KiB (413), a path/payload is rejected
+                // (only reloading the startup files), a failed
+                // check is 400 with the check error, success
+                // is 204 flushed before the reload triggers.
+                if !self.has_config_reload_checker() {
+                    self.respond(&mut stream, api, 405, "text/plain", b"", "")
+                        .await;
+                } else if request.body.len() > 64 * 1024 {
+                    self.respond_error(&mut stream, api, 413, "request body too large")
+                        .await;
+                } else {
+                    let parsed = if request.body.iter().all(|b| b.is_ascii_whitespace()) {
+                        Ok(Value::Object(Map::new()))
+                    } else {
+                        serde_json::from_slice::<Value>(&request.body)
+                    };
+                    match parsed {
+                        Err(_) => {
+                            self.respond_error(&mut stream, api, 400, "Body invalid")
+                                .await;
+                        }
+                        Ok(body)
+                            if body
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .is_some_and(|v| !v.is_empty())
+                                || body
+                                    .get("payload")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|v| !v.is_empty()) =>
+                        {
+                            self.respond_error(
+                                &mut stream,
+                                api,
+                                400,
+                                "only reloading the configuration files sing-box was started with is supported",
+                            )
+                            .await;
+                        }
+                        Ok(_) => match self.check_config_reload() {
+                            None => {
+                                self.respond(&mut stream, api, 405, "text/plain", b"", "")
+                                    .await;
+                            }
+                            Some(Err(error)) => {
+                                self.respond_error(&mut stream, api, 400, &error).await;
+                            }
+                            Some(Ok(())) => {
+                                self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                                    .await;
+                                let _ = stream.flush().await;
+                                self.log_tagged(
+                                    LogLevel::Warn,
+                                    "clash-api",
+                                    "sing-box reloading...",
+                                );
+                                self.request_config_reload();
+                            }
+                        },
+                    }
+                }
+            }
             ("GET", "/proxies") => {
                 let value = self.proxies_json();
                 self.respond_json(&mut stream, api, 200, value).await;
@@ -398,14 +464,24 @@ impl Engine {
                 self.respond_json(&mut stream, api, 200, value).await;
             }
             ("GET", "/group") => {
-                let groups: Vec<Value> = self
+                // api_meta_group.go getGroups: only outbound
+                // groups, under the "proxies" key.
+                let mut tags: Vec<String> = self
                     .options
                     .outbounds
                     .iter()
-                    .filter(|o| !self.group_members(&o.tag).is_empty())
-                    .filter_map(|o| self.proxy_info_json(&o.tag))
+                    .map(|o| o.tag.clone())
                     .collect();
-                self.respond_json(&mut stream, api, 200, json!({"groups": groups}))
+                let mut dynamic: Vec<String> =
+                    self.dynamic.lock().unwrap().keys().cloned().collect();
+                dynamic.sort();
+                tags.extend(dynamic);
+                let groups: Vec<Value> = tags
+                    .iter()
+                    .filter(|tag| self.is_group(tag))
+                    .filter_map(|tag| self.proxy_info_json(tag))
+                    .collect();
+                self.respond_json(&mut stream, api, 200, json!({"proxies": groups}))
                     .await;
             }
             ("DELETE", "/connections") => {
@@ -441,29 +517,27 @@ impl Engine {
                     self.handle_provider(&mut stream, api, &request, rest).await;
                 } else if let Some(rest) = path.strip_prefix("/group/") {
                     // /group/{name} and /group/{name}/delay
-                    // (panels). The name is everything before a
-                    // trailing /delay, not the first path segment:
-                    // group/node tags may contain '/' (arriving
-                    // percent-encoded, decoded with the path), and
-                    // splitting on it 404'd those groups.
-                    // Whole-rest known tag first (a group may
-                    // literally be named "x/delay"), then the
-                    // /delay suffix form.
-                    if self.outbound_type_name(rest).is_some() {
+                    // (api_meta_group.go): a non-group outbound
+                    // is 404, not its proxy info. Tags may
+                    // contain '/' (percent-encoded, decoded
+                    // with the path): whole-rest known group
+                    // first (a group may literally be named
+                    // "x/delay"), then the /delay suffix form.
+                    if request.method != "GET" {
+                        self.respond(&mut stream, api, 405, "text/plain", b"", "")
+                            .await;
+                    } else if self.is_group(rest) {
                         let info = self.proxy_info_json(rest).unwrap_or(Value::Null);
                         self.respond_json(&mut stream, api, 200, info).await;
                     } else if let Some(name) = rest
                         .strip_suffix("/delay")
-                        .filter(|name| self.outbound_type_name(name).is_some())
+                        .filter(|name| self.is_group(name))
                     {
                         self.handle_group_delay(&mut stream, api, &request, name)
                             .await;
-                    } else if self.outbound_type_name(rest).is_none() {
+                    } else {
                         self.respond_error(&mut stream, api, 404, "Resource not found")
                             .await;
-                    } else {
-                        let info = self.proxy_info_json(rest).unwrap_or(Value::Null);
-                        self.respond_json(&mut stream, api, 200, info).await;
                     }
                 } else if let Some(rest) = path.strip_prefix("/proxies/") {
                     self.handle_proxy(&mut stream, api, &request, rest).await;

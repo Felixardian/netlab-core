@@ -23,6 +23,11 @@ pub type ClashModeHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// Host callback fired after a selector selection changes
 /// (libbox `WriteGroups` push, narrowed to the changed group).
 pub type SelectHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// adapter.ConfigChecker: re-read + precheck the config files
+/// the process was started with (clashapi/reload.go). Only the
+/// CLI `run` host installs one; libbox hosts leave PUT
+/// /configs unmounted (405), as upstream embed mode.
+pub type ConfigReloadChecker = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 /// Owner lookup cache key (route/process_cache.go
 /// processCacheKey): (network, source ip, source port,
 /// destination host, destination port, find level 0=owner/1=path).
@@ -127,6 +132,53 @@ impl Engine {
 
     pub fn set_select_hook(&self, hook: Option<SelectHook>) {
         *self.select_hook.lock().unwrap() = hook;
+    }
+
+    /// Install the ConfigChecker enabling clash PUT /configs
+    /// reload (CLI run host only).
+    pub fn set_config_reload_checker(&self, checker: Option<ConfigReloadChecker>) {
+        *self.config_reload_checker.lock().unwrap() = checker;
+    }
+
+    /// Woken after a successful PUT /configs check; the run
+    /// loop treats it like SIGHUP (router.Reload reloadChan).
+    pub fn config_reload_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.config_reload_notify.clone()
+    }
+
+    /// `None` = reload not mounted (no checker, PUT answers
+    /// 405); otherwise the checker's verdict.
+    pub(crate) fn has_config_reload_checker(&self) -> bool {
+        self.config_reload_checker.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn check_config_reload(&self) -> Option<Result<(), String>> {
+        let checker = self.config_reload_checker.lock().unwrap().clone()?;
+        Some(checker())
+    }
+
+    pub(crate) fn request_config_reload(&self) {
+        self.config_reload_notify.notify_one();
+    }
+
+    /// common/urltest HistoryStorage store/delete: success
+    /// records (now, delay), failure leaves a tombstone so
+    /// clash history empties and `alive` flips false.
+    pub(crate) fn record_urltest_history(&self, tag: &str, delay: Option<u16>) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.urltest_history
+            .lock()
+            .unwrap()
+            .insert(tag.to_string(), delay.map(|d| (now_ms, d)));
+    }
+
+    /// `None` outer = never probed; `Some(None)` = last probe
+    /// failed; `Some(Some((unix_ms, delay)))` = last success.
+    pub(crate) fn urltest_history_entry(&self, tag: &str) -> Option<Option<(i64, u16)>> {
+        self.urltest_history.lock().unwrap().get(tag).copied()
     }
 
     pub fn set_owner_finder(&self, finder: Option<OwnerFinder>) {

@@ -41,10 +41,21 @@
 //!   stubs (400 not implemented / 204 / 404). PUT /gc and
 //!   /debug/pprof are unreachable upstream too
 //!   (setupMetaAPI mounts them on a discarded router), so
-//!   they 404 here as well. PUT /configs reload is not
-//!   mounted (no ConfigChecker in this kernel), matching
-//!   upstream without one: chi answers 405 for a known path
-//!   with an unregistered method, and so does this handler.
+//!   they 404 here as well. PUT /configs reload
+//!   (clashapi/reload.go) mounts only when the host installs
+//!   a ConfigChecker (CLI `run`, cmd_run.go create): body
+//!   capped at 64KiB, path/payload rejected, check failure
+//!   400, success 204 then the run loop reloads like SIGHUP.
+//!   Without a checker (libbox embed) it answers 405, as
+//!   upstream. Clash shapes follow reF1nd-testing
+//!   experimental/clashapi: /group under "proxies" with
+//!   non-group 404, provider vehicleType Remote/Local/Inline
+//!   (constant/provider.go), single-node provider
+//!   healthcheck, inline/local provider and rule-provider
+//!   updates 204 with remote rule failure 500, delay http://
+//!   url discarded and fixed failure text, /dns/query
+//!   dns.go shape. Panel-compat extras reF1nd does not emit
+//!   (alive/extra/testUrl) are kept with truthful values.
 //! - External UI (experimental/clashapi/server.go +
 //!   server_resources.go): checkAndDownload runs
 //!   synchronously before the listener binds (download
