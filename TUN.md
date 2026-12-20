@@ -60,8 +60,8 @@ oom-killer memory-pressure callback) and
   Accepted verdicts hand the resolved leaf/target/groups to
   L4 (no second rule walk or group pick). TCP sniff stops
   pre-match; UDP sniff uses the first payload; resolve and
-  FakeIP/override destinations resolve for DNAT.
-  Loadbalance peek/commit
+  FakeIP/override destinations resolve for DNAT. Deep
+  processing (MitM) forces accept. Loadbalance peek/commit
   is approximated by one pick + handoff.
 - Stack: own TCP engine (`transport/src/tcp_engine.rs`,
   batch 2) behind the dispatcher — SYN flow table,

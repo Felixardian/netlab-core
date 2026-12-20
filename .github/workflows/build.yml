@@ -1,8 +1,8 @@
-name: build-binary
+name: Build
 on:
   workflow_dispatch:
 concurrency:
-  group: build-binary-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 # Cross builds go through cargo-zigbuild (pinned zig +
 # cargo-zigbuild): it wires CC/CXX/linker/rustflags for musl
@@ -39,7 +39,7 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: /tmp/sccache
-          key: sccache-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          key: sccache-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             sccache-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-
             sccache-${{ matrix.target }}-
@@ -78,7 +78,7 @@ jobs:
           cp target/${{ matrix.target }}/release/sing-box ${{ matrix.artifact }}
           zig objcopy --strip-all ${{ matrix.artifact }} || true
           file ${{ matrix.artifact }}; sha256sum ${{ matrix.artifact }}; ls -la ${{ matrix.artifact }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}

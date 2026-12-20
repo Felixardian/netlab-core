@@ -197,9 +197,6 @@ TLS/REALITY handshakes, unlike official.
 | Official-unsupported | X10 script gRPC streaming |
 
 
-> **Update 2026-12-20:** X10 is moot — scripts (with
-> mitm/http_rewrite/modules) were removed from this kernel;
-> see diff-experimental.md E15 update.
 
 ### X14 update (s5-n4 merged)
 

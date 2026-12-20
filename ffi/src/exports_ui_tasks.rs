@@ -310,8 +310,9 @@ pub unsafe extern "C" fn sbffi_ui_describe_profile_module_panels(
     unsafe { sbffi_module_panels(config, out, err_out) }
 }
 
-/// libbox `StopUICapture`: traffic recording was retired;
-/// no-op in Go and here.
+/// libbox `StopUICapture`: traffic recording was retired; this
+/// is a no-op in Go and here (MitM/rewrites/scripts keep running
+/// until the service stops).
 #[no_mangle]
 pub extern "C" fn sbffi_ui_stop_capture() -> i32 {
     SBFFI_OK

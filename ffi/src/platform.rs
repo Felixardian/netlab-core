@@ -13,6 +13,9 @@ pub(crate) struct ServiceInner {
     pub(crate) listen_addrs: HashMap<String, std::net::SocketAddr>,
     pub(crate) started_at: Option<i64>,
     pub(crate) host_environment: HostEnvironment,
+    pub(crate) mitm_cert_pem: Option<String>,
+    pub(crate) mitm_key_pem: Option<String>,
+    pub(crate) processing_directory: Option<String>,
     pub(crate) working_directory: Option<String>,
     /// The exact protector Arc this service installed in the
     /// process-wide slot; stop clears only its own (a reload's

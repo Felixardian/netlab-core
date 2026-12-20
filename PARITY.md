@@ -36,8 +36,8 @@ units (client configs use e.g. update_interval "10d"). DNS
 failure negative-cache/detour breaker and warn rate limiting
 were removed 2026-12-19 for official parity (stage-1 D11/L3).
 Platform/decision items: cloudflared/tailcat/dns dhcp/mdns
-explicit errors; ebpf inbound removed 2026-12-20 (explicit
-parse error, deliberate deviation); tailscale
+explicit errors; ebpf inbound removed (deliberate deviation);
+ tailscale
 not for now (user decision 2026-12-17, tailscale-rs Android
 unsupported/unaudited). Done since first inventory:
 redirect/tproxy, hysteria-v1 + snell servers, inbound

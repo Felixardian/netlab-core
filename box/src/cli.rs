@@ -2697,7 +2697,11 @@ fn http_body_so_far(raw: &[u8]) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let mut rest = body;
         loop {
-            let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+            // Incomplete next chunk: return what is decoded so
+            // far (streaming callers stop after `want` frames).
+            let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
+                return Some(out);
+            };
             let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..line_end]).trim(), 16)
                 .ok()?;
             rest = &rest[line_end + 2..];

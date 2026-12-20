@@ -229,18 +229,58 @@ fn lan_new_listener_conflicts_and_validation() {
 #[test]
 fn capture_migration_drops_and_relocates() {
     // No markers: byte-identical.
-    let plain = r#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090"}}}"#;
+    let plain = r#"{"experimental":{"mitm":{"enabled":true,"hosts":["a.com"]}}}"#;
     assert_eq!(remove_retired_capture_options(plain).unwrap(), plain);
-    // Retired/removed deep-processing fields dropped, unrelated
-    // fields kept (mitm/http_rewrite/scripts/modules removed
-    // from the kernel 2026-12-20).
-    let retired = r#"{"log":{"level":"warn"},"experimental":{"http_debug":{"enabled":true},"mitm":{"enabled":true,"hosts":["a.com"]},"http_rewrite":{"enabled":true},"scripts":{"enabled":true},"modules":[{"id":"m1","enabled":true}],"clash_api":{"external_controller":"127.0.0.1:9090"}}}"#;
+    // http_debug dropped, unrelated fields kept.
+    let retired = r#"{"log":{"level":"warn"},"experimental":{"http_debug":{"enabled":true},"clash_api":{"external_controller":"127.0.0.1:9090"}}}"#;
     let migrated = remove_retired_capture_options(retired).unwrap();
-    for name in ["http_debug", "mitm", "http_rewrite", "scripts", "modules"] {
-        assert!(!migrated.contains(name), "{name} in {migrated}");
-    }
+    assert!(!migrated.contains("http_debug"), "{migrated}");
     assert!(migrated.contains("clash_api"), "{migrated}");
-    assert!(migrated.contains("warn"), "{migrated}");
+    // Nested mitm/scripts relocate without widening scope:
+    // disabled parent + excluded_hosts disables mitm, default
+    // ports filled, only referenced resources copied.
+    let nested = r#"{"experimental":{"http_rewrite":{"enabled":false,"ports":[443],"packages":["com.example"],"max_body_bytes":1024,"mitm":{"hosts":["*.example.com"],"excluded_hosts":["api.example.com"]},"scripts":[{"name":"s","resource":"used"}],"resources":{"used":{"data_type":"base64","data":"eA=="},"unused":{"data_type":"base64","data":"eQ=="}},"url_rewrite":[]}}}"#;
+    let migrated = json(&remove_retired_capture_options(nested).unwrap());
+    let experimental = field(&migrated, "experimental").clone();
+    let mitm = field(&experimental, "mitm").clone();
+    assert_eq!(field(&mitm, "enabled"), &Value::Bool(false));
+    assert!(field(&mitm, "excluded_hosts") == &Value::Null);
+    let Value::List(ports) = field(&mitm, "ports") else {
+        panic!("ports");
+    };
+    assert_eq!(ports.len(), 1); // scope ports copied, not defaults
+    let scripts = field(&experimental, "scripts").clone();
+    assert_eq!(field(&scripts, "enabled"), &Value::Bool(false));
+    assert_eq!(
+        field(&scripts, "max_body_bytes"),
+        &Value::Num("1024".into())
+    );
+    let resources = field(&scripts, "resources").clone();
+    assert!(field(&resources, "used") != &Value::Null);
+    assert!(field(&resources, "unused") == &Value::Null);
+    let rewrite = field(&experimental, "http_rewrite").clone();
+    assert!(field(&rewrite, "mitm") == &Value::Null);
+    assert!(field(&rewrite, "scripts") == &Value::Null);
+    assert!(field(&rewrite, "resources") != &Value::Null);
+    // Enabled parent, no exclusions: mitm stays enabled (no
+    // enabled key forced), default ports when none in scope.
+    let enabled = r#"{"experimental":{"http_rewrite":{"enabled":true,"mitm":{"enabled":true,"hosts":["a.com"]}}}}"#;
+    let migrated = json(&remove_retired_capture_options(enabled).unwrap());
+    let mitm = field(field(&migrated, "experimental"), "mitm").clone();
+    assert_eq!(field(&mitm, "enabled"), &Value::Bool(true));
+    let Value::List(ports) = field(&mitm, "ports") else {
+        panic!("ports");
+    };
+    assert_eq!(ports.len(), 4);
+    // Conflicts are explicit errors.
+    let conflict = r#"{"experimental":{"mitm":{},"http_rewrite":{"mitm":{"hosts":[]}}}}"#;
+    assert!(remove_retired_capture_options(conflict)
+        .unwrap_err()
+        .contains("both experimental.mitm and http_rewrite.mitm exist"));
+    let conflict = r#"{"experimental":{"scripts":{},"http_rewrite":{"scripts":[]}}}"#;
+    assert!(remove_retired_capture_options(conflict)
+        .unwrap_err()
+        .contains("both experimental.scripts and http_rewrite.scripts exist"));
 }
 
 // ---- profile_import.go ----
@@ -374,7 +414,7 @@ fn warp_peer_pem() -> (String, Vec<u8>) {
     let der = key.public_key_der();
     let pem = format!(
         "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
-        common::base64_encode(&der)
+        crate::processing::base64_encode(&der)
     );
     (pem, der)
 }
@@ -459,7 +499,7 @@ fn warp_two_phase_masque_registration() {
         ]
     );
     use sha2::Digest;
-    let peer_hash = common::base64_encode(&sha2::Sha256::digest(&peer_der));
+    let peer_hash = crate::processing::base64_encode(&sha2::Sha256::digest(&peer_der));
     let tls = field(&node, "tls").clone();
     assert_eq!(
         field(&tls, "certificate_public_key_sha256"),
@@ -508,7 +548,8 @@ fn warp_http2_disables_fallback() {
 #[test]
 fn warp_wireguard_registration_and_merge() {
     let peer_secret = x25519_dalek::StaticSecret::from([7u8; 32]);
-    let peer_key = common::base64_encode(x25519_dalek::PublicKey::from(&peer_secret).as_bytes());
+    let peer_key =
+        crate::processing::base64_encode(x25519_dalek::PublicKey::from(&peer_secret).as_bytes());
     let response = format!(
         r#"{{"id":"mock-device","token":"mock-secret-api-token","account":{{"license":"mock-secret-license"}},"config":{{"client_id":"AID/","interface":{{"addresses":{{"v4":"172.16.0.2","v6":"2001:db8::2"}}}},"peers":[{{"public_key":"{peer_key}","endpoint":{{"host":"162.159.192.12:500","v4":"162.159.192.1:2408","v6":"[2606:4700:d0::1]:2408"}}}}]}}}}"#
     );
@@ -558,7 +599,7 @@ fn warp_wireguard_registration_and_merge() {
     assert_ne!(private[31] & 64, 0);
     let mut private_array = [0u8; 32];
     private_array.copy_from_slice(&private);
-    let derived = common::base64_encode(
+    let derived = crate::processing::base64_encode(
         x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(private_array)).as_bytes(),
     );
     assert_eq!(derived, *registered_key.lock().unwrap());

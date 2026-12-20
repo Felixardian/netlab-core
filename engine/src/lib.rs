@@ -35,6 +35,7 @@ pub mod inbounds;
 pub mod linux_tun;
 pub mod netns;
 pub mod ping;
+pub mod processing;
 pub mod provider;
 pub mod route;
 pub mod ruleset;
@@ -71,6 +72,7 @@ mod engine_http_dial;
 mod engine_misc;
 mod engine_packet;
 mod engine_packet_leaf_inner;
+mod engine_processing;
 mod engine_start;
 mod engine_state;
 mod engine_traits;
@@ -93,6 +95,8 @@ pub use engine_misc::*;
 pub use engine_packet::*;
 #[allow(unused_imports)]
 pub use engine_packet_leaf_inner::*;
+#[allow(unused_imports)]
+pub use engine_processing::*;
 #[allow(unused_imports)]
 pub use engine_start::*;
 #[allow(unused_imports)]
