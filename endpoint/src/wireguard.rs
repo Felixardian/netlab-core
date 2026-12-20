@@ -695,10 +695,17 @@ async fn run_transport(
     };
     let mut recv_buf = vec![0u8; 65536];
     let mut timer = tokio::time::interval(Duration::from_millis(200));
+    // The command senders (domain re-resolution / detour
+    // pumps) may all be gone for a plain socket endpoint;
+    // that must not stop the transport loop.
+    let mut cmd_open = true;
     loop {
         tokio::select! {
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else { break };
+            cmd = cmd_rx.recv(), if cmd_open => {
+                let Some(cmd) = cmd else {
+                    cmd_open = false;
+                    continue;
+                };
                 match cmd {
                     Cmd::UpdatePeerEndpoint { peer, endpoint } => {
                         if let Some(peer) = stack.peers.get_mut(peer) {
