@@ -156,6 +156,11 @@ async fn remote_server(state: Arc<Mutex<RemoteState>>) -> SocketAddr {
                     }
                 }
                 let head = String::from_utf8_lossy(&buf).into_owned();
+                if state.lock().unwrap().status == 0 {
+                    // Hung subscription endpoint: accept, never reply.
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    return;
+                }
                 let (status, etag, body) = {
                     let mut state = state.lock().unwrap();
                     for line in head.lines() {
@@ -926,6 +931,54 @@ async fn remote_provider_url_change_refetches_instead_of_old_cache() {
     engine.start_services().await.unwrap();
     engine.start_providers().await.unwrap();
     assert_eq!(engine.provider_nodes("p"), ["p/new-node"]);
+    // Deleted + re-added same tag, new URL: manual update must
+    // work (no stale updating mark / etag from the old link).
+    engine.refresh_provider("p").await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/new-node"]);
     let _ = std::fs::remove_file(&cache_path);
     let _ = std::fs::remove_file(&db_path);
+}
+
+/// A hung subscription endpoint must not hold the updating mark
+/// forever: the fetch times out, the mark clears, and the next
+/// manual update succeeds (prism.10 "provider is updating").
+#[tokio::test]
+async fn remote_provider_hung_fetch_times_out_and_releases_updating() {
+    let upstream = upstream_socks().await;
+    let subscription = format!(
+        r#"{{"outbounds":[{{"type":"socks","tag":"node","server":"127.0.0.1","server_port":{}}}]}}"#,
+        upstream.port()
+    );
+    let state = Arc::new(Mutex::new(RemoteState {
+        body: subscription,
+        etag: "v1".into(),
+        status: 200,
+        ..Default::default()
+    }));
+    let server = remote_server(state.clone()).await;
+    let json = format!(
+        r#"{{
+          "outbounds": [{{"type":"direct","tag":"direct"}}],
+          "providers": [{{"type":"remote","tag":"p",
+                          "url":"http://{server}/sub",
+                          "update_interval":"-1s",
+                          "health_check":{{"enabled":false}},
+                          "download_detour":"direct"}}],
+          "route": {{"final":"direct"}}
+        }}"#
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_providers().await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+
+    std::env::set_var("SING_BOX_PROVIDER_UPDATE_TIMEOUT_MS", "300");
+    state.lock().unwrap().status = 0; // hang
+    let err = engine.refresh_provider("p").await.unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+    // Mark released: next update goes through, not "is updating".
+    state.lock().unwrap().status = 200;
+    state.lock().unwrap().etag = "v2".into();
+    engine.refresh_provider("p").await.unwrap();
+    std::env::remove_var("SING_BOX_PROVIDER_UPDATE_TIMEOUT_MS");
 }

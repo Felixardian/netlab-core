@@ -31,13 +31,23 @@ impl Engine {
                 .iter()
                 .filter_map(|tag| self.proxy_info_json(tag))
                 .collect();
+            // providerInfo.testUrl: the health-check URL panels
+            // probe with; empty made panel delay tests no-ops.
+            let test_url = match &provider.kind {
+                option::ProviderKind::Remote { health_check, .. }
+                | option::ProviderKind::Local { health_check, .. }
+                | option::ProviderKind::Inline { health_check, .. } => health_check
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into()),
+            };
             let mut info = json!({
                 "name": provider.tag,
                 "type": "Proxy",
                 "vehicleType": vehicle,
                 "updatedAt": jiff::Timestamp::from_second(updated_at).map(|t| t.to_string()).unwrap_or_default(),
                 "proxies": proxies,
-                "testUrl": "",
+                "testUrl": test_url,
                 "expectedStatus": "",
             });
             if let Some(sub) = self.provider_subscription_info(&provider.tag) {
@@ -98,7 +108,14 @@ impl Engine {
                 Err(e) => self.respond_error(stream, api, 503, &e.to_string()).await,
             },
             ("GET", Some("healthcheck")) => {
-                self.respond(stream, api, 204, "text/plain", b"", "").await;
+                // provider.go healthcheck: actually probe every
+                // node (delays land in history, which panels
+                // count as alive x/y). Returning 204 without
+                // probing left providers at 0/N forever.
+                match self.provider_health_check(name).await {
+                    Ok(_) => self.respond(stream, api, 204, "text/plain", b"", "").await,
+                    Err(e) => self.respond_error(stream, api, 503, &e.to_string()).await,
+                }
             }
             (_, None) | (_, Some("healthcheck")) => {
                 self.respond(stream, api, 405, "text/plain", b"", "").await;

@@ -774,14 +774,46 @@ impl Engine {
         else {
             return Err(msg(format!("{tag} is not a remote provider")));
         };
+        // RAII: the updating mark must clear on every exit —
+        // error, timeout, cancellation, panic. A leaked mark
+        // made every later manual update fail with "provider
+        // is updating" for the life of the process (prism.10
+        // WebUI). The fetch itself is time-bounded: a stalled
+        // subscription endpoint (no response headers/body)
+        // otherwise held the mark forever, since the HTTP
+        // exchange has no overall deadline. Deviation: the
+        // official http.Client has no Timeout either, but Go's
+        // transport bounds header wait; 10s bounds the whole
+        // fetch here.
+        struct UpdatingGuard<'a> {
+            engine: &'a Engine,
+            tag: &'a str,
+        }
+        impl Drop for UpdatingGuard<'_> {
+            fn drop(&mut self) {
+                self.engine
+                    .providers_updating
+                    .lock()
+                    .unwrap()
+                    .remove(self.tag);
+            }
+        }
         {
             let mut updating = self.providers_updating.lock().unwrap();
             if !updating.insert(tag.to_string()) {
                 return Err(msg("provider is updating"));
             }
         }
-        let result = self
-            .fetch_remote_inner(
+        let _guard = UpdatingGuard { engine: self, tag };
+        // Test hook only: shorten the bound in regression tests.
+        let bound = std::env::var("SING_BOX_PROVIDER_UPDATE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_secs(10));
+        let result = tokio::time::timeout(
+            bound,
+            self.fetch_remote_inner(
                 tag,
                 &url,
                 path.as_deref(),
@@ -791,9 +823,10 @@ impl Engine {
                 &overrides,
                 download_detour.as_deref(),
                 &http_client,
-            )
-            .await;
-        self.providers_updating.lock().unwrap().remove(tag);
+            ),
+        )
+        .await
+        .map_err(|_| msg(format!("provider {tag} update timed out after {bound:?}")))?;
         result
     }
 
