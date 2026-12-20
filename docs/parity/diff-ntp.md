@@ -84,3 +84,8 @@
 - 仅推断（含子项推断）编号：L7（BasePath 解析在 sing filemanager 外部包）、D10（duration 非法/负数解析在 sing badoption 外部包）、D21（Prefixable 裸 IP 归一在 sing badoption 外部包）、D25（大小写方向与原始清单措辞对应关系）。其余 37 项已源码验证；上述 4 项主体行为亦已源码验证，仅标注子项为推断。
 - 未定位项：无。官方 ntp 核心不在 sb-sbr checkout 内，位置以 go.mod replace 的 reF1nd/sing 同版本 module cache 核实并标注 `sing/common/ntp/...`。
 
+
+### N4 update (s5-n4 merged)
+
+Offset consumers wired (see X14 in diff-external-corners.md);
+process-global seam deviation stated there.

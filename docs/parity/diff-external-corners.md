@@ -200,3 +200,11 @@ TLS/REALITY handshakes, unlike official.
 > **Update 2026-12-20:** X10 is moot — scripts (with
 > mitm/http_rewrite/modules) were removed from this kernel;
 > see diff-experimental.md E15 update.
+
+### X14 update (s5-n4 merged)
+
+NTP offset now feeds TLS/REALITY/VMess/ss2022/urltest
+consumers via a process-global seam (`common::time`):
+deviation — upstream scopes TimeService per box, here the
+last sync wins process-wide. Also ech-keypair/synctime CLI
+and ws pong handling from the same line.
