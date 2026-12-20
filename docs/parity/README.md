@@ -66,3 +66,13 @@ These are additional to the 164 and are not folded into that count.
 `scripts/difftest/` feeds identical configs to the official binary
 and the Rust binary and compares `check` exit codes and error text;
 results are recorded in `difftest-results.md` in this directory.
+
+## Sleep audit (stage-four tail, 2026-12-20)
+
+Remaining `sleep` sites are timers/backoff/watchdogs/
+intervals (provider and rule-set refresh, NTP, cache flush,
+anytls/vision idle watchdogs, clash streaming ticks, ACME
+polling, DHCP retry). No busy-poll loop was found that could
+be removed without changing behaviour; none were deleted
+blindly. The smoltcp TUN fallback stays until the real-device
+TUN matrix in `docs/vm-verification.md` passes.
