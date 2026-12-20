@@ -546,11 +546,12 @@ fn tools_fetch_connect_synctime_and_api_client() {
     let mut api_config = api_config;
     api_config["services"][0]["listen_port"] = serde_json::json!(api_port);
     std::fs::write(dir.join("api.json"), api_config.to_string()).unwrap();
+    let child_log = std::fs::File::create(dir.join("api-child.log")).unwrap();
     let mut child = Command::new(bin())
         .args(["run", "-c", "api.json"])
         .current_dir(&dir)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(child_log)
         .spawn()
         .unwrap();
     let api_url = format!("http://127.0.0.1:{api_port}");
@@ -570,7 +571,12 @@ fn tools_fetch_connect_synctime_and_api_client() {
         }
         std::thread::sleep(Duration::from_millis(200));
     };
-    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        code,
+        0,
+        "{err}; child log: {}",
+        std::fs::read_to_string(dir.join("api-child.log")).unwrap_or_default()
+    );
     assert!(!out.trim().is_empty());
     let (code, out, err) = run_cli(&["api", "group", "list", "--url", &api_url], &dir);
     assert_eq!(code, 0, "{err}");
