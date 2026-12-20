@@ -468,6 +468,24 @@ throughput). Own engine:
   starves the remaining flows is not yet distinguished —
   recorded as an open finding, not hidden by the aggregate
   throughput. 4/8-flow fairness is unaffected.
+  Audit 2026-12-21 (device bulk-download stall): not the
+  same direct bug — tcp_flows only increments after
+  accept_syn, so 10-11/16 means judged outputs starve
+  behind biased ingress batches at saturation, amplified
+  by the bench client's single SYN / no dup-ACK. The
+  established-flow download stall was a sibling chain:
+  egress channel try_send silently dropped burst tails,
+  dup-ACK counting required an unchanged advertised
+  window (never true while an app drains), recovery
+  filled one hole per ACK epoch — RTO-only collapse.
+  Fixed: engine output backpressured behind egress
+  capacity, SACK-driven multi-hole + NewReno partial-ACK
+  retransmit, dup-ACK counts new SACK / non-growing
+  window, EMSGSIZE drops one packet not the fd pump,
+  egress_dropped counter. Regression tests:
+  bulk_download_loss_recovery_with_varying_window,
+  sustained_download_completes_without_stall. Device
+  re-verification pending (prism.9 held by user).
 smoltcp fallback (`SING_BOX_TUN_TCP_ENGINE=smoltcp`), 4 flows
 2s x2: 0.95 / 0.90 MiB/s, fairness 0.000 / 0.711 (3 / 4 flows
 established), RTT p50 1.396 / 1.363ms p95 1.642 / 1.668ms

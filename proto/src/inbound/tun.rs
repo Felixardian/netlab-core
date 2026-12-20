@@ -248,14 +248,33 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> PacketChannel {
         // packet. GSO/GRO applies to the Linux-owned TUN in
         // engine::linux_tun, as upstream enables it only
         // without a platform interface.
+        // A single oversized packet (EMSGSIZE) drops alone;
+        // it must not kill the writer thread and with it the
+        // whole egress path silently. Other errors (fd gone)
+        // still end the pump.
+        let write_packet = |write_half: &mut std::fs::File, packet: &[u8]| -> bool {
+            match write_half.write_all(packet) {
+                Ok(()) => true,
+                Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => true,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    true
+                }
+                Err(_) => false,
+            }
+        };
         'outer: while let Some(packet) = rx.blocking_recv() {
-            if write_half.write_all(&packet).is_err() {
+            if !write_packet(&mut write_half, &packet) {
                 break;
             }
             for _ in 1..PACKET_BATCH_SIZE {
                 match rx.try_recv() {
                     Ok(packet) => {
-                        if write_half.write_all(&packet).is_err() {
+                        if !write_packet(&mut write_half, &packet) {
                             break 'outer;
                         }
                     }
@@ -271,6 +290,10 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> PacketChannel {
 pub struct TunStats {
     pub packets_in: u64,
     pub packets_out: u64,
+    /// Egress packets dropped on a full/closed host channel
+    /// (engine output is backpressured instead; this counts
+    /// one-shot replies and closed-channel races).
+    pub egress_dropped: u64,
     pub tcp_flows: u64,
     pub tcp_rejected: u64,
     /// SYNs dropped at flow-table capacity (all established).
@@ -314,6 +337,7 @@ pub struct TunStats {
 struct StatsInner {
     packets_in: AtomicU64,
     packets_out: AtomicU64,
+    egress_dropped: AtomicU64,
     tcp_flows: AtomicU64,
     tcp_rejected: AtomicU64,
     tcp_dropped_capacity: AtomicU64,
@@ -348,6 +372,7 @@ impl StatsInner {
         TunStats {
             packets_in: self.packets_in.load(Ordering::Relaxed),
             packets_out: self.packets_out.load(Ordering::Relaxed),
+            egress_dropped: self.egress_dropped.load(Ordering::Relaxed),
             tcp_flows: self.tcp_flows.load(Ordering::Relaxed),
             tcp_rejected: self.tcp_rejected.load(Ordering::Relaxed) + dispatcher.rejected_tcp,
             tcp_dropped_capacity: self.tcp_dropped_capacity.load(Ordering::Relaxed),
@@ -978,8 +1003,11 @@ fn send_egress(host_txs: &[mpsc::Sender<Vec<u8>>], packet: Vec<u8>, stats: &Arc<
         return;
     }
     let queue = queue_for_packet(&packet, host_txs.len());
-    stats.packets_out.fetch_add(1, Ordering::Relaxed);
-    let _ = host_txs[queue].try_send(packet);
+    if host_txs[queue].try_send(packet).is_ok() {
+        stats.packets_out.fetch_add(1, Ordering::Relaxed);
+    } else {
+        stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn drain_engine(
@@ -988,12 +1016,18 @@ fn drain_engine(
     stats: &Arc<StatsInner>,
 ) {
     if let Some(engine) = tcp_engine.as_mut() {
-        // Engine output is already a batch; hand it to the
-        // queue channel in one drain (the fd pump coalesces
-        // GRO aggregates from consecutive packets).
-        for packet in engine.take_output() {
-            stats.packets_out.fetch_add(1, Ordering::Relaxed);
-            let _ = host_tx.try_send(packet);
+        // Drain only what the egress channel can take; the
+        // rest stays queued in the engine for the next loop
+        // pass (pending-work keeps the loop hot). try_send
+        // into a full channel silently dropped burst tails
+        // while the engine counted them in flight — the
+        // device bulk-download stall.
+        for packet in engine.take_output_up_to(host_tx.capacity()) {
+            if host_tx.try_send(packet).is_ok() {
+                stats.packets_out.fetch_add(1, Ordering::Relaxed);
+            } else {
+                stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let _ = engine.take_events();
     }
@@ -1890,8 +1924,18 @@ async fn run_stack(
                         .unwrap_or(false))
                     || (!flow.pending_read.is_empty() && flow.to_bridge.capacity() > 0)
             });
+        // Engine output backpressured behind a full egress
+        // channel: keep draining as the fd pump frees
+        // capacity instead of sleeping on the deadline, but
+        // pace the retry so a slow fd does not busy-spin.
+        let egress_pending = tcp_engines
+            .iter()
+            .flatten()
+            .any(|engine_tcp| engine_tcp.output_len() > 0);
         let delay = if pending {
             std::time::Duration::ZERO
+        } else if egress_pending {
+            delay.min(std::time::Duration::from_millis(1))
         } else {
             delay
         };

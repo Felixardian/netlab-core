@@ -736,6 +736,18 @@ impl TcpEngine {
     pub fn take_output(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.out)
     }
+    /// Packets waiting for the egress channel. The stack loop
+    /// drains only what the channel can take and leaves the
+    /// rest queued here instead of silently dropping burst
+    /// tails into a full channel (device bulk-download stall:
+    /// engine counted dropped packets as in flight).
+    pub fn output_len(&self) -> usize {
+        self.out.len()
+    }
+    pub fn take_output_up_to(&mut self, max: usize) -> Vec<Vec<u8>> {
+        let take = max.min(self.out.len());
+        self.out.drain(..take).collect()
+    }
     pub fn take_events(&mut self) -> Vec<TcpEvent> {
         std::mem::take(&mut self.events)
     }
@@ -1574,6 +1586,7 @@ impl TcpEngine {
 
     fn process_ack(&mut self, id: ConnId, seg: &Segment, now_ms: u64) {
         let mut fast_retransmit = false;
+        let mut hole_retransmit = false;
         let mut ecn_reduce = false;
         {
             let conn = self.conns.get_mut(&id).unwrap();
@@ -1690,6 +1703,13 @@ impl TcpEngine {
                 if let Some(recover) = conn.recover_off {
                     if ack_off >= recover as i64 {
                         conn.recover_off = None;
+                    } else if conn.sacked_bytes() > 0 {
+                        // NewReno partial ACK: still in recovery
+                        // with SACKed data beyond a hole —
+                        // retransmit the next hole now instead
+                        // of waiting for the RTO (bulk-download
+                        // stall: one hole per RTO otherwise).
+                        hole_retransmit = true;
                     }
                 }
                 // Compact acked prefix occasionally.
@@ -1718,19 +1738,30 @@ impl TcpEngine {
                 } else {
                     conn.rto_deadline_ms = Some(now_ms + conn.rto_ms);
                 }
-            } else if ack_off == una
-                && conn.flight() > 0
-                && seg.payload.is_empty()
-                && window == prev_window
-            {
-                // Duplicate ACK.
-                conn.dup_acks += 1;
-                self.stats.dup_acks += 1;
+            } else if ack_off == una && conn.flight() > 0 && seg.payload.is_empty() {
+                // Duplicate ACK. RFC 5681 counts only unchanged
+                // windows, but a downloading peer's advertised
+                // window changes on nearly every ACK as the app
+                // drains its buffer, which made fast retransmit
+                // unreachable on device (RTO-only recovery, bulk
+                // download stalls). A growing window with no new
+                // SACK is a pure window update; anything else —
+                // unchanged/shrinking window, or new SACK blocks
+                // proving data beyond a hole — counts.
                 let sacked_beyond = conn.sacked_bytes();
-                if (conn.dup_acks >= 3 || (newly_sacked > 0 && sacked_beyond >= 3 * conn.mss))
-                    && conn.recover_off.is_none()
-                {
-                    fast_retransmit = true;
+                if window <= prev_window || newly_sacked > 0 {
+                    conn.dup_acks += 1;
+                    self.stats.dup_acks += 1;
+                }
+                if conn.dup_acks >= 3 || (newly_sacked > 0 && sacked_beyond >= 3 * conn.mss) {
+                    if conn.recover_off.is_none() {
+                        fast_retransmit = true;
+                    } else if newly_sacked > 0 {
+                        // Already in recovery: new SACK evidence
+                        // of another hole — fill it without a
+                        // second cwnd collapse.
+                        hole_retransmit = true;
+                    }
                 }
             }
             if seg.flags & FLAG_ECE != 0
@@ -1756,30 +1787,56 @@ impl TcpEngine {
             conn.cong.on_loss(mss, false);
             conn.recover_off = Some(conn.tx_sent);
             self.stats.fast_retransmits += 1;
-            self.retransmit_hole(id, now_ms);
+            self.retransmit_holes(id, now_ms);
+        } else if hole_retransmit {
+            self.stats.fast_retransmits += 1;
+            self.retransmit_holes(id, now_ms);
         }
     }
 
     /// Retransmit the oldest unsacked hole (scoreboard).
     fn retransmit_hole(&mut self, id: ConnId, now_ms: u64) -> bool {
+        self.retransmit_holes_from(id, now_ms, 1)
+    }
+
+    /// Retransmit up to `max_segments` scoreboard holes in one
+    /// pass. Burst loss (egress channel overflow on device)
+    /// punches several holes per window; filling one hole per
+    /// ACK epoch/RTO collapses bulk throughput to a stall.
+    fn retransmit_holes(&mut self, id: ConnId, now_ms: u64) -> bool {
+        self.retransmit_holes_from(id, now_ms, 8)
+    }
+
+    fn retransmit_holes_from(&mut self, id: ConnId, now_ms: u64, max_segments: usize) -> bool {
         let Some(conn) = self.conns.get(&id) else {
             return false;
         };
-        let una = conn.tx_una as i64;
-        let mut hole_start = una;
+        // Collect hole starts: gaps between tx_una..tx_sent not
+        // covered by SACK ranges. Without SACK evidence the
+        // oldest unacked segment is the single hole.
+        let mut holes: Vec<usize> = Vec::new();
+        let mut cursor = conn.tx_una as i64;
         for &(a, b) in &conn.sacked {
-            if a > hole_start {
-                break;
+            if a > cursor {
+                holes.push(cursor as usize);
             }
-            hole_start = hole_start.max(b);
+            cursor = cursor.max(b);
         }
-        if hole_start >= conn.tx_sent as i64 {
-            return false;
+        if holes.is_empty() && cursor < conn.tx_sent as i64 {
+            holes.push(cursor as usize);
         }
-        let start = hole_start as usize;
-        let len = conn.mss.min(conn.tx_sent - start);
-        self.emit_segment(id, start, len, now_ms, true);
-        true
+        let mss = conn.mss;
+        let tx_sent = conn.tx_sent;
+        let mut sent_any = false;
+        for start in holes.into_iter().take(max_segments) {
+            if start >= tx_sent {
+                continue;
+            }
+            let len = mss.min(tx_sent - start);
+            self.emit_segment(id, start, len, now_ms, true);
+            sent_any = true;
+        }
+        sent_any
     }
 
     fn receive_data(&mut self, id: ConnId, data_off: i64, payload: &[u8], now_ms: u64) {
@@ -2642,6 +2699,145 @@ mod tests {
         let rexmit = parse_segment(&out[0]).unwrap();
         assert_eq!(rexmit.seq, base);
         assert_eq!(e.stats().fast_retransmits, 1);
+    }
+
+    #[test]
+    fn bulk_download_loss_recovery_with_varying_window() {
+        // Device bulk-download stall: egress burst loss punches
+        // several holes per window while the app's advertised
+        // window changes on every dup ACK. Recovery must be
+        // SACK-driven (multi-hole + partial-ACK), not RTO-only.
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let mss = 1448usize;
+        // 12 segments in flight; segments 0, 4, 8 are lost.
+        e.write(id, &vec![9u8; mss * 12], 40);
+        let out = e.take_output();
+        assert_eq!(out.len(), 10, "initial window bounds burst");
+        // Dup ACKs with SACK for the received ranges and a
+        // window that changes every time (app draining).
+        let sack = |ranges: &[(u32, u32)]| {
+            let mut opts = vec![1, 1, 5, (2 + ranges.len() * 8) as u8];
+            for &(a, b) in ranges {
+                opts.extend_from_slice(&a.to_be_bytes());
+                opts.extend_from_slice(&b.to_be_bytes());
+            }
+            opts
+        };
+        let ranges = [
+            (base + mss as u32, base + 4 * mss as u32),
+            (base + 5 * mss as u32, base + 8 * mss as u32),
+            (base + 9 * mss as u32, base + 10 * mss as u32),
+        ];
+        for i in 0..3u16 {
+            let dup = client_packet(
+                1001,
+                base,
+                FLAG_ACK,
+                60000 - i * 1000,
+                &sack(&ranges),
+                &[],
+                0,
+            );
+            e.input(&dup, 50 + i as u64);
+        }
+        let out = e.take_output();
+        let seqs: Vec<u32> = out.iter().map(|p| parse_segment(p).unwrap().seq).collect();
+        assert!(
+            seqs.contains(&base)
+                && seqs.contains(&(base + 4 * mss as u32))
+                && seqs.contains(&(base + 8 * mss as u32)),
+            "all holes retransmitted in one recovery pass, got {seqs:?}"
+        );
+        assert_eq!(e.stats().rto_timeouts, 0, "no RTO needed");
+        // Partial ACK (first hole filled, still in recovery):
+        // next hole must be retransmitted immediately.
+        let partial = client_packet(
+            1001,
+            base + 4 * mss as u32,
+            FLAG_ACK,
+            59000,
+            &sack(&ranges[1..]),
+            &[],
+            0,
+        );
+        e.input(&partial, 60);
+        let out = e.take_output();
+        assert!(
+            out.iter()
+                .any(|p| parse_segment(p).unwrap().seq == base + 4 * mss as u32),
+            "partial ACK retransmits next hole"
+        );
+    }
+
+    #[test]
+    fn sustained_download_completes_without_stall() {
+        // Single-flow sustained download simulation: peer ACKs
+        // in order with a varying window, every 97th segment
+        // is dropped (egress burst loss). The transfer must
+        // complete via fast recovery, with no RTO timeouts and
+        // no simulated-time stall.
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let total = 4 * 1024 * 1024usize;
+        let mut written = 0usize;
+        let mut received: std::collections::BTreeMap<u32, usize> = Default::default();
+        let mut acked = 0usize; // contiguous bytes peer holds
+        let mut seg_count = 0usize;
+        let mut now = 100u64;
+        let mut last_progress = now;
+        while acked < total {
+            assert!(
+                now - last_progress < 5000,
+                "download stalled at {acked}/{total} for {}ms",
+                now - last_progress
+            );
+            if written < total {
+                written += e.write(id, &vec![7u8; 65536.min(total - written)], now);
+            }
+            for packet in e.take_output() {
+                let seg = parse_segment(&packet).unwrap();
+                seg_count += 1;
+                if seg_count.is_multiple_of(97) {
+                    continue; // dropped in egress burst
+                }
+                let off = seq_diff(seg.seq, base) as usize;
+                received.insert(off as u32, seg.payload.len());
+            }
+            while let Some(&len) = received.get(&(acked as u32)) {
+                received.remove(&(acked as u32));
+                acked += len;
+                last_progress = now;
+            }
+            // Peer ACK + SACK of buffered ranges, window varies.
+            let mut ranges: Vec<(u32, u32)> = Vec::new();
+            for (&off, &len) in received.iter().take(3) {
+                ranges.push((base + off, base + off + len as u32));
+            }
+            let mut opts = Vec::new();
+            if !ranges.is_empty() {
+                opts = vec![1, 1, 5, (2 + ranges.len() * 8) as u8];
+                for &(a, b) in &ranges {
+                    opts.extend_from_slice(&a.to_be_bytes());
+                    opts.extend_from_slice(&b.to_be_bytes());
+                }
+            }
+            let window = 60000u16 - ((now / 10) % 20) as u16 * 500;
+            let ack = client_packet(
+                1001,
+                base.wrapping_add(acked as u32),
+                FLAG_ACK,
+                window,
+                &opts,
+                &[],
+                0,
+            );
+            now += 10;
+            e.input(&ack, now);
+            e.poll(now);
+        }
+        assert_eq!(acked, total);
+        assert!(e.stats().fast_retransmits > 0, "loss recovered fast");
     }
 
     #[test]
