@@ -1372,7 +1372,7 @@ async fn clash_api_slash_tags_in_providers() {
                     let body = if path.starts_with("/rs") {
                         r#"{"version":3,"rules":[{"domain_suffix":"example.test"}]}"#
                     } else {
-                        r#"{"outbounds":[{"type":"direct","tag":"node-a"}]}"#
+                        r#"{"outbounds":[{"type":"socks","tag":"node-a","server":"127.0.0.1","server_port":9}]}"#
                     };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1385,7 +1385,6 @@ async fn clash_api_slash_tags_in_providers() {
     }
     let json = format!(
         r#"{{
-          "dns": {{"servers":[{{"type":"local","tag":"local"}}],"final":"local"}},
           "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
           "outbounds": [
             {{"type":"direct","tag":"direct"}},

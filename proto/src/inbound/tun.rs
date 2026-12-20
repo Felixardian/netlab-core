@@ -3271,12 +3271,15 @@ mod dns_hijack_tests {
 
     #[test]
     fn fd_reader_exits_and_closes_fd_after_host_channel_drops() {
-        use std::os::fd::IntoRawFd;
+        use std::os::fd::AsRawFd;
         // Idle socketpair end as a stand-in TUN fd: no packet
         // ever arrives, so a blocking-read reader would leak.
+        // Host keeps ownership of its fd (kernel dups it);
+        // both sides close their own handle.
         let (peer, kernel_end) = std::os::unix::net::UnixStream::pair().unwrap();
-        let host = super::packet_channel_from_fd(kernel_end.into_raw_fd());
+        let host = super::packet_channel_from_fd(kernel_end.as_raw_fd());
         drop(host);
+        drop(kernel_end);
         // Reader polls tx.is_closed() every 200ms, then drops
         // its fd; the peer then observes EOF on write side
         // shutdown check via a read timeout returning 0/error
