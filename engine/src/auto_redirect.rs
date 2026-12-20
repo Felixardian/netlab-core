@@ -176,8 +176,11 @@ fn ip_best_effort(args: &[&str]) -> bool {
 }
 
 /// Interface addresses for the local-address set
-/// (`nftablesCreateLocalAddressSets`): every assigned prefix
-/// except the tun's own, as CIDR strings split by family.
+/// (`nftablesCreateLocalAddressSets`): every assigned host
+/// address except the tun's own, as /32//128 CIDR strings
+/// split by family. Host addresses only: the interface
+/// prefix would also exempt routed peers on the same subnet
+/// from pre-match judging.
 fn local_addresses(tun_name: &str) -> (Vec<String>, Vec<String>) {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
@@ -192,9 +195,10 @@ fn local_addresses(tun_name: &str) -> (Vec<String>, Vec<String>) {
             if iface == tun_name {
                 continue;
             }
+            let host = fields[3].split('/').next().unwrap_or(fields[3]);
             match fields[2] {
-                "inet" => v4.push(fields[3].to_string()),
-                "inet6" => v6.push(fields[3].to_string()),
+                "inet" => v4.push(format!("{host}/32")),
+                "inet6" => v6.push(format!("{host}/128")),
                 _ => {}
             }
         }
@@ -311,23 +315,13 @@ fn nft_exclude_rules(
         if !options.include_interface.is_empty() {
             out.push_str(&format!(
                 "    iifname != {{ {} }} return\n",
-                options
-                    .include_interface
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                options.include_interface.join(", ")
             ));
         }
         if !options.exclude_interface.is_empty() {
             out.push_str(&format!(
                 "    iifname {{ {} }} return\n",
-                options
-                    .exclude_interface
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                options.exclude_interface.join(", ")
             ));
         }
         if !options.include_mac_address.is_empty() {
@@ -347,12 +341,7 @@ fn nft_exclude_rules(
         if !options.exclude_interface.is_empty() {
             out.push_str(&format!(
                 "    oifname {{ {} }} return\n",
-                options
-                    .exclude_interface
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                options.exclude_interface.join(", ")
             ));
         }
         let include_uid = uid_ranges(&options.include_uid, &options.include_uid_range);

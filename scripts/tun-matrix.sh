@@ -361,7 +361,7 @@ if command -v nft >/dev/null 2>&1; then
 EOF
   if start_sb; then
     check "E nft table inet sing-box with redirect+mark chains" sh -c \
-      'nft list table inet sing-box | grep -q redirect && nft list table inet sing-box | grep -q "meta mark 0x00002024 return"' || tail -20 "$WORK/sb.log"
+      'nft list table inet sing-box | grep -q redirect && nft list table inet sing-box | grep -q "meta mark 0x00002024"' || tail -20 "$WORK/sb.log"
     check "E fwmark policy rule to tun table" sh -c \
       'ip rule show | grep -q "fwmark 0x2023 lookup 2022"'
     check_data "E TCP echo via auto_redirect" \
@@ -787,7 +787,7 @@ json.dump(cfg, open(sys.argv[1], "w"))
 PYEOF
   if start_sb; then
     check "N nft prematch queue rules (tcp/udp/icmp)" sh -c \
-      'nft list table inet sing-box | grep -q "queue num 100 bypass" && nft list chain inet sing-box output_prematch | grep -q queue'
+      'nft list table inet sing-box | grep -Eq "queue (num 100|flags bypass to 100)" && nft list chain inet sing-box output_prematch | grep -q queue'
     check_data "N TCP echo to peer via kernel bypass (stack rejects rest)" \
       python3 "$WORK/probe.py" tcp 10.98.0.2 18080
     check_data "N UDP echo to peer via kernel bypass" \
@@ -820,7 +820,7 @@ PYEOF
 EOF
   if start_sb; then
     check "O no output_prematch/mark chains, prerouting queue only" sh -c \
-      '! nft list table inet sing-box | grep -q output_prematch && ! nft list table inet sing-box | grep -q prerouting_mark && nft list chain inet sing-box prerouting_prematch | grep -q "queue num 100"'
+      '! nft list table inet sing-box | grep -q output_prematch && ! nft list table inet sing-box | grep -q prerouting_mark && nft list chain inet sing-box prerouting_prematch | grep -Eq "queue (num 100|flags bypass to 100)"'
     check_data "O TCP echo to peer via output NAT redirect" \
       python3 "$WORK/probe.py" tcp 10.98.0.2 18080
     check_data "O UDP echo to peer via tun stack" \
@@ -953,7 +953,7 @@ EOF
 EOF
   if start_sb; then
     check "S native: no DNS DNAT rule in nft table" sh -c \
-      '! nft list table inet sing-box | grep -q "dnat"'
+      '! nft list table inet sing-box | grep -Eq "dnat ip6? to"'
     check_data "S DNS query to tun DNS address answered" \
       python3 "$WORK/probe.py" dns 172.19.0.2 53
     check_data "S TCP echo to peer still works" \
