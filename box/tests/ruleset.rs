@@ -447,3 +447,65 @@ async fn remote_rule_set_initial_fetch_failure_is_non_fatal() {
     assert!(!addrs.is_empty());
     assert!(!engine.rule_set_loaded("ads"));
 }
+
+/// A hung rule-set endpoint must not wedge refresh forever:
+/// the bounded refresh times out, the fetch gate releases,
+/// and the next manual update succeeds. (Official
+/// rule_set_remote.go ends the fetch via request-context
+/// cancellation on Close; this kernel bounds it instead.)
+#[tokio::test]
+async fn remote_rule_set_hung_fetch_times_out_and_releases_gate() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let hang = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    {
+        let hang = hang.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let hang = hang.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    if hang.load(Ordering::SeqCst) {
+                        // Never respond; hold the socket open.
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        return;
+                    }
+                    let body = r#"{"version":3,"rules":[{"domain_suffix":"remote.test"}]}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+    }
+    let json = format!(
+        r#"{{
+          "outbounds": [{{"type":"direct","tag":"direct"}}],
+          "route": {{
+            "rule_set": [
+              {{"type":"remote","tag":"remote-set","format":"source","url":"http://{http_addr}/geo.json","update_interval":"1h","download_detour":"direct"}}
+            ],
+            "final": "direct"
+          }}
+        }}"#
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_rule_sets().await.unwrap();
+    assert!(engine.rule_set_loaded("remote-set"));
+
+    std::env::set_var("SING_BOX_RULE_SET_UPDATE_TIMEOUT_MS", "300");
+    hang.store(true, Ordering::SeqCst);
+    let err = engine.refresh_rule_set("remote-set").await.unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert!(engine.rule_set_loaded("remote-set"));
+    // Gate released: next update goes through.
+    hang.store(false, Ordering::SeqCst);
+    engine.refresh_rule_set("remote-set").await.unwrap();
+    std::env::remove_var("SING_BOX_RULE_SET_UPDATE_TIMEOUT_MS");
+}

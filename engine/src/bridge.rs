@@ -112,6 +112,9 @@ impl Engine {
     /// sessions may still hold port Arcs, so Drop alone does
     /// not guarantee kernel-state cleanup before exit.
     pub fn shutdown_bridges(&self) {
+        // Allow a same-engine restart to start bridges again;
+        // the latched flag otherwise skipped them silently.
+        *self.bridge_started.lock().unwrap() = false;
         let ports: Vec<Arc<dyn FlowPort>> = self
             .bridge_ports
             .lock()

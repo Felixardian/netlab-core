@@ -107,6 +107,7 @@ impl Engine {
             providers_started: std::sync::atomic::AtomicBool::new(false),
             rule_sets_state: Mutex::new(HashMap::new()),
             rule_sets_started: Mutex::new(false),
+            rule_sets_fetch_locks: Mutex::new(HashMap::new()),
             host_environment: Mutex::new(common::HostEnvironment::default()),
             reject_triggers: Mutex::new(HashMap::new()),
             rule_uuids,

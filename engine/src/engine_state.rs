@@ -136,6 +136,10 @@ pub struct Engine {
     pub(crate) providers_started: std::sync::atomic::AtomicBool,
     pub(crate) rule_sets_state: ruleset::RuleSetsState,
     pub(crate) rule_sets_started: Mutex<bool>,
+    /// Per-tag fetch gate (official rule_set_remote.go
+    /// fetchGate): concurrent refreshes queue, not reject.
+    pub(crate) rule_sets_fetch_locks:
+        Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) host_environment: Mutex<common::HostEnvironment>,
     /// Reject flood protection (route/rule/rule_action.go): trigger
     /// times per rule, keyed ("route"|"dns", rule index); after 50

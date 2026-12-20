@@ -96,6 +96,14 @@ impl Engine {
             }
             *started = true;
         }
+        let result = self.start_network_namespaces_inner();
+        if result.is_err() {
+            *self.netns_started.lock().unwrap() = false;
+        }
+        result
+    }
+
+    fn start_network_namespaces_inner(&self) -> Result<(), CoreError> {
         if let Some(error) = self.construction_error() {
             return Err(msg(error));
         }

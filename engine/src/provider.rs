@@ -494,6 +494,21 @@ impl Engine {
                         );
                     }
                     let saved = if url_mismatch { None } else { saved_raw };
+                    // Provenance is only verified when the cache
+                    // record carries this URL's hash. reF1nd
+                    // remote.go loadCacheFile also trusts a record
+                    // with an empty URLHash and a path cache file
+                    // with no record at all; after delete + re-add
+                    // of the same tag with a new link either can
+                    // still hold the old link's nodes. Keep such a
+                    // cache for offline start (deviation: nodes
+                    // load, but cache_age stays unknown so startup
+                    // refreshes behind it, and its etag is never
+                    // restored — sending it to the new URL could
+                    // draw a 304 that legitimizes the old nodes).
+                    let provenance_verified = saved.as_ref().is_some_and(|saved| {
+                        !saved.url_hash.is_empty() && saved.url_hash == url_hash
+                    });
                     let mut loaded_from_cache = false;
                     let mut cache_age: Option<Duration> = None;
                     if url_mismatch {
@@ -515,10 +530,12 @@ impl Engine {
                             } else {
                                 loaded_from_cache =
                                     self.load_cached_remote(&provider.tag, &content).is_ok();
-                                cache_age = std::fs::metadata(cache_path)
-                                    .and_then(|m| m.modified())
-                                    .ok()
-                                    .and_then(|t| t.elapsed().ok());
+                                if provenance_verified {
+                                    cache_age = std::fs::metadata(cache_path)
+                                        .and_then(|m| m.modified())
+                                        .ok()
+                                        .and_then(|t| t.elapsed().ok());
+                                }
                             }
                         }
                     } else if let Some(saved) = &saved {
@@ -526,23 +543,24 @@ impl Engine {
                             let content = String::from_utf8_lossy(&saved.content).into_owned();
                             loaded_from_cache =
                                 self.load_cached_remote(&provider.tag, &content).is_ok();
-                            cache_age = (saved.last_updated_unix > 0).then(|| {
-                                Duration::from_secs(
-                                    (std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_secs() as i64)
-                                        .unwrap_or(0)
-                                        - saved.last_updated_unix)
-                                        .max(0) as u64,
-                                )
-                            });
+                            cache_age =
+                                (provenance_verified && saved.last_updated_unix > 0).then(|| {
+                                    Duration::from_secs(
+                                        (std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs() as i64)
+                                            .unwrap_or(0)
+                                            - saved.last_updated_unix)
+                                            .max(0) as u64,
+                                    )
+                                });
                         }
                     }
                     if loaded_from_cache {
                         if let Some(saved) = &saved {
                             let mut states = self.providers_state.lock().unwrap();
                             let state = states.entry(provider.tag.clone()).or_default();
-                            if !saved.last_etag.is_empty() {
+                            if provenance_verified && !saved.last_etag.is_empty() {
                                 state.etag = saved.last_etag.clone();
                             }
                             if saved.last_updated_unix > 0 {
@@ -561,10 +579,11 @@ impl Engine {
                             }) {
                             Ok(()) => {
                                 loaded_from_cache = true;
-                                cache_age = std::fs::metadata(seed)
-                                    .and_then(|m| m.modified())
-                                    .ok()
-                                    .and_then(|t| t.elapsed().ok());
+                                // cache_age stays unknown: reF1nd
+                                // loadInitialPath leaves lastUpdated
+                                // zero, so loopUpdate refreshes
+                                // immediately; a fresh seed file
+                                // must not suppress that refresh.
                             }
                             Err(error) => {
                                 self.log_tagged(
@@ -791,10 +810,12 @@ impl Engine {
         }
         impl Drop for UpdatingGuard<'_> {
             fn drop(&mut self) {
+                // Poison-safe: panicking in Drop during unwind
+                // would abort the process.
                 self.engine
                     .providers_updating
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .remove(self.tag);
             }
         }

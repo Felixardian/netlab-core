@@ -70,6 +70,17 @@ impl Engine {
             }
             *started = true;
         }
+        let result = self.start_rule_sets_inner().await;
+        if result.is_err() {
+            // A failed start must not latch: retrying the same
+            // engine otherwise silently skips rule-sets forever
+            // (providers_started already resets this way).
+            *self.rule_sets_started.lock().unwrap() = false;
+        }
+        result
+    }
+
+    async fn start_rule_sets_inner(self: &Arc<Self>) -> Result<(), CoreError> {
         // All remote initial loads run concurrently across
         // entries, not just within one entry's tags: configs
         // list each remote set as its own entry, so per-entry
@@ -447,7 +458,42 @@ impl Engine {
 
     /// Fetch and apply a remote rule-set now; failure keeps the
     /// previous rules.
+    ///
+    /// Official route/rule/rule_set_remote.go fetch(): a
+    /// fetchGate channel serializes fetches per set (callers
+    /// queue, they are not rejected), `updating` is a status
+    /// flag reset by defer, and Close()/caller cancellation
+    /// ends a hung fetch through the request context. This
+    /// kernel has no engine cancel token, so the gate is a
+    /// per-tag async mutex and the whole refresh (queue wait
+    /// included) is time-bounded instead: an unbounded hung
+    /// fetch otherwise wedged the manual-update task join and
+    /// every later update, and queued nativeStop behind it
+    /// when called through the FFI (stated deviation, same
+    /// shape as the provider fetch bound).
     pub async fn refresh_rule_set(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
+        let gate = self
+            .rule_sets_fetch_locks
+            .lock()
+            .unwrap()
+            .entry(tag.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        // Test hook only: shorten the bound in regression tests.
+        let bound = std::env::var("SING_BOX_RULE_SET_UPDATE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(std::time::Duration::from_secs(30));
+        tokio::time::timeout(bound, async {
+            let _guard = gate.lock().await;
+            self.refresh_rule_set_inner(tag).await
+        })
+        .await
+        .map_err(|_| msg(format!("rule-set {tag} update timed out after {bound:?}")))?
+    }
+
+    async fn refresh_rule_set_inner(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
         let (_, kind) = self
             .rule_set_def(tag)
             .ok_or_else(|| msg(format!("unknown rule-set: {tag}")))?;

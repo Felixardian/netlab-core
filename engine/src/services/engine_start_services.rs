@@ -15,6 +15,17 @@ impl Engine {
             }
             *started = true;
         }
+        let result = self.start_services_inner().await;
+        if result.is_err() {
+            // Do not latch on failure (e.g. cache.db lock
+            // timeout): a same-engine retry would otherwise
+            // report Ok with cache/clash_api never started.
+            *self.services_started.lock().unwrap() = false;
+        }
+        result
+    }
+
+    async fn start_services_inner(self: &Arc<Self>) -> Result<(), CoreError> {
         if let Some(error) = self.logger_error.lock().unwrap().clone() {
             return Err(msg(error));
         }
@@ -102,10 +113,17 @@ impl Engine {
             }
             let url = options.download_url.as_deref().unwrap_or(default_url);
             let client = self.resolve_http_client(&None, options.download_detour.as_deref())?;
-            let response = self
-                .http_get(url, None, "", &client)
-                .await
-                .map_err(|e| msg(format!("download {kind} database: {e}")))?;
+            // Bounded like the other resource downloads: a
+            // hung geo download otherwise blocks the services
+            // stage (and nativeStop queued behind nativeStart)
+            // forever; the HTTP exchange has no overall deadline.
+            let response = tokio::time::timeout(
+                Duration::from_secs(60),
+                self.http_get(url, None, "", &client),
+            )
+            .await
+            .map_err(|_| msg(format!("download {kind} database: timed out after 60s")))?
+            .map_err(|e| msg(format!("download {kind} database: {e}")))?;
             if response.status != 200 {
                 return Err(msg(format!(
                     "download {kind} database: HTTP {}",
@@ -243,41 +261,61 @@ impl Engine {
             Duration::ZERO
         };
         let registry_key = cache_registry_key(&path);
-        let existing = cache_registry()
-            .lock()
-            .unwrap()
-            .get(&registry_key)
-            .and_then(|weak| weak.upgrade());
-        let (cache, fresh_cache) = match existing {
-            Some(cache) => {
-                self.log_tagged(
-                    LogLevel::Info,
-                    "cache-file",
-                    "reusing in-process cache_file instance (previous engine still holds the file lock)",
-                );
-                (cache, false)
-            }
-            None => {
-                let cache = Arc::new(CacheFile::open(
-                    path,
-                    options.cache_id.clone().unwrap_or_default(),
-                    options.store_fakeip,
-                    options.store_dns,
-                    options.store_rdrc,
-                    rdrc_timeout,
-                    options.buffer_size.unwrap_or(0),
-                    options
-                        .flush_interval
-                        .as_deref()
-                        .and_then(option::parse_duration)
-                        .unwrap_or(Duration::ZERO),
-                    self.logger.clone(),
-                )?);
-                cache_registry()
-                    .lock()
-                    .unwrap()
-                    .insert(registry_key, Arc::downgrade(&cache));
-                (cache, true)
+        // Hold the registry lock across check-open-insert:
+        // two concurrent starts on the same path otherwise
+        // both miss the registry, both open, and the loser
+        // burns the 10x1s flock retries against this same
+        // process (the exact lock timeout reuse exists to
+        // avoid). Concurrent opens of different paths
+        // serialize behind a slow open; starts are already
+        // serialized by the host lifecycle lock in practice.
+        let (cache, fresh_cache) = {
+            let mut registry = cache_registry().lock().unwrap();
+            match registry.get(&registry_key).and_then(|weak| weak.upgrade()) {
+                Some(cache) => {
+                    // Reuse keeps the first opener's cache_id /
+                    // store_* options. Say so when they differ
+                    // instead of silently serving another
+                    // profile's namespace settings.
+                    let cache_id = options.cache_id.clone().unwrap_or_default();
+                    if cache.cache_id != cache_id
+                        || cache.store_fakeip != options.store_fakeip
+                        || cache.store_dns != options.store_dns
+                        || cache.store_rdrc != options.store_rdrc
+                    {
+                        self.log_tagged(
+                            LogLevel::Warn,
+                            "cache-file",
+                            "reusing in-process cache_file with different cache_id/store options than configured; first opener's options win until it is dropped",
+                        );
+                    } else {
+                        self.log_tagged(
+                            LogLevel::Info,
+                            "cache-file",
+                            "reusing in-process cache_file instance (previous engine still holds the file lock)",
+                        );
+                    }
+                    (cache, false)
+                }
+                None => {
+                    let cache = Arc::new(CacheFile::open(
+                        path,
+                        options.cache_id.clone().unwrap_or_default(),
+                        options.store_fakeip,
+                        options.store_dns,
+                        options.store_rdrc,
+                        rdrc_timeout,
+                        options.buffer_size.unwrap_or(0),
+                        options
+                            .flush_interval
+                            .as_deref()
+                            .and_then(option::parse_duration)
+                            .unwrap_or(Duration::ZERO),
+                        self.logger.clone(),
+                    )?);
+                    registry.insert(registry_key, Arc::downgrade(&cache));
+                    (cache, true)
+                }
             }
         };
         cache.set_fakeip_ranges(fakeip_range4, fakeip_range6);

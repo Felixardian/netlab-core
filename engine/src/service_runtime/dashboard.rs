@@ -83,7 +83,14 @@ pub(crate) async fn dashboard_fetch(
     let client = engine
         .resolve_http_client_direct(&service.dashboard_http_client)
         .map_err(|e| msg(format!("create dashboard http client: {e}")))?;
-    let response = engine.http_get(&url, None, etag, &client).await?;
+    // Bounded like external UI (300s): no overall HTTP deadline
+    // otherwise, and a hung dashboard fetch wedges its caller.
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        engine.http_get(&url, None, etag, &client),
+    )
+    .await
+    .map_err(|_| msg("dashboard download timeout"))??;
     match response.status {
         200 => {}
         304 => {

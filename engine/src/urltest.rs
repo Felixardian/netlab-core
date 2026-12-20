@@ -71,6 +71,33 @@ pub struct UrlTestState {
     loop_started: AtomicBool,
 }
 
+/// RAII reset for `checking` (official protocol/group/urltest.go
+/// checking mutex + defer Unlock; reF1nd adapter/provider
+/// checking Swap + defer Store(false)). Manual reset after
+/// `.await` leaked the flag when the run future was cancelled
+/// (runtime shutdown) or panicked: every later manual check
+/// then waited on check_done forever, holding the FFI/native
+/// lock queue in front of stop.
+struct CheckingGuard<'a> {
+    checking: &'a AtomicBool,
+    check_done: &'a tokio::sync::Notify,
+}
+impl Drop for CheckingGuard<'_> {
+    fn drop(&mut self) {
+        self.checking.store(false, Ordering::SeqCst);
+        self.check_done.notify_waiters();
+    }
+}
+
+/// RAII reset for `loop_started`: a cancelled/panicked loop
+/// task must not latch the flag and suppress all future loops.
+struct LoopGuard<'a>(&'a AtomicBool);
+impl Drop for LoopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl UrlTestState {
     fn from_kind(kind: &OutboundKind) -> Option<Self> {
         let OutboundKind::UrlTest {
@@ -264,13 +291,13 @@ impl Engine {
         }
         let engine = self.clone();
         tokio::spawn(async move {
+            let _loop_guard = LoopGuard(&state.loop_started);
             // PostStart: initial check, then ticker every interval;
             // stop when idle beyond idle_timeout (loopCheck).
             let _ = engine.urltest_run(&tag, &state).await;
             loop {
                 tokio::time::sleep(state.interval).await;
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
-                    state.loop_started.store(false, Ordering::SeqCst);
                     return;
                 }
                 let _ = engine.urltest_run(&tag, &state).await;
@@ -358,10 +385,11 @@ impl Engine {
             }
             return Ok(state.latencies.lock().unwrap().clone());
         }
-        let result = self.urltest_run_inner(group, state).await;
-        state.checking.store(false, Ordering::SeqCst);
-        state.check_done.notify_waiters();
-        result
+        let _guard = CheckingGuard {
+            checking: &state.checking,
+            check_done: &state.check_done,
+        };
+        self.urltest_run_inner(group, state).await
     }
 
     async fn urltest_run_inner(
@@ -621,13 +649,13 @@ impl Engine {
         }
         let engine = self.clone();
         tokio::spawn(async move {
+            let _loop_guard = LoopGuard(&state.loop_started);
             // PostStart initial check, Touch ticker every interval,
             // stop when idle beyond idle_timeout.
             let _ = engine.loadbalance_run(&tag, &state).await;
             loop {
                 tokio::time::sleep(state.interval).await;
                 if state.last_active.lock().unwrap().elapsed() > state.idle_timeout {
-                    state.loop_started.store(false, Ordering::SeqCst);
                     return;
                 }
                 let _ = engine.loadbalance_run(&tag, &state).await;
@@ -675,10 +703,11 @@ impl Engine {
             }
             return Ok(state.latencies.lock().unwrap().clone());
         }
-        let result = self.loadbalance_run_inner(group, state).await;
-        state.checking.store(false, Ordering::SeqCst);
-        state.check_done.notify_waiters();
-        result
+        let _guard = CheckingGuard {
+            checking: &state.checking,
+            check_done: &state.check_done,
+        };
+        self.loadbalance_run_inner(group, state).await
     }
 
     async fn loadbalance_run_inner(

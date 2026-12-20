@@ -32,7 +32,21 @@ pub(crate) fn cache_registry_key(path: &str) -> String {
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join(path)
     };
-    absolute.to_string_lossy().into_owned()
+    // Normalize `.`/`..` lexically so `cache.db`, `./cache.db`
+    // and `sub/../cache.db` share one registry entry (and one
+    // flock) instead of missing the reuse and burning the
+    // 10x1s lock retries against this same process.
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized.to_string_lossy().into_owned()
 }
 
 #[derive(Default)]
