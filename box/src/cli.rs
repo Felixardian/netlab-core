@@ -21,7 +21,10 @@
 //! namespaces re-exec through a user namespace when unprivileged
 //! (cmd_run_userns_linux.go) and spawn the hidden `netns-holder`
 //! command as holder (cmd_netns_holder.go). Deviations: no sudo
-//! file ownership handling, close monitor is a plain timeout.
+//! file ownership handling, close monitor is a plain timeout,
+//! and a `-c stdin` config cannot reload (stdin is consumed;
+//! SIGHUP logs the failed precheck and keeps the old
+//! instance).
 //!
 //! Subcommand coverage vs official: run/check/format/merge/
 //! version/schema, generate {uuid,rand,wg-keypair,
@@ -181,7 +184,7 @@ fn read_entries(global: &Global) -> Result<Vec<Entry>, String> {
 fn merged_value(entries: &[Entry]) -> Result<Value, String> {
     let mut merged: Option<Value> = None;
     for entry in entries {
-        let value: Value = serde_json::from_str(&entry.content)
+        let value: Value = serde_json::from_str(&option::strip_json_comments(&entry.content))
             .map_err(|e| format!("decode config at {}: {e}", entry.path))?;
         merged = Some(match merged {
             None => value,
@@ -224,24 +227,26 @@ fn pretty(value: &Value) -> String {
     out
 }
 
+/// Config precheck (official `check()`): parse already done by
+/// the caller; construction-time validation beyond parsing
+/// (box.New: netns manager, DNS transport-manager checks such
+/// as fakeip default/multiplicity) without starting anything.
+/// Returns the options unchanged on success so a reload can
+/// hand them to the next generation.
+fn precheck_options(options: option::Options) -> Result<option::Options, String> {
+    let engine = engine::Engine::new(options.clone());
+    engine
+        .validate_dns_startup()
+        .map_err(|error| error.to_string())?;
+    match engine.construction_error() {
+        Some(error) => Err(error),
+        None => Ok(options),
+    }
+}
+
 fn cmd_check(global: &Global) -> ExitCode {
-    match read_merged_options(global) {
-        Ok(options) => {
-            // Official check constructs box.New then closes it:
-            // construction-time validation beyond parsing
-            // (e.g. the netns manager, common/netns NewManager).
-            let engine = engine::Engine::new(options);
-            // box.New also creates the DNS transports, so the
-            // transport-manager checks (fakeip default /
-            // multiplicity) fail `check`, not only start.
-            if let Err(error) = engine.validate_dns_startup() {
-                return fatal(&error.to_string());
-            }
-            match engine.construction_error() {
-                Some(error) => fatal(&error),
-                None => ExitCode::SUCCESS,
-            }
-        }
+    match read_merged_options(global).and_then(precheck_options) {
+        Ok(_) => ExitCode::SUCCESS,
         Err(e) => fatal(&e),
     }
 }
@@ -252,7 +257,8 @@ fn cmd_format(global: &Global, write: bool) -> ExitCode {
         Err(e) => return fatal(&e),
     };
     for entry in &entries {
-        let value: Value = match serde_json::from_str(&entry.content) {
+        let value: Value = match serde_json::from_str(&option::strip_json_comments(&entry.content))
+        {
             Ok(v) => v,
             Err(e) => return fatal(&format!("decode config at {}: {e}", entry.path)),
         };
@@ -310,10 +316,12 @@ fn cmd_merge(global: &Global, output_path: &str) -> ExitCode {
 
 enum RunSignal {
     Close,
-    Reload,
+    /// SIGHUP with a new config that already passed the
+    /// precheck while the old generation was still running.
+    Reload(Box<option::Options>),
 }
 
-fn run_generation(options: option::Options) -> Result<RunSignal, String> {
+fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal, String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -339,7 +347,7 @@ fn run_generation(options: option::Options) -> Result<RunSignal, String> {
             .start_with_platform(platform_ref)
             .await
             .map_err(|e| format!("start service: {e}"))?;
-        let signal = wait_signal(&engine).await;
+        let signal = wait_signal(&engine, global).await;
         // Shut TUN stacks down explicitly: dropping the handles
         // neither aborts the stack tasks nor runs platform
         // teardown, so Linux auto_route rules/routes survived
@@ -357,19 +365,32 @@ fn run_generation(options: option::Options) -> Result<RunSignal, String> {
 }
 
 #[cfg(unix)]
-async fn wait_signal(engine: &std::sync::Arc<engine::Engine>) -> RunSignal {
+async fn wait_signal(engine: &std::sync::Arc<engine::Engine>, global: &Global) -> RunSignal {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate()).expect("sigterm");
     let mut hup = signal(SignalKind::hangup()).expect("sighup");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => { engine.close_all_connections(); RunSignal::Close }
-        _ = term.recv() => { engine.close_all_connections(); RunSignal::Close }
-        _ = hup.recv() => RunSignal::Reload,
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => { engine.close_all_connections(); return RunSignal::Close; }
+            _ = term.recv() => { engine.close_all_connections(); return RunSignal::Close; }
+            _ = hup.recv() => {
+                // cmd_run.go reload: check() first, while the
+                // old instance keeps serving; a failed check
+                // logs and keeps the old instance (never exits,
+                // never drops its listeners). Only a config
+                // that passes parse + construction precheck
+                // replaces the running generation.
+                match read_merged_options(global).and_then(precheck_options) {
+                    Ok(options) => return RunSignal::Reload(Box::new(options)),
+                    Err(e) => eprintln!("ERROR[0000] reload service: {e}"),
+                }
+            }
+        }
     }
 }
 
 #[cfg(not(unix))]
-async fn wait_signal(engine: &std::sync::Arc<engine::Engine>) -> RunSignal {
+async fn wait_signal(engine: &std::sync::Arc<engine::Engine>, _global: &Global) -> RunSignal {
     let _ = tokio::signal::ctrl_c().await;
     engine.close_all_connections();
     RunSignal::Close
@@ -389,29 +410,16 @@ fn cmd_run(global: &Global) -> ExitCode {
     {
         return fatal(&e);
     }
-    let mut first_options = Some(options);
+    let mut next_options = Some(options);
     loop {
-        let options = match first_options.take() {
-            Some(options) => options,
-            None => match read_merged_options(global) {
-                Ok(o) => o,
-                Err(e) => return fatal(&e),
-            },
-        };
-        match run_generation(options) {
+        let options = next_options.take().expect("generation options");
+        match run_generation(options, global) {
             Ok(RunSignal::Close) => return ExitCode::SUCCESS,
-            Ok(RunSignal::Reload) => {
-                // Official: check() first; on failure log and keep
-                // the old instance. Our old generation has already
-                // shut down by the time we can check, so a failed
-                // check here restarts from the same files and
-                // surfaces the error instead of silently keeping
-                // the old instance (deviation).
-                if let Err(e) = read_merged_options(global) {
-                    eprintln!("ERROR[0000] reload service: {e}");
-                    return fatal(&e);
-                }
-            }
+            // The replacement config passed the precheck before
+            // this generation shut down (see wait_signal); a
+            // start failure of the new generation (e.g. a port
+            // taken meanwhile) still exits, as upstream.
+            Ok(RunSignal::Reload(options)) => next_options = Some(*options),
             Err(e) => return fatal(&e),
         }
     }

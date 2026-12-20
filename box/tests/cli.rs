@@ -70,6 +70,19 @@ fn check_format_merge_generate() {
     assert!(std::fs::read_to_string(dir.join("a.json"))
         .unwrap()
         .contains("\n  \"log\""));
+    // format accepts JSON comments (check does) and drops
+    // them; a semantically bad config is rejected, not
+    // pretty-printed (official format unmarshals options).
+    std::fs::write(
+        dir.join("commented.json"),
+        "{// local note\n\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}",
+    )
+    .unwrap();
+    let (code, out, err) = run_cli(&["format", "-c", "commented.json"], &dir);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\"direct\""), "{out}");
+    let (code, _, _) = run_cli(&["format", "-c", "bad.json"], &dir);
+    assert_eq!(code, 1);
     // generate uuid v4 shape; wg keypair base64 44 chars.
     let (code, out, _) = run_cli(&["generate", "uuid"], &dir);
     assert_eq!(code, 0);
@@ -199,6 +212,32 @@ fn run_socks_and_signals() {
     unsafe { libc_kill(child.id() as i32, 1) };
     std::thread::sleep(Duration::from_millis(300));
     wait_port(port, &mut child);
+    // SIGHUP with a broken new config: precheck fails while
+    // the old instance keeps serving (cmd_run.go check-first);
+    // the process must not exit and the port must stay up.
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"outbounds":[{"type":"nope"}]}"#,
+    )
+    .unwrap();
+    unsafe { libc_kill(child.id() as i32, 1) };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "bad-config reload killed the old instance"
+    );
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(&[5, 1, 0]).unwrap();
+    let mut buf = [0u8; 2];
+    s.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, [5, 0], "old instance not serving after bad reload");
+    drop(s);
+    // Restoring a valid config reloads normally again.
+    std::fs::write(dir.join("config.json"), &config).unwrap();
+    unsafe { libc_kill(child.id() as i32, 1) };
+    std::thread::sleep(Duration::from_millis(300));
+    wait_port(port, &mut child);
+    assert!(child.try_wait().unwrap().is_none());
     // SIGTERM graceful exit 0.
     unsafe { libc_kill(child.id() as i32, 15) };
     let deadline = Instant::now() + Duration::from_secs(30);

@@ -41,9 +41,10 @@ adapter traits.
   implementations plus groups (reference: `protocol/`).
 - `endpoint` — WireGuard, MASQUE CONNECT-IP (client/server),
   OpenVPN (static_key + TLS, client/server), OpenConnect CSTP
-  client, IKEv2 PSK (client/server) endpoints on a generic
-  smoltcp inner stack; Tailscale is modeled and errors
-  explicitly (official embeds Go tsnet). Reference:
+  + DTLS-PSK client, IKEv2 (PSK / certificate / EAP-MSCHAPv2 /
+  EAP-TLS, client/server) endpoints on a generic smoltcp
+  inner stack; Tailscale is modeled and errors explicitly
+  (official embeds Go tsnet). Reference:
   `protocol/{wireguard,masque,openvpn,openconnect,ikev2,tailscale}/`.
 - `engine` — route evaluation, DNS layer, providers, UDP NAT
   sessions, urltest health checks, rule-sets/SRS, services
@@ -84,13 +85,13 @@ implementing crate; the summary below must not run ahead of code.
 | naive | done | h2 + h3 |
 | hysteria2 | done | h3 auth, masquerade (string), salamander/gecko, udp; realm registration (STUN/control/punch, port mapping NAT-PMP/UPnP), brutal_debug no-op |
 | tuic | done | exporter-token auth, udp datagram + uni-stream |
-| tun | done | host packet channel + smoltcp stack, DNS hijack; platform fields host-owned via ffi open_tun, kernel-unimplemented fields error listing all |
+| tun | done | host packet channel + flow dispatcher (self-written TCP engine default, smoltcp env fallback), DNS hijack, Linux auto_route/auto_redirect; platform fields host-owned via ffi open_tun, kernel-unimplemented fields error listing all (see TUN.md) |
 | redirect | done | SO_ORIGINAL_DST (Linux/Android; other platforms explicit error) |
 | tproxy | done | IP_TRANSPARENT TCP + UDP origdst/write-back (Linux/Android, needs CAP_NET_ADMIN) |
 | cloudflared | error | modeled, startup error |
 | tailcat | error | modeled, startup error |
 | hysteria | done | v1 server: control-stream auth, TCP, UDP sessions, XPlus obfs; Brutal CC not ported (rates exchanged only) |
-| snell | done | v5 (obfs none/http/tls) + v6 unshaped/unsafe-raw server, multi-user userkey, UDP, reuse; shaped errors |
+| snell | done | v5 (obfs none/http) + v6 shaped (default) / unshaped / unsafe-raw server, multi-user userkey + psk (psk+shaped/unsafe-raw explicit parse error), UDP, reuse |
 | ebpf (SBR) | removed | deleted 2026-12-20; explicit parse error (deliberate deviation: official/SBR has this type) |
 
 Inbound detour injection with loop detection, route sniff action
@@ -112,15 +113,15 @@ route-options override are implemented.
 | anytls | done | session pool, padding, UoT |
 | shadowtls | done | v1/v2/v3 (hand-written TLS 1.3 for v3) |
 | naive | done | h2/h3 CONNECT, padding, UoT incl. QUIC; no cronet fingerprint |
-| snell | done | v1-v6 legacy/v4/v5 records, v6 unshaped + unsafe-raw, obfs, reuse, QUIC-proxy UDP; **v6 default shaped profile errors** |
+| snell | done | v1-v6 legacy/v4/v5 records, v6 shaped (default) + unshaped + unsafe-raw, obfs, reuse, QUIC-proxy UDP |
 | hysteria | done | v1 XPlus obfs, port hopping, Brutal CC |
 | hysteria2 | done | salamander/gecko obfs, Brutal CC when up_mbps>0, server_ports hopping + hop_interval_max; realm client (STUN/control/punch; realm+detour error), bbr_profile conservative/aggressive error |
 | tuic | done | udp_over_stream UoT, cubic/bbr/new_reno |
 | ssh | done | russh, password/key, host-key pinning |
 | selector | done | persistence via cache_file, interrupt_exist_connections |
 | urltest | done | health checks, tolerance, all-fail first-member fallback, SBR fallback select |
-| tor | done | embedded Arti (arti-client 0.49); executable_path/detour/domain_resolver error; CI tor-bootstrap verified |
-| bridge | decision | modeled; dial errors "only L3 traffic is supported by bridge" |
+| tor | done | embedded Arti (arti-client 0.49), vanilla torrc bridges; pluggable-transport bridges (obfs4/snowflake/…), executable_path/extra_args/detour/domain_resolver explicit error (Arti embeds no PT client / external PT binary); CI tor-bootstrap verified |
+| bridge | done (Linux) | L3 backend: bridge TUN + nftables (iptables fallback) masquerade/MSS clamp + policy routing; stream/packet dials error "only L3 traffic is supported by bridge" (official semantics); no Android platform session, darwin pf / Windows WinDivert explicit start error |
 | shadowsocksr | error | rejected with official removal message |
 | dns | error | legacy type, unknown-type error |
 | pass (SBR) | done | |
@@ -153,8 +154,8 @@ trojan/anytls/naive/snell/hysteria/hysteria2/tuic/cns/direct.
 | wireguard | done | multi-peer, allowed_ips routing, detour; system interface/on_demand error |
 | masque-client / masque-server | done | CONNECT-IP over H3/H2/H1 (versions 3/2/1) |
 | openvpn-client / openvpn-server | done | static_key + TLS, tls-auth/tls-crypt/tls-crypt-v2; renegotiation/compression error |
-| openconnect | done | CSTP subset; DTLS not ported, token/CSD/HIP/SAML error |
-| ikev2-client / ikev2-server | done | PSK, AES-GCM-256, Curve25519/P-256/MODP2048/3072 DH; cert/EAP/MOBIKE/fragmentation error |
+| openconnect | done | anyconnect CSTP + DTLS 1.2 PSK data channel with CSTP fallback; legacy DTLS session-resumption, DTLS rekey, other flavors, token/CSD/HIP error |
+| ikev2-client / ikev2-server | done | PSK + X.509 cert AUTH + EAP-MSCHAPv2/EAP-TLS, AES-GCM-256, Curve25519/P-256/MODP2048/3072 DH; MOBIKE/fragmentation/ADDKE/rekey-initiation error or not initiated (see endpoint doc) |
 | tailscale | decision | modeled; startup error (official embeds Go tsnet, no Rust equivalent) |
 
 ### Services
@@ -210,18 +211,22 @@ outbound (deprecated implicit-default option).
   (/proc/net/arp + dnsmasq/ISC leases), legacy dialer
   `domain_strategy` migrated into `domain_resolver`
   (prefer_ipv4/prefer_ipv6 ordering, ipv4_only/ipv6_only
-  filtering; as_is returns A then AAAA). Explicitly
-  unimplemented route fields: geoip/geosite legacy downloads,
-  override_android_vpn, default_network_strategy/type/
-  fallback selection, default_domain_match_strategy beyond
-  as_is.
+  filtering; as_is returns A then AAAA), legacy geoip/geosite
+  databases with download, default_network_strategy/type/
+  fallback selection. `override_android_vpn` errors off
+  Android (official platform gate).
 - Providers (SBR): local/remote/inline injection into groups,
   sing-box JSON / share links / Clash YAML / SIP008 subscription
   parsing with counted explicit skips, override_tls merge,
   refresh with failure retention, health checks.
-- log, cache_file (JSON, not bbolt-compatible), clash_api
-  (configs/proxies/rules/connections/traffic/logs/version,
-  secret auth, external UI), NTP sync.
+- log, cache_file (hand-written bbolt read/write with the
+  official bucket layout + cache_id namespaces and lifetime
+  flock; legacy pre-bbolt JSON cache.db auto-migrates;
+  deviations: buckets never inline, whole-tree rewrite
+  instead of mmap transactions, no lock on non-unix),
+  clash_api (configs/proxies/rules/connections/traffic/logs/
+  version, secret auth, external UI), NTP sync (offset feeds
+  TLS/REALITY/VMess/ss2022/urltest consumers).
 - MitM/modules/scripts/http_rewrite (SBR extension): **removed**
   2026-12-20 by user decision. Official sing-box has no such
   experimental fields; a non-empty `experimental.mitm` /
@@ -238,42 +243,96 @@ outbound (deprecated implicit-default option).
 `-D/--directory`, `--disable-color`; default `config.json`.
 Multi-config merge follows badjson semantics (objects recursive,
 arrays concatenated in path order, earlier entry wins scalars).
-Subcommands: `run` (SIGINT/SIGTERM graceful, SIGHUP reload),
-`check`, `format [-w]`, `merge <output>`, `version [-n]`,
-`generate {uuid,rand,wg-keypair,reality-keypair,vapid-keypair,
-tls-keypair}`, `rule-set {compile,decompile,format,match,merge}`.
-Official `api`, `geoip`, `geosite`, `schema`, `tools`,
-`generate ech-keypair/tailcat-keypair` and
-`rule-set convert/upgrade` error explicitly. Deviations:
-`format` reformats JSON without option-struct normalization;
-`merge` does not inline certificate/key file contents; SIGHUP
-reload with a broken new config exits instead of keeping the old
-instance; no user-namespace re-exec.
+Subcommands: `run` (SIGINT/SIGTERM graceful; SIGHUP reloads
+check-first — the new config is read and prechecked (parse +
+construction validation) while the old instance keeps
+serving, a failed precheck logs `ERROR reload service: …`
+and keeps the old instance, only an accepted config
+replaces it), `check` (same precheck, no start),
+`format [-w]` (validates each entry, JSON comments accepted
+and dropped), `merge <output>`, `version [-n]`, `schema`,
+`generate {uuid,rand,wg-keypair,reality-keypair,
+vapid-keypair,tls-keypair,ech-keypair,tailcat-keypair,
+pinsha256}`, `rule-set {compile,decompile,format,match,
+merge,convert,upgrade}`, `tools {connect,fetch,synctime,
+stun,networkquality}`, `api {…}` client. Explicit
+unimplemented naming the command: `geoip`, `geosite`,
+`generate warp-{wireguard,masque}`, `tools ebpf`, api
+interactive tailscale ssh/taildrop, usbip share,
+openconnect/openvpn auth. Deviations: `format` reformats
+JSON (2-space, key order preserved) without option-struct
+normalization (omitempty/field-order/comments not
+reproduced); `merge` does not inline certificate/key file
+contents; no sudo file-ownership handling; a reload whose
+accepted config then fails to start (e.g. port taken
+meanwhile) exits, as upstream. The ffi host surface mirrors
+this: `sbffi_check_config` runs the same precheck and
+`sbffi_service_reload` prechecks before stopping the old
+instance, so a bad config never kills it there either.
 
 ## Verification strength
 
-All coverage above is proven by self-implemented mock-server
-real-chain tests (config JSON -> inbound -> route -> outbound ->
-mock server) plus CI-gated real-UDP loopback steps, with wire
-formats pinned by known vectors where applicable. It is **not**
-interop proof against real Xray/sing-box/OpenVPN/strongSwan
-servers, and nothing has run on a real device yet; that is the
-SBR integration step. "Type coverage complete" is not
-"1:1 equivalence".
+Coverage above is proven in layers that must not be
+conflated: self-implemented mock-server real-chain tests
+(config JSON -> inbound -> route -> outbound -> mock
+server), CI-gated real-UDP loopback, and the official-binary
+interop matrix (`INTEROP.md`, 41 protocols x 2 directions
+plus docker peers). It is **not** real-device proof and not
+"1:1 equivalence"; the SBR client integration + real-device
+matrix (`docs/vm-verification.md`) is the remaining step.
+`PARITY.md`'s 857/857 is a field-name count, not coverage.
 
 ## Explicit remaining list
 
-- Decisions: bridge (L3 backend), tailscale (user decision
-  2026-12-17: not for now, explicit error).
-- Platform inbounds: cloudflared, tailcat. (ebpf inbound removed 2026-12-20.)
-- Corners: snell v6 shaped profile, multiplex brutal,
-  server ECH over QUIC/retry_configs,
-  OpenConnect DTLS,
-  IKEv2 cert/EAP/rekey, OpenVPN
-  renegotiation, api endpoint-status subscribes with a
-  configured endpoint + bidi/test streams,
-  usbip URB/VHCI,
-  certificate providers, network_namespaces,
-  DNS endpoint-bound servers, processing
-  Surge profile-line syntax, ffi stubs (see ffi/README.md).
+Everything below errors explicitly (named field/command,
+listed together where several are set) or is a stated
+deviation — nothing is silently accepted, narrowed, or
+faked. Reasons are technical/ecosystem, not TODOs that a
+config can work around:
+
+- Decisions / platform: tailscale + tailcat + cloudflared
+  (official embeds Go tsnet / cloudflared; no Rust
+  equivalent; user decision 2026-12-17 for tailscale),
+  tailscale certificate provider, bridge off Linux
+  (darwin pf / Windows WinDivert / Android platform session
+  not ported; Linux L3 backend done), `set_system_proxy`
+  (no OS system-proxy integration), ebpf inbound removed
+  2026-12-20 (explicit parse error, deliberate deviation).
+- TLS corners: `spoof`/`tls_spoof` (raw-socket fake
+  ClientHello: needs SOCK_RAW+CAP_NET_RAW, TCP_REPAIR
+  sequence read + CAP_NET_ADMIN, and fd pass-through the
+  dial layers do not carry), `kernel_tx`/`kernel_rx` kTLS
+  (rustls does not expose traffic secrets and the stream
+  layers do not pass raw fds; purely a performance semantic),
+  non-go TLS engines (apple/windows platform TLS), TLS
+  1.0/1.1 (rustls minimum is 1.2), curve_preferences
+  P521/X25519MLKEM768 (client and server; mixed lists error
+  listing them), REALITY HelloRetryRequest, ShadowTLS v3
+  TLS 1.2 camouflage fallback, QUIC `disable_sni` without
+  `insecure`, vless inbound `decryption` (SBR mlkem server),
+  v2ray-plugin `mode=quic`.
+- ECH residue: server ECH over QUIC (quinn/rustls has no
+  server ECH; TCP inbounds done), rejected-ECH
+  `retry_configs` not sent (rustls cannot emit them; outer
+  handshake still completes), no server-ECH
+  HelloRetryRequest, client-auth + ECH and
+  certificate_provider/acme + ECH combinations, ECH+uTLS
+  loses the fingerprint shape, P-256/P-384 ECH KEMs.
+- Protocol corners: snell psk multi-user + shaped/unsafe-raw
+  (per-user shaped offsets defeat psk trial decryption;
+  unshaped/userkey work), multiplex `brutal`, hy2
+  `bbr_profile` conservative/aggressive, tor
+  pluggable-transport bridges (Arti embeds no PT client),
+  OpenVPN renegotiation/compression/fragment, OpenConnect
+  legacy DTLS/rekey/other flavors, IKEv2
+  MOBIKE/fragmentation/ADDKE and rekey initiation, api
+  configured-endpoint status subscribes + bidi/test streams,
+  usbip URB forwarding/VHCI, DNS endpoint-bound servers,
+  provider vmess links with non-ws transports (ui_nodes path
+  maps them), predefined DNS records beyond
+  A/AAAA/CNAME/NS/PTR/MX/TXT.
+- Format/cache deviations: `format`/`FormatConfig` do not
+  re-marshal through option structs; cache_file bbolt
+  deviations listed under Core systems. ffi stubs: see
+  `ffi/README.md`.
 - Next: SBR client integration + real-device verification.

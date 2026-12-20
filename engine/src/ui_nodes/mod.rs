@@ -24,8 +24,8 @@
 //! - Node option validation runs through this kernel's
 //!   `option::parse` (with outbound/DNS references stubbed, since
 //!   the Go check only decodes options). Fields this kernel does
-//!   not implement yet (e.g. Shadowsocks `plugin`/`udp_over_tcp`,
-//!   dialer `tcp_fast_open`) therefore refuse the node with an
+//!   not implement (e.g. TLS `spoof`/`kernel_tx`) therefore
+//!   refuse the node with an
 //!   explicit "unimplemented fields" reason where the Go core,
 //!   which implements them, keeps it. This matches the Go
 //!   construct-check philosophy: never import a node the running

@@ -1821,6 +1821,19 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                     return Err(invalid("snell: psk is required"));
                 }
             } else if mua == "psk" {
+                // Runtime limitation stated at parse time, not
+                // first connection: per-user shaped profiles
+                // place the salt block/header at user-dependent
+                // offsets, so psk trial decryption cannot peek
+                // a fixed window (unsafe-raw has no header to
+                // trial-decrypt either). Unshaped and userkey
+                // authentication work.
+                if version == 6 && mode != "unshaped" {
+                    return Err(invalid(format!(
+                        "snell: psk multi-user authentication with {} mode unimplemented; use unshaped or userkey authentication",
+                        if mode == "unsafe-raw" { "unsafe-raw" } else { "shaped (default)" }
+                    )));
+                }
                 if !top_psk.is_empty() {
                     return Err(invalid(
                         "snell: psk must not be configured with psk multi-user authentication",

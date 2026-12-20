@@ -108,17 +108,18 @@ yet and must not be assumed:
   option structs (normalizes defaults/field order). The SBR
   local-node marker comment is preserved, as upstream does.
 - ui_* node validation runs through this kernel's option parser:
-  fields this kernel does not implement yet (Shadowsocks
-  `plugin`/`udp_over_tcp`, xhttp `xmux`/`download_settings` and other
-  unimplemented xhttp settings) refuse the node with an explicit
+  fields this kernel does not implement (e.g. TLS
+  `spoof`/`kernel_tx`) refuse the node with an explicit
   unimplemented reason where the Go core keeps it. The default
   config template is byte-identical to Go and passes this
   kernel's config check/format (`route.auto_detect_interface`
   and reject `method: "drop"` are implemented).
-- Provider document editing validates with `option::parse`
-  (parse + reference validation); Go `CheckConfig` additionally
-  constructs the box, so construction-only failures surface at
-  service start here instead of at edit time.
+- `sbffi_check_config` and `sbffi_service_reload` run the
+  full precheck (parse + reference validation + construction
+  validation, like Go `CheckConfig` constructing the box);
+  reload prechecks before stopping the old instance, so a
+  bad config leaves it running. Provider document editing
+  validates with `option::parse` only.
 - `route.auto_detect_interface` without a host (CLI): there is
   no OS interface monitor in this kernel, so with neither a
   protect callback nor a host-pushed default interface it is a

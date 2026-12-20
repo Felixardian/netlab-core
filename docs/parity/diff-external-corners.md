@@ -209,6 +209,28 @@ deviation — upstream scopes TimeService per box, here the
 last sync wins process-wide. Also ech-keypair/synctime CLI
 and ws pong handling from the same line.
 
+### Stage-5 corner pass update (s5-corners)
+
+Re-verified against the tree after the stage-5 lines merged:
+X2/X3/X4/X6/X8/X9/X11/X12 remain explicit errors as written
+(reasons + full remaining list in README); X5's silent
+narrowing is fixed — server curve_preferences and
+cipher_suites now error listing unsupported entries in a
+mixed list, like the client (test
+`stage5_corners_explicit_errors`). The named stage-5 corners
+tls_spoof/kernel TLS (parse/dial errors listing all fields),
+ECH residue (QUIC server ECH, retry_configs, combinations),
+bridge L3 (Linux backend done; off-Linux explicit start
+error; stream dials keep the official L3-only error), tor
+pluggable transports (explicit error; vanilla bridges work)
+and snell psk+shaped (now also a parse error) each have an
+explicit-error test. Config precheck/smooth reload: CLI
+SIGHUP and ffi reload precheck (parse + construction) before
+touching the old instance — a bad config keeps it serving
+(tests in box/tests/cli.rs and ffi/tests/ffi.rs); previously
+the CLI shut the old generation down before checking and
+exited on a bad reload config.
+
 ### X1 update (s5-misc merged)
 
 Full QPACK dynamic-table codec landed in

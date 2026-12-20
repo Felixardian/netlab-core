@@ -1219,43 +1219,69 @@ pub fn tls_server_config(
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     if !tls.cipher_suites.is_empty() {
         // Go cipher suite names -> rustls suites (TLS1.3 suites
-        // are not selectable in Go either; unknown names error).
-        let wanted: Vec<String> = tls
-            .cipher_suites
-            .iter()
-            .map(|name| name.to_ascii_uppercase())
-            .collect();
-        provider.cipher_suites.retain(|suite| {
-            let name = format!("{:?}", suite.suite()).to_ascii_uppercase();
-            wanted.iter().any(|w| name.contains(w) || w.contains(&name))
-        });
-        if provider.cipher_suites.is_empty() {
+        // are not selectable in Go either). Every configured
+        // name must map: a mixed list must not silently narrow
+        // to the supported subset (same rule as the client).
+        let mut suites = Vec::new();
+        let mut unsupported = Vec::new();
+        for name in &tls.cipher_suites {
+            let suite = match name.to_ascii_uppercase().as_str() {
+                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => {
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                }
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => {
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                }
+                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => {
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                }
+                "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => {
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                }
+                "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => {
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                }
+                "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => {
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                }
+                _ => {
+                    unsupported.push(name.clone());
+                    continue;
+                }
+            };
+            if !suites.contains(&suite) {
+                suites.push(suite);
+            }
+        }
+        if !unsupported.is_empty() {
             return Err(msg(format!(
-                "tls: no supported cipher_suites: {}",
-                tls.cipher_suites.join(",")
+                "tls: cipher_suites unimplemented: {}",
+                unsupported.join(", ")
             )));
         }
+        provider.cipher_suites = suites;
     }
     if !tls.curve_preferences.is_empty() {
-        let wanted: Vec<String> = tls
-            .curve_preferences
-            .iter()
-            .map(|name| name.to_ascii_uppercase())
-            .collect();
-        provider.kx_groups.retain(|group| {
-            let name = format!("{:?}", group.name()).to_ascii_uppercase();
-            wanted.iter().any(|w| {
-                name.contains(w)
-                    || (w == "P256" && name.contains("SECP256R1"))
-                    || (w == "P384" && name.contains("SECP384R1"))
-            })
-        });
-        if provider.kx_groups.is_empty() {
+        // Same supported set and explicit-error rule as the
+        // client path: P521 / X25519MLKEM768 in a mixed list
+        // error listing them, never silently drop.
+        let mut groups = Vec::new();
+        let mut unsupported = Vec::new();
+        for curve in &tls.curve_preferences {
+            match curve.to_ascii_uppercase().as_str() {
+                "X25519" => groups.push(rustls::crypto::aws_lc_rs::kx_group::X25519),
+                "P256" => groups.push(rustls::crypto::aws_lc_rs::kx_group::SECP256R1),
+                "P384" => groups.push(rustls::crypto::aws_lc_rs::kx_group::SECP384R1),
+                _ => unsupported.push(curve.clone()),
+            }
+        }
+        if !unsupported.is_empty() {
             return Err(msg(format!(
-                "tls: no supported curve_preferences: {}",
-                tls.curve_preferences.join(",")
+                "tls: curve_preferences unimplemented: {}",
+                unsupported.join(", ")
             )));
         }
+        provider.kx_groups = groups;
     }
     let provider = Arc::new(provider);
     let builder = rustls::ServerConfig::builder_with_provider(provider)
