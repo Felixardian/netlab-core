@@ -182,10 +182,15 @@
 |是否确认偏差|仅推断（有实现已验证，偏差有无待深核）|
 |修复优先级/处理决定|P1，已深核（本段逐字段核对官方 httpdebug/processing：mitm/scope/body limit/rewrite 校验/scripts 校验/脚本全局/modules 格式与展开均已对齐，见汇报子清单；残留为 processing.rs 头部已声明偏差：jaq≠gojq、$httpClient policy 报错、cookie jar per-invocation、h2 trailers 不转发、mitm h3 上游走 h2/h1、Surge profile-line 语法未移植、resources 固定上限、cron +08:00 扩展、$network 无来源）|
 
-### E15 correction (2026-12-20)
 
-The MitM/modules/scripts/http_rewrite deletion in 05905ef was
-a scope error (that removal is SBR prism-client-only, done in
-prism.5) and has been reverted in netlab-core: implementation,
-config surface, FFI and tests are restored. Only the ebpf
-inbound deletion from that commit stands.
+> **Update 2026-12-20 (removal):** E15's subject — SBR
+> `experimental.mitm` / `http_rewrite` / `scripts` / `modules`
+> (official base sing-box has none of these fields) — was
+> deleted from this kernel by user decision: implementation
+> (`engine/src/processing`, `option/src/processing.rs`), config
+> surface (non-empty values now error explicitly at parse
+> listing every offending field; empty/disabled remnants still
+> load), FFI runtime (same-name inert/explicit-error stubs),
+> and the rquickjs/jaq dependencies. This is a deliberate
+> deviation from the SBR baseline (`ca1dd3b1`), aligned with
+> official v1.15.0-beta.1. X10 (script gRPC streaming) is moot.

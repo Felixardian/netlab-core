@@ -41,7 +41,8 @@ pub use stream::{
     VisionSplice,
 };
 
-/// Standard base64 (RFC 4648, padded). Shared by ui_nodes and processing.
+/// Standard base64 (RFC 4648, padded). Moved here from the
+/// removed MitM processing module; ui_nodes still needs it.
 pub fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

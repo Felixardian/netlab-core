@@ -25,10 +25,11 @@ requires re-running the inventory against the new tag and updating
 this table in the same commit.
 
 Out of scope by user decision (explicit error, not silently accepted):
-tailscale, cloudflared, tailcat. ebpf inbound was removed
-2026-12-20 (deliberate deviation, parse error). MitM/modules/
-scripts/http_rewrite are retained in this kernel (their removal
-is prism-client-only).
+tailscale, cloudflared, tailcat. The ebpf inbound and the
+mitm/http_rewrite/scripts/modules extension were removed
+2026-12-20 (explicit parse errors; deliberate deviations
+from the SBR baseline, see diff-inbounds IN-11/IN-12 and
+diff-experimental E15 updates).
 
 ## Counter (164 stage-1 items)
 

@@ -351,13 +351,14 @@
 |修复优先级/处理决定|P2；已销项（残留清零第三批 `0f98d7d`（CI `50523042637`/Interop `50523042543` 双绿）：入站 brutal 放行+速度校验，非 Linux 构造期报 `TCP Brutal is only supported on Linux` 同 sing-mux；`_BrutalBwExchange` 交换流服务端真实现，裸 TCP underlay 上 setsockopt TCP_CONGESTION brutal+TCP_BRUTAL_PARAMS（需 tcp-brutal 内核模块），失败按官方回 remote error；协议包装 underlay 无 fd 时回 nested multiplexing 错误）|
 
 
-### IN-11/IN-12 update (2026-12-20, corrected scope)
 
-ebpf inbound deleted from netlab-core: `{"type":"ebpf"}` now
-fails at parse with "ebpf inbound was removed from this
-kernel and is not supported". Official/SBR has this type, so
-this is a deliberate deviation; SBR extension count drops
-4 -> 3 (cns/loadbalance/pass), modeled total 53 -> 52.
-MitM/modules/scripts/http_rewrite were briefly deleted in
-05905ef under a scope mix-up and restored the same day —
-their removal is prism-client-only; this kernel retains them.
+> **Update 2026-12-20 (removal):** IN-11/IN-12's ebpf inbound
+> was deleted from this kernel by user decision: field
+> validation table and modeled type removed, `{"type":"ebpf"}`
+> now fails at parse with `ebpf inbound was removed from this
+> kernel and is not supported`. Official/SBR sing-box has this
+> type (`option/ebpf.go`, `with_ebpf`), so this is a deliberate
+> deviation. Type accounting: official 49 unchanged; SBR
+> extensions counted separately drop from 4 (cns/ebpf/
+> loadbalance/pass) to 3 (cns/loadbalance/pass), modeled total
+> 53 -> 52. cloudflared/tailcat remain modeled explicit-error.

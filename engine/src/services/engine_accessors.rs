@@ -179,15 +179,6 @@ impl Engine {
             // clash API (and its UI) is simply not served,
             // as upstream only constructs the server then.
         }
-        // SBR deep processing (mitm/http_rewrite/scripts/modules)
-        // runs in engine::processing; compile problems and a
-        // missing CA fail startup listing all of them.
-        if let Some(error) = &self.processing.compile_error {
-            bad.push(format!("experimental processing: {error}"));
-        }
-        if exp.mitm.as_ref().is_some_and(|mitm| mitm.active()) && self.processing.ca().is_none() {
-            bad.push("MITM needs a generated CA: set one via the host interface first".into());
-        }
         bad
     }
 }

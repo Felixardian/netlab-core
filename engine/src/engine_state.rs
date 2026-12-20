@@ -196,7 +196,6 @@ pub struct Engine {
     /// this on Android); a local server without the callback
     /// then fails explicitly instead of self-looping.
     pub(crate) require_local_dns_transport: AtomicBool,
-    pub processing: Arc<processing::Processing>,
     pub(crate) service_addrs: Mutex<HashMap<String, SocketAddr>>,
     pub(crate) ssm_states: Mutex<HashMap<String, Arc<service_runtime::SsmState>>>,
     pub(crate) oom_state: Arc<service_runtime::OomState>,

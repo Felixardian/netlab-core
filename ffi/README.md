@@ -92,15 +92,15 @@ yet and must not be assumed:
   `NeedFindProcess` (host drives refresh explicitly).
 - SBR `ui_*.go` batches 1, 2, 3a and 3b (runtime diagnostics)
   are ported; see `engine/src/ui_nodes/` and
-  `engine/src/ui_runtime.rs`. Module/MitM *runtime* is ported:
-  `sbffi_mitm_generate_ca` (cert PEM/DER + key PEM; SBR keeps the
-  key in Android Keystore via a signer — the kernel exposes the
-  same external-signer hook in Rust, the C surface takes cert+key
-  PEM), `sbffi_needs_mitm_ca`, `sbffi_service_set_mitm_ca`,
-  `sbffi_service_set_processing_directory`,
-  `sbffi_processing_status` (ReadUICaptureStatus subset),
-  `sbffi_modules`, `sbffi_describe_module`, `sbffi_module_panels`,
-  `sbffi_run_script_task`, `sbffi_notify_script_event`.
+  `engine/src/ui_runtime.rs`. The MitM/modules/scripts runtime
+  was removed 2026-12-20: `sbffi_mitm_generate_ca`,
+  `sbffi_ui_generate_capture_ca`, `sbffi_describe_module`,
+  `sbffi_module_panels` and `sbffi_run_script_task` fail
+  explicitly; `sbffi_needs_mitm_ca` reports false (non-empty
+  removed config fields fail at parse), `sbffi_modules`
+  returns `[]`, status calls report inactive, and
+  CA/directory/notification setters are inert no-ops so
+  existing hosts still link and start.
 
 ## Deviations
 

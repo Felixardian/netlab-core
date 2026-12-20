@@ -66,7 +66,6 @@ jobs:
           cargo nextest run -p sing-box-box --test inbound --profile ci --run-ignored only
           cargo nextest run -p sing-box-box --test protocol7 --profile ci --run-ignored only
           cargo nextest run -p sing-box-box --test protocol8 --profile ci --run-ignored only
-          cargo nextest run -p sing-box-box --test mitm --profile ci --run-ignored only -E "test(mitm_h3_and_block_quic_real_chain)"
           cargo nextest run -p sing-box-box --test endpoint --profile ci --run-ignored only
           cargo nextest run -p sing-box-box --test endpoint --profile ci -E "test(openconnect_cstp_real_chain_tcp_and_udp_echo)"
       - run: sccache --show-stats || true

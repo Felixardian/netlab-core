@@ -307,24 +307,6 @@ impl DialContext for Engine {
         }
         self.dns_state.reverse_lookup(ip)
     }
-    fn processing_wants(&self, target: &Target) -> bool {
-        self.processing.wants_tcp(target)
-    }
-    fn handle_tcp<'a>(
-        &'a self,
-        stream: common::BoxStream,
-        target: &'a Target,
-        prefix: Vec<u8>,
-    ) -> adapter::BoxFuture<'a, adapter::HandleTcpResult> {
-        Box::pin(async move {
-            let engine = self.arc_self()?;
-            engine
-                .processing
-                .clone()
-                .handle_tcp(&engine, stream, target, prefix)
-                .await
-        })
-    }
     fn handle_hijack_dns<'a>(
         &'a self,
         mut stream: BoxStream,

@@ -261,16 +261,6 @@ impl Engine {
                 request.network == "icmp" && (request.local_address || request.dns_hijack_address);
             verdict
         };
-        // Deep processing (MitM/rewrite/scripts) needs the
-        // stream; never packet-forward past it.
-        if request.network == "tcp" && self.processing.wants_tcp(&target) {
-            return Ok(accept(FlowAction::Accept));
-        }
-        if request.network == "udp" && self.processing.active() {
-            // QUIC MitM hook lives in udp_forward; keep UDP on
-            // the accepted path while processing is active.
-            return Ok(accept(FlowAction::Accept));
-        }
         // TCP to a DNS-hijack address accepts (ProtocolDNS),
         // never flows.
         if request.dns_hijack_address && request.network == "tcp" {

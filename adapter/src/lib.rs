@@ -11,7 +11,7 @@ pub mod outbound;
 pub mod provider;
 pub mod route;
 
-pub use context::{BoxFuture, DialContext, HandleTcpResult};
+pub use context::{BoxFuture, DialContext};
 pub use endpoint::Endpoint;
 pub use flow::{
     FlowAction, FlowCloseReason, FlowHandle, FlowJudgeRequest, FlowPort, FlowReturn, FlowTracker,

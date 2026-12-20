@@ -1039,8 +1039,7 @@ fn stack_ingress(
 }
 
 /// Dial the upstream for one accepted TCP flow (pre-match
-/// verdict handoff, hijack-dns stream, deep processing, or
-/// plain dial). `None` is a dial failure, already logged;
+/// verdict handoff, hijack-dns stream, or plain dial). `None` is a dial failure, already logged;
 /// the caller aborts/resets the client side. Shared by the
 /// userspace-stack bridge and the system-stack accept loop
 /// (sing-tun handler.NewConnectionEx).
@@ -1102,57 +1101,6 @@ async fn dial_upstream(
                         common::LogLevel::Warn,
                         format!("tun[{tag2}] hijack-dns tcp failed: {error}"),
                     );
-                }
-            });
-            Box::pin(client_side)
-        } else if engine.processing_wants(&target) {
-            // SBR deep processing for tun flows: hand the flow
-            // stream to the processing engine (MitM/rewrite/
-            // scripts); unconsumed flows dial normally.
-            let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-            let engine2 = engine.clone();
-            let target2 = target.clone();
-            tokio::spawn(async move {
-                match engine2
-                    .handle_tcp(Box::pin(server_side), &target2, Vec::new())
-                    .await
-                {
-                    Ok(Some((mut stream, prefix))) => match engine2
-                        .dial_accepted(&target2, leaf.as_deref(), matched_rule, &groups)
-                        .await
-                    {
-                        Ok(mut upstream) => {
-                            if !prefix.is_empty() {
-                                let _ = upstream.write_all(&prefix).await;
-                            }
-                            if let Err(error) =
-                                tokio::io::copy_bidirectional(&mut stream, &mut upstream).await
-                            {
-                                engine2.log(
-                                    common::LogLevel::Debug,
-                                    format!(
-                                        "tun[{}] tcp {}:{} relay ended: {error}",
-                                        target2.inbound, target2.host, target2.port
-                                    ),
-                                );
-                            }
-                        }
-                        Err(error) => engine2.log(
-                            common::LogLevel::Warn,
-                            format!(
-                                "tun[{}] tcp dial {}:{} failed: {error}",
-                                target2.inbound, target2.host, target2.port
-                            ),
-                        ),
-                    },
-                    Ok(None) => {}
-                    Err(error) => engine2.log(
-                        common::LogLevel::Warn,
-                        format!(
-                            "tun[{}] tcp processing {}:{} failed: {error}",
-                            target2.inbound, target2.host, target2.port
-                        ),
-                    ),
                 }
             });
             Box::pin(client_side)

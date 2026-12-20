@@ -166,23 +166,10 @@ impl Engine {
         mapping: adapter::NatBehavior,
         filtering: adapter::NatBehavior,
         nat_max: u32,
-        mut reply: ReplySink,
+        reply: ReplySink,
         accepted: Option<AcceptedUdp>,
     ) -> Result<(), CoreError> {
         self.urltest_touch();
-        // SBR MitM QUIC hook (http3.go HandleQUIC / proxy.go
-        // RejectQUIC): intercept or drop matching QUIC sessions
-        // before NAT session creation.
-        if self.processing.active() {
-            match self
-                .processing
-                .handle_udp(self, inbound, src, dst, payload, reply)
-                .await
-            {
-                processing::UdpHandle::Consumed => return Ok(()),
-                processing::UdpHandle::Pass(returned) => reply = returned,
-            }
-        }
         // route/splice.go packetTimeout: a route-action
         // udp_timeout wins outright; else the protocol timeout
         // caps the inbound session timeout.
