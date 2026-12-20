@@ -78,12 +78,15 @@
 //!   outbound (endpoint-independent mapping). This matches the
 //!   official packet-connection model, it is not per-packet
 //!   routing.
-//! - No interface classification in the endpoint-independent NAT
-//!   key (sing-tun classify() egress interface index); sessions
-//!   are keyed by inbound + source (+ destination per mapping).
-//! - Reply source addresses are not rewritten to the original
-//!   domain destination (bufio NAT unmapping); the actual peer
-//!   address from the packet conn is reported.
+//! - Egress-interface classification (sing-tun classify()):
+//!   endpoint-independent sessions are keyed by the egress
+//!   interface index whose prefix contains the destination,
+//!   and sessions of a vanished interface are closed on the
+//!   next forward (common::egress; getifaddrs on Unix, class 0
+//!   elsewhere).
+//! - Domain unmapping for accepted TUN UDP lives in the flow
+//!   dispatcher return path (tun_dispatch.rs); other inbounds
+//!   report the actual peer address from the packet conn.
 //! - shadowtls is TCP-only upstream and errors as such; ssh is
 //!   TCP-only upstream too. TUIC udp_over_stream (UoT) is not
 //!   ported and errors. VMess plain UDP is bound to the first
@@ -176,12 +179,15 @@ impl UdpSession {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash, Clone)]
 struct SessionKey {
     inbound: String,
     src: (IpAddr, u16),
     dst_ip: Option<IpAddr>,
     dst_port: Option<u16>,
+    /// Egress interface class (endpoint-independent mapping
+    /// only, sing-tun udp_nat.go sessionKey).
+    egress_class: u32,
 }
 
 /// Engine UDP session/NAT table. Sessions are routed once (first
@@ -190,6 +196,7 @@ struct SessionKey {
 pub struct UdpSessions {
     map: Mutex<HashMap<SessionKey, Arc<UdpSession>>>,
     create_lock: tokio::sync::Mutex<()>,
+    last_class_sweep: Mutex<Option<Instant>>,
 }
 
 impl Default for UdpSessions {
@@ -203,6 +210,7 @@ impl UdpSessions {
         Self {
             map: Mutex::new(HashMap::new()),
             create_lock: tokio::sync::Mutex::new(()),
+            last_class_sweep: Mutex::new(None),
         }
     }
 
@@ -230,6 +238,38 @@ impl UdpSessions {
                 NatBehavior::AddressAndPortDependent => Some(dst.port),
                 _ => None,
             },
+            egress_class: match (mapping, dst.ip()) {
+                (NatBehavior::EndpointIndependent, Some(ip)) => common::classify_egress(ip),
+                _ => 0,
+            },
+        }
+    }
+
+    /// Close sessions whose egress interface vanished
+    /// (sing-tun updateInterfaces). Throttled by the egress
+    /// table refresh; called on forward.
+    fn close_vanished_classes(&self) {
+        {
+            let mut last = self.last_class_sweep.lock().unwrap();
+            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let live: Vec<u32> = common::egress_prefixes(false)
+            .iter()
+            .map(|prefix| prefix.interface_index)
+            .collect();
+        let mut map = self.map.lock().unwrap();
+        let vanished: Vec<SessionKey> = map
+            .keys()
+            .filter(|key| key.egress_class != 0 && !live.contains(&key.egress_class))
+            .cloned()
+            .collect();
+        for key in vanished {
+            if let Some(session) = map.remove(&key) {
+                session.close();
+            }
         }
     }
 
@@ -255,6 +295,7 @@ impl UdpSessions {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<PacketConn, CoreError>>,
     {
+        self.close_vanished_classes();
         let key = Self::key(inbound, src, dst, mapping);
         let existing = {
             let map = self.map.lock().unwrap();
@@ -284,15 +325,7 @@ impl UdpSessions {
                         });
                         {
                             let mut map = self.map.lock().unwrap();
-                            if let Some(old) = map.insert(
-                                SessionKey {
-                                    inbound: key.inbound.clone(),
-                                    src: key.src,
-                                    dst_ip: key.dst_ip,
-                                    dst_port: key.dst_port,
-                                },
-                                session.clone(),
-                            ) {
+                            if let Some(old) = map.insert(key.clone(), session.clone()) {
                                 old.close();
                             }
                             // LRU cap (sing-tun freelru MaxSize):
@@ -303,17 +336,7 @@ impl UdpSessions {
                                     .iter()
                                     .filter(|(_, s)| !Arc::ptr_eq(s, &session))
                                     .min_by_key(|(_, s)| *s.last_active.lock().unwrap())
-                                    .map(|(k, s)| {
-                                        (
-                                            SessionKey {
-                                                inbound: k.inbound.clone(),
-                                                src: k.src,
-                                                dst_ip: k.dst_ip,
-                                                dst_port: k.dst_port,
-                                            },
-                                            s.clone(),
-                                        )
-                                    });
+                                    .map(|(k, s)| (k.clone(), s.clone()));
                                 match oldest {
                                     Some((k, s)) => {
                                         map.remove(&k);
@@ -323,15 +346,7 @@ impl UdpSessions {
                                 }
                             }
                         }
-                        self.spawn_reply_loop(
-                            SessionKey {
-                                inbound: key.inbound.clone(),
-                                src: key.src,
-                                dst_ip: key.dst_ip,
-                                dst_port: key.dst_port,
-                            },
-                            session.clone(),
-                        );
+                        self.spawn_reply_loop(key.clone(), session.clone());
                         session
                     }
                 }

@@ -6,19 +6,26 @@
 //! endpoint wrappers): the endpoint is an outbound for tcp/udp
 //! (DialContext/ListenPacket) and, for server endpoints, accepted
 //! flows are handed to the router handler. Here the same shape is
-//! reproduced with smoltcp: client-side dial + UDP NAT registrations,
-//! server-side any-IP TCP accept bridged to `DialContext::dial`
-//! (route rules apply with the endpoint tag as inbound) and UDP
-//! forwarded through `DialContext::udp_forward`.
+//! reproduced with the own TCP engine
+//! (`transport::tcp_engine`, sing-tun 1:1 batch 3; previously
+//! smoltcp): client-side dial via `TcpEngine::connect` + UDP
+//! NAT registrations, server-side any-IP TCP accept via
+//! `accept_syn` bridged to `DialContext::dial` (route rules
+//! apply with the endpoint tag as inbound, own tunnel address
+//! rewritten to loopback as JudgeHostFlow) and UDP forwarded
+//! through `DialContext::udp_forward`.
 //!
 //! Deviations: unsolicited inbound TCP is only accepted when a
-//! forwarder is configured (server endpoints); ICMP echo is
-//! answered by smoltcp only for stack addresses.
+//! forwarder is configured (server endpoints); ICMP echo to a
+//! stack address is answered locally, echo to other
+//! destinations is forwarded through the router when a
+//! forwarder is configured (`DialContext::icmp_echo`), other
+//! non-echo ICMP is dropped.
 //!
 //! Device options (option/{wireguard,masque,openvpn,
-//! openconnect,ikev2}.go): `tcp_congestion_control` reno/cubic
-//! select the smoltcp controller on inner TCP sockets ("" =
-//! stack default, cubic; bbr errors at endpoint start),
+//! openconnect,ikev2}.go): `tcp_congestion_control`
+//! reno/cubic/bbr select the engine congestion control
+//! ("" = cubic),
 //! `udp_mapping`/`udp_filtering` implement the sing-tun NAT
 //! behaviors (endpoint-independent / address-dependent /
 //! address-and-port-dependent) for client packet connections
@@ -28,17 +35,14 @@ use adapter::{
     channel_pair, DialContext, FlowPort, FlowReturn, NatBehavior, PacketConn, ReplySink,
 };
 use common::{msg, BoxStream, CoreError, Target, UdpAddr};
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::socket::tcp;
-use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
-use transport::stack::QueueDevice;
+use transport::stack::{parse_ip, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
+use transport::tcp_engine::{CongestionControl, ConnId, TcpEngine, TcpEngineConfig, TcpState};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -92,19 +96,15 @@ pub fn nat_behavior(value: &str) -> NatBehavior {
     }
 }
 
-/// Apply tcp_congestion_control to an inner TCP socket
-/// (option/tcp_congestion.go). "" keeps the smoltcp default
-/// (cubic with the socket-tcp-cubic feature); bbr is rejected
-/// at endpoint start before any socket is created.
-pub fn apply_congestion(socket: &mut tcp::Socket, algorithm: &str) {
-    match algorithm {
-        "reno" => socket.set_congestion_control(tcp::CongestionControl::Reno),
-        "cubic" => socket.set_congestion_control(tcp::CongestionControl::Cubic),
-        _ => {}
-    }
+/// tcp_congestion_control for the inner TCP engine
+/// (option/tcp_congestion.go; "" = cubic, bbr included).
+pub fn congestion_control(algorithm: &str) -> CongestionControl {
+    CongestionControl::parse(algorithm).unwrap_or_default()
 }
 
 type UdpNatMap = HashMap<(IpAddr, u16), mpsc::Sender<(UdpAddr, Vec<u8>)>>;
+/// (client, original destination, reply source, payload)
+type UdpReply = ((IpAddr, u16), IpAddr, UdpAddr, Vec<u8>);
 
 enum Cmd {
     DialTcp {
@@ -297,7 +297,7 @@ pub struct Forwarder {
 
 /// Start the inner stack. `packet_out` receives inner IP packets to
 /// encapsulate; the returned sender accepts decapsulated inner
-/// packets. Runs on a dedicated thread (smoltcp poll loop), same
+/// packets. Runs on a dedicated thread (engine poll loop), same
 /// structure as the tun inbound stack.
 pub fn start_stack(
     tag: String,
@@ -345,9 +345,9 @@ pub fn start_stack(
 }
 
 enum FlowMsg {
-    Data(SocketHandle, Vec<u8>),
-    Eof(SocketHandle),
-    Abort(SocketHandle),
+    Data(ConnId, Vec<u8>),
+    Eof(ConnId),
+    Abort(ConnId),
 }
 
 struct TcpFlow {
@@ -355,6 +355,8 @@ struct TcpFlow {
     inbound: VecDeque<u8>,
     bridge_eof: bool,
     notified_eof: bool,
+    close_write_sent: bool,
+    pending_read: VecDeque<Vec<u8>>,
     pending: Option<oneshot::Sender<Result<BoxStream, CoreError>>>,
     deadline: Instant,
 }
@@ -394,40 +396,18 @@ async fn run_stack(
     flow_port: Arc<EndpointFlowPort>,
 ) {
     let local_ips: Vec<IpAddr> = addresses.iter().map(|(ip, _)| *ip).collect();
-    let mut device = QueueDevice {
-        rx: VecDeque::new(),
-        tx: VecDeque::new(),
+    let mut engine = TcpEngine::new(TcpEngineConfig {
         mtu,
-    };
-    let mut iface = Interface::new(
-        Config::new(HardwareAddress::Ip),
-        &mut device,
-        SmolInstant::from_millis(0),
-    );
-    iface.set_any_ip(true);
-    iface.update_ip_addrs(|addrs| {
-        for (ip, bits) in &addresses {
-            let _ = addrs.push(IpCidr::new(IpAddress::from(*ip), *bits));
-        }
+        congestion: congestion_control(&stack_options.tcp_congestion_control),
+        ..Default::default()
     });
-    for ip in &local_ips {
-        match ip {
-            IpAddr::V4(v4) => {
-                let _ = iface.routes_mut().add_default_ipv4_route(*v4);
-            }
-            IpAddr::V6(v6) => {
-                let _ = iface.routes_mut().add_default_ipv6_route(*v6);
-            }
-        }
-    }
-    let mut sockets = SocketSet::new(Vec::new());
-    let mut flows: HashMap<SocketHandle, TcpFlow> = HashMap::new();
+    let mut flows: HashMap<ConnId, TcpFlow> = HashMap::new();
     let mut udp_regs: HashMap<u16, UdpReg> = HashMap::new();
     // Actual mapping port -> base registration port.
     let mut udp_port_owner: HashMap<u16, u16> = HashMap::new();
     // Server UDP NAT reply channels keyed by client (ip, port):
     // replies are re-encapsulated as inner packets.
-    let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<((IpAddr, u16), UdpAddr, Vec<u8>)>(1024);
+    let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<UdpReply>(1024);
     let mut udp_nat: UdpNatMap = HashMap::new();
     let (flow_tx, mut flow_rx) = mpsc::channel::<FlowMsg>(1024);
     let started = Instant::now();
@@ -449,93 +429,93 @@ async fn run_stack(
     };
 
     loop {
-        let now = SmolInstant::from_millis(started.elapsed().as_millis() as i64);
-        let handles: Vec<SocketHandle> = flows.keys().copied().collect();
-        for handle in handles {
-            let mut remove = false;
-            let mut abort = false;
+        let now_ms = started.elapsed().as_millis() as u64;
+        // Service TCP flows (own engine; mirrors the tun
+        // inbound own-engine service pass).
+        let ids: Vec<ConnId> = flows.keys().copied().collect();
+        for id in ids {
+            let Some(flow) = flows.get_mut(&id) else {
+                continue;
+            };
+            if flow.pending.is_some() {
+                if engine.is_established(id) {
+                    let reply = flow.pending.take().unwrap();
+                    let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+                    flow.to_bridge = to_bridge;
+                    let stream = bridge_stream(id, from_stack, flow_tx.clone());
+                    let _ = reply.send(Ok(stream));
+                } else if engine.state(id).is_none()
+                    || engine.is_reset(id)
+                    || Instant::now() > flow.deadline
+                {
+                    let reply = flow.pending.take().unwrap();
+                    let _ = reply.send(Err(msg(format!(
+                        "endpoint {tag}: connect failed or timed out"
+                    ))));
+                    engine.abort(id, now_ms);
+                    if let Some(flow) = flows.remove(&id) {
+                        let _ = flow.to_bridge.try_send(Vec::new());
+                    }
+                    continue;
+                }
+            }
+            // Bridge -> engine (bounded by transmit profile).
+            while !flow.inbound.is_empty() {
+                let space = engine.write_space(id);
+                if space == 0 {
+                    break;
+                }
+                let chunk: Vec<u8> = flow
+                    .inbound
+                    .drain(..flow.inbound.len().min(space).min(256 * 1024))
+                    .collect();
+                let accepted = engine.write(id, &chunk, now_ms);
+                if accepted < chunk.len() {
+                    for b in chunk[accepted..].iter().rev() {
+                        flow.inbound.push_front(*b);
+                    }
+                    break;
+                }
+            }
+            if flow.bridge_eof && flow.inbound.is_empty() && !flow.close_write_sent {
+                engine.close_write(id, now_ms);
+                flow.close_write_sent = true;
+            }
+            // Engine -> bridge (chunk move, no copy; only read
+            // while the bridge channel can take it, so a slow
+            // reader backpressures the receive window instead
+            // of dropping payload).
+            if flow.pending_read.is_empty() && engine.read_ready_len(id) > 0 {
+                flow.pending_read = engine.read_chunks(id, 256 * 1024, now_ms).into();
+            }
+            while let Some(chunk) = flow.pending_read.pop_front() {
+                match flow.to_bridge.try_send(chunk) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(chunk)) => {
+                        flow.pending_read.push_front(chunk);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
+            }
+            if !flow.notified_eof
+                && engine.peer_eof(id)
+                && flow.pending_read.is_empty()
+                && flow.to_bridge.try_send(Vec::new()).is_ok()
             {
-                let socket = sockets.get_mut::<tcp::Socket>(handle);
-                if let Some(flow) = flows.get_mut(&handle) {
-                    if flow.pending.is_some() {
-                        if socket.state() == tcp::State::Established {
-                            let reply = flow.pending.take().unwrap();
-                            let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
-                            flow.to_bridge = to_bridge;
-                            let stream = bridge_stream(handle, from_stack, flow_tx.clone());
-                            let _ = reply.send(Ok(stream));
-                        } else if socket.state() == tcp::State::Closed
-                            || Instant::now() > flow.deadline
-                        {
-                            let reply = flow.pending.take().unwrap();
-                            let _ = reply.send(Err(msg(format!(
-                                "endpoint {tag}: connect failed or timed out"
-                            ))));
-                            abort = true;
-                            remove = true;
-                        }
-                    }
-                    if !remove {
-                        // Backpressure: recv_slice consumes and ACKs, so
-                        // only read while the bridge channel has room;
-                        // try_send into a full channel silently dropped
-                        // payload and stalled large transfers (wireguard
-                        // 256KiB interop flake).
-                        while socket.can_recv() && flow.to_bridge.capacity() > 0 {
-                            let mut buf = vec![0u8; 16 * 1024];
-                            match socket.recv_slice(&mut buf) {
-                                Ok(n) if n > 0 => {
-                                    let _ = flow.to_bridge.try_send(buf[..n].to_vec());
-                                }
-                                _ => break,
-                            }
-                        }
-                        while !flow.inbound.is_empty() && socket.can_send() {
-                            let chunk: Vec<u8> = flow
-                                .inbound
-                                .drain(..flow.inbound.len().min(16 * 1024))
-                                .collect();
-                            match socket.send_slice(&chunk) {
-                                Ok(sent) if sent < chunk.len() => {
-                                    for b in chunk[sent..].iter().rev() {
-                                        flow.inbound.push_front(*b);
-                                    }
-                                    break;
-                                }
-                                Ok(_) => {}
-                                Err(_) => break,
-                            }
-                        }
-                        if flow.bridge_eof && flow.inbound.is_empty() {
-                            socket.close();
-                        }
-                        if !flow.notified_eof
-                            && matches!(
-                                socket.state(),
-                                tcp::State::CloseWait
-                                    | tcp::State::Closing
-                                    | tcp::State::LastAck
-                                    | tcp::State::TimeWait
-                                    | tcp::State::Closed
-                            )
-                            && flow.to_bridge.try_send(Vec::new()).is_ok()
-                        {
-                            flow.notified_eof = true;
-                        }
-                        if socket.state() == tcp::State::Closed {
-                            remove = true;
-                        }
-                    }
-                }
+                flow.notified_eof = true;
             }
-            if abort {
-                sockets.get_mut::<tcp::Socket>(handle).abort();
-            }
-            if remove {
-                if let Some(flow) = flows.remove(&handle) {
-                    let _ = flow.to_bridge.try_send(Vec::new());
+            let dead = engine.state(id).is_none()
+                || engine.is_reset(id)
+                || (engine.state(id) == Some(TcpState::Closed) && flow.notified_eof);
+            if dead {
+                engine.forget(id);
+                if let Some(flow) = flows.remove(&id) {
+                    let to_bridge = flow.to_bridge;
+                    tokio::spawn(async move {
+                        let _ = to_bridge.send(Vec::new()).await;
+                    });
                 }
-                sockets.remove(handle);
             }
         }
         let expired: Vec<u16> = udp_regs
@@ -552,18 +532,22 @@ async fn run_stack(
         }
         udp_nat.retain(|_, tx| !tx.is_closed());
 
-        iface.poll(now, &mut device, &mut sockets);
-        while let Some(packet) = device.tx.pop_front() {
+        engine.poll(now_ms);
+        let _ = engine.take_events();
+        for packet in engine.take_output() {
             if packet.len() <= mtu {
                 let _ = packet_out.try_send(packet);
             }
         }
 
-        let delay = iface
-            .poll_delay(now, &sockets)
-            .map(|d| Duration::from_millis(d.total_millis()))
+        let delay = engine
+            .next_deadline_ms()
+            .map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms)))
             .unwrap_or(Duration::from_millis(100))
             .min(Duration::from_millis(100));
+        // Do not sleep while bridge/engine work is pending.
+        let pending_work = flows.values().any(|flow| !flow.inbound.is_empty())
+            || flows.keys().any(|id| engine.read_ready_len(*id) > 0);
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
@@ -575,32 +559,27 @@ async fn run_stack(
                             ))));
                             continue;
                         };
-                        let mut socket = tcp::Socket::new(
-                            tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
-                            tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
-                        );
-                        apply_congestion(&mut socket, &stack_options.tcp_congestion_control);
-                        let local = IpListenEndpoint {
-                            addr: Some(IpAddress::from(src_ip)),
-                            port: alloc_port(),
-                        };
-                        let remote = IpEndpoint::new(IpAddress::from(dst.ip()), dst.port());
-                        if socket.connect(iface.context(), remote, local).is_err() {
-                            let _ = reply.send(Err(msg(format!(
-                                "endpoint {tag}: connect to {dst} failed"
-                            ))));
-                            continue;
+                        let local = (src_ip, alloc_port());
+                        match engine.connect(local, (dst.ip(), dst.port()), now_ms) {
+                            Some(id) => {
+                                let (to_bridge, _from_stack) = mpsc::channel::<Vec<u8>>(1);
+                                flows.insert(id, TcpFlow {
+                                    to_bridge,
+                                    inbound: VecDeque::new(),
+                                    bridge_eof: false,
+                                    notified_eof: false,
+                                    close_write_sent: false,
+                                    pending_read: VecDeque::new(),
+                                    pending: Some(reply),
+                                    deadline: Instant::now() + CONNECT_TIMEOUT,
+                                });
+                            }
+                            None => {
+                                let _ = reply.send(Err(msg(format!(
+                                    "endpoint {tag}: connect to {dst} failed"
+                                ))));
+                            }
                         }
-                        let handle = sockets.add(socket);
-                        let (to_bridge, _from_stack) = mpsc::channel::<Vec<u8>>(1);
-                        flows.insert(handle, TcpFlow {
-                            to_bridge,
-                            inbound: VecDeque::new(),
-                            bridge_eof: false,
-                            notified_eof: false,
-                            pending: Some(reply),
-                            deadline: Instant::now() + CONNECT_TIMEOUT,
-                        });
                     }
                     Cmd::RegisterUdp { reply } => {
                         let local_port = alloc_port();
@@ -670,14 +649,20 @@ async fn run_stack(
                     continue;
                 }
                 handle_inner(
-                    &tag, &mut device, &mut sockets, &mut flows, &flow_tx,
+                    &tag, &local_ips, &mut engine, &mut flows, &flow_tx,
                     &mut udp_regs, &udp_port_owner, &mut udp_nat, &udp_reply_tx, &forwarder,
-                    &stack_options, packet,
+                    &stack_options, &packet_out, mtu, now_ms, packet,
                 );
             }
             reply = udp_reply_rx.recv() => {
-                if let Some(((client_ip, client_port), source, payload)) = reply {
-                    if let Ok(src_ip) = source.host.parse::<IpAddr>() {
+                if let Some(((client_ip, client_port), orig_dst, source, payload)) = reply {
+                    if let Ok(mut src_ip) = source.host.parse::<IpAddr>() {
+                        // Loopback-rewritten destination: present
+                        // the reply from the tunnel address the
+                        // client sent to.
+                        if src_ip.is_loopback() && local_ips.contains(&orig_dst) {
+                            src_ip = orig_dst;
+                        }
                         let packet = common::build_udp_packet(
                             src_ip, source.port, client_ip, client_port, &payload,
                         );
@@ -689,50 +674,68 @@ async fn run_stack(
             }
             msg = flow_rx.recv() => {
                 match msg {
-                    Some(FlowMsg::Data(handle, data)) => {
-                        if let Some(flow) = flows.get_mut(&handle) {
-                            flow.inbound.extend(data);
+                    Some(FlowMsg::Data(id, data)) => {
+                        if let Some(flow) = flows.get_mut(&id) {
+                            if flow.inbound.len() < 256 * 1024 {
+                                flow.inbound.extend(data);
+                            }
                         }
                     }
-                    Some(FlowMsg::Eof(handle)) => {
-                        if let Some(flow) = flows.get_mut(&handle) {
+                    Some(FlowMsg::Eof(id)) => {
+                        if let Some(flow) = flows.get_mut(&id) {
                             flow.bridge_eof = true;
                         }
                     }
-                    Some(FlowMsg::Abort(handle)) => {
-                        if flows.remove(&handle).is_some() {
-                            sockets.get_mut::<tcp::Socket>(handle).abort();
-                            sockets.remove(handle);
+                    Some(FlowMsg::Abort(id)) => {
+                        if flows.remove(&id).is_some() {
+                            engine.abort(id, now_ms);
                         }
                     }
                     None => break,
                 }
             }
-            _ = tokio::time::sleep(delay) => {}
+            _ = tokio::time::sleep(if pending_work { Duration::ZERO } else { delay }) => {}
         }
+    }
+}
+
+/// Own tunnel address rewritten to loopback for routed
+/// server flows (adapter.JudgeHostFlow).
+fn host_flow_dst(local_ips: &[IpAddr], dst: IpAddr) -> String {
+    if local_ips.contains(&dst) {
+        if dst.is_ipv6() {
+            "::1".to_string()
+        } else {
+            "127.0.0.1".to_string()
+        }
+    } else {
+        dst.to_string()
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_inner(
     tag: &str,
-    device: &mut QueueDevice,
-    sockets: &mut SocketSet,
-    flows: &mut HashMap<SocketHandle, TcpFlow>,
+    local_ips: &[IpAddr],
+    engine: &mut TcpEngine,
+    flows: &mut HashMap<ConnId, TcpFlow>,
     flow_tx: &mpsc::Sender<FlowMsg>,
     udp_regs: &mut HashMap<u16, UdpReg>,
     udp_port_owner: &HashMap<u16, u16>,
     udp_nat: &mut UdpNatMap,
-    udp_reply_tx: &mpsc::Sender<((IpAddr, u16), UdpAddr, Vec<u8>)>,
+    udp_reply_tx: &mpsc::Sender<UdpReply>,
     forwarder: &Option<Forwarder>,
     stack_options: &StackOptions,
+    packet_out: &mpsc::Sender<Vec<u8>>,
+    mtu: usize,
+    now_ms: u64,
     packet: Vec<u8>,
 ) {
-    let Some(parsed) = transport::stack::parse_ip(&packet) else {
+    let Some(parsed) = parse_ip(&packet) else {
         return;
     };
     let payload = &packet[parsed.payload_offset.min(packet.len())..];
-    if parsed.protocol == 17 && payload.len() >= 8 {
+    if parsed.protocol == PROTO_UDP && payload.len() >= 8 {
         let src_port = u16::from_be_bytes([payload[0], payload[1]]);
         let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
         let base_port = if udp_regs.contains_key(&dst_port) {
@@ -755,12 +758,17 @@ fn handle_inner(
         if let Some(forwarder) = forwarder {
             // Server-side UDP NAT through the engine router.
             let client = (parsed.src, src_port);
+            let orig_dst = parsed.dst;
             let reply_tx = udp_nat.entry(client).or_insert_with(|| {
                 let (tx, mut rx) = mpsc::channel::<(UdpAddr, Vec<u8>)>(1024);
                 let udp_reply_tx = udp_reply_tx.clone();
                 tokio::spawn(async move {
                     while let Some((source, payload)) = rx.recv().await {
-                        if udp_reply_tx.send((client, source, payload)).await.is_err() {
+                        if udp_reply_tx
+                            .send((client, orig_dst, source, payload))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -773,7 +781,7 @@ fn handle_inner(
             let nat_max = forwarder.udp_nat_max;
             let mapping = forwarder.udp_mapping;
             let filtering = forwarder.udp_filtering;
-            let dst = UdpAddr::new(parsed.dst.to_string(), dst_port);
+            let dst = UdpAddr::new(host_flow_dst(local_ips, parsed.dst), dst_port);
             let payload = payload[8..].to_vec();
             let sink = ReplySink::Channel(reply_tx.clone());
             tokio::spawn(async move {
@@ -786,8 +794,9 @@ fn handle_inner(
             });
             return;
         }
+        return;
     }
-    if parsed.protocol == 6 && payload.len() >= 20 {
+    if parsed.protocol == PROTO_TCP && payload.len() >= 20 {
         let flags = payload[13];
         let syn = flags & 0x02 != 0;
         let ack = flags & 0x10 != 0;
@@ -795,41 +804,24 @@ fn handle_inner(
             if let Some(forwarder) = forwarder {
                 let src_port = u16::from_be_bytes([payload[0], payload[1]]);
                 let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
-                let known = flows.keys().any(|handle| {
-                    let socket = sockets.get::<tcp::Socket>(*handle);
-                    socket.remote_endpoint()
-                        == Some(IpEndpoint::new(IpAddress::from(parsed.src), src_port))
-                        && socket.local_endpoint().map(|e| e.port) == Some(dst_port)
-                });
-                if !known {
-                    let mut socket = tcp::Socket::new(
-                        tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
-                        tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
-                    );
-                    apply_congestion(&mut socket, &stack_options.tcp_congestion_control);
-                    let listen = IpListenEndpoint {
-                        addr: Some(IpAddress::from(parsed.dst)),
-                        port: dst_port,
-                    };
-                    if socket.listen(listen).is_ok() {
-                        let handle = sockets.add(socket);
+                if let Some(id) = engine.accept_syn(&packet, now_ms) {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = flows.entry(id) {
                         let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
-                        flows.insert(
-                            handle,
-                            TcpFlow {
-                                to_bridge,
-                                inbound: VecDeque::new(),
-                                bridge_eof: false,
-                                notified_eof: false,
-                                pending: None,
-                                deadline: Instant::now() + CONNECT_TIMEOUT,
-                            },
-                        );
+                        entry.insert(TcpFlow {
+                            to_bridge,
+                            inbound: VecDeque::new(),
+                            bridge_eof: false,
+                            notified_eof: false,
+                            close_write_sent: false,
+                            pending_read: VecDeque::new(),
+                            pending: None,
+                            deadline: Instant::now() + CONNECT_TIMEOUT,
+                        });
                         // Bridge accepted flow to the engine router.
-                        let stream = bridge_stream(handle, from_stack, flow_tx.clone());
+                        let stream = bridge_stream(id, from_stack, flow_tx.clone());
                         let engine = forwarder.engine.clone();
                         let target = Target {
-                            host: parsed.dst.to_string(),
+                            host: host_flow_dst(local_ips, parsed.dst),
                             port: dst_port,
                             network: "tcp".into(),
                             inbound: forwarder.inbound.clone(),
@@ -846,8 +838,16 @@ fn handle_inner(
                                     let (mut a_read, mut a_write) = tokio::io::split(stream);
                                     let (mut b_read, mut b_write) = tokio::io::split(upstream);
                                     let _ = tokio::join!(
-                                        tokio::io::copy(&mut a_read, &mut b_write),
-                                        tokio::io::copy(&mut b_read, &mut a_write),
+                                        async {
+                                            let _ =
+                                                tokio::io::copy(&mut a_read, &mut b_write).await;
+                                            let _ = b_write.shutdown().await;
+                                        },
+                                        async {
+                                            let _ =
+                                                tokio::io::copy(&mut b_read, &mut a_write).await;
+                                            let _ = a_write.shutdown().await;
+                                        },
                                     );
                                 }
                                 Err(_e) => {
@@ -858,13 +858,53 @@ fn handle_inner(
                     }
                 }
             }
+            return;
         }
+        engine.input(&packet, now_ms);
+        return;
     }
-    device.rx.push_back(packet);
+    if parsed.protocol == PROTO_ICMPV4 || parsed.protocol == PROTO_ICMPV6 {
+        let echo = matches!(
+            (parsed.protocol, payload.first()),
+            (PROTO_ICMPV4, Some(8)) | (PROTO_ICMPV6, Some(128))
+        );
+        if echo && payload.len() >= 8 {
+            if local_ips.contains(&parsed.dst) {
+                let reply = common::build_icmp_echo_reply(&packet);
+                if !reply.is_empty() && reply.len() <= mtu {
+                    let _ = packet_out.try_send(reply);
+                }
+            } else if let Some(forwarder) = forwarder {
+                // Server endpoint ICMP: route through the
+                // engine (direct ping port / flow outbound);
+                // no fake reply when it cannot be carried.
+                let identifier = u16::from_be_bytes([payload[4], payload[5]]);
+                let sequence = u16::from_be_bytes([payload[6], payload[7]]);
+                let data = payload[8..].to_vec();
+                let engine = forwarder.engine.clone();
+                let inbound = forwarder.inbound.clone();
+                let packet_out = packet_out.clone();
+                let (src, dst) = (parsed.src, parsed.dst);
+                tokio::spawn(async move {
+                    if let Ok(Some(reply)) = engine
+                        .icmp_echo(&inbound, src, dst, identifier, sequence, &data)
+                        .await
+                    {
+                        if !reply.is_empty() && reply.len() <= mtu {
+                            let _ = packet_out.try_send(reply);
+                        }
+                    }
+                });
+            }
+            return;
+        }
+        // ICMP errors: PMTU for inner TCP flows.
+        engine.input_icmp(&packet, now_ms);
+    }
 }
 
 fn bridge_stream(
-    handle: SocketHandle,
+    id: ConnId,
     mut from_stack: mpsc::Receiver<Vec<u8>>,
     to_stack: mpsc::Sender<FlowMsg>,
 ) -> BoxStream {
@@ -878,7 +918,7 @@ fn bridge_stream(
                     match chunk {
                         Some(data) if !data.is_empty() => {
                             if server_side.write_all(&data).await.is_err() {
-                                let _ = to_stack.send(FlowMsg::Abort(handle)).await;
+                                let _ = to_stack.send(FlowMsg::Abort(id)).await;
                                 return;
                             }
                         }
@@ -891,7 +931,7 @@ fn bridge_stream(
                 read = server_side.read(&mut buf) => {
                     match read {
                         Ok(0) | Err(_) => {
-                            let _ = to_stack.send(FlowMsg::Eof(handle)).await;
+                            let _ = to_stack.send(FlowMsg::Eof(id)).await;
                             if stack_eof {
                                 return;
                             }
@@ -907,7 +947,7 @@ fn bridge_stream(
                             }
                         }
                         Ok(n) => {
-                            if to_stack.send(FlowMsg::Data(handle, buf[..n].to_vec())).await.is_err() {
+                            if to_stack.send(FlowMsg::Data(id, buf[..n].to_vec())).await.is_err() {
                                 return;
                             }
                         }

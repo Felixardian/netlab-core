@@ -2,6 +2,7 @@
 //! (official: `common/`, `adapter/` address types).
 
 pub mod addr;
+pub mod egress;
 pub mod error;
 pub mod local_dns;
 pub mod log;
@@ -9,9 +10,13 @@ pub mod platform;
 pub mod stream;
 
 pub use addr::{
-    build_icmp_echo_packet, build_icmp_echo_reply, build_icmp_unreachable, build_udp_packet, is_ip,
-    parse_socksaddr, socks_udp_decode, socks_udp_encode, socksaddr, split_host_port,
-    HostEnvironment, Target, TargetMeta, UdpAddr,
+    build_icmp_echo_packet, build_icmp_echo_reply, build_icmp_packet, build_icmp_unreachable,
+    build_udp_packet, is_ip, parse_socksaddr, socks_udp_decode, socks_udp_encode, socksaddr,
+    split_host_port, HostEnvironment, Target, TargetMeta, UdpAddr,
+};
+pub use egress::{
+    classify_egress, classify_in, egress_class_alive, egress_prefixes, egress_snapshot,
+    is_global_unicast, EgressPrefix,
 };
 pub use error::{msg, CoreError};
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};

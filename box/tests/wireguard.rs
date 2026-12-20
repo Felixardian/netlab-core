@@ -418,6 +418,7 @@ async fn wireguard_real_chain_tcp_and_udp_echo() {
                          "listen": "127.0.0.1", "listen_port": 0}}],
           "endpoints": [{{
             "type": "wireguard", "tag": "wg",
+            "tcp_congestion_control": "bbr",
             "address": ["10.0.0.2/24"],
             "private_key": "{client_priv}",
             "peers": [{{

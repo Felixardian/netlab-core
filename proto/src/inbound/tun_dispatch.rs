@@ -14,6 +14,19 @@
 //! 30s visiting at most 2048 entries, judging hold 512 packets
 //! total / 128 per flow, selector range 49152..=65535.
 //!
+//! Accepted UDP is integrated here (batch 3): the dispatcher
+//! owns the NAT session grouping (mapping mode + egress
+//! interface class), the return path (filtering, domain
+//! unmapping honoring `udp_disable_domain_unmapping`, packet
+//! synthesis), ICMP-error effects on sessions, and session
+//! expiry/cap; the engine packet connection remains the
+//! transport. Non-echo ICMP is judged and packet-forwarded
+//! through flow ports (bridge/endpoint/direct ping port);
+//! accepted (proxy) non-echo ICMP is dropped counted, as no
+//! proxy protocol carries ICMP upstream either. Non-unicast
+//! destinations drop before judging (sing-tun dropNonUnicast),
+//! except multicast UDP when `forward_multicast` is set.
+//!
 //! Deviations from sing-tun, stated explicitly:
 //! - Fragments are reassembled before dispatch (existing TUN
 //!   behavior), so the dispatcher's fragment table /
@@ -74,6 +87,16 @@ pub struct DispatcherStats {
     pub selector_exhausted: u64,
     pub expired: u64,
     pub evicted: u64,
+    pub udp_accepted: u64,
+    pub udp_returned: u64,
+    pub udp_reply_filtered: u64,
+    pub udp_unmapped: u64,
+    pub udp_sessions_evicted: u64,
+    pub icmp_non_echo_forwarded: u64,
+    pub icmp_error_translated: u64,
+    pub icmp_error_dropped: u64,
+    pub non_unicast_dropped: u64,
+    pub multicast_forwarded: u64,
 }
 
 #[derive(Default)]
@@ -99,6 +122,16 @@ struct StatsInner {
     selector_exhausted: std::sync::atomic::AtomicU64,
     expired: std::sync::atomic::AtomicU64,
     evicted: std::sync::atomic::AtomicU64,
+    udp_accepted: std::sync::atomic::AtomicU64,
+    udp_returned: std::sync::atomic::AtomicU64,
+    udp_reply_filtered: std::sync::atomic::AtomicU64,
+    udp_unmapped: std::sync::atomic::AtomicU64,
+    udp_sessions_evicted: std::sync::atomic::AtomicU64,
+    icmp_non_echo_forwarded: std::sync::atomic::AtomicU64,
+    icmp_error_translated: std::sync::atomic::AtomicU64,
+    icmp_error_dropped: std::sync::atomic::AtomicU64,
+    non_unicast_dropped: std::sync::atomic::AtomicU64,
+    multicast_forwarded: std::sync::atomic::AtomicU64,
 }
 
 impl StatsInner {
@@ -126,6 +159,16 @@ impl StatsInner {
             selector_exhausted: self.selector_exhausted.load(Relaxed),
             expired: self.expired.load(Relaxed),
             evicted: self.evicted.load(Relaxed),
+            udp_accepted: self.udp_accepted.load(Relaxed),
+            udp_returned: self.udp_returned.load(Relaxed),
+            udp_reply_filtered: self.udp_reply_filtered.load(Relaxed),
+            udp_unmapped: self.udp_unmapped.load(Relaxed),
+            udp_sessions_evicted: self.udp_sessions_evicted.load(Relaxed),
+            icmp_non_echo_forwarded: self.icmp_non_echo_forwarded.load(Relaxed),
+            icmp_error_translated: self.icmp_error_translated.load(Relaxed),
+            icmp_error_dropped: self.icmp_error_dropped.load(Relaxed),
+            non_unicast_dropped: self.non_unicast_dropped.load(Relaxed),
+            multicast_forwarded: self.multicast_forwarded.load(Relaxed),
         }
     }
     fn bump(counter: &std::sync::atomic::AtomicU64) {
@@ -147,10 +190,13 @@ pub enum DispatchOutput {
     Dns {
         packet: Vec<u8>,
     },
-    /// Accepted UDP packet for the engine NAT/session path.
+    /// Accepted UDP packet for the engine packet-connection
+    /// path; `session` is the dispatcher NAT session whose
+    /// return path replies must use.
     Udp {
         packet: Vec<u8>,
         verdict: FlowVerdict,
+        session: Option<u64>,
     },
     /// Accepted ICMP echo for the legacy icmp_echo path
     /// (only when no flow port carried it).
@@ -229,8 +275,38 @@ struct FlowState {
     last_reverse: Option<Instant>,
 }
 
+struct AcceptState {
+    verdict: FlowVerdict,
+    udp_session: Option<u64>,
+}
+
+/// Dispatcher-owned accepted-UDP NAT session (sing-tun
+/// udp_nat.go session + route/conn.go NAT unmapping state).
+struct UdpAcceptSession {
+    client: SocketAddr,
+    /// First packet destination (origin for unmapping).
+    origin: SocketAddr,
+    /// First verdict target host/port (domain or IP).
+    target_host: String,
+    target_port: u16,
+    disable_unmapping: bool,
+    contacted_addrs: HashSet<IpAddr>,
+    contacted: HashSet<SocketAddr>,
+    refs: usize,
+    last_active: Instant,
+    closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct UdpSessionKey {
+    client: SocketAddr,
+    dst_ip: Option<IpAddr>,
+    dst_port: Option<u16>,
+    egress_class: u32,
+}
+
 enum EntryKind {
-    Accept(Box<FlowVerdict>),
+    Accept(Box<AcceptState>),
     Flow(Box<FlowState>),
     Reject(option::RejectMethod),
     Drop,
@@ -260,6 +336,9 @@ struct Inner {
     reverse: HashMap<ReverseKey, FlowKey>,
     mappings: HashMap<MappingKey, MappingState>,
     attached: HashMap<usize, AttachedPort>,
+    udp_sessions: HashMap<UdpSessionKey, u64>,
+    udp_by_id: HashMap<u64, (UdpSessionKey, Arc<Mutex<UdpAcceptSession>>)>,
+    next_udp_session: u64,
     selector_counter: u32,
     last_sweep: Instant,
     exhausted_log_at: Option<Instant>,
@@ -272,6 +351,13 @@ pub struct DispatcherConfig {
     pub udp_mapping: NatBehavior,
     pub udp_filtering: NatBehavior,
     pub icmp_timeout: Duration,
+    /// Accepted-UDP session cap (tun udp_nat_max; 0 = 16384).
+    pub udp_nat_max: u32,
+    /// sing-tun StackOptions.ForwardMulticast (no sing-box
+    /// config surface sets it; default false drops multicast).
+    pub forward_multicast: bool,
+    /// TUN subnet broadcast address (dropNonUnicast).
+    pub broadcast_addr: Option<Ipv4Addr>,
 }
 
 impl Default for DispatcherConfig {
@@ -282,6 +368,9 @@ impl Default for DispatcherConfig {
             udp_mapping: NatBehavior::EndpointIndependent,
             udp_filtering: NatBehavior::EndpointIndependent,
             icmp_timeout: DEFAULT_ICMP_TIMEOUT,
+            udp_nat_max: 0,
+            forward_multicast: false,
+            broadcast_addr: None,
         }
     }
 }
@@ -424,14 +513,18 @@ fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
             0,
         ),
         // ICMP identifier is the selector on both sides
-        // (sing-tun flow_nat.go): forward key and reverse key
-        // both carry it as the port.
-        PROTO_ICMPV4 | PROTO_ICMPV6 if payload.len() >= 8 => (
-            u16::from_be_bytes([payload[4], payload[5]]),
-            u16::from_be_bytes([payload[4], payload[5]]),
-            0,
-            payload[0],
-        ),
+        // (sing-tun flow_nat.go) for echo and the other
+        // identifier-carrying informational types; the rest
+        // key by type/code so distinct non-echo flows do not
+        // collide on a zero identifier.
+        PROTO_ICMPV4 | PROTO_ICMPV6 if payload.len() >= 8 => {
+            let selector = if icmp_has_identifier(parsed.protocol, payload[0]) {
+                u16::from_be_bytes([payload[4], payload[5]])
+            } else {
+                ((payload[0] as u16) << 8) | payload[1] as u16
+            };
+            (selector, selector, 0, payload[0])
+        }
         _ => return None,
     };
     Some(PacketInfo {
@@ -446,6 +539,81 @@ fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
 
 fn is_icmp(protocol: u8) -> bool {
     protocol == PROTO_ICMPV4 || protocol == PROTO_ICMPV6
+}
+
+fn icmp_has_identifier(protocol: u8, icmp_type: u8) -> bool {
+    match protocol {
+        // echo, timestamp, information, address mask.
+        PROTO_ICMPV4 => matches!(icmp_type, 0 | 8 | 13 | 14 | 15 | 16 | 17 | 18),
+        // echo only; ND/MLD carry no identifier.
+        _ => matches!(icmp_type, 128 | 129),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IcmpKind {
+    Echo,
+    EchoReply,
+    Error,
+    /// Informational non-echo (timestamp, traceroute, ...):
+    /// judged and packet-forwarded through flow ports.
+    Info,
+    /// Link-local control (ND/MLD/router discovery): never
+    /// forwarded, dropped counted.
+    LocalLink,
+}
+
+fn icmp_kind(protocol: u8, icmp_type: u8) -> IcmpKind {
+    match protocol {
+        PROTO_ICMPV4 => match icmp_type {
+            8 => IcmpKind::Echo,
+            0 => IcmpKind::EchoReply,
+            3 | 4 | 5 | 11 | 12 => IcmpKind::Error,
+            9 | 10 => IcmpKind::LocalLink,
+            _ => IcmpKind::Info,
+        },
+        _ => match icmp_type {
+            128 => IcmpKind::Echo,
+            129 => IcmpKind::EchoReply,
+            1..=4 => IcmpKind::Error,
+            130 | 131 | 132 | 133 | 134 | 135 | 136 | 137 | 143 => IcmpKind::LocalLink,
+            _ => IcmpKind::Info,
+        },
+    }
+}
+
+/// Embedded packet of an ICMP error (header + 8 bytes quote
+/// may truncate the transport header; selectors still parse).
+fn embedded_info(packet: &[u8]) -> Option<(PacketInfo, usize)> {
+    let parsed = parse_ip(packet)?;
+    if icmp_kind(parsed.protocol, *packet.get(parsed.payload_offset)?) != IcmpKind::Error {
+        return None;
+    }
+    let offset = parsed.payload_offset + 8;
+    let embedded = packet.get(offset..)?;
+    let info = packet_info(embedded).or_else(|| {
+        let inner = parse_ip(embedded)?;
+        let payload = embedded.get(inner.payload_offset..)?;
+        let (src_port, dst_port) = match inner.protocol {
+            PROTO_TCP | PROTO_UDP if payload.len() >= 4 => (
+                u16::from_be_bytes([payload[0], payload[1]]),
+                u16::from_be_bytes([payload[2], payload[3]]),
+            ),
+            PROTO_ICMPV4 | PROTO_ICMPV6 if payload.len() >= 6 => {
+                (u16::from_be_bytes([payload[4], payload[5]]), 0)
+            }
+            _ => return None,
+        };
+        Some(PacketInfo {
+            protocol: inner.protocol,
+            source: SocketAddr::new(inner.src, src_port),
+            destination: SocketAddr::new(inner.dst, dst_port),
+            payload_offset: inner.payload_offset,
+            tcp_flags: 0,
+            icmp_type: 0,
+        })
+    })?;
+    Some((info, offset))
 }
 
 fn checksum(data: &[u8]) -> u16 {
@@ -806,6 +974,9 @@ impl FlowDispatcher {
                 reverse: HashMap::new(),
                 mappings: HashMap::new(),
                 attached: HashMap::new(),
+                udp_sessions: HashMap::new(),
+                udp_by_id: HashMap::new(),
+                next_udp_session: 1,
                 selector_counter: 0,
                 last_sweep: Instant::now(),
                 exhausted_log_at: None,
@@ -853,15 +1024,45 @@ impl FlowDispatcher {
         let Some(info) = packet_info(&packet) else {
             return Begin::Unhandled(packet);
         };
-        // Only echo ICMP is judged; errors/non-echo go to the
-        // stack (PMTU), as before.
+        // Non-unicast destinations drop before judging
+        // (sing-tun dropNonUnicast), except multicast UDP
+        // under ForwardMulticast. Deviation: loopback
+        // destinations are judged (packet-channel hosts and
+        // the bench harness address local services through
+        // the tun; on a real device loopback traffic never
+        // enters the tun, so this is unobservable there).
+        let dst_ip = info.destination.ip();
+        let multicast_udp =
+            self.config.forward_multicast && info.protocol == PROTO_UDP && dst_ip.is_multicast();
+        if multicast_udp {
+            StatsInner::bump(&self.stats.multicast_forwarded);
+        } else if (!common::is_global_unicast(dst_ip) && !dst_ip.is_loopback())
+            || self
+                .config
+                .broadcast_addr
+                .is_some_and(|broadcast| dst_ip == IpAddr::V4(broadcast))
+        {
+            StatsInner::bump(&self.stats.non_unicast_dropped);
+            return Begin::Outputs(vec![DispatchOutput::Consumed]);
+        }
         if is_icmp(info.protocol) {
-            let echo = match info.protocol {
-                PROTO_ICMPV4 => info.icmp_type == 8,
-                _ => info.icmp_type == 128,
-            };
-            if !echo {
-                return Begin::Unhandled(packet);
+            match icmp_kind(info.protocol, info.icmp_type) {
+                IcmpKind::Echo | IcmpKind::Info => {}
+                IcmpKind::EchoReply | IcmpKind::LocalLink => {
+                    // Unsolicited echo replies and link-local
+                    // control (ND/MLD/router discovery) are
+                    // never forwarded.
+                    StatsInner::bump(&self.stats.icmp_error_dropped);
+                    return Begin::Outputs(vec![DispatchOutput::Consumed]);
+                }
+                IcmpKind::Error => {
+                    if let Some(outputs) = self.handle_ingress_icmp_error(&packet) {
+                        return Begin::Outputs(outputs);
+                    }
+                    // Not for a dispatcher flow/session: the
+                    // stack owns it (PMTU for accepted TCP).
+                    return Begin::Unhandled(packet);
+                }
             }
         }
         let key = FlowKey {
@@ -872,7 +1073,7 @@ impl FlowDispatcher {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         if let Some(entry) = inner.entries.get(&key) {
-            if self.entry_expired(entry, now) {
+            if self.entry_expired(&inner, entry, now) {
                 self.remove_entry(&mut inner, key, FlowCloseReason::Timeout);
             } else {
                 StatsInner::bump(&self.stats.cache_hits);
@@ -933,7 +1134,7 @@ impl FlowDispatcher {
                 continue;
             };
             if let Some(entry) = inner.entries.get(&key) {
-                if self.entry_expired(entry, now) {
+                if self.entry_expired(&inner, entry, now) {
                     self.remove_entry(&mut inner, key, FlowCloseReason::Timeout);
                 } else {
                     outputs.extend(self.handle_hit(&mut inner, key, &info, packet, now));
@@ -946,7 +1147,7 @@ impl FlowDispatcher {
         outputs
     }
 
-    fn entry_expired(&self, entry: &Entry, now: Instant) -> bool {
+    fn entry_expired(&self, inner: &Inner, entry: &Entry, now: Instant) -> bool {
         if let EntryKind::Flow(flow) = &entry.kind {
             if flow.closed {
                 return true;
@@ -964,6 +1165,17 @@ impl FlowDispatcher {
                 }
             }
         }
+        // Accepted-UDP reply activity extends the entry.
+        if let EntryKind::Accept(state) = &entry.kind {
+            if let Some(id) = state.udp_session {
+                if let Some((_, session)) = inner.udp_by_id.get(&id) {
+                    let session = session.lock().unwrap();
+                    if !session.closed && now <= session.last_active + entry.idle {
+                        return false;
+                    }
+                }
+            }
+        }
         true
     }
 
@@ -971,7 +1183,13 @@ impl FlowDispatcher {
         if inner.entries.len() >= FLOW_TABLE_CAPACITY && !inner.entries.contains_key(&key) {
             self.evict_entries(inner, now);
         }
-        inner.entries.insert(key, entry);
+        if let Some(old) = inner.entries.insert(key, entry) {
+            if let EntryKind::Accept(state) = old.kind {
+                if let Some(id) = state.udp_session {
+                    self.detach_udp_session(inner, id);
+                }
+            }
+        }
     }
 
     fn evict_entries(&self, inner: &mut Inner, now: Instant) {
@@ -982,7 +1200,7 @@ impl FlowDispatcher {
             let Some(entry) = inner.entries.get(&key) else {
                 continue;
             };
-            if self.entry_expired(entry, now) {
+            if self.entry_expired(inner, entry, now) {
                 self.remove_entry(inner, key, FlowCloseReason::Timeout);
                 freed = true;
             } else if oldest.is_none_or(|(_, deadline)| entry.deadline < deadline) {
@@ -1004,6 +1222,12 @@ impl FlowDispatcher {
         let flow = match entry.kind {
             EntryKind::Flow(flow) => Some(flow),
             EntryKind::Tombstone(flow) => flow,
+            EntryKind::Accept(state) => {
+                if let Some(id) = state.udp_session {
+                    self.detach_udp_session(inner, id);
+                }
+                None
+            }
             _ => None,
         };
         if let Some(mut flow) = flow {
@@ -1049,6 +1273,32 @@ impl FlowDispatcher {
             entry.kind = match kind {
                 EntryKind::Flow(flow) => EntryKind::Tombstone(Some(flow)),
                 EntryKind::Tombstone(flow) => EntryKind::Tombstone(flow),
+                EntryKind::Accept(state) => {
+                    if let Some(id) = state.udp_session {
+                        // detach after releasing the entry borrow
+                        // is impossible here; refs are decremented
+                        // inline via the session table.
+                        let remove = match inner.udp_by_id.get(&id) {
+                            Some((_, session)) => {
+                                let mut session = session.lock().unwrap();
+                                session.refs = session.refs.saturating_sub(1);
+                                if session.refs == 0 {
+                                    session.closed = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            None => false,
+                        };
+                        if remove {
+                            if let Some((key, _)) = inner.udp_by_id.remove(&id) {
+                                inner.udp_sessions.remove(&key);
+                            }
+                        }
+                    }
+                    EntryKind::Tombstone(None)
+                }
                 _ => EntryKind::Tombstone(None),
             };
             entry.idle = TOMBSTONE_TIMEOUT;
@@ -1072,8 +1322,13 @@ impl FlowDispatcher {
                 }
             }
             self.tombstone(&mut inner, key, now);
+        } else if matches!(
+            inner.entries.get(&key).map(|entry| &entry.kind),
+            Some(EntryKind::Accept(state)) if state.udp_session.is_some()
+        ) {
+            self.tombstone(&mut inner, key, now);
         } else {
-            inner.entries.remove(&key);
+            self.remove_entry(&mut inner, key, FlowCloseReason::Reset);
         }
     }
 
@@ -1133,7 +1388,7 @@ impl FlowDispatcher {
                 inner.entries.insert(key, entry);
                 outputs
             }
-            EntryKind::Accept(verdict) => {
+            EntryKind::Accept(state) => {
                 if info.protocol == PROTO_TCP && info.tcp_flags & 0x02 == 0 {
                     // Established/stray TCP: stack owns it now,
                     // the accept entry is done (sing-tun
@@ -1144,9 +1399,33 @@ impl FlowDispatcher {
                     }];
                 }
                 entry.deadline = now + entry.idle;
-                let verdict = (**verdict).clone();
+                if is_icmp(info.protocol)
+                    && icmp_kind(info.protocol, info.icmp_type) == IcmpKind::Info
+                {
+                    inner.entries.insert(key, entry);
+                    StatsInner::bump(&self.stats.icmp_error_dropped);
+                    return vec![DispatchOutput::Consumed];
+                }
+                let verdict = state.verdict.clone();
+                // Session may have been evicted/closed by an
+                // ICMP error: recreate on this packet.
+                let mut session = state.udp_session;
+                if info.protocol == PROTO_UDP {
+                    let alive = session.is_some_and(|id| {
+                        inner
+                            .udp_by_id
+                            .get(&id)
+                            .is_some_and(|(_, s)| !s.lock().unwrap().closed)
+                    });
+                    if !alive {
+                        session = Some(self.attach_udp_session(inner, info, &verdict, now));
+                        state.udp_session = session;
+                    } else if let Some(id) = session {
+                        self.touch_udp_session(inner, id, info, now);
+                    }
+                }
                 inner.entries.insert(key, entry);
-                vec![self.accept_output(info, packet, verdict)]
+                vec![self.accept_output(info, packet, verdict, session)]
             }
             EntryKind::Reject(method) => {
                 let method = *method;
@@ -1180,9 +1459,14 @@ impl FlowDispatcher {
         info: &PacketInfo,
         packet: Vec<u8>,
         verdict: FlowVerdict,
+        session: Option<u64>,
     ) -> DispatchOutput {
         match info.protocol {
-            PROTO_UDP => DispatchOutput::Udp { packet, verdict },
+            PROTO_UDP => DispatchOutput::Udp {
+                packet,
+                verdict,
+                session,
+            },
             PROTO_ICMPV4 | PROTO_ICMPV6 => {
                 if verdict.local_stack {
                     DispatchOutput::Stack {
@@ -1254,6 +1538,363 @@ impl FlowDispatcher {
         }
     }
 
+    fn udp_session_key(&self, info: &PacketInfo) -> UdpSessionKey {
+        UdpSessionKey {
+            client: info.source,
+            dst_ip: match self.config.udp_mapping {
+                NatBehavior::EndpointIndependent => None,
+                _ => Some(info.destination.ip()),
+            },
+            dst_port: match self.config.udp_mapping {
+                NatBehavior::AddressAndPortDependent => Some(info.destination.port()),
+                _ => None,
+            },
+            egress_class: match self.config.udp_mapping {
+                NatBehavior::EndpointIndependent => common::classify_egress(info.destination.ip()),
+                _ => 0,
+            },
+        }
+    }
+
+    /// Create or reuse the dispatcher NAT session for an
+    /// accepted UDP flow; records the contacted peer for
+    /// filtering. Returns the session id.
+    fn attach_udp_session(
+        &self,
+        inner: &mut Inner,
+        info: &PacketInfo,
+        verdict: &FlowVerdict,
+        now: Instant,
+    ) -> u64 {
+        let key = self.udp_session_key(info);
+        if let Some(&id) = inner.udp_sessions.get(&key) {
+            if let Some((_, session)) = inner.udp_by_id.get(&id) {
+                let mut session = session.lock().unwrap();
+                if !session.closed {
+                    session.refs += 1;
+                    session.last_active = now;
+                    session.contacted_addrs.insert(info.destination.ip());
+                    session.contacted.insert(info.destination);
+                    return id;
+                }
+            }
+            inner.udp_sessions.remove(&key);
+            inner.udp_by_id.remove(&id);
+        }
+        // Cap (tun udp_nat_max, sing-tun freelru): evict the
+        // least-recently-active session.
+        let max = if self.config.udp_nat_max == 0 {
+            FLOW_TABLE_CAPACITY
+        } else {
+            self.config.udp_nat_max as usize
+        };
+        while inner.udp_by_id.len() >= max {
+            let oldest = inner
+                .udp_by_id
+                .iter()
+                .min_by_key(|(_, (_, session))| session.lock().unwrap().last_active)
+                .map(|(id, (key, _))| (*id, *key));
+            match oldest {
+                Some((id, key)) => {
+                    if let Some((_, session)) = inner.udp_by_id.remove(&id) {
+                        session.lock().unwrap().closed = true;
+                    }
+                    inner.udp_sessions.remove(&key);
+                    StatsInner::bump(&self.stats.udp_sessions_evicted);
+                }
+                None => break,
+            }
+        }
+        let id = inner.next_udp_session;
+        inner.next_udp_session += 1;
+        let (target_host, target_port) = match &verdict.target {
+            Some(target) => (target.host.clone(), target.port),
+            None => (info.destination.ip().to_string(), info.destination.port()),
+        };
+        let session = Arc::new(Mutex::new(UdpAcceptSession {
+            client: info.source,
+            origin: info.destination,
+            target_host: target_host.clone(),
+            target_port,
+            disable_unmapping: verdict.udp_disable_domain_unmapping,
+            contacted_addrs: HashSet::from([info.destination.ip()]),
+            contacted: HashSet::from([info.destination]),
+            refs: 1,
+            last_active: now,
+            closed: false,
+        }));
+        inner.udp_sessions.insert(key, id);
+        inner.udp_by_id.insert(id, (key, session));
+        id
+    }
+
+    fn detach_udp_session(&self, inner: &mut Inner, id: u64) {
+        let remove = match inner.udp_by_id.get(&id) {
+            Some((_, session)) => {
+                let mut session = session.lock().unwrap();
+                session.refs = session.refs.saturating_sub(1);
+                if session.refs == 0 {
+                    session.closed = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if remove {
+            if let Some((key, _)) = inner.udp_by_id.remove(&id) {
+                inner.udp_sessions.remove(&key);
+            }
+        }
+    }
+
+    /// Record a forward packet on an existing session
+    /// (filtering contacted set + activity).
+    fn touch_udp_session(&self, inner: &Inner, id: u64, info: &PacketInfo, now: Instant) {
+        if let Some((_, session)) = inner.udp_by_id.get(&id) {
+            let mut session = session.lock().unwrap();
+            session.last_active = now;
+            session.contacted_addrs.insert(info.destination.ip());
+            session.contacted.insert(info.destination);
+        }
+        StatsInner::bump(&self.stats.udp_accepted);
+    }
+
+    /// Return path for accepted UDP replies (engine packet
+    /// connection -> dispatcher): NAT filtering, domain
+    /// unmapping, packet synthesis to the host. This is the
+    /// single NAT return path for accepted TUN UDP; the
+    /// engine session table only transports datagrams.
+    pub fn udp_reply(&self, session_id: u64, source: common::UdpAddr, payload: &[u8]) {
+        let now = Instant::now();
+        let session = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .udp_by_id
+                .get(&session_id)
+                .map(|(_, session)| session.clone())
+        };
+        let Some(session) = session else {
+            StatsInner::bump(&self.stats.udp_reply_filtered);
+            return;
+        };
+        let packet = {
+            let mut session = session.lock().unwrap();
+            if session.closed {
+                StatsInner::bump(&self.stats.udp_reply_filtered);
+                return;
+            }
+            // Domain unmapping (route/conn.go NAT packet conn):
+            // a reply from the session destination is presented
+            // as the original packet destination (FakeIP /
+            // override origin), unless
+            // udp_disable_domain_unmapping keeps the resolved
+            // IP and maps only an overridden port back.
+            let source_ip = source.ip();
+            let target_ip = session.target_host.parse::<IpAddr>().ok();
+            let from_destination = source.port == session.target_port
+                && match (target_ip, source_ip) {
+                    (Some(target), Some(reply)) => target == reply,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+            let (reply_ip, reply_port) = if from_destination && !session.disable_unmapping {
+                if source_ip != Some(session.origin.ip()) || source.port != session.origin.port() {
+                    StatsInner::bump(&self.stats.udp_unmapped);
+                }
+                (Some(session.origin.ip()), session.origin.port())
+            } else if from_destination && session.disable_unmapping {
+                // Unidirectional port NAT: keep resolved IP,
+                // map overridden port back to the origin port.
+                (source_ip, session.origin.port())
+            } else {
+                (source_ip, source.port)
+            };
+            // Filtering (sing-tun udp_nat.go allowPeer) applies
+            // to the presented source, as upstream where the
+            // NAT conn rewrites before the writer filters.
+            let allowed = match self.config.udp_filtering {
+                NatBehavior::EndpointIndependent => true,
+                NatBehavior::AddressDependent => {
+                    reply_ip.is_some_and(|ip| session.contacted_addrs.contains(&ip))
+                }
+                NatBehavior::AddressAndPortDependent => reply_ip
+                    .is_some_and(|ip| session.contacted.contains(&SocketAddr::new(ip, reply_port))),
+            };
+            if !allowed {
+                StatsInner::bump(&self.stats.udp_reply_filtered);
+                return;
+            }
+            let Some(reply_ip) = reply_ip else {
+                // Domain reply source with nothing to unmap to:
+                // cannot synthesize a packet.
+                StatsInner::bump(&self.stats.udp_reply_filtered);
+                return;
+            };
+            session.last_active = now;
+            common::build_udp_packet(
+                reply_ip,
+                reply_port,
+                session.client.ip(),
+                session.client.port(),
+                payload,
+            )
+        };
+        if !packet.is_empty() {
+            StatsInner::bump(&self.stats.udp_returned);
+            let _ = self.host_tx.try_send(packet);
+        }
+    }
+
+    /// Accepted-UDP session count (tests/stats).
+    pub fn udp_session_count(&self) -> usize {
+        self.inner.lock().unwrap().udp_by_id.len()
+    }
+
+    /// Ingress ICMP error (host-generated): translate and
+    /// forward through the matching flow port, or apply its
+    /// effect to an accepted UDP session. `None` = not ours,
+    /// the stack handles it (accepted-TCP PMTU).
+    fn handle_ingress_icmp_error(&self, packet: &[u8]) -> Option<Vec<DispatchOutput>> {
+        let (embedded, embedded_offset) = embedded_info(packet)?;
+        let parsed = parse_ip(packet)?;
+        let mut inner = self.inner.lock().unwrap();
+        // Forwarded flow, quoted in either direction.
+        for key in [
+            FlowKey {
+                protocol: embedded.protocol,
+                source: embedded.source,
+                destination: embedded.destination,
+            },
+            FlowKey {
+                protocol: embedded.protocol,
+                source: embedded.destination,
+                destination: embedded.source,
+            },
+        ] {
+            let Some(entry) = inner.entries.get(&key) else {
+                continue;
+            };
+            let EntryKind::Flow(flow) = &entry.kind else {
+                continue;
+            };
+            if flow.closed {
+                StatsInner::bump(&self.stats.icmp_error_dropped);
+                return Some(vec![DispatchOutput::Consumed]);
+            }
+            let mut out = packet.to_vec();
+            // Outer: towards the server, from the port (or the
+            // client itself on routed ports).
+            patch_address(&mut out, false, flow.server.ip());
+            if !flow.routed {
+                patch_address(&mut out, true, flow.port_addr);
+            }
+            {
+                let embedded_mut = &mut out[embedded_offset..];
+                // Embedded packet as the server saw it:
+                // port_addr:selector -> server, or the reverse
+                // for host-generated errors quoting a reply.
+                if embedded.source == flow.client {
+                    patch_address(embedded_mut, true, flow.port_addr);
+                    patch_address(embedded_mut, false, flow.server.ip());
+                    patch_selector(embedded_mut, &embedded, true, flow.selector);
+                    if !is_icmp(embedded.protocol) {
+                        patch_selector(embedded_mut, &embedded, false, flow.server.port());
+                    }
+                } else {
+                    patch_address(embedded_mut, true, flow.server.ip());
+                    patch_address(embedded_mut, false, flow.port_addr);
+                    if !is_icmp(embedded.protocol) {
+                        patch_selector(embedded_mut, &embedded, true, flow.server.port());
+                    }
+                    patch_selector(embedded_mut, &embedded, false, flow.selector);
+                }
+                if embedded_mut.first().map(|b| b >> 4) == Some(4) {
+                    let ihl = (embedded_mut[0] & 0x0f) as usize * 4;
+                    if ihl >= 20 && embedded_mut.len() >= ihl {
+                        embedded_mut[10..12].copy_from_slice(&[0, 0]);
+                        let sum = checksum(&embedded_mut[..ihl]);
+                        embedded_mut[10..12].copy_from_slice(&sum.to_be_bytes());
+                    }
+                }
+            }
+            let outer_info = PacketInfo {
+                protocol: parsed.protocol,
+                source: SocketAddr::new(parsed.src, 0),
+                destination: SocketAddr::new(flow.server.ip(), 0),
+                payload_offset: parsed.payload_offset,
+                tcp_flags: 0,
+                icmp_type: 0,
+            };
+            fix_checksums(&mut out, &outer_info, false);
+            let port = flow.port.clone();
+            drop(inner);
+            if port.write_packets(&[out]).is_ok() {
+                StatsInner::bump(&self.stats.icmp_error_translated);
+            } else {
+                StatsInner::bump(&self.stats.icmp_error_dropped);
+            }
+            return Some(vec![DispatchOutput::Consumed]);
+        }
+        // Accepted UDP session: unreachable/time-exceeded
+        // quoting either direction closes the session
+        // (sing-tun deliverError); Packet Too Big is absorbed
+        // (no per-session PMTU state to clamp).
+        if embedded.protocol == PROTO_UDP {
+            let icmp_type = packet[parsed.payload_offset];
+            let icmp_code = packet[parsed.payload_offset + 1];
+            let too_big = (parsed.protocol == PROTO_ICMPV4 && icmp_type == 3 && icmp_code == 4)
+                || (parsed.protocol == PROTO_ICMPV6 && icmp_type == 2);
+            let session_id = inner.udp_by_id.iter().find_map(|(id, (_, session))| {
+                let session = session.lock().unwrap();
+                let quoted_reply = embedded.destination == session.client
+                    && (session.contacted.contains(&embedded.source)
+                        || session.contacted_addrs.contains(&embedded.source.ip()));
+                let quoted_send = embedded.source == session.client
+                    && (session.contacted.contains(&embedded.destination)
+                        || session.contacted_addrs.contains(&embedded.destination.ip()));
+                (quoted_reply || quoted_send).then_some(*id)
+            });
+            if let Some(id) = session_id {
+                if too_big {
+                    StatsInner::bump(&self.stats.icmp_error_translated);
+                    return Some(vec![DispatchOutput::Consumed]);
+                }
+                if let Some((key, session)) = inner.udp_by_id.remove(&id) {
+                    session.lock().unwrap().closed = true;
+                    inner.udp_sessions.remove(&key);
+                }
+                // Tombstone accept entries bound to the session
+                // so in-flight packets drop instead of
+                // recreating instantly; the next flow after the
+                // tombstone re-judges.
+                let keys: Vec<FlowKey> = inner
+                    .entries
+                    .iter()
+                    .filter(|(_, entry)| {
+                        matches!(&entry.kind, EntryKind::Accept(state) if state.udp_session == Some(id))
+                    })
+                    .map(|(key, _)| *key)
+                    .collect();
+                let now = Instant::now();
+                for key in keys {
+                    // Session already removed; clear the binding
+                    // so tombstone does not double-detach.
+                    if let Some(entry) = inner.entries.get_mut(&key) {
+                        if let EntryKind::Accept(state) = &mut entry.kind {
+                            state.udp_session = None;
+                        }
+                    }
+                    self.tombstone(&mut inner, key, now);
+                }
+                StatsInner::bump(&self.stats.icmp_error_translated);
+                return Some(vec![DispatchOutput::Consumed]);
+            }
+        }
+        None
+    }
+
     fn install_simple(
         &self,
         inner: &mut Inner,
@@ -1288,14 +1929,48 @@ impl FlowDispatcher {
         if verdict.bypass {
             StatsInner::bump(&self.stats.bypass_accepted);
         }
-        self.install_simple(
+        // Accepted non-echo ICMP: no proxy protocol carries
+        // it (only direct/bridge/endpoint flow ports do, and
+        // those verdicts are Flow). Drop counted, cache the
+        // accept so later packets do not re-judge.
+        if is_icmp(info.protocol) && icmp_kind(info.protocol, info.icmp_type) == IcmpKind::Info {
+            StatsInner::bump(&self.stats.icmp_error_dropped);
+            self.install_simple(
+                inner,
+                key,
+                EntryKind::Accept(Box::new(AcceptState {
+                    verdict,
+                    udp_session: None,
+                })),
+                info.protocol,
+                now,
+            );
+            return vec![DispatchOutput::Consumed];
+        }
+        let session = if info.protocol == PROTO_UDP {
+            StatsInner::bump(&self.stats.udp_accepted);
+            Some(self.attach_udp_session(inner, info, &verdict, now))
+        } else {
+            None
+        };
+        let idle = match (info.protocol, verdict.udp_timeout) {
+            (PROTO_UDP, Some(timeout)) if !timeout.is_zero() => timeout,
+            _ => self.idle_timeout(info.protocol, false),
+        };
+        self.insert_entry(
             inner,
             key,
-            EntryKind::Accept(Box::new(verdict.clone())),
-            info.protocol,
+            Entry {
+                kind: EntryKind::Accept(Box::new(AcceptState {
+                    verdict: verdict.clone(),
+                    udp_session: session,
+                })),
+                idle,
+                deadline: now + idle,
+            },
             now,
         );
-        vec![self.accept_output(info, packet, verdict)]
+        vec![self.accept_output(info, packet, verdict, session)]
     }
 
     fn install(
@@ -1614,6 +2289,11 @@ impl FlowDispatcher {
         match relay_packets(rewritten, info, flow.effective_mtu) {
             Relay::Packets(packets) => {
                 StatsInner::bump(&self.stats.flow_forwarded);
+                if is_icmp(info.protocol)
+                    && icmp_kind(info.protocol, info.icmp_type) == IcmpKind::Info
+                {
+                    StatsInner::bump(&self.stats.icmp_non_echo_forwarded);
+                }
                 if flow.port.write_packets(&packets).is_err() {
                     StatsInner::bump(&self.stats.flow_write_errors);
                     if is_icmp(info.protocol) {
@@ -1801,62 +2481,55 @@ impl FlowDispatcher {
     /// `None` = not an ICMP error for a known flow (pass on).
     fn translate_icmp_error(&self, port_id: usize, packet: &[u8], now: Instant) -> Option<bool> {
         let parsed = parse_ip(packet)?;
-        let (is_error, embedded_offset) = match parsed.protocol {
-            PROTO_ICMPV4 => {
-                let icmp_type = *packet.get(parsed.payload_offset)?;
-                (matches!(icmp_type, 3 | 11 | 12), parsed.payload_offset + 8)
-            }
-            PROTO_ICMPV6 => {
-                let icmp_type = *packet.get(parsed.payload_offset)?;
-                (matches!(icmp_type, 1 | 3 | 4), parsed.payload_offset + 8)
-            }
-            _ => return None,
-        };
-        if !is_error {
+        // All error types, including ICMPv6 Packet Too Big
+        // (type 2) and ICMPv4 source-quench/redirect.
+        if icmp_kind(parsed.protocol, *packet.get(parsed.payload_offset)?) != IcmpKind::Error {
             return None;
         }
-        let embedded = packet.get(embedded_offset..)?;
-        let embedded_info = packet_info(embedded).or_else(|| {
-            // Embedded quote may be truncated to header + 8
-            // bytes; parse selectors manually.
-            let inner = parse_ip(embedded)?;
-            let payload = embedded.get(inner.payload_offset..)?;
-            let (src_port, dst_port) = match inner.protocol {
-                PROTO_TCP | PROTO_UDP if payload.len() >= 4 => (
-                    u16::from_be_bytes([payload[0], payload[1]]),
-                    u16::from_be_bytes([payload[2], payload[3]]),
-                ),
-                PROTO_ICMPV4 | PROTO_ICMPV6 if payload.len() >= 6 => {
-                    (u16::from_be_bytes([payload[4], payload[5]]), 0)
-                }
-                _ => return None,
-            };
-            Some(PacketInfo {
-                protocol: inner.protocol,
-                source: SocketAddr::new(inner.src, src_port),
-                destination: SocketAddr::new(inner.dst, dst_port),
-                payload_offset: inner.payload_offset,
-                tcp_flags: 0,
-                icmp_type: 0,
-            })
-        })?;
+        let (embedded_info, embedded_offset) = embedded_info(packet)?;
         let reverse_key = ReverseKey {
             port_id,
             protocol: embedded_info.protocol,
             source: embedded_info.destination,
             destination: embedded_info.source,
         };
-        let inner = self.inner.lock().unwrap();
-        let key = inner.reverse.get(&reverse_key).copied()?;
-        let entry = inner.entries.get(&key)?;
-        let flow = match &entry.kind {
+        let mut inner = self.inner.lock().unwrap();
+        let key = match inner.reverse.get(&reverse_key).copied() {
+            Some(key) => key,
+            None => {
+                // UDP mapping fallback: the error quotes a
+                // packet to a peer other than the flow's first
+                // server, but the selector/port address identify
+                // the mapping (filtering applies to the quoted
+                // destination as the peer).
+                if embedded_info.protocol != PROTO_UDP {
+                    return None;
+                }
+                let probe = PacketInfo {
+                    protocol: PROTO_UDP,
+                    source: embedded_info.destination,
+                    destination: embedded_info.source,
+                    payload_offset: 0,
+                    tcp_flags: 0,
+                    icmp_type: 0,
+                };
+                self.mapping_fallback(&inner, port_id, &probe)?
+            }
+        };
+        let entry = inner.entries.get_mut(&key)?;
+        let flow = match &mut entry.kind {
             EntryKind::Flow(flow) => flow,
-            EntryKind::Tombstone(_) => return Some(true),
+            EntryKind::Tombstone(_) => {
+                StatsInner::bump(&self.stats.tombstone_dropped);
+                return Some(true);
+            }
             _ => return None,
         };
         if flow.closed {
+            StatsInner::bump(&self.stats.tombstone_dropped);
             return Some(true);
         }
+        flow.last_reverse = Some(now);
         let mut out = packet.to_vec();
         // Outer destination back to the client; outer source
         // back to the original destination on DNAT.
@@ -1865,14 +2538,18 @@ impl FlowDispatcher {
             patch_address(&mut out, true, flow.client_dst.ip());
         }
         // Embedded packet: source back to the client tuple,
-        // destination back to the original destination.
-        let embedded_start = embedded_offset;
+        // destination back to the original destination. For a
+        // mapping-fallback peer the quoted destination is the
+        // peer the client actually sent to, kept as-is.
+        let exact = embedded_info.destination == flow.server;
         {
-            let embedded_mut = &mut out[embedded_start..];
+            let embedded_mut = &mut out[embedded_offset..];
             patch_address(embedded_mut, true, flow.client.ip());
-            patch_address(embedded_mut, false, flow.client_dst.ip());
+            if exact {
+                patch_address(embedded_mut, false, flow.client_dst.ip());
+            }
             patch_selector(embedded_mut, &embedded_info, true, flow.client.port());
-            if !is_icmp(embedded_info.protocol) {
+            if exact && !is_icmp(embedded_info.protocol) {
                 patch_selector(embedded_mut, &embedded_info, false, flow.client_dst.port());
             }
             if embedded_mut.first().map(|b| b >> 4) == Some(4) {
@@ -1896,8 +2573,8 @@ impl FlowDispatcher {
         if let Some(tracker) = &flow.tracker {
             tracker.count_reverse(packet.len());
         }
-        let _ = now;
         StatsInner::bump(&self.stats.flow_returned);
+        StatsInner::bump(&self.stats.icmp_error_translated);
         let _ = self.host_tx.try_send(out);
         Some(true)
     }
@@ -1921,7 +2598,7 @@ impl FlowDispatcher {
             let Some(entry) = inner.entries.get(&key) else {
                 continue;
             };
-            if self.entry_expired(entry, now) {
+            if self.entry_expired(inner, entry, now) {
                 // Reverse activity may have extended the flow
                 // past its forward deadline.
                 let extended = match &entry.kind {

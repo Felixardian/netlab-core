@@ -163,6 +163,10 @@ pub enum ReplySink {
         client: (IpAddr, u16),
     },
     Channel(mpsc::Sender<(UdpAddr, Vec<u8>)>),
+    /// Dispatcher-owned return path (accepted TUN UDP): the
+    /// callback applies NAT filtering/unmapping and packet
+    /// synthesis in the flow dispatcher.
+    Callback(std::sync::Arc<dyn Fn(UdpAddr, Vec<u8>) + Send + Sync>),
 }
 
 impl ReplySink {
@@ -184,6 +188,9 @@ impl ReplySink {
             }
             ReplySink::Channel(tx) => {
                 let _ = tx.send((source.clone(), payload.to_vec())).await;
+            }
+            ReplySink::Callback(callback) => {
+                callback(source.clone(), payload.to_vec());
             }
         }
     }

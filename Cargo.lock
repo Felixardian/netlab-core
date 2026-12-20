@@ -5220,7 +5220,6 @@ dependencies = [
  "sing-box-common",
  "sing-box-option",
  "sing-box-transport",
- "smoltcp",
  "tokio",
  "tokio-rustls",
  "x25519-dalek 2.0.1",

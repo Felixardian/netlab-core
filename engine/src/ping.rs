@@ -21,7 +21,7 @@
 //! (`common::protect_fd`: default mark, bind interface,
 //! Android protect callback).
 
-use common::{build_icmp_echo_packet, msg, CoreError};
+use common::{build_icmp_echo_packet, build_icmp_packet, msg, CoreError};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -39,6 +39,7 @@ struct Pending {
     src: IpAddr,
     identifier: u16,
     sequence: u16,
+    reply_kind: u8,
     created: Instant,
 }
 
@@ -130,8 +131,15 @@ async fn receive_loop(v6: bool, socket: std::sync::Arc<tokio::net::UdpSocket>) {
         } else {
             message
         };
-        let reply_kind = if v6 { 129 } else { 0 };
-        if message.len() < 8 || message[0] != reply_kind || message[1] != 0 {
+        // Echo replies plus informational replies paired
+        // with forwarded non-echo requests (timestamp 14,
+        // information 16, address-mask 18, node-info 140).
+        let known_reply = if v6 {
+            matches!(message.first(), Some(129 | 140))
+        } else {
+            matches!(message.first(), Some(0 | 14 | 16 | 18))
+        };
+        if message.len() < 8 || !known_reply || message[1] != 0 {
             continue;
         }
         let wire_sequence = u16::from_be_bytes([message[6], message[7]]);
@@ -142,14 +150,24 @@ async fn receive_loop(v6: bool, socket: std::sync::Arc<tokio::net::UdpSocket>) {
                 .remove(&(peer.ip(), wire_sequence))
         };
         if let Some(pending) = pending {
-            let packet = build_icmp_echo_packet(
-                peer.ip(),
-                pending.src,
-                pending.identifier,
-                pending.sequence,
-                &message[8..],
-                true,
-            );
+            if pending.reply_kind != message[0] {
+                continue;
+            }
+            let packet = if matches!(message[0], 0 | 129) {
+                build_icmp_echo_packet(
+                    peer.ip(),
+                    pending.src,
+                    pending.identifier,
+                    pending.sequence,
+                    &message[8..],
+                    true,
+                )
+            } else {
+                let mut reply = message.to_vec();
+                reply[4..6].copy_from_slice(&pending.identifier.to_be_bytes());
+                reply[6..8].copy_from_slice(&pending.sequence.to_be_bytes());
+                build_icmp_packet(peer.ip(), pending.src, &reply)
+            };
             let _ = pending.reply.send(packet);
         }
     }
@@ -194,6 +212,7 @@ pub async fn icmp_echo(
                 src,
                 identifier,
                 sequence,
+                reply_kind: if v6 { 129 } else { 0 },
                 created: Instant::now(),
             },
         );
@@ -289,6 +308,26 @@ impl adapter::FlowPort for PingPort {
     }
     fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), CoreError> {
         for packet in packets {
+            // Non-echo ICMP (timestamp etc.) is originated
+            // as-is on the ping/raw socket; known request/
+            // reply pairs are tracked in the pending table
+            // and replies offered to return paths.
+            if parse_echo(packet).is_none() {
+                if let Some((src, dst, message)) = parse_icmp_message(packet) {
+                    ensure_ping_socket(dst.is_ipv6())?;
+                    let returns = self.returns.lock().unwrap().clone();
+                    tokio::spawn(async move {
+                        if let Ok(Some(reply)) = icmp_forward_message(src, dst, &message).await {
+                            for return_path in &returns {
+                                if return_path.return_packet(&reply) {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+                continue;
+            }
             let Some((src, dst, identifier, sequence, payload)) = parse_echo(packet) else {
                 continue;
             };
@@ -308,6 +347,127 @@ impl adapter::FlowPort for PingPort {
             });
         }
         Ok(())
+    }
+}
+
+/// Forward one non-echo ICMP message through the direct
+/// ping port. Known identifier-carrying request/reply pairs
+/// (timestamp, information, address-mask, node-info) are
+/// tracked like echo (wire sequence allocated locally,
+/// identifier = dispatcher selector restored on reply);
+/// other types are originated untracked. `Ok(None)` on
+/// timeout/untracked — no fake reply.
+pub async fn icmp_forward_message(
+    src: IpAddr,
+    dst: IpAddr,
+    message: &[u8],
+) -> Result<Option<Vec<u8>>, CoreError> {
+    let v6 = dst.is_ipv6();
+    ensure_ping_socket(v6)?;
+    let reply_kind = match (v6, message.first()) {
+        (false, Some(13)) => Some(14),
+        (false, Some(15)) => Some(16),
+        (false, Some(17)) => Some(18),
+        (true, Some(139)) => Some(140),
+        _ => None,
+    };
+    let socket = {
+        let families = families().lock().unwrap();
+        families[usize::from(v6)].socket.clone()
+    };
+    let Some(socket) = socket else {
+        return Err(msg("icmp socket unavailable"));
+    };
+    let (Some(reply_kind), true) = (reply_kind, message.len() >= 8) else {
+        socket
+            .send_to(message, (dst, 0))
+            .await
+            .map_err(|error| msg(format!("icmp send to {dst}: {error}")))?;
+        return Ok(None);
+    };
+    let identifier = u16::from_be_bytes([message[4], message[5]]);
+    let sequence = u16::from_be_bytes([message[6], message[7]]);
+    let wire_sequence = next_wire_sequence();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    {
+        let mut families = families().lock().unwrap();
+        let family = &mut families[usize::from(v6)];
+        family
+            .pending
+            .retain(|_, pending| pending.created.elapsed() < ICMP_TIMEOUT);
+        if family.pending.len() >= REQUESTS_LIMIT {
+            return Ok(None);
+        }
+        family.pending.insert(
+            (dst, wire_sequence),
+            Pending {
+                reply: reply_tx,
+                src,
+                identifier,
+                sequence,
+                reply_kind,
+                created: Instant::now(),
+            },
+        );
+    }
+    let mut wire = message.to_vec();
+    wire[6..8].copy_from_slice(&wire_sequence.to_be_bytes());
+    if !v6 {
+        wire[2..4].copy_from_slice(&[0, 0]);
+        let sum = icmp_checksum(&wire);
+        wire[2..4].copy_from_slice(&sum.to_be_bytes());
+    }
+    if let Err(error) = socket.send_to(&wire, (dst, 0)).await {
+        families().lock().unwrap()[usize::from(v6)]
+            .pending
+            .remove(&(dst, wire_sequence));
+        return Err(msg(format!("icmp send to {dst}: {error}")));
+    }
+    match tokio::time::timeout(ICMP_TIMEOUT, reply_rx).await {
+        Ok(Ok(packet)) => Ok(Some(packet)),
+        _ => {
+            families().lock().unwrap()[usize::from(v6)]
+                .pending
+                .remove(&(dst, wire_sequence));
+            Ok(None)
+        }
+    }
+}
+
+fn parse_icmp_message(packet: &[u8]) -> Option<(IpAddr, IpAddr, Vec<u8>)> {
+    match packet.first()? >> 4 {
+        4 if packet.len() >= 28 && packet[9] == 1 => {
+            let ihl = (packet[0] & 0x0f) as usize * 4;
+            let message = packet.get(ihl..)?;
+            if message.len() < 4 {
+                return None;
+            }
+            Some((
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    packet[12], packet[13], packet[14], packet[15],
+                )),
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    packet[16], packet[17], packet[18], packet[19],
+                )),
+                message.to_vec(),
+            ))
+        }
+        6 if packet.len() >= 48 && packet[6] == 58 => {
+            let message = packet.get(40..)?;
+            if message.len() < 4 {
+                return None;
+            }
+            let mut src = [0u8; 16];
+            src.copy_from_slice(&packet[8..24]);
+            let mut dst = [0u8; 16];
+            dst.copy_from_slice(&packet[24..40]);
+            Some((
+                IpAddr::V6(std::net::Ipv6Addr::from(src)),
+                IpAddr::V6(std::net::Ipv6Addr::from(dst)),
+                message.to_vec(),
+            ))
+        }
+        _ => None,
     }
 }
 

@@ -15,7 +15,6 @@ adapter = { path = "../adapter", package = "sing-box-adapter" }
 transport = { path = "../transport", package = "sing-box-transport" }
 tokio = { workspace = true }
 gotatun = { workspace = true }
-smoltcp = { workspace = true }
 quinn = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }

@@ -664,3 +664,262 @@ fn icmp_flow_selector_remap_and_return() {
     );
     assert_eq!(dispatcher.stats().icmp_returned, 1);
 }
+
+// ---- batch 3: accepted UDP / ICMP / multicast ----
+
+fn accept_verdict(target: Option<common::Target>, disable_unmapping: bool) -> FlowVerdict {
+    let mut verdict = FlowVerdict::accept();
+    verdict.target = target;
+    verdict.udp_disable_domain_unmapping = disable_unmapping;
+    verdict
+}
+
+fn target(host: &str, port: u16) -> common::Target {
+    common::Target {
+        host: host.to_string(),
+        port,
+        network: "udp".into(),
+        inbound: "tun-in".into(),
+        meta: Default::default(),
+    }
+}
+
+#[test]
+fn accepted_udp_session_grouping_filtering_and_unmapping() {
+    let (host_tx, mut host_rx) = mpsc::channel(64);
+    let dispatcher = FlowDispatcher::new(
+        DispatcherConfig {
+            udp_mapping: NatBehavior::EndpointIndependent,
+            udp_filtering: NatBehavior::AddressAndPortDependent,
+            ..Default::default()
+        },
+        host_tx,
+    );
+    // FakeIP destination 198.18.0.5:53 judged to a domain.
+    let outputs = judge(
+        &dispatcher,
+        udp_packet(CLIENT, 8000, [198, 18, 0, 5], 53, b"q"),
+        accept_verdict(Some(target("example.com", 53)), false),
+    );
+    let session = match &outputs[0] {
+        DispatchOutput::Udp { session, .. } => session.expect("dispatcher session"),
+        _ => panic!("accepted UDP output expected"),
+    };
+    assert_eq!(dispatcher.udp_session_count(), 1);
+    // Second destination from the same client socket reuses
+    // the endpoint-independent session (no new NAT session).
+    let outputs = judge(
+        &dispatcher,
+        udp_packet(CLIENT, 8000, SERVER, 123, b"x"),
+        accept_verdict(None, false),
+    );
+    match &outputs[0] {
+        DispatchOutput::Udp {
+            session: second, ..
+        } => assert_eq!(*second, Some(session)),
+        _ => panic!("accepted UDP output expected"),
+    }
+    assert_eq!(dispatcher.udp_session_count(), 1);
+    // Reply from the resolved address is unmapped back to the
+    // FakeIP origin the client sent to.
+    dispatcher.udp_reply(session, common::UdpAddr::new("203.0.113.53", 53), b"answer");
+    let reply = host_rx.try_recv().expect("unmapped reply");
+    assert_eq!(
+        &reply[12..16],
+        &[198, 18, 0, 5],
+        "source unmapped to FakeIP"
+    );
+    assert_eq!(&reply[16..20], &CLIENT);
+    assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 53);
+    assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), 8000);
+    assert_eq!(&reply[28..], b"answer");
+    assert_eq!(checksum(&reply[..20]), 0);
+    assert_eq!(dispatcher.stats().udp_unmapped, 1);
+    assert_eq!(dispatcher.stats().udp_returned, 1);
+    // Address-and-port filtering: a peer never contacted (and
+    // not the domain destination port) is dropped. Note the
+    // domain session admits replies on the destination port;
+    // a different port is filtered.
+    dispatcher.udp_reply(session, common::UdpAddr::new("203.0.113.99", 9999), b"bad");
+    assert!(host_rx.try_recv().is_err());
+    assert_eq!(dispatcher.stats().udp_reply_filtered, 1);
+}
+
+#[test]
+fn accepted_udp_disable_domain_unmapping_keeps_resolved_ip() {
+    let (dispatcher, mut host_rx) = dispatcher();
+    // Override: client sent to SERVER:53, verdict target is
+    // 198.51.100.20:8080 with unmapping disabled.
+    let outputs = judge(
+        &dispatcher,
+        udp_packet(CLIENT, 8001, SERVER, 53, b"q"),
+        accept_verdict(Some(target("198.51.100.20", 8080)), true),
+    );
+    let session = match &outputs[0] {
+        DispatchOutput::Udp { session, .. } => session.unwrap(),
+        _ => panic!("accepted UDP output expected"),
+    };
+    dispatcher.udp_reply(
+        session,
+        common::UdpAddr::new("198.51.100.20", 8080),
+        b"answer",
+    );
+    let reply = host_rx.try_recv().expect("reply");
+    // Resolved IP kept, overridden port mapped back to 53.
+    assert_eq!(&reply[12..16], &[198, 51, 100, 20]);
+    assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 53);
+    assert_eq!(dispatcher.stats().udp_unmapped, 0);
+}
+
+#[test]
+fn accepted_udp_session_cap_evicts_oldest() {
+    let (host_tx, _host_rx) = mpsc::channel(64);
+    let dispatcher = FlowDispatcher::new(
+        DispatcherConfig {
+            udp_nat_max: 2,
+            ..Default::default()
+        },
+        host_tx,
+    );
+    for port in [8100u16, 8101, 8102] {
+        judge(
+            &dispatcher,
+            udp_packet(CLIENT, port, SERVER, 53, b"q"),
+            accept_verdict(None, false),
+        );
+    }
+    assert_eq!(dispatcher.udp_session_count(), 2);
+    assert_eq!(dispatcher.stats().udp_sessions_evicted, 1);
+}
+
+#[test]
+fn non_unicast_and_multicast_policy() {
+    let (dispatcher, _host_rx) = dispatcher();
+    // Multicast UDP drops before judging by default.
+    match dispatcher.begin(udp_packet(CLIENT, 8200, [224, 0, 0, 251], 5353, b"mdns")) {
+        Begin::Outputs(outputs) => assert!(matches!(outputs[0], DispatchOutput::Consumed)),
+        Begin::Judge { .. } | Begin::Unhandled(_) => panic!("multicast must not judge"),
+    }
+    // Link-local / broadcast destinations drop. Loopback
+    // is judged (stated deviation for packet-channel hosts).
+    match dispatcher.begin(udp_packet(CLIENT, 8203, [127, 0, 0, 1], 53, b"q")) {
+        Begin::Judge { .. } => {}
+        Begin::Outputs(_) | Begin::Unhandled(_) => panic!("loopback must judge"),
+    }
+    for dst in [[169, 254, 1, 1], [255, 255, 255, 255]] {
+        match dispatcher.begin(udp_packet(CLIENT, 8201, dst, 53, b"q")) {
+            Begin::Outputs(_) => {}
+            Begin::Judge { .. } | Begin::Unhandled(_) => panic!("non-unicast must drop"),
+        }
+    }
+    assert_eq!(dispatcher.stats().non_unicast_dropped, 3);
+    // ForwardMulticast: multicast UDP is judged/accepted.
+    let (host_tx, _host_rx) = mpsc::channel(64);
+    let dispatcher = FlowDispatcher::new(
+        DispatcherConfig {
+            forward_multicast: true,
+            ..Default::default()
+        },
+        host_tx,
+    );
+    let outputs = judge(
+        &dispatcher,
+        udp_packet(CLIENT, 8202, [224, 0, 0, 251], 5353, b"mdns"),
+        accept_verdict(None, false),
+    );
+    assert!(matches!(outputs[0], DispatchOutput::Udp { .. }));
+    assert_eq!(dispatcher.stats().multicast_forwarded, 1);
+}
+
+fn icmp_packet(src: [u8; 4], dst: [u8; 4], kind: u8, code: u8, rest: &[u8]) -> Vec<u8> {
+    let mut message = vec![kind, code, 0, 0];
+    message.extend_from_slice(rest);
+    let mut packet = ipv4_packet(src, dst, PROTO_ICMPV4, &message);
+    let info = packet_info(&packet).unwrap();
+    fix_checksums(&mut packet, &info, false);
+    packet
+}
+
+#[test]
+fn non_echo_icmp_forwarded_through_port_accept_drops() {
+    let (dispatcher, _host_rx) = dispatcher();
+    let port = FakePort::new();
+    // Timestamp request (type 13, identifier-carrying).
+    let mut rest = Vec::new();
+    rest.extend_from_slice(&0x2222u16.to_be_bytes());
+    rest.extend_from_slice(&1u16.to_be_bytes());
+    rest.extend_from_slice(&[0u8; 12]);
+    let outputs = judge(
+        &dispatcher,
+        icmp_packet(CLIENT, SERVER, 13, 0, &rest),
+        flow_verdict(&port, None),
+    );
+    assert!(matches!(outputs[0], DispatchOutput::Consumed));
+    assert_eq!(port.written().len(), 1);
+    assert_eq!(&port.written()[0][12..16], &[192, 0, 2, 1]);
+    assert_eq!(dispatcher.stats().icmp_non_echo_forwarded, 1);
+    // Accepted (proxy) non-echo: dropped counted, no output.
+    let outputs = judge(
+        &dispatcher,
+        icmp_packet(CLIENT, [198, 51, 100, 7], 13, 0, &rest),
+        accept_verdict(None, false),
+    );
+    assert!(matches!(outputs[0], DispatchOutput::Consumed));
+    assert_eq!(dispatcher.stats().icmp_error_dropped, 1);
+    // Link-local control (router solicitation) never judges.
+    match dispatcher.begin(icmp_packet(CLIENT, SERVER, 10, 0, &[0, 0, 0, 0])) {
+        Begin::Outputs(_) => {}
+        Begin::Judge { .. } | Begin::Unhandled(_) => panic!("local-link must drop"),
+    }
+}
+
+#[test]
+fn icmp_error_return_translation_and_ingress_session_close() {
+    let (dispatcher, mut host_rx) = dispatcher();
+    let port = FakePort::new();
+    judge(
+        &dispatcher,
+        udp_packet(CLIENT, 8300, SERVER, 53, b"q"),
+        flow_verdict(&port, None),
+    );
+    let forwarded = port.written()[0].clone();
+    // Port-unreachable from the server quoting the forwarded
+    // packet (port_addr:8300 -> server:53).
+    let mut rest = vec![0, 0, 0, 0];
+    rest.extend_from_slice(&forwarded[..28]);
+    let error = icmp_packet(SERVER, [192, 0, 2, 1], 3, 3, &rest);
+    assert!(port.deliver_return(&error), "error consumed");
+    let host_packet = host_rx.try_recv().expect("translated error");
+    assert_eq!(&host_packet[12..16], &SERVER);
+    assert_eq!(&host_packet[16..20], &CLIENT);
+    assert_eq!(host_packet[20], 3);
+    assert_eq!(host_packet[21], 3);
+    // Embedded quote restored to the client tuple.
+    assert_eq!(&host_packet[28 + 12..28 + 16], &CLIENT);
+    assert_eq!(&host_packet[28 + 16..28 + 20], &SERVER);
+    assert_eq!(dispatcher.stats().icmp_error_translated, 1);
+
+    // Ingress error quoting an accepted UDP reply closes the
+    // session and tombstones the entry.
+    let outputs = judge(
+        &dispatcher,
+        udp_packet(CLIENT, 8301, SERVER, 53, b"q"),
+        accept_verdict(None, false),
+    );
+    assert!(matches!(outputs[0], DispatchOutput::Udp { .. }));
+    assert_eq!(dispatcher.udp_session_count(), 1);
+    let quoted = udp_packet(SERVER, 53, CLIENT, 8301, b"r");
+    let mut rest = vec![0, 0, 0, 0];
+    rest.extend_from_slice(&quoted[..28]);
+    let error = icmp_packet(CLIENT, SERVER, 3, 3, &rest);
+    match dispatcher.begin(error) {
+        Begin::Outputs(outputs) => assert!(matches!(outputs[0], DispatchOutput::Consumed)),
+        Begin::Judge { .. } | Begin::Unhandled(_) => panic!("ingress error must be handled"),
+    }
+    assert_eq!(dispatcher.udp_session_count(), 0);
+    // Tombstoned: next packet on the tuple drops, not re-judge.
+    match dispatcher.begin(udp_packet(CLIENT, 8301, SERVER, 53, b"q2")) {
+        Begin::Outputs(outputs) => assert!(matches!(outputs[0], DispatchOutput::Consumed)),
+        Begin::Judge { .. } | Begin::Unhandled(_) => panic!("tombstone expected"),
+    }
+}

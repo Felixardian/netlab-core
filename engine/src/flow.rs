@@ -53,6 +53,9 @@ impl Engine {
             .scope(chain.clone(), self.judge_flow_inner(request))
             .await?;
         verdict.groups = chain.lock().unwrap().0.clone();
+        if let Some(target) = &verdict.target {
+            verdict.udp_disable_domain_unmapping |= target.meta.udp_disable_domain_unmapping;
+        }
         // Flow tracker interrupt registration needs the groups
         // resolved during the walk.
         if verdict.tracker.is_some() {
@@ -359,6 +362,7 @@ impl Engine {
         } else {
             FlowAction::Flow
         });
+        verdict.udp_disable_domain_unmapping = target.meta.udp_disable_domain_unmapping;
         verdict.port = Some(port);
         verdict.destination = destination;
         verdict.udp_timeout = udp_timeout;

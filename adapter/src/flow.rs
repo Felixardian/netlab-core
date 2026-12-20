@@ -117,6 +117,11 @@ pub struct FlowVerdict {
     pub destination: Option<SocketAddr>,
     /// Route-option UDP timeout for forwarded/accepted UDP.
     pub udp_timeout: Option<Duration>,
+    /// Route-option `udp_disable_domain_unmapping`: replies
+    /// keep the resolved IP instead of being presented as the
+    /// original (FakeIP/override) destination; only an
+    /// overridden port is mapped back (route/conn.go).
+    pub udp_disable_domain_unmapping: bool,
     pub tracker: Option<Arc<dyn FlowTracker>>,
     /// Accepted-flow handoff: post-rule target (FakeIP domain,
     /// overrides, sniff metadata applied) and resolved leaf.
@@ -146,6 +151,7 @@ impl FlowVerdict {
             port: None,
             destination: None,
             udp_timeout: None,
+            udp_disable_domain_unmapping: false,
             tracker: None,
             target: None,
             leaf: None,

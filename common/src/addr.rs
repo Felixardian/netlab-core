@@ -383,7 +383,7 @@ const PROTO_ICMPV4: u8 = 1;
 const PROTO_ICMPV6: u8 = 58;
 
 /// Wrap an ICMP(v6) message in an IP packet src -> dst.
-fn build_icmp_packet(src: IpAddr, dst: IpAddr, message: &[u8]) -> Vec<u8> {
+pub fn build_icmp_packet(src: IpAddr, dst: IpAddr, message: &[u8]) -> Vec<u8> {
     if message.len() < 4 {
         // No room for type/code/checksum; never panic on a
         // malformed original packet.

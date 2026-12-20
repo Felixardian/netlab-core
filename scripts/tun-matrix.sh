@@ -103,6 +103,7 @@ def udp(addr, fam):
 for fam, ip in [(socket.AF_INET, "10.99.0.2"), (socket.AF_INET6, "fd99::2")]:
     threading.Thread(target=tcp, args=((ip, 18080), fam), daemon=True).start()
     threading.Thread(target=udp, args=((ip, 18081), fam), daemon=True).start()
+    threading.Thread(target=udp, args=((ip, 18082), fam), daemon=True).start()
 print("echo ready", flush=True)
 threading.Event().wait()
 PY
@@ -496,6 +497,70 @@ EOF
   fi
 else
   SKIP=$((SKIP + 1)); echo "skip - H bridge pre-match (nft not installed)"
+fi
+
+echo "== case I: accepted UDP dispatcher session + multicast drop + WG bbr =="
+cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"],
+    "mtu": 1500, "auto_route": true,
+    "udp_mapping": "endpoint_independent",
+    "udp_filtering": "address_and_port_dependent"
+  }],
+  "endpoints": [{
+    "type": "wireguard", "tag": "wg-bbr",
+    "tcp_congestion_control": "bbr",
+    "address": ["10.66.0.2/24"],
+    "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "peers": [{
+      "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "allowed_ips": ["10.66.0.0/24"]
+    }]
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {"final": "direct"}
+}
+EOF
+if start_sb; then
+  check "I wireguard endpoint with tcp_congestion_control=bbr started" sh -c \
+    '! grep -qi "tcp_congestion_control=bbr" '"$WORK"'/sb.log'
+  cat > "$WORK/udp2.py" <<'UDP2PY'
+import socket
+# One client socket, two destinations: endpoint-independent
+# dispatcher session reuse, replies unmapped/filtered back.
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5)
+s.sendto(b"one", ("10.99.0.2", 18081))
+data, src = s.recvfrom(65536)
+assert data == b"one" and src == ("10.99.0.2", 18081), (data, src)
+s.sendto(b"two", ("10.99.0.2", 18082))
+data, src = s.recvfrom(65536)
+assert data == b"two" and src == ("10.99.0.2", 18082), (data, src)
+print("udp2 ok")
+UDP2PY
+  check_data "I accepted UDP one socket two destinations" \
+    python3 "$WORK/udp2.py"
+  cat > "$WORK/mcast.py" <<'MCASTPY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1.5)
+s.sendto(b"mdns", ("224.0.0.251", 5353))
+try:
+    data, src = s.recvfrom(65536)
+    raise SystemExit(f"unexpected multicast reply {data!r} from {src}")
+except socket.timeout:
+    print("multicast dropped ok")
+MCASTPY
+  check_data "I multicast UDP dropped (no ForwardMulticast)" \
+    python3 "$WORK/mcast.py"
+  check_data "I ICMP echo forwarded to veth peer" \
+    ping -c 1 -W 3 10.99.0.2
+  stop_sb
+  check "I stop cleanup" rules_clean
+else
+  bad "I start"
+  tail -30 "$WORK/sb.log" >&2
 fi
 
 echo

@@ -92,9 +92,9 @@ impl Endpoint {
 /// `option/wireguard.go` WireGuardEndpointOptions (+ DialerOptions).
 #[derive(Debug, Clone, Default)]
 pub struct WireGuardOptions {
-    /// option/tcp_congestion.go: "" (stack default) | reno |
-    /// cubic | bbr. reno/cubic map to the smoltcp controllers;
-    /// bbr errors explicitly at start (no BBR in smoltcp).
+    /// option/tcp_congestion.go: "" (cubic) | reno | cubic |
+    /// bbr, selecting the own TCP engine congestion control
+    /// on the endpoint inner stack.
     pub tcp_congestion_control: String,
     /// Device GSO (official default: `system`); `Some(true)`
     /// without a system interface errors at start.
@@ -503,8 +503,8 @@ impl VpnCommon {
     /// suspend/resume controller, adapter/endpoint/on_demand.go)
     /// are not implemented and error explicitly; `name` alone is
     /// a no-op without `system` upstream, so it is accepted.
-    /// `tcp_congestion_control=bbr` has no smoltcp controller
-    /// and errors; reno/cubic are applied to inner TCP sockets.
+    /// `tcp_congestion_control` reno/cubic/bbr select the own
+    /// TCP engine controller on inner sockets.
     /// `gso=true` (device segmentation offload) likewise errors
     /// instead of being silently ignored. UDP mapping/filtering
     /// behaviors are implemented in the inner stack NAT.
@@ -515,9 +515,6 @@ impl VpnCommon {
         }
         if self.on_demand {
             problems.push("on_demand".into());
-        }
-        if self.tcp_congestion_control == "bbr" {
-            problems.push("tcp_congestion_control=bbr".into());
         }
         if self.gso == Some(true) && !self.system {
             problems.push("gso=true".into());

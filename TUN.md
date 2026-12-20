@@ -79,11 +79,24 @@ Reference: official sing-box `option/tun.go`,
   (no copy engine->bridge; no kernel splice).
   smoltcp remains as fallback via
   `SING_BOX_TUN_TCP_ENGINE=smoltcp` until device parity.
-  Endpoint stacks (WireGuard etc.) still run smoltcp:
-  the engine exposes `connect` for them and BBR, but
-  their dial/listen/UDP loops are not migrated yet, so
-  endpoint `tcp_congestion_control=bbr` still errors
-  explicitly. Deviations: no RACK/FRTO undo, pacing
+  Endpoint stacks migrated to the own engine in batch 3:
+  the generic endpoint stack (MASQUE/OpenVPN/OpenConnect/
+  IKEv2) dials via `TcpEngine::connect`, accepts server
+  SYNs via `accept_syn` (own tunnel address rewritten to
+  loopback for routed flows, JudgeHostFlow), and
+  WireGuard now runs on that same generic stack instead
+  of its duplicate smoltcp stack (gotatun transport,
+  cryptokey routing, roaming, detour/domain-peer handling
+  unchanged; allowed-IP dial coverage error preserved).
+  Endpoint `tcp_congestion_control` reno/cubic/bbr all
+  select the engine control; bbr no longer errors. The
+  endpoint crate no longer depends on smoltcp.
+  Deviations: endpoint UDP datagrams larger than the
+  endpoint MTU drop (no inner fragmentation), unsolicited
+  TCP to a client endpoint drops without RST, non-echo
+  ICMP inside endpoints drops (echo to stack address
+  answered locally, other echo routed via the forwarder
+  when configured). Deviations: no RACK/FRTO undo, pacing
   only for BBR, no GSO/batch (batch 4), TimeWait 60s
   vs sing-tun 5s fin-linger detach.
 - TCP flow table cap 16384 (sing-tun full-profile
@@ -102,6 +115,57 @@ Reference: official sing-box `option/tun.go`,
   4096 pending cap), bridge/endpoint leaves packet-forward
   through their port, other leaves drop without a fake
   reply (`icmp_forwarded` / `icmp_dropped`).
+- Accepted UDP (batch 3): sessions live in the dispatcher
+  — mapping-mode grouping (endpoint-independent keyed by
+  client + egress-interface class, address-dependent by
+  client + destination address, address-and-port by full
+  tuple), filtering on the presented (post-unmapping)
+  source, `udp_nat_max` cap with least-recently-active
+  eviction, reply activity extends the accept entry.
+  Egress-interface classification is longest-prefix match
+  over global-unicast prefixes of up/broadcast/non-loopback/
+  non-point-to-point interfaces (`common/src/egress.rs`,
+  getifaddrs on Unix, 5s refresh poll instead of sing-tun
+  interface-update callbacks; sessions of a vanished class
+  close; non-Unix classifies as class 0). Domain
+  unmapping: replies from the session destination are
+  presented as the original packet destination (FakeIP /
+  override origin); `udp_disable_domain_unmapping` keeps
+  the resolved IP and maps only an overridden port back
+  (route/conn.go NAT packet conn semantics, first-
+  destination scope). The engine UDP session table still
+  transports datagrams to the leaf (its own filtering
+  remains for non-TUN paths) — dispatcher owns TUN
+  grouping/filtering/unmapping/return synthesis.
+- Non-echo ICMP (batch 3): informational types
+  (timestamp/address-mask/information, identifier or
+  type/code selector) are judged; flow verdicts
+  packet-forward (direct ping port originates the message
+  and tracks known request/reply pairs in its pending
+  table; unknown types originate untracked), accepted
+  proxy leaves drop
+  counted — no proxy protocol registers icmp upstream
+  (only direct/bridge/endpoints), so no fake reply is
+  generated. Ingress ICMP errors: quoted flow packets
+  translate into the flow port (embedded tuple rewritten
+  to the NAT/server view, checksums fixed); errors quoting
+  an accepted UDP session close it and tombstone its
+  entries (Packet Too Big absorbed, no per-session PMTU
+  state); other errors go to the stack (accepted-TCP
+  PMTU). Return-path translation covers all error types
+  incl. ICMPv6 Packet Too Big, with a UDP mapping
+  fallback for errors quoting a non-first peer.
+  Unsolicited echo replies and link-local control
+  (ND/MLD/router discovery) drop counted.
+- Multicast/non-unicast (batch 3): destinations that are
+  not global unicast (multicast, broadcast incl. TUN
+  subnet broadcast, link-local) drop before judging,
+  sing-tun `dropNonUnicast`; loopback destinations are
+  judged (deviation for packet-channel hosts/bench;
+  loopback never enters a real tun). Multicast UDP
+  forwards only under the internal ForwardMulticast flag,
+  which no sing-box/SBR config surface sets (default
+  false upstream too).
 - Fragmentation: ingress reassembly in a bounded cache
   (256 sets, 30s, overlap discards; IPv6 only when the
   Fragment header directly follows the fixed header).
@@ -163,7 +227,10 @@ rule, TCP/UDP/DNS/IPv6, ICMP forward), named-netns device,
 fragmentation (4000-byte UDP, 2000-byte ping), ICMP forward
 v4/v6, pre-match bypass to bridge (interface/nft/policy
 layout, TCP/UDP/ICMP/IPv6 echo through packet forwarding,
-cleanup). Sandboxes that EPERM non-loopback connect skip
+cleanup), accepted-UDP dispatcher session (one socket, two
+destinations, address-and-port filtering), multicast drop,
+WireGuard endpoint with tcp_congestion_control=bbr start
+(case I, batch 3). Sandboxes that EPERM non-loopback connect skip
 the data-plane cases loudly; control-plane and cleanup
 still run.
 
@@ -204,9 +271,11 @@ Bench SYN carries no MSS option, so the own engine
 clamps to the RFC 1122/sing-tun default 536 (smoltcp
 does not) — segment counts are not directly comparable;
 real clients offer MSS. Debug/sandbox numbers are
-regression signals only.
+regression signals only. Batch 3 sandbox debug bench,
+4 flows 2s: 0.65 MiB/s, fairness 0.964, RTT p50 0.248ms
+(host load varies; no regression vs batch 2 signal).
 
-## sing-tun 1:1 gap list (batches 1-2 done; rest pending)
+## sing-tun 1:1 gap list (batches 1-3 done; rest pending)
 
 Target: sing-tun as shipped in the SBR fork — default `go`
 stack is sing-tun's own engine on a gVisor-derived TCP/IP
@@ -229,9 +298,18 @@ internals.
 - JudgeFlow reject semantics (TCP RST vs drop, UDP/ICMP
   unreachable vs drop vs reply), DNS-hijack addressing and
   SERVFAIL, ProtocolDNS marking.
-- UDP NAT mapping/filtering modes, udp_nat_max, udp_timeout.
+- UDP NAT mapping/filtering modes, udp_nat_max, udp_timeout,
+  egress-interface classification, domain unmapping /
+  udp_disable_domain_unmapping (batch 3; classification
+  refresh is a 5s poll, non-Unix class 0).
 - ICMP echo forwarding via ping socket on direct (10s,
   4096 pending); local answer only for tun/hijack address.
+  Informational non-echo forwarding through flow ports,
+  ingress/return ICMP-error translation, accepted-UDP
+  session close on error, multicast/non-unicast drop
+  (batch 3).
+- Endpoint inner stacks on the own TCP engine incl.
+  WireGuard; endpoint bbr (batch 3).
 - Ingress validation, IPv6 extension-header walk, fragment
   reassembly (bounded; v6 chain restriction remains).
 - Linux auto_route/strict_route policy-rule layout,
@@ -242,19 +320,23 @@ internals.
 ### Gaps needing a self-written stack (data plane)
 - TCP engine residuals (batch 2 landed the engine):
   RACK/FRTO undo, cubic/BBR pacing parity, MPTCP
-  exclusion option handling, kernel splice, endpoint
-  stack migration (WG/openconnect/etc. still smoltcp,
-  their bbr still explicit-error), host memory-pressure
-  source wiring, device parity vs the smoltcp fallback
-  (fallback removal gate).
-- UDP: accepted flows still use the engine session table
-  (flow-forwarded UDP uses dispatcher NAT); no
-  egress-interface classification, no domain unmapping,
-  ICMP-error translation to accepted sessions incomplete.
-- ICMP: non-echo forwarding, ICMP errors generated from
-  flow state beyond dispatcher PTB/return translation,
-  echo via proxy packet connections; today echo via
-  direct/bridge/endpoint ports only.
+  exclusion option handling, kernel splice, host
+  memory-pressure source wiring, device parity vs the
+  smoltcp TUN fallback (fallback removal gate). Endpoint
+  stacks migrated batch 3 (residuals: inner UDP > MTU
+  drops, client-endpoint unsolicited TCP no RST, endpoint
+  non-echo ICMP drops).
+- UDP: dispatcher owns accepted sessions, but the engine
+  session table still transports datagrams (double
+  filtering for TUN; engine table removal is a later
+  cleanup). Egress classification is poll-based (5s) and
+  Unix-only; domain unmapping is first-destination scope.
+- ICMP: proxy-carried ICMP is impossible upstream (no
+  proxy protocol registers icmp) — accepted non-echo/echo
+  to proxy leaves drops counted, no fake replies. ICMP
+  errors generated from flow state beyond dispatcher
+  PTB/return/ingress translation remain; direct ping-port
+  unknown non-echo types are untracked.
 - Packet IO: GSO/GRO (IFF_VNET_HDR, offload segmentation),
   batch read/write, multi-queue engines with flow hashing
   and per-engine flow tables, slab/arena buffer management,
@@ -269,8 +351,10 @@ internals.
   all error today instead of running. Buffer profile /
   memory-pressure exist in the engine; no config/host
   surface selects them yet (platform default only).
-- Multicast forwarding, IncludeAllNetworks, interface
-  monitor integration (ResetNetwork on network change).
+- Multicast forwarding has no config surface upstream
+  (ForwardMulticast unset by sing-box/SBR); drop behavior
+  matches. IncludeAllNetworks, interface monitor
+  integration (ResetNetwork on network change) remain.
 
 ### Platform-layer gaps
 - auto_redirect: mark-mode subset only. Missing nfqueue
@@ -302,8 +386,15 @@ internals.
    packet golden tests (transport tcp_engine), bench vs
    baseline, tun-matrix, interop. Endpoint migration and
    fallback removal remain (see residuals above).
-3. UDP/ICMP dispatcher integration (NAT return path, ICMP
-   errors, proxy-carried ICMP), multicast.
+3. DONE (batch 3): accepted UDP dispatcher sessions
+   (grouping/filtering/egress classification/domain
+   unmapping), non-echo ICMP forwarding + ingress/return
+   error translation, multicast/non-unicast drop, endpoint
+   stack migration to the own engine (WG on the generic
+   stack, bbr). Gate: packet golden tests, tun-matrix
+   case I, bench, interop. Residuals above (engine UDP
+   transport table, poll-based classification, proxy ICMP
+   impossible upstream).
 4. Packet IO: batch + GSO/GRO + multi-queue engines,
    buffer profiles/memory pressure.
 5. Stack options system/mixed (kernel forwarding NAT),

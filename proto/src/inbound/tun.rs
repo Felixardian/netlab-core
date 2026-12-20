@@ -66,19 +66,30 @@
 //!   silently when every flow is established
 //!   (`stack_go_tcp_input.go` evictFlow). Half-open flows expire
 //!   after the transitory timeout (4m, `flow_dispatch.go`).
-//! - Accepted non-DNS UDP is NATed through the engine UDP
-//!   session table
-//!   (sing-tun udp_nat.go mapping/filtering semantics,
-//!   udp_nat_max cap, udp_timeout default 5m); see `udp.rs` for
-//!   deviations (no egress-interface classify, no domain
-//!   unmapping). Unparseable UDP is dropped and counted in
-//!   [`TunStats::udp_dropped`].
+//! - Accepted non-DNS UDP sessions live in the flow
+//!   dispatcher (batch 3): mapping/filtering grouping,
+//!   egress-interface classification, domain unmapping
+//!   (`udp_disable_domain_unmapping` keeps the resolved IP),
+//!   udp_nat_max cap, udp_timeout default 5m; the engine UDP
+//!   session table still transports datagrams to the leaf.
+//!   Unparseable UDP is dropped and counted in
+//!   [`TunStats::udp_dropped`]. Non-unicast destinations
+//!   (multicast/broadcast/link-local) drop before
+//!   judging, as sing-tun dropNonUnicast (no config surface
+//!   enables ForwardMulticast upstream).
 //! - ICMP echo to a tun interface / DNS-hijack address is
 //!   answered locally; echo to any other destination follows
 //!   the verdict (direct/bridge/endpoint packet port, else
 //!   [`DialContext::icmp_echo`] fallback) and is dropped
 //!   without a fake reply when the outbound cannot carry
-//!   ICMP or no reply arrives. A route reject rule matching the
+//!   ICMP or no reply arrives. Informational non-echo ICMP
+//!   (timestamp/address-mask/information) packet-forwards
+//!   through flow ports (direct ping port originates it
+//!   as-is); accepted proxy leaves cannot carry ICMP
+//!   upstream (no proxy protocol registers icmp), so it is
+//!   dropped counted. Ingress ICMP errors translate into
+//!   flow ports / close accepted UDP sessions; unsolicited
+//!   echo replies and link-local control drop. A route reject rule matching the
 //!   echo (network `icmp`) is honored first: method `default`
 //!   answers ICMP host-unreachable, `drop` discards, `reply`
 //!   answers the echo reply (option/rule_action.go reject).
@@ -228,6 +239,9 @@ pub struct TunStats {
     pub dispatcher_flow_returned: u64,
     pub dispatcher_tombstone_dropped: u64,
     pub dispatcher_bypass_accepted: u64,
+    pub dispatcher_udp_returned: u64,
+    pub dispatcher_udp_unmapped: u64,
+    pub dispatcher_non_unicast_dropped: u64,
 }
 
 #[derive(Default)]
@@ -275,7 +289,8 @@ impl StatsInner {
             icmp_forwarded: self.icmp_forwarded.load(Ordering::Relaxed) + dispatcher.icmp_returned,
             icmp_dropped: self.icmp_dropped.load(Ordering::Relaxed)
                 + dispatcher.rejected_icmp
-                + dispatcher.icmp_write_errors,
+                + dispatcher.icmp_write_errors
+                + dispatcher.icmp_error_dropped,
             fragments_dropped: self.fragments_dropped.load(Ordering::Relaxed),
             fragments_reassembled: self.fragments_reassembled.load(Ordering::Relaxed),
             dispatcher_judged: dispatcher.judged,
@@ -285,6 +300,9 @@ impl StatsInner {
             dispatcher_flow_returned: dispatcher.flow_returned,
             dispatcher_tombstone_dropped: dispatcher.tombstone_dropped,
             dispatcher_bypass_accepted: dispatcher.bypass_accepted,
+            dispatcher_udp_returned: dispatcher.udp_returned,
+            dispatcher_udp_unmapped: dispatcher.udp_unmapped,
+            dispatcher_non_unicast_dropped: dispatcher.non_unicast_dropped,
         }
     }
 }
@@ -1013,6 +1031,24 @@ async fn run_stack(
             udp_mapping,
             udp_filtering,
             icmp_timeout: std::time::Duration::from_secs(60),
+            udp_nat_max,
+            forward_multicast: false,
+            broadcast_addr: options.address.iter().find_map(|prefix| {
+                let (addr, bits) = prefix.split_once('/')?;
+                let (Ok(IpAddr::V4(v4)), Ok(bits)) = (addr.parse::<IpAddr>(), bits.parse::<u32>())
+                else {
+                    return None;
+                };
+                if bits > 32 {
+                    return None;
+                }
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - bits)
+                };
+                Some(std::net::Ipv4Addr::from((u32::from(v4) & mask) | !mask))
+            }),
         },
         host_tx.clone(),
     );
@@ -1377,6 +1413,7 @@ async fn run_stack(
                         &mut own_flows, now_ms, &mut flow_index,
                         &wake, &host_tx, &stats,
                         udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
+                        &dispatcher,
                     );
                 }
             }
@@ -1808,6 +1845,7 @@ async fn handle_packet(
             udp_mapping,
             udp_filtering,
             udp_nat_max,
+            dispatcher,
         ),
         Begin::Judge { key, first_packet } => {
             // JudgeFlow runs off the stack loop; later packets
@@ -1892,6 +1930,7 @@ fn execute_outputs(
     udp_mapping: adapter::NatBehavior,
     udp_filtering: adapter::NatBehavior,
     udp_nat_max: u32,
+    dispatcher: &Arc<FlowDispatcher>,
 ) {
     for output in outputs {
         match output {
@@ -2088,7 +2127,11 @@ fn execute_outputs(
                     }
                 });
             }
-            DispatchOutput::Udp { packet, verdict } => {
+            DispatchOutput::Udp {
+                packet,
+                verdict,
+                session,
+            } => {
                 let Some(parsed) = parse_ip(&packet) else {
                     continue;
                 };
@@ -2115,8 +2158,22 @@ fn execute_outputs(
                 let matched_rule = verdict.matched_rule;
                 let groups = verdict.groups.clone();
                 let accepted_target = verdict.target.clone();
+                // Replies return through the dispatcher NAT
+                // session (filtering/unmapping/synthesis);
+                // the engine session only transports.
+                let reply_sink = match session {
+                    Some(session_id) => {
+                        let dispatcher = dispatcher.clone();
+                        adapter::ReplySink::Callback(Arc::new(move |source, payload| {
+                            dispatcher.udp_reply(session_id, source, &payload);
+                        }))
+                    }
+                    None => adapter::ReplySink::Tun {
+                        host_tx: host_tx.clone(),
+                        client: src,
+                    },
+                };
                 tokio::spawn(async move {
-                    let reply_tx = host_tx.clone();
                     let result = engine
                         .udp_forward_accepted(
                             &tag,
@@ -2128,10 +2185,7 @@ fn execute_outputs(
                             udp_mapping,
                             udp_filtering,
                             udp_nat_max,
-                            adapter::ReplySink::Tun {
-                                host_tx: reply_tx,
-                                client: src,
-                            },
+                            reply_sink,
                             leaf.as_deref(),
                             matched_rule,
                             &groups,
