@@ -578,3 +578,42 @@ async fn group_delay_check_probes_all_members_and_backfills() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn nested_groups_recurse() {
+    // urlTestBatch.test recursion: outer urltest contains an
+    // inner urltest group and a selector group; checking the
+    // outer must probe the inner groups' leaves, update the
+    // inner selection, and report group delays — not just
+    // probe the currently selected leaf of each.
+    let probe = probe_server().await;
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let json = format!(
+        r#"{{"outbounds":[
+            {{"type":"urltest","tag":"outer","outbounds":["inner","sel"],
+              "url":"http://127.0.0.1:{}/","interval":"1h","idle_timeout":"2h"}},
+            {{"type":"urltest","tag":"inner","outbounds":["dead","direct"],
+              "url":"http://127.0.0.1:{}/","interval":"1h","idle_timeout":"2h"}},
+            {{"type":"selector","tag":"sel","outbounds":["dead2","direct"],
+              "default":"direct"}},
+            {{"type":"socks","tag":"dead","server":"127.0.0.1","server_port":{dead_port}}},
+            {{"type":"socks","tag":"dead2","server":"127.0.0.1","server_port":{dead_port}}},
+            {{"type":"direct","tag":"direct"}}],
+           "route":{{"final":"outer"}}}}"#,
+        probe.port(),
+        probe.port()
+    );
+    let engine = engine(&json);
+    let latencies = engine.urltest_check("outer").await.unwrap();
+    // Inner group delay = its selected (alive) leaf; selector
+    // delay = its selected member.
+    assert!(latencies.contains_key("inner"), "{latencies:?}");
+    assert!(latencies.contains_key("sel"), "{latencies:?}");
+    assert_eq!(engine.urltest_selected("inner").as_deref(), Some("direct"));
+    let inner = engine.urltest_latencies("inner");
+    assert!(inner.contains_key("direct"), "{inner:?}");
+    assert!(!inner.contains_key("dead"), "{inner:?}");
+    assert!(engine.urltest_selected("outer").is_some());
+}

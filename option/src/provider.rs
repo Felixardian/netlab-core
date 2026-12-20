@@ -47,10 +47,14 @@ pub struct HealthCheck {
     pub timeout: Option<String>,
 }
 
-/// Supported subset of override_dialer/override_tls/override_anytls
+/// override_dialer/override_tls/override_anytls
 /// (`option/provider.go` OverrideDialerOptions/OverrideTLSOptions/
-/// OverrideAnyTLSOptions); other fields are explicit unimplemented
-/// errors, listed all at once.
+/// OverrideAnyTLSOptions), pointer semantics throughout: only
+/// fields present in the override object replace node values.
+/// override_tls is implemented field-wise (provider/parser/
+/// parser.go overrideTLSOption) except kernel_tx/kernel_rx=true
+/// (kTLS unimplemented in transport) and fragment="disorder",
+/// which error explicitly and are listed all at once.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderOverrides {
     pub dialer_detour: Option<String>,
@@ -63,7 +67,29 @@ pub struct ProviderOverrides {
     pub tls_enabled: Option<bool>,
     pub tls_disable_sni: Option<bool>,
     pub tls_server_name: Option<String>,
+    pub tls_certificate_server_name: Option<String>,
     pub tls_insecure: Option<bool>,
+    pub tls_alpn: Option<Vec<String>>,
+    pub tls_min_version: Option<String>,
+    pub tls_max_version: Option<String>,
+    pub tls_cipher_suites: Option<Vec<String>>,
+    pub tls_curve_preferences: Option<Vec<String>>,
+    pub tls_certificate: Option<Vec<String>>,
+    pub tls_certificate_path: Option<String>,
+    pub tls_certificate_public_key_sha256: Option<Vec<String>>,
+    pub tls_client_certificate: Option<Vec<String>>,
+    pub tls_client_certificate_path: Option<String>,
+    pub tls_client_key: Option<Vec<String>>,
+    pub tls_client_key_path: Option<String>,
+    pub tls_certificate_pin_sha256: Option<String>,
+    /// override_tls.fragment: true/"segment" split the
+    /// ClientHello packet, "record" splits TLS records
+    /// (legacy record_fragment); "disorder" is unimplemented.
+    pub tls_fragment: Option<bool>,
+    pub tls_record_fragment: Option<bool>,
+    pub tls_fragment_fallback_delay: Option<String>,
+    pub tls_kernel_tx: Option<bool>,
+    pub tls_kernel_rx: Option<bool>,
     /// override_tls.utls (OverrideUTLSOptions): field-wise merge.
     pub tls_utls: Option<UtlsOverride>,
     /// override_tls.reality (OverrideRealityOptions).
@@ -92,14 +118,16 @@ pub struct RealityOverride {
     pub short_id: Option<String>,
 }
 
-/// option/provider.go OverrideECHOptions. The deprecated
-/// pq_signature_schemes_enabled / dynamic_record_sizing_disabled
-/// fields are not modeled and error explicitly when set.
+/// option/provider.go OverrideECHOptions (plus
+/// query_server_name, which the node tls.ech model carries).
 #[derive(Debug, Clone, Default)]
 pub struct EchOverride {
     pub enabled: Option<bool>,
     pub config: Option<Vec<String>>,
     pub config_path: Option<String>,
+    pub query_server_name: Option<String>,
+    pub pq_signature_schemes_enabled: Option<bool>,
+    pub dynamic_record_sizing_disabled: Option<bool>,
 }
 
 /// `option/group.go` GroupCommonOption provider binding.
@@ -247,7 +275,99 @@ pub(crate) fn parse_provider_overrides(
         overrides.tls_enabled = t.get("enabled").and_then(Value::as_bool);
         overrides.tls_disable_sni = t.get("disable_sni").and_then(Value::as_bool);
         overrides.tls_server_name = get_str(t, "server_name");
+        overrides.tls_certificate_server_name = get_str(t, "certificate_server_name");
         overrides.tls_insecure = t.get("insecure").and_then(Value::as_bool);
+        // Listable fields: presence (even empty) overrides.
+        let list = |key: &str| t.get(key).map(|_| get_str_list(t, key));
+        overrides.tls_alpn = list("alpn");
+        overrides.tls_min_version = get_str(t, "min_version");
+        overrides.tls_max_version = get_str(t, "max_version");
+        for (field, value) in [
+            ("min_version", &overrides.tls_min_version),
+            ("max_version", &overrides.tls_max_version),
+        ] {
+            if let Some(value) = value {
+                if !["", "1.0", "1.1", "1.2", "1.3"].contains(&value.as_str()) {
+                    return Err(invalid(format!(
+                        "override_tls: parse {field}: unknown TLS version: {value}"
+                    )));
+                }
+            }
+        }
+        overrides.tls_cipher_suites = list("cipher_suites");
+        overrides.tls_curve_preferences = list("curve_preferences");
+        if let Some(curves) = &overrides.tls_curve_preferences {
+            for curve in curves {
+                if !["P256", "P384", "P521", "X25519", "X25519MLKEM768"]
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(curve))
+                {
+                    return Err(invalid(format!(
+                        "override_tls: unknown curve name: {curve}"
+                    )));
+                }
+            }
+        }
+        overrides.tls_certificate = list("certificate");
+        overrides.tls_certificate_path = get_str(t, "certificate_path");
+        overrides.tls_certificate_public_key_sha256 = list("certificate_public_key_sha256");
+        overrides.tls_client_certificate = list("client_certificate");
+        overrides.tls_client_certificate_path = get_str(t, "client_certificate_path");
+        overrides.tls_client_key = list("client_key");
+        overrides.tls_client_key_path = get_str(t, "client_key_path");
+        overrides.tls_certificate_pin_sha256 = get_str(t, "certificate_pin_sha256");
+        if let Some(pin) = &overrides.tls_certificate_pin_sha256 {
+            if !pin.is_empty() {
+                let fingerprint: String = pin.trim().chars().filter(|c| *c != ':').collect();
+                if fingerprint.len() != 64 || !fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(invalid(
+                        "override_tls: certificate_pin_sha256 must be a SHA-256 fingerprint (32 bytes)",
+                    ));
+                }
+            }
+        }
+        // fragment is a TLSFragment: bool or method string.
+        match t.get("fragment") {
+            Some(Value::Bool(v)) => overrides.tls_fragment = Some(*v),
+            Some(Value::String(v)) => match v.as_str() {
+                "" => overrides.tls_fragment = Some(false),
+                "segment" => overrides.tls_fragment = Some(true),
+                "record" => overrides.tls_record_fragment = Some(true),
+                "disorder" => bad.push("override_tls.fragment (disorder)".to_string()),
+                other => {
+                    return Err(invalid(format!(
+                        "override_tls: unknown fragment method: {other}"
+                    )))
+                }
+            },
+            Some(_) => {
+                return Err(invalid(
+                    "override_tls: fragment must be a boolean or method string",
+                ))
+            }
+            None => {}
+        }
+        if let Some(v) = t.get("record_fragment").and_then(Value::as_bool) {
+            overrides.tls_record_fragment = Some(v);
+        }
+        overrides.tls_fragment_fallback_delay = get_str(t, "fragment_fallback_delay");
+        if let Some(delay) = &overrides.tls_fragment_fallback_delay {
+            if !delay.is_empty() && parse_duration(delay).is_none() {
+                return Err(invalid(format!(
+                    "override_tls: invalid fragment_fallback_delay: {delay}"
+                )));
+            }
+        }
+        overrides.tls_kernel_tx = t.get("kernel_tx").and_then(Value::as_bool);
+        overrides.tls_kernel_rx = t.get("kernel_rx").and_then(Value::as_bool);
+        // kTLS is unimplemented in transport; setting it true
+        // errors explicitly instead of silently not applying.
+        if overrides.tls_kernel_tx == Some(true) {
+            bad.push("override_tls.kernel_tx (kTLS)".to_string());
+        }
+        if overrides.tls_kernel_rx == Some(true) {
+            bad.push("override_tls.kernel_rx (kTLS)".to_string());
+        }
         if let Some(u) = t.get("utls") {
             let u = obj_of(u, "override_tls.utls")?;
             check_keys(u, &["enabled", "fingerprint"], "override_tls.utls")?;
@@ -311,36 +431,18 @@ pub(crate) fn parse_provider_overrides(
                 ],
                 "override_tls.ech",
             )?;
-            for k in [
-                "query_server_name",
-                "pq_signature_schemes_enabled",
-                "dynamic_record_sizing_disabled",
-            ] {
-                if e.get(k).is_some_and(nonempty) {
-                    bad.push(format!("override_tls.ech.{k}"));
-                }
-            }
             overrides.tls_ech = Some(EchOverride {
                 enabled: e.get("enabled").and_then(Value::as_bool),
                 config: e.get("config").map(|_| get_str_list(e, "config")),
                 config_path: get_str(e, "config_path"),
+                query_server_name: get_str(e, "query_server_name"),
+                pq_signature_schemes_enabled: e
+                    .get("pq_signature_schemes_enabled")
+                    .and_then(Value::as_bool),
+                dynamic_record_sizing_disabled: e
+                    .get("dynamic_record_sizing_disabled")
+                    .and_then(Value::as_bool),
             });
-        }
-        for (k, v) in t {
-            if ![
-                "enabled",
-                "disable_sni",
-                "server_name",
-                "insecure",
-                "utls",
-                "reality",
-                "ech",
-            ]
-            .contains(&k.as_str())
-                && nonempty(v)
-            {
-                bad.push(format!("override_tls.{k}"));
-            }
         }
     }
     if let Some(a) = obj.get("override_anytls") {
@@ -777,62 +879,7 @@ pub fn apply_provider_overrides(
         _ => None,
     };
     if let Some(slot) = tls_slot {
-        if overrides.tls_enabled == Some(false) {
-            // overrideTLSOption: enabled=false clears the TLS block.
-            *slot = Some(TlsOptions::default());
-        } else if let Some(tls) = slot.as_mut() {
-            // overrideTLSOption: a node without a TLS block stays
-            // without one (options == nil returns nil); overrides
-            // never create TLS from nothing.
-            if let Some(v) = overrides.tls_disable_sni {
-                tls.disable_sni = v;
-            }
-            if let Some(v) = &overrides.tls_server_name {
-                tls.server_name = Some(v.clone());
-            }
-            if let Some(v) = overrides.tls_insecure {
-                tls.insecure = v;
-            }
-            // Deviation from SBR overrideTLSOption, which silently
-            // drops override utls/reality/ech (it only merges
-            // disable_sni/server_name/certificate_server_name/
-            // insecure/certificate_pin_sha256/kernel_tx/kernel_rx):
-            // here the three sub-blocks merge field-wise into the
-            // node's tls, creating the sub-block when absent.
-            if let Some(u) = &overrides.tls_utls {
-                let utls = tls.utls.get_or_insert_with(UtlsOptions::default);
-                if let Some(v) = u.enabled {
-                    utls.enabled = v;
-                }
-                if let Some(v) = &u.fingerprint {
-                    utls.fingerprint = v.clone();
-                }
-            }
-            if let Some(r) = &overrides.tls_reality {
-                let reality = tls.reality.get_or_insert_with(RealityOptions::default);
-                if let Some(v) = r.enabled {
-                    reality.enabled = v;
-                }
-                if let Some(v) = &r.public_key {
-                    reality.public_key = v.clone();
-                }
-                if let Some(v) = &r.short_id {
-                    reality.short_id = v.clone();
-                }
-            }
-            if let Some(e) = &overrides.tls_ech {
-                let ech = tls.ech.get_or_insert_with(EchOptions::default);
-                if let Some(v) = e.enabled {
-                    ech.enabled = v;
-                }
-                if let Some(v) = &e.config {
-                    ech.config = v.clone();
-                }
-                if let Some(v) = &e.config_path {
-                    ech.config_path = v.clone();
-                }
-            }
-        }
+        apply_tls_override(slot, overrides);
     }
     if let OutboundKind::AnyTls {
         client_metadata,
@@ -845,6 +892,185 @@ pub fn apply_provider_overrides(
         }
         if let Some(v) = overrides.anytls_disable_reuse {
             *disable_reuse = v;
+        }
+    }
+}
+
+/// provider/parser/parser.go overrideTLSOption, field-wise
+/// with pointer semantics and its cross-field clearing
+/// (certificate vs certificate_path, pin vs public-key pins,
+/// client cert/key vs their paths, ech config vs config_path).
+/// A node without a TLS block gains one only when
+/// override_tls.enabled is true; enabled=false clears the
+/// block; ech/utls/reality enabled=false clears the sub-block.
+fn apply_tls_override(slot: &mut Option<TlsOptions>, overrides: &ProviderOverrides) {
+    if slot.is_none() {
+        if overrides.tls_enabled != Some(true) {
+            return;
+        }
+        *slot = Some(TlsOptions {
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    if overrides.tls_enabled == Some(false) {
+        *slot = Some(TlsOptions::default());
+        return;
+    }
+    let tls = slot.as_mut().expect("tls block present");
+    if overrides.tls_enabled == Some(true) {
+        tls.enabled = true;
+    }
+    if let Some(v) = overrides.tls_disable_sni {
+        tls.disable_sni = v;
+    }
+    if let Some(v) = &overrides.tls_server_name {
+        tls.server_name = Some(v.clone());
+    }
+    if let Some(v) = &overrides.tls_certificate_server_name {
+        tls.certificate_server_name = v.clone();
+    }
+    if let Some(v) = overrides.tls_insecure {
+        tls.insecure = v;
+    }
+    if let Some(v) = &overrides.tls_alpn {
+        tls.alpn = v.clone();
+    }
+    if let Some(v) = &overrides.tls_min_version {
+        tls.min_version = v.clone();
+    }
+    if let Some(v) = &overrides.tls_max_version {
+        tls.max_version = v.clone();
+    }
+    if let Some(v) = &overrides.tls_cipher_suites {
+        tls.cipher_suites = v.clone();
+    }
+    if let Some(v) = &overrides.tls_curve_preferences {
+        tls.curve_preferences = v.clone();
+    }
+    if let Some(v) = &overrides.tls_certificate {
+        tls.certificate = v.clone();
+        if overrides.tls_certificate_path.is_none() {
+            tls.certificate_path = String::new();
+        }
+    }
+    if let Some(v) = &overrides.tls_certificate_path {
+        tls.certificate_path = v.clone();
+        if overrides.tls_certificate.is_none() {
+            tls.certificate = Vec::new();
+        }
+    }
+    if let Some(v) = &overrides.tls_certificate_public_key_sha256 {
+        tls.certificate_public_key_sha256 = v.clone();
+        tls.certificate_sha256 = Vec::new();
+        if overrides.tls_certificate_pin_sha256.is_none() {
+            tls.certificate_pin_sha256 = String::new();
+        }
+    }
+    if let Some(v) = &overrides.tls_client_certificate {
+        tls.client_certificate = v.clone();
+        if overrides.tls_client_certificate_path.is_none() {
+            tls.client_certificate_path = String::new();
+        }
+    }
+    if let Some(v) = &overrides.tls_client_certificate_path {
+        tls.client_certificate_path = v.clone();
+        if overrides.tls_client_certificate.is_none() {
+            tls.client_certificate = Vec::new();
+        }
+    }
+    if let Some(v) = &overrides.tls_client_key {
+        tls.client_key = v.clone();
+        if overrides.tls_client_key_path.is_none() {
+            tls.client_key_path = String::new();
+        }
+    }
+    if let Some(v) = &overrides.tls_client_key_path {
+        tls.client_key_path = v.clone();
+        if overrides.tls_client_key.is_none() {
+            tls.client_key = Vec::new();
+        }
+    }
+    if let Some(v) = &overrides.tls_certificate_pin_sha256 {
+        tls.certificate_pin_sha256 = v.clone();
+        if overrides.tls_certificate_public_key_sha256.is_none() {
+            tls.certificate_public_key_sha256 = Vec::new();
+            tls.certificate_sha256 = Vec::new();
+        }
+    }
+    if let Some(v) = overrides.tls_fragment {
+        tls.fragment = v;
+    }
+    if let Some(v) = overrides.tls_record_fragment {
+        tls.record_fragment = v;
+    }
+    if let Some(v) = &overrides.tls_fragment_fallback_delay {
+        tls.fragment_fallback_delay = v.clone();
+    }
+    if let Some(v) = overrides.tls_kernel_tx {
+        tls.kernel_tx = v;
+    }
+    if let Some(v) = overrides.tls_kernel_rx {
+        tls.kernel_rx = v;
+    }
+    if let Some(e) = &overrides.tls_ech {
+        if e.enabled == Some(false) {
+            tls.ech = Some(EchOptions::default());
+        } else {
+            let ech = tls.ech.get_or_insert_with(EchOptions::default);
+            if let Some(v) = e.enabled {
+                ech.enabled = v;
+            }
+            if let Some(v) = &e.config {
+                ech.config = v.clone();
+                if e.config_path.is_none() {
+                    ech.config_path = String::new();
+                }
+            }
+            if let Some(v) = &e.config_path {
+                ech.config_path = v.clone();
+                if e.config.is_none() {
+                    ech.config = Vec::new();
+                }
+            }
+            if let Some(v) = &e.query_server_name {
+                ech.query_server_name = v.clone();
+            }
+            if let Some(v) = e.pq_signature_schemes_enabled {
+                ech.pq_signature_schemes_enabled = v;
+            }
+            if let Some(v) = e.dynamic_record_sizing_disabled {
+                ech.dynamic_record_sizing_disabled = v;
+            }
+        }
+    }
+    if let Some(u) = &overrides.tls_utls {
+        if u.enabled == Some(false) {
+            tls.utls = Some(UtlsOptions::default());
+        } else {
+            let utls = tls.utls.get_or_insert_with(UtlsOptions::default);
+            if let Some(v) = u.enabled {
+                utls.enabled = v;
+            }
+            if let Some(v) = &u.fingerprint {
+                utls.fingerprint = v.clone();
+            }
+        }
+    }
+    if let Some(r) = &overrides.tls_reality {
+        if r.enabled == Some(false) {
+            tls.reality = Some(RealityOptions::default());
+        } else {
+            let reality = tls.reality.get_or_insert_with(RealityOptions::default);
+            if let Some(v) = r.enabled {
+                reality.enabled = v;
+            }
+            if let Some(v) = &r.public_key {
+                reality.public_key = v.clone();
+            }
+            if let Some(v) = &r.short_id {
+                reality.short_id = v.clone();
+            }
         }
     }
 }

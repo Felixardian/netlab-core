@@ -48,6 +48,14 @@
 //! kill the whole startup, so startup waits at most 5s for the
 //! initial fetch, then starts with cached/empty nodes and retries
 //! in the background with backoff, mirroring remote rule-sets.
+//! Cancellation follows remote.go ctx/cancel: close_providers
+//! cancels in-flight fetches immediately (stop never waits out
+//! the 60s fetch bound), background loops (update ticker,
+//! health check, local watcher, initial-fetch retry) exit, and
+//! a fetch that completes after cancellation applies nothing
+//! and writes no cache, so a stopped/reloaded old engine cannot
+//! overwrite the new engine's cache. A successful manual
+//! update resets the update ticker (remote.go Update).
 
 use crate::Engine;
 use common::{msg, CoreError};
@@ -70,6 +78,47 @@ pub struct SubscriptionInfo {
     pub expire: i64,
 }
 
+/// One cancellation generation (remote.go ctx + cancel func).
+/// Background tasks and fetches capture the generation current
+/// at their start; cancelling it never affects a later
+/// generation installed by a restart.
+pub struct ProviderCancel {
+    cancelled: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl ProviderCancel {
+    pub(crate) fn new() -> Self {
+        Self {
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            // Register before checking so a cancel landing
+            // between the check and the wait is not lost.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ProviderState {
     pub nodes: Vec<String>,
@@ -87,6 +136,30 @@ impl Engine {
             .iter()
             .find(|p| p.tag == tag)
             .map(|p| p.kind.clone())
+    }
+
+    fn providers_cancel_token(&self) -> Arc<ProviderCancel> {
+        self.providers_cancel.lock().unwrap().clone()
+    }
+
+    /// Stop provider background work (remote.go Close): cancel
+    /// in-flight fetches now instead of waiting out the fetch
+    /// timeout, and end the update/health/watcher/retry loops.
+    /// A fetch racing the cancel applies no nodes and writes no
+    /// cache. Terminal for this generation; start_providers
+    /// afterwards installs a fresh generation.
+    pub fn close_providers(&self) {
+        self.providers_cancel_token().cancel();
+        self.providers_started.store(false, Ordering::SeqCst);
+    }
+
+    fn provider_ticker_reset(&self, tag: &str) -> Arc<tokio::sync::Notify> {
+        self.provider_ticker_resets
+            .lock()
+            .unwrap()
+            .entry(tag.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
     }
 
     /// Members of a group outbound: direct tags, then bound provider
@@ -441,6 +514,15 @@ impl Engine {
         if self.providers_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        // Restart after close_providers: fresh cancellation
+        // generation; tasks still holding the old one stay
+        // cancelled and cannot write back.
+        {
+            let mut token = self.providers_cancel.lock().unwrap();
+            if token.is_cancelled() {
+                *token = Arc::new(ProviderCancel::new());
+            }
+        }
         let result = self.start_providers_inner().await;
         if result.is_err() {
             self.providers_started.store(false, Ordering::SeqCst);
@@ -625,9 +707,13 @@ impl Engine {
                             );
                             let weak = Arc::downgrade(self);
                             let tag = provider.tag.clone();
+                            let cancel = self.providers_cancel_token();
                             tokio::spawn(async move {
                                 for delay_secs in [5u64, 15, 30, 60, 300] {
-                                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                                    tokio::select! {
+                                        _ = cancel.cancelled() => return,
+                                        _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+                                    }
                                     let Some(engine) = weak.upgrade() else {
                                         return;
                                     };
@@ -664,9 +750,12 @@ impl Engine {
                         // Stale cache: usable now, refresh behind
                         // startup instead of waiting for the first
                         // interval tick.
-                        let engine = self.clone();
+                        let weak = Arc::downgrade(self);
                         let tag = provider.tag.clone();
                         tokio::spawn(async move {
+                            let Some(engine) = weak.upgrade() else {
+                                return;
+                            };
                             if let Err(error) = engine.fetch_remote(&tag).await {
                                 engine.log_tagged(
                                     common::LogLevel::Warn,
@@ -677,14 +766,7 @@ impl Engine {
                         });
                     }
                     if let Some(interval) = normalize_update_interval(update_interval.as_deref()) {
-                        let engine = self.clone();
-                        let tag = provider.tag.clone();
-                        tokio::spawn(async move {
-                            loop {
-                                tokio::time::sleep(interval).await;
-                                let _ = engine.fetch_remote(&tag).await;
-                            }
-                        });
+                        self.spawn_remote_update_loop(provider.tag.clone(), interval);
                     }
                     self.spawn_health_loop(provider.tag.clone(), health_check.clone());
                 }
@@ -725,6 +807,36 @@ impl Engine {
         Ok(())
     }
 
+    /// remote.go loopUpdate: ticker fetch until Close. Holds
+    /// only a Weak engine reference so a dropped engine ends
+    /// the loop even without close_providers; a successful
+    /// manual update resets the ticker to a full interval.
+    fn spawn_remote_update_loop(self: &Arc<Self>, tag: String, interval: Duration) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let cancel = self.providers_cancel_token();
+        let reset = self.provider_ticker_reset(&tag);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = reset.notified() => continue,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let _ = engine.fetch_remote(&tag).await;
+            }
+        });
+    }
+
     fn spawn_local_watcher(
         self: &Arc<Self>,
         tag: String,
@@ -734,10 +846,20 @@ impl Engine {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let engine = self.clone();
+        let weak = Arc::downgrade(self);
+        let cancel = self.providers_cancel_token();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if cancel.is_cancelled() {
+                    return;
+                }
                 // ReloadFileIfChanged; errors keep old nodes.
                 let _ = engine.load_local_provider(&tag, &path, &overrides, true);
             }
@@ -749,20 +871,43 @@ impl Engine {
             return;
         }
         let interval = health_interval(&health_check);
-        let engine = self.clone();
+        let weak = Arc::downgrade(self);
+        let cancel = self.providers_cancel_token();
         tokio::spawn(async move {
             loop {
-                let _ = engine.provider_health_check(&tag).await;
-                tokio::time::sleep(interval).await;
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = engine.provider_health_check(&tag) => {}
+                }
+                drop(engine);
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(interval) => {}
+                }
             }
         });
     }
 
     /// Manual refresh (adapter.ProviderUpdater / local ReloadFile).
-    /// Failure keeps the previous nodes.
+    /// Failure keeps the previous nodes. A successful remote
+    /// update resets the update ticker (remote.go Update ->
+    /// ticker.Reset), so the next automatic fetch is a full
+    /// interval after the manual one, not on the old schedule.
     pub async fn refresh_provider(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
         match self.provider_kind(tag) {
-            Some(ProviderKind::Remote { .. }) => self.fetch_remote(tag).await,
+            Some(ProviderKind::Remote { .. }) => {
+                let result = self.fetch_remote(tag).await;
+                if result.is_ok() {
+                    // notify_one stores a permit when the loop
+                    // is between iterations, so the reset is
+                    // not lost in that window.
+                    self.provider_ticker_reset(tag).notify_one();
+                }
+                result
+            }
             Some(ProviderKind::Local {
                 path, overrides, ..
             }) => self.load_local_provider(tag, &path, &overrides, false),
@@ -892,23 +1037,36 @@ impl Engine {
             .and_then(|v| v.parse::<u64>().ok())
             .map(Duration::from_millis)
             .unwrap_or(Duration::from_secs(60));
-        let result = tokio::time::timeout(
-            bound,
-            self.fetch_remote_inner(
-                tag,
-                &url,
-                path.as_deref(),
-                user_agent.as_deref(),
-                exclude.as_deref(),
-                include.as_deref(),
-                &overrides,
-                download_detour.as_deref(),
-                &http_client,
-            ),
-        )
-        .await
-        .map_err(|_| msg(format!("provider {tag} update timed out after {bound:?}")))?;
-        result
+        // remote.go fetch runs under the provider ctx: Close
+        // cancels it immediately. Without this, stop waited
+        // out the whole fetch bound (60s) on a stalled
+        // subscription endpoint.
+        let cancel = self.providers_cancel_token();
+        if cancel.is_cancelled() {
+            return Err(msg(format!("provider {tag} update cancelled")));
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                Err(msg(format!("provider {tag} update cancelled")))
+            }
+            result = tokio::time::timeout(
+                bound,
+                self.fetch_remote_inner(
+                    tag,
+                    &url,
+                    path.as_deref(),
+                    user_agent.as_deref(),
+                    exclude.as_deref(),
+                    include.as_deref(),
+                    &overrides,
+                    download_detour.as_deref(),
+                    &http_client,
+                    &cancel,
+                ),
+            ) => result
+                .map_err(|_| msg(format!("provider {tag} update timed out after {bound:?}")))?,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -923,6 +1081,7 @@ impl Engine {
         overrides: &option::ProviderOverrides,
         download_detour: Option<&str>,
         http_client: &Option<HttpClientRef>,
+        cancel: &ProviderCancel,
     ) -> Result<(), CoreError> {
         let etag = self
             .providers_state
@@ -933,6 +1092,13 @@ impl Engine {
             .unwrap_or_default();
         let client = self.resolve_http_client(http_client, download_detour)?;
         let response = self.http_get(url, user_agent, &etag, &client).await?;
+        // Cancelled while the response was in flight (stop /
+        // reload): apply nothing and write no cache, or this
+        // old engine overwrites the new engine's cache file /
+        // cache_file record with its stale subscription.
+        if cancel.is_cancelled() {
+            return Err(msg(format!("provider {tag} update cancelled")));
+        }
         if response.status == 304 {
             let now = SystemTime::now();
             let now_unix = now
@@ -1088,4 +1254,223 @@ fn health_interval(health_check: &HealthCheck) -> Duration {
         .filter(|d| !d.is_zero())
         .unwrap_or(Duration::from_secs(600));
     interval.max(Duration::from_secs(60))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Serve,
+        Hang,
+    }
+
+    struct Server {
+        addr: std::net::SocketAddr,
+        requests: Arc<AtomicUsize>,
+        mode: Arc<std::sync::Mutex<Mode>>,
+        body: Arc<std::sync::Mutex<String>>,
+    }
+
+    async fn subscription_server(body: String) -> Server {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mode = Arc::new(std::sync::Mutex::new(Mode::Serve));
+        let body = Arc::new(std::sync::Mutex::new(body));
+        let (req, md, bd) = (requests.clone(), mode.clone(), body.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (req, md, bd) = (req.clone(), md.clone(), bd.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    req.fetch_add(1, AtomicOrdering::SeqCst);
+                    if *md.lock().unwrap() == Mode::Hang {
+                        std::future::pending::<()>().await;
+                    }
+                    let body = bd.lock().unwrap().clone();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Server {
+            addr,
+            requests,
+            mode,
+            body,
+        }
+    }
+
+    fn subscription(tag: &str) -> String {
+        format!(
+            r#"{{"outbounds":[{{"type":"socks","tag":"{tag}","server":"127.0.0.1","server_port":9}}]}}"#
+        )
+    }
+
+    fn remote_engine(server: &Server, cache_path: &std::path::Path) -> Arc<Engine> {
+        let json = format!(
+            r#"{{
+              "outbounds": [{{"type":"direct","tag":"direct"}}],
+              "providers": [{{"type":"remote","tag":"p",
+                              "url":"http://{}/sub",
+                              "path":{},
+                              "update_interval":"-1s",
+                              "health_check":{{"enabled":false}},
+                              "download_detour":"direct"}}],
+              "route": {{"final":"direct"}}
+            }}"#,
+            server.addr,
+            serde_json::to_string(&cache_path.to_string_lossy()).unwrap()
+        );
+        Engine::new(option::parse(&json).unwrap())
+    }
+
+    fn temp_cache(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "singbox-rust-provider-cancel-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    async fn wait_requests(server: &Server, at_least: usize) {
+        for _ in 0..200 {
+            if server.requests.load(AtomicOrdering::SeqCst) >= at_least {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "expected {at_least} requests, saw {}",
+            server.requests.load(AtomicOrdering::SeqCst)
+        );
+    }
+
+    /// close_providers cancels a stalled fetch immediately
+    /// (not after the 60s bound), keeps nodes/cache, and a
+    /// restart installs a fresh generation that fetches again.
+    #[tokio::test]
+    async fn close_cancels_inflight_fetch_and_restart_recovers() {
+        let server = subscription_server(subscription("node")).await;
+        let cache_path = temp_cache("cancel.txt");
+        let engine = remote_engine(&server, &cache_path);
+        engine.start_providers().await.unwrap();
+        assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+        let cache_before = std::fs::read_to_string(&cache_path).unwrap();
+
+        *server.mode.lock().unwrap() = Mode::Hang;
+        *server.body.lock().unwrap() = subscription("other");
+        let before = server.requests.load(AtomicOrdering::SeqCst);
+        let refreshing = {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.refresh_provider("p").await })
+        };
+        wait_requests(&server, before + 1).await;
+        engine.close_providers();
+        let result = tokio::time::timeout(Duration::from_secs(2), refreshing)
+            .await
+            .expect("cancelled fetch must return promptly, not wait out the bound")
+            .unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("cancelled"), "{error}");
+        assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+        assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), cache_before);
+
+        // Restart: fresh generation, manual update works again.
+        *server.mode.lock().unwrap() = Mode::Serve;
+        engine.start_providers().await.unwrap();
+        engine.refresh_provider("p").await.unwrap();
+        assert_eq!(engine.provider_nodes("p"), ["p/other"]);
+        engine.close_providers();
+        let _ = std::fs::remove_file(&cache_path);
+    }
+
+    /// A fetch whose response lands after cancellation applies
+    /// nothing and writes no cache (old engine must not
+    /// overwrite the new engine's cache on reload).
+    #[tokio::test]
+    async fn cancelled_fetch_writes_no_cache() {
+        let server = subscription_server(subscription("node")).await;
+        let cache_path = temp_cache("guard.txt");
+        let engine = remote_engine(&server, &cache_path);
+        engine.start_providers().await.unwrap();
+        assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+        let cache_before = std::fs::read_to_string(&cache_path).unwrap();
+
+        *server.body.lock().unwrap() = subscription("stale");
+        let cancel = ProviderCancel::new();
+        cancel.cancel();
+        let url = format!("http://{}/sub", server.addr);
+        let error = engine
+            .fetch_remote_inner(
+                "p",
+                &url,
+                Some(cache_path.to_str().unwrap()),
+                None,
+                None,
+                None,
+                &option::ProviderOverrides::default(),
+                Some("direct"),
+                &None,
+                &cancel,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cancelled"), "{error}");
+        assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+        assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), cache_before);
+        engine.close_providers();
+        let _ = std::fs::remove_file(&cache_path);
+    }
+
+    /// Successful manual update resets the update ticker: the
+    /// next automatic fetch is a full interval after the
+    /// manual one. close_providers ends the loop.
+    #[tokio::test]
+    async fn manual_update_resets_ticker() {
+        let server = subscription_server(subscription("node")).await;
+        let cache_path = temp_cache("ticker.txt");
+        let engine = remote_engine(&server, &cache_path);
+        engine.start_providers().await.unwrap();
+        server.requests.store(0, AtomicOrdering::SeqCst);
+
+        engine.spawn_remote_update_loop("p".to_string(), Duration::from_millis(600));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        engine.refresh_provider("p").await.unwrap();
+        assert_eq!(server.requests.load(AtomicOrdering::SeqCst), 1);
+        // Past the original 600ms tick, before the reset tick
+        // (manual + 600ms): no automatic fetch yet.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            server.requests.load(AtomicOrdering::SeqCst),
+            1,
+            "ticker was not reset by the manual update"
+        );
+        // The reset tick fires a full interval after manual.
+        wait_requests(&server, 2).await;
+
+        engine.close_providers();
+        let settled = server.requests.load(AtomicOrdering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            server.requests.load(AtomicOrdering::SeqCst),
+            settled,
+            "update loop kept fetching after close"
+        );
+        let _ = std::fs::remove_file(&cache_path);
+    }
 }

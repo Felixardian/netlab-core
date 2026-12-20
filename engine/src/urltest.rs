@@ -37,10 +37,23 @@
 //! inbound) connections only when the flag is set. See lib.rs
 //! group connection tracking.
 //!
-//! Deviations (explicit): nested groups are probed through
-//! their currently selected leaf instead of recursing into the nested
-//! group, multiplex warm-up probe not ported, probe start is not reset
-//! after handshake (NeedHandshakeForWrite).
+//! Nested groups recurse (protocol/group/urltest.go
+//! urlTestBatch.test): a nested urltest/loadbalance group runs
+//! its own check with its own link and updates its selection,
+//! a nested selector recurses into its members with the
+//! caller's link; checked tags dedupe across the tree and
+//! cycles resolve from history instead of deadlocking.
+//! Probe timing resets after the node handshake for the
+//! lazy-header protocols (common/urltest/urltest.go
+//! NeedHandshakeForWrite start reset; dial_leaf completes
+//! the handshake here, so their delay is inner TLS + HEAD,
+//! while direct/socks/http/QUIC leaves count the whole
+//! probe as upstream).
+//!
+//! Deviations (explicit): multiplex warm-up probe not ported,
+//! per-probe timeout instead of one overall context deadline
+//! for group checks, nested batches use their own concurrency
+//! pool instead of one shared batch of 10.
 
 use crate::Engine;
 use common::{msg, split_host_port, CoreError, Target};
@@ -402,25 +415,31 @@ impl Engine {
             checking: &state.checking,
             check_done: &state.check_done,
         };
-        self.urltest_run_inner(group, state).await
+        let visited = Arc::new(Mutex::new([group.to_string()].into_iter().collect()));
+        self.urltest_run_inner(group, state, &visited).await
     }
 
     async fn urltest_run_inner(
         self: &Arc<Self>,
         group: &str,
         state: &Arc<UrlTestState>,
+        visited: &Arc<Mutex<std::collections::HashSet<String>>>,
     ) -> Result<HashMap<String, u16>, CoreError> {
         if !matches!(self.kind_clone(group), Some(OutboundKind::UrlTest { .. })) {
             return Err(msg(format!("{group} is not a urltest group")));
         }
         let members = self.group_members(group);
         let state_cb = state.clone();
+        let member_set: std::collections::HashSet<String> = members.iter().cloned().collect();
         let results = self
-            .probe_members(
+            .probe_members_inner(
                 &members,
                 &state.url,
                 Duration::from_secs(15),
                 &move |member, delay| {
+                    if !member_set.contains(member) {
+                        return;
+                    }
                     let mut latencies = state_cb.latencies.lock().unwrap();
                     match delay {
                         Some(delay) => {
@@ -431,6 +450,7 @@ impl Engine {
                         }
                     }
                 },
+                visited,
             )
             .await;
         // Store successes, delete failed history (already
@@ -491,6 +511,176 @@ impl Engine {
     /// slowest member. Each probe has its own `timeout`; total
     /// time is bounded by ceil(members/10) * timeout.
     pub(crate) async fn probe_members(
+        self: &Arc<Self>,
+        members: &[String],
+        url: &str,
+        timeout: Duration,
+        on_result: &(dyn Fn(&str, Option<u16>) + Send + Sync),
+    ) -> HashMap<String, Option<u16>> {
+        let visited = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        self.probe_members_inner(members, url, timeout, on_result, &visited)
+            .await
+    }
+
+    /// protocol/group/urltest.go urlTestBatch.test recursion:
+    /// nested urltest/loadbalance groups run their own check
+    /// (own link, selection update), nested selectors recurse
+    /// into their members with the caller's link, leaves probe
+    /// directly. `visited` dedupes checked tags across the
+    /// tree (b.checked) and breaks cycles: a group already in
+    /// the tree resolves from its recorded history instead of
+    /// re-entering (which would deadlock on its checking
+    /// flag). Results merge nested leaf delays like upstream,
+    /// plus each nested group's own delay (selected leaf for
+    /// selector/urltest, fastest alive leaf for loadbalance).
+    pub(crate) fn probe_members_inner<'a>(
+        self: &'a Arc<Self>,
+        members: &'a [String],
+        url: &'a str,
+        timeout: Duration,
+        on_result: &'a (dyn Fn(&str, Option<u16>) + Send + Sync),
+        visited: &'a Arc<Mutex<std::collections::HashSet<String>>>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = HashMap<String, Option<u16>>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let mut results: HashMap<String, Option<u16>> = HashMap::new();
+            let mut leaves: Vec<String> = Vec::new();
+            let mut nested: Vec<String> = Vec::new();
+            for member in members {
+                if results.contains_key(member)
+                    || leaves.contains(member)
+                    || nested.contains(member)
+                {
+                    continue;
+                }
+                let already = !visited.lock().unwrap().insert(member.clone());
+                if already {
+                    // Checked earlier in this tree (or a cycle
+                    // back to an ancestor group): reuse the
+                    // recorded history, do not re-probe.
+                    let delay = self
+                        .urltest_history_entry(member)
+                        .flatten()
+                        .map(|(_, delay)| delay);
+                    results.insert(member.clone(), delay);
+                    continue;
+                }
+                match self.kind_clone(member) {
+                    Some(
+                        OutboundKind::Selector { .. }
+                        | OutboundKind::UrlTest { .. }
+                        | OutboundKind::LoadBalance { .. },
+                    ) => nested.push(member.clone()),
+                    _ => leaves.push(member.clone()),
+                }
+            }
+            if !leaves.is_empty() {
+                results.extend(self.probe_leaves(&leaves, url, timeout, on_result).await);
+            }
+            for group in nested {
+                let delay = match self.kind_clone(&group) {
+                    Some(OutboundKind::UrlTest { .. }) => {
+                        match self.urltest.get(&group).cloned() {
+                            Some(state) => {
+                                // Own link + selection update;
+                                // bounded by the caller's
+                                // timeout like the upstream ctx.
+                                let run = async {
+                                    if state.checking.swap(true, Ordering::SeqCst) {
+                                        loop {
+                                            let notified = state.check_done.notified();
+                                            tokio::pin!(notified);
+                                            notified.as_mut().enable();
+                                            if !state.checking.load(Ordering::SeqCst) {
+                                                break;
+                                            }
+                                            notified.await;
+                                        }
+                                        return state.latencies.lock().unwrap().clone();
+                                    }
+                                    let _guard = CheckingGuard {
+                                        checking: &state.checking,
+                                        check_done: &state.check_done,
+                                    };
+                                    self.urltest_run_inner(&group, &state, visited)
+                                        .await
+                                        .unwrap_or_default()
+                                };
+                                let latencies =
+                                    tokio::time::timeout(timeout, run).await.unwrap_or_default();
+                                for (member, delay) in &latencies {
+                                    results.entry(member.clone()).or_insert(Some(*delay));
+                                }
+                                self.urltest_selected(&group)
+                                    .and_then(|selected| latencies.get(&selected).copied())
+                                    .or_else(|| latencies.values().min().copied())
+                            }
+                            None => None,
+                        }
+                    }
+                    Some(OutboundKind::LoadBalance { .. }) => {
+                        match self.loadbalance.get(&group).cloned() {
+                            Some(state) => {
+                                let run = async {
+                                    if state.checking.swap(true, Ordering::SeqCst) {
+                                        loop {
+                                            let notified = state.check_done.notified();
+                                            tokio::pin!(notified);
+                                            notified.as_mut().enable();
+                                            if !state.checking.load(Ordering::SeqCst) {
+                                                break;
+                                            }
+                                            notified.await;
+                                        }
+                                        return state.latencies.lock().unwrap().clone();
+                                    }
+                                    let _guard = CheckingGuard {
+                                        checking: &state.checking,
+                                        check_done: &state.check_done,
+                                    };
+                                    self.loadbalance_run_inner(&group, &state, visited)
+                                        .await
+                                        .unwrap_or_default()
+                                };
+                                let latencies =
+                                    tokio::time::timeout(timeout, run).await.unwrap_or_default();
+                                for (member, delay) in &latencies {
+                                    results.entry(member.clone()).or_insert(Some(*delay));
+                                }
+                                latencies.values().min().copied()
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => {
+                        // Selector: recurse into members with
+                        // the caller's link; group delay is
+                        // the selected member's.
+                        let members = self.group_members(&group);
+                        let nested_results = self
+                            .probe_members_inner(&members, url, timeout, on_result, visited)
+                            .await;
+                        for (member, delay) in &nested_results {
+                            results.entry(member.clone()).or_insert(*delay);
+                        }
+                        let real = self.real_tag(&group);
+                        nested_results.get(&real).copied().flatten().or_else(|| {
+                            members
+                                .iter()
+                                .find_map(|m| nested_results.get(m).copied().flatten())
+                        })
+                    }
+                };
+                self.record_urltest_history(&group, delay);
+                on_result(&group, delay);
+                results.insert(group, delay);
+            }
+            results
+        })
+    }
+
+    async fn probe_leaves(
         self: &Arc<Self>,
         members: &[String],
         url: &str,
@@ -724,13 +914,15 @@ impl Engine {
             checking: &state.checking,
             check_done: &state.check_done,
         };
-        self.loadbalance_run_inner(group, state).await
+        let visited = Arc::new(Mutex::new([group.to_string()].into_iter().collect()));
+        self.loadbalance_run_inner(group, state, &visited).await
     }
 
     async fn loadbalance_run_inner(
         self: &Arc<Self>,
         group: &str,
         state: &Arc<LoadBalanceState>,
+        visited: &Arc<Mutex<std::collections::HashSet<String>>>,
     ) -> Result<HashMap<String, u16>, CoreError> {
         if !matches!(
             self.kind_clone(group),
@@ -740,12 +932,16 @@ impl Engine {
         }
         let members = self.group_members(group);
         let state_cb = state.clone();
+        let member_set: std::collections::HashSet<String> = members.iter().cloned().collect();
         let results = self
-            .probe_members(
+            .probe_members_inner(
                 &members,
                 &state.url,
                 Duration::from_secs(15),
                 &move |member, delay| {
+                    if !member_set.contains(member) {
+                        return;
+                    }
                     let mut latencies = state_cb.latencies.lock().unwrap();
                     match delay {
                         Some(delay) => {
@@ -756,6 +952,7 @@ impl Engine {
                         }
                     }
                 },
+                visited,
             )
             .await;
         let mut latencies = state.latencies.lock().unwrap();
@@ -921,7 +1118,7 @@ impl Engine {
         // same connection, delay counts only the second leg.
         let unified = self.options.experimental.urltest_unified_delay;
         let mut attempt = 0;
-        let (dial_ms, tls_ms, unified_ms) = loop {
+        let (dial_ms, tls_ms, unified_ms, measured_ms) = loop {
             attempt += 1;
             let attempt_start = Instant::now();
             let probe = async {
@@ -934,6 +1131,35 @@ impl Engine {
                     .await
                     .map_err(|e| msg(format!("dial: {e}")))?;
                 let dial_ms = attempt_start.elapsed().as_millis();
+                // common/urltest/urltest.go: when the conn
+                // needs handshake for write, start resets
+                // after DialContext so node connection setup
+                // is not counted in the delay. The lazy-header
+                // protocols (trojan ClientConn
+                // NeedHandshakeForWrite; vmess/vless/
+                // shadowsocks/shadowtls/anytls/snell headers
+                // on first write) reset here, since dial_leaf
+                // already completed their handshake; delay is
+                // then inner TLS + HEAD. Protocols whose dial
+                // completes the handshake upstream too
+                // (direct/socks/http/ssh/QUIC family) count
+                // the whole probe.
+                let measure_start = if matches!(
+                    self.kind_clone(&leaf),
+                    Some(
+                        OutboundKind::Vless { .. }
+                            | OutboundKind::Vmess { .. }
+                            | OutboundKind::Trojan { .. }
+                            | OutboundKind::Shadowsocks { .. }
+                            | OutboundKind::ShadowTls { .. }
+                            | OutboundKind::AnyTls { .. }
+                            | OutboundKind::Snell { .. }
+                    )
+                ) {
+                    Instant::now()
+                } else {
+                    attempt_start
+                };
                 if scheme == "https" {
                     let tls = TlsOptions {
                         enabled: true,
@@ -1008,7 +1234,12 @@ impl Engine {
                 } else {
                     None
                 };
-                Ok::<(u128, u128, Option<u128>), CoreError>((dial_ms, tls_ms, unified_ms))
+                Ok::<(u128, u128, Option<u128>, u128), CoreError>((
+                    dial_ms,
+                    tls_ms,
+                    unified_ms,
+                    measure_start.elapsed().as_millis(),
+                ))
             };
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -1059,7 +1290,7 @@ impl Engine {
         }
         // Floor at 1ms: a 0 delay reads as "untested" in group
         // UIs and is skipped by the fallback selection scan.
-        let delay_ms = unified_ms.unwrap_or_else(|| start.elapsed().as_millis());
+        let delay_ms = unified_ms.unwrap_or(measured_ms);
         Ok((delay_ms.min(u16::MAX as u128) as u16).max(1))
     }
 

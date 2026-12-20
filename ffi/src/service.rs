@@ -290,6 +290,7 @@ impl ServiceInner {
                 // start attempt fails Address already in use
                 // against this half-started instance.
                 let held: Vec<std::net::SocketAddr> = engine.clash_api_addr().into_iter().collect();
+                engine.close_providers();
                 runtime.shutdown_timeout(Duration::from_secs(3));
                 wait_listen_ports_free(&held, Duration::from_secs(2));
                 // A failed start leaves a half-started engine;
@@ -320,6 +321,13 @@ impl ServiceInner {
             .and_then(|engine| engine.clash_api_addr())
         {
             held_addrs.push(addr);
+        }
+        // Cancel provider fetches/loops first: a stalled
+        // subscription fetch must not hold stop (or write its
+        // cache over the next instance's) while the runtime
+        // drains.
+        if let Some(engine) = &self.engine {
+            engine.close_providers();
         }
         if let Some(runtime) = self.runtime.take() {
             let handles: Vec<_> = self.tun_handles.drain().map(|(_, handle)| handle).collect();

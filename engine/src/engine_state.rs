@@ -148,6 +148,17 @@ pub struct Engine {
     pub(crate) providers_state: Mutex<HashMap<String, provider::ProviderState>>,
     pub(crate) providers_updating: Mutex<HashSet<String>>,
     pub(crate) providers_started: std::sync::atomic::AtomicBool,
+    /// Cancellation generation for provider background tasks and
+    /// in-flight fetches (reF1nd remote.go ctx/cancel on Close).
+    /// close_providers cancels the current generation; a later
+    /// start_providers installs a fresh one, so tasks from the
+    /// old generation stay cancelled and cannot write back
+    /// nodes/cache after stop or reload.
+    pub(crate) providers_cancel: Mutex<Arc<provider::ProviderCancel>>,
+    /// Per-provider ticker reset signals: a successful manual
+    /// update resets the remote update ticker (remote.go
+    /// Update -> ticker.Reset).
+    pub(crate) provider_ticker_resets: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     pub(crate) rule_sets_state: ruleset::RuleSetsState,
     pub(crate) rule_sets_started: Mutex<bool>,
     /// Per-tag fetch gate (official rule_set_remote.go

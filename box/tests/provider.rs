@@ -1037,3 +1037,114 @@ async fn remote_provider_initial_stall_does_not_block_startup() {
     std::env::remove_var("SING_BOX_PROVIDER_UPDATE_TIMEOUT_MS");
     let _ = std::fs::remove_file(&cache_path);
 }
+
+#[test]
+fn override_tls_fieldwise_all_fields() {
+    use option::OutboundKind;
+    // Every override_tls field applies field-wise
+    // (overrideTLSOption), incl. pinning/ALPN/certs/fragment
+    // and cross-field clearing; kernel_tx=true and
+    // fragment="disorder" error explicitly, listed.
+    let pin = "ab".repeat(32);
+    let config = format!(
+        r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],
+            "providers":[{{"type":"remote","tag":"p","url":"https://example.com/sub",
+              "override_tls":{{
+                "certificate_server_name":"cert.example.com",
+                "alpn":["h2","http/1.1"],
+                "min_version":"1.2","max_version":"1.3",
+                "cipher_suites":["TLS_AES_128_GCM_SHA256"],
+                "curve_preferences":["X25519","P256"],
+                "certificate":["-----BEGIN CERTIFICATE-----","AAAA","-----END CERTIFICATE-----"],
+                "certificate_pin_sha256":"{pin}",
+                "client_certificate_path":"/tmp/client.pem",
+                "client_key_path":"/tmp/client.key",
+                "fragment":true,"fragment_fallback_delay":"500ms",
+                "record_fragment":true,
+                "ech":{{"query_server_name":"ech.example.com"}}
+              }}}}]}}"#
+    );
+    let options = option::parse(&config).unwrap();
+    let overrides = match &options.providers[0].kind {
+        option::ProviderKind::Remote { overrides, .. } => overrides.clone(),
+        other => panic!("{other:?}"),
+    };
+    let mut nodes = option::parse_subscription(
+        r#"{"outbounds":[{"type":"trojan","tag":"tj","server":"example.com",
+            "server_port":443,"password":"secret",
+            "tls":{"enabled":true,"server_name":"orig.example.com",
+                   "certificate_path":"/tmp/old-ca.pem",
+                   "client_certificate":["old"],"client_key":["old"]}}]}"#,
+    )
+    .unwrap();
+    option::apply_provider_overrides(&mut nodes[0], "p", &[], &overrides);
+    match &nodes[0].kind {
+        OutboundKind::Trojan { tls, .. } => {
+            let tls = tls.as_ref().unwrap();
+            assert_eq!(tls.server_name.as_deref(), Some("orig.example.com"));
+            assert_eq!(tls.certificate_server_name, "cert.example.com");
+            assert_eq!(tls.alpn, ["h2", "http/1.1"]);
+            assert_eq!(tls.min_version, "1.2");
+            assert_eq!(tls.max_version, "1.3");
+            assert_eq!(tls.cipher_suites, ["TLS_AES_128_GCM_SHA256"]);
+            assert_eq!(tls.curve_preferences, ["X25519", "P256"]);
+            assert_eq!(tls.certificate.len(), 3);
+            // certificate override clears certificate_path.
+            assert_eq!(tls.certificate_path, "");
+            assert_eq!(tls.certificate_pin_sha256, pin);
+            assert!(tls.certificate_sha256.is_empty());
+            assert_eq!(tls.client_certificate_path, "/tmp/client.pem");
+            assert!(tls.client_certificate.is_empty());
+            assert_eq!(tls.client_key_path, "/tmp/client.key");
+            assert!(tls.client_key.is_empty());
+            assert!(tls.fragment);
+            assert!(tls.record_fragment);
+            assert_eq!(tls.fragment_fallback_delay, "500ms");
+            assert_eq!(
+                tls.ech.as_ref().unwrap().query_server_name,
+                "ech.example.com"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // enabled=true creates a TLS block on a node without one;
+    // utls enabled=false clears the sub-block.
+    let options = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "providers":[{"type":"remote","tag":"p","url":"https://example.com/sub",
+              "override_tls":{"enabled":true,"server_name":"sni.example.com",
+                              "utls":{"enabled":false}}}]}"#,
+    )
+    .unwrap();
+    let overrides = match &options.providers[0].kind {
+        option::ProviderKind::Remote { overrides, .. } => overrides.clone(),
+        other => panic!("{other:?}"),
+    };
+    let mut nodes = option::parse_subscription(
+        r#"{"outbounds":[{"type":"vless","tag":"vl","server":"example.com",
+            "server_port":443,"uuid":"11111111-2222-3333-4444-555555555555"}]}"#,
+    )
+    .unwrap();
+    option::apply_provider_overrides(&mut nodes[0], "p", &[], &overrides);
+    match &nodes[0].kind {
+        OutboundKind::Vless { tls, .. } => {
+            let tls = tls.as_ref().unwrap();
+            assert!(tls.enabled);
+            assert_eq!(tls.server_name.as_deref(), Some("sni.example.com"));
+            assert!(!tls.utls.as_ref().unwrap().enabled);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Unsupported fields error explicitly, all listed.
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "providers":[{"type":"remote","tag":"p","url":"https://example.com/sub",
+              "override_tls":{"kernel_tx":true,"fragment":"disorder"}}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("override_tls.kernel_tx"), "{err}");
+    assert!(err.contains("override_tls.fragment"), "{err}");
+}

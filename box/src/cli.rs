@@ -372,6 +372,7 @@ fn run_generation(options: option::Options, global: &Global) -> Result<RunSignal
         for (_, handle) in tun_handles {
             handle.shutdown().await;
         }
+        engine.close_providers();
         engine.shutdown_bridges();
         Ok::<_, String>(signal)
     });

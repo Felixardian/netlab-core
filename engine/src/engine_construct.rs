@@ -108,6 +108,8 @@ impl Engine {
             providers_state: Mutex::new(HashMap::new()),
             providers_updating: Mutex::new(HashSet::new()),
             providers_started: std::sync::atomic::AtomicBool::new(false),
+            providers_cancel: Mutex::new(Arc::new(provider::ProviderCancel::new())),
+            provider_ticker_resets: Mutex::new(HashMap::new()),
             rule_sets_state: Mutex::new(HashMap::new()),
             rule_sets_started: Mutex::new(false),
             rule_sets_fetch_locks: Mutex::new(HashMap::new()),
