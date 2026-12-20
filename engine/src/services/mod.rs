@@ -83,11 +83,18 @@
 //!   logs a SetSystemTime error; no host SecurityPolicy is
 //!   modeled, matching upstream's nil-policy allow). The
 //!   synced offset is exposed via `ntp_status()` and
-//!   `time_now()` (upstream TimeService.TimeFunc), but is NOT
-//!   yet fed into the TLS/REALITY/uTLS/vmess/shadowsocks-2022/
-//!   IKEv2/MASQUE/urltest time consumers upstream wires via
-//!   `ntp.TimeFuncFromContext` — those still read the system
-//!   clock. There is no pause manager in this kernel, so the
+//!   `time_now()` (upstream TimeService.TimeFunc) and fed
+//!   into the consumers upstream wires via
+//!   `ntp.TimeFuncFromContext` through the process-global
+//!   `common::time` seam (deviation: upstream scopes it to
+//!   one box context; last sync wins here): TLS certificate
+//!   validity (rustls verifier + hand-written tls13 +
+//!   BoringSSL verify param), REALITY client/server
+//!   timestamps, vmess auth timestamps, shadowsocks-2022
+//!   TCP/UDP timestamps, urltest. IKEv2 is PSK-only here (no
+//!   cert validity check to feed); MASQUE/naive/ccm/ocm TLS
+//!   goes through the same verifier. There is no pause
+//!   manager in this kernel, so the
 //!   upstream pause/wake re-sync (service/pause RegisterTicker)
 //!   does not happen; the ticker simply resumes after wake.
 

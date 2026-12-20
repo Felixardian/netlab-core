@@ -25,10 +25,12 @@
 //!
 //! Subcommand coverage vs official: run/check/format/merge/
 //! version, generate {uuid,rand,wg-keypair,reality-keypair,
-//! vapid-keypair,tls-keypair}, rule-set {compile,decompile,
-//! format,match,merge}. Everything else official (api, geoip,
-//! geosite, schema, tools, generate ech-keypair/tailcat-keypair,
-//! rule-set convert/upgrade) errors explicitly naming the
+//! vapid-keypair,tls-keypair,ech-keypair}, rule-set {compile,
+//! decompile,format,match,merge}, tools synctime. Everything
+//! else official (api, geoip, geosite, schema, tools
+//! connect/fetch/networkquality/stun, generate
+//! tailcat-keypair, rule-set convert/upgrade) errors
+//! explicitly naming the
 //! command; nothing is faked. `format` reformats JSON (2-space
 //! indent, key order preserved) after full validation; upstream
 //! re-marshals through option structs (omitempty + field order
@@ -754,10 +756,19 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                 Err(e) => fatal(&e),
             }
         }
-        "ech-keypair" => unimplemented(
-            "generate ech-keypair",
-            "ECH config generation not ported; ECH handshake client is implemented",
-        ),
+        "ech-keypair" => {
+            // cmd_generate_ech.go: ECHKeygenDefault(name)
+            // prints ECH CONFIGS pem then ECH KEYS pem.
+            let Some(name) = args.get(1) else {
+                return usage_err("generate ech-keypair <plain_server_name>");
+            };
+            if name.len() > 255 {
+                return fatal("generate ech-keypair: server name too long");
+            }
+            let (config_pem, key_pem) = generate_ech_keypair(name);
+            print!("{config_pem}{key_pem}");
+            ExitCode::SUCCESS
+        }
         "tailcat-keypair" => unimplemented(
             "generate tailcat-keypair",
             "tailcat inbound is modeled and errors at startup",
@@ -783,6 +794,273 @@ fn generate_tls_keypair(server_name: &str, months: i64) -> Result<(String, Strin
         params.not_before + std::time::Duration::from_secs((months.max(0) as u64) * 30 * 24 * 3600);
     let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
     Ok((key.serialize_pem(), cert.pem()))
+}
+
+/// common/tls/ech_shared.go ECHKeygenDefault: X25519 keypair,
+/// ECHConfig (version 0xfe0d, config_id 0, DHKEM X25519,
+/// HKDF-SHA256 with AES-128/256-GCM + ChaCha20Poly1305,
+/// max_name_length 0, public name, no extensions).
+/// CONFIGS pem wraps a u16-length-prefixed config list; KEYS
+/// pem is u16-prefixed private key + u16-prefixed config
+/// (ech.go UnmarshalECHKeys), which the inbound ECH parser
+/// in transport::ech_server reads back.
+fn generate_ech_keypair(public_name: &str) -> (String, String) {
+    let mut private = random_bytes(32);
+    private[0] &= 248;
+    private[31] &= 127;
+    private[31] |= 64;
+    let secret =
+        x25519_dalek::StaticSecret::from(<[u8; 32]>::try_from(private.as_slice()).unwrap());
+    let public = x25519_dalek::PublicKey::from(&secret);
+    let mut contents = vec![0u8]; // config_id
+    contents.extend_from_slice(&0x0020u16.to_be_bytes()); // DHKEM_X25519_HKDF_SHA256
+    contents.extend_from_slice(&32u16.to_be_bytes());
+    contents.extend_from_slice(public.as_bytes());
+    let suites: Vec<u8> = [0x0001u16, 0x0002, 0x0003]
+        .iter()
+        .flat_map(|aead| [0x0001u16.to_be_bytes(), aead.to_be_bytes()].concat())
+        .collect();
+    contents.extend_from_slice(&(suites.len() as u16).to_be_bytes());
+    contents.extend_from_slice(&suites);
+    contents.push(0); // max_name_length
+    contents.push(public_name.len() as u8);
+    contents.extend_from_slice(public_name.as_bytes());
+    contents.extend_from_slice(&0u16.to_be_bytes()); // extensions
+    let mut config = Vec::new();
+    config.extend_from_slice(&0xfe0du16.to_be_bytes());
+    config.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+    config.extend_from_slice(&contents);
+    let mut config_list = Vec::new();
+    config_list.extend_from_slice(&(config.len() as u16).to_be_bytes());
+    config_list.extend_from_slice(&config);
+    let mut keys = Vec::new();
+    keys.extend_from_slice(&32u16.to_be_bytes());
+    keys.extend_from_slice(&private);
+    keys.extend_from_slice(&(config.len() as u16).to_be_bytes());
+    keys.extend_from_slice(&config);
+    (
+        pem_encode("ECH CONFIGS", &config_list),
+        pem_encode("ECH KEYS", &keys),
+    )
+}
+
+fn pem_encode(label: &str, der: &[u8]) -> String {
+    let b64 = b64_std(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap());
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+/// cmd_tools_synctime.go: NTP exchange against -s server
+/// (default time.apple.com, port 123), print the synced time
+/// in local time with Go layout -f (default constant
+/// TimeLayout "2006-01-02 15:04:05 -0700"), -w writes it to
+/// the system clock. Deviation: no -c config outbound dialer
+/// (official createDialer with tools outbound flag); the
+/// exchange is direct UDP, and only the common Go layout
+/// tokens are translated (unknown layouts error explicitly
+/// instead of printing a wrong format).
+fn cmd_tools(args: &[String]) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return usage_err("tools: missing subcommand (synctime)");
+    };
+    if sub != "synctime" {
+        return unimplemented(
+            &format!("tools {sub}"),
+            "connect/fetch/networkquality/stun tools not ported",
+        );
+    }
+    let mut server = "time.apple.com".to_string();
+    let mut format = "2006-01-02 15:04:05 -0700".to_string();
+    let mut write = false;
+    let mut iter = args[1..].iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-s" | "--server" => match iter.next() {
+                Some(v) => server = v.clone(),
+                None => return usage_err("tools synctime: flag needs an argument: -s"),
+            },
+            "-f" | "--format" => match iter.next() {
+                Some(v) => format = v.clone(),
+                None => return usage_err("tools synctime: flag needs an argument: -f"),
+            },
+            "-w" | "--write" => write = true,
+            other => return usage_err(&format!("tools synctime: unknown flag {other}")),
+        }
+    }
+    match synctime(&server) {
+        Ok(unix_secs) => {
+            if write {
+                if let Err(e) = write_system_time(unix_secs) {
+                    return fatal(&format!("write time to system: {e}"));
+                }
+            }
+            match format_go_layout(&format, unix_secs) {
+                Some(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                None => fatal(&format!(
+                    "tools synctime: unsupported time format {format:?} (common Go layout tokens only)"
+                )),
+            }
+        }
+        Err(e) => fatal(&e),
+    }
+}
+
+/// sing common/ntp Exchange (direct): 48-byte request, the
+/// response transmit timestamp is the synced time.
+fn synctime(server: &str) -> Result<i64, String> {
+    use std::net::ToSocketAddrs;
+    let (host, port) = match server.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse::<u16>().unwrap()),
+        _ => (server, 123),
+    };
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("resolve {host}: no address"))?;
+    let bind: std::net::SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let socket = std::net::UdpSocket::bind(bind).map_err(|e| e.to_string())?;
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    let mut request = [0u8; 48];
+    request[0] = 0x1b; // LI=0, VN=3, mode=3 (client)
+    socket.send_to(&request, addr).map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 48];
+    let (n, _) = socket.recv_from(&mut buf).map_err(|e| e.to_string())?;
+    if n < 48 {
+        return Err("ntp: short response".into());
+    }
+    let secs = u32::from_be_bytes(buf[40..44].try_into().unwrap()) as i64;
+    // NTP epoch 1900 -> Unix epoch 1970.
+    Ok(secs - 2_208_988_800)
+}
+
+#[cfg(unix)]
+fn write_system_time(unix_secs: i64) -> Result<(), String> {
+    let ts = libc::timespec {
+        tv_sec: unix_secs as libc::time_t,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_system_time(_unix_secs: i64) -> Result<(), String> {
+    Err("set system time: unsupported on this platform".into())
+}
+
+/// Translate the common Go reference-time layout tokens and
+/// format `unix_secs` in local time. Returns None when the
+/// layout carries a token this does not know.
+fn format_go_layout(layout: &str, unix_secs: i64) -> Option<String> {
+    let offset = local_utc_offset_secs(unix_secs);
+    let local = unix_secs + offset;
+    let days = local.div_euclid(86_400);
+    let secs = local.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let (hh, mm, ss) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    let tokens: [(&str, String); 14] = [
+        ("2006", format!("{year:04}")),
+        ("06", format!("{:02}", year.rem_euclid(100))),
+        ("01", format!("{month:02}")),
+        ("02", format!("{day:02}")),
+        ("15", format!("{hh:02}")),
+        ("04", format!("{mm:02}")),
+        ("05", format!("{ss:02}")),
+        (
+            "-0700",
+            format!("{:+03}{:02}", offset / 3600, offset.abs() % 3600 / 60),
+        ),
+        (
+            "-07:00",
+            format!("{:+03}:{:02}", offset / 3600, offset.abs() % 3600 / 60),
+        ),
+        ("-07", format!("{:+03}", offset / 3600)),
+        (
+            "Z0700",
+            if offset == 0 {
+                "Z".into()
+            } else {
+                format!("{:+03}{:02}", offset / 3600, offset.abs() % 3600 / 60)
+            },
+        ),
+        ("PM", if hh < 12 { "AM".into() } else { "PM".into() }),
+        ("pm", if hh < 12 { "am".into() } else { "pm".into() }),
+        ("03", format!("{:02}", (hh + 11) % 12 + 1)),
+    ];
+    // Longest-token-first scan; digits that are not part of a
+    // known token make the layout unsupported.
+    let mut out = String::new();
+    let mut rest = layout;
+    while !rest.is_empty() {
+        let mut matched = false;
+        for (token, value) in &tokens {
+            if let Some(tail) = rest.strip_prefix(token) {
+                out.push_str(value);
+                rest = tail;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        if ch.is_ascii_digit() {
+            return None;
+        }
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    Some(out)
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(unix)]
+fn local_utc_offset_secs(unix_secs: i64) -> i64 {
+    // localtime_r tm_gmtoff (glibc/BSD/Android).
+    unsafe {
+        let time = unix_secs as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&time, &mut tm).is_null() {
+            return 0;
+        }
+        tm.tm_gmtoff as i64
+    }
+}
+
+#[cfg(not(unix))]
+fn local_utc_offset_secs(_unix_secs: i64) -> i64 {
+    0
 }
 
 fn headless_to_json(rule: &option::HeadlessRule) -> Result<Value, String> {
@@ -1176,10 +1454,7 @@ pub fn main_entry(args: Vec<String>) -> ExitCode {
             "schema",
             "JSON schema generation from option structs not ported",
         ),
-        "tools" => unimplemented(
-            "tools",
-            "connect/fetch/networkquality/stun/synctime tools not ported",
-        ),
+        "tools" => cmd_tools(args),
         other => usage_err(&format!("unknown command {other}")),
     }
 }

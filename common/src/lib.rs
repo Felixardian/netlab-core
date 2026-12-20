@@ -8,6 +8,7 @@ pub mod local_dns;
 pub mod log;
 pub mod platform;
 pub mod stream;
+pub mod time;
 
 pub use addr::{
     build_icmp_echo_packet, build_icmp_echo_reply, build_icmp_packet, build_icmp_unreachable,
@@ -67,3 +68,4 @@ pub fn base64_encode(data: &[u8]) -> String {
     }
     out
 }
+pub use time::{set_time_offset_nanos, time_now, time_offset_nanos, unix_now_nanos, unix_now_secs};

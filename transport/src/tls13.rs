@@ -1080,7 +1080,9 @@ pub(crate) fn verify_chain(
         webpki::ALL_VERIFICATION_ALGS,
         anchor_refs,
         &intermediates,
-        rustls::pki_types::UnixTime::now(),
+        rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_nanos(
+            common::unix_now_nanos() as u64,
+        )),
         webpki::KeyUsage::server_auth(),
         None,
         None,
@@ -1292,10 +1294,9 @@ pub async fn dial_tls13(
         plain[0] = 26;
         plain[1] = 10;
         plain[2] = 31;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(0);
+        // REALITY auth timestamp: NTP-corrected clock
+        // (reality_client.go tlsConfig.Time = TimeFunc).
+        let now = common::unix_now_secs() as u32;
         plain[4..8].copy_from_slice(&now.to_be_bytes());
         plain[8..8 + short_id.len()].copy_from_slice(&short_id);
         // Standalone and hybrid shares carry the same X25519
@@ -2219,10 +2220,7 @@ pub async fn reality_accept(
         }
         let client_time = u32::from_be_bytes(plain[4..8].try_into().unwrap()) as i64;
         if let Some(max_diff) = config.max_time_difference {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+            let now = common::unix_now_secs() as i64;
             if (now - client_time).abs() > max_diff.as_secs() as i64 {
                 return None;
             }

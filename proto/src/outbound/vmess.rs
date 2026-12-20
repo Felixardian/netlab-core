@@ -374,10 +374,7 @@ pub async fn vmess_open(
     header.resize(header.len() + padding_len, 0);
     header.extend_from_slice(&fnv1a(&header).to_be_bytes());
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = common::unix_now_secs();
     let request = if params.alter_id > 0 {
         // Legacy header: HMAC-MD5(alterKey, timestamp) + CFB header.
         let alter = alter_key(&uuid);
@@ -936,10 +933,7 @@ pub async fn vmess_accept(
     // Peek the first 16 bytes: AEAD AuthID or legacy id hash.
     let mut first = vec![0u8; 16];
     stream.read_exact(&mut first).await?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = common::unix_now_secs();
     // Try AEAD users first.
     let mut aead_match: Option<(usize, [u8; 16])> = None; // (user, key)
     for (index, user) in users.iter().enumerate() {

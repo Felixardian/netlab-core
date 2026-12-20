@@ -95,6 +95,10 @@ impl Engine {
             status.server = Some(format!("{server}:{port}"));
             match &result {
                 Ok(offset_nanos) => {
+                    // Publish to the cross-crate TimeFunc seam
+                    // (box.go TimeServiceWrapper) so TLS/REALITY/
+                    // vmess/ss2022/urltest see the correction.
+                    common::set_time_offset_nanos(Some(*offset_nanos));
                     status.last_sync_unix = Some(unix_now());
                     status.offset_nanos = Some(*offset_nanos);
                     status.offset_ms = Some(offset_nanos / 1_000_000);

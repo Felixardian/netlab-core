@@ -84,9 +84,12 @@ impl Engine {
     /// Upstream TimeService.TimeFunc (sing `common/ntp`
     /// service.go): system time plus the last synced clock
     /// offset; plain system time before the first sync or when
-    /// NTP is disabled. NOTE: the TLS/REALITY/uTLS/vmess/
-    /// shadowsocks-2022/IKEv2/MASQUE/urltest consumers upstream
-    /// feeds from this are not wired yet (see module docs).
+    /// NTP is disabled. The offset is also published to
+    /// `common::time` for the cross-crate consumers upstream
+    /// wires via `ntp.TimeFuncFromContext` (TLS/REALITY/uTLS
+    /// certificate validity + REALITY timestamps, vmess,
+    /// shadowsocks-2022, urltest; IKEv2/MASQUE cert checks go
+    /// through the same TLS verifier).
     pub fn time_now(&self) -> SystemTime {
         let offset_nanos = self.ntp_status.lock().unwrap().offset_nanos.unwrap_or(0);
         apply_offset(SystemTime::now(), offset_nanos)

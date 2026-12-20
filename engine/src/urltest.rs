@@ -779,12 +779,8 @@ impl Engine {
                     }
                     // strategyStickySessions selectIndex mixes in
                     // time so a fresh pin is not deterministic.
-                    let seed = hash.wrapping_add(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos() as u64)
-                            .unwrap_or(0),
-                    );
+                    // urltest.go Time: TimeFuncFromContext.
+                    let seed = hash.wrapping_add(common::unix_now_nanos() as u64);
                     let mut picked = None;
                     for _ in 0..5 {
                         let idx = jump_hash(seed, members.len() as i32) as usize;

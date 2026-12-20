@@ -286,6 +286,12 @@ pub async fn dial_boring(
         .unwrap_or(server);
     config.set_use_server_name_indication(!tls.disable_sni);
     config.set_verify_hostname(!tls.insecure);
+    // utls_client.go tlsConfig.Time = TimeFuncFromContext:
+    // certificate validity is judged on the NTP-corrected
+    // clock, not the system clock.
+    config
+        .verify_param_mut()
+        .set_time(common::unix_now_secs() as i64);
     if fingerprint == "chrome" {
         // GREASE ECH extension, as in the hand-written chrome
         // shape; edge drops it there and here.

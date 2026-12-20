@@ -1810,10 +1810,7 @@ async fn shadowsocks2022_dial(
             }
         }
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = common::unix_now_secs();
     // Padding: payload empty at dial, official picks 1..=900.
     let padding_len = 1 + (u16::from_be_bytes(random_bytes(2).try_into().unwrap()) % 900) as usize;
     let addr = socksaddr(&target.host, target.port);
@@ -1868,10 +1865,7 @@ async fn shadowsocks2022_dial(
             return; // bad header type
         }
         let epoch = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = common::unix_now_secs();
         if now.abs_diff(epoch) > 30 {
             return; // bad timestamp
         }
@@ -2167,10 +2161,7 @@ async fn shadowsocks2022_accept(
                     continue;
                 }
                 let epoch = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
+                let now = common::unix_now_secs();
                 if now.abs_diff(epoch) > 30 {
                     continue;
                 }
@@ -2226,10 +2217,7 @@ async fn shadowsocks2022_accept(
     let last_psk = psk_list.last().unwrap().clone();
     let resp_salt = random_bytes(key_len);
     let enc = ss2022_cipher(method, &ss2022_session_key(&last_psk, &resp_salt, key_len));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = common::unix_now_secs();
     let mut fixed = vec![1u8];
     fixed.extend_from_slice(&now.to_be_bytes());
     fixed.extend_from_slice(&salt);

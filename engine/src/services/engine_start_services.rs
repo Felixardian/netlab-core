@@ -58,6 +58,12 @@ impl Engine {
             self.start_clash_api().await?;
         }
         self.start_v2ray_api().await?;
+        if !self.options.ntp.enabled {
+            // A fresh box without NTP reads the system clock
+            // (upstream: no TimeService registered); clear any
+            // offset a previous box in this process published.
+            common::set_time_offset_nanos(None);
+        }
         if self.options.ntp.enabled {
             // box.go start(): ntpService.Start() blocks on the
             // first sync before inbounds start; a sync failure

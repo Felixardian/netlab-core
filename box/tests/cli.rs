@@ -320,3 +320,46 @@ fn run_unshare_network_namespace() {
         assert!(!pid_file.exists(), "pid file removed on close");
     }
 }
+
+#[test]
+fn generate_ech_keypair_and_tools_synctime() {
+    let dir = tmpdir("ech-synctime");
+    // cmd_generate_ech.go: ECH CONFIGS pem then ECH KEYS pem.
+    let (code, out, err) = run_cli(&["generate", "ech-keypair", "public.example.com"], &dir);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("-----BEGIN ECH CONFIGS-----"), "{out}");
+    assert!(out.contains("-----BEGIN ECH KEYS-----"), "{out}");
+    assert!(
+        out.find("ECH CONFIGS").unwrap() < out.find("ECH KEYS").unwrap(),
+        "configs first: {out}"
+    );
+    let (code, _, _) = run_cli(&["generate", "ech-keypair"], &dir);
+    assert_eq!(code, 2, "missing name is a usage error");
+
+    // cmd_tools_synctime.go against a fake NTP server:
+    // transmit timestamp 2024-01-02T03:04:05Z.
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 48];
+        let (_, peer) = socket.recv_from(&mut buf).unwrap();
+        let mut resp = [0u8; 48];
+        resp[0] = 0x24; // LI=0 VN=4 mode=4
+        let ntp_secs = 1_704_164_645u32 + 2_208_988_800;
+        resp[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
+        socket.send_to(&resp, peer).unwrap();
+    });
+    let server = format!("127.0.0.1:{port}");
+    let (code, out, err) = run_cli(
+        &["tools", "synctime", "-s", &server, "-f", "2006-01-02"],
+        &dir,
+    );
+    assert_eq!(code, 0, "{err}");
+    // Local date may shift by timezone; the year stays 2024
+    // for any real offset from Jan 2 03:04 UTC... except
+    // UTC-12..-4 gives Jan 1, still 2024.
+    assert!(out.starts_with("2024-01-0"), "{out}");
+    let (code, _, err) = run_cli(&["tools", "connect"], &dir);
+    assert_eq!(code, 1);
+    assert!(err.contains("not implemented"), "{err}");
+}

@@ -470,7 +470,9 @@ fn verify_certificate(
         .iter()
         .map(|c| rustls::pki_types::CertificateDer::from(c.clone()))
         .collect();
-    let time = rustls::pki_types::UnixTime::now();
+    let time = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_nanos(
+        common::unix_now_nanos() as u64,
+    ));
     // Effective roots: per-outbound custom roots or the
     // top-level certificate store pool.
     let roots_der = transport::tls::effective_roots(tls)?;

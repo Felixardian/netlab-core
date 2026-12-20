@@ -1448,7 +1448,13 @@ pub async fn accept_websocket(
     }
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    let (mut rd, mut wr) = tokio::io::split(prefixed(leftover, stream));
+    let (mut rd, wr) = tokio::io::split(prefixed(leftover, stream));
+    // Shared with the read task so ping frames get a pong
+    // (RFC 6455 5.5.2; gorilla/websocket upstream answers
+    // pings automatically, and keepalive-pinging clients
+    // drop peers that never pong).
+    let wr = Arc::new(tokio::sync::Mutex::new(wr));
+    let pong_wr = wr.clone();
     tokio::spawn(async move {
         if !early.is_empty() && app_wr.write_all(&early).await.is_err() {
             return;
@@ -1473,7 +1479,24 @@ pub async fn accept_websocket(
                     }
                 }
                 0x8 => break,
-                0x9 => {} // ping: pong omitted (deviation, harmless)
+                0x9 => {
+                    // Pong echoing the payload, unmasked
+                    // (server frame).
+                    let mut frame = vec![0x8Au8];
+                    if payload.len() < 126 {
+                        frame.push(payload.len() as u8);
+                    } else if payload.len() <= 0xFFFF {
+                        frame.push(126);
+                        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                    } else {
+                        frame.push(127);
+                        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+                    }
+                    frame.extend_from_slice(&payload);
+                    if pong_wr.lock().await.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1497,13 +1520,13 @@ pub async fn accept_websocket(
                         frame.extend_from_slice(&(n as u64).to_be_bytes());
                     }
                     frame.extend_from_slice(&buf[..n]);
-                    if wr.write_all(&frame).await.is_err() {
+                    if wr.lock().await.write_all(&frame).await.is_err() {
                         break;
                     }
                 }
             }
         }
-        let _ = wr.shutdown().await;
+        let _ = wr.lock().await.shutdown().await;
     });
     Ok(Box::pin(app))
 }

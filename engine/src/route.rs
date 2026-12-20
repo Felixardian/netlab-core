@@ -15,6 +15,13 @@ use common::{msg, CoreError, Target};
 use option::{OutboundKind, Rule, RuleAction};
 
 impl Engine {
+    /// Terminal route decision for a target without dialing
+    /// (host/difftest surface over the same first-match walk
+    /// the dial path uses, route/route.go matchRule).
+    pub fn route_decision(&self, target: &Target) -> Result<RouteDecision, CoreError> {
+        self.route(target)
+    }
+
     pub(crate) fn route(&self, target: &Target) -> Result<RouteDecision, CoreError> {
         self.route_plan(target, 0, false)?
             .decision
