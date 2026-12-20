@@ -226,6 +226,12 @@ fn cmd_check(global: &Global) -> ExitCode {
             // construction-time validation beyond parsing
             // (e.g. the netns manager, common/netns NewManager).
             let engine = engine::Engine::new(options);
+            // box.New also creates the DNS transports, so the
+            // transport-manager checks (fakeip default /
+            // multiplicity) fail `check`, not only start.
+            if let Err(error) = engine.validate_dns_startup() {
+                return fatal(&error.to_string());
+            }
             match engine.construction_error() {
                 Some(error) => fatal(&error),
                 None => ExitCode::SUCCESS,

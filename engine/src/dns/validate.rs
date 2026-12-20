@@ -11,7 +11,7 @@ impl Engine {
     /// (speculative without a preceding race, overwritten
     /// anonymous evaluate, unreferenced evaluate tag) surface
     /// here, not at parse time.
-    pub(crate) fn validate_dns_startup(&self) -> Result<(), CoreError> {
+    pub fn validate_dns_startup(&self) -> Result<(), CoreError> {
         let servers = &self.options.dns.servers;
         if servers
             .iter()
