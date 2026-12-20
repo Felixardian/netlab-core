@@ -725,11 +725,13 @@ async fn fakeip_exchange_validation() {
         .await
         .unwrap();
     assert_eq!(answer_ip(&resp), Some("198.18.0.2".parse().unwrap()));
+    // D25: fakeip keys are case-sensitive (official), so the
+    // uppercase variant is a distinct allocation.
     let resp = engine
         .dns_exchange(&Message::query(1, "A.FAKE.TEST", TYPE_A), "test")
         .await
         .unwrap();
-    assert_eq!(answer_ip(&resp), Some("198.18.0.2".parse().unwrap()));
+    assert_eq!(answer_ip(&resp), Some("198.18.0.3".parse().unwrap()));
     // No inet6 range => empty NOERROR for AAAA.
     let resp = engine
         .dns_exchange(&Message::query(1, "a.fake.test", TYPE_AAAA), "test")
