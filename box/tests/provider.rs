@@ -894,12 +894,12 @@ async fn remote_provider_url_change_refetches_instead_of_old_cache() {
         format!(
             r#"{{
               "dns": {{"servers":[{{"type":"local","tag":"local"}}],"final":"local"}},
-              "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
               "outbounds": [{{"type":"direct","tag":"direct"}}],
               "providers": [{{"type":"remote","tag":"p",
                               "url":"http://{server}{url_path}",
                               "path":{},
                               "update_interval":"-1s",
+                              "health_check":{{"enabled":false}},
                               "download_detour":"direct"}}],
               "route": {{"final":"direct"}},
               "experimental": {{"cache_file": {{"enabled":true,"path":{}}}}}
@@ -909,7 +909,8 @@ async fn remote_provider_url_change_refetches_instead_of_old_cache() {
         )
     };
     let engine = Engine::new(option::parse(&config("/sub-a")).unwrap());
-    engine.start_inbounds().await.unwrap();
+    engine.start_services().await.unwrap();
+    engine.start_providers().await.unwrap();
     assert_eq!(engine.provider_nodes("p"), ["p/old-node"]);
     drop(engine);
 
@@ -922,7 +923,8 @@ async fn remote_provider_url_change_refetches_instead_of_old_cache() {
         state.seen_if_none_match.clear();
     }
     let engine = Engine::new(option::parse(&config("/sub-b")).unwrap());
-    engine.start_inbounds().await.unwrap();
+    engine.start_services().await.unwrap();
+    engine.start_providers().await.unwrap();
     assert_eq!(engine.provider_nodes("p"), ["p/new-node"]);
     let _ = std::fs::remove_file(&cache_path);
     let _ = std::fs::remove_file(&db_path);

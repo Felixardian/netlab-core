@@ -1212,7 +1212,7 @@ async fn clash_api_provider_refresh_and_selector_switch() {
     // Subscription changes; PUT refresh via the official route
     // picks up the new node even though Proxy currently selects
     // the empty direct outbound.
-    state.lock().unwrap().1 = r#"{"outbounds":[{"type":"direct","tag":"node-b"}]}"#.to_string();
+    state.lock().unwrap().1 = subscription("node-b");
     let (status, _) = http(api, "PUT", "/providers/proxies/p", None, None).await;
     assert_eq!(status, 204);
     assert_eq!(engine.provider_nodes("p"), ["p/node-b"]);
@@ -1221,7 +1221,7 @@ async fn clash_api_provider_refresh_and_selector_switch() {
         .contains(&"p/node-b".to_string()));
 
     // Alias route refreshes too.
-    state.lock().unwrap().1 = r#"{"outbounds":[{"type":"direct","tag":"node-c"}]}"#.to_string();
+    state.lock().unwrap().1 = subscription("node-c");
     let (status, _) = http(api, "PUT", "/providers/p", None, None).await;
     assert_eq!(status, 204);
     assert_eq!(engine.provider_nodes("p"), ["p/node-c"]);
