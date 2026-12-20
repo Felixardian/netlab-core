@@ -140,6 +140,16 @@ pub(crate) mod proto_wire {
             }
             None
         }
+        pub fn bytes_field(&mut self, wanted: u32) -> Option<&'a [u8]> {
+            while let Some((field, _, value)) = self.next_field() {
+                if field == wanted {
+                    if let FieldValue::Bytes(bytes) = value {
+                        return Some(bytes);
+                    }
+                }
+            }
+            None
+        }
         pub fn varint_field(&mut self, wanted: u32) -> Option<u64> {
             while let Some((field, _, value)) = self.next_field() {
                 if field == wanted {

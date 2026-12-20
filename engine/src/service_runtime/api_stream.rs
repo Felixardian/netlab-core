@@ -315,6 +315,27 @@ pub(crate) async fn api_stream_produce(
                 ),
             }
         }
+        "StartTailscaleSSHSession" | "SendTaildropFiles" => {
+            // Bidi streams: the first client message carries
+            // start{endpointTag=1} (TailscaleSSHStart /
+            // TaildropSendStart, started_service.proto). Resolve
+            // it like the other tailscale methods so a missing
+            // endpoint reports NotFound instead of Unimplemented.
+            let tag = pw::Reader::new(&request)
+                .bytes_field(1)
+                .map(|start| pw::Reader::new(start).string_field(1).unwrap_or_default())
+                .unwrap_or_default();
+            match api_resolve_tailscale_provider(&engine, &tag) {
+                Err((code, message)) => (code, message),
+                Ok(()) => (
+                    GRPC_UNIMPLEMENTED,
+                    format!(
+                        "method {method} unimplemented in sing-box-rust api service: \
+                         tailscale endpoint runtime is not ported (tsnet)"
+                    ),
+                ),
+            }
+        }
         "Watch" => {
             // grpc.health.v1.Health/Watch: SERVING, then block.
             let mut out = Vec::new();

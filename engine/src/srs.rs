@@ -736,6 +736,14 @@ fn write_rule(out: &mut Vec<u8>, rule: &HeadlessRule) -> Result<(), CoreError> {
 /// Serialize headless rules as SRS binary (common/srs/binary.go
 /// Write, version 5).
 pub fn write_srs(rules: &[HeadlessRule]) -> Result<Vec<u8>, CoreError> {
+    write_srs_version(rules, SRS_VERSION_CURRENT)
+}
+
+/// Write with an explicit SRS version (rule-set convert writes
+/// version 2, cmd_rule_set_convert.go). Item encoding is the
+/// current writer's; callers must only pass rules whose items
+/// exist in that version (adguard/domain_regex/logical/invert).
+pub fn write_srs_version(rules: &[HeadlessRule], version: u8) -> Result<Vec<u8>, CoreError> {
     let mut plain = Vec::new();
     write_uvarint(&mut plain, rules.len() as u64);
     for rule in rules {
@@ -743,7 +751,7 @@ pub fn write_srs(rules: &[HeadlessRule]) -> Result<Vec<u8>, CoreError> {
     }
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    out.push(SRS_VERSION_CURRENT);
+    out.push(version);
     let mut encoder = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::best());
     use std::io::Write;
     encoder

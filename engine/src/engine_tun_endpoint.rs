@@ -211,19 +211,23 @@ impl Engine {
     }
 
     pub fn endpoint_options(&self, tag: &str) -> Option<option::WireGuardOptions> {
-        self.options.endpoints.iter().find_map(|endpoint| {
-            if endpoint.tag != tag {
-                return None;
-            }
-            match &endpoint.kind {
-                option::EndpointKind::WireGuard(options) => Some((**options).clone()),
-                _ => None,
-            }
-        })
+        match &self.endpoint_clone(tag)?.kind {
+            option::EndpointKind::WireGuard(options) => Some((**options).clone()),
+            _ => None,
+        }
+    }
+
+    /// Static or provider-injected endpoint by tag.
+    pub(crate) fn endpoint_clone(&self, tag: &str) -> Option<option::Endpoint> {
+        if let Some(endpoint) = self.options.endpoints.iter().find(|e| e.tag == tag) {
+            return Some(endpoint.clone());
+        }
+        self.dynamic_endpoints.lock().unwrap().get(tag).cloned()
     }
 
     pub(crate) fn is_endpoint(&self, tag: &str) -> bool {
         self.options.endpoints.iter().any(|e| e.tag == tag)
+            || self.dynamic_endpoints.lock().unwrap().contains_key(tag)
     }
 
     /// Lazily start (once) and return the endpoint node
@@ -233,15 +237,16 @@ impl Engine {
         tag: &str,
     ) -> Result<Arc<dyn adapter::Endpoint>, CoreError> {
         let mut clients = self.wg_clients.lock().await;
+        if self.stale_endpoints.lock().unwrap().remove(tag) {
+            clients.remove(tag);
+        }
         if let Some(endpoint) = clients.get(tag) {
             return Ok(endpoint.clone());
         }
         let endpoint = self
-            .options
-            .endpoints
-            .iter()
-            .find(|endpoint| endpoint.tag == tag)
+            .endpoint_clone(tag)
             .ok_or_else(|| msg(format!("unknown endpoint: {tag}")))?;
+        let endpoint = &endpoint;
         // api Subscribe*Status record: connecting until the
         // synchronous tunnel setup returns.
         self.endpoint_status.lock().unwrap().insert(
@@ -396,12 +401,26 @@ impl Engine {
 
     /// Start every endpoint (official Start stages).
     pub async fn start_endpoints(self: &Arc<Self>) -> Result<(), CoreError> {
-        let tags: Vec<String> = self
+        let mut tags: Vec<String> = self
             .options
             .endpoints
             .iter()
             .map(|e| e.tag.clone())
             .collect();
+        // Provider endpoints loaded by now (inline + initial
+        // local/remote) start eagerly like static ones; endpoints
+        // arriving on later provider updates start lazily on first
+        // dial (deviation: official UpdateNodes starts them during
+        // the update and rolls back on failure).
+        let mut dynamic: Vec<String> = self
+            .dynamic_endpoints
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        dynamic.sort();
+        tags.extend(dynamic);
         for tag in tags {
             self.endpoint_node(&tag).await?;
         }

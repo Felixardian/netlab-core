@@ -100,6 +100,8 @@ impl Engine {
             http_transports: Mutex::new(HashMap::new()),
             quic_clients: Mutex::new(HashMap::new()),
             dynamic: Mutex::new(HashMap::new()),
+            dynamic_endpoints: Mutex::new(HashMap::new()),
+            stale_endpoints: Mutex::new(HashSet::new()),
             providers_state: Mutex::new(HashMap::new()),
             providers_updating: Mutex::new(HashSet::new()),
             providers_started: std::sync::atomic::AtomicBool::new(false),
@@ -690,7 +692,7 @@ impl Engine {
                 outbound.dialer.clone()
             } else if let Some(outbound) = self.dynamic.lock().unwrap().get(tag) {
                 outbound.dialer.clone()
-            } else if let Some(endpoint) = self.options.endpoints.iter().find(|e| e.tag == tag) {
+            } else if let Some(endpoint) = self.endpoint_clone(tag) {
                 endpoint.dialer.clone()
             } else {
                 common::DialerOptions::default()

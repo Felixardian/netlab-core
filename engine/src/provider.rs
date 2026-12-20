@@ -34,18 +34,22 @@
 //! file instead of fsnotify, remote caching follows remote.go
 //! loadCacheFile (cache_file outbound_provider SavedBinary with
 //! urlHash guard, path file MD5 validation, initial_path seed),
-//! provider endpoints are unimplemented
-//! (Clash wireguard/tailscale/masque proxies skipped with a counted
-//! log note; unknown Clash types likewise, SBR skips silently), health-check results are exposed per
+//! provider endpoints are dynamic (Clash wireguard/masque and
+//! sing-box endpoints entries; tailscale proxies skipped with a
+//! counted log note since tsnet is not ported; unknown Clash types
+//! likewise, SBR skips silently), endpoints arriving on later
+//! updates start lazily on first dial instead of during UpdateNodes
+//! with rollback, health-check results are exposed per
 //! provider instead of a shared history storage, default User-Agent is
 //! `sing-box` without a version suffix.
 
 use crate::Engine;
 use common::{msg, CoreError};
 use option::{
-    apply_provider_overrides, outbound_domain_resolver_mut, parse_duration, parse_signed_duration,
-    parse_subscription_detailed, rewrite_inline_detour, GroupProviders, HealthCheck, HttpClientRef,
-    Outbound, OutboundKind, ProviderKind,
+    apply_endpoint_overrides, apply_provider_overrides, outbound_domain_resolver_mut,
+    parse_duration, parse_signed_duration, parse_subscription_nodes, rewrite_inline_detour,
+    rewrite_inline_endpoint_detour, Endpoint, GroupProviders, HealthCheck, HttpClientRef, Outbound,
+    OutboundKind, ProviderKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -165,11 +169,17 @@ impl Engine {
     }
 
     /// Name and install a provider's nodes atomically
-    /// (resolveOutboundTags + UpdateNodes tag-conflict rule).
+    /// (resolveOutboundTags/resolveEndpointTags + UpdateNodes
+    /// tag-conflict rules: duplicate across outbounds/endpoints is
+    /// an error, conflict with a static outbound/endpoint is an
+    /// error, removed nodes leave the dynamic registries and a
+    /// removed/replaced endpoint's running node is dropped on
+    /// next use).
     fn apply_provider_nodes(
         &self,
         provider_tag: &str,
         nodes: Vec<Outbound>,
+        endpoints: Vec<Endpoint>,
     ) -> Result<Vec<String>, CoreError> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut named: Vec<Outbound> = Vec::new();
@@ -190,36 +200,99 @@ impl Engine {
                     "provider node tag conflicts with existing outbound: {tag}"
                 )));
             }
+            if self.options.endpoints.iter().any(|e| e.tag == tag) {
+                return Err(msg(format!(
+                    "provider node tag conflicts with existing endpoint: {tag}"
+                )));
+            }
             node.tag = tag;
             named.push(node);
         }
-        let tags: Vec<String> = named.iter().map(|n| n.tag.clone()).collect();
+        let mut named_endpoints: Vec<Endpoint> = Vec::new();
+        let mut endpoint_seen: HashSet<String> = HashSet::new();
+        for (i, mut endpoint) in endpoints.into_iter().enumerate() {
+            let base = if endpoint.tag.is_empty() {
+                format!("{provider_tag}/endpoint-{i}")
+            } else {
+                format!("{provider_tag}/{}", endpoint.tag)
+            };
+            let mut tag = base.clone();
+            let mut n = 2;
+            while !endpoint_seen.insert(tag.clone()) {
+                tag = format!("{base} ({n})");
+                n += 1;
+            }
+            if seen.contains(&tag) {
+                return Err(msg(format!("duplicate provider node tag: {tag}")));
+            }
+            if self.options.outbounds.iter().any(|o| o.tag == tag) {
+                return Err(msg(format!(
+                    "provider node tag conflicts with existing outbound: {tag}"
+                )));
+            }
+            if self.options.endpoints.iter().any(|e| e.tag == tag) {
+                return Err(msg(format!(
+                    "provider node tag conflicts with existing endpoint: {tag}"
+                )));
+            }
+            endpoint.tag = tag;
+            named_endpoints.push(endpoint);
+        }
+        let mut tags: Vec<String> = named.iter().map(|n| n.tag.clone()).collect();
+        tags.extend(named_endpoints.iter().map(|e| e.tag.clone()));
         let mut dynamic = self.dynamic.lock().unwrap();
+        let mut dynamic_endpoints = self.dynamic_endpoints.lock().unwrap();
         let mut states = self.providers_state.lock().unwrap();
         let state = states.entry(provider_tag.to_string()).or_default();
+        let mut stale = self.stale_endpoints.lock().unwrap();
         for old in &state.nodes {
             if !tags.contains(old) {
                 dynamic.remove(old);
+                if dynamic_endpoints.remove(old).is_some() {
+                    stale.insert(old.clone());
+                }
             }
         }
         for node in named {
             dynamic.insert(node.tag.clone(), node);
         }
+        for endpoint in named_endpoints {
+            // A replaced endpoint restarts on next dial.
+            let tag = endpoint.tag.clone();
+            if dynamic_endpoints.insert(tag.clone(), endpoint).is_some() {
+                stale.insert(tag);
+            }
+        }
         state.nodes = tags.clone();
         Ok(tags)
     }
 
-    fn load_inline_provider(&self, tag: &str, outbounds: &[Outbound]) -> Result<(), CoreError> {
-        let node_tags: Vec<String> = outbounds
+    fn load_inline_provider(
+        &self,
+        tag: &str,
+        outbounds: &[Outbound],
+        endpoints: &[Endpoint],
+    ) -> Result<(), CoreError> {
+        let mut node_tags: Vec<String> = outbounds
             .iter()
             .map(|o| o.tag.clone())
             .filter(|t| !t.is_empty())
             .collect();
+        node_tags.extend(
+            endpoints
+                .iter()
+                .map(|e| e.tag.clone())
+                .filter(|t| !t.is_empty()),
+        );
         let mut nodes = outbounds.to_vec();
         for node in &mut nodes {
             rewrite_inline_detour(node, tag, &node_tags);
         }
-        self.apply_provider_nodes(tag, nodes)?;
+        let mut endpoint_nodes = endpoints.to_vec();
+        for endpoint in &mut endpoint_nodes {
+            rewrite_inline_endpoint_detour(endpoint, tag, &node_tags);
+        }
+        self.apply_provider_nodes(tag, nodes, endpoint_nodes)?;
         self.providers_state
             .lock()
             .unwrap()
@@ -231,8 +304,13 @@ impl Engine {
 
     pub(crate) fn load_inline_providers(&self) {
         for provider in &self.options.providers {
-            if let ProviderKind::Inline { outbounds, .. } = &provider.kind {
-                if let Err(e) = self.load_inline_provider(&provider.tag, outbounds) {
+            if let ProviderKind::Inline {
+                outbounds,
+                endpoints,
+                ..
+            } = &provider.kind
+            {
+                if let Err(e) = self.load_inline_provider(&provider.tag, outbounds, endpoints) {
                     *self.provider_load_error.lock().unwrap() =
                         Some(format!("provider/inline[{}]: {e}", provider.tag));
                 }
@@ -248,9 +326,10 @@ impl Engine {
         exclude: Option<&str>,
         include: Option<&str>,
     ) -> Result<Vec<String>, CoreError> {
-        let (mut nodes, notes) =
-            parse_subscription_detailed(content).map_err(|e| msg(e.to_string()))?;
-        for note in notes {
+        let parsed = parse_subscription_nodes(content).map_err(|e| msg(e.to_string()))?;
+        let mut nodes = parsed.outbounds;
+        let mut endpoints = parsed.endpoints;
+        for note in parsed.notes {
             self.log(
                 common::LogLevel::Warn,
                 format!("provider[{provider_tag}]: {note}"),
@@ -261,16 +340,40 @@ impl Engine {
         if exclude.is_some() || include.is_some() {
             let exclude = exclude.and_then(|p| regex::Regex::new(p).ok());
             let include = include.and_then(|p| regex::Regex::new(p).ok());
-            nodes.retain(|node| {
-                !exclude.as_ref().is_some_and(|re| re.is_match(&node.tag))
-                    && !include.as_ref().is_some_and(|re| !re.is_match(&node.tag))
-            });
+            let keep = |tag: &str| {
+                !exclude.as_ref().is_some_and(|re| re.is_match(tag))
+                    && !include.as_ref().is_some_and(|re| !re.is_match(tag))
+            };
+            nodes.retain(|node| keep(&node.tag));
+            endpoints.retain(|endpoint| keep(&endpoint.tag));
         }
-        let node_tags: Vec<String> = nodes
+        let mut node_tags: Vec<String> = nodes
             .iter()
             .map(|o| o.tag.clone())
             .filter(|t| !t.is_empty())
             .collect();
+        node_tags.extend(
+            endpoints
+                .iter()
+                .map(|e| e.tag.clone())
+                .filter(|t| !t.is_empty()),
+        );
+        for endpoint in &mut endpoints {
+            apply_endpoint_overrides(endpoint, provider_tag, &node_tags, overrides);
+            if let Some(default_server) = self
+                .options
+                .route
+                .default_domain_resolver
+                .as_ref()
+                .and_then(|r| r.server.as_deref())
+            {
+                if let Some(Some(resolver)) = endpoint.domain_resolver_mut() {
+                    if resolver.server.is_none() {
+                        resolver.server = Some(default_server.to_string());
+                    }
+                }
+            }
+        }
         for node in &mut nodes {
             apply_provider_overrides(node, provider_tag, &node_tags, overrides);
             // Subscription nodes are parsed after option::parse,
@@ -291,7 +394,7 @@ impl Engine {
                 }
             }
         }
-        self.apply_provider_nodes(provider_tag, nodes)
+        self.apply_provider_nodes(provider_tag, nodes, endpoints)
     }
 
     fn load_local_provider(

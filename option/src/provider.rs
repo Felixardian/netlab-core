@@ -31,6 +31,7 @@ pub enum ProviderKind {
     },
     Inline {
         outbounds: Vec<Outbound>,
+        endpoints: Vec<Endpoint>,
         health_check: HealthCheck,
     },
 }
@@ -71,6 +72,8 @@ pub struct ProviderOverrides {
     pub tls_ech: Option<EchOverride>,
     pub anytls_client_metadata: Option<String>,
     pub anytls_disable_reuse: Option<bool>,
+    /// override_endpoint.on_demand (OverrideEndpointOptions).
+    pub endpoint_on_demand: Option<bool>,
 }
 
 /// option/provider.go OverrideUTLSOptions (pointer fields: only set
@@ -349,9 +352,7 @@ pub(crate) fn parse_provider_overrides(
     if let Some(e) = obj.get("override_endpoint") {
         let e = obj_of(e, "override_endpoint")?;
         check_keys(e, &["on_demand"], "override_endpoint")?;
-        if e.get("on_demand").is_some_and(nonempty) {
-            bad.push("override_endpoint.on_demand".into());
-        }
+        overrides.endpoint_on_demand = e.get("on_demand").and_then(Value::as_bool);
     }
     if bad.is_empty() {
         Ok(overrides)
@@ -483,15 +484,6 @@ pub(crate) fn parse_provider(v: &Value, index: usize) -> Result<Provider, Config
                 &["type", "tag", "outbounds", "endpoints", "health_check"],
                 "inline provider",
             )?;
-            if obj
-                .get("endpoints")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-            {
-                return Err(invalid(
-                    "inline provider: endpoints unimplemented in providers/subscriptions",
-                ));
-            }
             let mut outbounds = Vec::new();
             if let Some(items) = obj.get("outbounds") {
                 let items = items
@@ -501,8 +493,19 @@ pub(crate) fn parse_provider(v: &Value, index: usize) -> Result<Provider, Config
                     outbounds.push(parse_outbound_tagged(item, i, false)?);
                 }
             }
+            // ProviderInlineOptions.Endpoints (option/provider.go).
+            let mut endpoints = Vec::new();
+            if let Some(items) = obj.get("endpoints") {
+                let items = items
+                    .as_array()
+                    .ok_or_else(|| invalid("inline provider endpoints must be an array"))?;
+                for (i, item) in items.iter().enumerate() {
+                    endpoints.push(crate::endpoint::parse_endpoint(item, i)?);
+                }
+            }
             ProviderKind::Inline {
                 outbounds,
+                endpoints,
                 health_check: parse_health_check(obj, "inline provider")?,
             }
         }
@@ -856,6 +859,106 @@ pub fn rewrite_inline_detour(outbound: &mut Outbound, provider_tag: &str, node_t
     }
 }
 
+/// RewriteDetourForProviderEndpoints: same prefixing for inline
+/// provider endpoints.
+pub fn rewrite_inline_endpoint_detour(
+    endpoint: &mut Endpoint,
+    provider_tag: &str,
+    node_tags: &[String],
+) {
+    if let Some(detour) = endpoint.detour().map(str::to_string) {
+        if node_tags.contains(&detour) {
+            if let Some(slot) = endpoint.detour_mut() {
+                *slot = Some(format!("{provider_tag}/{detour}"));
+            }
+        }
+    }
+}
+
+/// provider/parser/parser.go overrideEndpoints: dialer overrides
+/// like outbounds, except masque/openvpn/openconnect/ikev2 client
+/// endpoints preserve an external (non-provider) detour;
+/// override_endpoint.on_demand replaces the client on_demand.
+pub fn apply_endpoint_overrides(
+    endpoint: &mut Endpoint,
+    provider_tag: &str,
+    node_tags: &[String],
+    overrides: &ProviderOverrides,
+) {
+    let preserve_external = matches!(
+        endpoint.kind,
+        EndpointKind::MasqueClient(_)
+            | EndpointKind::OpenVpnClient(_)
+            | EndpointKind::OpenConnect(_)
+            | EndpointKind::IkeV2Client(_)
+    );
+    // override_dialer socket fields (pointer semantics).
+    {
+        let o = &overrides.dialer_options;
+        let d = &mut endpoint.dialer;
+        for key in &overrides.dialer_keys {
+            match key.as_str() {
+                "bind_interface" => d.bind_interface = o.bind_interface.clone(),
+                "inet4_bind_address" => d.inet4_bind_address = o.inet4_bind_address,
+                "inet6_bind_address" => d.inet6_bind_address = o.inet6_bind_address,
+                "bind_address_no_port" => d.bind_address_no_port = o.bind_address_no_port,
+                "protect_path" => d.protect_path = o.protect_path.clone(),
+                "routing_mark" => d.routing_mark = o.routing_mark,
+                "reuse_addr" => d.reuse_addr = o.reuse_addr,
+                "netns" => d.netns = o.netns.clone(),
+                "connect_timeout" => d.connect_timeout = o.connect_timeout,
+                "tcp_fast_open" => d.tcp_fast_open = o.tcp_fast_open,
+                "tcp_multi_path" => d.tcp_multi_path = o.tcp_multi_path,
+                "disable_tcp_keep_alive" => d.disable_tcp_keep_alive = o.disable_tcp_keep_alive,
+                "tcp_keep_alive" => d.tcp_keep_alive = o.tcp_keep_alive,
+                "tcp_keep_alive_interval" => d.tcp_keep_alive_interval = o.tcp_keep_alive_interval,
+                "tcp_keep_alive_count" => d.tcp_keep_alive_count = o.tcp_keep_alive_count,
+                "udp_gso" => d.udp_gso = o.udp_gso,
+                "udp_fragment" => d.udp_fragment = o.udp_fragment,
+                "network_strategy" => d.network_strategy = o.network_strategy.clone(),
+                "network_type" => d.network_type = o.network_type.clone(),
+                "fallback_network_type" => {
+                    d.fallback_network_type = o.fallback_network_type.clone()
+                }
+                "fallback_delay" => d.fallback_delay = o.fallback_delay,
+                _ => {}
+            }
+        }
+    }
+    if let Some(detour) = endpoint.detour().map(str::to_string) {
+        if node_tags.contains(&detour) {
+            if let Some(slot) = endpoint.detour_mut() {
+                *slot = Some(format!("{provider_tag}/{detour}"));
+            }
+        } else if !preserve_external
+            && detour
+                .strip_prefix(&format!("{provider_tag}/"))
+                .is_none_or(|rest| !node_tags.iter().any(|t| t == rest))
+        {
+            if let Some(slot) = endpoint.detour_mut() {
+                *slot = None;
+            }
+        }
+    }
+    if endpoint.detour().is_none() {
+        if let Some(detour) = &overrides.dialer_detour {
+            if let Some(slot) = endpoint.detour_mut() {
+                *slot = Some(detour.clone());
+            }
+        }
+    }
+    if let Some(resolver) = &overrides.dialer_domain_resolver {
+        if let Some(slot) = endpoint.domain_resolver_mut() {
+            *slot = Some(resolver.clone());
+        }
+    }
+    if let Some(on_demand) = overrides.endpoint_on_demand {
+        if let Some(slot) = endpoint.on_demand_mut() {
+            *slot = on_demand;
+        }
+    }
+}
+
 pub(crate) fn base64_decode_flexible(s: &str) -> Option<Vec<u8>> {
     // provider/parser/raw.go DecodeBase64URLSafe: spaces/slashes/pluses
     // normalized, padding stripped, raw URL encoding.
@@ -889,39 +992,70 @@ pub(crate) fn base64_decode_flexible(s: &str) -> Option<Vec<u8>> {
 /// ParseSubscription order: sing-box JSON, Clash, SIP008, raw links.
 /// The first parser yielding at least one node wins; parser errors
 /// accumulate into the final "no servers found" error. Returned
-/// outbounds keep raw (possibly empty) tags; naming/filtering/
-/// overrides happen in core.
+/// nodes keep raw (possibly empty) tags; naming/filtering/
+/// overrides happen in core. WireGuard/MASQUE Clash proxies and
+/// sing-box `endpoints` entries come back as provider endpoints
+/// (clash.go ParseClashSubscription / sing_box.go).
 ///
 /// Deviation (explicit): SBR silently skips unknown Clash proxy
-/// types and returns WireGuard/Tailscale/MASQUE proxies as provider
-/// endpoints. Provider endpoints are unimplemented here, so those
-/// (and unknown types, and nodes this kernel cannot build) are
-/// skipped with a counted note instead of silently; when nothing
-/// usable remains the error lists every skip/failure.
+/// types; here those (and Tailscale proxies, whose tsnet runtime
+/// is not ported, and nodes this kernel cannot build) are skipped
+/// with a counted note instead of silently; when nothing usable
+/// remains the error lists every skip/failure.
+pub struct SubscriptionNodes {
+    pub outbounds: Vec<Outbound>,
+    pub endpoints: Vec<Endpoint>,
+    pub notes: Vec<String>,
+}
+
 pub fn parse_subscription(content: &str) -> Result<Vec<Outbound>, ConfigError> {
     Ok(parse_subscription_detailed(content)?.0)
 }
 
 /// parse_subscription plus human-readable notes about skipped
 /// entries (unknown/unsupported Clash types, unbuildable nodes).
-/// Core logs the notes so skips are never silent.
+/// Core logs the notes so skips are never silent. Endpoints are
+/// dropped by this wrapper; use parse_subscription_nodes.
 pub fn parse_subscription_detailed(
     content: &str,
 ) -> Result<(Vec<Outbound>, Vec<String>), ConfigError> {
+    let nodes = parse_subscription_nodes(content)?;
+    Ok((nodes.outbounds, nodes.notes))
+}
+
+pub fn parse_subscription_nodes(content: &str) -> Result<SubscriptionNodes, ConfigError> {
     let trimmed = content.trim();
     let mut errors: Vec<String> = Vec::new();
     match parse_box_subscription(trimmed) {
-        Ok(nodes) if !nodes.is_empty() => return Ok((nodes, Vec::new())),
+        Ok((outbounds, endpoints)) if !outbounds.is_empty() || !endpoints.is_empty() => {
+            return Ok(SubscriptionNodes {
+                outbounds,
+                endpoints,
+                notes: Vec::new(),
+            })
+        }
         Ok(_) => {}
         Err(e) => errors.push(e.to_string()),
     }
     match parse_clash_subscription(trimmed) {
-        Ok((nodes, notes)) if !nodes.is_empty() => return Ok((nodes, notes)),
-        Ok((_, notes)) => errors.extend(notes),
+        Ok((outbounds, endpoints, notes)) if !outbounds.is_empty() || !endpoints.is_empty() => {
+            return Ok(SubscriptionNodes {
+                outbounds,
+                endpoints,
+                notes,
+            })
+        }
+        Ok((_, _, notes)) => errors.extend(notes),
         Err(e) => errors.push(e.to_string()),
     }
     match parse_sip008_subscription(trimmed) {
-        Ok(nodes) if !nodes.is_empty() => return Ok((nodes, Vec::new())),
+        Ok(nodes) if !nodes.is_empty() => {
+            return Ok(SubscriptionNodes {
+                outbounds: nodes,
+                endpoints: Vec::new(),
+                notes: Vec::new(),
+            })
+        }
         Ok(_) => {}
         Err(e) => errors.push(e.to_string()),
     }
@@ -930,24 +1064,40 @@ pub fn parse_subscription_detailed(
     if let Some(decoded) = base64_decode_flexible(trimmed) {
         if let Ok(text) = String::from_utf8(decoded) {
             if text.trim() != trimmed {
-                if let Ok(nodes) = parse_box_subscription(text.trim()) {
-                    if !nodes.is_empty() {
-                        return Ok((nodes, Vec::new()));
+                if let Ok((outbounds, endpoints)) = parse_box_subscription(text.trim()) {
+                    if !outbounds.is_empty() || !endpoints.is_empty() {
+                        return Ok(SubscriptionNodes {
+                            outbounds,
+                            endpoints,
+                            notes: Vec::new(),
+                        });
                     }
                 }
-                if let Ok((nodes, notes)) = parse_clash_subscription(text.trim()) {
-                    if !nodes.is_empty() {
-                        return Ok((nodes, notes));
+                if let Ok((outbounds, endpoints, notes)) = parse_clash_subscription(text.trim()) {
+                    if !outbounds.is_empty() || !endpoints.is_empty() {
+                        return Ok(SubscriptionNodes {
+                            outbounds,
+                            endpoints,
+                            notes,
+                        });
                     }
                 }
                 if let Ok(nodes) = parse_raw_links(&text) {
-                    return Ok((nodes, Vec::new()));
+                    return Ok(SubscriptionNodes {
+                        outbounds: nodes,
+                        endpoints: Vec::new(),
+                        notes: Vec::new(),
+                    });
                 }
             }
         }
     }
     match parse_raw_links(content) {
-        Ok(nodes) => Ok((nodes, Vec::new())),
+        Ok(nodes) => Ok(SubscriptionNodes {
+            outbounds: nodes,
+            endpoints: Vec::new(),
+            notes: Vec::new(),
+        }),
         Err(e) => {
             errors.push(e.to_string());
             Err(invalid(format!("no servers found: {}", errors.join("; "))))
@@ -1842,12 +1992,280 @@ fn clash_proxy_to_json(proxy: &YMap) -> Result<Option<Map<String, Value>>, Confi
             }
             set_tls(&mut node, proxy, &server, true, None)?;
         }
-        // Endpoint types: SBR returns these as provider endpoints;
-        // unimplemented here, skipped with a counted note.
+        // Endpoint types are converted by clash_endpoint_to_json
+        // in parse_clash_subscription, never as outbounds.
         "wireguard" | "tailscale" | "masque" => return Ok(None),
         _ => return Ok(None),
     }
     Ok(Some(node))
+}
+
+/// clash.go ClashWireGuardOption.Build: ip/ipv6 -> address
+/// prefixes (/32, /128 appended when bare, unparseable dropped),
+/// peers list or the inline peer, persistent-keepalive applies to
+/// every peer. amnezia-wg-option drops the endpoint in SBR
+/// (ParseClashSubscription); here that is a counted skip reason.
+fn clash_wireguard_to_json(proxy: &YMap) -> Result<Map<String, Value>, String> {
+    if y_get(proxy, "amnezia-wg-option").is_some() {
+        return Err("amnezia-wg-option wireguard endpoint skipped (SBR drops it)".into());
+    }
+    let mut node = Map::new();
+    node.insert("type".into(), Value::String("wireguard".into()));
+    node.insert(
+        "tag".into(),
+        Value::String(y_str(proxy, "name").unwrap_or_default()),
+    );
+    set_dialer(&mut node, proxy, None);
+    let mut address: Vec<Value> = Vec::new();
+    for (key, suffix) in [("ip", "/32"), ("ipv6", "/128")] {
+        if let Some(raw) = y_str(proxy, key).filter(|v| !v.is_empty()) {
+            let prefix = if raw.contains('/') {
+                raw
+            } else {
+                format!("{raw}{suffix}")
+            };
+            if prefix.parse::<std::net::IpAddr>().is_ok()
+                || prefix.split_once('/').is_some_and(|(ip, bits)| {
+                    ip.parse::<std::net::IpAddr>().is_ok() && bits.parse::<u8>().is_ok()
+                })
+            {
+                address.push(Value::String(prefix));
+            }
+        }
+    }
+    if !address.is_empty() {
+        node.insert("address".into(), Value::Array(address));
+    }
+    set_str(&mut node, "private_key", y_str(proxy, "private-key"));
+    let mtu = y_i64(proxy, "mtu");
+    if mtu != 0 {
+        node.insert("mtu".into(), Value::from(mtu));
+    }
+    let workers = y_i64(proxy, "workers");
+    if workers != 0 {
+        node.insert("workers".into(), Value::from(workers));
+    }
+    let keepalive = y_i64(proxy, "persistent-keepalive");
+    let peer_json = |peer: &YMap| {
+        let mut out = Map::new();
+        set_str(&mut out, "address", y_str(peer, "server"));
+        let port = y_i64(peer, "port");
+        if port != 0 {
+            out.insert("port".into(), Value::from(port));
+        }
+        set_str(&mut out, "public_key", y_str(peer, "public-key"));
+        set_str(&mut out, "pre_shared_key", y_str(peer, "pre-shared-key"));
+        let allowed: Vec<Value> = y_str_list(peer, "allowed-ips")
+            .into_iter()
+            .filter(|ip| {
+                ip.split_once('/').is_some_and(|(addr, bits)| {
+                    addr.parse::<std::net::IpAddr>().is_ok() && bits.parse::<u8>().is_ok()
+                })
+            })
+            .map(Value::String)
+            .collect();
+        if !allowed.is_empty() {
+            out.insert("allowed_ips".into(), Value::Array(allowed));
+        }
+        if keepalive != 0 {
+            out.insert(
+                "persistent_keepalive_interval".into(),
+                Value::from(keepalive),
+            );
+        }
+        // ClashWireGuardReserved: base64 string or byte list.
+        let reserved: Vec<u8> = match y_get(peer, "reserved") {
+            Some(serde_yaml::Value::Sequence(items)) => items
+                .iter()
+                .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect(),
+            Some(v) => y_scalar(v)
+                .and_then(|text| base64_decode_flexible(&text))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if !reserved.is_empty() {
+            out.insert(
+                "reserved".into(),
+                Value::Array(reserved.into_iter().map(Value::from).collect()),
+            );
+        }
+        Value::Object(out)
+    };
+    let peers: Vec<Value> = match y_get(proxy, "peers").and_then(|v| v.as_sequence()) {
+        Some(items) if !items.is_empty() => items
+            .iter()
+            .filter_map(|item| item.as_mapping())
+            .map(peer_json)
+            .collect(),
+        _ => vec![peer_json(proxy)],
+    };
+    node.insert("peers".into(), Value::Array(peers));
+    Ok(node)
+}
+
+/// clash.go ClashMASQUEOption.Build (validation subset): warp
+/// private-key required, peer public-key required unless
+/// skip-cert-verify, network h3/quic -> version 3, h2 -> 2,
+/// congestion/ip-stack mapping, uri -> Host header + path (h3).
+/// Invalid entries return the reason (SBR drops them silently).
+fn clash_masque_to_json(proxy: &YMap) -> Result<Map<String, Value>, String> {
+    let server = y_str(proxy, "server").unwrap_or_default();
+    let server = server.trim().to_string();
+    let port = y_i64(proxy, "port");
+    if server.is_empty() || !(1..=65535).contains(&port) {
+        return Err("masque proxy: invalid server/port".into());
+    }
+    let version = match y_str(proxy, "network")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" => 0,
+        "h3" | "quic" => 3,
+        "h2" => 2,
+        other => return Err(format!("masque proxy: unknown network: {other}")),
+    };
+    let private_key = y_str(proxy, "private-key").unwrap_or_default();
+    let private_key = private_key.trim().to_string();
+    if private_key.is_empty() {
+        return Err("masque proxy: missing private-key".into());
+    }
+    let public_key = y_str(proxy, "public-key").unwrap_or_default();
+    let public_key = public_key.trim().to_string();
+    let skip_cert_verify = y_bool(proxy, "skip-cert-verify");
+    if !skip_cert_verify && public_key.is_empty() {
+        return Err("masque proxy: public-key required without skip-cert-verify".into());
+    }
+    let mut address: Vec<Value> = Vec::new();
+    for (key, suffix, v6) in [("ip", "/32", false), ("ipv6", "/128", true)] {
+        if let Some(raw) = y_str(proxy, key).filter(|v| !v.trim().is_empty()) {
+            let raw = raw.trim();
+            let prefix = if raw.contains('/') {
+                raw.to_string()
+            } else {
+                format!("{raw}{suffix}")
+            };
+            let valid = prefix.split_once('/').is_some_and(|(ip, bits)| {
+                ip.parse::<std::net::IpAddr>()
+                    .is_ok_and(|addr| addr.is_ipv6() == v6 && !addr.is_unspecified())
+                    && bits.parse::<u8>().is_ok()
+            });
+            if !valid {
+                return Err(format!("masque proxy: invalid {key}: {raw}"));
+            }
+            address.push(Value::String(prefix));
+        }
+    }
+    if address.is_empty() {
+        return Err("masque proxy: ip/ipv6 address required".into());
+    }
+    let mut node = Map::new();
+    node.insert("type".into(), Value::String("masque-client".into()));
+    node.insert(
+        "tag".into(),
+        Value::String(y_str(proxy, "name").unwrap_or_default()),
+    );
+    set_dialer(&mut node, proxy, None);
+    node.insert("server".into(), Value::String(server));
+    node.insert("server_port".into(), Value::from(port));
+    if version != 0 {
+        node.insert("version".into(), Value::from(version));
+    }
+    node.insert("address".into(), Value::Array(address));
+    let mtu = y_i64(proxy, "mtu");
+    if mtu < 0 {
+        return Err("masque proxy: invalid mtu".into());
+    }
+    if mtu != 0 {
+        node.insert("mtu".into(), Value::from(mtu));
+    }
+    // uri: https URL; Host header unless cloudflareaccess.com,
+    // path+query only for h3 (parseClashMASQUEURI).
+    if let Some(uri) = y_str(proxy, "uri").filter(|v| !v.trim().is_empty()) {
+        let uri = uri.trim();
+        let rest = uri
+            .strip_prefix("https://")
+            .ok_or_else(|| "masque proxy: uri must be https".to_string())?;
+        let (host, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        if host.is_empty() || host.contains('@') || uri.contains('#') || uri.contains(['{', '}']) {
+            return Err("masque proxy: invalid uri".into());
+        }
+        if !host.eq_ignore_ascii_case("cloudflareaccess.com") {
+            let mut headers = Map::new();
+            headers.insert(
+                "Host".into(),
+                Value::Array(vec![Value::String(host.to_string())]),
+            );
+            node.insert("headers".into(), Value::Object(headers));
+        }
+        if version != 2 && !path.is_empty() && path != "/" {
+            node.insert("path".into(), Value::String(path.to_string()));
+        }
+    }
+    let mut tls = Map::new();
+    tls.insert("enabled".into(), Value::Bool(true));
+    set_str(&mut tls, "server_name", y_str(proxy, "sni"));
+    if skip_cert_verify {
+        tls.insert("insecure".into(), Value::Bool(true));
+    }
+    node.insert("tls".into(), Value::Object(tls));
+    let mut warp = Map::new();
+    warp.insert("enabled".into(), Value::Bool(true));
+    warp.insert("private_key".into(), Value::String(private_key));
+    if !skip_cert_verify {
+        warp.insert("peer_public_key".into(), Value::String(public_key));
+    }
+    node.insert("warp".into(), Value::Object(warp));
+    if version != 2 {
+        let congestion = match y_str(proxy, "congestion-controller")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "cubic" => Some("cubic"),
+            "new_reno" => Some("new_reno"),
+            "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => Some("bbr"),
+            _ => None,
+        };
+        if let Some(congestion) = congestion {
+            node.insert(
+                "h3_congestion_control".into(),
+                Value::String(congestion.into()),
+            );
+        }
+    }
+    if let Some(stack) = y_map(proxy, "ip-stack") {
+        let mode = y_str(stack, "mode").unwrap_or_default();
+        if matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "" | "auto" | "mips"
+        ) {
+            let tcp = match y_str(stack, "congestion-controller")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "reno" => Some("reno"),
+                "cubic" => Some("cubic"),
+                "bbr" => Some("bbr"),
+                _ => None,
+            };
+            if let Some(tcp) = tcp {
+                node.insert("tcp_congestion_control".into(), Value::String(tcp.into()));
+            }
+        }
+    } else if let Some(mode) = y_str(proxy, "ip-stack") {
+        // Scalar ip-stack is the mode alone (no congestion).
+        let _ = mode;
+    }
+    Ok(node)
 }
 
 /// provider/parser/clash.go ParseClashSubscription: {proxies: [...]}.
@@ -1856,9 +2274,9 @@ fn clash_proxy_to_json(proxy: &YMap) -> Result<Option<Map<String, Value>>, Confi
 /// skipped (SBR behavior) but counted in the notes; nodes that fail
 /// outbound validation are likewise skipped with the reason, unless
 /// no node survives, in which case all reasons are the error.
-pub(crate) fn parse_clash_subscription(
-    content: &str,
-) -> Result<(Vec<Outbound>, Vec<String>), ConfigError> {
+type ClashNodes = (Vec<Outbound>, Vec<Endpoint>, Vec<String>);
+
+pub(crate) fn parse_clash_subscription(content: &str) -> Result<ClashNodes, ConfigError> {
     let mut value: serde_yaml::Value = match serde_yaml::from_str(content) {
         Ok(v) => v,
         Err(e) => {
@@ -1868,7 +2286,7 @@ pub(crate) fn parse_clash_subscription(
             if content.contains("proxies:") {
                 return Err(invalid(format!("parse clash config: {e}")));
             }
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
     };
     // Anchors/merge keys (yaml.v3 resolves them during decode).
@@ -1878,9 +2296,10 @@ pub(crate) fn parse_clash_subscription(
         .and_then(|m| y_get(m, "proxies"))
         .and_then(|v| v.as_sequence())
     else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
     let mut nodes = Vec::new();
+    let mut endpoints = Vec::new();
     let mut skipped_unknown: Vec<String> = Vec::new();
     let mut skipped_endpoint: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
@@ -1891,13 +2310,31 @@ pub(crate) fn parse_clash_subscription(
         };
         let name = y_str(proxy, "name").unwrap_or_else(|| i.to_string());
         let ty = y_str(proxy, "type").unwrap_or_default();
+        // Endpoint proxies (clash.go BuildEndpoint): wireguard and
+        // masque become provider endpoints; tailscale needs the
+        // tsnet runtime, skipped with a counted note.
+        if ty == "wireguard" || ty == "masque" {
+            let converted = if ty == "wireguard" {
+                clash_wireguard_to_json(proxy)
+            } else {
+                clash_masque_to_json(proxy)
+            };
+            match converted {
+                Ok(json) => match crate::endpoint::parse_endpoint(&Value::Object(json), i) {
+                    Ok(endpoint) => endpoints.push(endpoint),
+                    Err(e) => failed.push(format!("clash proxy {name} ({ty}): {e}")),
+                },
+                Err(reason) => failed.push(format!("clash proxy {name} ({ty}): {reason}")),
+            }
+            continue;
+        }
         match clash_proxy_to_json(proxy) {
             Ok(Some(json)) => match parse_outbound_tagged(&Value::Object(json), i, false) {
                 Ok(node) => nodes.push(node),
                 Err(e) => failed.push(format!("clash proxy {name} ({ty}): {e}")),
             },
             Ok(None) => {
-                if ["wireguard", "tailscale", "masque"].contains(&ty.as_str()) {
+                if ty == "tailscale" {
                     skipped_endpoint.push(format!("{name} ({ty})"));
                 } else {
                     skipped_unknown.push(format!("{name} ({ty})"));
@@ -1916,7 +2353,7 @@ pub(crate) fn parse_clash_subscription(
     }
     if !skipped_endpoint.is_empty() {
         notes.push(format!(
-            "clash subscription: skipped {} endpoint proxies (provider endpoints unimplemented): {}",
+            "clash subscription: skipped {} tailscale proxies (tsnet endpoint runtime unimplemented): {}",
             skipped_endpoint.len(),
             skipped_endpoint.join(", ")
         ));
@@ -1928,65 +2365,71 @@ pub(crate) fn parse_clash_subscription(
             failed.join("; ")
         ));
     }
-    if nodes.is_empty() && !proxies.is_empty() {
+    if nodes.is_empty() && endpoints.is_empty() && !proxies.is_empty() {
         return Err(invalid(if notes.is_empty() {
             "clash subscription: no supported proxies".to_string()
         } else {
             notes.join("; ")
         }));
     }
-    Ok((nodes, notes))
+    Ok((nodes, endpoints, notes))
 }
 
 /// provider/parser/sing_box.go ParseBoxSubscription: {outbounds,
 /// endpoints}; direct/block/dns/selector/urltest/loadbalance/pass
 /// entries are dropped.
-pub(crate) fn parse_box_subscription(content: &str) -> Result<Vec<Outbound>, ConfigError> {
+pub(crate) fn parse_box_subscription(
+    content: &str,
+) -> Result<(Vec<Outbound>, Vec<Endpoint>), ConfigError> {
     let value: Value = serde_json::from_str(content)
         .map_err(|e| invalid(format!("sing-box subscription: {e}")))?;
     let obj = obj_of(&value, "sing-box subscription")?;
-    if obj
-        .get("endpoints")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return Err(invalid(
-            "subscription endpoints unimplemented in providers/subscriptions",
-        ));
-    }
-    let items = obj
-        .get("outbounds")
-        .and_then(Value::as_array)
-        .ok_or_else(|| invalid("no servers found"))?;
-    let mut nodes = Vec::new();
+    let mut endpoints = Vec::new();
     let mut problems = Vec::new();
-    for (i, item) in items.iter().enumerate() {
-        let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
-        if [
-            "direct",
-            "block",
-            "dns",
-            "selector",
-            "urltest",
-            "loadbalance",
-            "pass",
-        ]
-        .contains(&ty)
-        {
-            continue;
+    if let Some(items) = obj.get("endpoints") {
+        let items = items
+            .as_array()
+            .ok_or_else(|| invalid("sing-box subscription: endpoints must be an array"))?;
+        for (i, item) in items.iter().enumerate() {
+            match crate::endpoint::parse_endpoint(item, i) {
+                Ok(endpoint) => endpoints.push(endpoint),
+                Err(e) => problems.push(e.to_string()),
+            }
         }
-        match parse_outbound_tagged(item, i, false) {
-            Ok(node) => nodes.push(node),
-            Err(e) => problems.push(e.to_string()),
+    }
+    let mut nodes = Vec::new();
+    if let Some(items) = obj.get("outbounds") {
+        let items = items
+            .as_array()
+            .ok_or_else(|| invalid("sing-box subscription: outbounds must be an array"))?;
+        for (i, item) in items.iter().enumerate() {
+            let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if [
+                "direct",
+                "block",
+                "dns",
+                "selector",
+                "urltest",
+                "loadbalance",
+                "pass",
+            ]
+            .contains(&ty)
+            {
+                continue;
+            }
+            match parse_outbound_tagged(item, i, false) {
+                Ok(node) => nodes.push(node),
+                Err(e) => problems.push(e.to_string()),
+            }
         }
     }
     if !problems.is_empty() {
         return Err(invalid(problems.join("; ")));
     }
-    if nodes.is_empty() {
+    if nodes.is_empty() && endpoints.is_empty() {
         return Err(invalid("no servers found"));
     }
-    Ok(nodes)
+    Ok((nodes, endpoints))
 }
 
 /// provider/parser/raw.go + link.go subset: ss/trojan/vless/vmess/

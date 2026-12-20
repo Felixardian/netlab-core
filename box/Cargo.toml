@@ -26,6 +26,7 @@ proto = { path = "../proto", package = "sing-box-proto" }
 endpoint = { path = "../endpoint", package = "sing-box-endpoint" }
 engine = { path = "../engine", package = "sing-box-engine" }
 tokio = { workspace = true }
+sha2 = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

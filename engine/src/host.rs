@@ -174,6 +174,16 @@ impl Engine {
                 outbound_type: endpoint.type_name().to_string(),
             });
         }
+        let dynamic_endpoints = self.dynamic_endpoints.lock().unwrap();
+        let mut endpoint_nodes: Vec<OutboundInfo> = dynamic_endpoints
+            .values()
+            .map(|e| OutboundInfo {
+                tag: e.tag.clone(),
+                outbound_type: e.type_name().to_string(),
+            })
+            .collect();
+        endpoint_nodes.sort_by(|a, b| a.tag.cmp(&b.tag));
+        out.extend(endpoint_nodes);
         out
     }
 

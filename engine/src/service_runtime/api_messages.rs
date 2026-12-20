@@ -53,7 +53,7 @@ pub(crate) fn log_level_proto(level: LogLevel) -> i32 {
 
 /// constant/proxy.go type names for Group/GroupItem.type.
 pub(crate) fn api_outbound_type(engine: &Engine, tag: &str) -> Option<&'static str> {
-    if let Some(endpoint) = engine.options.endpoints.iter().find(|e| e.tag == tag) {
+    if let Some(endpoint) = engine.endpoint_clone(tag) {
         return Some(endpoint.type_name());
     }
     Some(match engine.kind_clone(tag)? {
@@ -228,6 +228,19 @@ pub(crate) fn api_outbounds_message(engine: &Engine) -> Vec<u8> {
         if let Some(item) =
             api_group_item(engine, delays.get(&endpoint.tag).copied(), &endpoint.tag)
         {
+            pw::message(&mut out, 1, &item);
+        }
+    }
+    let mut dynamic_tags: Vec<String> = engine
+        .dynamic_endpoints
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    dynamic_tags.sort();
+    for tag in dynamic_tags {
+        if let Some(item) = api_group_item(engine, delays.get(&tag).copied(), &tag) {
             pw::message(&mut out, 1, &item);
         }
     }

@@ -319,21 +319,32 @@ async fn clash_yaml_provider_real_chain_and_skips() {
     let ss = upstream_shadowsocks().await;
     let socks = upstream_socks().await;
     let clash = format!(
-        "proxies:\n  - name: ss-node\n    type: ss\n    server: 127.0.0.1\n    port: {}\n    cipher: aes-256-gcm\n    password: clash-secret\n    udp: true\n  - name: socks-node\n    type: socks5\n    server: 127.0.0.1\n    port: {}\n    udp: true\n  - name: mystery\n    type: ssr\n    server: 127.0.0.1\n    port: 8388\n  - name: wg-node\n    type: wireguard\n    server: 127.0.0.1\n    port: 51820\n",
+        "proxies:\n  - name: ss-node\n    type: ss\n    server: 127.0.0.1\n    port: {}\n    cipher: aes-256-gcm\n    password: clash-secret\n    udp: true\n  - name: socks-node\n    type: socks5\n    server: 127.0.0.1\n    port: {}\n    udp: true\n  - name: mystery\n    type: ssr\n    server: 127.0.0.1\n    port: 8388\n  - name: wg-node\n    type: wireguard\n    server: 127.0.0.1\n    port: 51820\n    ip: 10.0.0.2\n    private-key: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\n    public-key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\n    allowed-ips: ['0.0.0.0/0']\n  - name: ts-node\n    type: tailscale\n    hostname: ts\n",
         ss.port(),
         socks.port()
     );
-    // Unknown types and endpoint types are skipped with counted
-    // notes (SBR skips unknown silently, returns endpoints).
-    let (nodes, notes) = option::parse_subscription_detailed(&clash).unwrap();
-    assert_eq!(nodes.len(), 2);
+    // Unknown types and tailscale are skipped with counted notes
+    // (SBR skips unknown silently); wireguard returns as a
+    // provider endpoint.
+    let parsed = option::parse_subscription_nodes(&clash).unwrap();
+    assert_eq!(parsed.outbounds.len(), 2);
+    assert_eq!(parsed.endpoints.len(), 1);
+    assert_eq!(parsed.endpoints[0].tag, "wg-node");
     assert!(
-        notes.iter().any(|n| n.contains("skipped 1 unknown-type")),
-        "{notes:?}"
+        parsed
+            .notes
+            .iter()
+            .any(|n| n.contains("skipped 1 unknown-type")),
+        "{:?}",
+        parsed.notes
     );
     assert!(
-        notes.iter().any(|n| n.contains("skipped 1 endpoint")),
-        "{notes:?}"
+        parsed
+            .notes
+            .iter()
+            .any(|n| n.contains("skipped 1 tailscale")),
+        "{:?}",
+        parsed.notes
     );
 
     let path = temp_path("clash.yaml");
@@ -353,7 +364,10 @@ async fn clash_yaml_provider_real_chain_and_skips() {
     let engine = Engine::new(option::parse(&json).unwrap());
     let addrs = engine.start_inbounds().await.unwrap();
     let proxy = *addrs.values().next().unwrap();
-    assert_eq!(engine.provider_nodes("p"), ["p/ss-node", "p/socks-node"]);
+    assert_eq!(
+        engine.provider_nodes("p"),
+        ["p/ss-node", "p/socks-node", "p/wg-node"]
+    );
     assert_eq!(socks5_echo(proxy, echo, b"clash-ss").await, b"clash-ss");
     engine.select("sel", "p/socks-node").unwrap();
     assert_eq!(
@@ -752,4 +766,102 @@ async fn remote_provider_http_client_default_reference_and_inline() {
     );
     let engine = Engine::new(option::parse(&json).unwrap());
     assert!(engine.start_inbounds().await.is_err() || engine.provider_nodes("p").is_empty());
+}
+
+#[tokio::test]
+async fn provider_endpoints_inline_box_and_clash_masque() {
+    // Inline provider endpoints (ProviderInlineOptions.Endpoints)
+    // join the group like outbound nodes.
+    let json = r#"{
+      "inbounds": [{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+      "outbounds": [
+        {"type":"direct","tag":"direct"},
+        {"type":"selector","tag":"sel","providers":["p"],"default":"p/wg"}
+      ],
+      "providers": [{
+        "type": "inline", "tag": "p",
+        "outbounds": [{"type":"direct","tag":"d"}],
+        "endpoints": [{
+          "type": "wireguard", "tag": "wg",
+          "address": ["10.0.0.2/32"],
+          "private_key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+          "peers": [{"address": "127.0.0.1", "port": 51820,
+                     "public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                     "allowed_ips": ["0.0.0.0/0"]}]
+        }]
+      }],
+      "route": {"final": "sel"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/d", "p/wg"]);
+    assert!(engine.group_members("sel").contains(&"p/wg".to_string()));
+    engine.select("sel", "p/wg").unwrap();
+
+    // sing-box subscription endpoints[] (sing_box.go).
+    let parsed = option::parse_subscription_nodes(
+        r#"{"outbounds":[{"type":"direct","tag":"x"}],
+            "endpoints":[{"type":"wireguard","tag":"wg2",
+              "address":["10.0.0.3/32"],
+              "private_key":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+              "peers":[{"address":"127.0.0.1","port":51820,
+                        "public_key":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                        "allowed_ips":["0.0.0.0/0"]}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.outbounds.len(), 0); // direct dropped
+    assert_eq!(parsed.endpoints.len(), 1);
+    assert_eq!(parsed.endpoints[0].tag, "wg2");
+
+    // Clash masque proxy -> masque-client endpoint (warp).
+    let clash = "\
+proxies:
+  - name: warp-node
+    type: masque
+    server: 162.159.198.1
+    port: 443
+    private-key: LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0t
+    public-key: LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0=
+    ip: 172.16.0.2
+    ipv6: 2606:4700:110::2
+    sni: consumer-masque.cloudflareclient.com
+    network: h3
+    congestion-controller: bbr
+";
+    let parsed = option::parse_subscription_nodes(clash).unwrap();
+    assert_eq!(parsed.endpoints.len(), 1, "{:?}", parsed.notes);
+    assert_eq!(parsed.endpoints[0].type_name(), "masque-client");
+
+    // override_endpoint.on_demand is applied to provider
+    // endpoints (parser.go overrideEndpoints).
+    let path = temp_path("override-endpoint.yaml");
+    std::fs::write(
+        &path,
+        "\
+proxies:
+  - name: wg-node
+    type: wireguard
+    server: 127.0.0.1
+    port: 51820
+    ip: 10.0.0.2
+    private-key: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+    public-key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
+    allowed-ips: ['0.0.0.0/0']
+",
+    )
+    .unwrap();
+    let json = format!(
+        r#"{{
+          "outbounds": [{{"type":"direct","tag":"direct"}}],
+          "providers": [{{"type":"local","tag":"p","path":{},
+                         "override_endpoint":{{"on_demand":true}}}}]
+        }}"#,
+        serde_json::to_string(&path.to_string_lossy()).unwrap()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    // on_demand endpoint start is explicit-error, proving the
+    // override reached the endpoint options.
+    let err = engine.pre_start().await.err().unwrap().to_string();
+    assert!(err.contains("on_demand"), "{err}");
+    let _ = std::fs::remove_file(&path);
 }

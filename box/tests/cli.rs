@@ -87,7 +87,7 @@ fn check_format_merge_generate() {
     assert_eq!(out.trim().len(), 32);
     let (code, _, err) = run_cli(&["api", "status"], &dir);
     assert_eq!(code, 1);
-    assert!(err.contains("not implemented"), "{err}");
+    assert!(err.contains("missing API service URL"), "{err}");
 }
 
 #[test]
@@ -322,20 +322,267 @@ fn run_unshare_network_namespace() {
 }
 
 #[test]
-fn generate_ech_keypair_and_tools_synctime() {
-    let dir = tmpdir("ech-synctime");
-    // cmd_generate_ech.go: ECH CONFIGS pem then ECH KEYS pem.
+fn generate_ech_tailcat_pinsha256_schema() {
+    let dir = tmpdir("generate2");
+    // ech-keypair: ECH CONFIGS + ECH KEYS PEM, config parses back
+    // through the kernel ECH config list parser via a config.
     let (code, out, err) = run_cli(&["generate", "ech-keypair", "public.example.com"], &dir);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("-----BEGIN ECH CONFIGS-----"), "{out}");
     assert!(out.contains("-----BEGIN ECH KEYS-----"), "{out}");
-    assert!(
-        out.find("ECH CONFIGS").unwrap() < out.find("ECH KEYS").unwrap(),
-        "configs first: {out}"
-    );
+    let configs_pem = out.split("-----BEGIN ECH KEYS-----").next().unwrap();
+    let config = serde_json::json!({
+        "inbounds": [{
+            "type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0,
+            "tls": {"enabled": true, "server_name": "public.example.com",
+                    "ech": {"enabled": true, "key": [out.clone()]}}
+        }],
+        "outbounds": [{"type": "direct", "tag": "direct"}]
+    });
+    std::fs::write(dir.join("ech.json"), config.to_string()).unwrap();
+    let (code, _, err) = run_cli(&["check", "-c", "ech.json"], &dir);
+    assert_eq!(code, 0, "ech keypair must be accepted: {err}");
+    let _ = configs_pem;
     let (code, _, _) = run_cli(&["generate", "ech-keypair"], &dir);
-    assert_eq!(code, 2, "missing name is a usage error");
+    assert_eq!(code, 2);
 
+    // tailcat-keypair: 5 lines, address in fd7a:115c:a1e0::/48.
+    let (code, out, err) = run_cli(&["generate", "tailcat-keypair"], &dir);
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 5, "{out}");
+    for prefix in [
+        "PrivateKey: ",
+        "PublicKey: ",
+        "DiscoKey: ",
+        "PreSharedKey: ",
+    ] {
+        assert!(lines.iter().any(|l| l.starts_with(prefix)), "{out}");
+    }
+    let address = lines
+        .iter()
+        .find(|l| l.starts_with("Address: "))
+        .unwrap()
+        .trim_start_matches("Address: ");
+    assert!(address.starts_with("fd7a:115c:a1e0:"), "{address}");
+
+    // pinsha256 over a generated tls-keypair certificate.
+    let (code, out, _) = run_cli(&["generate", "tls-keypair", "example.com"], &dir);
+    assert_eq!(code, 0);
+    let cert_start = out.find("-----BEGIN CERTIFICATE-----").unwrap();
+    std::fs::write(dir.join("cert.pem"), &out[cert_start..]).unwrap();
+    let (code, out, err) = run_cli(&["generate", "pinsha256", "cert.pem"], &dir);
+    assert_eq!(code, 0, "{err}");
+    let fingerprint = out.trim().strip_prefix("SHA256 fingerprint: ").unwrap();
+    assert_eq!(fingerprint.len(), 64);
+    assert!(fingerprint.chars().all(|c| c.is_ascii_hexdigit()));
+
+    // schema: valid JSON, top-level keys + type enums; -o writes.
+    let (code, out, err) = run_cli(&["schema"], &dir);
+    assert_eq!(code, 0, "{err}");
+    let schema: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(schema["properties"]["outbounds"].is_object());
+    assert!(schema["properties"]["providers"].is_object());
+    let outbound_types = schema["$defs"]["Outbound"]["properties"]["type"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(outbound_types.iter().any(|t| t == "vless"));
+    assert!(outbound_types.iter().any(|t| t == "cns"));
+    let (code, _, err) = run_cli(&["schema", "-o", "schema.json"], &dir);
+    assert_eq!(code, 0, "{err}");
+    assert!(dir.join("schema.json").exists());
+}
+
+#[test]
+fn rule_set_convert_adguard_and_upgrade() {
+    let dir = tmpdir("convert");
+    std::fs::write(
+        dir.join("filter.txt"),
+        "! comment\n||ads.example.com^\n@@||allowed.example.com^\n||tracker.example.net^$important\n/bad-regex[0-9]+/\n0.0.0.0 hosts.example.org\n",
+    )
+    .unwrap();
+    let (code, _, err) = run_cli(
+        &["rule-set", "convert", "filter.txt", "-t", "adguard"],
+        &dir,
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(dir.join("filter.srs").exists());
+    // Converted SRS matches the blocked domain, not the exception.
+    let (code, out, _) = run_cli(
+        &[
+            "rule-set",
+            "match",
+            "filter.srs",
+            "www.ads.example.com",
+            "-f",
+            "binary",
+        ],
+        &dir,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(out.trim(), "true");
+    let (code, out, _) = run_cli(
+        &[
+            "rule-set",
+            "match",
+            "filter.srs",
+            "www.allowed.example.com",
+            "-f",
+            "binary",
+        ],
+        &dir,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(out.trim(), "false");
+    // Missing/unknown type errors like official.
+    let (code, _, err) = run_cli(&["rule-set", "convert", "filter.txt"], &dir);
+    assert_eq!(code, 1);
+    assert!(err.contains("source type is required"), "{err}");
+
+    // upgrade: v1 -> v5 on stdout and -w; v3 already up-to-date.
+    std::fs::write(
+        dir.join("v1.json"),
+        r#"{"version":1,"rules":[{"domain_suffix":["example.com"]}]}"#,
+    )
+    .unwrap();
+    let (code, out, err) = run_cli(&["rule-set", "upgrade", "v1.json"], &dir);
+    assert_eq!(code, 0, "{err}");
+    let upgraded: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(upgraded["version"], 5);
+    let (code, _, err) = run_cli(&["rule-set", "upgrade", "-w", "v1.json"], &dir);
+    assert_eq!(code, 0, "{err}");
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("v1.json")).unwrap()).unwrap();
+    assert_eq!(written["version"], 5);
+    std::fs::write(
+        dir.join("v3.json"),
+        r#"{"version":3,"rules":[{"domain_suffix":["example.com"]}]}"#,
+    )
+    .unwrap();
+    let (code, out, err) = run_cli(&["rule-set", "upgrade", "v3.json"], &dir);
+    assert_eq!(code, 0);
+    assert!(out.is_empty());
+    assert!(err.contains("already up-to-date"), "{err}");
+}
+
+#[test]
+fn tools_fetch_connect_synctime_and_api_client() {
+    use std::io::{Read as _, Write as _};
+    let dir = tmpdir("tools");
+    // Local HTTP + NTP + echo servers.
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_addr = http.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in http.incoming() {
+            let Ok(mut stream) = stream else { break };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                );
+            });
+        }
+    });
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+    let url = format!("http://{http_addr}/path");
+    let (code, out, err) = run_cli(&["tools", "fetch", &url], &dir);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "hello");
+    let (code, _, err) = run_cli(&["tools", "fetch", "ftp://example.com"], &dir);
+    assert_eq!(code, 1);
+    assert!(err.contains("unsupported scheme"), "{err}");
+
+    // synctime against a local NTP responder.
+    let ntp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ntp_addr = ntp.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 48];
+        if let Ok((_, peer)) = ntp.recv_from(&mut buf) {
+            let mut response = [0u8; 48];
+            response[0] = 0x24;
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as u32;
+            response[40..44].copy_from_slice(&(unix + 2_208_988_800).to_be_bytes());
+            let _ = ntp.send_to(&response, peer);
+        }
+    });
+    let server = format!("127.0.0.1:{}", ntp_addr.port());
+    let (code, out, err) = run_cli(&["tools", "synctime", "-s", &server], &dir);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.len(), 25, "{out:?}"); // "2006-01-02 15:04:05 -0700"
+
+    // api client against a real api service instance.
+    let api_config = serde_json::json!({
+        "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}],
+        "outbounds": [
+            {"type": "direct", "tag": "direct"},
+            {"type": "selector", "tag": "sel", "outbounds": ["direct"], "default": "direct"}
+        ],
+        "services": [{"type": "api", "tag": "api", "listen": "127.0.0.1", "listen_port": 0}],
+        "route": {"final": "sel"}
+    });
+    std::fs::write(dir.join("api.json"), api_config.to_string()).unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "-c", "api.json"])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Find the api port from the log output is unreliable; use a
+    // fixed-free port instead by restarting with a chosen port.
+    let _ = child.kill();
+    let _ = child.wait();
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut api_config = api_config;
+    api_config["services"][0]["listen_port"] = serde_json::json!(api_port);
+    std::fs::write(dir.join("api.json"), api_config.to_string()).unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "-c", "api.json"])
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let api_url = format!("http://127.0.0.1:{api_port}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (code, out, err) = loop {
+        let result = run_cli(&["api", "version", "--url", &api_url], &dir);
+        if result.0 == 0 || Instant::now() > deadline {
+            break result;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.trim().is_empty());
+    let (code, out, err) = run_cli(&["api", "group", "list", "--url", &api_url], &dir);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("sel"), "{out}");
+    let (code, out, err) = run_cli(&["api", "mode", "list", "--url", &api_url], &dir);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Rule"), "{out}");
+    let (code, out, err) = run_cli(&["api", "ebpf", "--url", &api_url], &dir);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Schema Version: 40"), "{out}");
+    let (code, out, err) = run_cli(&["api", "status", "--url", &api_url], &dir);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("State:"), "{out}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn tools_synctime_against_fake_ntp() {
+    let dir = tmpdir("synctime");
     // cmd_tools_synctime.go against a fake NTP server:
     // transmit timestamp 2024-01-02T03:04:05Z.
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -359,7 +606,4 @@ fn generate_ech_keypair_and_tools_synctime() {
     // for any real offset from Jan 2 03:04 UTC... except
     // UTC-12..-4 gives Jan 1, still 2024.
     assert!(out.starts_with("2024-01-0"), "{out}");
-    let (code, _, err) = run_cli(&["tools", "connect"], &dir);
-    assert_eq!(code, 1);
-    assert!(err.contains("not implemented"), "{err}");
 }

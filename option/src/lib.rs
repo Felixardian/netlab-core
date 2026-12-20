@@ -434,6 +434,218 @@ pub(crate) const DIALER_KEYS: &[&str] = &[
     "udp_gso",
 ];
 
+/// `sing-box schema` (cmd_schema.go + schema.Generate over
+/// option.Options). Deviation: official reflects every option
+/// struct field with its JSON type; without reflection this
+/// enumerates the top-level keys, the type enums per category
+/// (constant/proxy.go + SBR extensions), dialer fields and rule
+/// condition keys from the parser's own key tables, with nested
+/// option objects open (additionalProperties: true).
+pub fn generate_schema() -> Value {
+    fn object_schema(properties: &[(&str, Value)], required: &[&str]) -> Value {
+        let mut props = Map::new();
+        for (name, schema) in properties {
+            props.insert(name.to_string(), schema.clone());
+        }
+        let mut out = Map::new();
+        out.insert("type".into(), Value::String("object".into()));
+        out.insert("properties".into(), Value::Object(props));
+        if !required.is_empty() {
+            out.insert(
+                "required".into(),
+                Value::Array(
+                    required
+                        .iter()
+                        .map(|r| Value::String(r.to_string()))
+                        .collect(),
+                ),
+            );
+        }
+        out.insert("additionalProperties".into(), Value::Bool(true));
+        Value::Object(out)
+    }
+    fn typed_object(types: &[&str], extra_keys: &[&str]) -> Value {
+        let mut properties: Vec<(&str, Value)> = vec![
+            (
+                "type",
+                serde_json::json!({
+                    "type": "string",
+                    "enum": types,
+                }),
+            ),
+            ("tag", serde_json::json!({"type": "string"})),
+        ];
+        for key in extra_keys {
+            properties.push((key, serde_json::json!({})));
+        }
+        object_schema(&properties, &["type"])
+    }
+    fn array_of(schema: Value) -> Value {
+        serde_json::json!({"type": "array", "items": schema})
+    }
+    let dialer_keys: Vec<&str> = DIALER_KEYS.to_vec();
+    let inbound_types = [
+        "tun",
+        "ebpf",
+        "redirect",
+        "tproxy",
+        "direct",
+        "socks",
+        "http",
+        "mixed",
+        "shadowsocks",
+        "snell",
+        "vmess",
+        "vless",
+        "trojan",
+        "naive",
+        "hysteria",
+        "hysteria2",
+        "shadowtls",
+        "tuic",
+        "anytls",
+        "cloudflared",
+        "tailcat",
+    ];
+    let outbound_types = [
+        "direct",
+        "block",
+        "pass",
+        "dns",
+        "selector",
+        "urltest",
+        "loadbalance",
+        "socks",
+        "http",
+        "shadowsocks",
+        "shadowsocksr",
+        "snell",
+        "vmess",
+        "vless",
+        "trojan",
+        "naive",
+        "hysteria",
+        "hysteria2",
+        "shadowtls",
+        "tuic",
+        "anytls",
+        "ssh",
+        "tor",
+        "bridge",
+        "cns",
+    ];
+    let endpoint_types = [
+        "wireguard",
+        "tailscale",
+        "openconnect",
+        "openvpn-client",
+        "openvpn-server",
+        "masque-client",
+        "masque-server",
+        "ikev2-client",
+        "ikev2-server",
+    ];
+    let service_types = [
+        "derp",
+        "resolved",
+        "ssm-api",
+        "api",
+        "ccm",
+        "ocm",
+        "oom-killer",
+        "usbip-server",
+        "usbip-client",
+        "hysteria-realm",
+    ];
+    let mut defs = Map::new();
+    defs.insert(
+        "Inbound".into(),
+        typed_object(&inbound_types, &["listen", "listen_port"]),
+    );
+    defs.insert(
+        "Outbound".into(),
+        typed_object(&outbound_types, &dialer_keys),
+    );
+    defs.insert(
+        "Endpoint".into(),
+        typed_object(&endpoint_types, &dialer_keys),
+    );
+    defs.insert(
+        "Provider".into(),
+        typed_object(
+            &["local", "remote", "inline"],
+            &[
+                "path",
+                "initial_path",
+                "url",
+                "user_agent",
+                "http_client",
+                "update_interval",
+                "exclude",
+                "include",
+                "health_check",
+                "override_dialer",
+                "override_endpoint",
+                "override_tls",
+                "override_anytls",
+                "download_detour",
+                "outbounds",
+                "endpoints",
+            ],
+        ),
+    );
+    defs.insert("Service".into(), typed_object(&service_types, &[]));
+    defs.insert(
+        "CertificateProvider".into(),
+        typed_object(&["acme", "cloudflare-origin-ca", "tailscale"], &[]),
+    );
+    let condition_properties: Vec<(&str, Value)> = crate::rule_set::ROUTE_CONDITION_KEYS
+        .iter()
+        .map(|key| (*key, serde_json::json!({})))
+        .collect();
+    defs.insert(
+        "RouteRule".into(),
+        object_schema(&condition_properties, &[]),
+    );
+    let dns_condition_properties: Vec<(&str, Value)> = crate::rule_set::DNS_CONDITION_KEYS
+        .iter()
+        .map(|key| (*key, serde_json::json!({})))
+        .collect();
+    defs.insert(
+        "DNSRule".into(),
+        object_schema(&dns_condition_properties, &[]),
+    );
+    let mut properties: Vec<(&str, Value)> = Vec::new();
+    for key in TOP_KEYS {
+        let schema = match *key {
+            "$schema" => serde_json::json!({"type": "string"}),
+            "inbounds" => array_of(serde_json::json!({"$ref": "#/$defs/Inbound"})),
+            "outbounds" => array_of(serde_json::json!({"$ref": "#/$defs/Outbound"})),
+            "endpoints" => array_of(serde_json::json!({"$ref": "#/$defs/Endpoint"})),
+            "providers" => array_of(serde_json::json!({"$ref": "#/$defs/Provider"})),
+            "services" => array_of(serde_json::json!({"$ref": "#/$defs/Service"})),
+            "certificate_providers" => {
+                array_of(serde_json::json!({"$ref": "#/$defs/CertificateProvider"}))
+            }
+            "http_clients" | "network_namespaces" => {
+                array_of(serde_json::json!({"type": "object"}))
+            }
+            _ => serde_json::json!({"type": "object"}),
+        };
+        properties.push((key, schema));
+    }
+    let mut root = match object_schema(&properties, &[]) {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    root.insert(
+        "$schema".into(),
+        Value::String("https://json-schema.org/draft/2020-12/schema".into()),
+    );
+    root.insert("$defs".into(), Value::Object(defs));
+    Value::Object(root)
+}
+
 /// The core JSON decoder (sing/common/json) accepts comments and
 /// trailing commas; profile documents carry the SBR local-node
 /// marker as a JSON comment, so strip both before serde_json.

@@ -22,6 +22,62 @@ impl Engine {
         Ok(self.wrap_group_stream(stream, &groups, true))
     }
 
+    /// Dial through a named outbound/endpoint/group directly,
+    /// bypassing route rules (cmd_tools.go createDialer: the
+    /// outbound's own DialContext). Empty tag = default outbound.
+    pub async fn dial_via(
+        self: &Arc<Self>,
+        tag: &str,
+        target: &Target,
+    ) -> Result<BoxStream, CoreError> {
+        let tag = if tag.is_empty() {
+            self.default_outbound_tag()
+        } else {
+            tag.to_string()
+        };
+        if !self.is_endpoint(&tag) && self.kind_clone(&tag).is_none() {
+            return Err(msg(format!("outbound not found: {tag}")));
+        }
+        let leaf = self.resolve_group_network(&tag, 0, &target.network)?;
+        self.dial_leaf(&leaf, target, 0).await
+    }
+
+    /// Packet connection through a named outbound (tools
+    /// synctime/stun dialer ListenPacket).
+    pub async fn listen_packet_via(
+        self: &Arc<Self>,
+        tag: &str,
+        target: &Target,
+    ) -> Result<PacketConn, CoreError> {
+        let tag = if tag.is_empty() {
+            self.default_outbound_tag()
+        } else {
+            tag.to_string()
+        };
+        if !self.is_endpoint(&tag) && self.kind_clone(&tag).is_none() {
+            return Err(msg(format!("outbound not found: {tag}")));
+        }
+        let leaf = self.resolve_group_network(&tag, 0, "udp")?;
+        let dst = UdpAddr::new(target.host.clone(), target.port);
+        self.listen_packet_leaf(&leaf, &dst, &target.inbound, 0)
+            .await
+    }
+
+    /// box.go PreStart (cmd_tools.go createPreStartedClient):
+    /// providers, rule-sets and endpoints up, no services or
+    /// inbounds bound.
+    pub async fn pre_start(self: &Arc<Self>) -> Result<(), CoreError> {
+        common::set_auto_detect_interface(self.options.route.auto_detect_interface);
+        common::set_bind_interface(self.options.route.default_interface.clone());
+        common::set_default_mark(self.options.route.default_mark);
+        self.start_providers().await?;
+        self.start_rule_sets().await?;
+        self.start_endpoints().await?;
+        self.start_bridges()?;
+        Ok(())
+    }
+
+
     pub(crate) async fn dial_routed(
         self: &Arc<Self>,
         target: &Target,

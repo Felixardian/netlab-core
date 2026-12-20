@@ -257,6 +257,162 @@ pub(crate) fn stun_progress_message(
 }
 
 /// `common/stun` Run over the resolved outbound's packet conn.
+/// STUN test result for `tools stun` (common/stun Result).
+pub struct StunTestResult {
+    pub external_addr: String,
+    pub latency_ms: i32,
+    pub nat_mapping: i32,
+    pub nat_filtering: i32,
+    pub nat_type_supported: bool,
+}
+
+/// Network quality result for `tools networkquality`
+/// (common/networkquality Result; accuracy fields are the proto
+/// enum values).
+pub struct NetworkQualityResult {
+    pub idle_latency_ms: i32,
+    pub download_capacity: i64,
+    pub upload_capacity: i64,
+    pub download_rpm: i32,
+    pub upload_rpm: i32,
+    pub download_capacity_accuracy: i32,
+    pub upload_capacity_accuracy: i32,
+    pub download_rpm_accuracy: i32,
+    pub upload_rpm_accuracy: i32,
+}
+
+impl Engine {
+    /// common/stun Run via the api implementation, progress
+    /// reported through `on_progress(phase, external, latency_ms)`.
+    pub async fn stun_test(
+        self: &Arc<Self>,
+        server: &str,
+        outbound_tag: &str,
+        on_progress: &mut (dyn FnMut(i32, &str, i32) + Send),
+    ) -> Result<StunTestResult, String> {
+        use proto_wire as pw;
+        let mut request = Vec::new();
+        pw::string(&mut request, 1, server);
+        pw::string(&mut request, 2, outbound_tag);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let engine = self.clone();
+        let task = tokio::spawn(async move { api_stun_test(&engine, &request, &tx).await });
+        let mut result = StunTestResult {
+            external_addr: String::new(),
+            latency_ms: 0,
+            nat_mapping: 0,
+            nat_filtering: 0,
+            nat_type_supported: false,
+        };
+        let mut error = String::new();
+        while let Some(message) = rx.recv().await {
+            let mut reader = pw::Reader::new(&message);
+            let mut phase = 0i32;
+            while let Some((field, _, value)) = reader.next_field() {
+                match (field, value) {
+                    (1, pw::FieldValue::Varint(v)) => phase = v as i32,
+                    (2, pw::FieldValue::Bytes(b)) => {
+                        result.external_addr = String::from_utf8_lossy(b).into_owned()
+                    }
+                    (3, pw::FieldValue::Varint(v)) => result.latency_ms = v as i32,
+                    (4, pw::FieldValue::Varint(v)) => result.nat_mapping = v as i32,
+                    (5, pw::FieldValue::Varint(v)) => result.nat_filtering = v as i32,
+                    (7, pw::FieldValue::Bytes(b)) => {
+                        error = String::from_utf8_lossy(b).into_owned()
+                    }
+                    (8, pw::FieldValue::Varint(v)) => result.nat_type_supported = v != 0,
+                    _ => {}
+                }
+            }
+            on_progress(phase, &result.external_addr, result.latency_ms);
+        }
+        let (code, message) = task.await.map_err(|e| e.to_string())?;
+        if code != GRPC_OK {
+            return Err(message);
+        }
+        if !error.is_empty() {
+            return Err(error);
+        }
+        Ok(result)
+    }
+
+    /// common/networkquality Run via the api implementation.
+    /// Deviation: serial/http3 are accepted in the request but
+    /// the api implementation runs parallel HTTP/1.1+TLS only.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn network_quality_test(
+        self: &Arc<Self>,
+        config_url: &str,
+        outbound_tag: &str,
+        serial: bool,
+        max_runtime_seconds: i32,
+        http3: bool,
+        on_progress: &mut (dyn FnMut(i32, i64, i64, i32, i32, i32) + Send),
+    ) -> Result<NetworkQualityResult, String> {
+        use proto_wire as pw;
+        let mut request = Vec::new();
+        pw::string(&mut request, 1, config_url);
+        pw::string(&mut request, 2, outbound_tag);
+        pw::boolean(&mut request, 3, serial);
+        pw::int32(&mut request, 4, max_runtime_seconds);
+        pw::boolean(&mut request, 5, http3);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        let engine = self.clone();
+        let task =
+            tokio::spawn(async move { api_network_quality_test(&engine, &request, &tx).await });
+        let mut result = NetworkQualityResult {
+            idle_latency_ms: 0,
+            download_capacity: 0,
+            upload_capacity: 0,
+            download_rpm: 0,
+            upload_rpm: 0,
+            download_capacity_accuracy: 0,
+            upload_capacity_accuracy: 0,
+            download_rpm_accuracy: 0,
+            upload_rpm_accuracy: 0,
+        };
+        let mut error = String::new();
+        while let Some(message) = rx.recv().await {
+            let mut phase = 0i32;
+            let mut reader = pw::Reader::new(&message);
+            while let Some((field, _, value)) = reader.next_field() {
+                match (field, value) {
+                    (1, pw::FieldValue::Varint(v)) => phase = v as i32,
+                    (2, pw::FieldValue::Varint(v)) => result.download_capacity = v as i64,
+                    (3, pw::FieldValue::Varint(v)) => result.upload_capacity = v as i64,
+                    (4, pw::FieldValue::Varint(v)) => result.download_rpm = v as i32,
+                    (5, pw::FieldValue::Varint(v)) => result.upload_rpm = v as i32,
+                    (6, pw::FieldValue::Varint(v)) => result.idle_latency_ms = v as i32,
+                    (9, pw::FieldValue::Bytes(b)) => {
+                        error = String::from_utf8_lossy(b).into_owned()
+                    }
+                    (10, pw::FieldValue::Varint(v)) => result.download_capacity_accuracy = v as i32,
+                    (11, pw::FieldValue::Varint(v)) => result.upload_capacity_accuracy = v as i32,
+                    (12, pw::FieldValue::Varint(v)) => result.download_rpm_accuracy = v as i32,
+                    (13, pw::FieldValue::Varint(v)) => result.upload_rpm_accuracy = v as i32,
+                    _ => {}
+                }
+            }
+            on_progress(
+                phase,
+                result.download_capacity,
+                result.upload_capacity,
+                result.download_rpm,
+                result.upload_rpm,
+                result.idle_latency_ms,
+            );
+        }
+        let (code, message) = task.await.map_err(|e| e.to_string())?;
+        if code != GRPC_OK {
+            return Err(message);
+        }
+        if !error.is_empty() {
+            return Err(error);
+        }
+        Ok(result)
+    }
+}
+
 pub(crate) async fn api_stun_test(
     engine: &Arc<Engine>,
     request: &[u8],

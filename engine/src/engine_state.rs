@@ -123,6 +123,14 @@ pub struct Engine {
     pub(crate) quic_clients: Mutex<HashMap<String, Arc<quic::QuicCache>>>,
     /// Provider-injected nodes by full tag (`<provider>/<node>`).
     pub(crate) dynamic: Mutex<HashMap<String, option::Outbound>>,
+    /// Provider-injected endpoints by full tag (adapter/provider
+    /// DynamicEndpointManager; wireguard/masque/openvpn/openconnect/
+    /// ikev2 client endpoints from subscriptions/inline providers).
+    pub(crate) dynamic_endpoints: Mutex<HashMap<String, option::Endpoint>>,
+    /// Provider endpoint tags whose running node must be dropped
+    /// on next use (replaced/removed by a provider update; the
+    /// update path is synchronous and cannot take wg_clients).
+    pub(crate) stale_endpoints: Mutex<HashSet<String>>,
     pub(crate) providers_state: Mutex<HashMap<String, provider::ProviderState>>,
     pub(crate) providers_updating: Mutex<HashSet<String>>,
     pub(crate) providers_started: std::sync::atomic::AtomicBool,

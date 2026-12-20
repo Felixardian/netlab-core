@@ -76,6 +76,32 @@ impl Endpoint {
         }
     }
 
+    pub fn detour_mut(&mut self) -> Option<&mut Option<String>> {
+        match &mut self.kind {
+            EndpointKind::WireGuard(o) => Some(&mut o.detour),
+            EndpointKind::MasqueClient(o) => Some(&mut o.common.detour),
+            EndpointKind::OpenVpnClient(o) => Some(&mut o.common.detour),
+            EndpointKind::OpenConnect(o) => Some(&mut o.common.detour),
+            EndpointKind::IkeV2Client(o) => Some(&mut o.common.detour),
+            EndpointKind::Tailscale(o) => Some(&mut o.detour),
+            _ => None,
+        }
+    }
+
+    /// Client endpoint on_demand slot (provider/parser/parser.go
+    /// overrideEndpoints); server endpoints have none.
+    pub fn on_demand_mut(&mut self) -> Option<&mut bool> {
+        match &mut self.kind {
+            EndpointKind::WireGuard(o) => Some(&mut o.on_demand),
+            EndpointKind::MasqueClient(o) => Some(&mut o.common.on_demand),
+            EndpointKind::OpenVpnClient(o) => Some(&mut o.common.on_demand),
+            EndpointKind::OpenConnect(o) => Some(&mut o.common.on_demand),
+            EndpointKind::IkeV2Client(o) => Some(&mut o.common.on_demand),
+            EndpointKind::Tailscale(o) => Some(&mut o.on_demand),
+            _ => None,
+        }
+    }
+
     pub fn domain_resolver_mut(&mut self) -> Option<&mut Option<DomainResolver>> {
         match &mut self.kind {
             EndpointKind::WireGuard(o) => Some(&mut o.domain_resolver),

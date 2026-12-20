@@ -95,6 +95,15 @@ impl Engine {
         dynamic.sort();
         tags.extend(dynamic);
         tags.extend(self.options.endpoints.iter().map(|e| e.tag.clone()));
+        let mut dynamic_endpoints: Vec<String> = self
+            .dynamic_endpoints
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        dynamic_endpoints.sort();
+        tags.extend(dynamic_endpoints);
         let default_tag = self.default_outbound_tag();
         let mut global_all: Vec<String> = tags
             .iter()

@@ -28,7 +28,9 @@ tailscale certificate provider, snell v6 shaped,
 server ECH over QUIC + retry_configs
 (TCP inbound server ECH implemented), bbr_profile
 conservative/aggressive, multiplex brutal,
-set_system_proxy, bridge L3 backend, provider endpoints.
+set_system_proxy, bridge L3 backend. Provider endpoints done
+2026-12-20 (dynamic wireguard/masque/box/inline endpoints;
+tailscale proxies counted-skip, tsnet not ported).
 Runtime deviations: duration fields accept d/w/y beyond Go
 units (client configs use e.g. update_interval "10d"). DNS
 failure negative-cache/detour breaker and warn rate limiting

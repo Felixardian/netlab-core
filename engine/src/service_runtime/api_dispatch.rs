@@ -11,11 +11,12 @@ pub(crate) async fn api_dispatch(
 ) -> (i32, String, Vec<u8>) {
     use proto_wire as pw;
     match method {
-        // daemon.StartedService/GetVersion -> Version{version=1, apiVersion=2}
+        // daemon.StartedService/GetVersion -> Version{version=1,
+        // apiVersion=2}; daemon.APIVersion is 7.
         "GetVersion" => {
             let mut out = Vec::new();
             pw::string(&mut out, 1, env!("CARGO_PKG_VERSION"));
-            pw::int32(&mut out, 2, 2);
+            pw::int32(&mut out, 2, 7);
             (GRPC_OK, String::new(), out)
         }
         "GetDefaultLogLevel" => {
@@ -116,6 +117,17 @@ pub(crate) async fn api_dispatch(
         "GetStartedAt" => {
             let mut out = Vec::new();
             pw::uint64(&mut out, 1, engine.started_at_unix());
+            (GRPC_OK, String::new(), out)
+        }
+        "GetEBPFDiagnostics" => {
+            // daemon/started_service_ebpf.go: response carries
+            // schemaVersion (adapter.EBPFDiagnosticsSchemaVersion)
+            // plus one entry per inbound implementing
+            // EBPFDiagnosticsProvider. This kernel has no eBPF
+            // inbound runtime (ebpf inbound was removed),
+            // so inbounds/kernelRuntime stay empty, deep or not.
+            let mut out = Vec::new();
+            pw::int32(&mut out, 3, 40);
             (GRPC_OK, String::new(), out)
         }
         "SubmitOpenConnectAuthResponse"
