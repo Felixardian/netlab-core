@@ -1417,6 +1417,11 @@ async fn clash_api_slash_tags_in_providers() {
         assert_eq!(status, 200, "GET {path}: {body}");
         let info: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(info["name"], "geosite/google", "{body}");
+        // reF1nd ruleSetInfo: vehicleType=ToUpper(Type),
+        // behavior=ToUpper(Format), no format field.
+        assert_eq!(info["vehicleType"], "REMOTE", "{body}");
+        assert_eq!(info["behavior"], "SOURCE", "{body}");
+        assert!(info.get("format").is_none(), "{body}");
         let before = hits
             .lock()
             .unwrap()
@@ -1451,4 +1456,48 @@ async fn clash_api_slash_tags_in_providers() {
     // Provider node itself via /proxies/{name} (slash name).
     let (status, body) = http(api, "GET", "/proxies/sub%2Fone%2Fnode-a", None, None).await;
     assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn cache_file_reused_while_previous_engine_alive() {
+    // Restart/reload racing the previous engine's detached
+    // tasks: the old CacheFile Arc (and its lifetime flock)
+    // is still alive when the new engine starts services.
+    // The new start must reuse the in-process instance
+    // instead of burning the 10x1s lock retries and
+    // failing the services stage.
+    let dir = temp_dir("cache-reuse");
+    let cache_path = dir.join("cache.db");
+    let config = format!(
+        r#"{{
+          "log": {{"disabled": true}},
+          "dns": {{"servers": [{{"type": "local", "tag": "local"}}], "final": "local"}},
+          "outbounds": [
+            {{"type": "direct", "tag": "direct"}},
+            {{"type": "block", "tag": "block"}},
+            {{"type": "selector", "tag": "sel", "outbounds": ["direct", "block"]}}
+          ],
+          "route": {{"final": "sel"}},
+          "experimental": {{
+            "cache_file": {{"enabled": true, "path": "{}", "cache_id": "test"}}
+          }}
+        }}"#,
+        cache_path.display()
+    );
+    let first = Engine::new(option::parse(&config).unwrap());
+    first.start_services().await.unwrap();
+    first.select("sel", "block").unwrap();
+    // first stays alive (holds the flock) while second starts.
+    let second = Engine::new(option::parse(&config).unwrap());
+    let started = std::time::Instant::now();
+    second.start_services().await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "second start waited on the cache lock: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        second.selections().get("sel").map(String::as_str),
+        Some("block")
+    );
 }

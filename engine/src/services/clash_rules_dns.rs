@@ -55,12 +55,19 @@ impl Engine {
     pub(crate) fn rule_providers_json(&self) -> Value {
         let mut providers = Map::new();
         for set in &self.options.route.rule_sets {
-            let (vehicle, behavior, format) = match &set.kind {
+            // reF1nd clashapi/ruleprovider.go ruleSetInfo:
+            // vehicleType = ToUpper(ruleSet.Type()),
+            // behavior = ToUpper(ruleSet.Format()); no
+            // format field. SRS sets report BINARY, not the
+            // mihomo "classical" behavior.
+            let (vehicle, behavior) = match &set.kind {
                 option::RuleSetKind::Remote { format, .. } => {
-                    ("HTTP", "classical", format.as_str())
+                    ("REMOTE".to_string(), format.to_uppercase())
                 }
-                option::RuleSetKind::Local { format, .. } => ("File", "classical", format.as_str()),
-                option::RuleSetKind::Inline { .. } => ("Compatible", "classical", "source"),
+                option::RuleSetKind::Local { format, .. } => {
+                    ("LOCAL".to_string(), format.to_uppercase())
+                }
+                option::RuleSetKind::Inline { .. } => ("INLINE".to_string(), "SOURCE".to_string()),
             };
             for tag in &set.tags {
                 let updated = self
@@ -75,7 +82,6 @@ impl Engine {
                         "type": "Rule",
                         "vehicleType": vehicle,
                         "behavior": behavior,
-                        "format": format,
                         "ruleCount": self.rule_set_rule_count(tag),
                         "updatedAt": jiff::Timestamp::from_second(updated)
                             .map(|t| t.to_string())

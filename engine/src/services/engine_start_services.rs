@@ -242,21 +242,44 @@ impl Engine {
         } else {
             Duration::ZERO
         };
-        let cache = Arc::new(CacheFile::open(
-            path,
-            options.cache_id.clone().unwrap_or_default(),
-            options.store_fakeip,
-            options.store_dns,
-            options.store_rdrc,
-            rdrc_timeout,
-            options.buffer_size.unwrap_or(0),
-            options
-                .flush_interval
-                .as_deref()
-                .and_then(option::parse_duration)
-                .unwrap_or(Duration::ZERO),
-            self.logger.clone(),
-        )?);
+        let registry_key = cache_registry_key(&path);
+        let existing = cache_registry()
+            .lock()
+            .unwrap()
+            .get(&registry_key)
+            .and_then(|weak| weak.upgrade());
+        let (cache, fresh_cache) = match existing {
+            Some(cache) => {
+                self.log_tagged(
+                    LogLevel::Info,
+                    "cache-file",
+                    "reusing in-process cache_file instance (previous engine still holds the file lock)",
+                );
+                (cache, false)
+            }
+            None => {
+                let cache = Arc::new(CacheFile::open(
+                    path,
+                    options.cache_id.clone().unwrap_or_default(),
+                    options.store_fakeip,
+                    options.store_dns,
+                    options.store_rdrc,
+                    rdrc_timeout,
+                    options.buffer_size.unwrap_or(0),
+                    options
+                        .flush_interval
+                        .as_deref()
+                        .and_then(option::parse_duration)
+                        .unwrap_or(Duration::ZERO),
+                    self.logger.clone(),
+                )?);
+                cache_registry()
+                    .lock()
+                    .unwrap()
+                    .insert(registry_key, Arc::downgrade(&cache));
+                (cache, true)
+            }
+        };
         cache.set_fakeip_ranges(fakeip_range4, fakeip_range6);
         cache.stamp_migrated_fakeip();
         // clashmode Manager.Start: restore mode if still
@@ -339,8 +362,10 @@ impl Engine {
                 );
             }
         }
-        cache.spawn_flush_loop();
-        cache.start_cache_cleanup();
+        if fresh_cache {
+            cache.spawn_flush_loop();
+            cache.start_cache_cleanup();
+        }
         *self.cache_file.lock().unwrap() = Some(cache);
         Ok(())
     }

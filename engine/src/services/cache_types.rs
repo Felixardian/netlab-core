@@ -6,6 +6,35 @@ use super::*;
 
 pub(crate) type DnsCacheKey3 = (String, String, u16);
 
+/// In-process cache_file registry by absolute path. A
+/// restart/reload in the same process (libbox
+/// StartOrReloadService) can race the previous engine's
+/// detached tasks still holding the CacheFile Arc — and
+/// with it the lifetime flock — so the new open burned
+/// the official 10x1s lock retries and failed startup
+/// (services stage timeout) even though the holder was
+/// this same process. Reusing the live instance is a
+/// stated deviation from upstream (a second box in one
+/// process shares the cache instead of failing); a lock
+/// held by another process still fails after the retries.
+pub(crate) fn cache_registry() -> &'static Mutex<HashMap<String, std::sync::Weak<CacheFile>>> {
+    static REGISTRY: std::sync::OnceLock<Mutex<HashMap<String, std::sync::Weak<CacheFile>>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn cache_registry_key(path: &str) -> String {
+    let path = std::path::Path::new(path);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(path)
+    };
+    absolute.to_string_lossy().into_owned()
+}
+
 #[derive(Default)]
 pub(crate) struct PendingWrites {
     pub(crate) dns_cache: HashMap<DnsCacheKey3, Vec<u8>>,
