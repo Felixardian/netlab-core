@@ -3149,9 +3149,41 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
             } else {
                 None
             };
-            let transport = match get("net").as_str() {
-                "" | "tcp" => None,
-                "ws" => Some(Transport::WebSocket {
+            // net/type/host/path mapping mirrors ui_nodes
+            // vmess_json + link_transport (SBR ui_nodes_scheme.go
+            // / ui_nodes_link.go); the provider path previously
+            // accepted ws only (external corner X11).
+            let net = get("net").to_lowercase();
+            let host_list = |h: &str| -> Vec<String> {
+                h.split(',')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            };
+            let http_transport = |method: &str| {
+                Some(Transport::Http {
+                    host: host_list(&get("host")),
+                    path: get("path")
+                        .split(',')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                    method: method.to_string(),
+                    headers: Vec::new(),
+                    idle_timeout: String::new(),
+                    ping_timeout: String::new(),
+                })
+            };
+            let transport = match net.as_str() {
+                "" | "tcp" | "raw" => {
+                    if get("type").eq_ignore_ascii_case("http") {
+                        http_transport("GET")
+                    } else {
+                        None
+                    }
+                }
+                "ws" | "websocket" => Some(Transport::WebSocket {
                     path: Some(get("path")).filter(|s| !s.is_empty()),
                     headers: Some(get("host"))
                         .filter(|s| !s.is_empty())
@@ -3160,9 +3192,41 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     max_early_data: 0,
                     early_data_header_name: String::new(),
                 }),
+                "grpc" => Some(Transport::Grpc {
+                    // vmess_json: path carries the service name.
+                    service_name: get("path"),
+                    idle_timeout: String::new(),
+                    ping_timeout: String::new(),
+                    permit_without_stream: false,
+                }),
+                "h2" => http_transport("GET"),
+                "http" => http_transport(""),
+                "httpupgrade" => Some(Transport::HttpUpgrade {
+                    host: get("host"),
+                    path: get("path"),
+                    headers: Vec::new(),
+                }),
+                "quic" => {
+                    // vmess_json: host=quicSecurity, type=headerType;
+                    // the quic transport takes neither (ui_nodes).
+                    for v in [get("host"), get("type")] {
+                        if !v.is_empty() && !v.eq_ignore_ascii_case("none") {
+                            return Err(invalid(
+                                "vmess link quic transport with security/header unimplemented",
+                            ));
+                        }
+                    }
+                    Some(Transport::Quic)
+                }
+                "xhttp" | "splithttp" => Some(Transport::XHttp(Box::new(XHttpOptions {
+                    host: host_list(&get("host")),
+                    path: get("path"),
+                    mode: get("mode"),
+                    ..Default::default()
+                }))),
                 other => {
                     return Err(invalid(format!(
-                        "vmess link transport {other} unimplemented (only ws)"
+                        "vmess link transport {other} unimplemented"
                     )))
                 }
             };
@@ -3481,6 +3545,66 @@ mod link_tests {
             }
             other => panic!("unexpected kind: {other:?}"),
         }
+    }
+
+    #[test]
+    fn vmess_link_transports() {
+        // X11: provider vmess links map net like ui_nodes
+        // vmess_json (grpc service name in path, h2/http,
+        // quic, xhttp, tcp+http header); kcp stays explicit.
+        use crate::Transport;
+        fn link(json: &str) -> String {
+            // base64 without padding dependency: reuse alphabet
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let b = json.as_bytes();
+            let mut out = String::from("vmess://");
+            for c in b.chunks(3) {
+                let n = ((c[0] as u32) << 16)
+                    | ((*c.get(1).unwrap_or(&0) as u32) << 8)
+                    | (*c.get(2).unwrap_or(&0) as u32);
+                out.push(T[(n >> 18) as usize & 63] as char);
+                out.push(T[(n >> 12) as usize & 63] as char);
+                if c.len() > 1 {
+                    out.push(T[(n >> 6) as usize & 63] as char);
+                }
+                if c.len() > 2 {
+                    out.push(T[n as usize & 63] as char);
+                }
+            }
+            out
+        }
+        let base = |net: &str, extra: &str| {
+            link(&format!(
+                r#"{{"ps":"n","add":"example.com","port":"443","id":"00000000-0000-0000-0000-000000000001","aid":"0","scy":"auto","net":"{net}",{extra}"tls":"tls"}}"#
+            ))
+        };
+        let t = |l: String| match parse_link(&l).unwrap().kind {
+            OutboundKind::Vmess { transport, .. } => transport,
+            other => panic!("unexpected kind: {other:?}"),
+        };
+        assert!(matches!(
+            t(base("grpc", r#""type":"gun","path":"svc","#)),
+            Some(Transport::Grpc { service_name, .. }) if service_name == "svc"
+        ));
+        assert!(matches!(
+            t(base("h2", r#""host":"a.example.com,b.example.com","path":"/h2","#)),
+            Some(Transport::Http { host, path, .. }) if host.len() == 2 && path == "/h2"
+        ));
+        assert!(matches!(
+            t(base("quic", r#""type":"none","#)),
+            Some(Transport::Quic)
+        ));
+        assert!(parse_link(&base("quic", r#""host":"aes-128-gcm","#)).is_err());
+        assert!(matches!(
+            t(base("xhttp", r#""host":"cdn.example.com","path":"/x","mode":"stream-up","#)),
+            Some(Transport::XHttp(o)) if o.mode == "stream-up" && o.path == "/x"
+        ));
+        assert!(matches!(
+            t(base("tcp", r#""type":"http","host":"a.example.com","path":"/one,/two","#)),
+            Some(Transport::Http { path, .. }) if path == "/one"
+        ));
+        assert!(t(base("tcp", r#""type":"none","#)).is_none());
+        assert!(parse_link(&base("kcp", "")).is_err());
     }
 
     #[test]

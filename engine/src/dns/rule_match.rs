@@ -151,8 +151,19 @@ pub(crate) fn record_duplicate(expected: &Record, record: &Record) -> bool {
 /// `example.com. 300 IN A 1.2.3.4` or
 /// `example.com. 300 IN CNAME target.example.`
 /// (option/dns_record.go DNSRecordOptions string form;
-/// subset: A/AAAA/CNAME/NS/PTR/MX/TXT).
+/// subset: A/AAAA/CNAME/NS/PTR/MX/TXT/SRV/SOA/CAA/HTTPS/SVCB
+/// plus the base64 wire form miekg/dns accepts there).
+/// HTTPS/SVCB SvcParams beyond alpn/port/ipv4hint/ipv6hint/
+/// ech/mandatory/no-default-alpn error explicitly.
 pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record, CoreError> {
+    // Base64 wire form (dns_record.go: a string that is not a
+    // zone-file line is tried as base64 of one wire RR).
+    let trimmed = line.trim();
+    if !trimmed.contains(char::is_whitespace) {
+        if let Some(rr) = parse_wire_record(trimmed) {
+            return Ok(rr);
+        }
+    }
     let parts: Vec<&str> = line.split_whitespace().collect();
     let mut ttl = 600u32;
     let mut nums = Vec::new();
@@ -160,7 +171,17 @@ pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record
         let upper = part.to_ascii_uppercase();
         if matches!(
             upper.as_str(),
-            "A" | "AAAA" | "CNAME" | "NS" | "PTR" | "MX" | "TXT"
+            "A" | "AAAA"
+                | "CNAME"
+                | "NS"
+                | "PTR"
+                | "MX"
+                | "TXT"
+                | "SRV"
+                | "SOA"
+                | "CAA"
+                | "HTTPS"
+                | "SVCB"
         ) {
             let name = if i > 0
                 && parts[0].parse::<u32>().is_err()
@@ -215,6 +236,173 @@ pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record
                         rdata,
                     }
                 }
+                "SRV" => {
+                    // priority weight port target
+                    let num = |k: usize| -> Result<u16, CoreError> {
+                        parts
+                            .get(i + k)
+                            .and_then(|v| v.parse().ok())
+                            .ok_or_else(|| msg(format!("bad predefined record: {line}")))
+                    };
+                    let target = parts
+                        .get(i + 4)
+                        .ok_or_else(|| msg(format!("bad predefined record: {line}")))?;
+                    let mut rdata = Vec::new();
+                    for n in [num(1)?, num(2)?, num(3)?] {
+                        rdata.extend_from_slice(&n.to_be_bytes());
+                    }
+                    encode_name(&mut rdata, target);
+                    Record {
+                        name,
+                        rtype: 33,
+                        class: 1,
+                        ttl,
+                        rdata,
+                    }
+                }
+                "SOA" => {
+                    // mname rname serial refresh retry expire minimum
+                    // (parenthesised zone form: parens are skipped)
+                    let fields: Vec<&str> = parts[i + 1..]
+                        .iter()
+                        .filter(|v| **v != "(" && **v != ")")
+                        .copied()
+                        .collect();
+                    if fields.len() < 7 {
+                        return Err(msg(format!("bad predefined record: {line}")));
+                    }
+                    let mut rdata = Vec::new();
+                    encode_name(&mut rdata, fields[0]);
+                    encode_name(&mut rdata, fields[1]);
+                    for v in &fields[2..7] {
+                        let n: u32 = v
+                            .parse()
+                            .map_err(|_| msg(format!("bad predefined record: {line}")))?;
+                        rdata.extend_from_slice(&n.to_be_bytes());
+                    }
+                    Record {
+                        name,
+                        rtype: 6,
+                        class: 1,
+                        ttl,
+                        rdata,
+                    }
+                }
+                "CAA" => {
+                    // flags tag value (value may be quoted)
+                    let flags: u8 = value
+                        .parse()
+                        .map_err(|_| msg(format!("bad predefined record: {line}")))?;
+                    let tag = parts
+                        .get(i + 2)
+                        .ok_or_else(|| msg(format!("bad predefined record: {line}")))?;
+                    let val = parts[i + 3..].join(" ");
+                    let val = val.trim().trim_matches('"');
+                    if val.is_empty() {
+                        return Err(msg(format!("bad predefined record: {line}")));
+                    }
+                    let mut rdata = vec![flags, tag.len() as u8];
+                    rdata.extend_from_slice(tag.as_bytes());
+                    rdata.extend_from_slice(val.as_bytes());
+                    Record {
+                        name,
+                        rtype: 257,
+                        class: 1,
+                        ttl,
+                        rdata,
+                    }
+                }
+                "HTTPS" | "SVCB" => {
+                    // priority target [key=value ...] (RFC 9460
+                    // presentation subset; unknown keys explicit)
+                    let priority: u16 = value
+                        .parse()
+                        .map_err(|_| msg(format!("bad predefined record: {line}")))?;
+                    let target = parts
+                        .get(i + 2)
+                        .ok_or_else(|| msg(format!("bad predefined record: {line}")))?;
+                    let mut rdata = priority.to_be_bytes().to_vec();
+                    encode_name(&mut rdata, target);
+                    let mut params: Vec<(u16, Vec<u8>)> = Vec::new();
+                    for kv in &parts[i + 3..] {
+                        let (key, val) = match kv.split_once('=') {
+                            Some((k, v)) => (k, v.trim_matches('"')),
+                            None => (*kv, ""),
+                        };
+                        let (code, data): (u16, Vec<u8>) = match key {
+                            "mandatory" => (
+                                0,
+                                val.split(',')
+                                    .filter(|x| !x.is_empty())
+                                    .map(svc_param_key)
+                                    .collect::<Result<Vec<_>, _>>()?
+                                    .iter()
+                                    .flat_map(|c| c.to_be_bytes())
+                                    .collect(),
+                            ),
+                            "alpn" => {
+                                let mut d = Vec::new();
+                                for a in val.split(',').filter(|x| !x.is_empty()) {
+                                    d.push(a.len() as u8);
+                                    d.extend_from_slice(a.as_bytes());
+                                }
+                                (1, d)
+                            }
+                            "no-default-alpn" => (2, Vec::new()),
+                            "port" => (
+                                3,
+                                val.parse::<u16>()
+                                    .map_err(|_| msg(format!("bad predefined record: {line}")))?
+                                    .to_be_bytes()
+                                    .to_vec(),
+                            ),
+                            "ipv4hint" => {
+                                let mut d = Vec::new();
+                                for a in val.split(',').filter(|x| !x.is_empty()) {
+                                    let ip: std::net::Ipv4Addr = a.parse().map_err(|_| {
+                                        msg(format!("bad predefined record: {line}"))
+                                    })?;
+                                    d.extend_from_slice(&ip.octets());
+                                }
+                                (4, d)
+                            }
+                            "ech" => (
+                                5,
+                                base64_decode(val)
+                                    .ok_or_else(|| msg(format!("bad predefined record: {line}")))?,
+                            ),
+                            "ipv6hint" => {
+                                let mut d = Vec::new();
+                                for a in val.split(',').filter(|x| !x.is_empty()) {
+                                    let ip: std::net::Ipv6Addr = a.parse().map_err(|_| {
+                                        msg(format!("bad predefined record: {line}"))
+                                    })?;
+                                    d.extend_from_slice(&ip.octets());
+                                }
+                                (6, d)
+                            }
+                            other => {
+                                return Err(msg(format!(
+                                    "unimplemented predefined SvcParam {other}: {line}"
+                                )))
+                            }
+                        };
+                        params.push((code, data));
+                    }
+                    params.sort_by_key(|(c, _)| *c);
+                    for (code, data) in params {
+                        rdata.extend_from_slice(&code.to_be_bytes());
+                        rdata.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                        rdata.extend_from_slice(&data);
+                    }
+                    Record {
+                        name,
+                        rtype: if upper == "HTTPS" { 65 } else { 64 },
+                        class: 1,
+                        ttl,
+                        rdata,
+                    }
+                }
                 _ => {
                     // TXT: one or more quoted/plain strings,
                     // each length-prefixed.
@@ -239,8 +427,76 @@ pub(crate) fn parse_record_line(line: &str, default_name: &str) -> Result<Record
         }
     }
     Err(msg(format!(
-        "unimplemented predefined record (only A/AAAA/CNAME/NS/PTR/MX/TXT): {line}"
+        "unimplemented predefined record (only A/AAAA/CNAME/NS/PTR/MX/TXT/SRV/SOA/CAA/HTTPS/SVCB or base64 wire): {line}"
     )))
+}
+
+fn svc_param_key(key: &str) -> Result<u16, CoreError> {
+    Ok(match key {
+        "mandatory" => 0,
+        "alpn" => 1,
+        "no-default-alpn" => 2,
+        "port" => 3,
+        "ipv4hint" => 4,
+        "ech" => 5,
+        "ipv6hint" => 6,
+        other => return Err(msg(format!("unimplemented predefined SvcParam {other}"))),
+    })
+}
+
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::new();
+    for c in text.bytes() {
+        vals.push(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        });
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let n = chunk.iter().fold(0u32, |a, v| (a << 6) | *v as u32) << (6 * (4 - chunk.len()));
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+/// One wire-format RR from base64 (name type class ttl rdlen
+/// rdata), exact length required.
+fn parse_wire_record(text: &str) -> Option<Record> {
+    let buf = base64_decode(text)?;
+    let (name, mut pos) = decode_name(&buf, 0).ok()?;
+    if pos + 10 > buf.len() {
+        return None;
+    }
+    let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+    let class = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]);
+    let ttl = u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+    let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+    pos += 10;
+    if pos + rdlen != buf.len() {
+        return None;
+    }
+    Some(Record {
+        name,
+        rtype,
+        class,
+        ttl,
+        rdata: buf[pos..].to_vec(),
+    })
 }
 
 pub(crate) fn base64url(data: &[u8]) -> String {

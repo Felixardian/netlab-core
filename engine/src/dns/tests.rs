@@ -161,6 +161,43 @@ fn predefined_record_parse() {
     let rr = parse_record_line("example.com. 300 IN A 1.2.3.4", "x.test").unwrap();
     assert_eq!(rr.ttl, 300);
     assert_eq!(rr.ip(), Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))));
+    // X12: SRV/SOA/CAA/HTTPS + base64 wire form.
+    let srv = parse_record_line(
+        "_sip._tcp.example.com. 300 IN SRV 10 60 5060 sip.example.com.",
+        "x.test",
+    )
+    .unwrap();
+    assert_eq!(srv.rtype, 33);
+    assert_eq!(&srv.rdata[..6], &[0, 10, 0, 60, 0x13, 0xc4]);
+    let soa = parse_record_line("example.com. 3600 IN SOA ns1.example.com. hostmaster.example.com. 2026010101 7200 3600 1209600 3600", "x.test").unwrap();
+    assert_eq!(soa.rtype, 6);
+    assert_eq!(soa.rdata.len(), 17 + 24 + 20);
+    let caa = parse_record_line(
+        r#"example.com. 300 IN CAA 0 issue "letsencrypt.org""#,
+        "x.test",
+    )
+    .unwrap();
+    assert_eq!(caa.rtype, 257);
+    assert_eq!(&caa.rdata[..2], &[0, 5]);
+    let https = parse_record_line(
+        "example.com. 300 IN HTTPS 1 . alpn=h2,h3 port=8443 ipv4hint=192.0.2.1",
+        "x.test",
+    )
+    .unwrap();
+    assert_eq!(https.rtype, 65);
+    // params sorted by key code: alpn(1) port(3) ipv4hint(4)
+    let params = &https.rdata[3..];
+    assert_eq!(&params[..2], &[0, 1]);
+    assert!(parse_record_line(
+        "example.com. 300 IN HTTPS 1 . dohpath=/dns-query{?dns}",
+        "x.test"
+    )
+    .is_err());
+    // base64 wire: example.com. 300 IN A 1.2.3.4
+    let wire = parse_record_line("B2V4YW1wbGUDY29tAAABAAEAAAEsAAQBAgME", "x.test").unwrap();
+    assert_eq!(wire.name, "example.com");
+    assert_eq!(wire.ttl, 300);
+    assert_eq!(wire.ip(), Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))));
 }
 #[test]
 fn dhcp_discovery_and_offer_parse() {

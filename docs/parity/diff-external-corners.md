@@ -242,3 +242,35 @@ sc_stream_up_server_secs, server_max_header_bytes) and the
 on-demand endpoint controller (`endpoint/src/on_demand.rs`,
 no reference manager yet — keep-idle stays true unless a
 caller drives it) came with the same line.
+
+### Stage-6 close-out status table (2026-12-21, main)
+
+Per-item state re-verified against the tree (grep of the
+explicit-error sites + the fixes below). "Explicit error"
+means the surface fails loudly listing the problem — a
+stated deviation, never a silent drop.
+
+| Item | Status | Note |
+|---|---|---|
+| X1 QPACK dynamic | closed | dynamic-table codec + h3 wiring (s5-misc) |
+| X2 REALITY HRR | explicit error | `reality: HelloRetryRequest unsupported`; plain TLS 1.3 HRR works |
+| X3 ShadowTLS v3 TLS 1.2 fallback | explicit error | v3 requires TLS 1.3 camouflage; v1 forcing aligned |
+| X4 TLS 1.0/1.1 | explicit error | rustls minimum 1.2; parse accepts the enum |
+| X5 curve_preferences | partial, no silent narrowing | P521/MLKEM explicit error client+server (mixed lists too) |
+| X6 disable_sni | partial | rustls/boring/ShadowTLS aligned; QUIC without insecure explicit error |
+| X7 SSH host_key_algorithms | aligned | error timing/text only |
+| X8 vless decryption (server) | explicit error | SBR extension; outbound encryption exists |
+| X9 v2ray-plugin mode=quic | explicit error | websocket mode aligned |
+| X10 script gRPC streaming | moot | scripts removed from this kernel |
+| X11 vmess link transports (provider) | **closed 2026-12-21** | provider vmess now maps net like ui_nodes vmess_json: grpc (service name in path), h2/http, httpupgrade, quic (security/header explicit error), xhttp/splithttp, tcp+http header; kcp etc. stay explicit. Test `vmess_link_transports` |
+| X12 predefined record types | **mostly closed 2026-12-21** | SRV/SOA/CAA/HTTPS/SVCB (SvcParams mandatory/alpn/no-default-alpn/port/ipv4hint/ech/ipv6hint; unknown keys explicit, e.g. dohpath) + base64 wire form added to A/AAAA/CNAME/NS/PTR/MX/TXT. Residual: other RR types (DS/DNSKEY/…) and SvcParam presentation escapes still explicit error |
+| X13 fakeip +2 | aligned | no deviation |
+| X14 N4 NTP consumers | closed with stated deviation | process-global seam vs per-box TimeService |
+
+Remaining true gaps (X2/X3/X4/X8/X9) and partials
+(X5/X6, X12 residual) are deliberate explicit-error
+deviations, not silent acceptance. Closing any of them
+needs the named implementation work (uTLS-fork HRR
+semantics, TLS 1.2 ShadowTLS path, pre-1.2 TLS stack,
+mlkem768x25519plus server, v2ray QUIC transport, QUIC
+SNI-less verification) — none is a doc-only fix.

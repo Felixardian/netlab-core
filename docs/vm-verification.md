@@ -36,7 +36,9 @@ this kernel); inert remnants load.
 
 ## Stage-4 tail: pending user VM verification (not yet run)
 
-Status as of 2026-12-20 (branch `s4-tail`): the sandbox cannot
+Status as of 2026-12-21 (stage-4/5/6 close-out pass,
+re-checked against main): still not run in the VM. The
+sandbox cannot
 reach the user's Parallels VM, so none of the checks below have
 been run there. CI netns matrix + sandbox bench are not a
 substitute. Run these in the VM and report pass/fail per item.
@@ -132,3 +134,66 @@ ip rule show; ip route show table 2022; ip addr show sbtun0
 Report back: per-item pass/fail, the debug log, and
 `./sing-box version`. Real subscription configs stay local;
 the synthetic config above is enough for this matrix.
+
+## Stage-4 close-out additions (2026-12-21)
+
+### 7. No-TUN smoke first (no root, isolates TUN failures)
+
+If section 1 fails, run this before debugging TUN — it
+separates "kernel/proxy broken" from "TUN routing broken":
+
+```sh
+cat > /tmp/mixed-vm.json <<'JSON'
+{
+  "log": {"level": "debug"},
+  "dns": {
+    "servers": [{"type": "udp", "tag": "dns", "server": "223.5.5.5"}],
+    "final": "dns"
+  },
+  "inbounds": [{
+    "type": "mixed", "tag": "mixed-in",
+    "listen": "127.0.0.1", "listen_port": 2080
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {"final": "direct"}
+}
+JSON
+./sing-box check -c /tmp/mixed-vm.json
+./sing-box run -c /tmp/mixed-vm.json &
+curl -x socks5h://127.0.0.1:2080 -I --max-time 10 https://www.baidu.com
+curl -x http://127.0.0.1:2080 -I --max-time 10 https://www.baidu.com
+kill %1
+```
+
+Pass: both return an HTTP status line. Then section 0-6
+(TUN) is the only remaining variable.
+
+### 8. Performance baseline re-run (VM, release)
+
+Sandbox numbers are in `docs/performance-baseline.md`
+(labelled sandbox, not device throughput). In the VM:
+
+```sh
+cargo run --release -p sing-box-box --example tun_bench \
+  -- --flows 4 --seconds 2 --rtt-rounds 200
+cargo run --release -p sing-box-box --example tun_bench \
+  -- --flows 16 --seconds 3 --rtt-rounds 200
+```
+
+Report both lines verbatim (throughput/fairness/RTT/RSS)
+plus `uname -a` and whether the VM was otherwise idle.
+The 16-flow fairness finding (0.000 in sandbox) is the
+item to watch; VM numbers still are not device numbers.
+
+### Notes re-checked 2026-12-21
+
+- `stack` values `system`/`mixed`/`gvisor` are deprecated
+  upstream (official 1.15 default is the Go stack) but
+  still parsed here with semantic alignment; section 4
+  tests them as compatibility surface, not as the
+  recommended setting.
+- Profiles enabling MitM/modules/scripts/http_rewrite or
+  an ebpf inbound fail parse explicitly (removed);
+  inert remnants load. Do not debug those as VM failures.
+- Android device steps moved to `docs/device-matrix.md`
+  (stage 6) with per-item pass criteria and release gates.
