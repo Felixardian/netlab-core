@@ -1,0 +1,581 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl Engine {
+    /// Exchange a raw DNS message through the rule pipeline
+    /// (`dns/router.go` Exchange).
+    pub async fn dns_exchange(
+        self: &Arc<Self>,
+        query: &Message,
+        inbound: &str,
+    ) -> Result<Message, CoreError> {
+        self.dns_exchange_ctx(query, &QueryCtx::basic(inbound))
+            .await
+    }
+
+    pub async fn dns_exchange_ctx(
+        self: &Arc<Self>,
+        query: &Message,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<Message, CoreError> {
+        Box::pin(self.dns_exchange_ctx_inner(query, ctx, Vec::new(), None)).await
+    }
+
+    pub(crate) async fn dns_exchange_ctx_inner(
+        self: &Arc<Self>,
+        query: &Message,
+        ctx: &QueryCtx<'_>,
+        alias_chain: Vec<String>,
+        // Lookup strategy (domain_resolver / resolve action):
+        // wins over the global dns.strategy for the raw
+        // exchange, below any rule-action strategy.
+        strategy_override: Option<String>,
+    ) -> Result<Message, CoreError> {
+        let question = query
+            .questions
+            .first()
+            .ok_or_else(|| msg("dns: no question"))?;
+        // SBR dns/router.go: resolver discovery (_dns. SVCB)
+        // rejected with empty success unless allowed.
+        if !self.options.dns.allow_resolver_discovery
+            && question.qtype == 64
+            && question.name.len() > 5
+            && question.name[..5].eq_ignore_ascii_case("_dns.")
+        {
+            return Ok(query.response_to(0));
+        }
+        if let Some(tag) = ctx.server {
+            // Forced transport (domain_resolver / route
+            // resolve): the global strategy still applies to
+            // the raw exchange (finalizeExchangeOptions).
+            let mut owned = OwnedQueryCtx::from_ctx(ctx);
+            owned.strategy = strategy_override;
+            return self
+                .launch_exchange(query, Some(tag.to_string()), owned)
+                .await;
+        }
+        // dns/router.go walkDNSRules: evaluate launches
+        // concurrently and scanning continues; rules binding
+        // an evaluated response (match_response) wait for it,
+        // race rules arm and commit as soon as their bound
+        // response arrives and matches, a matched terminal
+        // rule drains pending race rules first (speculative
+        // route/evaluate launches ahead of that drain), and
+        // route-options accumulates query options.
+        let mut state = DnsWalkState::default();
+        let mut pending = OwnedQueryCtx::from_ctx(ctx);
+        pending.strategy = strategy_override;
+        let rules = &self.options.dns.rules;
+        let mut idx = 0;
+        loop {
+            if idx >= rules.len() {
+                if !state.armed.is_empty() {
+                    if let Some(result) = self.drain_armed(query, &mut state, &alias_chain).await {
+                        return result;
+                    }
+                    continue;
+                }
+                let tag = self.default_dns_server(ctx.skip_fakeip);
+                return self.launch_exchange(query, tag, pending).await;
+            }
+            if self.dns_rule_disabled(idx) {
+                idx += 1;
+                continue;
+            }
+            let rule = &rules[idx];
+            if rule.has_response_bindings() {
+                poll_exchanges_once(state.entries.iter_mut().map(|entry| &mut entry.exchange))
+                    .await;
+                if rule.race() {
+                    let binding_ids = state.binding_ids(rule);
+                    let all_ready = binding_ids
+                        .iter()
+                        .all(|id| state.entries[*id].exchange.is_ready());
+                    state.armed.push(ArmedDnsRule {
+                        index: idx,
+                        options: pending.clone(),
+                        anon_id: state.anon_id,
+                        binding_ids,
+                    });
+                    idx += 1;
+                    if all_ready {
+                        if let Some(result) =
+                            self.sweep_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                    }
+                    continue;
+                }
+                let binding_ids = state.binding_ids(rule);
+                if let Some(result) = self
+                    .await_bindings_or_race(query, &mut state, &binding_ids, &alias_chain)
+                    .await
+                {
+                    return result;
+                }
+            } else if rule_needs_anonymous_wait(rule) {
+                // respond without a tag binding, and legacy
+                // address-filter rules (ip_cidr / ip_is_private
+                // / rule_set without match_response), read the
+                // anonymous evaluated response.
+                if let Some(anon_id) = state.anon_id {
+                    if let Some(result) = self
+                        .await_bindings_or_race(query, &mut state, &[anon_id], &alias_chain)
+                        .await
+                    {
+                        return result;
+                    }
+                }
+            }
+            if !self.dns_rule_matches(rule, question, ctx.inbound, &state, None) {
+                idx += 1;
+                continue;
+            }
+            match rule.action() {
+                DnsAction::RouteOptions { options } => {
+                    pending = pending.with_options(options);
+                    idx += 1;
+                }
+                DnsAction::Evaluate {
+                    server,
+                    tag,
+                    speculative,
+                    options,
+                } => {
+                    if !state.armed.is_empty() && !speculative {
+                        if let Some(result) =
+                            self.drain_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                        continue;
+                    }
+                    let sub = pending.with_options(options);
+                    let server_tag = server
+                        .clone()
+                        .or_else(|| self.default_dns_server(ctx.skip_fakeip));
+                    let exchange = match &server_tag {
+                        Some(tag) if self.is_fakeip_server(tag) => {
+                            PendingExchange::failed(format!(
+                                "dns rule[{idx}]: evaluate action cannot use fakeip server: {tag}"
+                            ))
+                        }
+                        _ => {
+                            PendingExchange::launched(self.launch_exchange(query, server_tag, sub))
+                        }
+                    };
+                    let id = state.entries.len();
+                    state.entries.push(EvalEntry {
+                        tag: tag.clone(),
+                        exchange,
+                        error_logged: false,
+                    });
+                    match tag {
+                        Some(tag) => {
+                            state.named_ids.insert(tag.clone(), id);
+                        }
+                        None => state.anon_id = Some(id),
+                    }
+                    // Settle synchronous completions (cache
+                    // hits) before scanning the next rule, and
+                    // let earlier evaluates progress.
+                    poll_exchanges_once(state.entries.iter_mut().map(|entry| &mut entry.exchange))
+                        .await;
+                    idx += 1;
+                }
+                DnsAction::Respond => {
+                    if !state.armed.is_empty() {
+                        if let Some(result) =
+                            self.drain_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                        continue;
+                    }
+                    return respond_response(&state, rule, None);
+                }
+                DnsAction::Route {
+                    server,
+                    speculative,
+                    options,
+                } => {
+                    if let Some(tag) = server {
+                        if !self.dns_server_exists(tag) {
+                            self.log_tagged(
+                                common::LogLevel::Error,
+                                "dns",
+                                format!("transport not found: {tag}"),
+                            );
+                            idx += 1;
+                            continue;
+                        }
+                        if ctx.skip_fakeip && self.is_fakeip_server(tag) {
+                            // Lookup/follow path: fakeip routes
+                            // are skipped, scanning continues
+                            // (resolveDNSRoute dnsRouteStatusSkipped).
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                    if !state.armed.is_empty() {
+                        if *speculative && state.terminal.is_none() {
+                            let sub = pending.with_options(options);
+                            let server_tag = server
+                                .clone()
+                                .or_else(|| self.default_dns_server(ctx.skip_fakeip));
+                            let id = state.entries.len();
+                            state.entries.push(EvalEntry {
+                                tag: None,
+                                exchange: PendingExchange::launched(
+                                    self.launch_exchange(query, server_tag, sub),
+                                ),
+                                error_logged: false,
+                            });
+                            state.terminal = Some((idx, id));
+                            poll_exchanges_once(
+                                state.entries.iter_mut().map(|entry| &mut entry.exchange),
+                            )
+                            .await;
+                        }
+                        if let Some(result) =
+                            self.drain_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                        continue;
+                    }
+                    if let Some((terminal_idx, entry_id)) = state.terminal {
+                        if terminal_idx == idx {
+                            return await_entry(&mut state, entry_id).await;
+                        }
+                    }
+                    let sub = pending.with_options(options);
+                    let server_tag = server
+                        .clone()
+                        .or_else(|| self.default_dns_server(ctx.skip_fakeip));
+                    return self.launch_exchange(query, server_tag, sub).await;
+                }
+                DnsAction::Reject {
+                    method,
+                    no_drop,
+                    rcode,
+                } => {
+                    if !state.armed.is_empty() {
+                        if let Some(result) =
+                            self.drain_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                        continue;
+                    }
+                    return self.reject_response(query, idx, *method, *no_drop, *rcode);
+                }
+                DnsAction::Predefined {
+                    rcode,
+                    answer,
+                    ns,
+                    extra,
+                } => {
+                    if !state.armed.is_empty() {
+                        if let Some(result) =
+                            self.drain_armed(query, &mut state, &alias_chain).await
+                        {
+                            return result;
+                        }
+                        continue;
+                    }
+                    return self
+                        .predefined_response(
+                            query,
+                            *rcode,
+                            answer,
+                            ns,
+                            extra,
+                            &pending,
+                            &alias_chain,
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Launch one exchange as an owned future, applying the
+    /// effective strategy (rule action, else global
+    /// `dns.strategy`) to the raw query/response
+    /// (dns/client.go beginExchange + applyResponseOptions).
+    /// A `None` server is the no-servers local fallback.
+    pub(crate) fn launch_exchange(
+        self: &Arc<Self>,
+        query: &Message,
+        server: Option<String>,
+        owned: OwnedQueryCtx,
+    ) -> ExchangeFuture {
+        let engine = self.clone();
+        let query = query.clone();
+        let strategy = owned
+            .strategy
+            .clone()
+            .or_else(|| self.options.dns.strategy.clone());
+        if let Some(slot) = &owned.used_strategy {
+            *slot.lock().unwrap() = strategy.clone();
+        }
+        Box::pin(async move {
+            let qtype = query.questions.first().map_or(0, |question| question.qtype);
+            if strategy_rejects(strategy.as_deref(), qtype) {
+                return Ok(query.response_to(0));
+            }
+            let ctx = owned.query_ctx();
+            let mut response = match &server {
+                Some(tag) => engine.exchange_via(&query, tag, &ctx).await?,
+                None => {
+                    engine
+                        .exchange_local(&query, &[], None, false, &ctx)
+                        .await?
+                }
+            };
+            if qtype == TYPE_HTTPS {
+                strip_https_hints(&mut response, strategy.as_deref());
+            }
+            Ok(response)
+        })
+    }
+
+    /// Group member exchange without strategy re-application
+    /// (the group-level exchange already applied it). A
+    /// separate fn boundary also breaks the recursive
+    /// future Send inference through transport_exchange.
+    pub(crate) fn launch_member_exchange(
+        self: &Arc<Self>,
+        query: &Message,
+        tag: String,
+        owned: OwnedQueryCtx,
+    ) -> ExchangeFuture {
+        let engine = self.clone();
+        let query = query.clone();
+        Box::pin(async move {
+            let ctx = owned.query_ctx();
+            engine.exchange_via(&query, &tag, &ctx).await
+        })
+    }
+
+    pub(crate) fn dns_server_exists(&self, tag: &str) -> bool {
+        self.options
+            .dns
+            .servers
+            .iter()
+            .any(|server| server.tag == tag)
+    }
+
+    pub(crate) fn is_fakeip_server(&self, tag: &str) -> bool {
+        self.options
+            .dns
+            .servers
+            .iter()
+            .any(|server| server.tag == tag && matches!(server.kind, DnsServerKind::FakeIp { .. }))
+    }
+
+    /// Sweep armed race rules whose bound responses all
+    /// arrived, in arming order; a ready rule that matches
+    /// commits immediately even if an earlier armed rule is
+    /// still pending (dns/router.go sweepArmedDNSRules).
+    /// Returns the committed result, if any.
+    pub(crate) async fn sweep_armed(
+        self: &Arc<Self>,
+        query: &Message,
+        state: &mut DnsWalkState,
+        alias_chain: &[String],
+    ) -> Option<Result<Message, CoreError>> {
+        let question = &query.questions[0];
+        let mut index = 0;
+        while index < state.armed.len() {
+            let armed = &state.armed[index];
+            if !armed
+                .binding_ids
+                .iter()
+                .all(|id| state.entries[*id].exchange.is_ready())
+            {
+                index += 1;
+                continue;
+            }
+            let armed = state.armed.remove(index);
+            let rule = &self.options.dns.rules[armed.index];
+            if !self.dns_rule_matches(
+                rule,
+                question,
+                &armed.options.inbound,
+                state,
+                Some(armed.anon_id),
+            ) {
+                continue;
+            }
+            match rule.action() {
+                DnsAction::Respond => {
+                    return Some(respond_response(state, rule, Some(armed.anon_id)));
+                }
+                DnsAction::Route {
+                    server, options, ..
+                } => {
+                    if let Some(tag) = server {
+                        if !self.dns_server_exists(tag) {
+                            self.log_tagged(
+                                common::LogLevel::Error,
+                                "dns",
+                                format!("transport not found: {tag}"),
+                            );
+                            continue;
+                        }
+                        if armed.options.skip_fakeip && self.is_fakeip_server(tag) {
+                            continue;
+                        }
+                    }
+                    let sub = armed.options.with_options(options);
+                    let server_tag = server
+                        .clone()
+                        .or_else(|| self.default_dns_server(armed.options.skip_fakeip));
+                    return Some(self.launch_exchange(query, server_tag, sub).await);
+                }
+                DnsAction::Reject {
+                    method,
+                    no_drop,
+                    rcode,
+                } => {
+                    return Some(self.reject_response(
+                        query,
+                        armed.index,
+                        *method,
+                        *no_drop,
+                        *rcode,
+                    ));
+                }
+                DnsAction::Predefined {
+                    rcode,
+                    answer,
+                    ns,
+                    extra,
+                } => {
+                    return Some(
+                        self.predefined_response(
+                            query,
+                            *rcode,
+                            answer,
+                            ns,
+                            extra,
+                            &armed.options,
+                            alias_chain,
+                        )
+                        .await,
+                    );
+                }
+                // Race requires a final action (validated);
+                // anything else disarms without committing.
+                _ => continue,
+            }
+        }
+        None
+    }
+
+    /// dns/router.go settleDNSFutures: a failed evaluate is
+    /// logged, not propagated; bound rules simply do not
+    /// match its (missing) response.
+    pub(crate) fn log_failed_entries(&self, query: &Message, state: &mut DnsWalkState) {
+        for entry in &mut state.entries {
+            if entry.error_logged {
+                continue;
+            }
+            if let Some(Err(error)) = &entry.exchange.result {
+                entry.error_logged = true;
+                self.log_tagged(
+                    common::LogLevel::Error,
+                    "dns",
+                    format!("exchange failed for {}: {error}", query.questions[0].name),
+                );
+            }
+        }
+    }
+
+    /// Wait for armed race rules to resolve: sweep as bound
+    /// responses arrive, return a committed result, or
+    /// `None` once every armed rule missed.
+    pub(crate) async fn drain_armed(
+        self: &Arc<Self>,
+        query: &Message,
+        state: &mut DnsWalkState,
+        alias_chain: &[String],
+    ) -> Option<Result<Message, CoreError>> {
+        loop {
+            poll_exchanges_once(state.entries.iter_mut().map(|entry| &mut entry.exchange)).await;
+            self.log_failed_entries(query, state);
+            if let Some(result) = self.sweep_armed(query, state, alias_chain).await {
+                return Some(result);
+            }
+            if state.armed.is_empty() {
+                return None;
+            }
+            if state.entries.iter().all(|entry| entry.exchange.is_ready()) {
+                // Armed rules bound to missing evaluates sweep
+                // as ready above; never spin if state is
+                // inconsistent.
+                state.armed.clear();
+                return None;
+            }
+            wait_any_exchange(state.entries.iter_mut().map(|entry| &mut entry.exchange)).await;
+        }
+    }
+
+    /// Wait for the given bound entries, letting an armed
+    /// race rule commit in the meantime. `Some` is that
+    /// committed result; `None` means the bindings settled.
+    pub(crate) async fn await_bindings_or_race(
+        self: &Arc<Self>,
+        query: &Message,
+        state: &mut DnsWalkState,
+        binding_ids: &[usize],
+        alias_chain: &[String],
+    ) -> Option<Result<Message, CoreError>> {
+        loop {
+            poll_exchanges_once(state.entries.iter_mut().map(|entry| &mut entry.exchange)).await;
+            self.log_failed_entries(query, state);
+            if !state.armed.is_empty() {
+                if let Some(result) = self.sweep_armed(query, state, alias_chain).await {
+                    return Some(result);
+                }
+            }
+            if binding_ids
+                .iter()
+                .all(|id| state.entries[*id].exchange.is_ready())
+            {
+                return None;
+            }
+            wait_any_exchange(state.entries.iter_mut().map(|entry| &mut entry.exchange)).await;
+        }
+    }
+
+    pub(crate) fn reject_response(
+        &self,
+        query: &Message,
+        rule_index: usize,
+        method: option::RejectMethod,
+        no_drop: bool,
+        rcode: Option<u16>,
+    ) -> Result<Message, CoreError> {
+        let method = self.reject_effective_method("dns", rule_index, method, no_drop);
+        if method == option::RejectMethod::Drop {
+            return Err(msg("dns: query dropped by reject rule"));
+        }
+        // dns/router.go dnsRejectResponse: default reject
+        // replies REFUSED (or the configured rcode); without
+        // EDNS in the query an extended rcode (> 0xF)
+        // downgrades to REFUSED, with EDNS it rides the OPT
+        // extended-rcode byte (response_to).
+        let mut rcode = rcode.or(self.options.dns.default_reject_rcode).unwrap_or(5);
+        if query.edns.is_none() && rcode > 0x0f {
+            rcode = 5;
+        }
+        Ok(query.response_to(rcode))
+    }
+}

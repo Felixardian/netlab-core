@@ -1,0 +1,460 @@
+use super::*;
+
+fn test_key(transport: &str, name: &str) -> CacheKey {
+    CacheKey {
+        transport: transport.into(),
+        name: name.into(),
+        qtype: TYPE_A,
+        qclass: 1,
+        client_subnet: None,
+        environment: 0,
+    }
+}
+
+fn a_response(name: &str, ttl: u32, ips: &[(u8, u8, u8, u8)]) -> Message {
+    let mut resp = Message::query(1, name, TYPE_A).response_to(0);
+    for ip in ips {
+        resp.answers
+            .push(Record::a(name, ttl, Ipv4Addr::new(ip.0, ip.1, ip.2, ip.3)));
+    }
+    resp
+}
+
+#[test]
+fn cache_key_components_and_persistent_form() {
+    // Stage-1 D13/D14: transport tag, qclass, ECS and
+    // environment all split entries.
+    let base = test_key("a", "example.com");
+    let mut other = base.clone();
+    other.transport = "b".into();
+    assert_ne!(base, other);
+    let mut other = base.clone();
+    other.qclass = 3;
+    assert_ne!(base, other);
+    let mut other = base.clone();
+    other.client_subnet = Some("1.2.3.0/24".into());
+    assert_ne!(base, other);
+    let mut other = base.clone();
+    other.environment = 7;
+    assert_ne!(base, other);
+    // Persistent roundtrip (dns/client.go
+    // persistentName): subnet/environment survive, qclass
+    // is not persisted upstream and restores as IN.
+    let mut full = base.clone();
+    full.qclass = 3;
+    full.client_subnet = Some("2001:db8::/32".into());
+    full.environment = 42;
+    let restored = parse_persistent_cache_key(
+        &full.persistent_name(),
+        &full.persistent_qname(),
+        full.qtype,
+    )
+    .unwrap();
+    assert_eq!(restored.transport, full.transport);
+    assert_eq!(restored.name, full.name);
+    assert_eq!(restored.qtype, full.qtype);
+    assert_eq!(restored.qclass, 1);
+    assert_eq!(restored.client_subnet, full.client_subnet);
+    assert_eq!(restored.environment, full.environment);
+    // Plain bucket name restores with defaults; the
+    // empty-transport form drops.
+    let plain = parse_persistent_cache_key("a", "example.com.", 28).unwrap();
+    assert_eq!(plain.transport, "a");
+    assert_eq!(plain.name, "example.com");
+    assert_eq!(plain.qtype, 28);
+    assert_eq!(parse_persistent_cache_key("", "example.com.", 1), None);
+}
+
+#[test]
+fn client_subnet_normalization_and_message_ecs() {
+    assert_eq!(
+        normalize_client_subnet("1.2.3.4").as_deref(),
+        Some("1.2.3.4/32")
+    );
+    assert_eq!(
+        normalize_client_subnet("1.2.3.4/24").as_deref(),
+        Some("1.2.3.0/24")
+    );
+    assert_eq!(
+        normalize_client_subnet("2001:db8::1/32").as_deref(),
+        Some("2001:db8::/32")
+    );
+    assert_eq!(normalize_client_subnet("1.2.3.4/33"), None);
+    // ECS already on the query feeds the key when nothing
+    // is configured (clientSubnetFromMessage).
+    let mut query = Message::query(1, "example.com", TYPE_A);
+    query.edns = Some(Edns {
+        udp_size: 1232,
+        options: vec![(8, ecs_option("1.2.3.0/24").unwrap())],
+        ..Default::default()
+    });
+    assert_eq!(
+        client_subnet_from_message(&query).as_deref(),
+        Some("1.2.3.0/24")
+    );
+    assert_eq!(
+        client_subnet_from_message(&Message::query(1, "x.test", TYPE_A)),
+        None
+    );
+    // Only simple requests are cacheable: ECS-only OPT is
+    // simple, the DO bit is not.
+    assert!(is_simple_request(&query));
+    let mut do_query = query.clone();
+    do_query.edns.as_mut().unwrap().flags = 0x8000;
+    assert!(!is_simple_request(&do_query));
+}
+
+#[test]
+fn environment_hash_and_finish_key() {
+    assert_eq!(environment_hash(&[], 0), 0);
+    assert_eq!(environment_hash(&[], 7), 7);
+    let one = environment_hash(&["192.168.1.1".into()], 0);
+    assert_ne!(one, 0);
+    assert_ne!(one, environment_hash(&["192.168.0.1".into()], 0));
+    assert_ne!(one, environment_hash(&["192.168.1.1".into()], 9));
+    assert_ne!(
+        environment_hash(&["a".into(), "b".into()], 0),
+        environment_hash(&["ab".into()], 0)
+    );
+    // Unknown environment adopts the store-time one; a
+    // changed known environment refuses the store.
+    let key = test_key("dhcp", "example.com");
+    assert_eq!(finish_cache_key(&key, 9).unwrap().environment, 9);
+    let mut known = key.clone();
+    known.environment = 9;
+    assert!(finish_cache_key(&known, 9).is_some());
+    assert!(finish_cache_key(&known, 10).is_none());
+}
+
+#[test]
+fn ttl_computation_and_min_max_order() {
+    // D15/D17: smallest positive TTL across sections,
+    // zero-TTL records do not pin the entry to 0.
+    let mut resp = a_response("example.com", 300, &[(1, 2, 3, 4)]);
+    resp.authority.push(Record {
+        name: "example.com".into(),
+        rtype: 2,
+        class: 1,
+        ttl: 60,
+        rdata: vec![0],
+    });
+    resp.additional.push(Record {
+        name: "ns.example.com".into(),
+        rtype: TYPE_A,
+        class: 1,
+        ttl: 0,
+        rdata: vec![5, 6, 7, 8],
+    });
+    assert_eq!(compute_time_to_live(&resp), 60);
+    // NXDOMAIN: SOA negative TTL is min(SOA TTL, minimum).
+    let mut nx = Message::query(1, "nope.example", TYPE_A).response_to(3);
+    let mut soa_rdata = vec![0u8; 20];
+    soa_rdata[16..].copy_from_slice(&120u32.to_be_bytes());
+    nx.authority.push(Record {
+        name: "example".into(),
+        rtype: 6,
+        class: 1,
+        ttl: 3600,
+        rdata: soa_rdata,
+    });
+    assert_eq!(compute_time_to_live(&nx), 120);
+    // Empty answer without SOA computes 0, min rescues it.
+    let empty = Message::query(1, "example.com", TYPE_A).response_to(0);
+    assert_eq!(compute_time_to_live(&empty), 0);
+    assert_eq!(effective_cache_ttl(&empty, 30, 0, None), 30);
+    // Order: floor at min, cap at max, min>max raises max,
+    // rewrite_ttl overrides both.
+    assert_eq!(effective_cache_ttl(&resp, 100, 0, None), 100);
+    assert_eq!(effective_cache_ttl(&resp, 0, 30, None), 30);
+    assert_eq!(effective_cache_ttl(&resp, 100, 30, None), 100);
+    assert_eq!(effective_cache_ttl(&resp, 100, 30, Some(7)), 7);
+    // Normalization touches every section.
+    normalize_ttl(&mut resp, 45);
+    assert!(resp.answers.iter().all(|rr| rr.ttl == 45));
+    assert!(resp.authority.iter().all(|rr| rr.ttl == 45));
+    assert!(resp.additional.iter().all(|rr| rr.ttl == 45));
+}
+
+#[test]
+fn cache_load_ttl_decrement_stale_and_expire() {
+    // D16/D19: remaining-TTL rewrite, stale = 1 inside the
+    // optimistic window, removal past it.
+    let state = DnsState::new();
+    let key = test_key("a", "example.com");
+    let now = Instant::now();
+    state.cache_store(
+        &key,
+        a_response("example.com", 300, &[(1, 2, 3, 4)]),
+        300,
+        1024,
+        now,
+    );
+    let (resp, stale) = state
+        .cache_load(
+            &key,
+            now + Duration::from_secs(61),
+            false,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+    assert!(!stale);
+    assert_eq!(resp.answers[0].ttl, 239);
+    // Stored message keeps its normalized TTL.
+    let (resp, _) = state
+        .cache_load(&key, now, false, None, true, false)
+        .unwrap();
+    assert_eq!(resp.answers[0].ttl, 300);
+    // Expired but inside the optimistic window: stale, TTL 1.
+    let (resp, stale) = state
+        .cache_load(
+            &key,
+            now + Duration::from_secs(301),
+            false,
+            Some(Duration::from_secs(3600)),
+            true,
+            false,
+        )
+        .unwrap();
+    assert!(stale);
+    assert_eq!(resp.answers[0].ttl, 1);
+    // disable_optimistic_cache: not served, entry kept.
+    assert!(state
+        .cache_load(
+            &key,
+            now + Duration::from_secs(301),
+            false,
+            Some(Duration::from_secs(3600)),
+            false,
+            false,
+        )
+        .is_none());
+    assert!(state
+        .cache_load(
+            &key,
+            now + Duration::from_secs(302),
+            false,
+            Some(Duration::from_secs(3600)),
+            true,
+            false,
+        )
+        .is_some());
+    // Past the window (or no window): removed.
+    assert!(state
+        .cache_load(
+            &key,
+            now + Duration::from_secs(300 + 3601),
+            false,
+            Some(Duration::from_secs(3600)),
+            true,
+            false,
+        )
+        .is_none());
+    state.cache_store(
+        &key,
+        a_response("example.com", 10, &[(1, 2, 3, 4)]),
+        10,
+        1024,
+        now,
+    );
+    assert!(state
+        .cache_load(
+            &key,
+            now + Duration::from_secs(11),
+            false,
+            None,
+            true,
+            false,
+        )
+        .is_none());
+    // disable_expire serves stored TTLs forever.
+    state.cache_store(
+        &key,
+        a_response("example.com", 10, &[(1, 2, 3, 4)]),
+        10,
+        1024,
+        now,
+    );
+    let (resp, stale) = state
+        .cache_load(
+            &key,
+            now + Duration::from_secs(86_400),
+            true,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+    assert!(!stale);
+    assert_eq!(resp.answers[0].ttl, 10);
+    // TTL 0 stores nothing, even for disable_expire.
+    let zero = test_key("a", "zero.example");
+    state.cache_store(
+        &zero,
+        a_response("zero.example", 0, &[(1, 2, 3, 4)]),
+        0,
+        1024,
+        now,
+    );
+    assert!(state
+        .cache_load(&zero, now, true, None, true, false)
+        .is_none());
+}
+
+#[test]
+fn cache_lru_capacity_floor_and_eviction() {
+    // D18: capacity floor 1024, LRU (not earliest-expiry)
+    // eviction.
+    assert_eq!(cache_capacity(None), 1024);
+    assert_eq!(cache_capacity(Some(0)), 1024);
+    assert_eq!(cache_capacity(Some(10)), 1024);
+    assert_eq!(cache_capacity(Some(4096)), 4096);
+    let mut lru: LruCache<String, u32> = LruCache::new(3);
+    lru.insert("a".into(), 1);
+    lru.insert("b".into(), 2);
+    lru.insert("c".into(), 3);
+    // Touch a: b becomes least recently used.
+    assert_eq!(lru.get_mut(&"a".to_string()), Some(&mut 1));
+    lru.insert("d".into(), 4);
+    assert_eq!(lru.len(), 3);
+    assert!(lru.peek(&"b".to_string()).is_none());
+    assert!(lru.peek(&"a".to_string()).is_some());
+    // Reinserting an existing key refreshes its position.
+    lru.insert("c".into(), 30);
+    lru.insert("e".into(), 5);
+    assert!(lru.peek(&"a".to_string()).is_none());
+    assert_eq!(lru.peek(&"c".to_string()), Some(&30));
+}
+
+#[test]
+fn round_robin_families_rotate_independently() {
+    // D20: A and AAAA rotate on their own counters, the
+    // stored order never changes.
+    let state = DnsState::new();
+    let key = test_key("a", "example.com");
+    let now = Instant::now();
+    let mut resp = Message::query(1, "example.com", TYPE_A).response_to(0);
+    for last in [1u8, 2, 3] {
+        resp.answers
+            .push(Record::a("example.com", 300, Ipv4Addr::new(10, 0, 0, last)));
+    }
+    for last in [1u8, 2] {
+        resp.answers.push(Record::aaaa(
+            "example.com",
+            300,
+            Ipv6Addr::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]),
+        ));
+    }
+    state.cache_store(&key, resp, 300, 1024, now);
+    let order = |resp: &Message| -> Vec<String> {
+        resp.answers
+            .iter()
+            .map(|rr| rr.ip().unwrap().to_string())
+            .collect()
+    };
+    let (first, _) = state
+        .cache_load(&key, now, false, None, true, true)
+        .unwrap();
+    assert_eq!(
+        order(&first),
+        ["10.0.0.3", "10.0.0.1", "10.0.0.2", "::2", "::1"]
+    );
+    let (second, _) = state
+        .cache_load(&key, now, false, None, true, true)
+        .unwrap();
+    assert_eq!(
+        order(&second),
+        ["10.0.0.2", "10.0.0.3", "10.0.0.1", "::1", "::2"]
+    );
+    let (third, _) = state
+        .cache_load(&key, now, false, None, true, true)
+        .unwrap();
+    assert_eq!(
+        order(&third),
+        ["10.0.0.1", "10.0.0.2", "10.0.0.3", "::2", "::1"]
+    );
+    // Without round_robin the stored order comes back as-is
+    // (rotation never rewrote storage).
+    let (plain, _) = state
+        .cache_load(&key, now, false, None, true, false)
+        .unwrap();
+    assert_eq!(
+        order(&plain),
+        ["10.0.0.1", "10.0.0.2", "10.0.0.3", "::1", "::2"]
+    );
+}
+
+#[test]
+fn reverse_mapping_ttl_lru_and_no_shorten() {
+    // D22: TTL expiry, same-domain lifetime never
+    // shortened, LRU bound 1024.
+    let state = DnsState::new();
+    let now = Instant::now();
+    let ip: IpAddr = "1.2.3.4".parse().unwrap();
+    state.record_reverse_at(ip, "example.com", Duration::from_secs(300), now);
+    assert_eq!(
+        state.reverse_lookup_at(ip, now + Duration::from_secs(10)),
+        Some("example.com".into())
+    );
+    // A later hit with less remaining TTL must not shorten.
+    state.record_reverse_at(
+        ip,
+        "example.com",
+        Duration::from_secs(60),
+        now + Duration::from_secs(10),
+    );
+    assert_eq!(
+        state.reverse_lookup_at(ip, now + Duration::from_secs(100)),
+        Some("example.com".into())
+    );
+    // Expiry removes it.
+    assert_eq!(
+        state.reverse_lookup_at(ip, now + Duration::from_secs(301)),
+        None
+    );
+    // A different domain replaces immediately.
+    state.record_reverse_at(ip, "other.example", Duration::from_secs(60), now);
+    assert_eq!(
+        state.reverse_lookup_at(ip, now),
+        Some("other.example".into())
+    );
+    // Capacity: 1025 inserts evict the least recent.
+    for i in 0..1025u32 {
+        let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i));
+        state.record_reverse_at(ip, "bulk.example", Duration::from_secs(300), now);
+    }
+    assert_eq!(
+        state.reverse_lookup_at(IpAddr::V4(Ipv4Addr::from(0x0a00_0000)), now),
+        None
+    );
+    assert_eq!(
+        state.reverse_lookup_at(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + 1024)), now),
+        Some("bulk.example".into())
+    );
+}
+
+#[test]
+fn https_hint_addresses_for_reverse_mapping() {
+    // adapter.AppendDNSRecordAddresses: HTTPS hints count.
+    let mut rdata = vec![0, 1, 0];
+    rdata.extend_from_slice(&[0, 4, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8]);
+    rdata.extend_from_slice(&[0, 6, 0, 16]);
+    rdata.extend_from_slice(&[0u8; 15]);
+    rdata.push(1);
+    let record = Record {
+        name: "example.com".into(),
+        rtype: 65,
+        class: 1,
+        ttl: 300,
+        rdata,
+    };
+    assert_eq!(
+        record_addresses(&record),
+        vec![
+            "1.2.3.4".parse::<IpAddr>().unwrap(),
+            "5.6.7.8".parse::<IpAddr>().unwrap(),
+            "::1".parse::<IpAddr>().unwrap(),
+        ]
+    );
+}

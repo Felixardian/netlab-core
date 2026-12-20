@@ -1,0 +1,300 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl Engine {
+    /// FakeIP transport (dns/transport/fakeip fakeip.go
+    /// Exchange): non-IP qtypes and over-long domains
+    /// error explicitly, a family without a configured
+    /// range is empty NOERROR, and a server with no range
+    /// at all (rejected at parse) errors here too.
+    pub(crate) fn exchange_fakeip(
+        &self,
+        query: &Message,
+        inet4_range: Option<&str>,
+        inet6_range: Option<&str>,
+    ) -> Result<Message, CoreError> {
+        let question = &query.questions[0];
+        if inet4_range.is_none() && inet6_range.is_none() {
+            return Err(msg(
+                "at least one of inet4_range or inet6_range must be set",
+            ));
+        }
+        if question.qtype != TYPE_A && question.qtype != TYPE_AAAA {
+            return Err(msg("only IP queries are supported by fakeip"));
+        }
+        let (range, want_v6, bits) = if question.qtype == TYPE_A {
+            (inet4_range, false, 32)
+        } else {
+            (inet6_range, true, 128)
+        };
+        let Some(range) = range else {
+            return Ok(query.response_to(0));
+        };
+        let name = if want_v6 {
+            "inet6_range"
+        } else {
+            "inet4_range"
+        };
+        let (base, prefix) = match option::parse_cidr(range) {
+            Some((base, prefix, is_v6)) if is_v6 == want_v6 => {
+                if bits - prefix < 2 {
+                    return Err(msg(format!("{name} must have at least 2 host bits")));
+                }
+                (base, prefix)
+            }
+            _ => return Err(msg(format!("invalid {name}: {range}"))),
+        };
+        let domain = question.name.trim_end_matches('.');
+        if domain.len() > 255 {
+            return Err(msg("domain name too long for fakeip"));
+        }
+        let mut resp = query.response_to(0);
+        {
+            let mut state = self.dns_state.fakeip.lock().unwrap();
+            let ip = state.allocate(domain, question.qtype, base, prefix, bits);
+            match ip {
+                IpAddr::V4(ip) => resp.answers.push(Record::a(&question.name, 600, ip)),
+                IpAddr::V6(ip) => resp.answers.push(Record::aaaa(&question.name, 600, ip)),
+            }
+        }
+        // cache_file store_fakeip persistence
+        // (experimental/cachefile/fakeip.go).
+        if let Some(cache_file) = self.cache_file() {
+            if cache_file.store_fakeip {
+                let (map, next4, next6) = self.dns_state.fakeip_snapshot();
+                cache_file.store_fakeip(&map, next4, next6);
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Whether `ip` falls in a configured fakeip range
+    /// (dns/transport/fakeip inet4_range/inet6_range). Such an
+    /// address is only dialable through its reverse domain
+    /// mapping; dialing it literally always times out.
+    pub(crate) fn is_fakeip_ip(&self, ip: IpAddr) -> bool {
+        self.options
+            .dns
+            .servers
+            .iter()
+            .any(|server| match &server.kind {
+                DnsServerKind::FakeIp {
+                    inet4_range,
+                    inet6_range,
+                } => [inet4_range, inet6_range]
+                    .into_iter()
+                    .flatten()
+                    .any(|range| crate::ruleset::cidr_match(std::slice::from_ref(range), ip)),
+                _ => false,
+            })
+    }
+
+    /// Resolve a domain to IPs through the DNS layer, honoring strategy
+    /// (`dns/client.go` Lookup; constant/dns.go DomainStrategy).
+    pub async fn resolve_domain(
+        self: &Arc<Self>,
+        domain: &str,
+        server: Option<&str>,
+        strategy: Option<&str>,
+        inbound: &str,
+        skip_fakeip: bool,
+    ) -> Result<Vec<IpAddr>, CoreError> {
+        Box::pin(self.resolve_domain_inner(
+            domain,
+            server,
+            strategy,
+            inbound,
+            skip_fakeip,
+            &mut Vec::new(),
+        ))
+        .await
+    }
+
+    pub(crate) async fn resolve_domain_inner(
+        self: &Arc<Self>,
+        domain: &str,
+        server: Option<&str>,
+        strategy: Option<&str>,
+        inbound: &str,
+        skip_fakeip: bool,
+        cname_chain: &mut Vec<String>,
+    ) -> Result<Vec<IpAddr>, CoreError> {
+        if let Ok(ip) = domain.parse::<IpAddr>() {
+            return Ok(vec![ip]);
+        }
+        let domain = domain.trim_end_matches('.');
+        if cname_chain
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(domain))
+        {
+            return Err(msg(format!(
+                "dns: no addresses for {domain}: CNAME loop ({})",
+                cname_chain.join(" -> ")
+            )));
+        }
+        cname_chain.push(domain.to_ascii_lowercase());
+        let strategy = strategy
+            .or(self.options.dns.strategy.as_deref())
+            .unwrap_or("");
+        let (want4, want6) = match strategy {
+            "ipv4_only" => (true, false),
+            "ipv6_only" => (false, true),
+            _ => (true, true),
+        };
+        // A and AAAA concurrently (dns/client.go Lookup): a
+        // dead upstream otherwise costs one full timeout per
+        // family in series before a dial can even start.
+        let lookup = |qtype: u16, want: bool| {
+            let engine = self.clone();
+            let domain = domain.to_string();
+            let server = server.map(str::to_string);
+            let inbound = inbound.to_string();
+            let strategy_override = (!strategy.is_empty()).then(|| strategy.to_string());
+            async move {
+                if !want {
+                    return (
+                        qtype,
+                        Ok(Message::query(0, &domain, qtype).response_to(0)),
+                        None,
+                        None,
+                    );
+                }
+                let query = Message::query(rand_id(), &domain, qtype);
+                let used_server = Arc::new(Mutex::new(None));
+                let used_strategy = Arc::new(Mutex::new(None));
+                let ctx = QueryCtx {
+                    server: server.as_deref(),
+                    skip_fakeip,
+                    used_server: Some(used_server.clone()),
+                    lookup: true,
+                    used_strategy: Some(used_strategy.clone()),
+                    ..QueryCtx::basic(&inbound)
+                };
+                let result = Box::pin(engine.dns_exchange_ctx_inner(
+                    &query,
+                    &ctx,
+                    Vec::new(),
+                    strategy_override,
+                ))
+                .await;
+                let used = used_server.lock().unwrap().clone();
+                let reported = used_strategy.lock().unwrap().clone();
+                (qtype, result, used, reported)
+            }
+        };
+        type LookupResult = (
+            u16,
+            Result<Message, CoreError>,
+            Option<String>,
+            Option<String>,
+        );
+        let mut a_fut = Box::pin(lookup(TYPE_A, want4));
+        let mut aaaa_fut = Box::pin(lookup(TYPE_AAAA, want6));
+        // dns/client.go Lookup: both families are awaited
+        // (task.Group), however long the slower one takes;
+        // a family error is only fatal when neither family
+        // produced addresses.
+        let (a_result, aaaa_result) = tokio::join!(&mut a_fut, &mut aaaa_fut);
+        let results: Vec<LookupResult> = vec![a_result, aaaa_result];
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut last_err: Option<CoreError> = None;
+        let mut cname_target: Option<String> = None;
+        let mut empty_rcode: Option<u16> = None;
+        let mut reported_strategy: Option<String> = None;
+        for (qtype, result, used, reported) in results {
+            if reported_strategy.is_none() {
+                reported_strategy = reported;
+            }
+            match result {
+                Ok(resp) => {
+                    if resp.rcode() != 0 {
+                        empty_rcode = Some(resp.rcode());
+                    }
+                    for rr in &resp.answers {
+                        if let Some(ip) = rr.ip() {
+                            if skip_fakeip && self.is_fakeip_ip(ip) {
+                                continue;
+                            }
+                            match ip {
+                                IpAddr::V4(_) => v4.push(ip),
+                                IpAddr::V6(_) => v6.push(ip),
+                            }
+                        } else if cname_target.is_none() {
+                            // Some recursive resolvers (observed
+                            // with AliDNS DoH on provider node
+                            // domains) answer A/AAAA with a bare
+                            // CNAME and no address records; the
+                            // chain must be chased explicitly or
+                            // the dial fails "no addresses".
+                            cname_target = rr.cname_target();
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.log_tagged(
+                        common::LogLevel::Warn,
+                        "dns",
+                        format!(
+                            "lookup {domain} type {} via {} failed: {e}",
+                            if qtype == TYPE_A { "A" } else { "AAAA" },
+                            used.as_deref().or(server).unwrap_or("<no server reached>")
+                        ),
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+        // sortAddresses: explicit Lookup/global strategy
+        // wins; otherwise a rule-action prefer_* reported by
+        // the exchange orders the families (legacy mode
+        // client.Lookup; action strategy is only legal there).
+        let effective_strategy = if strategy.is_empty() {
+            reported_strategy.as_deref().unwrap_or("")
+        } else {
+            strategy
+        };
+        let ordered = match effective_strategy {
+            "prefer_ipv6" => [v6, v4].concat(),
+            _ => [v4, v6].concat(),
+        };
+        if ordered.is_empty() {
+            if let Some(target) = cname_target {
+                if cname_chain.len() >= 8 {
+                    return Err(msg(format!(
+                        "dns: no addresses for {domain}: CNAME chain too long ({})",
+                        cname_chain.join(" -> ")
+                    )));
+                }
+                return Box::pin(self.resolve_domain_inner(
+                    &target,
+                    server,
+                    Some(strategy),
+                    inbound,
+                    skip_fakeip,
+                    cname_chain,
+                ))
+                .await
+                .map_err(|e| {
+                    msg(format!(
+                        "dns: no addresses for {domain} (CNAME {target}): {e}"
+                    ))
+                });
+            }
+            return Err(match (last_err, empty_rcode) {
+                (Some(e), _) => msg(format!("dns: no addresses for {domain}: {e}")),
+                (None, Some(rcode)) => {
+                    msg(format!("dns: no addresses for {domain}: rcode {rcode}"))
+                }
+                (None, None) => msg(format!(
+                    "dns: no addresses for {domain}: empty answer via {}",
+                    server.unwrap_or("<dns rules/final>")
+                )),
+            });
+        }
+        Ok(ordered)
+    }
+}
