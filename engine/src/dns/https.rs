@@ -22,7 +22,19 @@ impl Engine {
             .tls_server_name
             .clone()
             .unwrap_or_else(|| remote.server.clone());
-        let body = query.encode();
+        // https.go: the wire query is rebuilt (Id 0 for cache
+        // friendliness, RD only, no client EDNS/additional
+        // records). Forwarding the hijacked client message
+        // verbatim (EDNS options, extra sections) drew HTTP 400
+        // from Cloudflare on every lookup (prism.13 log).
+        let mut wire = query.clone();
+        wire.id = 0;
+        wire.flags = 0x0100;
+        wire.answers.clear();
+        wire.authority.clear();
+        wire.additional.clear();
+        wire.edns = None;
+        let body = wire.encode();
         let mut req = String::new();
         if method == "GET" {
             req.push_str(&format!(
@@ -186,7 +198,9 @@ impl Engine {
             .uri(uri)
             .header("accept", "application/dns-message");
         if method != "GET" {
-            builder = builder.header("content-type", "application/dns-message");
+            builder = builder
+                .header("content-type", "application/dns-message")
+                .header("content-length", body.len().to_string());
         }
         for (name, value) in headers {
             builder = builder.header(name.as_str(), value.as_str());

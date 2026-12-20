@@ -49,7 +49,24 @@ impl Engine {
                 self.http1_round_trip(transport, spec, resource_download)
                     .await
             }
-            Err(H2Error::Other(e)) => Err(e),
+            Err(H2Error::Other(e)) => {
+                // Go Transport retries idempotent requests on a
+                // fresh connection when the h2 stream dies
+                // (broken pipe through a detour leaf); fall back
+                // to HTTP/1.1 once for GET instead of failing
+                // the whole provider/rule-set fetch.
+                if fallback && spec.method == "GET" {
+                    self.log_tagged(
+                        common::LogLevel::Warn,
+                        "http-client",
+                        format!("http2 fetch failed ({e}); retrying over http/1.1"),
+                    );
+                    return self
+                        .http1_round_trip(transport, spec, resource_download)
+                        .await;
+                }
+                Err(e)
+            }
         }
     }
 
@@ -62,7 +79,7 @@ impl Engine {
         let client = &transport.client;
         let (headers, host_override, client_accept_encoding) =
             effective_headers(client, spec).map_err(H2Error::Other)?;
-        let key = spec.url.pool_authority();
+        let key = self.http_pool_key(client, spec);
         // Pooled session first; a dead pooled session is
         // retried once on a fresh connection.
         for attempt in 0..2 {

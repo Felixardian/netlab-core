@@ -202,6 +202,17 @@ impl Engine {
         }
     }
 
+    /// Pool key includes the resolved detour leaf: after a
+    /// selector switch (or cache wipe emptying a group) a pooled
+    /// session from the previous leaf must not be reused.
+    pub(crate) fn http_pool_key(&self, client: &HttpClient, spec: &RequestSpec) -> String {
+        let leaf = self
+            .http_detour_tag(client)
+            .and_then(|tag| self.resolve_group(&tag, 0).ok())
+            .unwrap_or_default();
+        format!("{}|{}", spec.url.pool_authority(), leaf)
+    }
+
     pub(crate) fn pool_index(resource_download: bool) -> usize {
         usize::from(resource_download)
     }
@@ -214,7 +225,7 @@ impl Engine {
     ) -> Result<HttpResponse, CoreError> {
         let client = &transport.client;
         let (headers, host_override, client_accept_encoding) = effective_headers(client, spec)?;
-        let key = spec.url.pool_authority();
+        let key = self.http_pool_key(client, spec);
         // Reuse a pooled connection; a stale one is retried
         // once on a fresh dial (Go Transport retry on reused
         // connections for replayable requests).

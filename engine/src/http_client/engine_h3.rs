@@ -182,7 +182,7 @@ impl Engine {
         pool: bool,
     ) -> Result<H3Session, CoreError> {
         let client = &transport.client;
-        let key = spec.url.pool_authority();
+        let key = self.http_pool_key(client, spec);
         if let Some(session) = transport.shared.state.lock().unwrap().pools
             [Self::pool_index(resource_download)]
         .h3

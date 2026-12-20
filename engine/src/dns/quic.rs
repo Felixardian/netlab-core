@@ -79,7 +79,9 @@ impl Engine {
                 .uri(uri)
                 .header("accept", "application/dns-message");
             if method != "GET" {
-                builder = builder.header("content-type", "application/dns-message");
+                builder = builder
+                    .header("content-type", "application/dns-message")
+                    .header("content-length", body.len().to_string());
             }
             for (k, v) in transport::stream::sanitize_h2_headers(headers) {
                 builder = builder.header(k.as_str(), v.as_str());
