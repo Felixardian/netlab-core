@@ -2578,7 +2578,7 @@ impl ApiClient {
                     stream.read(&mut chunk).await.map_err(|e| e.to_string())
                 } else {
                     match tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
+                        std::time::Duration::from_secs(10),
                         stream.read(&mut chunk),
                     )
                     .await
