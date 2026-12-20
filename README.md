@@ -170,9 +170,13 @@ trojan/anytls/naive/snell/hysteria/hysteria2/tuic/cns/direct.
 | usbip-server / usbip-client | done | devlist/import wire protocol + sysfs; URB forwarding/VHCI not ported (import returns DeviceError) |
 | ccm / ocm | done | credential loading, Bearer auth, reverse proxy, usage accounting (usages_path pricing/cost file, weekly cycle, by-user) + ocm websocket relay with usage |
 
-Certificate providers (acme / cloudflare-origin-ca / tailscale),
-network_namespaces, v2ray_api, debug and observability sections
-are modeled and rejected at startup listing all of them.
+Certificate providers: acme (RFC 8555 client: http-01 /
+tls-alpn-01 / dns-01 alidns+cloudflare+acmedns, EAB/ZeroSSL,
+ARI, renewal) and cloudflare-origin-ca are implemented
+(top-level, inline `tls.certificate_provider`, legacy
+`tls.acme`); tailscale provider is modeled and rejected at
+startup. network_namespaces, v2ray_api, debug and
+observability sections are implemented.
 `http_clients` are usable for remote provider/rule-set downloads
 (tag reference, inline client, and `route.default_http_client`;
 detour/domain_resolver/domain_strategy/headers/TLS honored).

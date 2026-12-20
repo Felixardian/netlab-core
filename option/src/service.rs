@@ -270,6 +270,57 @@ pub(crate) fn parse_certificate(v: &Value) -> Result<CertificateOptions, ConfigE
     })
 }
 
+/// Secret config value (account_key / api_token / DNS
+/// credentials / EAB mac_key): stored for the provider
+/// runtime, Debug always redacted so it cannot leak through
+/// logs or error messages.
+#[derive(Clone, Default)]
+pub struct SecretString(pub String);
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() {
+            "\"\""
+        } else {
+            "\"<redacted>\""
+        })
+    }
+}
+
+impl SecretString {
+    pub fn is_empty(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+}
+
+/// `option/acme.go` ACMEProviderDNS01ChallengeOptions (+ the
+/// legacy `option/tls_acme.go` form, which shares the provider
+/// credential fields but has no ttl/propagation/resolvers/
+/// override_domain).
+#[derive(Debug, Clone, Default)]
+pub struct AcmeDns01Options {
+    /// alidns / cloudflare / acmedns.
+    pub provider: String,
+    pub ttl: Option<String>,
+    pub propagation_delay: Option<String>,
+    pub propagation_timeout: Option<String>,
+    pub resolvers: Vec<String>,
+    pub override_domain: String,
+    // alidns
+    pub access_key_id: String,
+    pub access_key_secret: SecretString,
+    pub region_id: String,
+    pub security_token: SecretString,
+    // cloudflare
+    pub api_token: SecretString,
+    pub zone_token: SecretString,
+    // acmedns
+    pub username: String,
+    pub password: SecretString,
+    pub subdomain: String,
+    pub server_url: String,
+}
+
 /// One `certificate_providers[]` entry with deep per-type
 /// fields parsed and validated like the official constructors
 /// (`service/acme/service.go` NewCertificateProvider,
@@ -277,14 +328,9 @@ pub(crate) fn parse_certificate(v: &Value) -> Result<CertificateOptions, ConfigE
 /// `protocol/tailscale/certificate_provider.go`
 /// NewCertificateProvider; field lists `option/acme.go`,
 /// `option/origin_ca.go`, `option/tailscale.go`
-/// TailscaleCertificateProviderOptions). The provider
-/// runtimes themselves are not ported yet (ACME is a stage-5
-/// corner): engine startup fails explicitly listing every
-/// configured provider with its normalized summary. Secret
-/// values (account_key, api_token, origin_ca_key, DNS
-/// credentials, external_account mac_key) are validated for
-/// presence/shape only and never stored, so they cannot leak
-/// through Debug output or error messages.
+/// TailscaleCertificateProviderOptions). Runtimes:
+/// engine::cert_provider (acme + cloudflare-origin-ca);
+/// tailscale stays explicit-error (user decision).
 #[derive(Debug, Clone, Default)]
 pub struct CertificateProvider {
     pub provider_type: String,
@@ -299,20 +345,21 @@ pub struct CertificateProvider {
     /// Normalized ACME directory: "letsencrypt" (default),
     /// "zerossl", or the custom https:// URL.
     pub acme_provider: String,
-    pub account_key_set: bool,
+    pub account_key: SecretString,
     pub disable_http_challenge: bool,
     pub disable_tls_alpn_challenge: bool,
     pub alternative_http_port: u16,
     pub alternative_tls_port: u16,
     pub external_account_key_id: String,
-    pub dns01_provider: String,
+    pub external_account_mac_key: SecretString,
+    pub dns01: Option<AcmeDns01Options>,
     /// Normalized key_type ("" = certmagic default).
     pub key_type: String,
     pub profile: String,
     // cloudflare-origin-ca (defaults applied upstream:
     // request_type origin-rsa, requested_validity 5475)
-    pub api_token_set: bool,
-    pub origin_ca_key_set: bool,
+    pub api_token: SecretString,
+    pub origin_ca_key: SecretString,
     pub request_type: String,
     pub requested_validity: u16,
     // tailscale
@@ -320,9 +367,20 @@ pub struct CertificateProvider {
     pub http_client: Option<HttpClientRef>,
 }
 
+/// `option/certificate_provider.go` CertificateProviderOptions:
+/// a string is a shared tag reference into top-level
+/// `certificate_providers`, an object is an inline provider
+/// definition (its `tag` field is discarded upstream; the
+/// runtime registers it under a synthetic key).
+#[derive(Debug, Clone)]
+pub enum CertificateProviderRef {
+    Tag(String),
+    Inline(Box<CertificateProvider>),
+}
+
 impl CertificateProvider {
-    /// One-line normalized summary for the explicit startup
-    /// unimplemented error (no secret values).
+    /// One-line normalized summary for explicit startup
+    /// errors (no secret values).
     pub fn summary(&self) -> String {
         match self.provider_type.as_str() {
             "acme" => format!(
@@ -389,15 +447,23 @@ fn provider_port(obj: &Map<String, Value>, key: &str) -> Result<u16, ConfigError
     }
 }
 
-fn parse_acme_dns01(obj: &Map<String, Value>) -> Result<String, ConfigError> {
+fn parse_acme_dns01(
+    obj: &Map<String, Value>,
+    legacy: bool,
+) -> Result<Option<AcmeDns01Options>, ConfigError> {
     let Some(value) = obj.get("dns01_challenge").filter(|v| !v.is_null()) else {
-        return Ok(String::new());
+        return Ok(None);
     };
     let dns = obj_of(value, "certificate_providers[].dns01_challenge")?;
     // option/acme.go ACMEProviderDNS01ChallengeOptions
     // UnmarshalJSON: provider is required when the object is
-    // present, unknown values error at parse time.
+    // present, unknown values error at parse time. The legacy
+    // tls.acme form (option/tls_acme.go) defaults an absent
+    // provider to none instead of erroring.
     let provider = get_str(dns, "provider").unwrap_or_default();
+    if provider.is_empty() && legacy {
+        return Ok(None);
+    }
     let credential_keys: &[&str] = match provider.as_str() {
         "" => return Err(invalid("missing provider type")),
         "alidns" => &[
@@ -410,14 +476,16 @@ fn parse_acme_dns01(obj: &Map<String, Value>) -> Result<String, ConfigError> {
         "acmedns" => &["username", "password", "subdomain", "server_url"],
         other => return Err(invalid(format!("unknown provider type: {other}"))),
     };
-    let mut allowed: Vec<&str> = vec![
-        "provider",
-        "ttl",
-        "propagation_delay",
-        "propagation_timeout",
-        "resolvers",
-        "override_domain",
-    ];
+    let mut allowed: Vec<&str> = vec!["provider"];
+    if !legacy {
+        allowed.extend([
+            "ttl",
+            "propagation_delay",
+            "propagation_timeout",
+            "resolvers",
+            "override_domain",
+        ]);
+    }
     allowed.extend_from_slice(credential_keys);
     check_keys(dns, &allowed, "certificate_providers[].dns01_challenge")?;
     // service/acme newDNSSolver duration bounds (negative
@@ -449,7 +517,25 @@ fn parse_acme_dns01(obj: &Map<String, Value>) -> Result<String, ConfigError> {
             }
         }
     }
-    Ok(provider)
+    let secret = |key: &str| SecretString(get_str(dns, key).unwrap_or_default());
+    Ok(Some(AcmeDns01Options {
+        provider,
+        ttl: get_str(dns, "ttl").filter(|v| !v.is_empty()),
+        propagation_delay: get_str(dns, "propagation_delay").filter(|v| !v.is_empty()),
+        propagation_timeout: get_str(dns, "propagation_timeout").filter(|v| !v.is_empty()),
+        resolvers: get_str_list(dns, "resolvers"),
+        override_domain: get_str(dns, "override_domain").unwrap_or_default(),
+        access_key_id: get_str(dns, "access_key_id").unwrap_or_default(),
+        access_key_secret: secret("access_key_secret"),
+        region_id: get_str(dns, "region_id").unwrap_or_default(),
+        security_token: secret("security_token"),
+        api_token: secret("api_token"),
+        zone_token: secret("zone_token"),
+        username: get_str(dns, "username").unwrap_or_default(),
+        password: secret("password"),
+        subdomain: get_str(dns, "subdomain").unwrap_or_default(),
+        server_url: get_str(dns, "server_url").unwrap_or_default(),
+    }))
 }
 
 fn parse_acme_provider(
@@ -469,7 +555,7 @@ fn parse_acme_provider(
     };
     out.default_server_name = get_str(obj, "default_server_name").unwrap_or_default();
     out.email = get_str(obj, "email").unwrap_or_default();
-    out.account_key_set = get_str(obj, "account_key").is_some_and(|s| !s.trim().is_empty());
+    out.account_key = SecretString(get_str(obj, "account_key").unwrap_or_default());
     if let Some(external) = obj.get("external_account").filter(|v| !v.is_null()) {
         let external = obj_of(external, "certificate_providers[].external_account")?;
         check_keys(
@@ -478,11 +564,13 @@ fn parse_acme_provider(
             "certificate_providers[].external_account",
         )?;
         out.external_account_key_id = get_str(external, "key_id").unwrap_or_default();
+        out.external_account_mac_key =
+            SecretString(get_str(external, "mac_key").unwrap_or_default());
     }
     if out.acme_provider == "zerossl"
         && out.external_account_key_id.is_empty()
         && out.email.trim().is_empty()
-        && !out.account_key_set
+        && out.account_key.is_empty()
     {
         return Err(invalid(
             "email is required to use the ZeroSSL ACME endpoint without external_account or account_key",
@@ -492,7 +580,7 @@ fn parse_acme_provider(
     out.disable_tls_alpn_challenge = get_bool(obj, "disable_tls_alpn_challenge");
     out.alternative_http_port = provider_port(obj, "alternative_http_port")?;
     out.alternative_tls_port = provider_port(obj, "alternative_tls_port")?;
-    out.dns01_provider = parse_acme_dns01(obj)?;
+    out.dns01 = parse_acme_dns01(obj, false)?;
     // option/acme.go ACMEKeyType UnmarshalJSON lowercases and
     // rejects unknown values at parse time.
     let key_type = get_str(obj, "key_type").unwrap_or_default().to_lowercase();
@@ -557,12 +645,22 @@ fn parse_origin_ca_provider(
         return Err(invalid("missing domain"));
     }
     out.domain = domains;
-    out.api_token_set = get_str(obj, "api_token").is_some_and(|s| !s.trim().is_empty());
-    out.origin_ca_key_set = get_str(obj, "origin_ca_key").is_some_and(|s| !s.trim().is_empty());
-    if !out.api_token_set && !out.origin_ca_key_set {
+    out.api_token = SecretString(
+        get_str(obj, "api_token")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    );
+    out.origin_ca_key = SecretString(
+        get_str(obj, "origin_ca_key")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    );
+    if out.api_token.is_empty() && out.origin_ca_key.is_empty() {
         return Err(invalid("api_token or origin_ca_key is required"));
     }
-    if out.api_token_set && out.origin_ca_key_set {
+    if !out.api_token.is_empty() && !out.origin_ca_key.is_empty() {
         return Err(invalid(
             "api_token and origin_ca_key are mutually exclusive",
         ));
@@ -641,6 +739,103 @@ pub(crate) fn parse_certificate_provider(
         out.http_client = parse_http_client_ref(http_client, "certificate_providers[]")?;
     }
     Ok(out)
+}
+
+/// Parse a `tls.certificate_provider` field
+/// (`option/certificate_provider.go`): string tag or inline
+/// object with a `type`. Empty string is an empty tag
+/// reference upstream (IsShared, resolved by tag "").
+pub(crate) fn parse_certificate_provider_ref(
+    v: &Value,
+) -> Result<CertificateProviderRef, ConfigError> {
+    match v {
+        Value::String(tag) => Ok(CertificateProviderRef::Tag(tag.clone())),
+        Value::Object(obj) => {
+            if get_str(obj, "type").is_none_or(|t| t.is_empty()) {
+                return Err(invalid("missing certificate provider type"));
+            }
+            let mut provider = parse_certificate_provider(v, 0)?;
+            // Inline providers have no tag upstream
+            // (manager.Resolve creates with tag "").
+            provider.tag = String::new();
+            Ok(CertificateProviderRef::Inline(Box::new(provider)))
+        }
+        _ => Err(invalid(
+            "certificate_provider must be a string tag or an object",
+        )),
+    }
+}
+
+const LEGACY_ACME_KEYS: &[&str] = &[
+    "domain",
+    "data_directory",
+    "default_server_name",
+    "email",
+    "provider",
+    "disable_http_challenge",
+    "disable_tls_alpn_challenge",
+    "alternative_http_port",
+    "alternative_tls_port",
+    "external_account",
+    "dns01_challenge",
+    "profile",
+];
+
+/// Parse legacy `tls.acme` (`option/tls_acme.go`
+/// InboundACMEOptions; runtime `common/tls/acme.go` startACME:
+/// no account_key/key_type/http_client, provider error text
+/// differs, empty domain means no provider at all). Returns
+/// None when domain is empty, mirroring std_server.go.
+pub(crate) fn parse_legacy_acme(v: &Value) -> Result<Option<CertificateProvider>, ConfigError> {
+    let obj = obj_of(v, "tls.acme")?;
+    check_keys(obj, LEGACY_ACME_KEYS, "tls.acme")?;
+    let domain = get_str_list(obj, "domain");
+    if domain.is_empty() {
+        return Ok(None);
+    }
+    let mut out = CertificateProvider {
+        provider_type: "acme".to_string(),
+        domain,
+        data_directory: get_str(obj, "data_directory").unwrap_or_default(),
+        default_server_name: get_str(obj, "default_server_name").unwrap_or_default(),
+        email: get_str(obj, "email").unwrap_or_default(),
+        disable_http_challenge: get_bool(obj, "disable_http_challenge"),
+        disable_tls_alpn_challenge: get_bool(obj, "disable_tls_alpn_challenge"),
+        alternative_http_port: provider_port(obj, "alternative_http_port")?,
+        alternative_tls_port: provider_port(obj, "alternative_tls_port")?,
+        profile: get_str(obj, "profile").unwrap_or_default(),
+        ..Default::default()
+    };
+    let provider = get_str(obj, "provider").unwrap_or_default();
+    out.acme_provider = match provider.as_str() {
+        "" | "letsencrypt" => "letsencrypt".to_string(),
+        "zerossl" => "zerossl".to_string(),
+        url if url.starts_with("https://") => url.to_string(),
+        // common/tls/acme.go startACME error text (lowercase).
+        other => return Err(invalid(format!("unsupported acme provider: {other}"))),
+    };
+    if let Some(external) = obj.get("external_account").filter(|v| !v.is_null()) {
+        let external = obj_of(external, "tls.acme.external_account")?;
+        check_keys(
+            external,
+            &["key_id", "mac_key"],
+            "tls.acme.external_account",
+        )?;
+        out.external_account_key_id = get_str(external, "key_id").unwrap_or_default();
+        out.external_account_mac_key =
+            SecretString(get_str(external, "mac_key").unwrap_or_default());
+    }
+    out.dns01 = parse_acme_dns01(obj, true)?;
+    if out.profile.is_empty()
+        && out.acme_provider == "letsencrypt"
+        && out
+            .domain
+            .iter()
+            .any(|d| d.parse::<std::net::IpAddr>().is_ok())
+    {
+        out.profile = "shortlived".to_string();
+    }
+    Ok(Some(out))
 }
 
 /// One `http_clients[]` entry (`option/http.go` HTTPClient:

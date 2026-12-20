@@ -910,6 +910,9 @@ async fn ech_accept_outer(
     if tls.reality.as_ref().is_some_and(|r| r.enabled) {
         problems.push("reality with ech");
     }
+    if tls.certificate_provider.is_some() || tls.acme.is_some() {
+        problems.push("certificate_provider/acme with ech");
+    }
     if !matches!(tls.client_authentication.as_str(), "" | "no")
         || !tls.client_certificate_sha256.is_empty()
         || !tls.client_certificate_public_key_sha256.is_empty()

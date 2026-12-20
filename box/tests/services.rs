@@ -474,7 +474,7 @@ async fn unimplemented_services_listed_at_startup() {
          "mesh_with": [{"server": "derp.example.com"}]},
         {"type": "ccm", "tag": "ccm", "usages_path": "/tmp/usages.json"}
       ],
-      "certificate_providers": [{"type": "acme", "tag": "acme", "domain": ["example.com"]}],
+      "certificate_providers": [{"type": "tailscale", "tag": "ts", "endpoint": "ts-ep"}],
       "http_clients": [{"tag": "hc"}],
       "network_namespaces": [{"tag": "ns", "path": "/proc/self/ns/net"}],
       "experimental": {
@@ -489,10 +489,12 @@ async fn unimplemented_services_listed_at_startup() {
     // api dashboard, derp mesh_with, ccm usages_path,
     // http_clients, network_namespaces, v2ray_api StatsService,
     // debug listen server and observability are
-    // all implemented now; acme remains listed.
+    // all implemented now; acme/cloudflare-origin-ca providers
+    // too (box/tests/cert_provider.rs); tailscale remains
+    // listed (user decision: tailscale not for now).
     assert!(
-        err.contains("certificate_provider acme[acme]"),
-        "missing acme in: {err}"
+        err.contains("certificate_provider tailscale[ts]"),
+        "missing tailscale provider in: {err}"
     );
     // unknown fields/types still fail at parse time
     assert!(option::parse(r#"{"services": [{"type": "nope"}]}"#).is_err());

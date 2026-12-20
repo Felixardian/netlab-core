@@ -11,8 +11,20 @@ pub(crate) struct HttpResponse {
     pub(crate) location: Option<String>,
     pub(crate) subscription: Option<SubscriptionInfo>,
     pub(crate) body: Vec<u8>,
+    /// All response headers, names lowercased (ACME
+    /// Replay-Nonce/Location/Link, Retry-After).
+    pub(crate) headers: Vec<(String, String)>,
     /// Raw Content-Encoding, consumed by finish_response.
     pub(crate) content_encoding: String,
+}
+
+impl HttpResponse {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 pub(crate) struct PooledH1 {

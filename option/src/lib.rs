@@ -139,6 +139,35 @@ pub struct Options {
     pub dns: DnsOptions,
 }
 
+impl Options {
+    /// Every inbound-TLS options block in the config
+    /// (inbounds, services, masque-server endpoints): the
+    /// engine scans these at startup to create inline
+    /// certificate providers / legacy ACME, mirroring
+    /// manager.Resolve at each std_server construction.
+    pub fn all_inbound_tls(&self) -> Vec<&InboundTlsOptions> {
+        let mut out: Vec<&InboundTlsOptions> = Vec::new();
+        for inbound in &self.inbounds {
+            if let Some(tls) = inbound.kind.tls() {
+                out.push(tls);
+            }
+        }
+        for service in &self.services {
+            if let Some(tls) = &service.tls {
+                out.push(tls);
+            }
+        }
+        for endpoint in &self.endpoints {
+            if let EndpointKind::MasqueServer(server) = &endpoint.kind {
+                if let Some(tls) = &server.tls {
+                    out.push(tls);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// OutboundTLSOptions (option/tls.go), all fields modeled.
 #[derive(Debug, Clone, Default)]
 pub struct TlsOptions {
@@ -2777,6 +2806,57 @@ mod tests {
         assert_eq!(provider.request_type, "origin-rsa");
         assert_eq!(provider.requested_validity, 5475);
         assert!(provider.summary().contains("requested_validity=5475"));
+
+        // tls.certificate_provider tag/inline + legacy tls.acme
+        // (option/certificate_provider.go, option/tls_acme.go).
+        let options = parse(
+            r#"{"inbounds":[{"type":"mixed","tag":"m","listen_port":1080,
+              "tls":{"enabled":true,"certificate_provider":"acme"}}]}"#,
+        )
+        .unwrap();
+        let tls = options.all_inbound_tls()[0];
+        assert!(matches!(
+            &tls.certificate_provider,
+            Some(CertificateProviderRef::Tag(tag)) if tag == "acme"
+        ));
+        let options = parse(
+            r#"{"inbounds":[{"type":"mixed","tag":"m","listen_port":1080,
+              "tls":{"enabled":true,"certificate_provider":
+                {"type":"cloudflare-origin-ca","domain":"x.example.com","api_token":"secret"}}}]}"#,
+        )
+        .unwrap();
+        let tls = options.all_inbound_tls()[0];
+        match &tls.certificate_provider {
+            Some(CertificateProviderRef::Inline(provider)) => {
+                assert_eq!(provider.provider_type, "cloudflare-origin-ca");
+                assert_eq!(provider.tag, "");
+                // Secrets never appear in Debug output.
+                assert!(!format!("{provider:?}").contains("secret"));
+            }
+            other => panic!("expected inline provider, got {other:?}"),
+        }
+        let options = parse(
+            r#"{"inbounds":[{"type":"mixed","tag":"m","listen_port":1080,
+              "tls":{"enabled":true,"acme":{"domain":"x.example.com","email":"a@b.c"}}}]}"#,
+        )
+        .unwrap();
+        let tls = options.all_inbound_tls()[0];
+        let acme = tls.acme.as_ref().expect("legacy acme");
+        assert_eq!(acme.acme_provider, "letsencrypt");
+        // Empty legacy domain means no provider (std_server.go).
+        let options = parse(
+            r#"{"inbounds":[{"type":"mixed","tag":"m","listen_port":1080,
+              "tls":{"enabled":true,"acme":{}}}]}"#,
+        )
+        .unwrap();
+        assert!(options.all_inbound_tls()[0].acme.is_none());
+        let err = parse(
+            r#"{"inbounds":[{"type":"mixed","tag":"m","listen_port":1080,
+              "tls":{"enabled":true,"certificate_provider":{"domain":"x.example.com"}}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("missing certificate provider type"), "{err}");
 
         for (config, want) in [
             (

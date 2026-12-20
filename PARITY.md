@@ -24,7 +24,7 @@ explicit-error (named unimplemented) / missing (absent).
 
 Conditional/runtime items still explicit-error (field script
 counts them implemented because the fields parse):
-ACME/certificate providers, snell v6 shaped,
+tailscale certificate provider, snell v6 shaped,
 server ECH over QUIC + retry_configs
 (TCP inbound server ECH implemented), bbr_profile
 conservative/aggressive, multiplex brutal,

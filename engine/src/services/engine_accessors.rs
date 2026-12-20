@@ -116,13 +116,11 @@ impl Engine {
                 options, service,
             ));
         }
-        for provider in &options.certificate_providers {
-            // Deep fields were validated/defaulted in option
-            // parsing like the official constructors; the
-            // provider runtimes (acme/cloudflare-origin-ca/
-            // tailscale) are not ported yet.
-            bad.push(provider.summary());
-        }
+        // certificate providers: acme + cloudflare-origin-ca
+        // runtimes in engine::cert_provider; tailscale stays
+        // explicit-error, and manager.Resolve / std_server
+        // construction problems list here.
+        bad.extend(crate::cert_provider::provider_problems(options));
         // http_clients: the default client is resolved at
         // start (start_http_client_manager); other clients are
         // lazy and an unused one never blocks startup

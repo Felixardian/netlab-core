@@ -24,6 +24,7 @@
 pub mod auto_redirect;
 pub mod bbolt;
 pub mod bridge;
+pub mod cert_provider;
 pub mod dns;
 pub mod flow;
 pub mod geo;

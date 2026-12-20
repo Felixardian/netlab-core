@@ -49,6 +49,10 @@ impl Engine {
         // common/httpclient manager Start: resolve (validate)
         // the default http client before anything downloads.
         self.start_http_client_manager()?;
+        // box.go: certificate providers are created before
+        // endpoints/inbounds and started with the components;
+        // origin-ca/legacy-acme issuance may block here.
+        self.start_certificate_providers().await?;
         self.start_observability();
         self.start_cache_file()?;
         self.start_debug_http().await?;

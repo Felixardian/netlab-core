@@ -12,7 +12,7 @@ impl Engine {
         etag: &str,
         transport: &HttpTransport,
     ) -> Result<HttpResponse, CoreError> {
-        self.http_request("GET", url, user_agent, etag, transport, None, true)
+        self.http_request("GET", url, user_agent, etag, transport, None, true, &[])
             .await
     }
 
@@ -24,7 +24,31 @@ impl Engine {
         transport: &HttpTransport,
         body: &[u8],
     ) -> Result<HttpResponse, CoreError> {
-        self.http_request("POST", url, None, "", transport, Some(body.to_vec()), false)
+        self.http_request(
+            "POST",
+            url,
+            None,
+            "",
+            transport,
+            Some(body.to_vec()),
+            false,
+            &[],
+        )
+        .await
+    }
+
+    /// Arbitrary method/headers/body request (ACME JWS POSTs,
+    /// Cloudflare API, DNS provider APIs): Go http.Client
+    /// redirect semantics apply, as upstream.
+    pub(crate) async fn http_request_raw(
+        self: &Arc<Self>,
+        method: &str,
+        url: &str,
+        transport: &HttpTransport,
+        headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+    ) -> Result<HttpResponse, CoreError> {
+        self.http_request(method, url, None, "", transport, body, false, headers)
             .await
     }
 
@@ -38,6 +62,7 @@ impl Engine {
         transport: &HttpTransport,
         body: Option<Vec<u8>>,
         resource_download: bool,
+        extra_headers: &[(String, String)],
     ) -> Result<HttpResponse, CoreError> {
         transport.reactivate();
         let tag = transport.client.tag.clone();
@@ -61,6 +86,7 @@ impl Engine {
                         transport,
                         body,
                         resource_download,
+                        extra_headers,
                     ),
                 )
                 .await;
@@ -73,6 +99,7 @@ impl Engine {
             transport,
             body,
             resource_download,
+            extra_headers,
         )
         .await
     }
@@ -87,6 +114,7 @@ impl Engine {
         transport: &HttpTransport,
         body: Option<Vec<u8>>,
         resource_download: bool,
+        extra_headers: &[(String, String)],
     ) -> Result<HttpResponse, CoreError> {
         let initial = parse_url(url)?;
         let mut spec = RequestSpec {
@@ -101,8 +129,15 @@ impl Engine {
         if !etag.is_empty() {
             spec.set_header("If-None-Match", etag.to_string());
         }
-        if spec.body.is_some() {
+        if spec.body.is_some()
+            && !extra_headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        {
             spec.set_header("Content-Type", "application/json".to_string());
+        }
+        for (name, value) in extra_headers {
+            spec.set_header(name, value.clone());
         }
         // Go http.Client.Do redirect loop.
         let mut via = 1usize;

@@ -99,6 +99,15 @@ pub(crate) fn response_from_headers(
             .and_then(parse_subscription_info),
         body,
         content_encoding: get("content-encoding").unwrap_or_default(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_ascii_lowercase(),
+                    value.to_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect(),
     }
 }
 

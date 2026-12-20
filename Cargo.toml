@@ -31,6 +31,7 @@ http = "1"
 blake2 = "0.10"
 bytes = "1"
 ring = "0.17"
+aws-lc-rs = "1"
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 regex = "1"
 flate2 = "1"

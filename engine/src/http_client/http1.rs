@@ -204,6 +204,7 @@ pub(crate) async fn read_http1_response(
                 .and_then(parse_subscription_info),
             body,
             content_encoding: get("content-encoding").unwrap_or_default(),
+            headers: response_headers,
         };
         return Ok((response, reusable));
     }

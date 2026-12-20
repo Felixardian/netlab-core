@@ -1154,8 +1154,11 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
 /// `default_alpn` applies when tls.alpn is empty (naive/hy2: h3,
 /// http inbound: h2+http/1.1, trojan: http/1.1 upstream default
 /// is none; callers pass what their protocol needs).
-/// Deviations: certificate_provider/acme/ech/reality error at
-/// config parse; client_authentication request/require-any/
+/// certificate_provider / legacy acme resolve through
+/// `cert_provider` registry (std_server.go GetCertificate);
+/// a provider miss errors here instead of falling back to a
+/// static certificate. Deviations: client_authentication
+/// request/require-any/
 /// verify-if-given map to rustls WebPkiClientVerifier modes
 /// (optional vs mandatory); insecure is ignored server-side
 /// (official only uses it for the self-signed fallback name).
@@ -1163,24 +1166,47 @@ pub fn tls_server_config(
     tls: &option::InboundTlsOptions,
     default_alpn: &[&str],
 ) -> Result<Arc<rustls::ServerConfig>, CoreError> {
-    let cert_pem = read_pem_source(&tls.certificate, &tls.certificate_path, "certificate")?
-        .ok_or_else(|| msg("tls: missing certificate"))?;
-    let key_pem =
-        read_pem_source(&tls.key, &tls.key_path, "key")?.ok_or_else(|| msg("tls: missing key"))?;
-    let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
-        pem_blocks(&cert_pem, "CERTIFICATE")
+    // std_server.go: with a certificate provider the static
+    // certificate/key are not read at all, and insecure is an
+    // error (errInsecureUnused).
+    let cert_provider = match crate::cert_provider::tls_provider_key(tls) {
+        Some(key) => {
+            if tls.certificate_provider.is_some() && tls.acme.is_some() {
+                return Err(msg("certificate_provider and acme are mutually exclusive"));
+            }
+            if tls.insecure {
+                return Err(msg("tls: insecure is unused with certificate_provider"));
+            }
+            Some(crate::cert_provider::lookup(&key).ok_or_else(|| {
+                msg(format!(
+                    "certificate provider not found: {}",
+                    key.trim_start_matches('\u{1}')
+                ))
+            })?)
+        }
+        None => None,
+    };
+    let static_key = if cert_provider.is_none() {
+        let cert_pem = read_pem_source(&tls.certificate, &tls.certificate_path, "certificate")?
+            .ok_or_else(|| msg("tls: missing certificate"))?;
+        let key_pem = read_pem_source(&tls.key, &tls.key_path, "key")?
+            .ok_or_else(|| msg("tls: missing key"))?;
+        let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
+            pem_blocks(&cert_pem, "CERTIFICATE")
+                .into_iter()
+                .map(rustls::pki_types::CertificateDer::from)
+                .collect();
+        if chain.is_empty() {
+            return Err(msg("tls: failed to parse certificate"));
+        }
+        let key_der = pem_blocks(&key_pem, "")
             .into_iter()
-            .map(rustls::pki_types::CertificateDer::from)
-            .collect();
-    if chain.is_empty() {
-        return Err(msg("tls: failed to parse certificate"));
-    }
-    let key_der = pem_blocks(&key_pem, "")
-        .into_iter()
-        .next()
-        .ok_or_else(|| msg("tls: failed to parse key"))?;
-    let key = rustls::pki_types::PrivateKeyDer::try_from(key_der)
-        .map_err(|e| msg(format!("tls: parse key: {e}")))?;
+            .next()
+            .ok_or_else(|| msg("tls: failed to parse key"))?;
+        Some((chain, key_der))
+    } else {
+        None
+    };
     let versions: Vec<&'static rustls::SupportedProtocolVersion> =
         match (tls.min_version.as_str(), tls.max_version.as_str()) {
             ("1.0" | "1.1", _) | (_, "1.0" | "1.1") => {
@@ -1286,11 +1312,23 @@ pub fn tls_server_config(
             other => return Err(msg(format!("tls: unknown client_authentication: {other}"))),
         }
     };
-    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
-        .map_err(|e| msg(format!("tls: key pair: {e}")))?;
-    let certified = Arc::new(rustls::sign::CertifiedKey::new(chain, signing_key));
+    let certified = match static_key {
+        Some((chain, key_der)) => {
+            let key = rustls::pki_types::PrivateKeyDer::try_from(key_der)
+                .map_err(|e| msg(format!("tls: parse key: {e}")))?;
+            let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
+                .map_err(|e| msg(format!("tls: key pair: {e}")))?;
+            Some(Arc::new(rustls::sign::CertifiedKey::new(
+                chain,
+                signing_key,
+            )))
+        }
+        None => None,
+    };
+    let config_provider = cert_provider.clone();
     let mut config = builder.with_cert_resolver(Arc::new(SniCertResolver {
         certified,
+        provider: cert_provider,
         server_names: {
             let mut names = tls.server_names.clone();
             if let Some(name) = &tls.server_name {
@@ -1305,6 +1343,18 @@ pub fn tls_server_config(
     } else {
         tls.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
     };
+    // std_server.go GetConfigForClient: a pure acme-tls/1
+    // offer gets the challenge certificate. rustls selects
+    // ALPN from this list, so acme-tls/1 must be offered; the
+    // resolver only returns the challenge certificate for a
+    // pure acme-tls/1 offer, mirroring the clone-config check.
+    if let Some(provider) = &config_provider {
+        for proto in provider.acme_next_protos() {
+            if !config.alpn_protocols.contains(&proto.as_bytes().to_vec()) {
+                config.alpn_protocols.push(proto.into_bytes());
+            }
+        }
+    }
     // QUIC 0-RTT (tuic zero_rtt_handshake / hy2 early data).
     config.max_early_data_size = u32::MAX;
     Ok(Arc::new(config))
@@ -1353,7 +1403,8 @@ pub async fn tls_accept_alpn(
 }
 
 struct SniCertResolver {
-    certified: Arc<rustls::sign::CertifiedKey>,
+    certified: Option<Arc<rustls::sign::CertifiedKey>>,
+    provider: Option<Arc<dyn crate::cert_provider::CertProvider>>,
     server_names: Vec<String>,
     reject_unknown_sni: bool,
 }
@@ -1379,7 +1430,14 @@ impl rustls::server::ResolvesServerCert for SniCertResolver {
                 return None;
             }
         }
-        Some(self.certified.clone())
+        if let Some(provider) = &self.provider {
+            let alpn: Vec<Vec<u8>> = hello
+                .alpn()
+                .map(|protos| protos.map(|p| p.to_vec()).collect())
+                .unwrap_or_default();
+            return provider.resolve(hello.server_name(), &alpn);
+        }
+        self.certified.clone()
     }
 }
 

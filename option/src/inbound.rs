@@ -190,10 +190,10 @@ pub(crate) fn parse_listen(
     })
 }
 
-/// `option/tls.go` InboundTLSOptions (runtime-supported subset;
-/// acme/certificate_provider/kernel_tx/rx error explicitly when
-/// set; ech (server ECH decryption) and reality are implemented
-/// in the transport layer).
+/// `option/tls.go` InboundTLSOptions (kernel_tx/rx error
+/// explicitly when set; ech (server ECH decryption), reality,
+/// certificate_provider and legacy acme are implemented in
+/// the transport/engine layers).
 #[derive(Debug, Clone, Default)]
 pub struct InboundTlsOptions {
     pub enabled: bool,
@@ -224,6 +224,11 @@ pub struct InboundTlsOptions {
     pub ech_enabled: bool,
     pub ech_key: Vec<String>,
     pub ech_key_path: String,
+    /// option/tls.go CertificateProvider (tag or inline).
+    pub certificate_provider: Option<CertificateProviderRef>,
+    /// Legacy option/tls.go ACME (option/tls_acme.go); None
+    /// when absent or domain empty (std_server.go).
+    pub acme: Option<Box<CertificateProvider>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -283,11 +288,6 @@ pub(crate) fn parse_inbound_tls(
     // in transport::tls_server_config.
     for key in ["kernel_tx", "kernel_rx"] {
         if get_bool(tls, key) {
-            problems.push(key.into());
-        }
-    }
-    for key in ["certificate_provider", "acme"] {
-        if tls.get(key).is_some_and(|v| !v.is_null()) {
             problems.push(key.into());
         }
     }
@@ -402,6 +402,14 @@ pub(crate) fn parse_inbound_tls(
             )));
         }
     }
+    let certificate_provider = match tls.get("certificate_provider") {
+        Some(v) if !v.is_null() => Some(crate::service::parse_certificate_provider_ref(v)?),
+        _ => None,
+    };
+    let acme = match tls.get("acme") {
+        Some(v) if !v.is_null() => crate::service::parse_legacy_acme(v)?.map(Box::new),
+        _ => None,
+    };
     Ok(Some(InboundTlsOptions {
         enabled: get_bool(tls, "enabled"),
         insecure: get_bool(tls, "insecure"),
@@ -430,6 +438,8 @@ pub(crate) fn parse_inbound_tls(
         ech_enabled,
         ech_key,
         ech_key_path,
+        certificate_provider,
+        acme,
     }))
 }
 
@@ -809,6 +819,23 @@ impl InboundKind {
             | InboundKind::Redirect { listen }
             | InboundKind::TProxy { listen, .. } => Some(listen),
             InboundKind::Tun(_) | InboundKind::Unimplemented { .. } => None,
+        }
+    }
+    /// Inbound TLS options where the protocol has them
+    /// (option/tls.go InboundTLSOptionsContainer).
+    pub fn tls(&self) -> Option<&InboundTlsOptions> {
+        match self {
+            InboundKind::Mixed { tls, .. }
+            | InboundKind::Http { tls, .. }
+            | InboundKind::Vless { tls, .. }
+            | InboundKind::Vmess { tls, .. }
+            | InboundKind::Trojan { tls, .. }
+            | InboundKind::AnyTls { tls, .. }
+            | InboundKind::Hysteria { tls, .. }
+            | InboundKind::Hysteria2 { tls, .. }
+            | InboundKind::Tuic { tls, .. }
+            | InboundKind::Naive { tls, .. } => tls.as_ref(),
+            _ => None,
         }
     }
 }
