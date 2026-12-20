@@ -1,0 +1,282 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl Engine {
+    pub(crate) async fn websocket_upgrade(
+        &self,
+        stream: &mut TcpStream,
+        api: &option::ClashApiOptions,
+        request: &Request,
+    ) -> bool {
+        let is_upgrade = request
+            .headers
+            .get("upgrade")
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        if !is_upgrade {
+            return false;
+        }
+        let Some(key) = request.headers.get("sec-websocket-key") else {
+            return false;
+        };
+        let head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{}\r\n",
+            websocket_accept_key(key),
+            self.cors_headers(api)
+        );
+        stream.write_all(head.as_bytes()).await.is_ok() && stream.flush().await.is_ok()
+    }
+
+    /// clashapi/server.go StartStateStarted external UI:
+    /// restore etag/lastUpdated from cache_file, synchronous
+    /// checkAndDownload before listening (failure only logs),
+    /// then the update loop when an interval is set.
+    pub(crate) async fn start_external_ui(self: &Arc<Self>, api: &option::ClashApiOptions) {
+        let Some(dir) = api.external_ui.clone() else {
+            return;
+        };
+        let url = api
+            .external_ui_download_url
+            .clone()
+            .unwrap_or_else(|| DEFAULT_EXTERNAL_UI_URL.to_string());
+        let url_hash = sha256_hash(url.as_bytes());
+        let mut force_update = false;
+        if let Some(cache) = self.cache_file() {
+            if let Some(saved) = cache.load_external_ui("ExternalUI") {
+                if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
+                    self.log(
+                        LogLevel::Info,
+                        "cached external UI was downloaded from another URL, will refetch",
+                    );
+                    force_update = true;
+                } else {
+                    let mut state = self.external_ui_state.lock().unwrap();
+                    state.last_updated_unix = saved.last_updated_unix;
+                    state.last_etag = saved.last_etag;
+                }
+            }
+        }
+        if let Err(error) = self
+            .check_and_download_external_ui(api, &dir, &url, force_update)
+            .await
+        {
+            self.log(
+                LogLevel::Error,
+                format!("download external UI error: {error}"),
+            );
+        }
+        // server.go NewServer: interval clamps to >= 1h.
+        let interval = api
+            .external_ui_update_interval
+            .as_deref()
+            .and_then(option::parse_duration)
+            .filter(|d| !d.is_zero())
+            .map(|d| d.max(Duration::from_secs(3600)));
+        if let Some(interval) = interval {
+            let engine = self.clone();
+            let api = api.clone();
+            tokio::spawn(async move {
+                // loopUpdate: overdue at start updates once
+                // immediately, then on the ticker.
+                let last_updated = engine.external_ui_state.lock().unwrap().last_updated_unix;
+                if unix_now() as i64 - last_updated > interval.as_secs() as i64 {
+                    if let Err(error) = engine
+                        .check_and_download_external_ui(&api, &dir, &url, true)
+                        .await
+                    {
+                        engine.log(
+                            LogLevel::Error,
+                            format!("download external UI error: {error}"),
+                        );
+                    }
+                }
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if let Err(error) = engine
+                        .check_and_download_external_ui(&api, &dir, &url, true)
+                        .await
+                    {
+                        engine.log(
+                            LogLevel::Error,
+                            format!("download external UI error: {error}"),
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// server_resources.go checkAndDownloadExternalUIContext.
+    pub(crate) async fn check_and_download_external_ui(
+        self: &Arc<Self>,
+        api: &option::ClashApiOptions,
+        dir: &str,
+        url: &str,
+        update: bool,
+    ) -> Result<(), CoreError> {
+        let _guard = self.external_ui_lock.lock().await;
+        let entries = std::fs::read_dir(dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        if entries == 0 {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        {
+            let mut state = self.external_ui_state.lock().unwrap();
+            if entries != 0 && state.last_updated_unix == 0 {
+                state.last_updated_unix = std::fs::metadata(dir)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+            }
+        }
+        // No-cache fallback markers: a managed directory
+        // fetched from another URL refetches (cache_file
+        // urlHash covers this upstream when enabled).
+        let url_changed =
+            std::fs::read_to_string(std::path::Path::new(dir).join(".external-ui-url"))
+                .is_ok_and(|previous| previous.trim() != url);
+        if entries == 0 || update || url_changed {
+            if entries == 0 {
+                self.external_ui_state.lock().unwrap().last_etag.clear();
+            }
+            self.download_external_ui(api, dir, url).await?;
+        }
+        Ok(())
+    }
+
+    /// server_resources.go downloadExternalUIContext.
+    pub(crate) async fn download_external_ui(
+        self: &Arc<Self>,
+        api: &option::ClashApiOptions,
+        dir: &str,
+        url: &str,
+    ) -> Result<(), CoreError> {
+        self.log(LogLevel::Info, "downloading external UI");
+        let client = self.resolve_http_client(
+            &api.external_ui_http_client,
+            api.external_ui_download_detour.as_deref(),
+        )?;
+        let etag = {
+            let state = self.external_ui_state.lock().unwrap();
+            if !state.last_etag.is_empty() {
+                state.last_etag.clone()
+            } else if external_ui_has_content(dir) {
+                // No-cache fallback marker.
+                std::fs::read_to_string(std::path::Path::new(dir).join(".etag"))
+                    .map(|text| text.trim().to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        };
+        let response = tokio::time::timeout(
+            Duration::from_secs(300),
+            self.http_get(url, None, &etag, &client),
+        )
+        .await
+        .map_err(|_| msg("external UI download timeout"))??;
+        let url_hash = sha256_hash(url.as_bytes());
+        match response.status {
+            200 => {}
+            304 => {
+                let now = unix_now() as i64;
+                self.external_ui_state.lock().unwrap().last_updated_unix = now;
+                if let Some(cache) = self.cache_file() {
+                    if let Some(mut saved) = cache.load_external_ui("ExternalUI") {
+                        saved.last_updated_unix = now;
+                        saved.url_hash = url_hash.to_vec();
+                        cache.save_external_ui("ExternalUI", &saved);
+                    }
+                }
+                self.log(LogLevel::Info, "update external UI: not modified");
+                return Ok(());
+            }
+            other => {
+                return Err(msg(format!(
+                    "download external UI failed: {other} {}",
+                    response.reason
+                )))
+            }
+        }
+        crate::service_runtime::extract_zip_dir(
+            dir,
+            &response.body,
+            &response.etag,
+            "external UI",
+        )?;
+        let _ = std::fs::write(std::path::Path::new(dir).join(".external-ui-url"), url);
+        let now = unix_now() as i64;
+        {
+            let mut state = self.external_ui_state.lock().unwrap();
+            state.last_etag = response.etag.clone();
+            state.last_updated_unix = now;
+        }
+        if let Some(cache) = self.cache_file() {
+            cache.save_external_ui(
+                "ExternalUI",
+                &SavedBinary {
+                    hash: [0; 16],
+                    content: Vec::new(),
+                    last_updated_unix: now,
+                    last_etag: response.etag,
+                    url_hash: url_hash.to_vec(),
+                },
+            );
+        }
+        self.log(LogLevel::Info, "updated external UI");
+        Ok(())
+    }
+
+    pub(crate) async fn start_clash_api(self: &Arc<Self>) -> Result<(), CoreError> {
+        let api = self
+            .options
+            .experimental
+            .clash_api
+            .clone()
+            .expect("clash_api present");
+        let Some(controller) = api.external_controller.clone() else {
+            // Mode manager still runs (default_mode + rules), only
+            // the HTTP listener is absent (box.go needClashAPI).
+            if api.external_ui.is_some() {
+                self.log(
+                    LogLevel::Warn,
+                    "experimental.clash_api.external_ui ignored: external_controller is not set",
+                );
+            }
+            return Ok(());
+        };
+        if api.external_ui.is_some()
+            && api.external_ui_http_client.is_some()
+            && api.external_ui_download_detour.is_some()
+        {
+            // server_resources.go resolveExternalUITransport,
+            // wrapped by StartStateStart.
+            return Err(msg(
+                "create external UI http client: external_ui_http_client conflicts with deprecated external_ui_download_detour field",
+            ));
+        }
+        self.start_external_ui(&api).await;
+        let listener = common::bind_tcp_listener_str(&controller)
+            .await
+            .map_err(|e| msg(format!("external controller listen error: {e}")))?;
+        let addr = listener.local_addr()?;
+        *self.clash_api_addr.lock().unwrap() = Some(addr);
+        self.log(LogLevel::Info, format!("restful api listening at {addr}"));
+        let engine = self.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let engine = engine.clone();
+                let api = api.clone();
+                tokio::spawn(async move {
+                    engine.handle_clash_api(stream, &api).await;
+                });
+            }
+        });
+        Ok(())
+    }
+}

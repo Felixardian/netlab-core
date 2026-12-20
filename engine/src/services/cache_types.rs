@@ -1,0 +1,117 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+pub(crate) type DnsCacheKey3 = (String, String, u16);
+
+#[derive(Default)]
+pub(crate) struct PendingWrites {
+    pub(crate) dns_cache: HashMap<DnsCacheKey3, Vec<u8>>,
+    pub(crate) rdrc: HashMap<DnsCacheKey3, u64>,
+    pub(crate) count: usize,
+    pub(crate) size: i64,
+}
+
+pub(crate) struct CacheState {
+    pub(crate) root: crate::bbolt::Bucket,
+    pub(crate) txid: u64,
+    pub(crate) pending: PendingWrites,
+    pub(crate) writing: Option<PendingWrites>,
+    /// FakeIP ranges from config (base, prefix, is_v6) for
+    /// metadata; set once at start_cache_file.
+    pub(crate) fakeip_range4: Option<(u128, u32)>,
+    pub(crate) fakeip_range6: Option<(u128, u32)>,
+    /// Last allocated offsets, mirroring dns FakeIpState
+    /// counters so metadata current addresses stay truthful
+    /// even when store_fakeip snapshots race.
+    pub(crate) fakeip_next4: u32,
+    pub(crate) fakeip_next6: u128,
+}
+
+/// cache_file on the official bbolt layout
+/// (experimental/cachefile/*.go; see crate::bbolt for the
+/// file format and its deviations). Bucket names and
+/// namespacing follow cache.go: selected/group_expand/
+/// rule_set/external_ui/ref1nd{rule_set,outbound_provider}/
+/// rdrc2/dns_cache live under the cache_id namespace bucket
+/// (`0x00` + cache_id) when set; clash_mode is a top-level
+/// bucket keyed by `default` or the namespace key; the
+/// fakeip_* buckets are always top-level.
+pub struct CacheFile {
+    pub(crate) path: String,
+    pub(crate) cache_id: String,
+    pub store_fakeip: bool,
+    pub store_dns: bool,
+    pub store_rdrc: bool,
+    pub(crate) rdrc_timeout: Duration,
+    pub(crate) buffer_size: i64,
+    pub(crate) flush_interval: Duration,
+    pub(crate) state: Mutex<CacheState>,
+    /// Serializes flush() like official flushAccess.
+    pub(crate) flush_lock: Mutex<()>,
+    /// Wakeup for the pending flush loop (buffer full or
+    /// flush_interval timer armed by the first pending entry).
+    pub(crate) flush_notify: Arc<tokio::sync::Notify>,
+    pub(crate) logger: Arc<Logger>,
+    /// Lifetime flock on the cache file (bbolt Open holds
+    /// LOCK_EX until Close; cache.go retries a 1s lock
+    /// timeout up to 10 times). Rewrites go through this
+    /// handle so the locked inode is never replaced.
+    /// On non-unix the handle is held without a lock.
+    pub(crate) lock_file: Mutex<Option<std::fs::File>>,
+}
+
+pub(crate) const BUCKET_SELECTED: &[u8] = b"selected";
+pub(crate) const BUCKET_EXPAND: &[u8] = b"group_expand";
+pub(crate) const BUCKET_MODE: &[u8] = b"clash_mode";
+pub(crate) const BUCKET_RULE_SET: &[u8] = b"rule_set";
+pub(crate) const BUCKET_EXTERNAL_UI: &[u8] = b"external_ui";
+pub(crate) const BUCKET_BRANCH: &[u8] = b"ref1nd";
+pub(crate) const BUCKET_OUTBOUND_PROVIDER: &[u8] = b"outbound_provider";
+pub(crate) const BUCKET_RDRC: &[u8] = b"rdrc2";
+pub(crate) const BUCKET_DNS_CACHE: &[u8] = b"dns_cache";
+pub(crate) const BUCKET_FAKEIP: &[u8] = b"fakeip_address";
+pub(crate) const BUCKET_FAKEIP_DOMAIN4: &[u8] = b"fakeip_domain4";
+pub(crate) const BUCKET_FAKEIP_DOMAIN6: &[u8] = b"fakeip_domain6";
+pub(crate) const KEY_FAKEIP_METADATA: &[u8] = b"fakeip_metadata";
+pub(crate) const BUCKET_NAME_LIST: &[&[u8]] = &[
+    BUCKET_SELECTED,
+    BUCKET_EXPAND,
+    BUCKET_MODE,
+    BUCKET_RULE_SET,
+    BUCKET_EXTERNAL_UI,
+    BUCKET_BRANCH,
+    BUCKET_RDRC,
+    BUCKET_DNS_CACHE,
+];
+
+/// bbolt flock with timeout (unix flock(2) LOCK_EX|LOCK_NB
+/// polled until the deadline). Non-unix: no lock, always
+/// succeeds (stated deviation; bbolt uses LockFileEx there).
+#[cfg(unix)]
+pub(crate) fn try_flock(file: &std::fs::File, timeout: Duration) -> bool {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: fd is owned by `file` for the call.
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn try_flock(_file: &std::fs::File, _timeout: Duration) -> bool {
+    true
+}

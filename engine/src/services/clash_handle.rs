@@ -1,0 +1,499 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl Engine {
+    pub(crate) fn cors_headers(&self, api: &option::ClashApiOptions) -> String {
+        // experimental/clashapi/server.go CORS defaults.
+        let origin = if api.access_control_allow_origin.is_empty() {
+            "*".to_string()
+        } else {
+            api.access_control_allow_origin.join(", ")
+        };
+        let mut headers = format!(
+            "Access-Control-Allow-Origin: {origin}\r\n\
+             Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE\r\n\
+             Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+             Access-Control-Max-Age: 300\r\n"
+        );
+        if api.access_control_allow_private_network {
+            headers.push_str("Access-Control-Allow-Private-Network: true\r\n");
+        }
+        headers
+    }
+
+    pub(crate) async fn respond<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        stream: &mut W,
+        api: &option::ClashApiOptions,
+        status: u16,
+        content_type: &str,
+        body: &[u8],
+        extra_headers: &str,
+    ) {
+        let head = format!(
+            "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{}{extra_headers}\r\n",
+            status_text(status),
+            body.len(),
+            self.cors_headers(api),
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+        let _ = stream.flush().await;
+    }
+
+    pub(crate) async fn respond_json<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        stream: &mut W,
+        api: &option::ClashApiOptions,
+        status: u16,
+        value: Value,
+    ) {
+        let body = serde_json::to_vec(&value).unwrap_or_default();
+        self.respond(stream, api, status, "application/json", &body, "")
+            .await;
+    }
+
+    pub(crate) async fn respond_error<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        stream: &mut W,
+        api: &option::ClashApiOptions,
+        status: u16,
+        message: &str,
+    ) {
+        // experimental/clashapi/errors.go HTTPError.
+        self.respond_json(stream, api, status, json!({"message": message}))
+            .await;
+    }
+
+    pub(crate) async fn handle_clash_api(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        api: &option::ClashApiOptions,
+    ) {
+        let Some(request) = read_request(&mut stream).await else {
+            return;
+        };
+        if request.method == "OPTIONS" {
+            self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                .await;
+            return;
+        }
+        // External UI is mounted outside the auth group upstream.
+        if request.path == "/ui" {
+            self.respond(
+                &mut stream,
+                api,
+                301,
+                "text/plain",
+                b"",
+                "Location: /ui/\r\n",
+            )
+            .await;
+            return;
+        }
+        if let Some(rest) = request.path.strip_prefix("/ui/") {
+            self.serve_external_ui(&mut stream, api, rest).await;
+            return;
+        }
+        // authentication() in server.go.
+        if let Some(secret) = &api.secret {
+            // server.go authentication: websocket upgrade with
+            // a non-empty token query checks the token,
+            // everything else checks the Bearer header.
+            let token = request.query.get("token").filter(|t| !t.is_empty());
+            let websocket = request
+                .headers
+                .get("upgrade")
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+            let authorized = if websocket && token.is_some() {
+                token == Some(secret)
+            } else {
+                request
+                    .headers
+                    .get("authorization")
+                    .and_then(|header| header.split_once(' '))
+                    .is_some_and(|(bearer, value)| bearer == "Bearer" && value == secret)
+            };
+            if !authorized {
+                self.respond_error(&mut stream, api, 401, "Unauthorized")
+                    .await;
+                return;
+            }
+        }
+        let path = request.path.trim_end_matches('/');
+        let path = if path.is_empty() { "/" } else { path };
+        match (request.method.as_str(), path) {
+            ("GET", "/") => {
+                if api.external_ui.is_some()
+                    && request
+                        .headers
+                        .get("content-type")
+                        .is_none_or(|v| v != "application/json")
+                {
+                    self.respond(
+                        &mut stream,
+                        api,
+                        307,
+                        "text/plain",
+                        b"",
+                        "Location: /ui/\r\n",
+                    )
+                    .await;
+                } else {
+                    self.respond_json(&mut stream, api, 200, json!({"hello": "clash"}))
+                        .await;
+                }
+            }
+            ("GET", "/version") => {
+                self.respond_json(
+                    &mut stream,
+                    api,
+                    200,
+                    json!({
+                        "version": "sing-box 1.15.0-beta.1",
+                        "premium": true,
+                        "meta": true,
+                    }),
+                )
+                .await;
+            }
+            ("GET", "/configs") => {
+                // configs.go getConfigs (ports are not tracked).
+                let level = match self.logger.level() {
+                    LogLevel::Trace => LogLevel::Debug,
+                    level if level < LogLevel::Error => LogLevel::Error,
+                    level => level,
+                };
+                self.respond_json(
+                    &mut stream,
+                    api,
+                    200,
+                    json!({
+                        "port": 0,
+                        "socks-port": 0,
+                        "redir-port": 0,
+                        "tproxy-port": 0,
+                        "mixed-port": 0,
+                        "allow-lan": true,
+                        "bind-address": "*",
+                        "mode": self.clash_mode(),
+                        "mode-list": self.mode_list,
+                        "modes": self.mode_list,
+                        "log-level": level.name(),
+                        "ipv6": false,
+                        "tun": null,
+                    }),
+                )
+                .await;
+            }
+            ("PATCH", "/configs") => match serde_json::from_slice::<Value>(&request.body) {
+                Ok(body) => {
+                    if let Some(mode) = body.get("mode").and_then(Value::as_str) {
+                        if !mode.is_empty() {
+                            self.set_clash_mode(mode);
+                        }
+                    }
+                    self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                        .await;
+                }
+                Err(_) => {
+                    self.respond_error(&mut stream, api, 400, "Body invalid")
+                        .await;
+                }
+            },
+            ("GET", "/proxies") => {
+                let value = self.proxies_json();
+                self.respond_json(&mut stream, api, 200, value).await;
+            }
+            ("GET", "/rules") => {
+                let value = self.rules_json();
+                self.respond_json(&mut stream, api, 200, value).await;
+            }
+            ("PUT", path) if path.starts_with("/rules/") => {
+                // experimental/clashapi/rules.go changeRuleStatus:
+                // toggle disabled by UUID, 404 when unknown.
+                let uuid = path.trim_start_matches("/rules/").trim_end_matches('/');
+                if self.toggle_rule_status(uuid) {
+                    self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                        .await;
+                } else {
+                    self.respond_error(&mut stream, api, 404, "Resource not found")
+                        .await;
+                }
+            }
+            ("GET", "/connections") => {
+                if self.websocket_upgrade(&mut stream, api, &request).await {
+                    // api_meta.go getConnections: interval query
+                    // in milliseconds, default 1000.
+                    let interval = match request.query.get("interval") {
+                        None => Some(1000u64),
+                        Some(text) => text.parse::<u64>().ok().filter(|v| *v > 0),
+                    };
+                    let Some(interval) = interval else {
+                        let frame = websocket_frame(br#"{"message":"invalid interval"}"#);
+                        let _ = stream.write_all(&frame).await;
+                        let _ = stream.flush().await;
+                        return;
+                    };
+                    loop {
+                        let frame = websocket_frame(
+                            serde_json::to_string(&self.connections_json())
+                                .unwrap_or_default()
+                                .as_bytes(),
+                        );
+                        if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(interval)).await;
+                    }
+                } else {
+                    let value = self.connections_json();
+                    self.respond_json(&mut stream, api, 200, value).await;
+                }
+            }
+            ("GET", "/memory") => {
+                // api_meta.go getMemory: one frame per second,
+                // the first frame reports inuse 0.
+                if self.websocket_upgrade(&mut stream, api, &request).await {
+                    let mut first = true;
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let inuse = if first { 0 } else { process_memory_bytes() };
+                        first = false;
+                        let frame = websocket_frame(
+                            format!("{{\"inuse\":{inuse},\"oslimit\":0}}").as_bytes(),
+                        );
+                        if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                } else {
+                    // Chunked JSON lines, same cadence.
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n{}Connection: close\r\n\r\n",
+                        self.cors_headers(api)
+                    );
+                    if stream.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut first = true;
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let inuse = if first { 0 } else { process_memory_bytes() };
+                        first = false;
+                        let line = format!("{{\"inuse\":{inuse},\"oslimit\":0}}\n");
+                        let chunk = format!("{:x}\r\n{line}\r\n", line.len());
+                        if stream.write_all(chunk.as_bytes()).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            ("GET", "/providers/rules") => {
+                let value = self.rule_providers_json();
+                self.respond_json(&mut stream, api, 200, value).await;
+            }
+            ("GET", "/dns/query") => {
+                self.handle_dns_query(&mut stream, api, &request).await;
+            }
+            ("POST", "/cache/fakeip/flush") => {
+                self.dns_state.flush_fakeip();
+                if let Some(cache_file) = self.cache_file() {
+                    if cache_file.store_fakeip {
+                        cache_file.clear_fakeip();
+                    }
+                }
+                self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                    .await;
+            }
+            ("POST", "/cache/dns/flush") => {
+                // api_meta.go flushDNS (router ClearCache).
+                self.clear_dns_cache();
+                self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                    .await;
+            }
+            ("POST", "/upgrade/ui") => {
+                // api_meta.go upgradeUI.
+                match &api.external_ui {
+                    None => {
+                        self.respond_error(&mut stream, api, 404, "external UI not enabled")
+                            .await;
+                    }
+                    Some(dir) => {
+                        self.log(LogLevel::Info, "upgrading external UI");
+                        let url = api
+                            .external_ui_download_url
+                            .clone()
+                            .unwrap_or_else(|| DEFAULT_EXTERNAL_UI_URL.to_string());
+                        match self
+                            .check_and_download_external_ui(api, dir, &url, true)
+                            .await
+                        {
+                            Ok(()) => {
+                                self.respond_json(&mut stream, api, 200, json!({"status": "ok"}))
+                                    .await;
+                            }
+                            Err(error) => {
+                                self.log(LogLevel::Error, format!("upgrade external UI: {error}"));
+                                self.respond_error(&mut stream, api, 500, &error.to_string())
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+            ("POST", "/script") => {
+                // script.go: upstream stub.
+                self.respond_error(&mut stream, api, 400, "not implemented")
+                    .await;
+            }
+            ("PATCH", "/script") => {
+                self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                    .await;
+            }
+            ("GET", "/profile/tracing") => {
+                // profile.go: upstream stub.
+                self.respond_error(&mut stream, api, 404, "Resource not found")
+                    .await;
+            }
+            ("POST", "/restart") => {
+                // api_meta.go restart: not mounted with a
+                // platform interface (libbox host).
+                if self.platform_host.load(Ordering::Relaxed) {
+                    self.respond_error(&mut stream, api, 404, "Resource not found")
+                        .await;
+                } else if self.restart_in_progress.swap(true, Ordering::Relaxed) {
+                    self.respond_error(&mut stream, api, 409, "restart already in progress")
+                        .await;
+                } else {
+                    self.respond_json(&mut stream, api, 200, json!({"status": "ok"}))
+                        .await;
+                    let _ = stream.flush().await;
+                    self.log(LogLevel::Info, "sing-box restarting");
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        restart_process();
+                    });
+                }
+            }
+            (method, path)
+                if path == "/observability/v1" || path.starts_with("/observability/v1/") =>
+            {
+                self.handle_observability(&mut stream, api, method, path, &request)
+                    .await;
+            }
+            ("GET", "/providers/proxies") => {
+                let value = self.providers_json();
+                self.respond_json(&mut stream, api, 200, value).await;
+            }
+            ("GET", "/group") => {
+                let groups: Vec<Value> = self
+                    .options
+                    .outbounds
+                    .iter()
+                    .filter(|o| !self.group_members(&o.tag).is_empty())
+                    .filter_map(|o| self.proxy_info_json(&o.tag))
+                    .collect();
+                self.respond_json(&mut stream, api, 200, json!({"groups": groups}))
+                    .await;
+            }
+            ("DELETE", "/connections") => {
+                for info in self.connections.lock().unwrap().values() {
+                    info.closed.store(true, Ordering::Relaxed);
+                }
+                self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                    .await;
+            }
+            ("GET", "/traffic") => {
+                self.stream_traffic(&mut stream, api, &request).await;
+            }
+            ("GET", "/logs") => {
+                self.stream_logs(&mut stream, api, &request).await;
+            }
+            _ => {
+                if (path.starts_with("/rules/") && request.method != "PUT")
+                    || (path.starts_with("/group/") && request.method != "GET")
+                {
+                    self.respond(&mut stream, api, 405, "text/plain", b"", "")
+                        .await;
+                } else if let Some(rest) = path.strip_prefix("/providers/rules/") {
+                    self.handle_rule_provider(&mut stream, api, &request, rest)
+                        .await;
+                } else if let Some(rest) = path.strip_prefix("/providers/proxies/") {
+                    self.handle_provider(&mut stream, api, &request, rest).await;
+                } else if let Some(rest) = path.strip_prefix("/group/") {
+                    // /group/{name} and /group/{name}/delay
+                    // (panels). The name is everything before a
+                    // trailing /delay, not the first path segment:
+                    // group/node tags may contain '/' (arriving
+                    // percent-encoded, decoded with the path), and
+                    // splitting on it 404'd those groups.
+                    if let Some(name) = rest.strip_suffix("/delay") {
+                        if self.outbound_type_name(name).is_none() {
+                            self.respond_error(&mut stream, api, 404, "Resource not found")
+                                .await;
+                        } else {
+                            self.handle_group_delay(&mut stream, api, &request, name)
+                                .await;
+                        }
+                    } else if self.outbound_type_name(rest).is_none() {
+                        self.respond_error(&mut stream, api, 404, "Resource not found")
+                            .await;
+                    } else {
+                        let info = self.proxy_info_json(rest).unwrap_or(Value::Null);
+                        self.respond_json(&mut stream, api, 200, info).await;
+                    }
+                } else if let Some(rest) = path.strip_prefix("/proxies/") {
+                    self.handle_proxy(&mut stream, api, &request, rest).await;
+                } else if let Some(id) = path.strip_prefix("/connections/") {
+                    if request.method == "DELETE" {
+                        if let Some(info) = self.connections.lock().unwrap().get(id) {
+                            info.closed.store(true, Ordering::Relaxed);
+                        }
+                        self.respond(&mut stream, api, 204, "text/plain", b"", "")
+                            .await;
+                    } else {
+                        // chi: known path, unregistered method.
+                        self.respond(&mut stream, api, 405, "text/plain", b"", "")
+                            .await;
+                    }
+                } else if matches!(
+                    path,
+                    "/" | "/version"
+                        | "/configs"
+                        | "/proxies"
+                        | "/rules"
+                        | "/connections"
+                        | "/providers/rules"
+                        | "/providers/proxies"
+                        | "/dns/query"
+                        | "/cache/fakeip/flush"
+                        | "/cache/dns/flush"
+                        | "/upgrade/ui"
+                        | "/script"
+                        | "/profile/tracing"
+                        | "/restart"
+                        | "/group"
+                        | "/traffic"
+                        | "/logs"
+                        | "/memory"
+                ) {
+                    // chi MethodNotAllowed (e.g. PUT /configs
+                    // without a ConfigChecker, configs.go).
+                    self.respond(&mut stream, api, 405, "text/plain", b"", "")
+                        .await;
+                } else {
+                    self.respond_error(&mut stream, api, 404, "Resource not found")
+                        .await;
+                }
+            }
+        }
+    }
+}
