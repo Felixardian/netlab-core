@@ -314,7 +314,7 @@ fn nft_exclude_rules(
                 options
                     .include_interface
                     .iter()
-                    .map(|i| i.clone())
+                    .cloned()
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -325,7 +325,7 @@ fn nft_exclude_rules(
                 options
                     .exclude_interface
                     .iter()
-                    .map(|i| i.clone())
+                    .cloned()
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -350,7 +350,7 @@ fn nft_exclude_rules(
                 options
                     .exclude_interface
                     .iter()
-                    .map(|i| i.clone())
+                    .cloned()
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -399,7 +399,7 @@ fn nft_exclude_rules(
     out.push_str("    ip6 daddr @inet6_local_address_set th dport != 53 return\n");
     out.push_str("    fib daddr type local th dport != 53 return\n");
     if options.exclude_mptcp {
-        out.push_str("    tcp option multipath exists return\n");
+        out.push_str("    tcp option mptcp exists return\n");
     }
     out
 }
@@ -512,7 +512,7 @@ pub fn render_nft(
         if !options.exclude_mptcp {
             // REDIRECT breaks MPTCP; drop unless excluded
             // (nftablesCreateExcludeRules NAT verdict).
-            rules.push_str("    tcp option multipath exists counter drop\n");
+            rules.push_str("    tcp option mptcp exists counter drop\n");
         }
         if hijack {
             if let Some(dns) = dns4 {
@@ -2538,7 +2538,7 @@ mod tests {
             "queue num 100 bypass",
             "ether saddr != { aa:bb:cc:dd:ee:ff }",
             "meta skuid { 1000 }",
-            "tcp option multipath exists return",
+            "tcp option mptcp exists return",
             "iifname \"bridge0\" return",
             "dnat ip to 172.19.0.2",
             "redirect to :12345",

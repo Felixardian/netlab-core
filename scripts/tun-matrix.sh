@@ -988,7 +988,7 @@ EOF
       grep -q "inet4_loopback_address_set" /tmp/sb-t-nft.txt &&
       grep -q "meta skuid" /tmp/sb-t-nft.txt &&
       grep -q "ether saddr" /tmp/sb-t-nft.txt &&
-      grep -q "tcp option multipath exists return" /tmp/sb-t-nft.txt &&
+      grep -q "tcp option mptcp exists return" /tmp/sb-t-nft.txt &&
       grep -q "veth9" /tmp/sb-t-nft.txt ||
       { cat /tmp/sb-t-nft.txt; false; }'
     check_data "T TCP echo to peer with excludes configured" \
