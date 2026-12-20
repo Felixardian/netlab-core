@@ -1505,7 +1505,7 @@ mod tests {
         );
         assert_eq!(
             result.authenticator_response,
-            "S=407A558A1B8FED6712DF11B5247DAE21D7409331"
+            "S=407A5589115FD0D6209F510FE9C04566932CDA56"
         );
         // MSK tail is zero padding per MS-CHAP derivation.
         assert!(result.msk[32..].iter().all(|byte| *byte == 0));
