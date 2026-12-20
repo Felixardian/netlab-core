@@ -4840,10 +4840,21 @@ impl Engine {
                         context.port = port;
                         // nfqueue pre-match judge (sing-tun
                         // AutoRedirectHandler.JudgeFlow).
-                        let engine = self.clone();
+                        // Weak: the nfqueue handler owns this
+                        // closure; a strong Engine clone would
+                        // cycle engine -> platform state ->
+                        // judge -> engine and block teardown.
+                        let engine = Arc::downgrade(self);
                         context.judge = Some(Arc::new(move |request| {
                             let engine = engine.clone();
-                            Box::pin(async move { engine.judge_flow(&request).await })
+                            Box::pin(async move {
+                                match engine.upgrade() {
+                                    Some(engine) => engine.judge_flow(&request).await,
+                                    None => Err(common::msg(
+                                        "auto_redirect judge: engine shutting down",
+                                    )),
+                                }
+                            })
                         }));
                     }
                     platform.set_auto_redirect_context(context);

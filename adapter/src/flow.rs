@@ -108,6 +108,9 @@ pub trait FlowPort: Send + Sync {
     fn detach_return(&self, return_path: &Arc<dyn FlowReturn>);
     /// Write already NAT-rewritten packets towards the peer.
     fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), CoreError>;
+    /// Explicit teardown (bridge backend removes its kernel
+    /// state); default no-op. Idempotent.
+    fn close(&self) {}
 }
 
 /// One judged flow (sing-tun `FlowVerdict` plus the accepted

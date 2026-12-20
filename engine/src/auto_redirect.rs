@@ -314,7 +314,7 @@ fn nft_exclude_rules(
                 options
                     .include_interface
                     .iter()
-                    .map(|i| format!("\"{i}\""))
+                    .map(|i| i.clone())
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -325,7 +325,7 @@ fn nft_exclude_rules(
                 options
                     .exclude_interface
                     .iter()
-                    .map(|i| format!("\"{i}\""))
+                    .map(|i| i.clone())
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -350,7 +350,7 @@ fn nft_exclude_rules(
                 options
                     .exclude_interface
                     .iter()
-                    .map(|i| format!("\"{i}\""))
+                    .map(|i| i.clone())
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -1995,6 +1995,10 @@ fn verdict_for(
 ) -> (u32, Option<u32>) {
     match action {
         Some(FlowAction::Bypass) => (NF_REPEAT, Some(output_mark)),
+        Some(FlowAction::Reject {
+            method: option::RejectMethod::Drop,
+            ..
+        }) => (NF_DROP, None),
         Some(FlowAction::Reject { .. }) => {
             if packet.protocol == 6 {
                 (NF_REPEAT, Some(reset_mark))

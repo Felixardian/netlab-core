@@ -361,7 +361,7 @@ if command -v nft >/dev/null 2>&1; then
 EOF
   if start_sb; then
     check "E nft table inet sing-box with redirect+mark chains" sh -c \
-      'nft list table inet sing-box | grep -q redirect && nft list table inet sing-box | grep -q "meta mark 0x00002024 return"'
+      'nft list table inet sing-box | grep -q redirect && nft list table inet sing-box | grep -q "meta mark 0x00002024 return"' || tail -20 "$WORK/sb.log"
     check "E fwmark policy rule to tun table" sh -c \
       'ip rule show | grep -q "fwmark 0x2023 lookup 2022"'
     check_data "E TCP echo via auto_redirect" \

@@ -108,6 +108,22 @@ impl Engine {
         Ok(())
     }
 
+    /// Explicit bridge teardown on shutdown: dispatcher
+    /// sessions may still hold port Arcs, so Drop alone does
+    /// not guarantee kernel-state cleanup before exit.
+    pub fn shutdown_bridges(&self) {
+        let ports: Vec<Arc<dyn FlowPort>> = self
+            .bridge_ports
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, port)| port)
+            .collect();
+        for port in ports {
+            port.close();
+        }
+    }
+
     pub(crate) fn bridge_port(&self, tag: &str) -> Option<Arc<dyn FlowPort>> {
         self.bridge_ports.lock().unwrap().get(tag).cloned()
     }
@@ -1087,6 +1103,9 @@ mod linux {
         fn interface_name(&self) -> Option<String> {
             Some(self.tun_name.clone())
         }
+        fn close(&self) {
+            self.cleanup();
+        }
         fn attach_return(&self, return_path: Arc<dyn FlowReturn>) -> Result<(), CoreError> {
             let mut returns = self.returns.lock().unwrap();
             if !returns.iter().any(|path| Arc::ptr_eq(path, &return_path)) {
@@ -1120,9 +1139,15 @@ mod linux {
         }
     }
 
-    impl Drop for BridgePort {
-        fn drop(&mut self) {
-            self.closed.store(true, Ordering::Relaxed);
+    impl BridgePort {
+        /// Idempotent kernel-state teardown; explicit close
+        /// (engine shutdown) and Drop both land here. The
+        /// closed flag doubles as the once-guard: read/egress
+        /// threads poll it, and a second call is a no-op.
+        fn cleanup(&self) {
+            if self.closed.swap(true, Ordering::Relaxed) {
+                return;
+            }
             self.remove_family(false);
             if self.v6.lock().unwrap().is_some() {
                 self.remove_family(true);
@@ -1145,6 +1170,12 @@ mod linux {
                 let _ = std::fs::write(path, value);
             }
             release_index(self.index);
+        }
+    }
+
+    impl Drop for BridgePort {
+        fn drop(&mut self) {
+            self.cleanup();
         }
     }
 

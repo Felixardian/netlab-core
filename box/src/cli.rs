@@ -336,6 +336,7 @@ fn run_generation(options: option::Options) -> Result<RunSignal, String> {
         for (_, handle) in tun_handles {
             handle.shutdown().await;
         }
+        engine.shutdown_bridges();
         Ok::<_, String>(signal)
     });
     // Dropping the runtime cancels listener/service tasks and
