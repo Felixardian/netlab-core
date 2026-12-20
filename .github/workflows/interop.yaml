@@ -12,6 +12,7 @@ on:
       - "engine/**"
       - "option/**"
       - "scripts/interop/**"
+      - "scripts/difftest/**"
       - ".github/workflows/interop.yaml"
 env:
   OFFICIAL_SINGBOX_VERSION: "1.15.0-beta.1"
@@ -72,6 +73,14 @@ jobs:
             --rust-bin "$PWD/target/release/sing-box" \
             --official-bin "$OFFICIAL_BIN" \
             --out-dir "$PWD/interop-logs"
+      - name: Run official differential test
+        run: |
+          mkdir -p interop-logs
+          python3 scripts/difftest/run_difftest.py \
+            --rust-bin "$PWD/target/release/sing-box" \
+            --official-bin "$OFFICIAL_BIN" \
+            --out "$PWD/interop-logs/difftest-results.md"
+          cat interop-logs/difftest-results.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload interop logs
         if: always()
         uses: actions/upload-artifact@v4
