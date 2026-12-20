@@ -536,7 +536,8 @@ impl SigningKey {
 
     fn sign(&self, message: &[u8], jws: bool) -> Result<Vec<u8>, CoreError> {
         let rng = aws_lc_rs::rand::SystemRandom::new();
-        let err = || msg("certificate provider: signing failed");
+        let kind = self.kind;
+        let err = move || msg(format!("certificate provider: signing failed ({kind:?})"));
         match self.kind {
             KeyKind::Ed25519 => {
                 let key = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(&self.pkcs8_der)
