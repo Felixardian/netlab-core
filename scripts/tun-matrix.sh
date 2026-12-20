@@ -584,7 +584,7 @@ if start_sb; then
   check "J stack log reports queue count + profile" sh -c \
     'grep -Eq "tcp engine: own, [0-9]+ queue\(s\), profile (Full|Compact)" '"$WORK"'/sb.log'
   check "J tun device exposes queue(s)" sh -c \
-    'ls -d /sys/class/net/sbtun0/queues/rx-* >/dev/null 2>&1'
+    'ip -d link show sbtun0 | grep -Eq "numrxqueues [0-9]+"'
   cat > "$WORK/bulk.py" <<'BULKPY'
 import socket, threading
 # 4 parallel flows x 1MiB echo: exercises ingress burst
