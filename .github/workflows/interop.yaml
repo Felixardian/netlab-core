@@ -13,10 +13,7 @@ on:
       - "option/**"
       - "scripts/interop/**"
       - "scripts/difftest/**"
-      - ".github/workflows/interop.yml"
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+      - ".github/workflows/interop.yaml"
 env:
   OFFICIAL_SINGBOX_VERSION: "1.15.0-beta.1"
   CARGO_PROFILE_DEV_DEBUG: "0"
