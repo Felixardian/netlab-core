@@ -982,3 +982,58 @@ async fn remote_provider_hung_fetch_times_out_and_releases_updating() {
     engine.refresh_provider("p").await.unwrap();
     std::env::remove_var("SING_BOX_PROVIDER_UPDATE_TIMEOUT_MS");
 }
+
+/// Initial fetch failure must not kill startup (prism.11: old-link
+/// Provider2 timed out and the whole service failed to start).
+/// No cache: start succeeds with empty nodes; with cache: cached
+/// nodes serve while the endpoint stalls. Manual update after
+/// recovery still works.
+#[tokio::test]
+async fn remote_provider_initial_stall_does_not_block_startup() {
+    let upstream = upstream_socks().await;
+    let subscription = format!(
+        r#"{{"outbounds":[{{"type":"socks","tag":"node","server":"127.0.0.1","server_port":{}}}]}}"#,
+        upstream.port()
+    );
+    let state = Arc::new(Mutex::new(RemoteState {
+        body: subscription,
+        etag: "v1".into(),
+        status: 0, // hang from the start: no cache yet
+        ..Default::default()
+    }));
+    let server = remote_server(state.clone()).await;
+    let cache_path = temp_path("initial-stall-cache.txt");
+    let _ = std::fs::remove_file(&cache_path);
+    let json = format!(
+        r#"{{
+          "outbounds": [{{"type":"direct","tag":"direct"}}],
+          "providers": [{{"type":"remote","tag":"p",
+                          "url":"http://{server}/sub",
+                          "path":{},
+                          "update_interval":"-1s",
+                          "health_check":{{"enabled":false}},
+                          "download_detour":"direct"}}],
+          "route": {{"final":"direct"}}
+        }}"#,
+        serde_json::to_string(&cache_path.to_string_lossy()).unwrap()
+    );
+    std::env::set_var("SING_BOX_PROVIDER_UPDATE_TIMEOUT_MS", "300");
+    // No cache + stalled endpoint: startup succeeds, empty nodes.
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_providers().await.unwrap();
+    assert!(engine.provider_nodes("p").is_empty());
+    // Endpoint recovers: manual update fills nodes + writes cache.
+    state.lock().unwrap().status = 200;
+    engine.refresh_provider("p").await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+    drop(engine);
+
+    // With cache + stalled endpoint again: cached nodes serve,
+    // startup still succeeds.
+    state.lock().unwrap().status = 0;
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_providers().await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+    std::env::remove_var("SING_BOX_PROVIDER_UPDATE_TIMEOUT_MS");
+    let _ = std::fs::remove_file(&cache_path);
+}

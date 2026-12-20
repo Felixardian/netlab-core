@@ -41,7 +41,13 @@
 //! updates start lazily on first dial instead of during UpdateNodes
 //! with rollback, health-check results are exposed per
 //! provider instead of a shared history storage, default User-Agent is
-//! `sing-box` without a version suffix.
+//! `sing-box` without a version suffix. Initial remote fetch failure
+//! is non-fatal (reF1nd-testing remote.go StartContext returns the
+//! initial fetch error when neither cache nor initial_path loaded,
+//! with a 60s fetch timeout): a dead/old subscription link must not
+//! kill the whole startup, so startup waits at most 5s for the
+//! initial fetch, then starts with cached/empty nodes and retries
+//! in the background with backoff, mirroring remote rule-sets.
 
 use crate::Engine;
 use common::{msg, CoreError};
@@ -595,9 +601,63 @@ impl Engine {
                         }
                     }
                     if !loaded_from_cache {
-                        self.fetch_remote(&provider.tag).await.map_err(|e| {
-                            msg(format!("initial outbound provider: {}: {e}", provider.tag))
-                        })?;
+                        // Non-fatal initial fetch (module deviation
+                        // note): reF1nd returns this error and kills
+                        // startup; a stalled old-link provider
+                        // (prism.11) must not. Bound the startup
+                        // wait to 5s, start with empty nodes, and
+                        // retry in the background with backoff.
+                        let initial = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            self.fetch_remote(&provider.tag),
+                        )
+                        .await
+                        .map_err(|_| msg("initial fetch timed out after 5s"))
+                        .and_then(|result| result);
+                        if let Err(error) = initial {
+                            self.log_tagged(
+                                common::LogLevel::Warn,
+                                "provider",
+                                format!(
+                                    "initial outbound provider {} fetch failed: {error}; starting with empty nodes, retrying in background",
+                                    provider.tag
+                                ),
+                            );
+                            let weak = Arc::downgrade(self);
+                            let tag = provider.tag.clone();
+                            tokio::spawn(async move {
+                                for delay_secs in [5u64, 15, 30, 60, 300] {
+                                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                                    let Some(engine) = weak.upgrade() else {
+                                        return;
+                                    };
+                                    if !engine.provider_nodes(&tag).is_empty() {
+                                        return;
+                                    }
+                                    match engine.fetch_remote(&tag).await {
+                                        Ok(()) => {
+                                            engine.log_tagged(
+                                                common::LogLevel::Info,
+                                                "provider",
+                                                format!(
+                                                    "provider {tag} loaded after initial fetch retry"
+                                                ),
+                                            );
+                                            return;
+                                        }
+                                        Err(error) => {
+                                            engine.log_tagged(
+                                                common::LogLevel::Warn,
+                                                "provider",
+                                                format!(
+                                                    "provider {tag} initial fetch retry failed: {error}"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                        }
                     } else if normalize_update_interval(update_interval.as_deref())
                         .is_some_and(|interval| cache_age.is_none_or(|age| age >= interval))
                     {
@@ -800,10 +860,10 @@ impl Engine {
         // WebUI). The fetch itself is time-bounded: a stalled
         // subscription endpoint (no response headers/body)
         // otherwise held the mark forever, since the HTTP
-        // exchange has no overall deadline. Deviation: the
-        // official http.Client has no Timeout either, but Go's
-        // transport bounds header wait; 10s bounds the whole
-        // fetch here.
+        // exchange has no overall deadline. The bound matches
+        // reF1nd-testing remote.go defaultProviderFetchTimeout
+        // (60s); prism.11's 10s bound made slow-but-alive
+        // subscriptions fail initial fetch and kill startup.
         struct UpdatingGuard<'a> {
             engine: &'a Engine,
             tag: &'a str,
@@ -831,7 +891,7 @@ impl Engine {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map(Duration::from_millis)
-            .unwrap_or(Duration::from_secs(10));
+            .unwrap_or(Duration::from_secs(60));
         let result = tokio::time::timeout(
             bound,
             self.fetch_remote_inner(
