@@ -802,6 +802,10 @@ impl Engine {
         if let Some(error) = self.provider_load_error.lock().unwrap().clone() {
             return Err(msg(error));
         }
+        // Initial fetches run concurrently across providers
+        // (like rule-sets): sequential 5s bounds stacked to
+        // 15s+ with several uncached providers.
+        let mut initial_joins = Vec::new();
         for provider in self.options.providers.clone() {
             match &provider.kind {
                 ProviderKind::Inline { health_check, .. } => {
@@ -951,67 +955,11 @@ impl Engine {
                         }
                     }
                     if !loaded_from_cache {
-                        // Non-fatal initial fetch (module deviation
-                        // note): reF1nd returns this error and kills
-                        // startup; a stalled old-link provider
-                        // (prism.11) must not. Bound the startup
-                        // wait to 5s, start with empty nodes, and
-                        // retry in the background with backoff.
-                        let initial = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            self.fetch_remote(&provider.tag),
-                        )
-                        .await
-                        .map_err(|_| msg("initial fetch timed out after 5s"))
-                        .and_then(|result| result);
-                        if let Err(error) = initial {
-                            self.log_tagged(
-                                common::LogLevel::Warn,
-                                "provider",
-                                format!(
-                                    "initial outbound provider {} fetch failed: {error}; starting with empty nodes, retrying in background",
-                                    provider.tag
-                                ),
-                            );
-                            let weak = Arc::downgrade(self);
-                            let tag = provider.tag.clone();
-                            let cancel = self.providers_cancel_token();
-                            tokio::spawn(async move {
-                                for delay_secs in [5u64, 15, 30, 60, 300] {
-                                    tokio::select! {
-                                        _ = cancel.cancelled() => return,
-                                        _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
-                                    }
-                                    let Some(engine) = weak.upgrade() else {
-                                        return;
-                                    };
-                                    if !engine.provider_nodes(&tag).is_empty() {
-                                        return;
-                                    }
-                                    match engine.fetch_remote(&tag).await {
-                                        Ok(()) => {
-                                            engine.log_tagged(
-                                                common::LogLevel::Info,
-                                                "provider",
-                                                format!(
-                                                    "provider {tag} loaded after initial fetch retry"
-                                                ),
-                                            );
-                                            return;
-                                        }
-                                        Err(error) => {
-                                            engine.log_tagged(
-                                                common::LogLevel::Warn,
-                                                "provider",
-                                                format!(
-                                                    "provider {tag} initial fetch retry failed: {error}"
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }
-                            });
-                        }
+                        let engine = self.clone();
+                        let tag = provider.tag.clone();
+                        initial_joins.push(tokio::spawn(async move {
+                            engine.initial_fetch_bounded(&tag).await;
+                        }));
                     } else if normalize_update_interval(update_interval.as_deref())
                         .is_some_and(|interval| cache_age.is_none_or(|age| age >= interval))
                     {
@@ -1040,7 +988,62 @@ impl Engine {
                 }
             }
         }
+        for join in initial_joins {
+            let _ = join.await;
+        }
         Ok(())
+    }
+
+    /// Non-fatal initial fetch (module deviation note): reF1nd
+    /// returns this error and kills startup; a stalled old-link
+    /// provider (prism.11) must not. Bound the startup wait to
+    /// 5s, start with empty nodes, retry in background.
+    async fn initial_fetch_bounded(self: &Arc<Self>, tag: &str) {
+        let initial = tokio::time::timeout(Duration::from_secs(5), self.fetch_remote(tag))
+            .await
+            .map_err(|_| msg("initial fetch timed out after 5s"))
+            .and_then(|result| result);
+        if let Err(error) = initial {
+            self.log_tagged(
+                common::LogLevel::Warn,
+                "provider",
+                format!(
+                    "initial outbound provider {tag} fetch failed: {error}; starting with empty nodes, retrying in background"
+                ),
+            );
+            let weak = Arc::downgrade(self);
+            let tag = tag.to_string();
+            let cancel = self.providers_cancel_token();
+            tokio::spawn(async move {
+                for delay_secs in [5u64, 15, 30, 60, 300] {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+                    }
+                    let Some(engine) = weak.upgrade() else { return };
+                    if !engine.provider_nodes(&tag).is_empty() {
+                        return;
+                    }
+                    match engine.fetch_remote(&tag).await {
+                        Ok(()) => {
+                            engine.log_tagged(
+                                common::LogLevel::Info,
+                                "provider",
+                                format!("provider {tag} loaded after initial fetch retry"),
+                            );
+                            return;
+                        }
+                        Err(error) => {
+                            engine.log_tagged(
+                                common::LogLevel::Warn,
+                                "provider",
+                                format!("provider {tag} initial fetch retry failed: {error}"),
+                            );
+                        }
+                    }
+                }
+            });
+        }
     }
 
     fn load_cached_remote(&self, tag: &str, content: &str) -> Result<(), CoreError> {

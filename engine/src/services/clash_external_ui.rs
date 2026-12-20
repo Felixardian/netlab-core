@@ -269,7 +269,22 @@ impl Engine {
                 "create external UI http client: external_ui_http_client conflicts with deprecated external_ui_download_detour field",
             ));
         }
-        self.start_external_ui(&api).await;
+        // External UI download must not block startup: with an
+        // empty ui directory (cache cleared) the synchronous
+        // check downloaded the dashboard zip inside the services
+        // stage with a 300s bound, so a stalled direct download
+        // left the client in "starting" for minutes before TUN
+        // even opened (prism.13). Deviation from upstream
+        // server.go (download inside Start): run it behind
+        // startup; the listener binds immediately and the UI
+        // serves once the download lands.
+        {
+            let engine = self.clone();
+            let api_bg = api.clone();
+            tokio::spawn(async move {
+                engine.start_external_ui(&api_bg).await;
+            });
+        }
         let listener = common::bind_tcp_listener_str(&controller)
             .await
             .map_err(|e| msg(format!("external controller listen error: {e}")))?;

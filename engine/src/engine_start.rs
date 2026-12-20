@@ -89,6 +89,11 @@ impl Engine {
             ),
         );
         let stage = std::time::Instant::now();
+        self.log_tagged(
+            common::LogLevel::Info,
+            "router",
+            "startup stage services: begin".to_string(),
+        );
         let result = self.start_services().await;
         self.log_startup_stage("services", stage, &result);
         result?;
@@ -103,14 +108,29 @@ impl Engine {
         // killed startup even though the intended proxy node
         // was available in the provider cache.
         let stage = std::time::Instant::now();
+        self.log_tagged(
+            common::LogLevel::Info,
+            "router",
+            "startup stage providers: begin".to_string(),
+        );
         let result = self.start_providers().await;
         self.log_startup_stage("providers", stage, &result);
         result?;
         let stage = std::time::Instant::now();
+        self.log_tagged(
+            common::LogLevel::Info,
+            "router",
+            "startup stage rule-sets: begin".to_string(),
+        );
         let result = self.start_rule_sets().await;
         self.log_startup_stage("rule-sets", stage, &result);
         result?;
         let stage = std::time::Instant::now();
+        self.log_tagged(
+            common::LogLevel::Info,
+            "router",
+            "startup stage endpoints: begin".to_string(),
+        );
         let result = self.start_endpoints().await;
         self.log_startup_stage("endpoints", stage, &result);
         result?;
@@ -185,6 +205,11 @@ impl Engine {
             }
         }
         let stage = std::time::Instant::now();
+        self.log_tagged(
+            common::LogLevel::Info,
+            "router",
+            "startup stage inbounds: begin".to_string(),
+        );
         let addrs = match self.start_all_inbounds().await {
             Ok(addrs) => {
                 self.log_startup_stage("inbounds", stage, &Ok(()));

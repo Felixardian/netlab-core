@@ -957,6 +957,48 @@ async fn external_ui_download_serve_and_failure_does_not_block() {
     assert!(body.contains("not ready"), "{body}");
 }
 
+/// prism.13: empty external_ui dir + stalled dashboard
+/// download must not block startup (was synchronous in the
+/// services stage with a 300s bound: "starting" for minutes).
+#[tokio::test]
+async fn external_ui_stalled_download_does_not_block_startup() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = server.accept().await {
+            held.push(stream); // accept, never respond
+        }
+    });
+    let base = temp_dir("external-ui-stall");
+    let ui_dir = base.join("ui");
+    let config = format!(
+        r#"{{
+          "log": {{"level": "info"}},
+          "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "route": {{"final": "direct"}},
+          "experimental": {{
+            "clash_api": {{
+              "external_controller": "127.0.0.1:0",
+              "external_ui": {ui:?},
+              "external_ui_download_url": "http://{server_addr}/gh-pages.zip"
+            }}
+          }}
+        }}"#,
+        ui = ui_dir.to_string_lossy()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    let started = std::time::Instant::now();
+    tokio::time::timeout(std::time::Duration::from_secs(10), engine.start_inbounds())
+        .await
+        .expect("startup blocked on external UI download")
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let api = engine.clash_api_addr().expect("clash api bound");
+    let (status, _) = http(api, "GET", "/version", None, None).await;
+    assert_eq!(status, 200);
+}
+
 /// Selection of a provider node must survive restart: providers
 /// load after services, so membership validation at cache
 /// restore time dropped it and the group reset to default.
