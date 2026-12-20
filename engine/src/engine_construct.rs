@@ -32,7 +32,6 @@ impl Engine {
         // experimental/clashmode: default mode + mode list from
         // route/DNS rule clash_mode conditions.
         let (clash_mode, mode_list) = Self::initial_clash_mode(&options);
-        let processing = processing::Processing::new(&options);
         let rule_uuids: Vec<String> = (0..options.route.rules.len())
             .map(|_| new_rule_uuid())
             .collect();
@@ -141,7 +140,6 @@ impl Engine {
             owner_cache: Mutex::new(HashMap::new()),
             local_dns_transport: Mutex::new(None),
             require_local_dns_transport: AtomicBool::new(false),
-            processing,
             service_addrs: Mutex::new(HashMap::new()),
             ssm_states: Mutex::new(HashMap::new()),
             oom_state: Arc::new(service_runtime::OomState::default()),

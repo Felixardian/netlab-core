@@ -5,8 +5,8 @@
 //! `option/naive.go`, `option/hysteria.go`, `option/hysteria2.go`,
 //! `option/tuic.go`, `option/snell.go`, `option/redir.go`,
 //! `option/cloudflared.go`, `option/tailcat.go`, `option/tls.go`
-//! InboundTLSOptions; SBR extension `ebpf` from Felixardian/sing-box
-//! branch SBR `constant/proxy.go` + `include/ebpf*.go`).
+//! InboundTLSOptions. The SBR `ebpf` inbound was removed
+//! 2026-12-20 by user decision (see the parse branch).
 //!
 //! Legacy inbound sniff fields are rejected with the official
 //! message (sniffing is a route rule action since 1.11, removed
@@ -755,8 +755,8 @@ pub enum InboundKind {
     /// endpoint-bound and not ported; startup errors explicitly
     /// listing every such inbound (redirect/tproxy need original
     /// destination syscalls, cloudflared/tailcat need their
-    /// control planes, ebpf is the SBR kernel module, hysteria v1
-    /// and snell servers are not ported yet).
+    /// control planes, hysteria v1 and snell servers are not
+    /// ported yet).
     Unimplemented {
         type_name: String,
         reason: String,
@@ -1940,22 +1940,14 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             }
         }
         "ebpf" => {
-            // SBR extension (option/ebpf.go): fields validated
-            // by inout_validate; enum checks here, runtime
-            // explicit unimplemented (user: 先不要).
-            let fakeip_icmp = get_str(obj, "fakeip_icmp").unwrap_or_default();
-            if !matches!(fakeip_icmp.as_str(), "" | "off" | "reply") {
-                return Err(invalid(format!(
-                    "ebpf inbound: unknown fakeip_icmp: {fakeip_icmp}"
-                )));
-            }
-            let _ = parse_network_list(obj, "ebpf inbound")?;
-            InboundKind::Unimplemented {
-                type_name: ty.clone(),
-                reason:
-                    "ebpf inbound (SBR extension) requires the eBPF kernel module, unimplemented"
-                        .into(),
-            }
+            // Removed 2026-12-20 by user decision. Official/SBR
+            // sing-box has this inbound type (option/ebpf.go,
+            // with_ebpf build); rejecting it is a deliberate
+            // deviation, stated explicitly instead of a generic
+            // unknown-type error.
+            return Err(invalid(
+                "ebpf inbound was removed from this kernel and is not supported; remove it from the configuration",
+            ));
         }
         other => return Err(invalid(format!("unknown inbound type: {other}"))),
     };

@@ -14,7 +14,8 @@ kernel only.
    stated explicitly with a reason — never invent semantics from memory.
 2. **No Concord/mihomo code or model.** No Clash config/Profile anywhere.
 3. **Coverage accounting:** official 49 type names (`constant/proxy.go`);
-   SBR extensions (cns, ebpf, loadbalance, pass) counted separately.
+   SBR extensions (cns, loadbalance, pass) counted separately
+   (ebpf inbound removed 2026-12-20; explicit parse error).
 4. **Unimplemented means explicit error**, listing all problems at once.
    Never silently accept, skip, or fake support.
 5. Each increment: compiles, tests, runs end-to-end where applicable;

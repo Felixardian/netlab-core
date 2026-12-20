@@ -313,7 +313,9 @@ int32_t sbffi_send_notification(SbService *service, const char *identifier,
                                 const char *type_name, int32_t type_id,
                                 const char *title, const char *body,
                                 const char *open_url, char **err_out);
-/* SBR deep processing: MitM CA, modules, scripts. */
+/* Removed MitM/modules/scripts extension: same-name stubs.
+   CA/module/script-task calls error explicitly; status and
+   setter calls are inert. See ffi/README.md. */
 int32_t sbffi_mitm_generate_ca(char **out_json, char **err_out);
 int32_t sbffi_needs_mitm_ca(const char *config, int32_t *out_needs,
                             char **err_out);

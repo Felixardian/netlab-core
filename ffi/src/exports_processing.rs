@@ -1,35 +1,33 @@
 // Split out of the former single-file module (move-only);
 // items are re-exported from the parent module.
+//
+// The MitM/http_rewrite/scripts/modules deep-processing
+// extension was removed from this kernel (2026-12-20, user
+// decision; official sing-box has no such fields). These FFI
+// entry points keep their names/signatures so existing hosts
+// still link: status/notification calls are inert, calls that
+// would have created CA material, listed modules or run
+// script tasks fail explicitly. A config carrying non-empty
+// experimental.mitm/http_rewrite/scripts/modules fails at
+// parse (option::parse_experimental).
 
 #[allow(unused_imports)]
 use super::*;
 
-/// SBR `GenerateUICaptureCA` equivalent for hosts without a
-/// keystore signer: generates a P-256 CA and returns JSON
-/// `{cert_pem, cert_der_b64, key_pem}`. The host must store
-/// key_pem privately (SBR keeps the key in Android Keystore and
-/// only exports the certificate; see sbffi_service_set_mitm_ca).
+pub(crate) const REMOVED_PROCESSING: &str =
+    "MitM/http_rewrite/scripts/modules were removed from this kernel and are not supported";
+
+/// Removed: no MitM CA is generated anymore.
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_mitm_generate_ca(
-    out: *mut *mut c_char,
+    _out: *mut *mut c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
-    guard(err_out, || match engine::processing::generate_ca() {
-        Ok(ca) => {
-            let value = json!({
-                "cert_pem": ca.cert_pem,
-                "cert_der_b64": engine::processing::base64_encode(&ca.cert_der),
-                "key_pem": ca.key_pem,
-            });
-            write_out(out, &value.to_string());
-            SBFFI_OK
-        }
-        Err(error) => fail(err_out, SBFFI_ERROR, error.to_string()),
-    })
+    guard(err_out, || fail(err_out, SBFFI_ERROR, REMOVED_PROCESSING))
 }
 
-/// SBR `NeedsUIMITMCA`: does this config (after module
-/// expansion) enable MitM with at least one host?
+/// Removed extension: no config needs a MitM CA. Configs with
+/// non-empty removed fields fail at parse; report that error.
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_needs_mitm_ca(
     config: *const c_char,
@@ -41,11 +39,11 @@ pub unsafe extern "C" fn sbffi_needs_mitm_ca(
             Ok(config) => config,
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
         };
-        match option::needs_mitm_ca(&config) {
-            Ok(needs) => {
+        match option::parse(&config) {
+            Ok(_) => {
                 if !out_needs.is_null() {
                     // SAFETY: caller-provided out pointer.
-                    unsafe { *out_needs = i32::from(needs) };
+                    unsafe { *out_needs = 0 };
                 }
                 SBFFI_OK
             }
@@ -54,69 +52,27 @@ pub unsafe extern "C" fn sbffi_needs_mitm_ca(
     })
 }
 
-/// Supply the MitM CA (libbox OverrideOptions MitmCertificate +
-/// signer; here cert + PKCS#8 key PEM for hosts without a
-/// keystore signer). Call before start; also applies to a
-/// running engine.
+/// Inert: there is no MitM CA to supply. Accepted so hosts
+/// that unconditionally install a CA still start; a config
+/// enabling MitM fails at parse instead.
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_service_set_mitm_ca(
-    service: *mut SbService,
-    cert_pem: *const c_char,
-    key_pem: *const c_char,
-    err_out: *mut *mut c_char,
+    _service: *mut SbService,
+    _cert_pem: *const c_char,
+    _key_pem: *const c_char,
+    _err_out: *mut *mut c_char,
 ) -> i32 {
-    let cert_pem = match cstr_to_string(cert_pem) {
-        Ok(value) => value,
-        Err(message) => return fail(err_out, SBFFI_INVALID, message),
-    };
-    let key_pem = match cstr_to_string(key_pem) {
-        Ok(value) => value,
-        Err(message) => return fail(err_out, SBFFI_INVALID, message),
-    };
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            if let Some(engine) = &inner.engine {
-                engine
-                    .set_mitm_ca(&cert_pem, &key_pem)
-                    .map_err(|e| e.to_string())?;
-            }
-            inner.mitm_cert_pem = Some(cert_pem);
-            inner.mitm_key_pem = Some(key_pem);
-            Ok(None)
-        },
-        std::ptr::null_mut(),
-    )
+    SBFFI_OK
 }
 
-/// Script persistent-store directory (libbox OverrideOptions
-/// ProcessingDirectory). Call before start.
+/// Inert: no script persistent store anymore.
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_service_set_processing_directory(
-    service: *mut SbService,
-    directory: *const c_char,
-    err_out: *mut *mut c_char,
+    _service: *mut SbService,
+    _directory: *const c_char,
+    _err_out: *mut *mut c_char,
 ) -> i32 {
-    let directory = match cstr_to_string(directory) {
-        Ok(value) => value,
-        Err(message) => return fail(err_out, SBFFI_INVALID, message),
-    };
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            if let Some(engine) = &inner.engine {
-                engine
-                    .processing
-                    .set_store_directory(&directory)
-                    .map_err(|e| e.to_string())?;
-            }
-            inner.processing_directory = Some(directory);
-            Ok(None)
-        },
-        std::ptr::null_mut(),
-    )
+    SBFFI_OK
 }
 
 /// libbox SetupOptions.WorkingPath. Call before start.
@@ -141,26 +97,46 @@ pub unsafe extern "C" fn sbffi_service_set_working_directory(
     )
 }
 
-/// SBR `ReadUICaptureStatus`: processing state JSON
-/// (mitmActive/rewriteActive/scriptsActive/rule counts).
+/// Inactive processing status shape (extension removed).
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_processing_status(
-    service: *mut SbService,
+    _service: *mut SbService,
     out: *mut *mut c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            let engine = inner.ensure_engine()?;
-            Ok(Some(engine.processing_status().to_string()))
-        },
-        out,
-    )
+    guard(err_out, || {
+        write_out(
+            out,
+            &json!({
+                "backend": "HTTP",
+                "active": false,
+                "rewriteActive": false,
+                "rewriteRules": 0,
+                "mitmActive": false,
+                "scriptsActive": false,
+                "scriptRules": 0,
+                "streamRules": 0,
+                "cronJobs": 0,
+                "eventJobs": 0,
+                "genericJobs": 0,
+                "connections": 0,
+                "skipped": 0,
+                "tlsOpened": 0,
+                "tlsFailed": 0,
+                "tlsNoRequest": 0,
+                "blockedQUIC": 0,
+                "plaintextConnections": 0,
+                "plaintextBytes": 0,
+                "parsedRequests": 0,
+            })
+            .to_string(),
+        );
+        SBFFI_OK
+    })
 }
 
-/// Stored module list with enable state (experimental.modules).
+/// Removed extension: the stored module list is always empty
+/// (a config with non-empty modules fails at parse).
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_modules(
     config: *const c_char,
@@ -173,30 +149,8 @@ pub unsafe extern "C" fn sbffi_modules(
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
         };
         match option::parse(&config) {
-            Ok(options) => {
-                let modules: Vec<Value> = options
-                    .experimental
-                    .modules
-                    .iter()
-                    .map(|module| {
-                        let parsed = option::read_module(module);
-                        json!({
-                            "id": module.id,
-                            "name": if parsed.name.is_empty() {
-                                module.name.clone().unwrap_or_default()
-                            } else {
-                                parsed.name.clone()
-                            },
-                            "url": module.url,
-                            "enabled": module.enabled,
-                            "supported": parsed.supported,
-                            "error": parsed.error,
-                            "hasScripts": parsed.has_scripts,
-                            "updatedAt": module.updated_at,
-                        })
-                    })
-                    .collect();
-                write_out(out, &Value::Array(modules).to_string());
+            Ok(_) => {
+                write_out(out, "[]");
                 SBFFI_OK
             }
             Err(error) => fail(err_out, SBFFI_ERROR, error.to_string()),
@@ -204,103 +158,44 @@ pub unsafe extern "C" fn sbffi_modules(
     })
 }
 
-/// SBR `DescribeProfileModule`.
+/// Removed: modules are not supported.
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_describe_module(
-    config: *const c_char,
-    id: *const c_char,
-    out: *mut *mut c_char,
+    _config: *const c_char,
+    _id: *const c_char,
+    _out: *mut *mut c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
-    guard(err_out, || {
-        let config = match cstr_to_string(config) {
-            Ok(config) => config,
-            Err(message) => return fail(err_out, SBFFI_INVALID, message),
-        };
-        let id = match cstr_to_string(id) {
-            Ok(value) => value,
-            Err(message) => return fail(err_out, SBFFI_INVALID, message),
-        };
-        match option::describe_module(&config, &id) {
-            Ok(value) => {
-                write_out(out, &value.to_string());
-                SBFFI_OK
-            }
-            Err(error) => fail(err_out, SBFFI_ERROR, error.to_string()),
-        }
-    })
+    guard(err_out, || fail(err_out, SBFFI_ERROR, REMOVED_PROCESSING))
 }
 
-/// SBR `DescribeProfileModulePanels`.
+/// Removed: modules are not supported.
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_module_panels(
-    config: *const c_char,
-    out: *mut *mut c_char,
+    _config: *const c_char,
+    _out: *mut *mut c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
-    guard(err_out, || {
-        let config = match cstr_to_string(config) {
-            Ok(config) => config,
-            Err(message) => return fail(err_out, SBFFI_INVALID, message),
-        };
-        match option::expand_modules_with_panels(&config) {
-            Ok((_, panels)) => {
-                write_out(out, &Value::Array(panels).to_string());
-                SBFFI_OK
-            }
-            Err(error) => fail(err_out, SBFFI_ERROR, error.to_string()),
-        }
-    })
+    guard(err_out, || fail(err_out, SBFFI_ERROR, REMOVED_PROCESSING))
 }
 
-/// Run one generic/event/cron script task by index (panel taps).
+/// Removed: script tasks are not supported.
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_run_script_task(
-    service: *mut SbService,
-    kind: *const c_char,
-    index: i32,
+    _service: *mut SbService,
+    _kind: *const c_char,
+    _index: i32,
     err_out: *mut *mut c_char,
 ) -> i32 {
-    let kind = match cstr_to_string(kind) {
-        Ok(value) => value,
-        Err(message) => return fail(err_out, SBFFI_INVALID, message),
-    };
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            let engine = inner.ensure_engine()?;
-            let index = usize::try_from(index)
-                .map_err(|_| "script task index must be non-negative".to_string())?;
-            engine
-                .run_script_task(&kind, index)
-                .map_err(|e| e.to_string())?;
-            Ok(None)
-        },
-        std::ptr::null_mut(),
-    )
+    guard(err_out, || fail(err_out, SBFFI_ERROR, REMOVED_PROCESSING))
 }
 
-/// Fire a script lifecycle event (network-changed /
-/// engine-started / profile-reloaded).
+/// Inert: script lifecycle events have no subscribers.
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_notify_script_event(
-    service: *mut SbService,
-    event: *const c_char,
-    err_out: *mut *mut c_char,
+    _service: *mut SbService,
+    _event: *const c_char,
+    _err_out: *mut *mut c_char,
 ) -> i32 {
-    let event = match cstr_to_string(event) {
-        Ok(value) => value,
-        Err(message) => return fail(err_out, SBFFI_INVALID, message),
-    };
-    with_service(
-        service,
-        err_out,
-        |inner| {
-            let engine = inner.ensure_engine()?;
-            engine.notify_script_event(&event);
-            Ok(None)
-        },
-        std::ptr::null_mut(),
-    )
+    SBFFI_OK
 }

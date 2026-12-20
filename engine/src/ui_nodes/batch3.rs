@@ -328,16 +328,20 @@ fn set_lan_inner(config: &str, enabled: bool, initial_port: i32) -> UiResult<Str
 // ---------------------------------------------------------------------
 // ui_capture_migration.go
 
-/// `RemoveUIRetiredCaptureOptions`: drop `experimental.http_debug`
-/// and relocate nested `http_rewrite.mitm`/`http_rewrite.scripts`
-/// to `experimental.mitm`/`experimental.scripts` without widening
-/// their enabled scope. No markers -> input unchanged.
+/// `RemoveUIRetiredCaptureOptions`: drop the retired
+/// deep-processing fields (`experimental.http_debug` and the
+/// removed mitm/http_rewrite/scripts/modules extension) from a
+/// stored profile. No markers -> input unchanged. This is the
+/// host-invoked cleanup path; parsing a config that still
+/// carries non-empty removed fields errors explicitly instead
+/// of silently dropping user data.
 pub fn remove_retired_capture_options(content: &str) -> Result<String, String> {
     remove_retired_inner(content).map_err(|error| error.message)
 }
 
 fn remove_retired_inner(content: &str) -> UiResult<String> {
-    if !content.contains("http_debug") && !content.contains("http_rewrite") {
+    const RETIRED: [&str; 5] = ["http_debug", "mitm", "http_rewrite", "scripts", "modules"];
+    if !RETIRED.iter().any(|name| content.contains(name)) {
         return Ok(content.to_string());
     }
     let mut root = decode_object(content)?;
@@ -347,134 +351,17 @@ fn remove_retired_inner(content: &str) -> UiResult<String> {
         }
         return err("experimental must be a JSON object");
     };
-    let retired = experimental.get("http_debug").is_some();
-    let changed = migrate_processing(&mut experimental)?;
-    if !retired && !changed {
+    let mut changed = false;
+    for name in RETIRED {
+        changed |= experimental.get(name).is_some();
+        experimental.remove(name);
+    }
+    if !changed {
         return Ok(content.to_string());
     }
-    experimental.remove("http_debug");
     root.set("experimental", Value::Object(experimental));
     Ok(encode(&Value::Object(root), false))
 }
-
-fn migrate_processing(experimental: &mut Object) -> UiResult<bool> {
-    let Some(Value::Object(mut rewrite)) = experimental.get("http_rewrite").cloned() else {
-        if experimental.get("http_rewrite").is_none() {
-            return Ok(false);
-        }
-        return err("experimental.http_rewrite must be a JSON object");
-    };
-    let has_mitm = rewrite.get("mitm").is_some();
-    let has_scripts = rewrite.get("scripts").is_some();
-    if !has_mitm && !has_scripts {
-        return Ok(false);
-    }
-    let enabled = match rewrite.get("enabled") {
-        None => false,
-        Some(Value::Bool(value)) => *value,
-        Some(_) => return err("http_rewrite.enabled must be a boolean"),
-    };
-    let scope: Vec<(&str, Value)> = ["ports", "packages"]
-        .into_iter()
-        .filter_map(|key| rewrite.get(key).map(|value| (key, value.clone())))
-        .collect();
-    let copy_scope = |target: &mut Object| {
-        for (key, value) in &scope {
-            target.set(key, value.clone());
-        }
-    };
-    if has_mitm {
-        if experimental.get("mitm").is_some() {
-            return err(
-                "both experimental.mitm and http_rewrite.mitm exist; merge MITM settings before saving",
-            );
-        }
-        let mut mitm = match rewrite.get("mitm") {
-            Some(Value::Object(object)) => object.clone(),
-            Some(Value::Null) => Object::new(),
-            _ => return err("http_rewrite.mitm must be a JSON object"),
-        };
-        let exclusions = match mitm.get("excluded_hosts") {
-            None => Vec::new(),
-            Some(Value::List(list)) => list.clone(),
-            Some(_) => return err("mitm.excluded_hosts must be an array"),
-        };
-        mitm.remove("excluded_hosts");
-        // Subtracting a hostname from a wildcard cannot be
-        // represented as an allowlist; disable until reviewed.
-        if !enabled || !exclusions.is_empty() {
-            mitm.set("enabled", Value::Bool(false));
-        }
-        copy_scope(&mut mitm);
-        let ports_empty = match mitm.get("ports") {
-            None => true,
-            Some(Value::List(list)) => list.is_empty(),
-            Some(_) => return err("mitm.ports must be an array"),
-        };
-        if ports_empty {
-            mitm.set(
-                "ports",
-                Value::List(vec![
-                    int_value(80),
-                    int_value(443),
-                    int_value(8080),
-                    int_value(8443),
-                ]),
-            );
-        }
-        experimental.set("mitm", Value::Object(mitm));
-        rewrite.remove("mitm");
-    }
-    if has_scripts {
-        if experimental.get("scripts").is_some() {
-            return err(
-                "both experimental.scripts and http_rewrite.scripts exist; merge scripts before saving",
-            );
-        }
-        let rules = match rewrite.get("scripts") {
-            Some(Value::List(list)) => list.clone(),
-            _ => return err("http_rewrite.scripts must be an array"),
-        };
-        let mut scripts = Object::new();
-        scripts.set("http", Value::List(rules.clone()));
-        scripts.set("enabled", Value::Bool(enabled));
-        copy_scope(&mut scripts);
-        if let Some(value) = rewrite.get("max_body_bytes") {
-            scripts.set("max_body_bytes", value.clone());
-        }
-        // Copy only referenced script resources; large static
-        // response bodies stay in http_rewrite.
-        let resources = match rewrite.get("resources") {
-            None => Object::new(),
-            Some(Value::Object(object)) => object.clone(),
-            Some(_) => return err("http_rewrite.resources must be a JSON object"),
-        };
-        let mut selected = Object::new();
-        for rule in &rules {
-            let Value::Object(rule) = rule else {
-                return err("http_rewrite.scripts entries must be JSON objects");
-            };
-            if let Some(name) = rule.get("resource") {
-                let Value::Str(name) = name else {
-                    return err("script resource must be a string");
-                };
-                if let Some(value) = resources.get(name) {
-                    selected.set(name, value.clone());
-                }
-            }
-        }
-        if !selected.entries.is_empty() {
-            scripts.set("resources", Value::Object(selected));
-        }
-        experimental.set("scripts", Value::Object(scripts));
-        rewrite.remove("scripts");
-    }
-    experimental.set("http_rewrite", Value::Object(rewrite));
-    Ok(true)
-}
-
-// ---------------------------------------------------------------------
-// profile_import.go DecodeProfileContent (official libbox)
 
 /// Decoded sing-box profile file (`ProfileContent` fields).
 #[derive(Debug, Clone, PartialEq)]
@@ -775,10 +662,7 @@ fn percent_decode(text: &str) -> String {
 
 pub(crate) fn basic_auth_header(userinfo: &str) -> String {
     let decoded = percent_decode(userinfo);
-    format!(
-        "Basic {}",
-        crate::processing::base64_encode(decoded.as_bytes())
-    )
+    format!("Basic {}", common::base64_encode(decoded.as_bytes()))
 }
 
 /// Resolve a redirect Location against the current URL (RFC 3986
@@ -1357,10 +1241,7 @@ impl WarpTask {
         getrandom::fill(&mut serial)
             .map_err(|_| "WARP: could not generate device identity".to_string())?;
         let body = Value::Object(Object::of(vec![
-            (
-                "key",
-                Value::Str(crate::processing::base64_encode(public.as_bytes())),
-            ),
+            ("key", Value::Str(common::base64_encode(public.as_bytes()))),
             ("install_id", Value::from("")),
             ("fcm_token", Value::from("")),
             ("tos", Value::Str(tos_timestamp())),
@@ -1409,10 +1290,7 @@ impl WarpTask {
             .self_signed(&key)
             .map_err(|_| "WARP: could not encode MASQUE certificate".to_string())?;
         let body = Value::Object(Object::of(vec![
-            (
-                "key",
-                Value::Str(crate::processing::base64_encode(&public_der)),
-            ),
+            ("key", Value::Str(common::base64_encode(&public_der))),
             ("key_type", Value::from("secp256r1")),
             ("tunnel_type", Value::from("masque")),
         ]));
@@ -1524,7 +1402,7 @@ impl WarpTask {
             ),
             (
                 "private_key",
-                Value::Str(crate::processing::base64_encode(&private_key)),
+                Value::Str(common::base64_encode(&private_key)),
             ),
             ("mtu", int_value(1280)),
             (
@@ -1532,10 +1410,7 @@ impl WarpTask {
                 Value::List(vec![Value::Object(Object::of(vec![
                     ("address", Value::Str(host)),
                     ("port", int_value(i64::from(port))),
-                    (
-                        "public_key",
-                        Value::Str(crate::processing::base64_encode(&public_key)),
-                    ),
+                    ("public_key", Value::Str(common::base64_encode(&public_key))),
                     (
                         "allowed_ips",
                         Value::List(vec![Value::from("0.0.0.0/0"), Value::from("::/0")]),
@@ -1734,7 +1609,7 @@ fn warp_peer_key_hash(text: &str) -> Result<String, String> {
     }
     use sha2::Digest;
     let sum = sha2::Sha256::digest(&der);
-    Ok(crate::processing::base64_encode(&sum))
+    Ok(common::base64_encode(&sum))
 }
 
 /// Go `time.Now().UTC().Format("2006-01-02T15:04:05.000-07:00")`.

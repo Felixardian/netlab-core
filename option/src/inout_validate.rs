@@ -334,17 +334,6 @@ fn inbound_spec(ty: &str) -> Option<Vec<(&'static str, Kind)>> {
             spec.extend_from_slice(DIALER);
             return Some(spec);
         }
-        "ebpf" => {
-            return Some(vec![
-                ("network", StrList),
-                ("udp_timeout", DurOrNum),
-                ("udp_fragment", Bool),
-                ("tc_priority", U16),
-                ("local", Obj),
-                ("shared", Obj),
-                ("fakeip_icmp", Str),
-            ]);
-        }
         _ => return None,
     };
     let mut spec: Vec<(&'static str, Kind)> = Vec::new();

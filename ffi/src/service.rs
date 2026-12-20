@@ -11,24 +11,12 @@ impl ServiceInner {
         }
         let options = option::parse(&self.config).map_err(|e| e.to_string())?;
         let engine = Engine::new(options);
-        if let (Some(cert), Some(key)) = (&self.mitm_cert_pem, &self.mitm_key_pem) {
-            engine.set_mitm_ca(cert, key).map_err(|e| e.to_string())?;
-        }
-        if let Some(directory) = &self.processing_directory {
-            engine
-                .processing
-                .set_store_directory(directory)
-                .map_err(|e| e.to_string())?;
-        }
         // libbox host: a platform interface is present, so
         // clash API /restart stays unmounted (clashapi
         // server.go PlatformInterface check).
         engine.set_platform_host(true);
         self.install_hooks(&engine);
         self.install_local_dns(&engine);
-        engine
-            .processing
-            .set_script_notifier(script_notifier_from_static());
         engine.set_host_environment(self.host_environment.clone());
         self.engine = Some(engine.clone());
         Ok(engine)

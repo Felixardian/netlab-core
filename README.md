@@ -14,8 +14,8 @@ Field-by-field official parity inventory: see `PARITY.md`
   sing-box source; structure, defaults, error handling and behavior
   boundaries follow it. Deviations must be stated explicitly with reasons.
 - Coverage is tracked against the 49 official type names
-  (`constant/proxy.go`); SBR extensions (cns, ebpf, loadbalance, pass) are
-  counted separately.
+  (`constant/proxy.go`); SBR extensions (cns, loadbalance, pass) are
+  counted separately (ebpf inbound removed 2026-12-20).
 - Unimplemented types/fields/sections error explicitly and are listed;
   nothing is silently accepted or faked.
 - License: GPL-3.0 (refactor referencing sing-box source).
@@ -50,7 +50,7 @@ adapter traits.
   (log, cache_file, clash_api, ntp, api, resolved, ssm-api,
   derp, hysteria-realm, oom-killer, usbip-server/client,
   ccm/ocm).
-- `box` — instance assembly, lifecycle, MitM surface re-export, CLI
+- `box` — instance assembly, lifecycle, CLI
   (CLI `run/check/format/merge/version/generate/rule-set`), integration tests.
 - `ffi` — SBR host interface (libbox equivalent): C-ABI `sbffi_*`
   plus Android JNI thin layer; see `ffi/README.md` for the
@@ -71,7 +71,7 @@ implementing crate; the summary below must not run ahead of code.
 
 | type | status | notes |
 | --- | --- | --- |
-| mixed | done | socks5 + http, UDP associate, MitM candidate hook |
+| mixed | done | socks5 + http, UDP associate |
 | socks | done | 4/4a/5, UDP associate |
 | http | done | 1.1 + h2/h3 CONNECT |
 | direct | done | override address/port, tcp+udp |
@@ -84,14 +84,14 @@ implementing crate; the summary below must not run ahead of code.
 | naive | done | h2 + h3 |
 | hysteria2 | done | h3 auth, masquerade (string), salamander/gecko, udp; realm registration (STUN/control/punch, port mapping NAT-PMP/UPnP), brutal_debug no-op |
 | tuic | done | exporter-token auth, udp datagram + uni-stream |
-| tun | done | host packet channel + smoltcp stack, DNS hijack, MitM flows; platform fields host-owned via ffi open_tun, kernel-unimplemented fields error listing all |
+| tun | done | host packet channel + smoltcp stack, DNS hijack; platform fields host-owned via ffi open_tun, kernel-unimplemented fields error listing all |
 | redirect | done | SO_ORIGINAL_DST (Linux/Android; other platforms explicit error) |
 | tproxy | done | IP_TRANSPARENT TCP + UDP origdst/write-back (Linux/Android, needs CAP_NET_ADMIN) |
 | cloudflared | error | modeled, startup error |
 | tailcat | error | modeled, startup error |
 | hysteria | done | v1 server: control-stream auth, TCP, UDP sessions, XPlus obfs; Brutal CC not ported (rates exchanged only) |
 | snell | done | v5 (obfs none/http/tls) + v6 unshaped/unsafe-raw server, multi-user userkey, UDP, reuse; shaped errors |
-| ebpf (SBR) | error | modeled, startup error |
+| ebpf (SBR) | removed | deleted 2026-12-20; explicit parse error (deliberate deviation: official/SBR has this type) |
 
 Inbound detour injection with loop detection, route sniff action
 (TLS SNI/HTTP Host/SSH/DNS stream; QUIC/STUN/DTLS/NTP packet) and
@@ -218,15 +218,13 @@ outbound (deprecated implicit-default option).
 - log, cache_file (JSON, not bbolt-compatible), clash_api
   (configs/proxies/rules/connections/traffic/logs/version,
   secret auth, external UI), NTP sync.
-- MitM/modules/scripts (SBR): CA generation + leaf signing with
-  external-signer hook, SNI allowlist termination h1/h2/h3,
-  block_quic, raw-TCP MitM, tun flows, HTTP rewrite (incl. jq
-  via jaq, map-local file/URL resources, gzip/deflate/brotli),
-  Surge scripts on boa ($request/$response/$done/$httpClient
-  async/$persistentStore/$notification/$network, cron with IANA
-  timezones, stream/websocket/gRPC-unary modes), modules
-  (.sbrmd + legacy .bbmd; enabling never flips master switches).
-  Not ported: Surge profile-line syntax.
+- MitM/modules/scripts/http_rewrite (SBR extension): **removed**
+  2026-12-20 by user decision. Official sing-box has no such
+  experimental fields; a non-empty `experimental.mitm` /
+  `http_rewrite` / `scripts` / `modules` now fails at parse
+  listing every offending field (empty/disabled remnants from
+  stored profiles still load). FFI entry points keep their
+  names as inert/explicit-error stubs for host ABI compat.
 - ffi host interface: see `ffi/README.md`.
 
 ## CLI
@@ -263,7 +261,7 @@ SBR integration step. "Type coverage complete" is not
 
 - Decisions: bridge (L3 backend), tailscale (user decision
   2026-12-17: not for now, explicit error).
-- Platform inbounds: cloudflared, tailcat, ebpf.
+- Platform inbounds: cloudflared, tailcat. (ebpf inbound removed 2026-12-20.)
 - Corners: snell v6 shaped profile, multiplex brutal,
   server ECH over QUIC/retry_configs,
   OpenConnect DTLS,

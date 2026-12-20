@@ -25,7 +25,11 @@ requires re-running the inventory against the new tag and updating
 this table in the same commit.
 
 Out of scope by user decision (explicit error, not silently accepted):
-tailscale, ebpf, cloudflared, tailcat.
+tailscale, cloudflared, tailcat. The ebpf inbound and the
+mitm/http_rewrite/scripts/modules extension were removed
+2026-12-20 (explicit parse errors; deliberate deviations
+from the SBR baseline, see diff-inbounds IN-11/IN-12 and
+diff-experimental E15 updates).
 
 ## Counter (164 stage-1 items)
 

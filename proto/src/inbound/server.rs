@@ -673,8 +673,8 @@ pub async fn sniff_stream(
 // ---- generic routed relay ----
 
 /// Route + relay one accepted TCP stream to its target,
-/// honoring sniff/route-options actions, hijack-dns and the
-/// SBR processing hook. `prefix` is bytes already read past the
+/// honoring sniff/route-options actions and hijack-dns.
+/// `prefix` is bytes already read past the
 /// protocol header. `reply_ok` runs once routing decided to
 /// dial (protocol success reply); returning Err aborts.
 pub async fn relay_routed<F, Fut>(
@@ -870,26 +870,6 @@ where
         return Err(msg("connection rejected by route rule"));
     }
     plan.apply_override(&mut target);
-    // SBR deep processing hook (route/sbr_httpdebug.go): reply
-    // success first, then MitM/rewrite/scripts may consume the
-    // connection (official mixed behavior, now for all TCP
-    // server inbounds).
-    if engine.processing_wants(&target) {
-        let stream = match reply_ok.take() {
-            Some(reply) => reply(stream).await?,
-            None => stream,
-        };
-        let (mut stream, prefix) = match engine.handle_tcp(stream, &target, prefix).await? {
-            None => return Ok(()),
-            Some(pair) => pair,
-        };
-        let mut upstream = engine.dial(&target).await?;
-        if !prefix.is_empty() {
-            upstream.write_all(&prefix).await?;
-        }
-        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
-        return Ok(());
-    }
     // Dial first, then protocol success reply (official: dial
     // result decides the reply).
     let mut upstream = match engine.dial(&target).await {

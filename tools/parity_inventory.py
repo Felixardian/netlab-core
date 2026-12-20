@@ -95,8 +95,8 @@ def main():
     print("Platform/decision items (not counted as gaps to close by")
     print("field work): bridge/redirect/tproxy/cloudflared/tailcat,")
     print("hysteria-v1 server, dns dhcp/mdns — explicit")
-    print("errors. ebpf: not doing (user decision, SBR extension,")
-    print("explicit error). tor: Arti integration planned.")
+    print("errors. ebpf inbound: removed 2026-12-20 (explicit")
+    print("parse error). tor: Arti integration planned.")
     print("tailscale: tailscale-rs evaluation pending user decision.")
     for name, err, missing in details:
         print()

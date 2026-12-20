@@ -46,14 +46,10 @@ ml-kem = "0.3"
 num-bigint = "0.4"
 argon2 = "0.6"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
-rquickjs = { version = "0.14", default-features = false, features = ["std"] }
 crypto_box = "0.9"
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-reno", "socket-tcp-cubic", "socket-udp", "socket-icmp"] }
 brotli = { version = "9", default-features = false, features = ["std"] }
 zstd = "0.13"
-jaq-core = "3"
-jaq-std = "3"
-jaq-json = { version = "2", features = ["sync"] }
 x509-parser = "0.16"
 # Tor outbound backend (user decision: Arti embedded, no tor
 # process). rustls instead of native-tls for Android.

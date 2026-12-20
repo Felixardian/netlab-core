@@ -25,11 +25,13 @@
 //! - `option/experimental.go` (cache_file / clash_api / v2ray_api /
 //!   debug; `option/debug.go` DebugOptions).
 //! - SBR/reF1nd extensions (Felixardian/sing-box branch SBR):
-//!   experimental http_rewrite/mitm/scripts/modules/observability/
-//!   urltest_unified_delay and clash_api external_ui_http_client /
-//!   external_ui_update_interval (`option/experimental.go`,
-//!   `option/processing.go`, deep fields in
-//!   `experimental/httpdebug/{mitm,rewrite,script}_config.go`);
+//!   experimental observability/urltest_unified_delay and clash_api
+//!   external_ui_http_client / external_ui_update_interval
+//!   (`option/experimental.go`). The SBR http_rewrite/mitm/scripts/
+//!   modules extension was removed from this kernel (2026-12-20,
+//!   user decision): official sing-box has no such fields, and a
+//!   non-empty value now errors explicitly at parse instead of
+//!   being silently ignored (see parse_experimental).
 //!   services ccm/ocm still exist in SBR (`option/ccm.go`,
 //!   `option/ocm.go`) although official removed them in 1.14.10
 //!   (`option/service.go` rejects them at parse time) — SBR wins
@@ -1489,10 +1491,6 @@ pub struct ExperimentalOptions {
     pub v2ray_api: Option<V2RayApiOptions>,
     pub debug: Option<DebugOptions>,
     pub observability: Option<ObservabilityOptions>,
-    pub http_rewrite: Option<crate::RewriteOptions>,
-    pub mitm: Option<crate::MitmOptions>,
-    pub scripts: Option<crate::ScriptsOptions>,
-    pub modules: Vec<crate::ModuleOptions>,
     pub urltest_unified_delay: bool,
 }
 
@@ -1587,6 +1585,25 @@ fn parse_clash_api(v: &Value) -> Result<ClashApiOptions, ConfigError> {
             || get_str(obj, "cache_file").is_some_and(|s| !s.is_empty())
             || get_str(obj, "cache_id").is_some_and(|s| !s.is_empty()),
     })
+}
+
+/// A removed-extension value that could never have taken
+/// effect: null, empty object/array, or an object whose only
+/// content is `enabled: false` plus empty collections/strings.
+fn removed_field_is_inert(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(items) => items.is_empty(),
+        Value::Object(obj) => obj.iter().all(|(key, value)| match value {
+            Value::Null => true,
+            Value::Bool(false) => key == "enabled",
+            Value::Array(items) => items.is_empty(),
+            Value::Object(inner) => inner.is_empty(),
+            Value::String(s) => s.is_empty(),
+            _ => false,
+        }),
+        _ => false,
+    }
 }
 
 pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, ConfigError> {
@@ -1718,19 +1735,21 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
             expose_sensitive: get_bool(obs, "expose_sensitive"),
         });
     }
-    // SBR experimental/httpdebug/{mitm,rewrite,script}_config.go
-    // full field modeling lives in processing.rs.
-    if let Some(v) = obj.get("mitm") {
-        out.mitm = Some(crate::processing::parse_mitm(v)?);
-    }
-    if let Some(v) = obj.get("scripts") {
-        out.scripts = Some(crate::processing::parse_scripts(v)?);
-    }
-    if let Some(v) = obj.get("http_rewrite") {
-        out.http_rewrite = Some(crate::processing::parse_rewrite(v)?);
-    }
-    if let Some(v) = obj.get("modules") {
-        out.modules = crate::processing::parse_modules(v)?;
+    // Removed SBR deep-processing extension (mitm/http_rewrite/
+    // scripts/modules): official sing-box experimental has no
+    // such fields. Empty/disabled remnants from stored SBR
+    // profiles stay accepted so old configs still load; anything
+    // that would have taken effect errors explicitly, listing
+    // every offending field at once.
+    let removed: Vec<&str> = ["mitm", "http_rewrite", "scripts", "modules"]
+        .into_iter()
+        .filter(|name| obj.get(*name).is_some_and(|v| !removed_field_is_inert(v)))
+        .collect();
+    if !removed.is_empty() {
+        return Err(invalid(format!(
+            "experimental.{}: MitM/http_rewrite/scripts/modules were removed from this kernel and are not supported (official sing-box has no such fields); remove them from the configuration",
+            removed.join(", experimental.")
+        )));
     }
     Ok(out)
 }

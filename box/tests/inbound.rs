@@ -558,8 +558,7 @@ async fn unimplemented_inbounds_listed_at_startup() {
     let options = option::parse(
         r#"{"inbounds":[
               {"type":"cloudflared","tag":"cf","token":"x"},
-              {"type":"tailcat","tag":"tailcat"},
-              {"type":"ebpf","tag":"ebpf","listen_port":0}],
+              {"type":"tailcat","tag":"tailcat"}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#,
     )
     .unwrap();
@@ -567,7 +566,12 @@ async fn unimplemented_inbounds_listed_at_startup() {
     let err = engine.start_inbounds().await.unwrap_err().to_string();
     assert!(err.contains("cf"), "{err}");
     assert!(err.contains("tailcat"), "{err}");
-    assert!(err.contains("ebpf"), "{err}");
+    // ebpf inbound was removed: explicit parse error, not a
+    // startup-listed unimplemented inbound.
+    let removed = option::parse(r#"{"inbounds":[{"type":"ebpf","tag":"ebpf"}]}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(removed.contains("ebpf inbound was removed"), "{removed}");
 }
 
 /// Fake TCP DNS upstream: answer depends on name; captures ECS.

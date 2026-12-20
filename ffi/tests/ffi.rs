@@ -968,12 +968,10 @@ fn ui_batch3_document_and_task_surface() {
         assert_eq!(take_string(out), "{}");
         sbffi_ui_http_task_close(http);
         sbffi_ui_http_task_destroy(http);
-        // Describe aliases.
-        let module_config = cstring(
-            r#"{"experimental":{"modules":[{"id":"m1","enabled":true,"content":"{\"format\":\"sbr-module\",\"version\":1,\"name\":\"M\"}"}]}}"#,
-        );
+        // Describe aliases: modules were removed, explicit error.
+        let module_config = cstring(r#"{"experimental":{"modules":[{"id":"m1","enabled":true}]}}"#);
         let id = cstring("m1");
-        assert_eq!(
+        assert_ne!(
             sbffi_ui_describe_profile_module(
                 module_config.as_ptr(),
                 id.as_ptr(),
@@ -982,12 +980,12 @@ fn ui_batch3_document_and_task_surface() {
             ),
             SBFFI_OK
         );
-        assert!(take_string(out).contains("\"name\":\"M\""));
-        assert_eq!(
+        assert!(take_string(err).contains("removed from this kernel"));
+        assert_ne!(
             sbffi_ui_describe_profile_module_panels(module_config.as_ptr(), &mut out, &mut err),
             SBFFI_OK
         );
-        assert_eq!(take_string(out), "[]");
+        let _ = take_string(err);
         // Script notification handler set/clear without service.
         assert_eq!(
             sbffi_ui_set_script_notification_handler(

@@ -195,3 +195,8 @@ TLS/REALITY handshakes, unlike official.
 | Partial | X5 curve_preferences, X6 disable_sni (QUIC), X11 vmess link (provider), X12 predefined record types |
 | Aligned | X7 SSH host_key_algorithms, X13 fakeip +2 |
 | Official-unsupported | X10 script gRPC streaming |
+
+
+> **Update 2026-12-20:** X10 is moot — scripts (with
+> mitm/http_rewrite/modules) were removed from this kernel;
+> see diff-experimental.md E15 update.

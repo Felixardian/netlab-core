@@ -64,14 +64,6 @@ impl Engine {
             // only logs (sing common/ntp Service.Start).
             self.start_ntp().await;
         }
-        if self.processing.active() {
-            self.processing.clone().start_cron(self.clone());
-            self.processing.notify_event(self, "engine-started");
-            self.log(
-                LogLevel::Info,
-                "Profile MITM, HTTP rewrite and script settings applied",
-            );
-        }
         Ok(())
     }
 

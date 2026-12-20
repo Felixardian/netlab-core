@@ -480,10 +480,7 @@ async fn unimplemented_services_listed_at_startup() {
       "experimental": {
         "v2ray_api": {"listen": "127.0.0.1:8080"},
         "debug": {"listen": "127.0.0.1:6060"},
-        "observability": {"enabled": true},
-        "mitm": {"enabled": true},
-        "modules": [{"id": "m1", "enabled": true,
-          "content": "{\"format\":\"sbr-module\",\"version\":1}"}]
+        "observability": {"enabled": true}
       }
     }"#;
     // modeling/validation passes; startup lists everything
@@ -491,7 +488,7 @@ async fn unimplemented_services_listed_at_startup() {
     let err = engine.start_services().await.unwrap_err().to_string();
     // api dashboard, derp mesh_with, ccm usages_path,
     // http_clients, network_namespaces, v2ray_api StatsService,
-    // debug listen server, observability and mitm/modules are
+    // debug listen server and observability are
     // all implemented now; acme remains listed.
     assert!(
         err.contains("certificate_provider acme[acme]"),
@@ -501,6 +498,20 @@ async fn unimplemented_services_listed_at_startup() {
     assert!(option::parse(r#"{"services": [{"type": "nope"}]}"#).is_err());
     assert!(option::parse(r#"{"experimental": {"clash_api": {"bogus": 1}}}"#).is_err());
     assert!(option::parse(r#"{"ntp": {"bogus": 1}}"#).is_err());
+    // Removed deep-processing extension: non-empty values fail
+    // explicitly at parse; empty/disabled remnants still load.
+    let removed = option::parse(
+        r#"{"experimental": {"mitm": {"enabled": true}, "modules": [{"id": "m1", "enabled": true}]}}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(removed.contains("experimental.mitm"), "{removed}");
+    assert!(removed.contains("experimental.modules"), "{removed}");
+    assert!(removed.contains("removed from this kernel"), "{removed}");
+    assert!(option::parse(
+        r#"{"experimental": {"mitm": {"enabled": false}, "http_rewrite": {}, "scripts": {"enabled": false}, "modules": []}}"#
+    )
+    .is_ok());
 }
 
 #[tokio::test]

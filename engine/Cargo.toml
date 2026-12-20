@@ -38,9 +38,6 @@ getrandom = { workspace = true }
 x25519-dalek = { workspace = true }
 brotli = { workspace = true }
 zstd = { workspace = true }
-jaq-core = { workspace = true }
-jaq-std = { workspace = true }
-jaq-json = { workspace = true }
 jiff = { workspace = true }
 x509-parser = { workspace = true }
 arti-client = { workspace = true }
@@ -49,12 +46,3 @@ tor-rtcompat = { workspace = true }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
 
-# rquickjs-sys ships no pre-generated bindings for aarch64-linux-android;
-# generate them with bindgen there (needs LIBCLANG_PATH + NDK sysroot in
-# BINDGEN_EXTRA_CLANG_ARGS, see .github/workflows/ci.yaml android-check).
-# Other targets keep the bundled bindings so Linux/musl builds need no libclang.
-[target.'cfg(not(target_os = "android"))'.dependencies]
-rquickjs = { workspace = true }
-
-[target.'cfg(target_os = "android")'.dependencies]
-rquickjs = { version = "0.14", default-features = false, features = ["std", "bindgen"] }
