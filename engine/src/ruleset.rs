@@ -808,7 +808,7 @@ impl Engine {
             }),
         ];
         if domain_group.iter().any(|item| item.is_some()) {
-            check(domain_group.iter().any(|item| *item == Some(true)));
+            check(domain_group.contains(&Some(true)));
         }
         if !c.source_ip_cidr.is_empty() {
             check(
