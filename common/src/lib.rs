@@ -37,8 +37,8 @@ pub use platform::{
     SocketProtector,
 };
 pub use stream::{
-    box_stream_raw_fd, current_vision_splice, set_tcp_brutal, with_vision_splice, BoxStream, Io,
-    VisionSplice,
+    box_stream_raw_fd, current_vision_splice, set_tcp_brutal, with_vision_splice,
+    without_vision_splice, BoxStream, Io, VisionSplice,
 };
 
 /// Standard base64 (RFC 4648, padded). Moved here from the

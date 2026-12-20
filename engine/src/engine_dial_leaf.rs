@@ -20,11 +20,21 @@ impl Engine {
         let engine = self.clone();
         let tag_owned = tag.to_string();
         Box::pin(async move {
-            with_exchange_dial_guard(
-                &format!("dial {tag_owned}"),
-                Box::pin(async move { engine.dial_leaf_scoped(&tag_owned, target, depth).await }),
-            )
-            .await?
+            // Every leaf starts splice-free: a nested dial
+            // (detour/DNS/ECH) inline in an outer Vision dial
+            // must not inherit its splice (ack pollution ->
+            // premature raw uplink -> inner-TLS decrypt
+            // failure). A Vision leaf installs its own scope.
+            common::without_vision_splice(async move {
+                with_exchange_dial_guard(
+                    &format!("dial {tag_owned}"),
+                    Box::pin(
+                        async move { engine.dial_leaf_scoped(&tag_owned, target, depth).await },
+                    ),
+                )
+                .await?
+            })
+            .await
         })
     }
 

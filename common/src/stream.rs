@@ -250,7 +250,7 @@ impl VisionSplice {
 }
 
 tokio::task_local! {
-    static CURRENT_VISION_SPLICE: Arc<VisionSplice>;
+    static CURRENT_VISION_SPLICE: Option<Arc<VisionSplice>>;
 }
 
 /// Run `future` with `splice` installed for the TLS/Vision
@@ -259,9 +259,42 @@ pub async fn with_vision_splice<F: std::future::Future>(
     splice: Arc<VisionSplice>,
     future: F,
 ) -> F::Output {
-    CURRENT_VISION_SPLICE.scope(splice, future).await
+    CURRENT_VISION_SPLICE.scope(Some(splice), future).await
 }
 
 pub fn current_vision_splice() -> Option<Arc<VisionSplice>> {
-    CURRENT_VISION_SPLICE.try_with(|s| s.clone()).ok()
+    CURRENT_VISION_SPLICE.try_with(|s| s.clone()).ok().flatten()
+}
+
+/// Run `future` with any inherited Vision splice cleared.
+/// Nested dials (detour, DNS detour, ECH) execute inline in
+/// the outer Vision dial's task; without clearing, a nested
+/// non-Vision TLS leaf captures the outer splice in its
+/// app_bridge and pollutes the ack counters, flipping the
+/// uplink to raw before the direct block is flushed
+/// (inner-TLS "cannot decrypt peer's message").
+pub async fn without_vision_splice<F: std::future::Future>(future: F) -> F::Output {
+    CURRENT_VISION_SPLICE.scope(None, future).await
+}
+
+#[cfg(test)]
+mod splice_scope_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn nested_scope_clears_inherited_splice() {
+        let outer = VisionSplice::new();
+        with_vision_splice(outer.clone(), async {
+            assert!(current_vision_splice().is_some());
+            // Nested dial entry: splice cleared, outer intact after.
+            without_vision_splice(async {
+                assert!(current_vision_splice().is_none());
+            })
+            .await;
+            let restored = current_vision_splice().expect("outer splice restored");
+            assert!(Arc::ptr_eq(&restored, &outer));
+        })
+        .await;
+        assert!(current_vision_splice().is_none());
+    }
 }
