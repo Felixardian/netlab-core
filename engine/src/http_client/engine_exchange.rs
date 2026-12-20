@@ -32,11 +32,16 @@ impl Engine {
         }
         let leaf = self.resolve_group(detour_tag, 0)?;
         if client.detour.is_some() && !client.disable_empty_direct_check {
+            // detour.go Dialer(): the empty-direct check applies
+            // to the detour outbound itself, not the group leaf it
+            // currently resolves to — a selector/urltest detour
+            // whose selected member is an empty direct is allowed
+            // upstream (only a direct detour target errors).
             if let Some(OutboundKind::Direct {
                 detour,
                 domain_resolver,
                 proxy_protocol,
-            }) = self.kind_clone(&leaf)
+            }) = self.kind_clone(detour_tag)
             {
                 // protocol/direct IsEmpty: no proxy protocol, no
                 // direct domain strategy, empty dialer options.
@@ -44,7 +49,7 @@ impl Engine {
                     .options
                     .outbounds
                     .iter()
-                    .find(|o| o.tag == leaf)
+                    .find(|o| o.tag == detour_tag)
                     .is_some_and(|o| o.dialer.is_empty() && o.network.is_empty());
                 let resolver_empty = domain_resolver
                     .as_ref()

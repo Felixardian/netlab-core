@@ -1126,3 +1126,126 @@ async fn fakeip_mappings_survive_concurrent_queries_and_restart() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Clash API subscription refresh (experimental/clashapi/
+/// provider.go updateProvider) with the download http_client
+/// detouring through a selector whose selected member is an
+/// empty direct outbound: upstream detour.go only rejects a
+/// detour that IS an empty direct, so the refresh must work.
+/// Also covers the /providers/{name} alias, updatedAt /
+/// subscriptionInfo in the provider list, error status on a
+/// failed refresh, and selector switching + urltest + dial
+/// after the refresh (switch-crash regression).
+#[tokio::test]
+async fn clash_api_provider_refresh_and_selector_switch() {
+    use std::sync::Mutex;
+    let echo = echo_server().await;
+    // Mock subscription server with swappable body/status.
+    let state = Arc::new(Mutex::new((
+        200u16,
+        r#"{"outbounds":[{"type":"direct","tag":"node-a"}]}"#.to_string(),
+    )));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sub_addr = listener.local_addr().unwrap();
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let (status, body) = state.lock().unwrap().clone();
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nsubscription-userinfo: upload=1; download=2; total=100; expire=1893456000;\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+    }
+    let json = format!(
+        r#"{{
+          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"selector","tag":"Proxy","outbounds":["direct"],"providers":["p"],"default":"direct"}},
+            {{"type":"urltest","tag":"auto","providers":["p"],"url":"http://{echo}/","interval":"3m"}}
+          ],
+          "providers": [{{"type":"remote","tag":"p","url":"http://{sub_addr}/sub",
+                         "update_interval":"-1s",
+                         "http_client":{{"detour":"Proxy"}}}}],
+          "route": {{"final":"Proxy"}},
+          "experimental": {{"clash_api": {{"external_controller":"127.0.0.1:0"}}}}
+        }}"#
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api bound");
+    assert_eq!(engine.provider_nodes("p"), ["p/node-a"]);
+
+    // Provider list carries real updatedAt + subscriptionInfo.
+    let (status, body) = http(api, "GET", "/providers/proxies", None, None).await;
+    assert_eq!(status, 200);
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let info = &list["providers"]["p"];
+    assert_ne!(info["updatedAt"], "1970-01-01T00:00:00Z", "{body}");
+    assert_eq!(info["subscriptionInfo"]["Total"], 100, "{body}");
+
+    // Subscription changes; PUT refresh via the official route
+    // picks up the new node even though Proxy currently selects
+    // the empty direct outbound.
+    state.lock().unwrap().1 = r#"{"outbounds":[{"type":"direct","tag":"node-b"}]}"#.to_string();
+    let (status, _) = http(api, "PUT", "/providers/proxies/p", None, None).await;
+    assert_eq!(status, 204);
+    assert_eq!(engine.provider_nodes("p"), ["p/node-b"]);
+    assert!(engine
+        .group_members("Proxy")
+        .contains(&"p/node-b".to_string()));
+
+    // Alias route refreshes too.
+    state.lock().unwrap().1 = r#"{"outbounds":[{"type":"direct","tag":"node-c"}]}"#.to_string();
+    let (status, _) = http(api, "PUT", "/providers/p", None, None).await;
+    assert_eq!(status, 204);
+    assert_eq!(engine.provider_nodes("p"), ["p/node-c"]);
+
+    // Unknown provider 404; failed refresh 503 and old nodes kept
+    // (provider.go updateProvider).
+    let (status, _) = http(api, "PUT", "/providers/proxies/nope", None, None).await;
+    assert_eq!(status, 404);
+    state.lock().unwrap().0 = 500;
+    let (status, _) = http(api, "PUT", "/providers/proxies/p", None, None).await;
+    assert_eq!(status, 503);
+    assert_eq!(engine.provider_nodes("p"), ["p/node-c"]);
+    state.lock().unwrap().0 = 200;
+
+    // Selector switch regression: switch to the provider node,
+    // urltest the group, dial through, switch back — no panic,
+    // traffic flows both ways.
+    let target = singbox::Target {
+        host: echo.ip().to_string(),
+        port: echo.port(),
+        network: "tcp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    for member in ["p/node-c", "direct", "p/node-c"] {
+        let (status, _) = http(
+            api,
+            "PUT",
+            "/proxies/Proxy",
+            None,
+            Some(&format!(r#"{{"name":"{member}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, 204, "switch to {member}");
+        let delays = engine.urltest_check("auto").await.unwrap();
+        assert!(delays.contains_key("p/node-c"), "{delays:?}");
+        let mut stream = engine.dial(&target).await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+    }
+}

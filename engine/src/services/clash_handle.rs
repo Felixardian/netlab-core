@@ -393,7 +393,7 @@ impl Engine {
                 self.handle_observability(&mut stream, api, method, path, &request)
                     .await;
             }
-            ("GET", "/providers/proxies") => {
+            ("GET", "/providers/proxies") | ("GET", "/providers") => {
                 let value = self.providers_json();
                 self.respond_json(&mut stream, api, 200, value).await;
             }
@@ -431,6 +431,13 @@ impl Engine {
                     self.handle_rule_provider(&mut stream, api, &request, rest)
                         .await;
                 } else if let Some(rest) = path.strip_prefix("/providers/proxies/") {
+                    self.handle_provider(&mut stream, api, &request, rest).await;
+                } else if let Some(rest) = path.strip_prefix("/providers/") {
+                    // Compatibility alias (deviation from
+                    // upstream, which only mounts
+                    // /providers/proxies/{name}): older panels
+                    // and clients refresh subscriptions via
+                    // PUT /providers/{name} and got 404.
                     self.handle_provider(&mut stream, api, &request, rest).await;
                 } else if let Some(rest) = path.strip_prefix("/group/") {
                     // /group/{name} and /group/{name}/delay

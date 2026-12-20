@@ -9,28 +9,42 @@ impl Engine {
         // providers.go getProviders shape (panel subset).
         let mut providers = Map::new();
         for provider in &self.options.providers {
-            let (vehicle, updated_at) = match &provider.kind {
-                option::ProviderKind::Remote { .. } => ("HTTP", 0u64),
-                option::ProviderKind::Local { .. } => ("File", 0),
-                option::ProviderKind::Inline { .. } => ("Compatible", 0),
+            let vehicle = match &provider.kind {
+                option::ProviderKind::Remote { .. } => "HTTP",
+                option::ProviderKind::Local { .. } => "File",
+                option::ProviderKind::Inline { .. } => "Compatible",
             };
+            // provider.go providerInfo: updatedAt is the
+            // provider's real UpdatedAt, subscriptionInfo is
+            // present when the remote provider has one.
+            let updated_at = self
+                .provider_updated_at(&provider.tag)
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
             let members = self.group_members(&provider.tag);
             let proxies: Vec<Value> = members
                 .iter()
                 .filter_map(|tag| self.proxy_info_json(tag))
                 .collect();
-            providers.insert(
-                provider.tag.clone(),
-                json!({
-                    "name": provider.tag,
-                    "type": "Proxy",
-                    "vehicleType": vehicle,
-                    "updatedAt": jiff::Timestamp::from_second(updated_at as i64).map(|t| t.to_string()).unwrap_or_default(),
-                    "proxies": proxies,
-                    "testUrl": "",
-                    "expectedStatus": "",
-                }),
-            );
+            let mut info = json!({
+                "name": provider.tag,
+                "type": "Proxy",
+                "vehicleType": vehicle,
+                "updatedAt": jiff::Timestamp::from_second(updated_at).map(|t| t.to_string()).unwrap_or_default(),
+                "proxies": proxies,
+                "testUrl": "",
+                "expectedStatus": "",
+            });
+            if let Some(sub) = self.provider_subscription_info(&provider.tag) {
+                info["subscriptionInfo"] = json!({
+                    "Upload": sub.upload,
+                    "Download": sub.download,
+                    "Total": sub.total,
+                    "Expire": sub.expire,
+                });
+            }
+            providers.insert(provider.tag.clone(), info);
         }
         json!({"providers": providers})
     }
