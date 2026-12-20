@@ -52,8 +52,13 @@ pub fn apply_offset(now: SystemTime, offset_nanos: i64) -> SystemTime {
     if offset_nanos >= 0 {
         now + Duration::from_nanos(offset_nanos as u64)
     } else {
-        now.checked_sub(Duration::from_nanos(offset_nanos.unsigned_abs()))
-            .unwrap_or(UNIX_EPOCH)
+        // SystemTime subtraction succeeds before the epoch on
+        // Unix; clamp explicitly.
+        let sub = Duration::from_nanos(offset_nanos.unsigned_abs());
+        match now.duration_since(UNIX_EPOCH) {
+            Ok(since) if since >= sub => now - sub,
+            _ => UNIX_EPOCH,
+        }
     }
 }
 

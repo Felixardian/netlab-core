@@ -175,9 +175,11 @@ fn difftest_route_first_match_and_final() {
         RouteDecision::Outbound("block".into()),
         "earlier suffix rule wins over later exact rule"
     );
+    // route.final is the selector; route_decision resolves
+    // groups to the selected leaf.
     assert_eq!(
         decided(&engine, "other.org", 443, "tcp"),
-        RouteDecision::Outbound("sel".into())
+        RouteDecision::Outbound("direct".into())
     );
     // domain_suffix matches the bare domain too.
     assert_eq!(
@@ -187,7 +189,7 @@ fn difftest_route_first_match_and_final() {
     // ...but not a merely-ending string.
     assert_eq!(
         decided(&engine, "notexample.com", 443, "tcp"),
-        RouteDecision::Outbound("sel".into())
+        RouteDecision::Outbound("direct".into())
     );
 }
 
