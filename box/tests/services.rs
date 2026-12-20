@@ -1208,6 +1208,20 @@ async fn clash_api_provider_refresh_and_selector_switch() {
     let info = &list["providers"]["p"];
     assert_ne!(info["updatedAt"], "1970-01-01T00:00:00Z", "{body}");
     assert_eq!(info["subscriptionInfo"]["Total"], 100, "{body}");
+    // providerInfo.proxies carries the provider's own nodes
+    // (provider.go); empty here made panels show 0/0.
+    let proxies = info["proxies"].as_array().expect("proxies array");
+    assert_eq!(proxies.len(), 1, "{body}");
+    assert_eq!(proxies[0]["name"], "p/node-a", "{body}");
+    assert_eq!(proxies[0]["type"], "SOCKS", "{body}");
+    assert_eq!(proxies[0]["alive"], true, "{body}");
+    assert!(proxies[0]["history"].is_array(), "{body}");
+    assert!(proxies[0]["udp"].is_boolean(), "{body}");
+    // Single-provider GET serves the same providerInfo shape.
+    let (status, body) = http(api, "GET", "/providers/proxies/p", None, None).await;
+    assert_eq!(status, 200);
+    let single: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(single["proxies"][0]["name"], "p/node-a", "{body}");
 
     // Subscription changes; PUT refresh via the official route
     // picks up the new node even though Proxy currently selects
@@ -1219,6 +1233,13 @@ async fn clash_api_provider_refresh_and_selector_switch() {
     assert!(engine
         .group_members("Proxy")
         .contains(&"p/node-b".to_string()));
+    let (status, body) = http(api, "GET", "/providers/proxies", None, None).await;
+    assert_eq!(status, 200);
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        list["providers"]["p"]["proxies"][0]["name"], "p/node-b",
+        "{body}"
+    );
 
     // Alias route refreshes too.
     state.lock().unwrap().1 = subscription("node-c");
@@ -1324,4 +1345,110 @@ async fn selector_switch_concurrent_with_urltest_and_refresh() {
     let mut got = [0u8; 4];
     stream.read_exact(&mut got).await.unwrap();
     assert_eq!(&got, b"ping");
+}
+
+#[tokio::test]
+async fn clash_api_slash_tags_in_providers() {
+    // Panels percent-encode slash tags (geosite%2Fgoogle);
+    // upstream chi /{name} + getEscapeParam unescapes them.
+    // Our decoded-path routing must resolve the whole rest as
+    // the tag for rule providers, proxy providers (incl.
+    // /healthcheck) and proxies, in both encoded and raw form.
+    use std::sync::Mutex;
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let hits = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    hits.lock().unwrap().push(path.clone());
+                    let body = if path.starts_with("/rs") {
+                        r#"{"version":3,"rules":[{"domain_suffix":"example.test"}]}"#
+                    } else {
+                        r#"{"outbounds":[{"type":"direct","tag":"node-a"}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+    }
+    let json = format!(
+        r#"{{
+          "dns": {{"servers":[{{"type":"local","tag":"local"}}],"final":"local"}},
+          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"selector","tag":"Proxy","outbounds":["direct"],"providers":["sub/one"],"default":"direct"}}
+          ],
+          "providers": [{{"type":"remote","tag":"sub/one","url":"http://{addr}/sub",
+                         "update_interval":"-1s"}}],
+          "route": {{
+            "rule_set": [{{"type":"remote","tag":"geosite/google","format":"source",
+                           "url":"http://{addr}/rs.json","update_interval":"1h",
+                           "download_detour":"direct"}}],
+            "rules": [{{"rule_set":["geosite/google"],"outbound":"direct"}}],
+            "final": "Proxy"
+          }},
+          "experimental": {{"clash_api": {{"external_controller":"127.0.0.1:0"}}}}
+        }}"#
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let api = engine.clash_api_addr().expect("clash api bound");
+    assert_eq!(engine.provider_nodes("sub/one"), ["sub/one/node-a"]);
+
+    // Rule provider: encoded and raw slash, GET + PUT refresh.
+    for path in [
+        "/providers/rules/geosite%2Fgoogle",
+        "/providers/rules/geosite/google",
+    ] {
+        let (status, body) = http(api, "GET", path, None, None).await;
+        assert_eq!(status, 200, "GET {path}: {body}");
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(info["name"], "geosite/google", "{body}");
+        let before = hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/rs"))
+            .count();
+        let (status, body) = http(api, "PUT", path, None, None).await;
+        assert_eq!(status, 204, "PUT {path}: {body}");
+        let after = hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/rs"))
+            .count();
+        assert!(after > before, "PUT {path} must refetch the rule-set");
+    }
+    let (status, _) = http(api, "PUT", "/providers/rules/geosite/nope", None, None).await;
+    assert_eq!(status, 404);
+
+    // Proxy provider with slash tag: GET, PUT, healthcheck.
+    for path in ["/providers/proxies/sub%2Fone", "/providers/proxies/sub/one"] {
+        let (status, body) = http(api, "GET", path, None, None).await;
+        assert_eq!(status, 200, "GET {path}: {body}");
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(info["proxies"][0]["name"], "sub/one/node-a", "{body}");
+        let (status, _) = http(api, "PUT", path, None, None).await;
+        assert_eq!(status, 204, "PUT {path}");
+        let (status, _) = http(api, "GET", &format!("{path}/healthcheck"), None, None).await;
+        assert_eq!(status, 204, "healthcheck {path}");
+    }
+
+    // Provider node itself via /proxies/{name} (slash name).
+    let (status, body) = http(api, "GET", "/proxies/sub%2Fone%2Fnode-a", None, None).await;
+    assert_eq!(status, 200, "{body}");
 }

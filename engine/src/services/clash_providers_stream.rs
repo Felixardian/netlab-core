@@ -22,7 +22,11 @@ impl Engine {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let members = self.group_members(&provider.tag);
+            // provider.go providerInfo.proxies: the provider's own
+            // nodes. group_members(provider.tag) was wrong here —
+            // a provider tag is not a group outbound, so it always
+            // returned empty and panels showed 0/0.
+            let members = self.provider_nodes(&provider.tag);
             let proxies: Vec<Value> = members
                 .iter()
                 .filter_map(|tag| self.proxy_info_json(tag))
@@ -56,9 +60,22 @@ impl Engine {
         request: &Request,
         rest: &str,
     ) {
-        let (name, sub) = match rest.split_once('/') {
-            Some((name, sub)) => (name, Some(sub)),
-            None => (rest, None),
+        // provider.go: chi /{name}[/healthcheck] +
+        // getEscapeParam; provider tags may contain '/'
+        // (percent-encoded by panels, decoded with our path).
+        // Prefer a whole-rest known tag, then a known tag
+        // before a trailing /healthcheck, over splitting at
+        // the first '/' (which 404'd slash tags).
+        let known = |tag: &str| self.options.providers.iter().any(|p| p.tag == tag);
+        let (name, sub) = if known(rest) {
+            (rest, None)
+        } else if let Some(name) = rest.strip_suffix("/healthcheck").filter(|name| known(name)) {
+            (name, Some("healthcheck"))
+        } else {
+            match rest.split_once('/') {
+                Some((name, sub)) => (name, Some(sub)),
+                None => (rest, None),
+            }
         };
         let exists = self.options.providers.iter().any(|p| p.tag == name);
         if !exists {

@@ -94,7 +94,14 @@ impl Engine {
         request: &Request,
         rest: &str,
     ) {
-        let name = rest.split('/').next().unwrap_or_default();
+        // ruleprovider.go: chi /{name} + getEscapeParam, so a
+        // panel sends a slash tag percent-encoded
+        // (geosite%2Fgoogle) and it unescapes to the full tag.
+        // Our path is decoded up front, so the whole rest is
+        // the tag — splitting at the first '/' looked up
+        // "geosite" and 404'd every slash tag. Accepting the
+        // raw-slash form too is a superset of upstream.
+        let name = rest.strip_suffix('/').unwrap_or(rest);
         let exists = self
             .options
             .route

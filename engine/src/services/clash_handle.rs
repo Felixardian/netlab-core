@@ -446,14 +446,18 @@ impl Engine {
                     // group/node tags may contain '/' (arriving
                     // percent-encoded, decoded with the path), and
                     // splitting on it 404'd those groups.
-                    if let Some(name) = rest.strip_suffix("/delay") {
-                        if self.outbound_type_name(name).is_none() {
-                            self.respond_error(&mut stream, api, 404, "Resource not found")
-                                .await;
-                        } else {
-                            self.handle_group_delay(&mut stream, api, &request, name)
-                                .await;
-                        }
+                    // Whole-rest known tag first (a group may
+                    // literally be named "x/delay"), then the
+                    // /delay suffix form.
+                    if self.outbound_type_name(rest).is_some() {
+                        let info = self.proxy_info_json(rest).unwrap_or(Value::Null);
+                        self.respond_json(&mut stream, api, 200, info).await;
+                    } else if let Some(name) = rest
+                        .strip_suffix("/delay")
+                        .filter(|name| self.outbound_type_name(name).is_some())
+                    {
+                        self.handle_group_delay(&mut stream, api, &request, name)
+                            .await;
                     } else if self.outbound_type_name(rest).is_none() {
                         self.respond_error(&mut stream, api, 404, "Resource not found")
                             .await;
