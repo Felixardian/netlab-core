@@ -35,7 +35,6 @@ blake2 = { workspace = true }
 bytes = { workspace = true }
 ring = { workspace = true }
 rustls-webpki = { workspace = true }
-smoltcp = { workspace = true }
 russh = { workspace = true }
 argon2 = { workspace = true }
 h2 = { workspace = true }

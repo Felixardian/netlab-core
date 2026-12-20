@@ -179,7 +179,7 @@ impl StatsInner {
 /// What the stack loop must do with a packet the dispatcher did
 /// not consume itself.
 pub enum DispatchOutput {
-    /// Into the smoltcp stack; `verdict` is set on the packet
+    /// Into the userspace stack; `verdict` is set on the packet
     /// that installed an accept entry (TCP SYN), so the L4
     /// bridge can use the pre-match handoff.
     Stack {

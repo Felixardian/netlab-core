@@ -77,5 +77,6 @@ intervals (provider and rule-set refresh, NTP, cache flush,
 anytls/vision idle watchdogs, clash streaming ticks, ACME
 polling, DHCP retry). No busy-poll loop was found that could
 be removed without changing behaviour; none were deleted
-blindly. The smoltcp TUN fallback stays until the real-device
-TUN matrix in `docs/vm-verification.md` passes.
+blindly. The smoltcp TUN fallback was removed 2026-12-21
+at the user's direction; the real-device TUN matrix in
+`docs/vm-verification.md` gates the own engine directly.

@@ -18,7 +18,7 @@
 //! accepted flows (TUN dispatcher verdict -> [`TcpEngine::accept_syn`],
 //! unknown SYNs are RST unless `accept_unknown_syn`) and
 //! originated flows ([`TcpEngine::connect`], for endpoint
-//! stacks). smoltcp remains available to callers as fallback.
+//! stacks).
 //!
 //! Stated deviations from sing-tun's go engine: no RACK/FRTO
 //! undo, no pacing except BBR, no GSO/TSO descriptor batching

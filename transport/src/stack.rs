@@ -1,8 +1,3 @@
-use smoltcp::phy::{
-    Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken,
-};
-use smoltcp::time::Instant as SmolInstant;
-use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub struct ParsedPacket {
@@ -121,65 +116,3 @@ pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
 pub const PROTO_ICMPV4: u8 = 1;
 pub const PROTO_ICMPV6: u8 = 58;
-
-// ---- smoltcp device over queues ----
-
-pub struct QueueDevice {
-    pub rx: VecDeque<Vec<u8>>,
-    pub tx: VecDeque<Vec<u8>>,
-    pub mtu: usize,
-}
-
-pub struct QueueRxToken(Vec<u8>);
-pub struct QueueTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
-
-impl RxToken for QueueRxToken {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&self.0)
-    }
-}
-
-impl TxToken for QueueTxToken<'_> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut buf = vec![0u8; len];
-        let result = f(&mut buf);
-        self.0.push_back(buf);
-        result
-    }
-}
-
-impl Device for QueueDevice {
-    type RxToken<'a> = QueueRxToken;
-    type TxToken<'a> = QueueTxToken<'a>;
-
-    fn receive(
-        &mut self,
-        _timestamp: SmolInstant,
-    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let packet = self.rx.pop_front()?;
-        Some((QueueRxToken(packet), QueueTxToken(&mut self.tx)))
-    }
-
-    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(QueueTxToken(&mut self.tx))
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = self.mtu;
-        caps.checksum = ChecksumCapabilities::default();
-        caps.checksum.ipv4 = Checksum::Tx;
-        caps.checksum.tcp = Checksum::Tx;
-        caps.checksum.udp = Checksum::Tx;
-        caps.checksum.icmpv4 = Checksum::Tx;
-        caps.checksum.icmpv6 = Checksum::Tx;
-        caps
-    }
-}

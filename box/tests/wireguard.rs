@@ -3,8 +3,8 @@
 //! Config validation references official `option/wireguard.go`,
 //! `protocol/wireguard/endpoint.go` and
 //! `transport/wireguard/endpoint.go`. The real-chain test runs a
-//! self-implemented WireGuard peer (boringtun responder + smoltcp
-//! inner stack, echo TCP/UDP) and drives it through sing-box JSON:
+//! self-implemented WireGuard peer (boringtun responder + own
+//! TCP engine inner stack, echo TCP/UDP) and drives it through sing-box JSON:
 //! mixed inbound -> selector -> wireguard endpoint -> peer. It
 //! needs real UDP, so it is gated like the other UDP tests:
 //! `SINGBOX_RUST_UDP_TESTS=1` in CI, panic (not skip) when unset.
@@ -187,62 +187,6 @@ async fn wireguard_on_demand_and_gso_start_userspace() {
 
 // ---- self-implemented WireGuard peer (responder + inner stack) ----
 
-struct PeerDevice {
-    rx: VecDeque<Vec<u8>>,
-    tx: VecDeque<Vec<u8>>,
-}
-
-struct PeerRx(Vec<u8>);
-struct PeerTx<'a>(&'a mut VecDeque<Vec<u8>>);
-
-impl smoltcp::phy::RxToken for PeerRx {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&self.0)
-    }
-}
-
-impl smoltcp::phy::TxToken for PeerTx<'_> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut buf = vec![0u8; len];
-        let result = f(&mut buf);
-        self.0.push_back(buf);
-        result
-    }
-}
-
-impl smoltcp::phy::Device for PeerDevice {
-    type RxToken<'a> = PeerRx;
-    type TxToken<'a> = PeerTx<'a>;
-
-    fn receive(
-        &mut self,
-        _t: smoltcp::time::Instant,
-    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let packet = self.rx.pop_front()?;
-        Some((PeerRx(packet), PeerTx(&mut self.tx)))
-    }
-
-    fn transmit(&mut self, _t: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
-        Some(PeerTx(&mut self.tx))
-    }
-
-    fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
-        let mut caps = smoltcp::phy::DeviceCapabilities::default();
-        caps.medium = smoltcp::phy::Medium::Ip;
-        caps.max_transmission_unit = 1408;
-        caps.checksum.ipv4 = smoltcp::phy::Checksum::Tx;
-        caps.checksum.tcp = smoltcp::phy::Checksum::Tx;
-        caps.checksum.udp = smoltcp::phy::Checksum::Tx;
-        caps
-    }
-}
-
 fn udp_reply_packet(
     src: Ipv4Addr,
     src_port: u16,
@@ -275,9 +219,7 @@ async fn spawn_peer(
     reserved: [u8; 3],
 ) -> SocketAddr {
     use boringtun::noise::{Tunn, TunnResult};
-    use smoltcp::iface::{Config, Interface, SocketSet};
-    use smoltcp::socket::tcp;
-    use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
+    use transport::tcp_engine::{TcpEngine, TcpEngineConfig};
 
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
@@ -294,54 +236,49 @@ async fn spawn_peer(
             1,
             None,
         );
-        let mut device = PeerDevice {
-            rx: VecDeque::new(),
-            tx: VecDeque::new(),
-        };
-        let mut iface = Interface::new(
-            Config::new(HardwareAddress::Ip),
-            &mut device,
-            smoltcp::time::Instant::from_millis(0),
-        );
-        iface.set_any_ip(true);
-        iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24));
+        // Inner TCP echo on the own engine (10.0.0.1:8080 any-IP
+        // accept, same engine the TUN/endpoint stacks run).
+        let mut engine = TcpEngine::new(TcpEngineConfig {
+            mtu: 1408,
+            ..Default::default()
         });
-        let _ = iface
-            .routes_mut()
-            .add_default_ipv4_route(Ipv4Addr::new(10, 0, 0, 1));
-        let mut sockets = SocketSet::new(Vec::new());
-        let mut listener = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
-            tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
-        );
-        listener
-            .listen(IpListenEndpoint {
-                addr: Some(IpAddress::v4(10, 0, 0, 1)),
-                port: 8080,
-            })
-            .unwrap();
-        let handle = sockets.add(listener);
+        let mut conn = None;
+        let mut echo_pending: VecDeque<u8> = VecDeque::new();
+        let mut udp_replies: VecDeque<Vec<u8>> = VecDeque::new();
         let started = std::time::Instant::now();
         let mut client_addr: Option<SocketAddr> = None;
         let mut buf = vec![0u8; 65536];
         let mut timer = tokio::time::interval(Duration::from_millis(200));
         loop {
-            let now = smoltcp::time::Instant::from_millis(started.elapsed().as_millis() as i64);
-            // Inner TCP echo.
-            {
-                let socket_tcp = sockets.get_mut::<tcp::Socket>(handle);
-                if socket_tcp.can_recv() {
-                    let mut data = vec![0u8; 4096];
-                    if let Ok(n) = socket_tcp.recv_slice(&mut data) {
-                        if n > 0 {
-                            let _ = socket_tcp.send_slice(&data[..n]);
+            let now_ms = started.elapsed().as_millis() as u64;
+            engine.poll(now_ms);
+            if let Some(id) = conn {
+                if engine.read_ready_len(id) > 0 {
+                    echo_pending.extend(engine.read(id, 64 * 1024, now_ms));
+                }
+                while !echo_pending.is_empty() {
+                    let space = engine.write_space(id);
+                    if space == 0 {
+                        break;
+                    }
+                    let chunk: Vec<u8> = echo_pending
+                        .drain(..echo_pending.len().min(space))
+                        .collect();
+                    let accepted = engine.write(id, &chunk, now_ms);
+                    if accepted < chunk.len() {
+                        for b in chunk[accepted..].iter().rev() {
+                            echo_pending.push_front(*b);
                         }
+                        break;
                     }
                 }
+                if engine.peer_eof(id) && echo_pending.is_empty() {
+                    engine.close_write(id, now_ms);
+                }
             }
-            iface.poll(now, &mut device, &mut sockets);
-            while let Some(packet) = device.tx.pop_front() {
+            let mut inner: Vec<Vec<u8>> = engine.take_output();
+            inner.extend(udp_replies.drain(..));
+            for packet in inner {
                 let mut out = vec![0u8; (packet.len() + 64).max(2048)];
                 if let TunnResult::WriteToNetwork(data) = tunn.encapsulate(&packet, &mut out) {
                     let mut data = data.to_vec();
@@ -382,22 +319,29 @@ async fn spawn_peer(
                             }
                             TunnResult::WriteToTunnelV4(packet, _) => {
                                 let packet = packet.to_vec();
+                                let now_ms = started.elapsed().as_millis() as u64;
                                 // Inner UDP echo on any port.
                                 if packet.len() >= 28 && packet[9] == 17 {
                                     let ihl = (packet[0] & 0x0f) as usize * 4;
                                     let udp = &packet[ihl..];
                                     let src_port = u16::from_be_bytes([udp[0], udp[1]]);
                                     let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
-                                    let reply = udp_reply_packet(
+                                    udp_replies.push_back(udp_reply_packet(
                                         Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
                                         dst_port,
                                         Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]),
                                         src_port,
                                         &udp[8..],
-                                    );
-                                    device.tx.push_back(reply);
-                                } else {
-                                    device.rx.push_back(packet);
+                                    ));
+                                } else if packet.len() >= 40 && packet[9] == 6 {
+                                    let ihl = (packet[0] & 0x0f) as usize * 4;
+                                    let flags = packet[ihl + 13];
+                                    let is_syn = flags & 0x02 != 0 && flags & 0x10 == 0;
+                                    if is_syn && conn.is_none() {
+                                        conn = engine.accept_syn(&packet, now_ms);
+                                    } else {
+                                        engine.input(&packet, now_ms);
+                                    }
                                 }
                             }
                             _ => break,

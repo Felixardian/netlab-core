@@ -18,9 +18,9 @@ CI green is not "usable".
 5. TUN matrix (needs root): system/mixed/gvisor stacks,
    auto_route, strict_route, GSO/GRO, multi_queue,
    auto_redirect (nfqueue/nftables/iptables), ICMP ping,
-   bridge. The smoltcp fallback
-   (`SING_BOX_TUN_TCP_ENGINE=smoltcp`) stays until this matrix
-   passes on a real device; do not delete it before then.
+   bridge. (The smoltcp fallback was removed 2026-12-21 at
+   the user's direction; this matrix now gates the own
+   engine directly.)
 6. Capture logs at `debug` level plus the exact config
    (redacted) and binary version for any failure report.
 
@@ -114,14 +114,11 @@ Repeat section 0-2 with one change at a time, reporting each:
 tun (ICMP echo forwarding). GSO/GRO are on by default when the
 kernel probe succeeds; note any `offload` lines in the log.
 
-### 5. smoltcp fallback parity (deletion gate)
+### 5. Own-engine parity
 
-```sh
-sudo env SING_BOX_TUN_TCP_ENGINE=smoltcp ./sing-box run -c /tmp/tun-vm.json
-# Repeat sections 1-3. The fallback is deleted only after the
-# own engine passes the same matrix on the VM/device; until
-# then it stays, unbatched ingress included.
-```
+The smoltcp fallback was deleted 2026-12-21 (user
+direction). Repeat sections 1-3 on the own engine; there
+is no fallback switch anymore.
 
 ### 6. Stop cleanup
 

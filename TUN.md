@@ -91,8 +91,10 @@ oom-killer memory-pressure callback) and
   drops pooled slab buffers; no service = no pressure,
   as upstream's nil callback), chunk-move reads
   (no copy engine->bridge; no kernel splice).
-  smoltcp remains as fallback via
-  `SING_BOX_TUN_TCP_ENGINE=smoltcp` until device parity.
+  The smoltcp fallback (and its
+  `SING_BOX_TUN_TCP_ENGINE` switch) was removed
+  2026-12-21 at the user's direction; no crate depends
+  on smoltcp anymore.
   Endpoint stacks migrated to the own engine in batch 3:
   the generic endpoint stack (MASQUE/OpenVPN/OpenConnect/
   IKEv2) dials via `TcpEngine::connect`, accepts server
@@ -251,10 +253,8 @@ oom-killer memory-pressure callback) and
     Checksums are fixed on rewrite (go hairpin leaves
     them to the write path).
 - Packet IO (batch 4, `transport/src/packet_io.rs`):
-  ingress drains in profile `readBatch` batches (own
-  engine; the smoltcp fallback stays one packet per
-  iteration, its 0.12 window_to_update panic under bulk
-  batching is unchanged), one TCP engine per device
+  ingress drains in profile `readBatch` batches, one
+  TCP engine per device
   queue with symmetric flow hashing (a flow and its
   replies share an engine; egress leaves on the flow's
   queue; the dispatcher return path writes queue 0, as
@@ -404,9 +404,8 @@ Data-plane notes from the first baseline run: bridge ->
 stack data uses a per-flow bounded channel (8x16KiB) so a
 fast upstream with a closed client window backpressures its
 own bridge instead of growing a shared queue; the stack
-loop must not sleep on smoltcp poll_delay while socket data
-waits for the bridge (10ms delayed-ACK timer per segment
-otherwise).
+loop must not sleep on the engine deadline while data
+waits for the bridge.
 
 Run: `cargo run --release -p sing-box-box --example tun_bench
 -- --flows 8 --seconds 5 --rtt-rounds 200`
@@ -491,8 +490,9 @@ smoltcp fallback (`SING_BOX_TUN_TCP_ENGINE=smoltcp`), 4 flows
 established), RTT p50 1.396 / 1.363ms p95 1.642 / 1.668ms
 p99 2.369 / 1.802ms, RSS +13.7 / +13.9MiB, ingress unbatched
 (1 packet/batch). The fallback is ~14x slower than the own
-engine in this harness and stays only as the device-parity
-escape hatch; deletion gate is the VM/device matrix in
+engine in this harness; it was removed 2026-12-21 at the
+user's direction (numbers above are the historical record).
+Device matrix remains in
 `docs/vm-verification.md`, not these numbers.
 tun-matrix in this sandbox (2026-12-20): 0 passed / 12
 failed / 3 skipped, every failure the same sandbox limit —
@@ -507,8 +507,8 @@ the user VM/device run in `docs/vm-verification.md`.
 Target: sing-tun as shipped in the SBR fork — default `go`
 stack is sing-tun's own engine on a gVisor-derived TCP/IP
 core (`gtcpip`), plus `gvisor`/`mixed`/`system` stack
-options. Current Rust: own TCP engine (batch 2, smoltcp
-fallback) + flow dispatcher + engine NAT.
+options. Current Rust: own TCP engine (batch 2) + flow
+dispatcher + engine NAT.
 "Equivalent" below means same observable semantics, not same
 internals.
 
@@ -554,9 +554,8 @@ internals.
 ### Gaps needing a self-written stack (data plane)
 - TCP engine residuals (batch 2 landed the engine):
   RACK/FRTO undo, cubic/BBR pacing parity, MPTCP
-  exclusion option handling, kernel splice, device
-  parity vs the
-  smoltcp TUN fallback (fallback removal gate). Endpoint
+  exclusion option handling, kernel splice, real-device
+  parity. Endpoint
   stacks migrated batch 3 (residuals: inner UDP > MTU
   drops, client-endpoint unsolicited TCP no RST, endpoint
   non-echo ICMP drops).
@@ -576,8 +575,7 @@ internals.
   the channel), engines share one stack task instead of
   per-queue threads, GRO coalescing is consecutive-batch
   only, no arena/mmap slab store, endpoint stacks have
-  no memory-pressure source, smoltcp fallback ingress
-  stays unbatched (0.12 window_to_update panic).
+  no memory-pressure source.
 - Stack options (batch 5 landed): system/mixed kernel
   listener NAT, gvisor on the own engine with gVisor
   buffer sizes. Residuals: literal netstack semantics
@@ -630,11 +628,10 @@ internals.
    (bridge Linux backend, endpoint ports, direct-ICMP),
    timeouts, tracking. Gate: packet golden tests, bench,
    matrix case H.
-2. DONE (batch 2): own TCP engine behind the dispatcher,
-   smoltcp fallback via env until device parity. Gate:
-   packet golden tests (transport tcp_engine), bench vs
-   baseline, tun-matrix, interop. Endpoint migration and
-   fallback removal remain (see residuals above).
+2. DONE (batch 2): own TCP engine behind the dispatcher.
+   Gate: packet golden tests (transport tcp_engine), bench
+   vs baseline, tun-matrix, interop. Endpoint migration
+   done batch 3; smoltcp fallback removed 2026-12-21.
 3. DONE (batch 3): accepted UDP dispatcher sessions
    (grouping/filtering/egress classification/domain
    unmapping), non-echo ICMP forwarding + ingress/return
@@ -696,7 +693,7 @@ Converted:
   `poll_recv`, woken by the first packet.
 
 Already state waits (no change): the stack loop sleeps only
-until the earliest engine/smoltcp deadline inside a `select!`
+until the earliest engine deadline inside a `select!`
 with ingress/judged/wake channels, and not at all while work
 is pending (`proto/src/inbound/tun.rs`); the endpoint stack
 loop is the same shape (`endpoint/src/stack.rs`).

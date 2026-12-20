@@ -57,7 +57,6 @@ option = { path = "../option", package = "sing-box-option" }
 tokio = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
-smoltcp = { workspace = true }
 x25519-dalek = { workspace = true }
 ml-kem = { workspace = true }
 ring = { workspace = true }

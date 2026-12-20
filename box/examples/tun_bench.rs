@@ -5,7 +5,7 @@
 //! concurrent flows. Measures bulk throughput, per-flow
 //! fairness (min/mean/max bytes in a fixed window), ping-pong
 //! tail latency, and process RSS growth per flow. This is a
-//! regression baseline for the smoltcp stack, not a claim
+//! regression baseline for the own-engine stack, not a claim
 //! about real-device throughput: no TUN fd, no kernel, no NIC,
 //! loopback echo on the same host.
 //!

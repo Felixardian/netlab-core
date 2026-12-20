@@ -42,7 +42,7 @@ adapter traits.
 - `endpoint` — WireGuard, MASQUE CONNECT-IP (client/server),
   OpenVPN (static_key + TLS, client/server), OpenConnect CSTP
   + DTLS-PSK client, IKEv2 (PSK / certificate / EAP-MSCHAPv2 /
-  EAP-TLS, client/server) endpoints on a generic smoltcp
+  EAP-TLS, client/server) endpoints on a generic own-engine
   inner stack; Tailscale is modeled and errors explicitly
   (official embeds Go tsnet). Reference:
   `protocol/{wireguard,masque,openvpn,openconnect,ikev2,tailscale}/`.
@@ -85,7 +85,7 @@ implementing crate; the summary below must not run ahead of code.
 | naive | done | h2 + h3 |
 | hysteria2 | done | h3 auth, masquerade (string), salamander/gecko, udp; realm registration (STUN/control/punch, port mapping NAT-PMP/UPnP), brutal_debug no-op |
 | tuic | done | exporter-token auth, udp datagram + uni-stream |
-| tun | done | host packet channel + flow dispatcher (self-written TCP engine default, smoltcp env fallback), DNS hijack, Linux auto_route/auto_redirect; platform fields host-owned via ffi open_tun, kernel-unimplemented fields error listing all (see TUN.md) |
+| tun | done | host packet channel + flow dispatcher (self-written TCP engine), DNS hijack, Linux auto_route/auto_redirect; platform fields host-owned via ffi open_tun, kernel-unimplemented fields error listing all (see TUN.md) |
 | redirect | done | SO_ORIGINAL_DST (Linux/Android; other platforms explicit error) |
 | tproxy | done | IP_TRANSPARENT TCP + UDP origdst/write-back (Linux/Android, needs CAP_NET_ADMIN) |
 | cloudflared | error | modeled, startup error |
