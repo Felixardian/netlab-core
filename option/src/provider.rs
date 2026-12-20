@@ -82,11 +82,12 @@ pub struct ProviderOverrides {
     pub tls_client_key: Option<Vec<String>>,
     pub tls_client_key_path: Option<String>,
     pub tls_certificate_pin_sha256: Option<String>,
-    /// override_tls.fragment: true/"segment" split the
-    /// ClientHello packet, "record" splits TLS records
-    /// (legacy record_fragment); "disorder" is unimplemented.
-    pub tls_fragment: Option<bool>,
-    pub tls_record_fragment: Option<bool>,
+    /// override_tls.fragment (+ legacy record_fragment merged
+    /// per option/provider.go OverrideTLSOptions unmarshal):
+    /// a present pointer replaces the node's fragment method
+    /// wholesale, Disabled included; "disorder" is
+    /// unimplemented and errors at parse.
+    pub tls_fragment: Option<TlsFragmentOverride>,
     pub tls_fragment_fallback_delay: Option<String>,
     pub tls_kernel_tx: Option<bool>,
     pub tls_kernel_rx: Option<bool>,
@@ -118,16 +119,25 @@ pub struct RealityOverride {
     pub short_id: Option<String>,
 }
 
-/// option/provider.go OverrideECHOptions (plus
-/// query_server_name, which the node tls.ech model carries).
+/// option/provider.go OverrideECHOptions. Note it has no
+/// query_server_name (that is node tls.ech only); setting it
+/// in override_tls.ech is an unknown-field error, as upstream.
 #[derive(Debug, Clone, Default)]
 pub struct EchOverride {
     pub enabled: Option<bool>,
     pub config: Option<Vec<String>>,
     pub config_path: Option<String>,
-    pub query_server_name: Option<String>,
     pub pq_signature_schemes_enabled: Option<bool>,
     pub dynamic_record_sizing_disabled: Option<bool>,
+}
+
+/// option/tls.go TLSFragment method as an override pointer
+/// value ("" / "segment" / "record"; "disorder" unimplemented).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsFragmentOverride {
+    Disabled,
+    Segment,
+    Record,
 }
 
 /// `option/group.go` GroupCommonOption provider binding.
@@ -326,17 +336,28 @@ pub(crate) fn parse_provider_overrides(
                 }
             }
         }
-        // fragment is a TLSFragment: bool or method string.
+        // fragment is a TLSFragment: bool or method string;
+        // legacy record_fragment merges into it exactly like
+        // option/provider.go OverrideTLSOptions unmarshal +
+        // option/tls.go mergeRecordFragment: record_fragment
+        // true with a non-empty fragment is mutually
+        // exclusive, record_fragment false alone still sets a
+        // present-but-disabled fragment pointer (clearing the
+        // node's method), and a present fragment pointer
+        // replaces the node's method wholesale.
         match t.get("fragment") {
-            Some(Value::Bool(v)) => overrides.tls_fragment = Some(*v),
+            Some(Value::Bool(true)) => overrides.tls_fragment = Some(TlsFragmentOverride::Segment),
+            Some(Value::Bool(false)) => {
+                overrides.tls_fragment = Some(TlsFragmentOverride::Disabled)
+            }
             Some(Value::String(v)) => match v.as_str() {
-                "" => overrides.tls_fragment = Some(false),
-                "segment" => overrides.tls_fragment = Some(true),
-                "record" => overrides.tls_record_fragment = Some(true),
+                "" => overrides.tls_fragment = Some(TlsFragmentOverride::Disabled),
+                "segment" => overrides.tls_fragment = Some(TlsFragmentOverride::Segment),
+                "record" => overrides.tls_fragment = Some(TlsFragmentOverride::Record),
                 "disorder" => bad.push("override_tls.fragment (disorder)".to_string()),
                 other => {
                     return Err(invalid(format!(
-                        "override_tls: unknown fragment method: {other}"
+                        "override_tls: unknown TLS fragment method: {other}"
                     )))
                 }
             },
@@ -347,8 +368,21 @@ pub(crate) fn parse_provider_overrides(
             }
             None => {}
         }
-        if let Some(v) = t.get("record_fragment").and_then(Value::as_bool) {
-            overrides.tls_record_fragment = Some(v);
+        if let Some(record_fragment) = t.get("record_fragment").and_then(Value::as_bool) {
+            if record_fragment {
+                match overrides.tls_fragment {
+                    None | Some(TlsFragmentOverride::Disabled) => {
+                        overrides.tls_fragment = Some(TlsFragmentOverride::Record);
+                    }
+                    Some(_) => {
+                        return Err(invalid(
+                            "override_tls: `fragment` and `record_fragment` are mutually exclusive",
+                        ));
+                    }
+                }
+            } else if overrides.tls_fragment.is_none() {
+                overrides.tls_fragment = Some(TlsFragmentOverride::Disabled);
+            }
         }
         overrides.tls_fragment_fallback_delay = get_str(t, "fragment_fallback_delay");
         if let Some(delay) = &overrides.tls_fragment_fallback_delay {
@@ -425,7 +459,6 @@ pub(crate) fn parse_provider_overrides(
                     "enabled",
                     "config",
                     "config_path",
-                    "query_server_name",
                     "pq_signature_schemes_enabled",
                     "dynamic_record_sizing_disabled",
                 ],
@@ -435,7 +468,6 @@ pub(crate) fn parse_provider_overrides(
                 enabled: e.get("enabled").and_then(Value::as_bool),
                 config: e.get("config").map(|_| get_str_list(e, "config")),
                 config_path: get_str(e, "config_path"),
-                query_server_name: get_str(e, "query_server_name"),
                 pq_signature_schemes_enabled: e
                     .get("pq_signature_schemes_enabled")
                     .and_then(Value::as_bool),
@@ -999,10 +1031,11 @@ fn apply_tls_override(slot: &mut Option<TlsOptions>, overrides: &ProviderOverrid
         }
     }
     if let Some(v) = overrides.tls_fragment {
-        tls.fragment = v;
-    }
-    if let Some(v) = overrides.tls_record_fragment {
-        tls.record_fragment = v;
+        // Present pointer replaces the method wholesale:
+        // Disabled clears both node flags, Segment/Record set
+        // exactly one (transport splits packet vs records).
+        tls.fragment = v == TlsFragmentOverride::Segment;
+        tls.record_fragment = v == TlsFragmentOverride::Record;
     }
     if let Some(v) = &overrides.tls_fragment_fallback_delay {
         tls.fragment_fallback_delay = v.clone();
@@ -1032,9 +1065,6 @@ fn apply_tls_override(slot: &mut Option<TlsOptions>, overrides: &ProviderOverrid
                 if e.config.is_none() {
                     ech.config = Vec::new();
                 }
-            }
-            if let Some(v) = &e.query_server_name {
-                ech.query_server_name = v.clone();
             }
             if let Some(v) = e.pq_signature_schemes_enabled {
                 ech.pq_signature_schemes_enabled = v;
@@ -1225,13 +1255,28 @@ pub(crate) fn base64_decode_flexible(s: &str) -> Option<Vec<u8>> {
 ///
 /// Deviation (explicit): SBR silently skips unknown Clash proxy
 /// types; here those (and Tailscale proxies, whose tsnet runtime
-/// is not ported, and nodes this kernel cannot build) are skipped
-/// with a counted note instead of silently; when nothing usable
-/// remains the error lists every skip/failure.
+/// is not ported) are skipped with a counted note instead of
+/// silently. Nodes of a known type that this kernel cannot
+/// build come back in `failed` (per-node update semantics,
+/// adapter/provider/update.go UpdateNodes: the old node with
+/// the same tag is retained, other nodes still update, and the
+/// aggregated error is returned); when nothing usable remains
+/// the error lists every skip/failure. In reF1nd the same
+/// split happens one stage later (options parse whole-document,
+/// construction fails per node in UpdateNodes); this kernel
+/// validates at parse, so the per-node split is here.
 pub struct SubscriptionNodes {
     pub outbounds: Vec<Outbound>,
     pub endpoints: Vec<Endpoint>,
     pub notes: Vec<String>,
+    pub failed: Vec<FailedSubscriptionNode>,
+}
+
+/// One subscription node that failed to build, with its raw
+/// (pre-prefix) tag so core can retain the previous node.
+pub struct FailedSubscriptionNode {
+    pub tag: String,
+    pub error: String,
 }
 
 pub fn parse_subscription(content: &str) -> Result<Vec<Outbound>, ConfigError> {
@@ -1253,33 +1298,38 @@ pub fn parse_subscription_nodes(content: &str) -> Result<SubscriptionNodes, Conf
     let trimmed = content.trim();
     let mut errors: Vec<String> = Vec::new();
     match parse_box_subscription(trimmed) {
-        Ok((outbounds, endpoints)) if !outbounds.is_empty() || !endpoints.is_empty() => {
+        Ok((outbounds, endpoints, failed)) if !outbounds.is_empty() || !endpoints.is_empty() => {
             return Ok(SubscriptionNodes {
                 outbounds,
                 endpoints,
                 notes: Vec::new(),
+                failed,
             })
         }
         Ok(_) => {}
         Err(e) => errors.push(e.to_string()),
     }
     match parse_clash_subscription(trimmed) {
-        Ok((outbounds, endpoints, notes)) if !outbounds.is_empty() || !endpoints.is_empty() => {
+        Ok((outbounds, endpoints, notes, failed))
+            if !outbounds.is_empty() || !endpoints.is_empty() =>
+        {
             return Ok(SubscriptionNodes {
                 outbounds,
                 endpoints,
                 notes,
+                failed,
             })
         }
-        Ok((_, _, notes)) => errors.extend(notes),
+        Ok((_, _, notes, _)) => errors.extend(notes),
         Err(e) => errors.push(e.to_string()),
     }
     match parse_sip008_subscription(trimmed) {
-        Ok(nodes) if !nodes.is_empty() => {
+        Ok((nodes, failed)) if !nodes.is_empty() => {
             return Ok(SubscriptionNodes {
                 outbounds: nodes,
                 endpoints: Vec::new(),
                 notes: Vec::new(),
+                failed,
             })
         }
         Ok(_) => {}
@@ -1290,21 +1340,25 @@ pub fn parse_subscription_nodes(content: &str) -> Result<SubscriptionNodes, Conf
     if let Some(decoded) = base64_decode_flexible(trimmed) {
         if let Ok(text) = String::from_utf8(decoded) {
             if text.trim() != trimmed {
-                if let Ok((outbounds, endpoints)) = parse_box_subscription(text.trim()) {
+                if let Ok((outbounds, endpoints, failed)) = parse_box_subscription(text.trim()) {
                     if !outbounds.is_empty() || !endpoints.is_empty() {
                         return Ok(SubscriptionNodes {
                             outbounds,
                             endpoints,
                             notes: Vec::new(),
+                            failed,
                         });
                     }
                 }
-                if let Ok((outbounds, endpoints, notes)) = parse_clash_subscription(text.trim()) {
+                if let Ok((outbounds, endpoints, notes, failed)) =
+                    parse_clash_subscription(text.trim())
+                {
                     if !outbounds.is_empty() || !endpoints.is_empty() {
                         return Ok(SubscriptionNodes {
                             outbounds,
                             endpoints,
                             notes,
+                            failed,
                         });
                     }
                 }
@@ -1313,6 +1367,7 @@ pub fn parse_subscription_nodes(content: &str) -> Result<SubscriptionNodes, Conf
                         outbounds: nodes,
                         endpoints: Vec::new(),
                         notes: Vec::new(),
+                        failed: Vec::new(),
                     });
                 }
             }
@@ -1323,6 +1378,7 @@ pub fn parse_subscription_nodes(content: &str) -> Result<SubscriptionNodes, Conf
             outbounds: nodes,
             endpoints: Vec::new(),
             notes: Vec::new(),
+            failed: Vec::new(),
         }),
         Err(e) => {
             errors.push(e.to_string());
@@ -1338,26 +1394,31 @@ pub fn parse_subscription_nodes(content: &str) -> Result<SubscriptionNodes, Conf
 /// nodes (the next parser is tried), malformed JSON is an error
 /// only when it looks like a SIP008 document (servers/version),
 /// matching the parser-chain fallthrough for other formats.
-pub(crate) fn parse_sip008_subscription(content: &str) -> Result<Vec<Outbound>, ConfigError> {
+pub(crate) fn parse_sip008_subscription(
+    content: &str,
+) -> Result<(Vec<Outbound>, Vec<FailedSubscriptionNode>), ConfigError> {
     let value: Value = match serde_json::from_str(content) {
         Ok(v) => v,
-        Err(_) => return Ok(Vec::new()),
+        Err(_) => return Ok((Vec::new(), Vec::new())),
     };
     let Some(obj) = value.as_object() else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     if !obj.contains_key("servers") && !obj.contains_key("version") {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let servers = obj
         .get("servers")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("parse SIP008 document: servers must be an array"))?;
     let mut nodes = Vec::new();
-    let mut problems = Vec::new();
+    let mut failed = Vec::new();
     for (i, server) in servers.iter().enumerate() {
         let Some(server) = server.as_object() else {
-            problems.push(format!("sip008 server {i}: not an object"));
+            failed.push(FailedSubscriptionNode {
+                tag: String::new(),
+                error: format!("sip008 server {i}: not an object"),
+            });
             continue;
         };
         let mut node = Map::new();
@@ -1389,16 +1450,25 @@ pub(crate) fn parse_sip008_subscription(content: &str) -> Result<Vec<Outbound>, 
         }
         match parse_outbound_tagged(&Value::Object(node), i, false) {
             Ok(node) => nodes.push(node),
-            Err(e) => problems.push(format!(
-                "sip008 server {}: {e}",
-                get_str(server, "remarks").unwrap_or_else(|| i.to_string())
-            )),
+            Err(e) => failed.push(FailedSubscriptionNode {
+                tag: get_str(server, "remarks").unwrap_or_default(),
+                error: format!(
+                    "sip008 server {}: {e}",
+                    get_str(server, "remarks").unwrap_or_else(|| i.to_string())
+                ),
+            }),
         }
     }
-    if nodes.is_empty() && !problems.is_empty() {
-        return Err(invalid(problems.join("; ")));
+    if nodes.is_empty() && !failed.is_empty() {
+        return Err(invalid(
+            failed
+                .iter()
+                .map(|f| f.error.as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
     }
-    Ok(nodes)
+    Ok((nodes, failed))
 }
 
 // ---- Clash YAML (provider/parser/clash.go) ----
@@ -2500,7 +2570,12 @@ fn clash_masque_to_json(proxy: &YMap) -> Result<Map<String, Value>, String> {
 /// skipped (SBR behavior) but counted in the notes; nodes that fail
 /// outbound validation are likewise skipped with the reason, unless
 /// no node survives, in which case all reasons are the error.
-type ClashNodes = (Vec<Outbound>, Vec<Endpoint>, Vec<String>);
+type ClashNodes = (
+    Vec<Outbound>,
+    Vec<Endpoint>,
+    Vec<String>,
+    Vec<FailedSubscriptionNode>,
+);
 
 pub(crate) fn parse_clash_subscription(content: &str) -> Result<ClashNodes, ConfigError> {
     let mut value: serde_yaml::Value = match serde_yaml::from_str(content) {
@@ -2512,7 +2587,7 @@ pub(crate) fn parse_clash_subscription(content: &str) -> Result<ClashNodes, Conf
             if content.contains("proxies:") {
                 return Err(invalid(format!("parse clash config: {e}")));
             }
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         }
     };
     // Anchors/merge keys (yaml.v3 resolves them during decode).
@@ -2522,16 +2597,19 @@ pub(crate) fn parse_clash_subscription(content: &str) -> Result<ClashNodes, Conf
         .and_then(|m| y_get(m, "proxies"))
         .and_then(|v| v.as_sequence())
     else {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     };
     let mut nodes = Vec::new();
     let mut endpoints = Vec::new();
     let mut skipped_unknown: Vec<String> = Vec::new();
     let mut skipped_endpoint: Vec<String> = Vec::new();
-    let mut failed: Vec<String> = Vec::new();
+    let mut failed: Vec<FailedSubscriptionNode> = Vec::new();
     for (i, proxy) in proxies.iter().enumerate() {
         let Some(proxy) = proxy.as_mapping() else {
-            failed.push(format!("clash proxy {i}: not a mapping"));
+            failed.push(FailedSubscriptionNode {
+                tag: String::new(),
+                error: format!("clash proxy {i}: not a mapping"),
+            });
             continue;
         };
         let name = y_str(proxy, "name").unwrap_or_else(|| i.to_string());
@@ -2548,16 +2626,25 @@ pub(crate) fn parse_clash_subscription(content: &str) -> Result<ClashNodes, Conf
             match converted {
                 Ok(json) => match crate::endpoint::parse_endpoint(&Value::Object(json), i) {
                     Ok(endpoint) => endpoints.push(endpoint),
-                    Err(e) => failed.push(format!("clash proxy {name} ({ty}): {e}")),
+                    Err(e) => failed.push(FailedSubscriptionNode {
+                        tag: name.clone(),
+                        error: format!("clash proxy {name} ({ty}): {e}"),
+                    }),
                 },
-                Err(reason) => failed.push(format!("clash proxy {name} ({ty}): {reason}")),
+                Err(reason) => failed.push(FailedSubscriptionNode {
+                    tag: name.clone(),
+                    error: format!("clash proxy {name} ({ty}): {reason}"),
+                }),
             }
             continue;
         }
         match clash_proxy_to_json(proxy) {
             Ok(Some(json)) => match parse_outbound_tagged(&Value::Object(json), i, false) {
                 Ok(node) => nodes.push(node),
-                Err(e) => failed.push(format!("clash proxy {name} ({ty}): {e}")),
+                Err(e) => failed.push(FailedSubscriptionNode {
+                    tag: name.clone(),
+                    error: format!("clash proxy {name} ({ty}): {e}"),
+                }),
             },
             Ok(None) => {
                 if ty == "tailscale" {
@@ -2566,7 +2653,10 @@ pub(crate) fn parse_clash_subscription(content: &str) -> Result<ClashNodes, Conf
                     skipped_unknown.push(format!("{name} ({ty})"));
                 }
             }
-            Err(e) => failed.push(format!("clash proxy {name} ({ty}): {e}")),
+            Err(e) => failed.push(FailedSubscriptionNode {
+                tag: name.clone(),
+                error: format!("clash proxy {name} ({ty}): {e}"),
+            }),
         }
     }
     let mut notes = Vec::new();
@@ -2588,7 +2678,11 @@ pub(crate) fn parse_clash_subscription(content: &str) -> Result<ClashNodes, Conf
         notes.push(format!(
             "clash subscription: skipped {} unbuildable proxies: {}",
             failed.len(),
-            failed.join("; ")
+            failed
+                .iter()
+                .map(|f| f.error.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
         ));
     }
     if nodes.is_empty() && endpoints.is_empty() && !proxies.is_empty() {
@@ -2598,20 +2692,24 @@ pub(crate) fn parse_clash_subscription(content: &str) -> Result<ClashNodes, Conf
             notes.join("; ")
         }));
     }
-    Ok((nodes, endpoints, notes))
+    Ok((nodes, endpoints, notes, failed))
 }
 
 /// provider/parser/sing_box.go ParseBoxSubscription: {outbounds,
 /// endpoints}; direct/block/dns/selector/urltest/loadbalance/pass
-/// entries are dropped.
-pub(crate) fn parse_box_subscription(
-    content: &str,
-) -> Result<(Vec<Outbound>, Vec<Endpoint>), ConfigError> {
+/// entries are dropped. Per-node build failures are returned in
+/// `failed` when at least one node survives (UpdateNodes
+/// retention in core); a document where every node fails is an
+/// error listing all of them, so the parser chain falls through
+/// exactly like a whole-document parse failure upstream.
+type BoxNodes = (Vec<Outbound>, Vec<Endpoint>, Vec<FailedSubscriptionNode>);
+
+pub(crate) fn parse_box_subscription(content: &str) -> Result<BoxNodes, ConfigError> {
     let value: Value = serde_json::from_str(content)
         .map_err(|e| invalid(format!("sing-box subscription: {e}")))?;
     let obj = obj_of(&value, "sing-box subscription")?;
     let mut endpoints = Vec::new();
-    let mut problems = Vec::new();
+    let mut failed = Vec::new();
     if let Some(items) = obj.get("endpoints") {
         let items = items
             .as_array()
@@ -2619,7 +2717,14 @@ pub(crate) fn parse_box_subscription(
         for (i, item) in items.iter().enumerate() {
             match crate::endpoint::parse_endpoint(item, i) {
                 Ok(endpoint) => endpoints.push(endpoint),
-                Err(e) => problems.push(e.to_string()),
+                Err(e) => failed.push(FailedSubscriptionNode {
+                    tag: item
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    error: e.to_string(),
+                }),
             }
         }
     }
@@ -2645,17 +2750,30 @@ pub(crate) fn parse_box_subscription(
             }
             match parse_outbound_tagged(item, i, false) {
                 Ok(node) => nodes.push(node),
-                Err(e) => problems.push(e.to_string()),
+                Err(e) => failed.push(FailedSubscriptionNode {
+                    tag: item
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    error: e.to_string(),
+                }),
             }
         }
     }
-    if !problems.is_empty() {
-        return Err(invalid(problems.join("; ")));
-    }
     if nodes.is_empty() && endpoints.is_empty() {
-        return Err(invalid("no servers found"));
+        if failed.is_empty() {
+            return Err(invalid("no servers found"));
+        }
+        return Err(invalid(
+            failed
+                .iter()
+                .map(|f| f.error.as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
     }
-    Ok((nodes, endpoints))
+    Ok((nodes, endpoints, failed))
 }
 
 /// provider/parser/raw.go + link.go subset: ss/trojan/vless/vmess/

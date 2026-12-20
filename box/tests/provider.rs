@@ -1060,8 +1060,7 @@ fn override_tls_fieldwise_all_fields() {
                 "client_certificate_path":"/tmp/client.pem",
                 "client_key_path":"/tmp/client.key",
                 "fragment":true,"fragment_fallback_delay":"500ms",
-                "record_fragment":true,
-                "ech":{{"query_server_name":"ech.example.com"}}
+                "ech":{{"pq_signature_schemes_enabled":true}}
               }}}}]}}"#
     );
     let options = option::parse(&config).unwrap();
@@ -1098,12 +1097,9 @@ fn override_tls_fieldwise_all_fields() {
             assert_eq!(tls.client_key_path, "/tmp/client.key");
             assert!(tls.client_key.is_empty());
             assert!(tls.fragment);
-            assert!(tls.record_fragment);
+            assert!(!tls.record_fragment);
             assert_eq!(tls.fragment_fallback_delay, "500ms");
-            assert_eq!(
-                tls.ech.as_ref().unwrap().query_server_name,
-                "ech.example.com"
-            );
+            assert!(tls.ech.as_ref().unwrap().pq_signature_schemes_enabled);
         }
         other => panic!("{other:?}"),
     }
@@ -1147,4 +1143,224 @@ fn override_tls_fieldwise_all_fields() {
     .to_string();
     assert!(err.contains("override_tls.kernel_tx"), "{err}");
     assert!(err.contains("override_tls.fragment"), "{err}");
+}
+
+#[test]
+fn override_tls_fragment_merge_semantics() {
+    use option::OutboundKind;
+    // option/provider.go OverrideTLSOptions unmarshal +
+    // tls.go mergeRecordFragment: a present fragment pointer
+    // replaces the node's method wholesale (disabled clears
+    // both flags), record_fragment=false alone still clears,
+    // fragment+record_fragment=true is mutually exclusive.
+    // OverrideECHOptions has no query_server_name upstream.
+    let apply = |override_tls: &str| {
+        let config = format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],
+                "providers":[{{"type":"remote","tag":"p","url":"https://example.com/sub",
+                  "override_tls":{override_tls}}}]}}"#
+        );
+        let options = option::parse(&config).unwrap();
+        let overrides = match &options.providers[0].kind {
+            option::ProviderKind::Remote { overrides, .. } => overrides.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut nodes = option::parse_subscription(
+            r#"{"outbounds":[{"type":"trojan","tag":"tj","server":"example.com",
+                "server_port":443,"password":"secret",
+                "tls":{"enabled":true,"fragment":true}}]}"#,
+        )
+        .unwrap();
+        option::apply_provider_overrides(&mut nodes[0], "p", &[], &overrides);
+        match &nodes[0].kind {
+            OutboundKind::Trojan { tls, .. } => {
+                let tls = tls.as_ref().unwrap();
+                (tls.fragment, tls.record_fragment)
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(apply(r#"{"fragment":false}"#), (false, false));
+    assert_eq!(apply(r#"{"record_fragment":false}"#), (false, false));
+    assert_eq!(apply(r#"{"fragment":"record"}"#), (false, true));
+    assert_eq!(apply(r#"{"record_fragment":true}"#), (false, true));
+    assert_eq!(apply(r#"{"fragment":"segment"}"#), (true, false));
+    assert_eq!(apply(r#"{"insecure":true}"#), (true, false));
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "providers":[{"type":"remote","tag":"p","url":"https://example.com/sub",
+              "override_tls":{"fragment":"segment","record_fragment":true}}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("mutually exclusive"), "{err}");
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "providers":[{"type":"remote","tag":"p","url":"https://example.com/sub",
+              "override_tls":{"ech":{"query_server_name":"ech.example.com"}}}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("query_server_name"), "{err}");
+}
+
+#[tokio::test]
+async fn provider_update_is_per_node() {
+    // adapter/provider/update.go UpdateNodes: one broken node
+    // retains its previous incarnation and aggregates an
+    // error, other nodes still update; a tag conflicting with
+    // a static outbound is skipped per node; a circular
+    // detour dependency rejects the whole update unchanged.
+    let echo = echo_server().await;
+    let upstream = upstream_socks().await;
+    let upstream2 = upstream_socks().await;
+    let path = temp_path("per-node.json");
+    let subscription = |changed_port: u16, broken: &str, extra: &str| {
+        format!(
+            r#"{{"outbounds":[
+                {{"type":"socks","tag":"stable","server":"127.0.0.1","server_port":{}}},
+                {{"type":"socks","tag":"changed","server":"127.0.0.1","server_port":{changed_port}}},
+                {broken}
+                {extra}
+            ]}}"#,
+            upstream.port()
+        )
+    };
+    let broken_ok = format!(
+        r#"{{"type":"socks","tag":"broken","server":"127.0.0.1","server_port":{}}}"#,
+        upstream.port()
+    );
+    std::fs::write(&path, subscription(upstream.port(), &broken_ok, "")).unwrap();
+    let json = format!(
+        r#"{{
+          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"socks","tag":"p/conflict","server":"127.0.0.1","server_port":{}}},
+            {{"type":"selector","tag":"sel","providers":["p"],"default":"p/stable"}}
+          ],
+          "providers": [{{"type":"local","tag":"p","path":{}}}],
+          "route": {{"final":"sel"}}
+        }}"#,
+        upstream.port(),
+        serde_json::to_string(&path.to_string_lossy()).unwrap()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let addrs = engine.start_inbounds().await.unwrap();
+    let proxy = *addrs.values().next().unwrap();
+    assert_eq!(
+        engine.provider_nodes("p"),
+        ["p/stable", "p/changed", "p/broken"]
+    );
+    assert_eq!(socks5_echo(proxy, echo, b"v1").await, b"v1");
+
+    // changed moves to upstream2, broken becomes unbuildable
+    // (vless without uuid): refresh errors, changed updates,
+    // broken retains its old working node.
+    std::fs::write(
+        &path,
+        subscription(
+            upstream2.port(),
+            r#"{"type":"vless","tag":"broken","server":"127.0.0.1","server_port":443}"#,
+            "",
+        ),
+    )
+    .unwrap();
+    let err = engine.refresh_provider("p").await.unwrap_err().to_string();
+    assert!(err.contains("p/broken"), "{err}");
+    assert_eq!(
+        engine.provider_nodes("p"),
+        ["p/stable", "p/changed", "p/broken"]
+    );
+    engine.select("sel", "p/broken").unwrap();
+    assert_eq!(socks5_echo(proxy, echo, b"retained").await, b"retained");
+    engine.select("sel", "p/changed").unwrap();
+    assert_eq!(socks5_echo(proxy, echo, b"changed").await, b"changed");
+
+    // Broken node dropped from the subscription: clean update,
+    // node leaves the group.
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"outbounds":[
+                {{"type":"socks","tag":"stable","server":"127.0.0.1","server_port":{}}},
+                {{"type":"socks","tag":"changed","server":"127.0.0.1","server_port":{}}}
+            ]}}"#,
+            upstream.port(),
+            upstream2.port()
+        ),
+    )
+    .unwrap();
+    engine.refresh_provider("p").await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/stable", "p/changed"]);
+
+    // A node conflicting with the static p/conflict outbound
+    // is skipped per node; the rest still apply and the
+    // static outbound is untouched.
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"outbounds":[
+                {{"type":"socks","tag":"stable","server":"127.0.0.1","server_port":{}}},
+                {{"type":"socks","tag":"conflict","server":"127.0.0.1","server_port":9}},
+                {{"type":"socks","tag":"fresh","server":"127.0.0.1","server_port":{}}}
+            ]}}"#,
+            upstream.port(),
+            upstream.port()
+        ),
+    )
+    .unwrap();
+    let err = engine.refresh_provider("p").await.unwrap_err().to_string();
+    assert!(err.contains("conflicts with existing outbound"), "{err}");
+    assert_eq!(engine.provider_nodes("p"), ["p/stable", "p/fresh"]);
+    engine.select("sel", "p/fresh").unwrap();
+    assert_eq!(socks5_echo(proxy, echo, b"fresh").await, b"fresh");
+
+    // Circular detour dependency rejects the whole update:
+    // previous nodes stay exactly as they were.
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"outbounds":[
+                {{"type":"socks","tag":"a","server":"127.0.0.1","server_port":{},"detour":"b"}},
+                {{"type":"socks","tag":"b","server":"127.0.0.1","server_port":{},"detour":"a"}}
+            ]}}"#,
+            upstream.port(),
+            upstream.port()
+        ),
+    )
+    .unwrap();
+    let err = engine.refresh_provider("p").await.unwrap_err().to_string();
+    assert!(err.contains("circular provider dependency"), "{err}");
+    assert_eq!(engine.provider_nodes("p"), ["p/stable", "p/fresh"]);
+    assert_eq!(socks5_echo(proxy, echo, b"kept").await, b"kept");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn inline_provider_conflict_is_per_node() {
+    // Inline UpdateNodes failure still fails start (local
+    // NewProviderInline), but the non-conflicting node is
+    // applied and the static outbound is not overwritten.
+    let upstream = upstream_socks().await;
+    let json = format!(
+        r#"{{
+          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          "outbounds": [
+            {{"type":"socks","tag":"seed/node","server":"127.0.0.1","server_port":{}}},
+            {{"type":"selector","tag":"sel","providers":["seed"],"default":"seed/good"}}
+          ],
+          "providers": [{{"type":"inline","tag":"seed","outbounds":[
+            {{"type":"socks","tag":"node","server":"127.0.0.1","server_port":9}},
+            {{"type":"socks","tag":"good","server":"127.0.0.1","server_port":{}}}
+          ]}}],
+          "route": {{"final":"sel"}}
+        }}"#,
+        upstream.port(),
+        upstream.port()
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    assert_eq!(engine.provider_nodes("seed"), ["seed/good"]);
+    let err = engine.start_inbounds().await.unwrap_err().to_string();
+    assert!(err.contains("conflicts with existing outbound"), "{err}");
 }

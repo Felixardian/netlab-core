@@ -9,8 +9,16 @@
 //!   (empty tag -> `<provider>/<index>`, duplicates renamed ` (2)`),
 //!   health-check defaults (timeout 3s, interval 10m, minimum 1m),
 //!   batch concurrency 10.
-//! - `adapter/provider/update.go` UpdateNodes: tag conflict with an
-//!   existing outbound is an error; removed nodes leave the group.
+//! - `adapter/provider/update.go` UpdateNodes: per-node update —
+//!   unchanged nodes are kept as-is (no restart), a node that
+//!   fails or conflicts with a static outbound/endpoint keeps
+//!   its previous incarnation (or is skipped when new) while
+//!   other nodes still update, errors aggregate and return
+//!   after applying (callers then skip cache/etag saving, like
+//!   remote.go fetch); duplicate outbound/endpoint tag,
+//!   circular dependencies and dependencies on removed or
+//!   missing nodes reject the whole update before applying;
+//!   removed nodes leave the group.
 //! - `provider/local/lcoal.go`: initial load error fails start, file
 //!   changes reload (hash-checked), UpdatedAt = file mtime.
 //! - `provider/remote/remote.go`: URL required, update_interval
@@ -28,9 +36,13 @@
 //! - `protocol/group/selector.go` outboundSelect/checkDefault:
 //!   explicit selection, then default, then first member.
 //!
-//! Deviations (explicit): node replacement is atomic per provider (a
-//! subscription with an unported node type fails the whole update and
-//! old nodes are kept; SBR retains per-node), local watching polls the
+//! Deviations (explicit): per-node build failures are detected
+//! at subscription parse (option::FailedSubscriptionNode) rather
+//! than at outbound construction, since this kernel validates
+//! options while parsing; retention/aggregation then follow
+//! UpdateNodes. Unchanged-node detection compares the parsed
+//! options (Debug form) instead of reflect.DeepEqual on option
+//! structs. Local watching polls the
 //! file instead of fsnotify, remote caching follows remote.go
 //! loadCacheFile (cache_file outbound_provider SavedBinary with
 //! urlHash guard, path file MD5 validation, initial_path seed),
@@ -60,10 +72,10 @@
 use crate::Engine;
 use common::{msg, CoreError};
 use option::{
-    apply_endpoint_overrides, apply_provider_overrides, outbound_domain_resolver_mut,
-    parse_duration, parse_signed_duration, parse_subscription_nodes, rewrite_inline_detour,
-    rewrite_inline_endpoint_detour, Endpoint, GroupProviders, HealthCheck, HttpClientRef, Outbound,
-    OutboundKind, ProviderKind,
+    apply_endpoint_overrides, apply_provider_overrides, outbound_detour,
+    outbound_domain_resolver_mut, parse_duration, parse_signed_duration, parse_subscription_nodes,
+    rewrite_inline_detour, rewrite_inline_endpoint_detour, Endpoint, FailedSubscriptionNode,
+    GroupProviders, HealthCheck, HttpClientRef, Outbound, OutboundKind, ProviderKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -247,26 +259,40 @@ impl Engine {
             .and_then(|s| s.subscription)
     }
 
-    /// Name and install a provider's nodes atomically
-    /// (resolveOutboundTags/resolveEndpointTags + UpdateNodes
-    /// tag-conflict rules: duplicate across outbounds/endpoints is
-    /// an error, conflict with a static outbound/endpoint is an
-    /// error, removed nodes leave the dynamic registries and a
-    /// removed/replaced endpoint's running node is dropped on
-    /// next use).
+    /// Name and install a provider's nodes per node
+    /// (adapter/provider/update.go UpdateNodes +
+    /// resolveOutboundTags/resolveEndpointTags): duplicate
+    /// tags within a kind are renamed ` (2)`, a duplicate
+    /// across outbounds/endpoints, a circular dependency, or
+    /// a dependency on a missing/removed node rejects the
+    /// whole update before anything changes. Otherwise each
+    /// node applies independently: unchanged nodes keep their
+    /// existing entry (a running endpoint is not restarted),
+    /// a tag conflicting with a static outbound/endpoint (or
+    /// another provider's node) is skipped with an aggregated
+    /// error, a node that failed to build retains its previous
+    /// incarnation, cross-kind replacement drops the other
+    /// kind, and removed nodes leave the dynamic registries
+    /// (a removed/replaced endpoint's running node is dropped
+    /// on next use). Any per-node errors return aggregated
+    /// after applying, so callers skip cache/etag/hash saving
+    /// exactly like remote.go fetch / local reloadFile.
     fn apply_provider_nodes(
         &self,
         provider_tag: &str,
         nodes: Vec<Outbound>,
         endpoints: Vec<Endpoint>,
+        failed: Vec<FailedSubscriptionNode>,
     ) -> Result<Vec<String>, CoreError> {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut named: Vec<Outbound> = Vec::new();
-        for (i, mut node) in nodes.into_iter().enumerate() {
-            let base = if node.tag.is_empty() {
-                format!("{provider_tag}/{i}")
+        let resolve = |raw: &str, index: usize, endpoint: bool, seen: &mut HashSet<String>| {
+            let base = if raw.is_empty() {
+                if endpoint {
+                    format!("{provider_tag}/endpoint-{index}")
+                } else {
+                    format!("{provider_tag}/{index}")
+                }
             } else {
-                format!("{provider_tag}/{}", node.tag)
+                format!("{provider_tag}/{raw}")
             };
             let mut tag = base.clone();
             let mut n = 2;
@@ -274,57 +300,273 @@ impl Engine {
                 tag = format!("{base} ({n})");
                 n += 1;
             }
-            if self.options.outbounds.iter().any(|o| o.tag == tag) {
-                return Err(msg(format!(
-                    "provider node tag conflicts with existing outbound: {tag}"
-                )));
+            if tag != base {
+                self.log_tagged(
+                    common::LogLevel::Warn,
+                    "provider",
+                    format!(
+                        "duplicate {} tag {base} in provider, renamed to {tag}",
+                        if endpoint { "endpoint" } else { "outbound" }
+                    ),
+                );
             }
-            if self.options.endpoints.iter().any(|e| e.tag == tag) {
-                return Err(msg(format!(
-                    "provider node tag conflicts with existing endpoint: {tag}"
-                )));
-            }
-            node.tag = tag;
+            tag
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut named: Vec<Outbound> = Vec::new();
+        for (i, mut node) in nodes.into_iter().enumerate() {
+            node.tag = resolve(&node.tag.clone(), i, false, &mut seen);
             named.push(node);
         }
-        let mut named_endpoints: Vec<Endpoint> = Vec::new();
         let mut endpoint_seen: HashSet<String> = HashSet::new();
+        let mut named_endpoints: Vec<Endpoint> = Vec::new();
         for (i, mut endpoint) in endpoints.into_iter().enumerate() {
-            let base = if endpoint.tag.is_empty() {
-                format!("{provider_tag}/endpoint-{i}")
-            } else {
-                format!("{provider_tag}/{}", endpoint.tag)
-            };
-            let mut tag = base.clone();
-            let mut n = 2;
-            while !endpoint_seen.insert(tag.clone()) {
-                tag = format!("{base} ({n})");
-                n += 1;
-            }
-            if seen.contains(&tag) {
-                return Err(msg(format!("duplicate provider node tag: {tag}")));
-            }
-            if self.options.outbounds.iter().any(|o| o.tag == tag) {
+            endpoint.tag = resolve(&endpoint.tag.clone(), i, true, &mut endpoint_seen);
+            if seen.contains(&endpoint.tag) {
                 return Err(msg(format!(
-                    "provider node tag conflicts with existing outbound: {tag}"
+                    "duplicate provider node tag: {}",
+                    endpoint.tag
                 )));
             }
-            if self.options.endpoints.iter().any(|e| e.tag == tag) {
-                return Err(msg(format!(
-                    "provider node tag conflicts with existing endpoint: {tag}"
-                )));
-            }
-            endpoint.tag = tag;
             named_endpoints.push(endpoint);
         }
-        let mut tags: Vec<String> = named.iter().map(|n| n.tag.clone()).collect();
-        tags.extend(named_endpoints.iter().map(|e| e.tag.clone()));
+        // Failed nodes retain by resolved tag; an unnamed
+        // failed node has no stable identity to retain.
+        let failed: Vec<(Option<String>, FailedSubscriptionNode)> = failed
+            .into_iter()
+            .map(|f| {
+                let tag = (!f.tag.is_empty()).then(|| format!("{provider_tag}/{}", f.tag));
+                (tag, f)
+            })
+            .collect();
+
+        // Dependency ordering validation (UpdateNodes visit):
+        // detour + group members, internal deps recursed,
+        // cycles and missing/removed deps reject wholesale.
+        // A dep on a failed node is satisfied by its retained
+        // previous incarnation when one exists.
+        let old_nodes: Vec<String> = self
+            .providers_state
+            .lock()
+            .unwrap()
+            .get(provider_tag)
+            .map(|s| s.nodes.clone())
+            .unwrap_or_default();
+        let internal: HashSet<String> = named
+            .iter()
+            .map(|n| n.tag.clone())
+            .chain(named_endpoints.iter().map(|e| e.tag.clone()))
+            .chain(
+                failed
+                    .iter()
+                    .filter_map(|(tag, _)| tag.clone())
+                    .filter(|tag| old_nodes.contains(tag)),
+            )
+            .collect();
+        let dependencies = |tag: &str| -> Vec<String> {
+            let mut deps = Vec::new();
+            if let Some(node) = named.iter().find(|n| n.tag == tag) {
+                if let Some(detour) = outbound_detour(&node.kind) {
+                    if !detour.is_empty() {
+                        deps.push(detour.to_string());
+                    }
+                }
+                match &node.kind {
+                    OutboundKind::Selector { outbounds, .. }
+                    | OutboundKind::UrlTest { outbounds, .. }
+                    | OutboundKind::LoadBalance { outbounds, .. } => {
+                        deps.extend(outbounds.iter().cloned())
+                    }
+                    _ => {}
+                }
+            } else if let Some(endpoint) = named_endpoints.iter().find(|e| e.tag == tag) {
+                if let Some(detour) = endpoint.detour() {
+                    if !detour.is_empty() {
+                        deps.push(detour.to_string());
+                    }
+                }
+            }
+            deps
+        };
+        fn visit(
+            tag: &str,
+            internal: &HashSet<String>,
+            dependencies: &dyn Fn(&str) -> Vec<String>,
+            exists: &dyn Fn(&str) -> bool,
+            old_nodes: &[String],
+            visiting: &mut HashSet<String>,
+            visited: &mut HashSet<String>,
+        ) -> Result<(), CoreError> {
+            if visited.contains(tag) {
+                return Ok(());
+            }
+            if !visiting.insert(tag.to_string()) {
+                return Err(msg(format!("circular provider dependency: {tag}")));
+            }
+            for dep in dependencies(tag) {
+                if internal.contains(&dep) {
+                    visit(
+                        &dep,
+                        internal,
+                        dependencies,
+                        exists,
+                        old_nodes,
+                        visiting,
+                        visited,
+                    )?;
+                } else if old_nodes.contains(&dep) {
+                    // An old subscription node scheduled for
+                    // removal is not a usable dependency.
+                    return Err(msg(format!("provider dependency removed: {dep}")));
+                } else if !exists(&dep) {
+                    return Err(msg(format!("provider dependency not found: {dep}")));
+                }
+            }
+            visiting.remove(tag);
+            visited.insert(tag.to_string());
+            Ok(())
+        }
+        {
+            let dynamic = self.dynamic.lock().unwrap();
+            let dynamic_endpoints = self.dynamic_endpoints.lock().unwrap();
+            let exists = |tag: &str| {
+                tag == "Compatible"
+                    || self.options.outbounds.iter().any(|o| o.tag == tag)
+                    || self.options.endpoints.iter().any(|e| e.tag == tag)
+                    || dynamic.contains_key(tag)
+                    || dynamic_endpoints.contains_key(tag)
+            };
+            let mut visiting = HashSet::new();
+            let mut visited = HashSet::new();
+            for tag in named
+                .iter()
+                .map(|n| n.tag.clone())
+                .chain(named_endpoints.iter().map(|e| e.tag.clone()))
+            {
+                visit(
+                    &tag,
+                    &internal,
+                    &dependencies,
+                    &exists,
+                    &old_nodes,
+                    &mut visiting,
+                    &mut visited,
+                )?;
+            }
+        }
+
+        let mut errors: Vec<String> = Vec::new();
+        let mut kept_out: Vec<String> = Vec::new();
+        let mut kept_ep: Vec<String> = Vec::new();
+        let mut retained_out: Vec<String> = Vec::new();
+        let mut retained_ep: Vec<String> = Vec::new();
         let mut dynamic = self.dynamic.lock().unwrap();
         let mut dynamic_endpoints = self.dynamic_endpoints.lock().unwrap();
         let mut states = self.providers_state.lock().unwrap();
         let state = states.entry(provider_tag.to_string()).or_default();
         let mut stale = self.stale_endpoints.lock().unwrap();
-        for old in &state.nodes {
+        let conflict = |tag: &str,
+                        owned: bool,
+                        dynamic: &HashMap<String, Outbound>,
+                        dynamic_endpoints: &HashMap<String, Endpoint>|
+         -> Option<String> {
+            if owned {
+                return None;
+            }
+            if self.options.outbounds.iter().any(|o| o.tag == tag) || dynamic.contains_key(tag) {
+                Some(format!(
+                    "provider node tag conflicts with existing outbound: {tag}"
+                ))
+            } else if self.options.endpoints.iter().any(|e| e.tag == tag)
+                || dynamic_endpoints.contains_key(tag)
+            {
+                Some(format!(
+                    "provider node tag conflicts with existing endpoint: {tag}"
+                ))
+            } else {
+                None
+            }
+        };
+        for node in named {
+            let tag = node.tag.clone();
+            let owned_out = old_nodes.contains(&tag) && dynamic.contains_key(&tag);
+            let owned_ep = old_nodes.contains(&tag) && dynamic_endpoints.contains_key(&tag);
+            if let Some(error) = conflict(&tag, owned_out || owned_ep, &dynamic, &dynamic_endpoints)
+            {
+                errors.push(error);
+                continue;
+            }
+            if owned_out
+                && dynamic
+                    .get(&tag)
+                    .is_some_and(|old| format!("{old:?}") == format!("{node:?}"))
+            {
+                // Unchanged: keep the existing node (and its
+                // connections) instead of replacing it.
+                kept_out.push(tag);
+                continue;
+            }
+            dynamic.insert(tag.clone(), node);
+            if owned_ep && dynamic_endpoints.remove(&tag).is_some() {
+                stale.insert(tag.clone());
+            }
+            kept_out.push(tag);
+        }
+        for endpoint in named_endpoints {
+            let tag = endpoint.tag.clone();
+            let owned_out = old_nodes.contains(&tag) && dynamic.contains_key(&tag);
+            let owned_ep = old_nodes.contains(&tag) && dynamic_endpoints.contains_key(&tag);
+            if let Some(error) = conflict(&tag, owned_out || owned_ep, &dynamic, &dynamic_endpoints)
+            {
+                errors.push(error);
+                continue;
+            }
+            if owned_ep
+                && dynamic_endpoints
+                    .get(&tag)
+                    .is_some_and(|old| format!("{old:?}") == format!("{endpoint:?}"))
+            {
+                // Unchanged endpoint: not restarted.
+                kept_ep.push(tag);
+                continue;
+            }
+            if dynamic_endpoints.insert(tag.clone(), endpoint).is_some() {
+                // A replaced endpoint restarts on next dial.
+                stale.insert(tag.clone());
+            }
+            if owned_out {
+                dynamic.remove(&tag);
+            }
+            kept_ep.push(tag);
+        }
+        for (tag, failure) in failed {
+            match tag {
+                Some(tag)
+                    if old_nodes.contains(&tag)
+                        && (dynamic.contains_key(&tag) || dynamic_endpoints.contains_key(&tag))
+                        && !kept_out.contains(&tag)
+                        && !kept_ep.contains(&tag)
+                        && !retained_out.contains(&tag)
+                        && !retained_ep.contains(&tag) =>
+                {
+                    // Build failure retains the previous node.
+                    if dynamic.contains_key(&tag) {
+                        retained_out.push(tag.clone());
+                    } else {
+                        retained_ep.push(tag.clone());
+                    }
+                    errors.push(format!("{tag}: {}", failure.error));
+                }
+                Some(tag) => errors.push(format!("{tag}: {}", failure.error)),
+                None => errors.push(failure.error),
+            }
+        }
+        let mut tags: Vec<String> = Vec::new();
+        tags.extend(kept_out);
+        tags.extend(retained_out);
+        tags.extend(kept_ep);
+        tags.extend(retained_ep);
+        for old in &old_nodes {
             if !tags.contains(old) {
                 dynamic.remove(old);
                 if dynamic_endpoints.remove(old).is_some() {
@@ -332,18 +574,12 @@ impl Engine {
                 }
             }
         }
-        for node in named {
-            dynamic.insert(node.tag.clone(), node);
-        }
-        for endpoint in named_endpoints {
-            // A replaced endpoint restarts on next dial.
-            let tag = endpoint.tag.clone();
-            if dynamic_endpoints.insert(tag.clone(), endpoint).is_some() {
-                stale.insert(tag);
-            }
-        }
         state.nodes = tags.clone();
-        Ok(tags)
+        if errors.is_empty() {
+            Ok(tags)
+        } else {
+            Err(msg(errors.join("; ")))
+        }
     }
 
     fn load_inline_provider(
@@ -371,7 +607,7 @@ impl Engine {
         for endpoint in &mut endpoint_nodes {
             rewrite_inline_endpoint_detour(endpoint, tag, &node_tags);
         }
-        self.apply_provider_nodes(tag, nodes, endpoint_nodes)?;
+        self.apply_provider_nodes(tag, nodes, endpoint_nodes, Vec::new())?;
         self.providers_state
             .lock()
             .unwrap()
@@ -408,6 +644,7 @@ impl Engine {
         let parsed = parse_subscription_nodes(content).map_err(|e| msg(e.to_string()))?;
         let mut nodes = parsed.outbounds;
         let mut endpoints = parsed.endpoints;
+        let mut failed = parsed.failed;
         for note in parsed.notes {
             self.log_tagged(
                 common::LogLevel::Warn,
@@ -426,6 +663,9 @@ impl Engine {
             };
             nodes.retain(|node| keep(&node.tag));
             endpoints.retain(|endpoint| keep(&endpoint.tag));
+            // A filtered-out failed node neither errors nor
+            // retains its previous incarnation.
+            failed.retain(|node| keep(&node.tag));
         }
         let mut node_tags: Vec<String> = nodes
             .iter()
@@ -436,6 +676,14 @@ impl Engine {
             endpoints
                 .iter()
                 .map(|e| e.tag.clone())
+                .filter(|t| !t.is_empty()),
+        );
+        // Detours to a failed node resolve to its retained
+        // previous incarnation.
+        node_tags.extend(
+            failed
+                .iter()
+                .map(|f| f.tag.clone())
                 .filter(|t| !t.is_empty()),
         );
         for endpoint in &mut endpoints {
@@ -474,7 +722,7 @@ impl Engine {
                 }
             }
         }
-        self.apply_provider_nodes(provider_tag, nodes, endpoints)
+        self.apply_provider_nodes(provider_tag, nodes, endpoints, failed)
     }
 
     fn load_local_provider(
@@ -486,24 +734,44 @@ impl Engine {
     ) -> Result<(), CoreError> {
         let content = std::fs::read(path)
             .map_err(|e| msg(format!("provider/local[{tag}]: read {path}: {e}")))?;
+        // provider/local/lcoal.go reloadFile: lastUpdated is
+        // the file mtime, set before parsing (and on an
+        // unchanged file); the content hash is only recorded
+        // after a successful update, so a failed update is
+        // retried on the next watcher tick.
+        let mtime = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|_| SystemTime::now());
         if only_if_changed {
             let states = self.providers_state.lock().unwrap();
             if states
                 .get(tag)
                 .is_some_and(|s| !s.last_content.is_empty() && s.last_content == content)
             {
+                drop(states);
+                self.providers_state
+                    .lock()
+                    .unwrap()
+                    .entry(tag.to_string())
+                    .or_default()
+                    .updated_at = Some(mtime);
                 return Ok(());
             }
         }
+        self.providers_state
+            .lock()
+            .unwrap()
+            .entry(tag.to_string())
+            .or_default()
+            .updated_at = Some(mtime);
         let text = String::from_utf8_lossy(&content).into_owned();
         self.apply_subscription(tag, &text, overrides, None, None)?;
-        let mtime = std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .unwrap_or_else(|_| SystemTime::now());
-        let mut states = self.providers_state.lock().unwrap();
-        let state = states.entry(tag.to_string()).or_default();
-        state.updated_at = Some(mtime);
-        state.last_content = content;
+        self.providers_state
+            .lock()
+            .unwrap()
+            .entry(tag.to_string())
+            .or_default()
+            .last_content = content;
         Ok(())
     }
 
