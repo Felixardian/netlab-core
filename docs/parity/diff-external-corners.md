@@ -208,3 +208,15 @@ consumers via a process-global seam (`common::time`):
 deviation — upstream scopes TimeService per box, here the
 last sync wins process-wide. Also ech-keypair/synctime CLI
 and ws pong handling from the same line.
+
+### X1 update (s5-misc merged)
+
+Full QPACK dynamic-table codec landed in
+`transport/src/qpack.rs` (encoder + decoder, dynamic
+inserts/references); inbound h3 wiring in
+`proto/src/inbound/quic_server.rs`. xhttp partial fields
+(browser masquerade header sets, sc_max_buffered_posts,
+sc_stream_up_server_secs, server_max_header_bytes) and the
+on-demand endpoint controller (`endpoint/src/on_demand.rs`,
+no reference manager yet — keep-idle stays true unless a
+caller drives it) came with the same line.
