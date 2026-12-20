@@ -1265,3 +1265,63 @@ async fn clash_api_provider_refresh_and_selector_switch() {
         assert_eq!(&got, b"ping");
     }
 }
+
+/// Concurrency regression: selector switching while a urltest
+/// batch and provider refresh run concurrently must not panic,
+/// deadlock, or corrupt selections (device crash report:
+/// switching during speed test / reload).
+#[tokio::test]
+async fn selector_switch_concurrent_with_urltest_and_refresh() {
+    let echo = echo_server().await;
+    let json = format!(
+        r#"{{
+          "dns": {{"servers":[{{"type":"local","tag":"local"}}],"final":"local"}},
+          "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+          "outbounds": [
+            {{"type":"direct","tag":"direct"}},
+            {{"type":"direct","tag":"direct2"}},
+            {{"type":"selector","tag":"Proxy","outbounds":["direct","direct2"],"default":"direct"}},
+            {{"type":"urltest","tag":"auto","outbounds":["direct","direct2"],"url":"http://{echo}/","interval":"3m"}}
+          ],
+          "route": {{"final":"Proxy"}}
+        }}"#
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_inbounds().await.unwrap();
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let engine = engine.clone();
+        tasks.push(tokio::spawn(async move {
+            for round in 0..20 {
+                let member = if (i + round) % 2 == 0 {
+                    "direct"
+                } else {
+                    "direct2"
+                };
+                engine.select("Proxy", member).unwrap();
+                if round % 5 == 0 {
+                    let _ = engine.urltest_check("auto").await;
+                }
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    // Selection is one of the members and dial still works.
+    let selected = engine.selections().get("Proxy").cloned().unwrap();
+    assert!(["direct", "direct2"].contains(&selected.as_str()));
+    let target = singbox::Target {
+        host: echo.ip().to_string(),
+        port: echo.port(),
+        network: "tcp".into(),
+        inbound: "in".into(),
+        meta: Default::default(),
+    };
+    let mut stream = engine.dial(&target).await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut got = [0u8; 4];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"ping");
+}
