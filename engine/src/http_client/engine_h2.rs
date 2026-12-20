@@ -1,0 +1,200 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl Engine {
+    /// Version 0/2 (http2_transport.go): HTTP/2 when ALPN
+    /// negotiates h2; on mismatch fall back to HTTP/1.1 and
+    /// remember the authority (unless fallback is disabled).
+    pub(crate) async fn http2_round_trip(
+        self: &Arc<Self>,
+        transport: &HttpTransport,
+        spec: &RequestSpec,
+        resource_download: bool,
+    ) -> Result<HttpResponse, CoreError> {
+        let client = &transport.client;
+        let authority = spec.url.pool_authority();
+        let fallback = !client.disable_version_fallback;
+        if fallback
+            && transport
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .h2_fallback
+                .contains(&authority)
+        {
+            return self
+                .http1_round_trip(transport, spec, resource_download)
+                .await;
+        }
+        match self
+            .http2_round_trip_inner(transport, spec, resource_download)
+            .await
+        {
+            Ok(response) => Ok(response),
+            Err(H2Error::AlpnMismatch) => {
+                if !fallback {
+                    return Err(msg("fallback to HTTP/1.1"));
+                }
+                transport
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .h2_fallback
+                    .insert(authority);
+                self.http1_round_trip(transport, spec, resource_download)
+                    .await
+            }
+            Err(H2Error::Other(e)) => Err(e),
+        }
+    }
+
+    pub(crate) async fn http2_round_trip_inner(
+        self: &Arc<Self>,
+        transport: &HttpTransport,
+        spec: &RequestSpec,
+        resource_download: bool,
+    ) -> Result<HttpResponse, H2Error> {
+        let client = &transport.client;
+        let (headers, host_override, client_accept_encoding) =
+            effective_headers(client, spec).map_err(H2Error::Other)?;
+        let key = spec.url.pool_authority();
+        // Pooled session first; a dead pooled session is
+        // retried once on a fresh connection.
+        for attempt in 0..2 {
+            let pooled = if attempt == 0 {
+                transport.shared.state.lock().unwrap().pools[Self::pool_index(resource_download)]
+                    .h2
+                    .get(&key)
+                    .map(|session| session.send.clone())
+            } else {
+                None
+            };
+            let reused = pooled.is_some();
+            let mut send_request = match pooled {
+                Some(send_request) => send_request,
+                None => {
+                    let alpn: &[&str] = if client.disable_version_fallback {
+                        &["h2"]
+                    } else {
+                        &["h2", "http/1.1"]
+                    };
+                    let (stream, negotiated) = self
+                        .http_dial_tcp(client, &spec.url.host, spec.url.port, Some(alpn))
+                        .await
+                        .map_err(H2Error::Other)?;
+                    if negotiated.as_deref() != Some("h2") {
+                        return Err(H2Error::AlpnMismatch);
+                    }
+                    let mut builder = h2::client::Builder::new();
+                    // HTTP2Options (http2_config.go): windows and
+                    // stream cap; keep-alive ping mapping is in
+                    // the module docs. Windows clamp to
+                    // 2^31-1, the largest legal HTTP/2 flow
+                    // window (Go passes the int through and the
+                    // peer rejects larger SETTINGS values).
+                    if let Some(window) = client.quic.stream_receive_window {
+                        builder.initial_window_size(window.min(i32::MAX as u64) as u32);
+                    }
+                    if let Some(window) = client.quic.connection_receive_window {
+                        builder.initial_connection_window_size(window.min(i32::MAX as u64) as u32);
+                    }
+                    if client.quic.max_concurrent_streams > 0 {
+                        builder.max_concurrent_streams(
+                            client.quic.max_concurrent_streams.min(u32::MAX as i64) as u32,
+                        );
+                    }
+                    let (send_request, mut connection) = builder
+                        .handshake(stream)
+                        .await
+                        .map_err(|e| H2Error::Other(msg(format!("http2 handshake: {e}"))))?;
+                    // HTTP2Options keep_alive_period /
+                    // idle_timeout (Go SendPingTimeout /
+                    // PingTimeout): ping on the period, close
+                    // the session when no pong arrives within
+                    // idle_timeout (default 15s, Go's default).
+                    let keep_alive_period = client
+                        .quic
+                        .keep_alive_period
+                        .as_deref()
+                        .and_then(option::parse_duration)
+                        .filter(|d| !d.is_zero());
+                    let ping_pong = keep_alive_period.and_then(|_| connection.ping_pong());
+                    let connection_task = tokio::spawn(async move {
+                        let _ = connection.await;
+                    });
+                    let abort_handle = connection_task.abort_handle();
+                    if let (Some(period), Some(mut ping_pong)) = (keep_alive_period, ping_pong) {
+                        let pong_timeout = client
+                            .quic
+                            .idle_timeout
+                            .as_deref()
+                            .and_then(option::parse_duration)
+                            .filter(|d| !d.is_zero())
+                            .unwrap_or(Duration::from_secs(15));
+                        let shared = transport.shared.clone();
+                        let pool_key = key.clone();
+                        let pool_index = Self::pool_index(resource_download);
+                        tokio::spawn(async move {
+                            loop {
+                                tokio::time::sleep(period).await;
+                                let ping = ping_pong.ping(h2::Ping::opaque());
+                                match tokio::time::timeout(pong_timeout, ping).await {
+                                    Ok(Ok(_)) => {}
+                                    _ => {
+                                        shared.state.lock().unwrap().pools[pool_index]
+                                            .h2
+                                            .remove(&pool_key);
+                                        connection_task.abort();
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    transport.shared.state.lock().unwrap().pools
+                        [Self::pool_index(resource_download)]
+                    .h2
+                    .insert(
+                        key.clone(),
+                        H2Session {
+                            send: send_request.clone(),
+                            task: abort_handle,
+                        },
+                    );
+                    send_request
+                }
+            };
+            match http2_exchange(
+                &mut send_request,
+                spec,
+                &headers,
+                host_override.as_deref(),
+                client_accept_encoding,
+            )
+            .await
+            {
+                Ok(mut response) => {
+                    finish_response(&mut response, client_accept_encoding)
+                        .map_err(H2Error::Other)?;
+                    return Ok(response);
+                }
+                Err(e) => {
+                    if reused && attempt == 0 {
+                        transport.shared.state.lock().unwrap().pools
+                            [Self::pool_index(resource_download)]
+                        .h2
+                        .remove(&key);
+                        continue;
+                    }
+                    return Err(H2Error::Other(e));
+                }
+            }
+        }
+        unreachable!()
+    }
+}

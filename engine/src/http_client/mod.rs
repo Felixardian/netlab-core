@@ -1,0 +1,93 @@
+//! HTTP client runtime for downloads and control-plane HTTP
+//! (provider/rule-set/external-ui/dashboard/geo/derp verify).
+//!
+//! Reference (official sing-box, SagerNet/sing-box):
+//! - `option/http.go`: HTTPClient fields, version enum,
+//!   HTTP2/QUIC tuning accepted per version, IsEmpty.
+//! - `common/httpclient/manager.go`: default client is
+//!   `route.default_http_client`, else the first `http_clients`
+//!   entry, else the implicit default transport; tag references
+//!   share one transport (pool + fallback memory), inline
+//!   clients get a fresh transport per resolve; a missing tag
+//!   never falls back.
+//! - `box.go`: the implicit default transport dials through the
+//!   default outbound (`DefaultOutbound`), not directly.
+//! - `common/httpclient/client.go`: TLS is forced enabled with
+//!   the configured fields retained, ALPN is overwritten per
+//!   version (helpers.go prepareTLSConfig), version 1 = HTTP/1,
+//!   0/2 = HTTP/2 with fallback, 3 = HTTP/3 racing HTTP/2.
+//! - `common/httpclient/http2_transport.go`: ALPN mismatch
+//!   falls back to HTTP/1.1 and the authority is remembered.
+//! - `common/httpclient/http3_transport.go`: cached-conn fast
+//!   path, fallback_delay race (default 300ms), broken
+//!   authority backoff 5m doubling to 48h.
+//! - `common/httpclient/managed_transport.go`: headers replace
+//!   request headers (Host special), loopback tag check,
+//!   resource downloads use a separate pool, shared refs close
+//!   idle connections only when the last ref goes idle.
+//! - `common/dialer/dialer.go` + `detour.go`: detour with a
+//!   domain_resolver resolves first, then dials the IP through
+//!   the detour; detour to an empty direct outbound errors
+//!   (legacy download_detour is exempt).
+//! - Go `net/http` Client: redirect policy (stopped after 10
+//!   redirects), method/body rewriting, sensitive-header
+//!   stripping cross-host, Referer; Transport: connection
+//!   pooling (max 2 idle per host), transparent gzip.
+//!
+//! Deviations (explicit): engine "apple" (Darwin URLSession)
+//! is not ported and errors at resolve; ResetNetwork is
+//! driven by the host interface-update callbacks (no OS
+//! interface monitor in this engine), and pooled connections
+//! are additionally validated by a single retry on reuse
+//! failure;
+//! HTTP/2 idle_timeout/keep_alive_period map to the h2 crate
+//! keep-alive ping interval/timeout (Go HTTP2Config
+//! SendPingTimeout/PingTimeout equivalents).
+
+use crate::provider::{parse_subscription_info, SubscriptionInfo};
+use crate::Engine;
+use common::{msg, split_host_port, BoxStream, CoreError, Target, UdpAddr};
+use option::{HttpClient, HttpClientRef, OutboundKind};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+// Split into submodules below (move-only refactor); the
+// glob re-exports keep every `crate::...` path unchanged.
+mod engine_exchange;
+mod engine_h2;
+mod engine_h3;
+mod engine_request;
+mod engine_reset;
+mod h2_h3_helpers;
+mod http1;
+mod request_spec;
+mod transport_types;
+mod url;
+
+#[allow(unused_imports)]
+pub use engine_exchange::*;
+#[allow(unused_imports)]
+pub use engine_h2::*;
+#[allow(unused_imports)]
+pub use engine_h3::*;
+#[allow(unused_imports)]
+pub use engine_request::*;
+#[allow(unused_imports)]
+pub use engine_reset::*;
+#[allow(unused_imports)]
+pub use h2_h3_helpers::*;
+#[allow(unused_imports)]
+pub use http1::*;
+#[allow(unused_imports)]
+pub use request_spec::*;
+#[allow(unused_imports)]
+pub use transport_types::*;
+#[allow(unused_imports)]
+pub use url::*;
+
+#[cfg(test)]
+mod tests;
