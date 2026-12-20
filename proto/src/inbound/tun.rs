@@ -31,12 +31,14 @@
 //! dispatcher NAT without terminating TCP. See
 //! `tun_dispatch.rs` for stated deviations.
 //!
-//! Userspace stack choice: `smoltcp` (generic crates.io library) with
-//! `any_ip` enabled, so one listening socket per intercepted flow can
-//! accept SYNs addressed to arbitrary destinations, with proper TCP
-//! retransmission/window handling instead of a hand-rolled subset.
-//! It runs in a single poll task bridged to the async engine by
-//! channels; that is the main structural deviation from sing-tun.
+//! Userspace stack choice: own TCP engine
+//! (`transport::tcp_engine`, sing-tun 1:1 batch 2) behind the
+//! flow dispatcher; smoltcp (`any_ip`, one listening socket
+//! per flow) remains as fallback via
+//! `SING_BOX_TUN_TCP_ENGINE=smoltcp` until device parity.
+//! Both run in a single poll task bridged to the async
+//! engine by channels. See TUN.md for engine semantics and
+//! stated deviations.
 //!
 //! Explicit deviations / unimplemented (error, never silent):
 //! - Only stack ""/"go" (userspace). "system"/"gvisor"/"mixed" error
@@ -107,7 +109,7 @@ use crate::inbound::tun_dispatch::{Begin, DispatchOutput, DispatcherConfig, Flow
 use adapter::{
     DialContext, FlowAction, FlowJudgeRequest, FlowVerdict, PacketChannel, RouteDecision,
 };
-use common::{build_udp_packet, msg, CoreError, Target};
+use common::{build_icmp_echo_reply, build_udp_packet, msg, CoreError, Target};
 use option::TunOptions;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
@@ -121,6 +123,7 @@ use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use transport::stack::{parse_ip, QueueDevice, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
+use transport::tcp_engine::{ConnId, TcpEngine, TcpEngineConfig};
 
 pub use adapter::PacketChannel as TunPacketChannel;
 
@@ -625,6 +628,11 @@ struct Flow {
     inbound: VecDeque<u8>,
     bridge_eof: bool,
     notified_eof: bool,
+    /// Own-engine connection id (None on the smoltcp fallback).
+    conn: Option<ConnId>,
+    close_write_sent: bool,
+    /// Read chunks waiting for bridge channel room (own engine).
+    pending_read: VecDeque<Vec<u8>>,
     created: Instant,
     /// Handshake completed (smoltcp Established or beyond);
     /// half-open flows are the eviction candidates at capacity.
@@ -670,6 +678,69 @@ fn admit_flow(flows: &HashMap<SocketHandle, Flow>, capacity: usize) -> Admission
         .min_by_key(|(_, flow)| flow.created)
         .map(|(handle, _)| Admission::Evict(*handle))
         .unwrap_or(Admission::Drop)
+}
+
+/// Own TCP engine is the default data plane (sing-tun 1:1
+/// batch 2); smoltcp stays as fallback until parity is proven
+/// on device: `SING_BOX_TUN_TCP_ENGINE=smoltcp`.
+fn own_engine_enabled() -> bool {
+    std::env::var("SING_BOX_TUN_TCP_ENGINE")
+        .map(|v| v != "smoltcp")
+        .unwrap_or(true)
+}
+
+fn drain_engine(
+    tcp_engine: &mut Option<TcpEngine>,
+    host_tx: &mpsc::Sender<Vec<u8>>,
+    stats: &Arc<StatsInner>,
+) {
+    if let Some(engine) = tcp_engine.as_mut() {
+        for packet in engine.take_output() {
+            stats.packets_out.fetch_add(1, Ordering::Relaxed);
+            let _ = host_tx.try_send(packet);
+        }
+        let _ = engine.take_events();
+    }
+}
+
+/// Hand one packet to the TCP stack (own engine or smoltcp).
+#[allow(clippy::too_many_arguments)]
+fn stack_ingress(
+    tcp_engine: &mut Option<TcpEngine>,
+    device: &mut QueueDevice,
+    packet: Vec<u8>,
+    now_ms: u64,
+    host_tx: &mpsc::Sender<Vec<u8>>,
+    stats: &Arc<StatsInner>,
+) {
+    match tcp_engine.as_mut() {
+        Some(engine) => {
+            match parse_ip(&packet).map(|p| p.protocol) {
+                Some(PROTO_TCP) => engine.input(&packet, now_ms),
+                Some(PROTO_ICMPV4) | Some(PROTO_ICMPV6) => {
+                    let parsed = parse_ip(&packet).unwrap();
+                    let payload = &packet[parsed.payload_offset.min(packet.len())..];
+                    let echo = matches!(
+                        (parsed.protocol, payload.first()),
+                        (PROTO_ICMPV4, Some(8)) | (PROTO_ICMPV6, Some(128))
+                    );
+                    if echo {
+                        // Local-stack echo (tun/hijack address).
+                        let reply = build_icmp_echo_reply(&packet);
+                        if !reply.is_empty() {
+                            stats.packets_out.fetch_add(1, Ordering::Relaxed);
+                            let _ = host_tx.try_send(reply);
+                        }
+                    } else {
+                        engine.input_icmp(&packet, now_ms);
+                    }
+                }
+                _ => {}
+            }
+            drain_engine(tcp_engine, host_tx, stats);
+        }
+        None => device.rx.push_back(packet),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -949,6 +1020,22 @@ async fn run_stack(
     let (judged_tx, mut judged_rx) = mpsc::channel::<Vec<DispatchOutput>>(1024);
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows: HashMap<SocketHandle, Flow> = HashMap::new();
+    let mut tcp_engine: Option<TcpEngine> = if own_engine_enabled() {
+        engine.log(
+            common::LogLevel::Info,
+            format!(
+                "tun[{tag}] tcp engine: own (smoltcp fallback via SING_BOX_TUN_TCP_ENGINE=smoltcp)"
+            ),
+        );
+        Some(TcpEngine::new(TcpEngineConfig {
+            mtu,
+            ..Default::default()
+        }))
+    } else {
+        None
+    };
+    let mut own_flows: HashMap<FlowKey, Flow> = HashMap::new();
+    let mut last_engine_stats = transport::tcp_engine::TcpEngineStats::default();
     let mut flow_index: HashSet<FlowKey> = HashSet::new();
     let mut fragments = FragmentCache::default();
     let mut last_sweep = Instant::now();
@@ -957,139 +1044,285 @@ async fn run_stack(
 
     while !stop.load(Ordering::Relaxed) {
         let now = SmolInstant::from_millis(started.elapsed().as_millis() as i64);
-        // Service sockets: bridge buffer -> stack, stack -> bridge.
-        let handles: Vec<SocketHandle> = flows.keys().copied().collect();
-        for handle in handles {
-            let socket = sockets.get_mut::<tcp::Socket>(handle);
-            let mut remove = false;
-            if let Some(flow) = flows.get_mut(&handle) {
+        let now_ms = started.elapsed().as_millis() as u64;
+        if let Some(engine_tcp) = tcp_engine.as_mut() {
+            // Own-engine service: bridge <-> engine per flow.
+            let keys: Vec<FlowKey> = own_flows.keys().copied().collect();
+            for key in keys {
+                let Some(flow) = own_flows.get_mut(&key) else {
+                    continue;
+                };
+                let Some(conn) = flow.conn else { continue };
+                let mut abort = false;
+                // Backpressure: do not drain the bridge channel
+                // into an unbounded inbound queue while the
+                // engine transmit buffer / peer window is full.
                 for _ in 0..16 {
+                    if flow.inbound.len() >= 256 * 1024 {
+                        break;
+                    }
                     match flow.from_bridge.try_recv() {
                         Ok(FlowMsg::Data(data)) => flow.inbound.extend(data),
                         Ok(FlowMsg::Eof) => flow.bridge_eof = true,
                         Ok(FlowMsg::Abort) => {
-                            socket.abort();
-                            remove = true;
+                            abort = true;
                             break;
                         }
                         Err(_) => break,
                     }
                 }
-                if matches!(
-                    socket.state(),
-                    tcp::State::Established
-                        | tcp::State::FinWait1
-                        | tcp::State::FinWait2
-                        | tcp::State::CloseWait
-                        | tcp::State::Closing
-                        | tcp::State::LastAck
-                        | tcp::State::TimeWait
-                ) {
+                if abort {
+                    engine_tcp.abort(conn, now_ms);
+                    if let Some(flow) = own_flows.remove(&key) {
+                        flow_index.remove(&(flow.src, flow.dst));
+                        let _ = flow.to_bridge.try_send(Vec::new());
+                    }
+                    continue;
+                }
+                if engine_tcp.is_established(conn) {
                     flow.established = true;
                 }
-                // Backpressure: recv_slice consumes and ACKs, so
-                // only read while the bridge channel has room;
-                // try_send into a full channel silently dropped
-                // payload and stalled large transfers (wireguard
-                // 256KiB interop flake).
-                while socket.can_recv() && flow.to_bridge.capacity() > 0 {
-                    let mut buf = vec![0u8; 16 * 1024];
-                    match socket.recv_slice(&mut buf) {
-                        Ok(n) if n > 0 => {
-                            let _ = flow.to_bridge.try_send(buf[..n].to_vec());
-                        }
-                        _ => break,
+                // Bridge -> engine (bounded by transmit profile).
+                while !flow.inbound.is_empty() {
+                    let space = engine_tcp.write_space(conn);
+                    if space == 0 {
+                        break;
                     }
-                }
-                while !flow.inbound.is_empty() && socket.can_send() {
                     let chunk: Vec<u8> = flow
                         .inbound
-                        .drain(..flow.inbound.len().min(16 * 1024))
+                        .drain(..flow.inbound.len().min(space).min(256 * 1024))
                         .collect();
-                    match socket.send_slice(&chunk) {
-                        Ok(sent) if sent < chunk.len() => {
-                            for b in chunk[sent..].iter().rev() {
-                                flow.inbound.push_front(*b);
-                            }
-                            break;
+                    let accepted = engine_tcp.write(conn, &chunk, now_ms);
+                    if accepted < chunk.len() {
+                        for b in chunk[accepted..].iter().rev() {
+                            flow.inbound.push_front(*b);
                         }
-                        Ok(_) => {}
-                        Err(_) => break,
+                        break;
                     }
                 }
-                if flow.bridge_eof && flow.inbound.is_empty() {
-                    socket.close();
+                if flow.bridge_eof && flow.inbound.is_empty() && !flow.close_write_sent {
+                    engine_tcp.close_write(conn, now_ms);
+                    flow.close_write_sent = true;
                 }
-                // Peer FIN received (CloseWait and beyond);
-                // SynReceived also has may_recv()==false and
-                // must not count as EOF.
+                // Engine -> bridge (chunk move, no copy).
+                if flow.pending_read.is_empty() && engine_tcp.read_ready_len(conn) > 0 {
+                    flow.pending_read = engine_tcp.read_chunks(conn, 256 * 1024, now_ms).into();
+                }
+                while let Some(chunk) = flow.pending_read.pop_front() {
+                    match flow.to_bridge.try_send(chunk) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(chunk)) => {
+                            flow.pending_read.push_front(chunk);
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
                 if !flow.notified_eof
-                    && matches!(
-                        socket.state(),
-                        tcp::State::CloseWait
-                            | tcp::State::Closing
-                            | tcp::State::LastAck
-                            | tcp::State::TimeWait
-                            | tcp::State::Closed
-                    )
+                    && engine_tcp.peer_eof(conn)
+                    && flow.pending_read.is_empty()
                     && flow.to_bridge.try_send(Vec::new()).is_ok()
                 {
                     flow.notified_eof = true;
                 }
-                if socket.state() == tcp::State::Closed {
-                    remove = true;
+                let dead = engine_tcp.state(conn).is_none()
+                    || engine_tcp.is_reset(conn)
+                    || (engine_tcp.state(conn) == Some(transport::tcp_engine::TcpState::Closed)
+                        && flow.notified_eof);
+                if dead {
+                    engine_tcp.forget(conn);
+                    if let Some(flow) = own_flows.remove(&key) {
+                        flow_index.remove(&(flow.src, flow.dst));
+                        let _ = flow.to_bridge.try_send(Vec::new());
+                    }
                 }
             }
-            if remove {
-                if let Some(flow) = flows.remove(&handle) {
-                    flow_index.remove(&(flow.src, flow.dst));
-                    let _ = flow.to_bridge.try_send(Vec::new());
+            engine_tcp.poll(now_ms);
+            // Merge engine counters into tun stats.
+            let engine_stats = engine_tcp.stats();
+            stats.tcp_dropped_capacity.fetch_add(
+                engine_stats.syn_dropped_capacity - last_engine_stats.syn_dropped_capacity,
+                Ordering::Relaxed,
+            );
+            stats.tcp_evicted.fetch_add(
+                engine_stats.flows_evicted - last_engine_stats.flows_evicted,
+                Ordering::Relaxed,
+            );
+            last_engine_stats = engine_stats;
+            drain_engine(&mut tcp_engine, &host_tx, &stats);
+            if last_sweep.elapsed() >= std::time::Duration::from_secs(1) {
+                last_sweep = Instant::now();
+                let expired: Vec<FlowKey> = own_flows
+                    .iter()
+                    .filter(|(_, flow)| {
+                        !flow.established && flow.created.elapsed() >= TCP_TRANSITORY_TIMEOUT
+                    })
+                    .map(|(key, _)| *key)
+                    .collect();
+                for key in expired {
+                    if let Some(flow) = own_flows.remove(&key) {
+                        if let Some(conn) = flow.conn {
+                            if let Some(engine_tcp) = tcp_engine.as_mut() {
+                                engine_tcp.abort(conn, now_ms);
+                            }
+                        }
+                        flow_index.remove(&(flow.src, flow.dst));
+                        let _ = flow.to_bridge.try_send(Vec::new());
+                        stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                sockets.remove(handle);
+                fragments.sweep();
+                dispatcher.sweep();
+                if dispatcher.take_exhausted_log() {
+                    engine.log(
+                        common::LogLevel::Warn,
+                        format!("tun[{tag}] port selector range exhausted, rejecting flow"),
+                    );
+                }
+                drain_engine(&mut tcp_engine, &host_tx, &stats);
             }
-        }
-
-        if last_sweep.elapsed() >= std::time::Duration::from_secs(1) {
-            last_sweep = Instant::now();
-            let expired: Vec<SocketHandle> = flows
-                .iter()
-                .filter(|(_, flow)| {
-                    !flow.established && flow.created.elapsed() >= TCP_TRANSITORY_TIMEOUT
-                })
-                .map(|(handle, _)| *handle)
-                .collect();
-            for handle in expired {
-                if let Some(flow) = flows.remove(&handle) {
-                    flow_index.remove(&(flow.src, flow.dst));
-                    let _ = flow.to_bridge.try_send(Vec::new());
-                    sockets.get_mut::<tcp::Socket>(handle).abort();
+        } else {
+            // Service sockets: bridge buffer -> stack, stack -> bridge.
+            let handles: Vec<SocketHandle> = flows.keys().copied().collect();
+            for handle in handles {
+                let socket = sockets.get_mut::<tcp::Socket>(handle);
+                let mut remove = false;
+                if let Some(flow) = flows.get_mut(&handle) {
+                    for _ in 0..16 {
+                        match flow.from_bridge.try_recv() {
+                            Ok(FlowMsg::Data(data)) => flow.inbound.extend(data),
+                            Ok(FlowMsg::Eof) => flow.bridge_eof = true,
+                            Ok(FlowMsg::Abort) => {
+                                socket.abort();
+                                remove = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if matches!(
+                        socket.state(),
+                        tcp::State::Established
+                            | tcp::State::FinWait1
+                            | tcp::State::FinWait2
+                            | tcp::State::CloseWait
+                            | tcp::State::Closing
+                            | tcp::State::LastAck
+                            | tcp::State::TimeWait
+                    ) {
+                        flow.established = true;
+                    }
+                    // Backpressure: recv_slice consumes and ACKs, so
+                    // only read while the bridge channel has room;
+                    // try_send into a full channel silently dropped
+                    // payload and stalled large transfers (wireguard
+                    // 256KiB interop flake).
+                    while socket.can_recv() && flow.to_bridge.capacity() > 0 {
+                        let mut buf = vec![0u8; 16 * 1024];
+                        match socket.recv_slice(&mut buf) {
+                            Ok(n) if n > 0 => {
+                                let _ = flow.to_bridge.try_send(buf[..n].to_vec());
+                            }
+                            _ => break,
+                        }
+                    }
+                    while !flow.inbound.is_empty() && socket.can_send() {
+                        let chunk: Vec<u8> = flow
+                            .inbound
+                            .drain(..flow.inbound.len().min(16 * 1024))
+                            .collect();
+                        match socket.send_slice(&chunk) {
+                            Ok(sent) if sent < chunk.len() => {
+                                for b in chunk[sent..].iter().rev() {
+                                    flow.inbound.push_front(*b);
+                                }
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    if flow.bridge_eof && flow.inbound.is_empty() {
+                        socket.close();
+                    }
+                    // Peer FIN received (CloseWait and beyond);
+                    // SynReceived also has may_recv()==false and
+                    // must not count as EOF.
+                    if !flow.notified_eof
+                        && matches!(
+                            socket.state(),
+                            tcp::State::CloseWait
+                                | tcp::State::Closing
+                                | tcp::State::LastAck
+                                | tcp::State::TimeWait
+                                | tcp::State::Closed
+                        )
+                        && flow.to_bridge.try_send(Vec::new()).is_ok()
+                    {
+                        flow.notified_eof = true;
+                    }
+                    if socket.state() == tcp::State::Closed {
+                        remove = true;
+                    }
+                }
+                if remove {
+                    if let Some(flow) = flows.remove(&handle) {
+                        flow_index.remove(&(flow.src, flow.dst));
+                        let _ = flow.to_bridge.try_send(Vec::new());
+                    }
                     sockets.remove(handle);
-                    stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            fragments.sweep();
-            dispatcher.sweep();
-            if dispatcher.take_exhausted_log() {
-                engine.log(
-                    common::LogLevel::Warn,
-                    format!("tun[{tag}] port selector range exhausted, rejecting flow"),
-                );
+
+            if last_sweep.elapsed() >= std::time::Duration::from_secs(1) {
+                last_sweep = Instant::now();
+                let expired: Vec<SocketHandle> = flows
+                    .iter()
+                    .filter(|(_, flow)| {
+                        !flow.established && flow.created.elapsed() >= TCP_TRANSITORY_TIMEOUT
+                    })
+                    .map(|(handle, _)| *handle)
+                    .collect();
+                for handle in expired {
+                    if let Some(flow) = flows.remove(&handle) {
+                        flow_index.remove(&(flow.src, flow.dst));
+                        let _ = flow.to_bridge.try_send(Vec::new());
+                        sockets.get_mut::<tcp::Socket>(handle).abort();
+                        sockets.remove(handle);
+                        stats.tcp_evicted.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                fragments.sweep();
+                dispatcher.sweep();
+                if dispatcher.take_exhausted_log() {
+                    engine.log(
+                        common::LogLevel::Warn,
+                        format!("tun[{tag}] port selector range exhausted, rejecting flow"),
+                    );
+                }
+            }
+
+            iface.poll(now, &mut device, &mut sockets);
+            while let Some(packet) = device.tx.pop_front() {
+                stats.packets_out.fetch_add(1, Ordering::Relaxed);
+                if host_tx.try_send(packet).is_err() {
+                    // Host not draining; drop rather than stall the stack.
+                }
             }
         }
-
-        iface.poll(now, &mut device, &mut sockets);
-        while let Some(packet) = device.tx.pop_front() {
-            stats.packets_out.fetch_add(1, Ordering::Relaxed);
-            if host_tx.try_send(packet).is_err() {
-                // Host not draining; drop rather than stall the stack.
-            }
-        }
-
-        let delay = iface
-            .poll_delay(now, &sockets)
-            .map(|d| std::time::Duration::from_millis(d.total_millis()))
-            .unwrap_or(std::time::Duration::from_millis(100))
-            .min(std::time::Duration::from_millis(100));
+        let delay = if let Some(engine_tcp) = tcp_engine.as_ref() {
+            engine_tcp
+                .next_deadline_ms()
+                .map(|deadline| std::time::Duration::from_millis(deadline.saturating_sub(now_ms)))
+                .unwrap_or(std::time::Duration::from_millis(100))
+                .min(std::time::Duration::from_millis(100))
+        } else {
+            iface
+                .poll_delay(now, &sockets)
+                .map(|d| std::time::Duration::from_millis(d.total_millis()))
+                .unwrap_or(std::time::Duration::from_millis(100))
+                .min(std::time::Duration::from_millis(100))
+        };
         // Do not sleep on poll_delay while work is pending:
         // ingress backlog in device.rx, socket data waiting
         // for the bridge (poll ingests after the service
@@ -1099,6 +1332,19 @@ async fn run_stack(
         let pending = !device.rx.is_empty()
             || flows.iter().any(|(handle, flow)| {
                 !flow.inbound.is_empty() || sockets.get::<tcp::Socket>(*handle).can_recv()
+            })
+            || own_flows.values().any(|flow| {
+                (!flow.inbound.is_empty()
+                    && flow
+                        .conn
+                        .map(|conn| {
+                            tcp_engine
+                                .as_ref()
+                                .map(|engine_tcp| engine_tcp.write_space(conn) > 0)
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false))
+                    || (!flow.pending_read.is_empty() && flow.to_bridge.capacity() > 0)
             });
         let delay = if pending {
             std::time::Duration::ZERO
@@ -1116,7 +1362,8 @@ async fn run_stack(
                 stats.packets_in.fetch_add(1, Ordering::Relaxed);
                 handle_packet(
                     &engine, &tag, packet, &hijack_addrs, &local_addrs,
-                    &mut device, &mut sockets, &mut flows, &mut flow_index,
+                    &mut device, &mut sockets, &mut flows, &mut tcp_engine,
+                    &mut own_flows, now_ms, &mut flow_index,
                     &mut fragments, &wake, &host_tx, &stats,
                     udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
                     &dispatcher, &judged_tx,
@@ -1126,7 +1373,8 @@ async fn run_stack(
                 if let Some(outputs) = outputs {
                     execute_outputs(
                         &engine, &tag, outputs, &hijack_addrs,
-                        &mut device, &mut sockets, &mut flows, &mut flow_index,
+                        &mut device, &mut sockets, &mut flows, &mut tcp_engine,
+                        &mut own_flows, now_ms, &mut flow_index,
                         &wake, &host_tx, &stats,
                         udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
                     );
@@ -1471,6 +1719,9 @@ async fn handle_packet(
     device: &mut QueueDevice,
     sockets: &mut SocketSet<'_>,
     flows: &mut HashMap<SocketHandle, Flow>,
+    tcp_engine: &mut Option<TcpEngine>,
+    own_flows: &mut HashMap<FlowKey, Flow>,
+    now_ms: u64,
     flow_index: &mut HashSet<FlowKey>,
     fragments: &mut FragmentCache,
     wake: &Arc<tokio::sync::Notify>,
@@ -1516,7 +1767,7 @@ async fn handle_packet(
         let src_port = u16::from_be_bytes([payload[0], payload[1]]);
         let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
         if flow_index.contains(&((parsed.src, src_port), (parsed.dst, dst_port))) {
-            device.rx.push_back(packet);
+            stack_ingress(tcp_engine, device, packet, now_ms, host_tx, stats);
             return;
         }
     }
@@ -1536,7 +1787,7 @@ async fn handle_packet(
         Begin::Unhandled(packet) => {
             // Non-flow packet (other protocol / non-echo
             // ICMP): stack path (PMTU etc.).
-            device.rx.push_back(packet);
+            stack_ingress(tcp_engine, device, packet, now_ms, host_tx, stats);
         }
         Begin::Outputs(outputs) => execute_outputs(
             engine,
@@ -1546,6 +1797,9 @@ async fn handle_packet(
             device,
             sockets,
             flows,
+            tcp_engine,
+            own_flows,
+            now_ms,
             flow_index,
             wake,
             host_tx,
@@ -1627,6 +1881,9 @@ fn execute_outputs(
     device: &mut QueueDevice,
     sockets: &mut SocketSet<'_>,
     flows: &mut HashMap<SocketHandle, Flow>,
+    tcp_engine: &mut Option<TcpEngine>,
+    own_flows: &mut HashMap<FlowKey, Flow>,
+    now_ms: u64,
     flow_index: &mut HashSet<FlowKey>,
     wake: &Arc<tokio::sync::Notify>,
     host_tx: &mpsc::Sender<Vec<u8>>,
@@ -1654,6 +1911,56 @@ fn execute_outputs(
                     && payload.len() >= 20
                     && payload[13] & 0x02 != 0
                     && payload[13] & 0x10 == 0;
+                if is_syn && verdict.is_some() && tcp_engine.is_some() {
+                    let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+                    let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+                    let key = ((parsed.src, src_port), (parsed.dst, dst_port));
+                    if !flow_index.contains(&key) {
+                        let conn = tcp_engine
+                            .as_mut()
+                            .and_then(|engine_tcp| engine_tcp.accept_syn(&packet, now_ms));
+                        drain_engine(tcp_engine, host_tx, stats);
+                        let Some(conn) = conn else {
+                            // Capacity: SYN dropped silently
+                            // (counted in engine stats).
+                            continue;
+                        };
+                        let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
+                        let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(8);
+                        flow_index.insert(key);
+                        own_flows.insert(
+                            key,
+                            Flow {
+                                src: (parsed.src, src_port),
+                                dst: (parsed.dst, dst_port),
+                                to_bridge,
+                                from_bridge,
+                                inbound: VecDeque::new(),
+                                bridge_eof: false,
+                                notified_eof: false,
+                                conn: Some(conn),
+                                close_write_sent: false,
+                                pending_read: VecDeque::new(),
+                                created: Instant::now(),
+                                established: false,
+                            },
+                        );
+                        stats.tcp_flows.fetch_add(1, Ordering::Relaxed);
+                        let hijack = hijack_addrs.contains(&parsed.dst);
+                        tokio::spawn(bridge_flow(
+                            engine.clone(),
+                            tag.to_string(),
+                            (parsed.src, src_port),
+                            (parsed.dst, dst_port),
+                            from_stack,
+                            to_stack,
+                            wake.clone(),
+                            hijack,
+                            verdict,
+                        ));
+                        continue;
+                    }
+                }
                 if is_syn && verdict.is_some() {
                     let src_port = u16::from_be_bytes([payload[0], payload[1]]);
                     let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
@@ -1702,6 +2009,9 @@ fn execute_outputs(
                                 inbound: VecDeque::new(),
                                 bridge_eof: false,
                                 notified_eof: false,
+                                conn: None,
+                                close_write_sent: false,
+                                pending_read: VecDeque::new(),
                                 created: Instant::now(),
                                 established: false,
                             },
@@ -1721,7 +2031,7 @@ fn execute_outputs(
                         ));
                     }
                 }
-                device.rx.push_back(packet);
+                stack_ingress(tcp_engine, device, packet, now_ms, host_tx, stats);
             }
             DispatchOutput::Dns { packet } => {
                 let Some(parsed) = parse_ip(&packet) else {
@@ -1989,6 +2299,9 @@ mod dns_hijack_tests {
             inbound: VecDeque::new(),
             bridge_eof: false,
             notified_eof: false,
+            conn: None,
+            close_write_sent: false,
+            pending_read: VecDeque::new(),
             created: Instant::now() - age,
             established,
         }

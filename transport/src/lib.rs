@@ -19,6 +19,7 @@ pub mod record_io;
 pub mod sip003;
 pub mod stack;
 pub mod stream;
+pub mod tcp_engine;
 pub mod tls;
 pub mod tls13;
 pub mod xhttp;

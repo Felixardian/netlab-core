@@ -54,10 +54,38 @@ Reference: official sing-box `option/tun.go`,
   FakeIP/override destinations resolve for DNAT. Deep
   processing (MitM) forces accept. Loadbalance peek/commit
   is approximated by one pick + handoff.
-- Stack: smoltcp with `any_ip`, one listening socket per
-  accepted flow. This is a semantic alignment with
-  sing-tun's go stack, not a 1:1 reproduction (see
-  replacement split below).
+- Stack: own TCP engine (`transport/src/tcp_engine.rs`,
+  batch 2) behind the dispatcher — SYN flow table,
+  state machine, SACK scoreboard + fast retransmit,
+  RTO (initial 1s, floor 300ms, max 60s, Karn + TS echo),
+  delayed ACK 25ms / ack threshold min(2*MSS, cap/2),
+  cubic default with reno/BBR selection
+  (`CongestionControl::parse`, "" = cubic, IW10),
+  timestamps + PAWS, window scaling (local shift 7),
+  MSS clamp (peer/local, -12 with TS), ECN negotiation
+  (ECE/CWR/CE echo; sing-tun go stack does not offer ECN
+  in its handshake — deviation toward RFC 3168),
+  zero-window persist probe, tail-loss probe, keepalive
+  (5m/75s/9 defaults), challenge ACK (RFC 5961),
+  ICMP PTB MSS clamp, dynamic receive capacity
+  (profile base, doubling on drain to profile max /
+  pressure limit; advertised edge never shrinks),
+  compact/full buffer profiles with sing-tun values
+  (full: recv 64KiB-4MiB, xmit 2MiB, 16384 flows;
+  compact: 32KiB-256KiB, 512KiB, 1024 flows; iOS
+  compact default), memory-pressure hook
+  (Warning caps growth, Critical shrinks to base;
+  no host pressure source wired yet), chunk-move reads
+  (no copy engine->bridge; no kernel splice).
+  smoltcp remains as fallback via
+  `SING_BOX_TUN_TCP_ENGINE=smoltcp` until device parity.
+  Endpoint stacks (WireGuard etc.) still run smoltcp:
+  the engine exposes `connect` for them and BBR, but
+  their dial/listen/UDP loops are not migrated yet, so
+  endpoint `tcp_congestion_control=bbr` still errors
+  explicitly. Deviations: no RACK/FRTO undo, pacing
+  only for BBR, no GSO/batch (batch 4), TimeWait 60s
+  vs sing-tun 5s fin-linger detach.
 - TCP flow table cap 16384 (sing-tun full-profile
   `flowCapacity` / dispatcher `flowTableCapacity`). At
   capacity a new SYN evicts the oldest half-open flow; if all
@@ -168,14 +196,23 @@ smoke, same harness both runs: before (df4cdc3) 4 flows
 (769a4b6) 2.44 MiB/s, fairness 0.751, RTT p50 1.178ms —
 no regression in the smoke; sandbox release bench was
 blocked by disk quota, so no same-host release comparison
-this batch.
+this batch. Batch 2 (own engine) sandbox debug bench,
+same harness/host, 4 flows 3s: own 0.42 MiB/s, fairness
+1.000, RTT p50 0.87ms, RSS +32MiB; smoltcp fallback
+0.46 MiB/s, fairness 0.853, RTT p50 1.81ms, RSS +16MiB.
+Bench SYN carries no MSS option, so the own engine
+clamps to the RFC 1122/sing-tun default 536 (smoltcp
+does not) — segment counts are not directly comparable;
+real clients offer MSS. Debug/sandbox numbers are
+regression signals only.
 
-## sing-tun 1:1 gap list (batch 1 done; rest pending)
+## sing-tun 1:1 gap list (batches 1-2 done; rest pending)
 
 Target: sing-tun as shipped in the SBR fork — default `go`
 stack is sing-tun's own engine on a gVisor-derived TCP/IP
 core (`gtcpip`), plus `gvisor`/`mixed`/`system` stack
-options. Current Rust: smoltcp userspace stack + engine NAT.
+options. Current Rust: own TCP engine (batch 2, smoltcp
+fallback) + flow dispatcher + engine NAT.
 "Equivalent" below means same observable semantics, not same
 internals.
 
@@ -203,14 +240,13 @@ internals.
   (merged into one stack, see below), empty `address`.
 
 ### Gaps needing a self-written stack (data plane)
-- TCP engine: per-flow listen socket today vs sing-tun
-  flow-table SYN handling; no SACK scoreboard parity, no
-  cubic/BBR congestion control selection
-  (`TCPCongestionControl`), fixed 64KiB windows vs dynamic
-  receive/transmit sizing (compact/full buffer profiles,
-  memory-pressure response), retransmission/RTO/delayed-ACK
-  tuning, TCP options (timestamps, window scaling, MSS
-  clamping, ECN, MPTCP exclusion), splice/zero-copy path.
+- TCP engine residuals (batch 2 landed the engine):
+  RACK/FRTO undo, cubic/BBR pacing parity, MPTCP
+  exclusion option handling, kernel splice, endpoint
+  stack migration (WG/openconnect/etc. still smoltcp,
+  their bbr still explicit-error), host memory-pressure
+  source wiring, device parity vs the smoltcp fallback
+  (fallback removal gate).
 - UDP: accepted flows still use the engine session table
   (flow-forwarded UDP uses dispatcher NAT); no
   egress-interface classification, no domain unmapping,
@@ -225,12 +261,14 @@ internals.
   idle buffer release. Today: one packet per channel
   message (ingress batching panics smoltcp 0.12
   window_to_update under bulk load, measured this batch),
-  merged queues, fixed
-  128KiB/flow buffers.
+  merged queues. (Own engine buffers allocate on use,
+  bounded by profile transmit/receive caps; no per-flow
+  preallocation.)
 - Stack options: `system` (kernel NAT/forwarding),
   `gvisor` (netstack), `mixed` (TCP system/UDP gvisor)
-  all error today instead of running; buffer profile and
-  memory-pressure hooks absent.
+  all error today instead of running. Buffer profile /
+  memory-pressure exist in the engine; no config/host
+  surface selects them yet (platform default only).
 - Multicast forwarding, IncludeAllNetworks, interface
   monitor integration (ResetNetwork on network change).
 
@@ -259,12 +297,11 @@ internals.
    (bridge Linux backend, endpoint ports, direct-ICMP),
    timeouts, tracking. Gate: packet golden tests, bench,
    matrix case H.
-2. Own TCP engine (SYN table, retransmit/RTO, SACK, window
-   scaling/dynamic buffers, cubic then BBR, options/ECN)
-   behind the dispatcher, smoltcp kept as fallback until
-   parity tests pass. Gate: packet golden tests per
-   behavior, bench throughput/fairness/RTT/RSS vs baseline,
-   interop matrix.
+2. DONE (batch 2): own TCP engine behind the dispatcher,
+   smoltcp fallback via env until device parity. Gate:
+   packet golden tests (transport tcp_engine), bench vs
+   baseline, tun-matrix, interop. Endpoint migration and
+   fallback removal remain (see residuals above).
 3. UDP/ICMP dispatcher integration (NAT return path, ICMP
    errors, proxy-carried ICMP), multicast.
 4. Packet IO: batch + GSO/GRO + multi-queue engines,
