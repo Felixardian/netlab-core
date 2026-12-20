@@ -1,0 +1,197 @@
+# External-review corners (X1-X14)
+
+Verified 2026-12-20 against the locked baseline (official
+v1.15.0-beta.1 / SBR `ca1dd3b1`, checkout `~/workspace/ref/sb-sbr`)
+and Rust main `2d10e29`. Classification: **true gap** (official
+supports, Rust does not), **partial** (subset works, rest explicit
+error or silent drop), **aligned** (no deviation found),
+**official-unsupported** (neither side supports it; not a deviation).
+These 14 are additional to the 164 stage-1 items.
+
+## X1 QPACK dynamic table — true gap (decoder)
+
+Official: HTTP/3 via quic-go (`go.mod` qpack v0.6.0 indirect);
+dynamic table supported by the library.
+Rust: hand-written QPACK in `proto/src/inbound/quic_server.rs`
+decodes static-table and literal field lines but rejects dynamic
+references (`qpack: dynamic table reference unsupported`, encoder
+stream drained, not applied); encoder emits literal-only blocks
+(Required Insert Count 0), which any decoder accepts.
+Impact: an h3 peer that uses dynamic-table inserts (legal once we
+advertise capacity, and some clients insert regardless) fails header
+decoding on the inbound h3 path.
+Fix path: stage-5 misc line (`wt-s5-misc`) carries a full dynamic
+table codec (`transport/src/qpack.rs`); recover and wire it.
+
+## X2 REALITY HelloRetryRequest — true gap (unverified official depth)
+
+Official: REALITY client is uTLS-based (`common/tls/reality_client.go`,
+`with_utls`); HRR handling lives in the external utls fork, not in
+this checkout, so official HRR-under-REALITY behaviour could not be
+source-verified here.
+Rust: `transport/src/tls13.rs` implements one HRR round for plain
+TLS 1.3 (groups 4588/29/23/24, cookie, message_hash transcript) but
+returns `reality: HelloRetryRequest unsupported` when REALITY auth
+is bound to the first ClientHello.
+Impact: a REALITY cover/target that answers HRR (group mismatch)
+fails the handshake instead of retrying.
+
+## X3 ShadowTLS TLS 1.2 fallback — true gap (v3 non-strict)
+
+Official: sing-shadowtls v3 non-strict mode tolerates a camouflage
+server negotiating TLS 1.2; v1 forces TLS 1.2 min/max
+(`protocol/shadowtls/outbound.go`).
+Rust: v1 forcing is implemented (`proto/src/outbound/shadowtls.rs`);
+v3 (`shadowtls_v3.rs`) offers TLS 1.3 only and errors
+`camouflage server did not negotiate TLS 1.3 (TLS 1.2 fallback
+unimplemented)`.
+Impact: v3 against a TLS 1.2-only camouflage server fails where
+official non-strict succeeds.
+
+## X4 TLS 1.0/1.1 — true gap (explicit error)
+
+Official: `min_version`/`max_version` accept `1.0,1.1,1.2,1.3`
+(`option/tls.go` enum, `common/tls/config.go` ParseTLSVersion maps
+to Go `VersionTLS10/11`); the Go stack can negotiate them when
+explicitly configured.
+Rust: parse accepts the enum, but the rustls paths error
+`tls: min_version 1.0 unimplemented (rustls minimum is TLS 1.2)`
+(client and server, `transport/src/tls.rs`); the boring uTLS path
+is only dispatched for `""`/`1.2`/`1.3`.
+Impact: configs pinning 1.0/1.1 (legacy servers) fail explicitly
+instead of negotiating. Not silent.
+
+## X5 curve_preferences — partial
+
+Official: five values P256/P384/P521/X25519/X25519MLKEM768
+(`option/tls.go` CurvePreference), applied to client and server
+Go TLS configs (`common/tls/std_client.go`, `std_server.go`), and
+rejected in the REALITY server when set.
+Rust: client rustls path maps X25519/P256/P384 and errors explicitly
+on P521/X25519MLKEM768 (`tls: curve_preferences unimplemented`);
+server path retains matching kx groups — a list of only unsupported
+curves errors, but a mixed list silently drops the unsupported
+entries (deviation: silent narrowing). ECH server honours the names
+for its P-256/P-384 choice.
+Impact: P521/MLKEM-only preference lists fail on the client;
+mixed server lists negotiate a narrower set than configured.
+
+## X6 disable_sni — partial
+
+Official: `disable_sni` omits SNI while verification still uses the
+server name (`common/tls/std_client.go` DisableSNI +
+VerifyConnection).
+Rust: implemented on rustls, boring uTLS and ShadowTLS paths
+(SNI omitted, verification name retained). QUIC outbound without
+`insecure` errors explicitly
+(`tls disable_sni without insecure is unimplemented`,
+`proto/src/outbound/quic.rs`).
+Impact: QUIC-based outbounds (hy2/tuic) with disable_sni and
+certificate verification cannot run.
+
+## X7 SSH host_key_algorithms — aligned (naming edge)
+
+Official: passed to x/crypto/ssh `HostKeyAlgorithms`
+(`option/ssh.go`, `protocol/ssh/outbound.go`).
+Rust: parsed and applied to russh `preferred.key`
+(`proto/src/outbound/ssh.rs`); names russh cannot parse error
+explicitly (`ssh outbound: unimplemented host_key_algorithms`)
+instead of failing later at handshake as upstream would.
+Impact: algorithm preference works; only error timing/text differs
+for unknown names.
+
+## X8 vless decryption — true gap (SBR extension)
+
+Official (SBR): inbound `decryption` (mlkem768x25519plus server,
+`option/vless.go`, `protocol/vless/encryption/`,
+`protocol/vless/inbound.go` Handshake before VLESS processing).
+Base official v1.15.0-beta.1 does not carry this field; it is an
+SBR/xhttp-line extension.
+Rust: field parsed; any value other than empty/`none` errors
+explicitly at parse (`vless inbound: decryption ... unimplemented`,
+`option/src/inbound.rs`). Outbound `encryption` client side exists
+(`proto/src/outbound/encryption.rs`).
+Impact: serving VLESS with post-quantum encryption is unavailable;
+client side is not the gap.
+
+## X9 v2ray-plugin mode=quic — true gap
+
+Official: `transport/sip003/v2ray.go` accepts `mode=websocket`
+(default, mux default 1) and `mode=quic` (v2ray QUIC transport,
+mux 0 unless set); unknown modes error.
+Rust: `transport/src/sip003.rs` implements websocket mode and
+errors `v2ray-plugin: mode=quic unimplemented (explicit)`.
+Impact: shadowsocks + v2ray-plugin QUIC servers unreachable.
+
+## X10 script gRPC streaming — official-unsupported
+
+Official (SBR): script body processing buffers gRPC only for
+explicit `grpc_mode: "unary"` (`experimental/httpdebug/grpc_body.go`:
+non-unary scripts never buffer, to avoid stalling duplex RPCs).
+Streaming gRPC script processing is not supported upstream.
+Rust: same boundary — non-unary `grpc_mode` is rejected at compile
+(`engine/src/processing/compile.rs`), unary binary-body scripts run.
+Verdict: not a deviation; both sides unary-only.
+
+## X11 vmess link non-ws transports — partial (provider path)
+
+Official (SBR ui_nodes): vmess JSON links map `net` grpc/quic/
+tcp(+http header)/ws/h2/http/xhttp etc. onto transports
+(`experimental/libbox/ui_nodes_scheme.go`, `ui_nodes_link.go` tests
+cover grpc).
+Rust: the ui_nodes path mirrors this (`engine/src/ui_nodes/scheme.rs`
+vmess_json handles grpc/quic/tcp/ws/xhttp mapping into link_node),
+but the provider subscription link parser
+(`option/src/provider.rs`) accepts only `""`/`tcp`/`ws` and errors
+`vmess link transport {other} unimplemented (only ws)`.
+Impact: the same vmess grpc/h2 link imports via ui_nodes but fails
+via a provider subscription.
+
+## X12 DNS predefined record types — partial
+
+Official: route-action `predefined` answers are full DNS records
+(`option/rule_action.go` DNSRouteActionPredefined rcode/answer/ns/
+extra; `option/dns_record.go` accepts any miekg/dns RR in zone-file
+text or base64 wire form). Hosts-server `predefined` values are
+IP(s) or a domain (`option/dns.go` HostsDNSPredefinedValue).
+Rust: hosts predefined matches (IP/domain, CNAME alias chains);
+route-action record lines parse only A/AAAA/CNAME/NS/PTR/MX/TXT and
+error `unimplemented predefined record (only ...)` for other types
+(SRV, SOA, HTTPS/SVCB, CAA, ...), and base64 wire-form records are
+not accepted (`engine/src/dns/rule_match.rs` parse_record_line).
+Impact: predefined answers beyond the seven types fail explicitly.
+
+## X13 fakeip first address +2 — aligned
+
+Official: pool `current` starts at network+1 and allocation returns
+`next(current)`, so the first allocated address is network+2;
+wrap also returns to network+2 and the last address is never
+allocated (`dns/transport/fakeip/store.go` addressPool.next/reset).
+Rust: `FakeIpState::allocate` (`engine/src/dns/state.rs`) reserves
+network and network+1, first allocation is network+2, usable
+offsets 2..=range_size-2, wrap evicts the previous owner.
+Verdict: no deviation found. (Case-normalized domain keys are the
+separate D25 item.)
+
+## X14 N4 NTP offset consumers — true gap (known tail of N4)
+
+Official: NTP offset feeds the TimeService consumed by TLS/REALITY/
+uTLS (`box.go` TimeServiceWrapper, `common/tls/time_wrapper.go`), so
+certificate validity and handshake time use the corrected clock.
+Rust: offset is stored and exposed via `Engine::time_now()`
+(`engine/src/services/engine_accessors.rs`) but, at `2d10e29`, not
+fed to TLS/REALITY/vmess/ss2022/urltest consumers
+(`engine/src/services/mod.rs` states this). The stage-5 n4 line
+(`s5-n4`, based on `5e6926f`) implements the wiring and awaits
+rebase + review.
+Impact: with a skewed system clock, NTP sync does not rescue
+TLS/REALITY handshakes, unlike official.
+
+## Summary
+
+| Class | Items |
+|---|---|
+| True gap | X1 QPACK dynamic, X2 REALITY HRR, X3 ShadowTLS 1.2 fallback, X4 TLS 1.0/1.1, X8 vless decryption, X9 v2ray-plugin quic, X14 N4 consumers |
+| Partial | X5 curve_preferences, X6 disable_sni (QUIC), X11 vmess link (provider), X12 predefined record types |
+| Aligned | X7 SSH host_key_algorithms, X13 fakeip +2 |
+| Official-unsupported | X10 script gRPC streaming |
