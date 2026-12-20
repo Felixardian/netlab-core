@@ -6,7 +6,10 @@
 //! Cisco AnyConnect compatible) and the sing-box OpenConnect
 //! documentation (default User-Agent, cookie formats).
 //!
-//! Implemented: flavor `anyconnect` only; XML aggregate-auth
+//! Implemented: flavor `anyconnect` only; DTLS 1.2 PSK data
+//! channel (PSK-NEGOTIATE, exporter PSK, X-DTLS-App-ID;
+//! `dtls` module) with CSTP fallback when UDP/DTLS fails or
+//! the server does not offer it; XML aggregate-auth
 //! (config-auth init/auth-request/auth-reply/complete with
 //! opaque echo, generic form filling for username/password/
 //! group_list, unknown required fields error explicitly);
@@ -16,11 +19,12 @@
 //! address + MTU from response headers; detour dialing.
 //!
 //! Deviations (explicit errors at parse/start, never silent):
-//! DTLS data channel unimplemented — pure CSTP is used (the
-//! standard AnyConnect UDP-blocked fallback); `no_udp=false`
-//! therefore still runs CSTP-only and logs a warn at start
-//! (official tries DTLS first; transport/openconnect
-//! configuration.go DefaultMTU 1500 is the MTU default here).
+//! legacy AnyConnect DTLS (session resumption /
+//! X-DTLS-Session-ID) is unimplemented — only DTLS-PSK
+//! negotiation is offered, servers without it run CSTP-only
+//! with a warn log (the standard UDP-blocked fallback;
+//! transport/openconnect configuration.go DefaultMTU 1500 is
+//! the MTU default here). DTLS rekey is unimplemented.
 //! Other flavors (gp/fortinet/f5/pulse/nc), mobile/CSD/HIP/TNCC
 //! and fortinet host-check fields, token_password /
 //! token_device_id, form_entries[].form_id, compression_mode,
@@ -158,6 +162,9 @@ impl HttpResponse {
 struct HttpConn {
     stream: BoxStream,
     buffer: Vec<u8>,
+    /// DTLS PSK from the CSTP TLS exporter
+    /// (EXPORTER-openconnect-psk), when DTLS is enabled.
+    dtls_psk: Option<Vec<u8>>,
 }
 
 impl HttpConn {
@@ -359,14 +366,6 @@ pub async fn start_client(
             "openconnect endpoint {tag}: tls.peer_fingerprint unimplemented (format unverified against sing-openconnect)"
         )));
     }
-    if !options.no_udp {
-        engine.log(
-            common::LogLevel::Warn,
-            format!(
-                "openconnect endpoint {tag}: DTLS unimplemented, running CSTP-only (set no_udp to silence)"
-            ),
-        );
-    }
     let url = parse_server(&options.server)?;
     let user_agent = if options.user_agent.is_empty() {
         DEFAULT_USER_AGENT.to_string()
@@ -416,14 +415,26 @@ pub async fn start_client(
             client_key_path: options.tls_client_key_path.clone(),
             ..Default::default()
         };
-        transport::tls::tls_wrap(stream, &tls, &url_host).await
+        if options.no_udp {
+            let stream = transport::tls::tls_wrap(stream, &tls, &url_host).await?;
+            Ok((stream, None))
+        } else {
+            transport::tls::tls_wrap_exporter(
+                stream,
+                &tls,
+                &url_host,
+                b"EXPORTER-openconnect-psk",
+                32,
+            )
+            .await
+        }
     };
 
     // Cookie direct mode first when configured.
     let mut cookie = extract_webvpn_cookie(&options.cookie);
     let mut conn: Option<HttpConn> = None;
     if cookie.is_none() {
-        let stream = connect_tls(
+        let (stream, dtls_psk) = connect_tls(
             engine.clone(),
             url.host.clone(),
             url.port,
@@ -434,6 +445,7 @@ pub async fn start_client(
         let mut http = HttpConn {
             stream,
             buffer: Vec::new(),
+            dtls_psk,
         };
         cookie = Some(
             authenticate(
@@ -456,7 +468,7 @@ pub async fn start_client(
         let mut http = match conn.take() {
             Some(http) => http,
             None => {
-                let stream = connect_tls(
+                let (stream, dtls_psk) = connect_tls(
                     engine.clone(),
                     url.host.clone(),
                     url.port,
@@ -467,6 +479,7 @@ pub async fn start_client(
                 HttpConn {
                     stream,
                     buffer: Vec::new(),
+                    dtls_psk,
                 }
             }
         };
@@ -486,6 +499,11 @@ pub async fn start_client(
         if !options.local_hostname.is_empty() {
             request += &format!("X-CSTP-Hostname: {}\r\n", options.local_hostname);
         }
+        if http.dtls_psk.is_some() {
+            // draft-mavrogiannopoulos-openconnect DTLS-PSK.
+            request += "X-DTLS-CipherSuite: PSK-NEGOTIATE\r\n";
+            request += &format!("X-DTLS-MTU: {mtu}\r\n");
+        }
         request += "\r\n";
         let response = http.request(&request, false).await?;
         if response.status == 200 {
@@ -494,7 +512,7 @@ pub async fn start_client(
             && (!options.username.is_empty() || !options.password.is_empty())
         {
             // Cookie rejected: fall back to credential auth.
-            let stream = connect_tls(
+            let (stream, dtls_psk) = connect_tls(
                 engine.clone(),
                 url.host.clone(),
                 url.port,
@@ -505,6 +523,7 @@ pub async fn start_client(
             let mut auth_http = HttpConn {
                 stream,
                 buffer: Vec::new(),
+                dtls_psk,
             };
             let fresh = authenticate(
                 &mut auth_http,
@@ -515,7 +534,7 @@ pub async fn start_client(
                 &reported_os,
             )
             .await?;
-            return finish(auth_http, fresh, &url, &options, &user_agent, &tag).await;
+            return finish(auth_http, fresh, &url, &options, &user_agent, &tag, &engine).await;
         } else {
             return Err(msg(format!(
                 "openconnect endpoint {tag}: CONNECT rejected with status {}",
@@ -523,7 +542,7 @@ pub async fn start_client(
             )));
         }
     };
-    finish_with_response(http, response, &options, &tag).await
+    finish_with_response(http, response, &options, &tag, &engine, &url.host).await
 }
 
 async fn finish(
@@ -533,17 +552,23 @@ async fn finish(
     options: &OpenConnectOptions,
     user_agent: &str,
     tag: &str,
+    engine: &Arc<dyn DialContext>,
 ) -> Result<Arc<StackHandle>, CoreError> {
     let mtu = if options.common.mtu == 0 {
         1500
     } else {
         options.common.mtu
     };
-    let request = format!(
-        "CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\nHost: {}\r\nUser-Agent: {user_agent}\r\nCookie: webvpn={cookie}\r\nX-CSTP-Version: 1\r\nX-CSTP-MTU: {mtu}\r\nX-CSTP-Address-Type: {}\r\n\r\n",
+    let mut request = format!(
+        "CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\nHost: {}\r\nUser-Agent: {user_agent}\r\nCookie: webvpn={cookie}\r\nX-CSTP-Version: 1\r\nX-CSTP-MTU: {mtu}\r\nX-CSTP-Address-Type: {}\r\n",
         url.host,
         if options.ipv6_disabled { "IPv4" } else { "IPv4,IPv6" }
     );
+    if http.dtls_psk.is_some() {
+        request += "X-DTLS-CipherSuite: PSK-NEGOTIATE\r\n";
+        request += &format!("X-DTLS-MTU: {mtu}\r\n");
+    }
+    request += "\r\n";
     let response = http.request(&request, false).await?;
     if response.status != 200 {
         return Err(msg(format!(
@@ -551,7 +576,7 @@ async fn finish(
             response.status
         )));
     }
-    finish_with_response(http, response, options, tag).await
+    finish_with_response(http, response, options, tag, engine, &url.host).await
 }
 
 async fn finish_with_response(
@@ -559,6 +584,8 @@ async fn finish_with_response(
     response: HttpResponse,
     options: &OpenConnectOptions,
     tag: &str,
+    engine: &Arc<dyn DialContext>,
+    server_host: &str,
 ) -> Result<Arc<StackHandle>, CoreError> {
     let mut addresses: Vec<(IpAddr, u8)> = Vec::new();
     if let Some(address) = response.header("x-cstp-address") {
@@ -608,6 +635,50 @@ async fn finish_with_response(
         .filter(|seconds| *seconds > 0)
         .map(Duration::from_secs);
 
+    // DTLS data channel when negotiated (PSK-NEGOTIATE +
+    // X-DTLS-App-ID + X-DTLS-Port); failure falls back to
+    // CSTP-only with a warn, like the UDP-blocked path.
+    let dtls_dpd = response
+        .header("x-dtls-dpd")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .or(dpd);
+    let dtls_keepalive = response
+        .header("x-dtls-keepalive")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .or(keepalive);
+    let mut dtls_channel: Option<DtlsChannel> = None;
+    if !options.no_udp {
+        match establish_dtls(engine, options, tag, server_host, &response, &http).await {
+            Ok(Some(channel)) => {
+                engine.log(
+                    common::LogLevel::Info,
+                    format!("openconnect endpoint {tag}: DTLS data channel established"),
+                );
+                dtls_channel = Some(channel);
+            }
+            Ok(None) => {
+                engine.log(
+                    common::LogLevel::Warn,
+                    format!(
+                        "openconnect endpoint {tag}: server did not offer DTLS-PSK, running CSTP-only"
+                    ),
+                );
+            }
+            Err(e) => {
+                engine.log(
+                    common::LogLevel::Warn,
+                    format!(
+                        "openconnect endpoint {tag}: DTLS failed ({e}), running CSTP-only"
+                    ),
+                );
+            }
+        }
+    }
+
     let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (handle, inner_tx) = start_stack(
         tag.to_string(),
@@ -618,34 +689,151 @@ async fn finish_with_response(
         packet_out_tx,
         StackOptions::from_common(&options.common),
     );
-    let HttpConn { stream, buffer } = http;
+    let HttpConn {
+        stream, buffer, ..
+    } = http;
     let mut initial = response.rest;
     initial.extend_from_slice(&buffer);
     tokio::spawn(async move {
-        if let Err(e) = cstp_pump(
+        if let Err(e) = tunnel_pump(
             stream,
             initial,
             inner_tx,
             &mut packet_out_rx,
             dpd,
             keepalive,
+            dtls_channel,
+            dtls_dpd,
+            dtls_keepalive,
         )
         .await
         {
-            eprintln!("openconnect cstp pump error: {e}");
+            eprintln!("openconnect tunnel pump error: {e}");
         }
     });
     Ok(handle)
 }
 
-/// STF frame pump (draft-mavrogiannopoulos-openconnect §CSTP).
-async fn cstp_pump(
+struct DtlsChannel {
+    transport: Box<dyn crate::dtls::DtlsTransport>,
+    session: crate::dtls::DtlsSession,
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// DTLS-PSK establishment from CONNECT response headers
+/// (draft-mavrogiannopoulos-openconnect §DTLS). `Ok(None)`
+/// when the server did not offer PSK-NEGOTIATE.
+async fn establish_dtls(
+    engine: &Arc<dyn DialContext>,
+    options: &OpenConnectOptions,
+    tag: &str,
+    server_host: &str,
+    response: &HttpResponse,
+    http: &HttpConn,
+) -> Result<Option<DtlsChannel>, CoreError> {
+    let Some(psk) = &http.dtls_psk else {
+        return Ok(None);
+    };
+    let offered = response
+        .header("x-dtls-ciphersuite")
+        .is_some_and(|value| value.contains("PSK-NEGOTIATE"));
+    let (Some(app_id), Some(port)) = (
+        response.header("x-dtls-app-id").and_then(hex_decode),
+        response
+            .header("x-dtls-port")
+            .and_then(|value| value.parse::<u16>().ok()),
+    ) else {
+        return Ok(None);
+    };
+    if !offered {
+        return Ok(None);
+    }
+    let resolver = options.common.domain_resolver.as_ref();
+    let ips = engine
+        .resolve_domain(
+            server_host,
+            resolver.and_then(|r| r.server_tag()),
+            resolver.and_then(|r| r.strategy.as_deref()),
+            tag,
+            false,
+        )
+        .await?;
+    let server_ip = ips
+        .first()
+        .copied()
+        .ok_or_else(|| msg("openconnect: DTLS server did not resolve"))?;
+    let peer = std::net::SocketAddr::new(server_ip, port);
+    let transport: Box<dyn crate::dtls::DtlsTransport> =
+        if let Some(detour) = &options.common.detour {
+            let leaf = engine.resolve_group_network(detour, 0, "udp")?;
+            let conn = Box::pin(engine.listen_packet_leaf(
+                &leaf,
+                &common::UdpAddr::new(server_host.to_string(), port),
+                tag,
+                0,
+            ))
+            .await?;
+            Box::new(crate::dtls::PacketPeer {
+                conn,
+                peer: common::UdpAddr::new(server_ip.to_string(), port),
+            })
+        } else {
+            let bind: std::net::SocketAddr = if server_ip.is_ipv6() {
+                format!("[::]:{}", options.dtls_local_port).parse().unwrap()
+            } else {
+                format!("0.0.0.0:{}", options.dtls_local_port)
+                    .parse()
+                    .unwrap()
+            };
+            let socket = common::bind_udp(bind)
+                .await
+                .map_err(|e| msg(format!("openconnect DTLS bind: {e}")))?;
+            Box::new(crate::dtls::UdpPeer {
+                socket: Arc::new(socket),
+                peer,
+            })
+        };
+    let identity = if options.username.is_empty() {
+        "openconnect"
+    } else {
+        &options.username
+    };
+    let session = crate::dtls::client_handshake(
+        transport.as_ref(),
+        psk,
+        &app_id,
+        identity,
+        Duration::from_secs(6),
+    )
+    .await?;
+    Ok(Some(DtlsChannel { transport, session }))
+}
+
+/// CSTP STF + optional DTLS channel pump
+/// (draft-mavrogiannopoulos-openconnect): outbound IP packets
+/// prefer DTLS (1-byte type header), inbound is accepted on
+/// both channels; DTLS DPD failure drops to CSTP-only.
+#[allow(clippy::too_many_arguments)]
+async fn tunnel_pump(
     mut stream: BoxStream,
     initial: Vec<u8>,
     inner_tx: mpsc::Sender<Vec<u8>>,
     packet_out: &mut mpsc::Receiver<Vec<u8>>,
     dpd: Option<Duration>,
     keepalive: Option<Duration>,
+    mut dtls: Option<DtlsChannel>,
+    dtls_dpd: Option<Duration>,
+    dtls_keepalive: Option<Duration>,
 ) -> Result<(), CoreError> {
     const TYPE_DATA: u8 = 0x00;
     const TYPE_DPD_REQ: u8 = 0x03;
@@ -669,6 +857,10 @@ async fn cstp_pump(
     let mut last_inbound = tokio::time::Instant::now();
     let mut last_outbound = tokio::time::Instant::now();
     let mut dpd_sent_at: Option<tokio::time::Instant> = None;
+    let mut dtls_buf = vec![0u8; 65536];
+    let mut dtls_last_inbound = tokio::time::Instant::now();
+    let mut dtls_last_outbound = tokio::time::Instant::now();
+    let mut dtls_dpd_sent_at: Option<tokio::time::Instant> = None;
     loop {
         // Parse complete frames already buffered.
         loop {
@@ -731,11 +923,33 @@ async fn cstp_pump(
                         if packet.len() > u16::MAX as usize {
                             continue;
                         }
-                        stream.write_all(&frame(TYPE_DATA, &packet)).await
-                            .map_err(|e| msg(format!("openconnect: write CSTP data: {e}")))?;
-                        last_outbound = tokio::time::Instant::now();
+                        let mut sent_dtls = false;
+                        if let Some(channel) = &mut dtls {
+                            let mut payload = vec![TYPE_DATA];
+                            payload.extend_from_slice(&packet);
+                            let record = channel.session.encrypt_application(&payload);
+                            match channel.transport.send(&record).await {
+                                Ok(()) => {
+                                    sent_dtls = true;
+                                    dtls_last_outbound = tokio::time::Instant::now();
+                                }
+                                Err(e) => {
+                                    eprintln!("openconnect DTLS send failed ({e}), falling back to CSTP");
+                                    dtls = None;
+                                }
+                            }
+                        }
+                        if !sent_dtls {
+                            stream.write_all(&frame(TYPE_DATA, &packet)).await
+                                .map_err(|e| msg(format!("openconnect: write CSTP data: {e}")))?;
+                            last_outbound = tokio::time::Instant::now();
+                        }
                     }
                     None => {
+                        if let Some(channel) = &mut dtls {
+                            let record = channel.session.close_notify();
+                            let _ = channel.transport.send(&record).await;
+                        }
                         let _ = stream.write_all(&frame(TYPE_DISCONNECT, &[])).await;
                         return Ok(());
                     }
@@ -764,6 +978,106 @@ async fn cstp_pump(
                 stream.write_all(&frame(TYPE_KEEPALIVE, &[])).await
                     .map_err(|e| msg(format!("openconnect: write keepalive: {e}")))?;
                 last_outbound = tokio::time::Instant::now();
+            }
+            read = async {
+                match &dtls {
+                    Some(channel) => channel.transport.recv(&mut dtls_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match read {
+                    Ok(n) => {
+                        dtls_last_inbound = tokio::time::Instant::now();
+                        dtls_dpd_sent_at = None;
+                        let records = match &mut dtls {
+                            Some(channel) => channel.session.decrypt_datagram(&dtls_buf[..n]),
+                            None => Vec::new(),
+                        };
+                        for (content_type, payload) in records {
+                            if content_type == 21 {
+                                // Alert: drop DTLS, keep CSTP.
+                                eprintln!("openconnect DTLS alert received, falling back to CSTP");
+                                dtls = None;
+                                break;
+                            }
+                            if content_type != 23 || payload.is_empty() {
+                                continue;
+                            }
+                            match payload[0] {
+                                TYPE_DATA => {
+                                    if payload.len() > 1
+                                        && inner_tx.send(payload[1..].to_vec()).await.is_err()
+                                    {
+                                        return Ok(());
+                                    }
+                                }
+                                TYPE_DPD_REQ => {
+                                    if let Some(channel) = &mut dtls {
+                                        let mut response = vec![TYPE_DPD_RESP];
+                                        response.extend_from_slice(&payload[1..]);
+                                        let record =
+                                            channel.session.encrypt_application(&response);
+                                        let _ = channel.transport.send(&record).await;
+                                        dtls_last_outbound = tokio::time::Instant::now();
+                                    }
+                                }
+                                TYPE_DISCONNECT | TYPE_TERMINATE => return Ok(()),
+                                TYPE_COMPRESSED => {
+                                    return Err(msg(
+                                        "openconnect: compressed DTLS frame received but compression unimplemented",
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("openconnect DTLS receive failed ({e}), falling back to CSTP");
+                        dtls = None;
+                    }
+                }
+            }
+            _ = async {
+                match (dtls.is_some(), dtls_dpd) {
+                    (true, Some(interval)) => {
+                        let deadline = dtls_dpd_sent_at
+                            .map(|sent| sent + interval)
+                            .unwrap_or(dtls_last_inbound + interval);
+                        tokio::time::sleep_until(deadline).await
+                    }
+                    _ => std::future::pending().await,
+                }
+            } => {
+                if dtls_dpd_sent_at.is_some() {
+                    eprintln!("openconnect DTLS DPD timeout, falling back to CSTP");
+                    dtls = None;
+                    dtls_dpd_sent_at = None;
+                } else if let Some(channel) = &mut dtls {
+                    let record = channel.session.encrypt_application(&[TYPE_DPD_REQ]);
+                    if channel.transport.send(&record).await.is_ok() {
+                        dtls_dpd_sent_at = Some(tokio::time::Instant::now());
+                        dtls_last_outbound = tokio::time::Instant::now();
+                    } else {
+                        dtls = None;
+                    }
+                }
+            }
+            _ = async {
+                match (dtls.is_some(), dtls_keepalive) {
+                    (true, Some(interval)) => {
+                        tokio::time::sleep_until(dtls_last_outbound + interval).await
+                    }
+                    _ => std::future::pending().await,
+                }
+            } => {
+                if let Some(channel) = &mut dtls {
+                    let record = channel.session.encrypt_application(&[TYPE_KEEPALIVE]);
+                    if channel.transport.send(&record).await.is_ok() {
+                        dtls_last_outbound = tokio::time::Instant::now();
+                    } else {
+                        dtls = None;
+                    }
+                }
             }
         }
     }

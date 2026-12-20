@@ -160,6 +160,42 @@ fn endpoint_config_validation_collects_problems() {
     assert!(!err.contains("tls_crypt_v2"), "{err}");
     assert!(err.contains("bogus_field"), "{err}");
 
+    // OpenConnect dtls_local_port and IKEv2 certificate/EAP
+    // fields parse (runtime in dtls/ikev2_auth).
+    option::parse(
+        r#"{"endpoints": [{"type": "openconnect", "tag": "oc",
+             "server": "https://vpn.example.com",
+             "dtls_local_port": 8443}]}"#,
+    )
+    .unwrap();
+    option::parse(
+        r#"{"endpoints": [{"type": "ikev2-client", "tag": "i",
+             "server": "vpn.example.com",
+             "certificate": "ca-pem",
+             "client_certificate": "client-pem",
+             "client_key": "client-key",
+             "eap_tls": {"identity": "alice",
+                         "client_certificate": "c", "client_key": "k"}}]}"#,
+    )
+    .unwrap();
+    option::parse(
+        r#"{"endpoints": [{"type": "ikev2-server", "tag": "i",
+             "certificate": "server-pem", "key": "server-key",
+             "client_certificate": "ca-pem",
+             "users": [{"username": "alice", "password": "secret"}],
+             "eap_tls": {"client_certificate": "ca-pem"},
+             "address": ["10.10.0.1/24"]}]}"#,
+    )
+    .unwrap();
+    let err = option::parse(
+        r#"{"endpoints": [{"type": "ikev2-client", "tag": "i",
+             "server": "vpn.example.com",
+             "eap_tls": {"bogus": 1}}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("eap_tls"), "{err}");
+
     // tailscale parses (runtime errors explicitly, see below).
     option::parse(
         r#"{"endpoints": [{"type": "tailscale", "tag": "ts",
@@ -357,11 +393,17 @@ async fn masque_real_chain_tcp_and_udp_echo() {
     udp_echo(&client, "127.0.0.1", echo_udp, b"masque-udp").await;
 }
 
-/// Mock AnyConnect gateway: XML aggregate auth + CSTP tunnel,
-/// inner packets bridged to an endpoint stack whose forwarder
-/// dials direct (echo servers on 127.0.0.1).
+/// Mock AnyConnect gateway: XML aggregate auth + CSTP tunnel
+/// (plus DTLS-PSK data channel when `dtls`), inner packets
+/// bridged to an endpoint stack whose forwarder dials direct
+/// (echo servers on 127.0.0.1). Returns the TCP port and a
+/// counter of IP packets received over DTLS.
 #[allow(deprecated)]
-async fn spawn_cstp_gateway() -> u16 {
+async fn spawn_openconnect_gateway(
+    dtls: bool,
+) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let dtls_packets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dtls_packets_gateway = dtls_packets.clone();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_der = cert.cert.der().clone();
     let key_der =
@@ -411,6 +453,12 @@ async fn spawn_cstp_gateway() -> u16 {
         let (stream, _) = listener.accept().await.unwrap();
         let mut tls = acceptor.accept(stream).await.unwrap();
         let mut buffer: Vec<u8> = Vec::new();
+        let mut dtls_ready: Option<
+            tokio::sync::oneshot::Receiver<(
+                endpoint::dtls::UdpServerPeer,
+                endpoint::dtls::DtlsSession,
+            )>,
+        > = None;
         // HTTP phase: init -> auth-request, auth-reply -> complete,
         // CONNECT -> tunnel.
         loop {
@@ -444,11 +492,52 @@ async fn spawn_cstp_gateway() -> u16 {
             buffer.drain(..head_end + 4 + content_length);
             if head.starts_with("CONNECT ") {
                 assert!(head.contains("Cookie: webvpn=test-cookie"), "{head}");
-                tls.write_all(
-                    b"HTTP/1.1 200 CONNECTED\r\nX-CSTP-Version: 1\r\nX-CSTP-Address: 10.8.0.2\r\nX-CSTP-Netmask: 255.255.255.0\r\nX-CSTP-MTU: 1400\r\nX-CSTP-DPD: 30\r\nX-CSTP-Keepalive: 20\r\n\r\n",
-                )
-                .await
-                .unwrap();
+                let mut response = "HTTP/1.1 200 CONNECTED\r\nX-CSTP-Version: 1\r\nX-CSTP-Address: 10.8.0.2\r\nX-CSTP-Netmask: 255.255.255.0\r\nX-CSTP-MTU: 1400\r\nX-CSTP-DPD: 30\r\nX-CSTP-Keepalive: 20\r\n".to_string();
+                if dtls {
+                    assert!(
+                        head.contains("X-DTLS-CipherSuite: PSK-NEGOTIATE"),
+                        "{head}"
+                    );
+                    // PSK from the CSTP TLS exporter, DTLS server
+                    // on a UDP socket (draft-mavrogiannopoulos-
+                    // openconnect).
+                    let mut psk = [0u8; 32];
+                    tls.get_ref()
+                        .1
+                        .export_keying_material(&mut psk, b"EXPORTER-openconnect-psk", None)
+                        .unwrap();
+                    let udp = std::sync::Arc::new(
+                        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                    );
+                    let dtls_port = udp.local_addr().unwrap().port();
+                    let app_id = [0x5au8; 16];
+                    response += &format!(
+                        "X-DTLS-CipherSuite: PSK-NEGOTIATE\r\nX-DTLS-Port: {dtls_port}\r\nX-DTLS-App-ID: {}\r\nX-DTLS-DPD: 30\r\nX-DTLS-Keepalive: 20\r\n",
+                        app_id.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    );
+                    let transport = endpoint::dtls::UdpServerPeer::new(udp);
+                    let (dtls_tx, dtls_rx) =
+                        tokio::sync::oneshot::channel::<(
+                            endpoint::dtls::UdpServerPeer,
+                            endpoint::dtls::DtlsSession,
+                        )>();
+                    dtls_ready = Some(dtls_rx);
+                    tokio::spawn(async move {
+                        let (session, session_id, _identity) =
+                            endpoint::dtls::server_handshake(
+                                &transport,
+                                &psk,
+                                endpoint::dtls::DtlsCipher::Aes128GcmSha256,
+                                Duration::from_secs(10),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(session_id, app_id);
+                        let _ = dtls_tx.send((transport, session));
+                    });
+                }
+                response += "\r\n";
+                tls.write_all(response.as_bytes()).await.unwrap();
                 break;
             }
             assert!(head.starts_with("POST "), "{head}");
@@ -486,7 +575,19 @@ async fn spawn_cstp_gateway() -> u16 {
             out.extend_from_slice(payload);
             out
         }
+        let mut dtls_channel: Option<(
+            endpoint::dtls::UdpServerPeer,
+            endpoint::dtls::DtlsSession,
+        )> = None;
+        let mut dtls_buf = vec![0u8; 65536];
         loop {
+            if dtls_channel.is_none() {
+                if let Some(receiver) = &mut dtls_ready {
+                    if let Ok(channel) = receiver.try_recv() {
+                        dtls_channel = Some(channel);
+                    }
+                }
+            }
             while buffer.len() >= 8 {
                 let len = u16::from_be_bytes([buffer[4], buffer[5]]) as usize;
                 if buffer.len() < 8 + len {
@@ -517,24 +618,62 @@ async fn spawn_cstp_gateway() -> u16 {
                 packet = packet_out_rx.recv() => {
                     match packet {
                         Some(packet) => {
-                            if tls.write_all(&frame(0x00, &packet)).await.is_err() {
+                            // Prefer DTLS once established.
+                            let mut sent = false;
+                            if let Some((transport, session)) = &mut dtls_channel {
+                                use endpoint::dtls::DtlsTransport as _;
+                                let mut payload = vec![0x00u8];
+                                payload.extend_from_slice(&packet);
+                                let record = session.encrypt_application(&payload);
+                                sent = transport.send(&record).await.is_ok();
+                            }
+                            if !sent && tls.write_all(&frame(0x00, &packet)).await.is_err() {
                                 return;
                             }
                         }
                         None => return,
                     }
                 }
+                read = async {
+                    match &dtls_channel {
+                        Some((transport, _)) => {
+                            use endpoint::dtls::DtlsTransport as _;
+                            transport.recv(&mut dtls_buf).await
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Ok(n) = read {
+                        let records = match &mut dtls_channel {
+                            Some((_, session)) => session.decrypt_datagram(&dtls_buf[..n]),
+                            None => Vec::new(),
+                        };
+                        for (content_type, payload) in records {
+                            if content_type == 23 && payload.first() == Some(&0x00) {
+                                dtls_packets_gateway
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let _ = inner_tx.send(payload[1..].to_vec()).await;
+                            } else if content_type == 23 && payload.first() == Some(&0x03) {
+                                if let Some((transport, session)) = &mut dtls_channel {
+                                    use endpoint::dtls::DtlsTransport as _;
+                                    let record = session.encrypt_application(&[0x04]);
+                                    let _ = transport.send(&record).await;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     });
-    port
+    (port, dtls_packets)
 }
 
 #[tokio::test]
 async fn openconnect_cstp_real_chain_tcp_and_udp_echo() {
     let echo_tcp = spawn_tcp_echo().await;
     let echo_udp = spawn_udp_echo().await;
-    let gateway_port = spawn_cstp_gateway().await;
+    let (gateway_port, _) = spawn_openconnect_gateway(false).await;
     let json = format!(
         r#"{{
           "inbounds": [{{"type": "mixed", "tag": "mixed-in",
@@ -607,6 +746,185 @@ async fn ikev2_real_chain_tcp_and_udp_echo() {
     let mixed = addrs["mixed-in"];
     socks_echo(mixed, [127, 0, 0, 1], echo_tcp, b"hello ikev2").await;
     udp_echo(&client, "127.0.0.1", echo_udp, b"ikev2-udp").await;
+}
+
+
+#[tokio::test]
+#[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
+async fn openconnect_dtls_real_chain_tcp_echo() {
+    udp_gate();
+    let echo_tcp = spawn_tcp_echo().await;
+    let (gateway_port, dtls_packets) = spawn_openconnect_gateway(true).await;
+    let json = format!(
+        r#"{{
+          "inbounds": [{{"type": "mixed", "tag": "mixed-in",
+                         "listen": "127.0.0.1", "listen_port": 0}}],
+          "endpoints": [{{
+            "type": "openconnect", "tag": "oc",
+            "server": "https://127.0.0.1:{gateway_port}/grouppath",
+            "username": "alice", "password": "secret",
+            "auth_group": "GroupB",
+            "tls": {{"insecure": true, "server_name": "localhost"}}
+          }}],
+          "outbounds": [{{"type": "selector", "tag": "proxy", "outbounds": ["oc"]}}],
+          "route": {{"final": "proxy"}}
+        }}"#
+    );
+    let client = std::sync::Arc::new(Engine::new(option::parse(&json).unwrap()));
+    let addrs = client.start_inbounds().await.unwrap();
+    let mixed = addrs["mixed-in"];
+    socks_echo(mixed, [127, 0, 0, 1], echo_tcp, b"hello dtls").await;
+    // Data must actually have flowed over the DTLS channel,
+    // not silently fallen back to CSTP.
+    assert!(
+        dtls_packets.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "no IP packets received over DTLS"
+    );
+}
+
+/// CA + server (vpn.example.com) + client (client.example.com)
+/// PEM material for IKEv2 certificate/EAP tests.
+fn ikev2_test_pki() -> (String, String, String, String, String) {
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "IKEv2 Test CA");
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let make_leaf = |name: &str, usage: rcgen::ExtendedKeyUsagePurpose| {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.extended_key_usages = vec![usage];
+        let cert = params.signed_by(&key, &ca_cert, &ca_key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    };
+    let (server_cert, server_key) = make_leaf(
+        "vpn.example.com",
+        rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let (client_cert, client_key) = make_leaf(
+        "client.example.com",
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+    );
+    (ca_cert.pem(), server_cert, server_key, client_cert, client_key)
+}
+
+async fn run_ikev2_auth_pair(
+    server_auth: serde_json::Value,
+    client_auth: serde_json::Value,
+) {
+    let echo_tcp = spawn_tcp_echo().await;
+    let echo_udp = spawn_udp_echo().await;
+    let server_port = free_port();
+    let mut server_endpoint = serde_json::json!({
+        "type": "ikev2-server", "tag": "ike-in",
+        "listen": "127.0.0.1", "listen_port": server_port,
+        "local_id": "vpn.example.com",
+        "address": ["10.10.0.1/24"],
+        "advertise_routes": ["0.0.0.0/0"],
+        "dns": ["1.1.1.1"]
+    });
+    server_endpoint
+        .as_object_mut()
+        .unwrap()
+        .extend(server_auth.as_object().unwrap().clone());
+    let server_json = serde_json::json!({
+        "endpoints": [server_endpoint],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"final": "direct"}
+    })
+    .to_string();
+    let server = Engine::new(option::parse(&server_json).unwrap());
+    server.start_endpoints().await.unwrap();
+
+    let mut client_endpoint = serde_json::json!({
+        "type": "ikev2-client", "tag": "ike",
+        "server": "127.0.0.1", "server_port": server_port,
+        "transport": "udp_encapsulation",
+        "local_id": "client.example.com",
+        "remote_id": "vpn.example.com"
+    });
+    client_endpoint
+        .as_object_mut()
+        .unwrap()
+        .extend(client_auth.as_object().unwrap().clone());
+    let client_json = serde_json::json!({
+        "inbounds": [{"type": "mixed", "tag": "mixed-in",
+                      "listen": "127.0.0.1", "listen_port": 0}],
+        "endpoints": [client_endpoint],
+        "outbounds": [{"type": "selector", "tag": "proxy", "outbounds": ["ike"]}],
+        "route": {"final": "proxy"}
+    })
+    .to_string();
+    let client = std::sync::Arc::new(Engine::new(option::parse(&client_json).unwrap()));
+    let addrs = client.start_inbounds().await.unwrap();
+    let mixed = addrs["mixed-in"];
+    socks_echo(mixed, [127, 0, 0, 1], echo_tcp, b"hello ikev2 auth").await;
+    udp_echo(&client, "127.0.0.1", echo_udp, b"ikev2-auth-udp").await;
+}
+
+#[tokio::test]
+#[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
+async fn ikev2_certificate_auth_real_chain() {
+    udp_gate();
+    let (ca, server_cert, server_key, client_cert, client_key) = ikev2_test_pki();
+    run_ikev2_auth_pair(
+        serde_json::json!({
+            "certificate": server_cert, "key": server_key,
+            "client_certificate": ca
+        }),
+        serde_json::json!({
+            "certificate": ca,
+            "client_certificate": client_cert, "client_key": client_key
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
+async fn ikev2_eap_mschapv2_real_chain() {
+    udp_gate();
+    let (ca, server_cert, server_key, _, _) = ikev2_test_pki();
+    run_ikev2_auth_pair(
+        serde_json::json!({
+            "certificate": server_cert, "key": server_key,
+            "users": [{"username": "alice", "password": "secret"}]
+        }),
+        serde_json::json!({
+            "certificate": ca,
+            "username": "alice", "password": "secret"
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
+async fn ikev2_eap_tls_real_chain() {
+    udp_gate();
+    let (ca, server_cert, server_key, client_cert, client_key) = ikev2_test_pki();
+    run_ikev2_auth_pair(
+        serde_json::json!({
+            "certificate": server_cert, "key": server_key,
+            "eap_tls": {"client_certificate": ca}
+        }),
+        serde_json::json!({
+            "certificate": ca,
+            "eap_tls": {
+                "identity": "client.example.com",
+                "server_name": "vpn.example.com",
+                "certificate": ca,
+                "client_certificate": client_cert,
+                "client_key": client_key
+            }
+        }),
+    )
+    .await;
 }
 
 fn static_key_lines() -> Vec<String> {

@@ -1,4 +1,4 @@
-//! IKEv2 endpoint subset (client + server, PSK authentication).
+//! IKEv2 endpoint subset (client + server).
 //!
 //! Reference (official sing-box): `option/ikev2.go`,
 //! `protocol/ikev2/{endpoint,client,server}.go` (official
@@ -7,7 +7,13 @@
 //! RFC 3948 (UDP encapsulation), RFC 4753 (P-256 DH).
 //!
 //! Implemented: IKE_SA_INIT (cookie + INVALID_KE_PAYLOAD retry,
-//! NAT-D), IKE_AUTH with shared-key MIC, CFG address/DNS
+//! NAT-D, RFC 7427 SIGNATURE_HASH_ALGORITHMS), IKE_AUTH with
+//! shared-key MIC, X.509 certificate AUTH (legacy methods
+//! 1/9/10 and RFC 7427 method 14; RSA/ECDSA P-256/P-384/
+//! Ed25519, chain-to-root validation in `ikev2_auth`),
+//! EAP-MSCHAPv2 (username/password client, users server) and
+//! EAP-TLS (TLS 1.2 via rustls, RFC 5216 MSK exporter), CFG
+//! address/DNS
 //! assignment, TS narrowing, ESP tunnel mode over UDP
 //! encapsulation (non-ESP marker + NAT keepalive), DPD
 //! (INFORMATIONAL), Delete, anti-replay window, retransmission.
@@ -17,7 +23,7 @@
 //! `esp_proposals` strongSwan strings are parsed; algorithms
 //! outside the subset error explicitly.
 //!
-//! Deviations: certificate/EAP authentication, post-quantum
+//! Deviations: post-quantum
 //! (ADDKE), IKE fragmentation, MOBIKE, transport mode, AH, ESN,
 //! CBC+HMAC suites are unimplemented and
 //! error explicitly; Child/IKE rekey is not initiated (sessions
@@ -46,6 +52,8 @@ const PL_SA: u8 = 33;
 const PL_KE: u8 = 34;
 const PL_IDI: u8 = 35;
 const PL_IDR: u8 = 36;
+const PL_CERT: u8 = 37;
+const PL_CERTREQ: u8 = 38;
 const PL_AUTH: u8 = 39;
 const PL_NONCE: u8 = 40;
 const PL_NOTIFY: u8 = 41;
@@ -54,6 +62,7 @@ const PL_TSI: u8 = 44;
 const PL_TSR: u8 = 45;
 const PL_SK: u8 = 46;
 const PL_CP: u8 = 47;
+const PL_EAP: u8 = 48;
 
 const EX_SA_INIT: u8 = 34;
 const EX_AUTH: u8 = 35;
@@ -67,6 +76,7 @@ const NOTIFY_INITIAL_CONTACT: u16 = 16384;
 const NOTIFY_INVALID_KE: u16 = 17;
 const NOTIFY_AUTH_FAILED: u16 = 24;
 const NOTIFY_NO_PROPOSAL: u16 = 14;
+const NOTIFY_SIG_HASH_ALGORITHMS: u16 = 16431;
 
 const DH_CURVE25519: u16 = 31;
 const DH_P256: u16 = 19;
@@ -602,6 +612,318 @@ fn verify_auth(psk: &[u8], signed_octets: &[u8], payload: &IkePayload) -> bool {
     expected.body[4..] == payload.body[4..]
 }
 
+fn sig_hash_notify() -> IkePayload {
+    let mut data = Vec::new();
+    for scheme in crate::ikev2_auth::ADVERTISED_SCHEMES {
+        data.extend_from_slice(&scheme.to_be_bytes());
+    }
+    notify_payload(NOTIFY_SIG_HASH_ALGORITHMS, &data)
+}
+
+fn peer_sig_schemes(notifies: &[(u16, Vec<u8>)]) -> Option<Vec<u16>> {
+    notifies
+        .iter()
+        .find(|(notify_type, _)| *notify_type == NOTIFY_SIG_HASH_ALGORITHMS)
+        .map(|(_, data)| {
+            data.chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect()
+        })
+}
+
+fn cert_payloads(chain_der: &[Vec<u8>]) -> Vec<IkePayload> {
+    chain_der
+        .iter()
+        .map(|der| {
+            let mut body = vec![4u8]; // X.509 certificate encoding
+            body.extend_from_slice(der);
+            IkePayload {
+                payload_type: PL_CERT,
+                body,
+            }
+        })
+        .collect()
+}
+
+fn collect_certs(inner: &[IkePayload]) -> Vec<Vec<u8>> {
+    inner
+        .iter()
+        .filter(|payload| payload.payload_type == PL_CERT)
+        .filter(|payload| payload.body.first() == Some(&4))
+        .map(|payload| payload.body[1..].to_vec())
+        .collect()
+}
+
+/// Identity string from an ID payload body (FQDN / RFC822 / IP).
+fn id_string(body: &[u8]) -> Option<String> {
+    if body.len() < 4 {
+        return None;
+    }
+    let data = &body[4..];
+    match body[0] {
+        1 if data.len() == 4 => Some(
+            std::net::Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?).to_string(),
+        ),
+        5 if data.len() == 16 => Some(
+            std::net::Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?).to_string(),
+        ),
+        2 | 3 => Some(String::from_utf8_lossy(data).into_owned()),
+        _ => None,
+    }
+}
+
+// ---- EAP (RFC 3748) ----
+
+#[derive(Debug, Clone)]
+struct EapPacket {
+    code: u8, // 1 request, 2 response, 3 success, 4 failure
+    id: u8,
+    eap_type: Option<u8>,
+    data: Vec<u8>,
+}
+
+fn eap_payload(packet: &EapPacket) -> IkePayload {
+    let mut body = vec![packet.code, packet.id, 0, 0];
+    if let Some(eap_type) = packet.eap_type {
+        body.push(eap_type);
+        body.extend_from_slice(&packet.data);
+    }
+    let length = body.len() as u16;
+    body[2..4].copy_from_slice(&length.to_be_bytes());
+    IkePayload {
+        payload_type: PL_EAP,
+        body,
+    }
+}
+
+fn parse_eap(body: &[u8]) -> Option<EapPacket> {
+    if body.len() < 4 {
+        return None;
+    }
+    let length = u16::from_be_bytes([body[2], body[3]]) as usize;
+    if length < 4 || length > body.len() {
+        return None;
+    }
+    let (eap_type, data) = if length > 4 {
+        (Some(body[4]), body[5..length].to_vec())
+    } else {
+        (None, Vec::new())
+    };
+    Some(EapPacket {
+        code: body[0],
+        id: body[1],
+        eap_type,
+        data,
+    })
+}
+
+const EAP_TYPE_IDENTITY: u8 = 1;
+const EAP_TYPE_TLS: u8 = 13;
+const EAP_TYPE_MSCHAPV2: u8 = 26;
+
+
+// ---- EAP-TLS (RFC 5216, TLS 1.2) ----
+
+/// One EAP-TLS peer over in-memory rustls. TLS 1.2 is forced:
+/// the RFC 5216 MSK derivation is the RFC 5705 exporter with
+/// label "client EAP encryption" and no context under TLS 1.2
+/// (TLS 1.3 EAP-TLS, RFC 9190, uses a different exporter and
+/// is not negotiated here).
+struct EapTlsPeer {
+    conn: rustls::Connection,
+    /// TLS bytes not yet sent, fragmented at EAP layer.
+    outbound: Vec<u8>,
+    outbound_total: Option<usize>,
+    /// Reassembly of inbound fragments.
+    inbound: Vec<u8>,
+    inbound_total: Option<usize>,
+    started: bool,
+}
+
+impl EapTlsPeer {
+    fn client(
+        roots_der: &[Vec<u8>],
+        chain_der: Vec<Vec<u8>>,
+        key_der: Vec<u8>,
+        server_name: &str,
+    ) -> Result<Self, CoreError> {
+        let mut roots = rustls::RootCertStore::empty();
+        for der in roots_der {
+            roots
+                .add(rustls::pki_types::CertificateDer::from(der.clone()))
+                .map_err(|e| msg(format!("ikev2 eap_tls: trust root: {e}")))?;
+        }
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .map_err(|e| msg(format!("ikev2 eap_tls: config: {e}")))?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                chain_der
+                    .into_iter()
+                    .map(rustls::pki_types::CertificateDer::from)
+                    .collect(),
+                rustls::pki_types::PrivateKeyDer::try_from(key_der)
+                    .map_err(|e| msg(format!("ikev2 eap_tls: client key: {e}")))?,
+            )
+            .map_err(|e| msg(format!("ikev2 eap_tls: client certificate: {e}")))?;
+        let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+            .map_err(|_| msg(format!("ikev2 eap_tls: invalid server_name {server_name}")))?;
+        let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), name)
+            .map_err(|e| msg(format!("ikev2 eap_tls: {e}")))?;
+        Ok(Self {
+            conn: rustls::Connection::Client(conn),
+            outbound: Vec::new(),
+            outbound_total: None,
+            inbound: Vec::new(),
+            inbound_total: None,
+            started: false,
+        })
+    }
+
+    fn server(
+        client_roots_der: &[Vec<u8>],
+        chain_der: Vec<Vec<u8>>,
+        key_der: Vec<u8>,
+    ) -> Result<Self, CoreError> {
+        let mut roots = rustls::RootCertStore::empty();
+        for der in client_roots_der {
+            roots
+                .add(rustls::pki_types::CertificateDer::from(der.clone()))
+                .map_err(|e| msg(format!("ikev2 eap_tls: client trust root: {e}")))?;
+        }
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .map_err(|e| msg(format!("ikev2 eap_tls: client verifier: {e}")))?;
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .map_err(|e| msg(format!("ikev2 eap_tls: config: {e}")))?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                chain_der
+                    .into_iter()
+                    .map(rustls::pki_types::CertificateDer::from)
+                    .collect(),
+                rustls::pki_types::PrivateKeyDer::try_from(key_der)
+                    .map_err(|e| msg(format!("ikev2 eap_tls: server key: {e}")))?,
+            )
+            .map_err(|e| msg(format!("ikev2 eap_tls: server certificate: {e}")))?;
+        let conn = rustls::ServerConnection::new(std::sync::Arc::new(config))
+            .map_err(|e| msg(format!("ikev2 eap_tls: {e}")))?;
+        Ok(Self {
+            conn: rustls::Connection::Server(conn),
+            outbound: Vec::new(),
+            outbound_total: None,
+            inbound: Vec::new(),
+            inbound_total: None,
+            started: false,
+        })
+    }
+
+    fn collect_outbound(&mut self) {
+        while self.conn.wants_write() {
+            let mut buffer = Vec::new();
+            match self.conn.write_tls(&mut buffer) {
+                Ok(_) => self.outbound.extend_from_slice(&buffer),
+                Err(_) => break,
+            }
+        }
+        if self.outbound_total.is_none() && !self.outbound.is_empty() {
+            self.outbound_total = Some(self.outbound.len());
+        }
+    }
+
+    /// Next EAP-TLS data field to send (fragment or bare ACK).
+    fn next_outbound(&mut self) -> Vec<u8> {
+        self.collect_outbound();
+        if self.outbound.is_empty() {
+            self.outbound_total = None;
+            return vec![0]; // ACK, no flags
+        }
+        const FRAGMENT: usize = 1024;
+        let total = self.outbound_total.unwrap_or(self.outbound.len());
+        let take = FRAGMENT.min(self.outbound.len());
+        let more = take < self.outbound.len();
+        let first = total == self.outbound.len();
+        let mut flags = 0u8;
+        if more {
+            flags |= 0x40; // M
+        }
+        let mut data = vec![flags];
+        if first && more {
+            data[0] |= 0x80; // L
+            data.extend_from_slice(&(total as u32).to_be_bytes());
+        }
+        data.extend_from_slice(&self.outbound[..take]);
+        self.outbound.drain(..take);
+        if self.outbound.is_empty() {
+            self.outbound_total = None;
+        }
+        data
+    }
+
+    /// Feed one inbound EAP-TLS data field. Returns true when a
+    /// complete TLS flight was processed (caller should reply
+    /// with `next_outbound`), false for a fragment ACK.
+    fn feed(&mut self, data: &[u8]) -> Result<bool, CoreError> {
+        if data.is_empty() {
+            return Err(msg("ikev2 eap_tls: empty EAP-TLS data"));
+        }
+        let flags = data[0];
+        let mut offset = 1;
+        if flags & 0x80 != 0 {
+            if data.len() < 5 {
+                return Err(msg("ikev2 eap_tls: truncated length field"));
+            }
+            self.inbound_total =
+                Some(u32::from_be_bytes(data[1..5].try_into().unwrap()) as usize);
+            offset = 5;
+        }
+        if flags & 0x20 != 0 {
+            // S: start (server -> client), no TLS data.
+            self.started = true;
+            return Ok(true);
+        }
+        let fragment = &data[offset..];
+        if fragment.is_empty() {
+            // ACK of our fragment; continue sending.
+            return Ok(true);
+        }
+        self.inbound.extend_from_slice(fragment);
+        if flags & 0x40 != 0 {
+            return Ok(false); // more fragments coming: ACK
+        }
+        let flight = std::mem::take(&mut self.inbound);
+        self.inbound_total = None;
+        let mut cursor = std::io::Cursor::new(flight);
+        while (cursor.position() as usize) < cursor.get_ref().len() {
+            self.conn
+                .read_tls(&mut cursor)
+                .map_err(|e| msg(format!("ikev2 eap_tls: read: {e}")))?;
+            self.conn
+                .process_new_packets()
+                .map_err(|e| msg(format!("ikev2 eap_tls: handshake: {e}")))?;
+        }
+        Ok(true)
+    }
+
+    fn handshake_complete(&self) -> bool {
+        !self.conn.is_handshaking()
+    }
+
+    fn msk(&self) -> Result<[u8; 64], CoreError> {
+        let mut material = [0u8; 128];
+        self.conn
+            .export_keying_material(&mut material, b"client EAP encryption", None)
+            .map_err(|_| msg("ikev2 eap_tls: keying material export failed"))?;
+        Ok(material[..64].try_into().unwrap())
+    }
+}
+
 fn cp_payload(cfg_type: u8, attrs: &[(u16, Vec<u8>)]) -> IkePayload {
     let mut body = vec![cfg_type, 0, 0, 0];
     for (attr_type, value) in attrs {
@@ -1084,20 +1406,133 @@ impl IkeTransport {
     }
 }
 
+/// Verify the responder's AUTH: shared-key MIC when method 2
+/// (PSK configured), otherwise X.509 certificate signature
+/// against the configured roots (system roots when unset).
+fn verify_responder_auth(
+    auth: &IkePayload,
+    certs: &[Vec<u8>],
+    signed_octets: &[u8],
+    psk: Option<&[u8]>,
+    configured_roots: &[Vec<u8>],
+    expected_identity: &str,
+) -> Result<(), CoreError> {
+    if auth.body.first() == Some(&2) {
+        let Some(psk) = psk else {
+            return Err(msg(
+                "ikev2-client: responder used shared-key AUTH but no pre_shared_key is configured",
+            ));
+        };
+        if !verify_auth(psk, signed_octets, auth) {
+            return Err(msg("ikev2-client: responder AUTH verification failed"));
+        }
+        return Ok(());
+    }
+    let roots;
+    let roots_ref: &[Vec<u8>] = if configured_roots.is_empty() {
+        roots = (*transport::tls::effective_roots(&option::TlsOptions::default())?).clone();
+        &roots
+    } else {
+        configured_roots
+    };
+    crate::ikev2_auth::verify_peer_certificate(
+        certs,
+        roots_ref,
+        Some(expected_identity),
+        true,
+        &auth.body,
+        signed_octets,
+    )
+}
+
 pub async fn start_client(
     engine: Arc<dyn DialContext>,
     tag: String,
     options: IkeV2ClientOptions,
 ) -> Result<Arc<StackHandle>, CoreError> {
     let mut problems = options.common.start_problems("ikev2-client");
-    if !options.certificate.is_empty() || !options.certificate_path.is_empty() {
-        problems.push("certificate (certificate authentication unimplemented)".into());
+    // Authentication mode (option/ikev2.go): exactly one client
+    // credential — pre_shared_key, client_certificate/client_key,
+    // username/password (EAP-MSCHAPv2) or eap_tls. `certificate`
+    // is the trust root set for the responder's certificate.
+    let client_identity = crate::ikev2_auth::load_identity(
+        &options.client_certificate,
+        &options.client_certificate_path,
+        &options.client_key,
+        &options.client_key_path,
+        "client",
+    )?;
+    let server_roots = crate::ikev2_auth::load_certificates(
+        &options.certificate,
+        &options.certificate_path,
+        "server",
+    )?;
+    let has_psk = !options.pre_shared_key.is_empty();
+    let has_user = !options.username.is_empty() || !options.password.is_empty();
+    if has_user && (options.username.is_empty() || options.password.is_empty()) {
+        problems.push("username and password must be provided together".into());
     }
-    if !options.username.is_empty() || !options.password.is_empty() {
-        problems.push("username/password (EAP authentication unimplemented)".into());
+    let modes = has_psk as usize
+        + client_identity.is_some() as usize
+        + has_user as usize
+        + options.eap_tls.is_some() as usize;
+    if modes == 0 {
+        problems.push(
+            "missing authentication (pre_shared_key, client_certificate/client_key, username/password or eap_tls)"
+                .into(),
+        );
+    } else if modes > 1 {
+        problems.push(
+            "multiple client authentication methods configured (choose one of pre_shared_key, client_certificate/client_key, username/password, eap_tls)"
+                .into(),
+        );
     }
-    if options.pre_shared_key.is_empty() {
-        problems.push("missing pre_shared_key (only PSK authentication implemented)".into());
+    // EAP-TLS material, loaded up front so config errors are
+    // explicit at start.
+    let mut eap_tls_material: Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<u8>, String, String)> = None;
+    if let Some(eap_tls) = &options.eap_tls {
+        let roots = crate::ikev2_auth::load_certificates(
+            &eap_tls.certificate,
+            &eap_tls.certificate_path,
+            "eap_tls server",
+        )?;
+        let identity = crate::ikev2_auth::load_identity(
+            &eap_tls.client_certificate,
+            &eap_tls.client_certificate_path,
+            &eap_tls.client_key,
+            &eap_tls.client_key_path,
+            "eap_tls client",
+        )?;
+        match identity {
+            Some(identity) => {
+                let key_der = crate::ikev2_auth::load_key_der(
+                    &eap_tls.client_key,
+                    &eap_tls.client_key_path,
+                    "eap_tls client",
+                )?
+                .unwrap_or_default();
+                let server_name = if eap_tls.server_name.is_empty() {
+                    options.server.clone()
+                } else {
+                    eap_tls.server_name.clone()
+                };
+                let eap_identity = if eap_tls.identity.is_empty() {
+                    options.local_id.clone()
+                } else {
+                    eap_tls.identity.clone()
+                };
+                eap_tls_material = Some((
+                    roots,
+                    identity.chain_der,
+                    key_der,
+                    server_name,
+                    eap_identity,
+                ));
+            }
+            None => problems.push(
+                "eap_tls.client_certificate/client_key are required for EAP-TLS".into(),
+            ),
+        }
     }
     if !problems.is_empty() {
         return Err(msg(format!(
@@ -1161,7 +1596,7 @@ pub async fn start_client(
     let spi_i = random_u64();
     let mut dh_group = DH_CURVE25519;
     let mut cookie: Option<Vec<u8>> = None;
-    let (message1, message2, keys, nonce_i, nonce_r, spi_r, nat_detected) = loop {
+    let (message1, message2, keys, nonce_i, nonce_r, spi_r, nat_detected, peer_schemes) = loop {
         let keypair = dh_generate(dh_group)?;
         let nonce_i = random_bytes(32);
         let proposals = vec![
@@ -1197,6 +1632,7 @@ pub async fn start_client(
         });
         payloads.push(nat_d_payload(NOTIFY_NAT_D_SRC, spi_i, 0, local_addr));
         payloads.push(nat_d_payload(NOTIFY_NAT_D_DST, spi_i, 0, peer));
+        payloads.push(sig_hash_notify());
         let request = build_message(spi_i, 0, EX_SA_INIT, 0x08, 0, &payloads);
         let response =
             exchange(&socket, peer, &request, encapsulation || peer.port() != 500).await?;
@@ -1272,23 +1708,43 @@ pub async fn start_client(
             nonce_r,
             spi_r,
             nat_detected,
+            peer_sig_schemes(&notifies),
         );
     };
     if nat_detected && peer.port() == 500 {
         peer.set_port(nat_port);
     }
 
-    // IKE_AUTH.
+    // IKE_AUTH (RFC 7296 §2.15; EAP rounds per §2.16).
     let esp_spi_in = random_u32();
     let id_i = id_payload(PL_IDI, &options.local_id, Some(local_addr.ip()));
     let mut signed = message1.clone();
     signed.extend_from_slice(&nonce_r);
     signed.extend_from_slice(&prf(&keys.sk_pi, &id_i.body));
+    let eap_mode = has_user || options.eap_tls.is_some();
     let mut inner = vec![id_i];
     if !options.remote_id.is_empty() {
         inner.push(id_payload(PL_IDR, &options.remote_id, None));
     }
-    inner.push(auth_payload(options.pre_shared_key.as_bytes(), &signed));
+    if let Some(body) = crate::ikev2_auth::certreq_body(&server_roots) {
+        inner.push(IkePayload {
+            payload_type: PL_CERTREQ,
+            body,
+        });
+    }
+    if let Some(identity) = &client_identity {
+        inner.extend(cert_payloads(&identity.chain_der));
+        let auth_body = identity
+            .key
+            .auth_payload(&signed, peer_schemes.as_deref())?;
+        inner.push(IkePayload {
+            payload_type: PL_AUTH,
+            body: auth_body,
+        });
+    } else if has_psk {
+        inner.push(auth_payload(options.pre_shared_key.as_bytes(), &signed));
+    }
+    // EAP modes send no AUTH in the first request.
     inner.push(cp_payload(
         1,
         &[
@@ -1320,38 +1776,253 @@ pub async fn start_client(
     inner.push(ts_payload(PL_TSI, &wildcard));
     inner.push(ts_payload(PL_TSR, &wildcard));
     inner.push(notify_payload(NOTIFY_INITIAL_CONTACT, &[]));
-    let auth_request = build_sk_message(spi_i, spi_r, EX_AUTH, 0x08, 1, &keys.sk_ei, &inner, 1);
-    let response = exchange(&socket, peer, &auth_request, true).await?;
-    let message = parse_message(&response)?;
-    if message.exchange != EX_AUTH {
-        return Err(msg("ikev2-client: unexpected exchange in AUTH response"));
+
+    let expected_server_id = if options.remote_id.is_empty() {
+        options.server.clone()
+    } else {
+        options.remote_id.clone()
+    };
+    let mut eap_tls_peer: Option<EapTlsPeer> = None;
+    if let Some((roots, chain, key_der, server_name, _)) = &eap_tls_material {
+        let roots = if roots.is_empty() {
+            (*transport::tls::effective_roots(&option::TlsOptions::default())?).clone()
+        } else {
+            roots.clone()
+        };
+        eap_tls_peer = Some(EapTlsPeer::client(
+            &roots,
+            chain.clone(),
+            key_der.clone(),
+            server_name,
+        )?);
     }
-    let inner = sk_decrypt(&message, &keys.sk_er)?;
-    let find = |payload_type: u8| inner.iter().find(|p| p.payload_type == payload_type);
-    if let Some(notify) = find(PL_NOTIFY) {
-        if notify.body.len() >= 4 {
-            let notify_type = u16::from_be_bytes([notify.body[2], notify.body[3]]);
-            if notify_type < 16384 {
-                return Err(msg(format!(
-                    "ikev2-client: IKE_AUTH error notify {notify_type} (authentication failed?)"
-                )));
+    let mut msk: Option<[u8; 64]> = None;
+    let mut mschap_expected: Option<String> = None;
+    let mut responder_verified = false;
+    let mut message_id = 1u32;
+    let mut iv_counter = 1u64;
+    let inner = loop {
+        let request = build_sk_message(
+            spi_i,
+            spi_r,
+            EX_AUTH,
+            0x08,
+            message_id,
+            &keys.sk_ei,
+            &inner,
+            iv_counter,
+        );
+        iv_counter += 1;
+        let response = exchange(&socket, peer, &request, true).await?;
+        let message = parse_message(&response)?;
+        if message.exchange != EX_AUTH {
+            return Err(msg("ikev2-client: unexpected exchange in AUTH response"));
+        }
+        let resp_inner = sk_decrypt(&message, &keys.sk_er)?;
+        let find = |payload_type: u8| resp_inner.iter().find(|p| p.payload_type == payload_type);
+        for notify in resp_inner.iter().filter(|p| p.payload_type == PL_NOTIFY) {
+            if notify.body.len() >= 4 {
+                let notify_type = u16::from_be_bytes([notify.body[2], notify.body[3]]);
+                if notify_type < 16384 {
+                    return Err(msg(format!(
+                        "ikev2-client: IKE_AUTH error notify {notify_type} (authentication failed?)"
+                    )));
+                }
             }
         }
-    }
-    let id_r = find(PL_IDR).ok_or_else(|| msg("ikev2-client: missing IDr"))?;
-    if !options.remote_id.is_empty() {
-        let expected = id_payload(PL_IDR, &options.remote_id, None);
-        if expected.body != id_r.body {
-            return Err(msg("ikev2-client: remote_id mismatch"));
+        // Responder authentication arrives in the first response
+        // (and again, MSK-keyed, in the EAP final response).
+        if !responder_verified {
+            let id_r = find(PL_IDR).ok_or_else(|| msg("ikev2-client: missing IDr"))?;
+            if !options.remote_id.is_empty() {
+                let expected = id_payload(PL_IDR, &options.remote_id, None);
+                if expected.body != id_r.body {
+                    return Err(msg("ikev2-client: remote_id mismatch"));
+                }
+            }
+            let auth = find(PL_AUTH).ok_or_else(|| msg("ikev2-client: missing AUTH"))?;
+            let mut signed_r = message2.clone();
+            signed_r.extend_from_slice(&nonce_i);
+            signed_r.extend_from_slice(&prf(&keys.sk_pr, &id_r.body));
+            verify_responder_auth(
+                auth,
+                &collect_certs(&resp_inner),
+                &signed_r,
+                has_psk.then_some(options.pre_shared_key.as_bytes()),
+                &server_roots,
+                &expected_server_id,
+            )?;
+            responder_verified = true;
         }
-    }
-    let auth = find(PL_AUTH).ok_or_else(|| msg("ikev2-client: missing AUTH"))?;
-    let mut signed_r = message2.clone();
-    signed_r.extend_from_slice(&nonce_i);
-    signed_r.extend_from_slice(&prf(&keys.sk_pr, &id_r.body));
-    if !verify_auth(options.pre_shared_key.as_bytes(), &signed_r, auth) {
-        return Err(msg("ikev2-client: responder AUTH verification failed"));
-    }
+        if find(PL_SA).is_some() {
+            // Final response.
+            if eap_mode {
+                let msk = msk.ok_or_else(|| {
+                    msg("ikev2-client: final IKE_AUTH before EAP completed")
+                })?;
+                let auth = find(PL_AUTH)
+                    .ok_or_else(|| msg("ikev2-client: missing final AUTH"))?;
+                let id_r = find(PL_IDR).ok_or_else(|| msg("ikev2-client: missing IDr"))?;
+                let mut signed_r = message2.clone();
+                signed_r.extend_from_slice(&nonce_i);
+                signed_r.extend_from_slice(&prf(&keys.sk_pr, &id_r.body));
+                if !verify_auth(&msk, &signed_r, auth) {
+                    return Err(msg(
+                        "ikev2-client: responder final AUTH (EAP MSK) verification failed",
+                    ));
+                }
+            }
+            break resp_inner;
+        }
+        if !eap_mode {
+            return Err(msg("ikev2-client: IKE_AUTH response without SAr2"));
+        }
+        let eap = find(PL_EAP)
+            .and_then(|payload| parse_eap(&payload.body))
+            .ok_or_else(|| msg("ikev2-client: IKE_AUTH response without EAP payload"))?;
+        message_id += 1;
+        if message_id > 32 {
+            return Err(msg("ikev2-client: too many EAP rounds"));
+        }
+        let reply: EapPacket = match eap.code {
+            4 => return Err(msg("ikev2-client: EAP failure from server")),
+            3 => {
+                // EAP-Success: final AUTH keyed by the MSK.
+                let msk_value = msk.ok_or_else(|| {
+                    msg("ikev2-client: EAP success before key material derived")
+                })?;
+                inner = vec![auth_payload(&msk_value, &signed)];
+                continue;
+            }
+            1 => match eap.eap_type {
+                Some(EAP_TYPE_IDENTITY) => {
+                    let identity = if let Some((_, _, _, _, eap_identity)) = &eap_tls_material {
+                        eap_identity.clone()
+                    } else {
+                        options.username.clone()
+                    };
+                    EapPacket {
+                        code: 2,
+                        id: eap.id,
+                        eap_type: Some(EAP_TYPE_IDENTITY),
+                        data: identity.into_bytes(),
+                    }
+                }
+                Some(EAP_TYPE_MSCHAPV2) => {
+                    if eap.data.is_empty() {
+                        return Err(msg("ikev2-client: truncated EAP-MSCHAPv2"));
+                    }
+                    match eap.data[0] {
+                        1 => {
+                            // Challenge: opcode, id, length, value-size, challenge, name.
+                            if eap.data.len() < 5 {
+                                return Err(msg("ikev2-client: truncated MSCHAPv2 challenge"));
+                            }
+                            let value_size = eap.data[4] as usize;
+                            if eap.data.len() < 5 + value_size {
+                                return Err(msg("ikev2-client: truncated MSCHAPv2 challenge"));
+                            }
+                            let authenticator_challenge = &eap.data[5..5 + value_size];
+                            let peer_challenge = random_bytes(16);
+                            let result = crate::ikev2_auth::mschapv2(
+                                &options.username,
+                                &options.password,
+                                authenticator_challenge,
+                                &peer_challenge,
+                            );
+                            mschap_expected = Some(result.authenticator_response.clone());
+                            msk = Some(result.msk);
+                            let mut data = vec![2, eap.data[1], 0, 0, 49];
+                            data.extend_from_slice(&peer_challenge);
+                            data.extend_from_slice(&[0u8; 8]);
+                            data.extend_from_slice(&result.nt_response);
+                            data.push(0);
+                            data.extend_from_slice(options.username.as_bytes());
+                            let length = (data.len() + 5) as u16;
+                            data[2..4].copy_from_slice(&length.to_be_bytes());
+                            EapPacket {
+                                code: 2,
+                                id: eap.id,
+                                eap_type: Some(EAP_TYPE_MSCHAPV2),
+                                data,
+                            }
+                        }
+                        3 => {
+                            // Success request: verify S=..., reply empty success.
+                            let text = String::from_utf8_lossy(&eap.data[4..]).into_owned();
+                            let expected = mschap_expected.clone().ok_or_else(|| {
+                                msg("ikev2-client: MSCHAPv2 success before challenge")
+                            })?;
+                            if !text.starts_with(&expected) {
+                                return Err(msg(
+                                    "ikev2-client: MSCHAPv2 authenticator response mismatch",
+                                ));
+                            }
+                            EapPacket {
+                                code: 2,
+                                id: eap.id,
+                                eap_type: Some(EAP_TYPE_MSCHAPV2),
+                                data: vec![3, eap.data[1], 0, 4],
+                            }
+                        }
+                        4 => {
+                            return Err(msg(
+                                "ikev2-client: EAP-MSCHAPv2 failure (wrong username/password?)",
+                            ))
+                        }
+                        opcode => {
+                            return Err(msg(format!(
+                                "ikev2-client: unsupported MSCHAPv2 opcode {opcode}"
+                            )))
+                        }
+                    }
+                }
+                Some(EAP_TYPE_TLS) => {
+                    let peer_tls = eap_tls_peer
+                        .as_mut()
+                        .ok_or_else(|| msg("ikev2-client: server requested EAP-TLS but eap_tls is not configured"))?;
+                    let complete = peer_tls.feed(&eap.data)?;
+                    let data = if complete {
+                        peer_tls.next_outbound()
+                    } else {
+                        vec![0]
+                    };
+                    if peer_tls.handshake_complete() {
+                        msk = Some(peer_tls.msk()?);
+                    }
+                    EapPacket {
+                        code: 2,
+                        id: eap.id,
+                        eap_type: Some(EAP_TYPE_TLS),
+                        data,
+                    }
+                }
+                Some(other) => {
+                    // EAP Nak with the method we do support.
+                    let wanted = if options.eap_tls.is_some() {
+                        EAP_TYPE_TLS
+                    } else {
+                        EAP_TYPE_MSCHAPV2
+                    };
+                    if other == wanted {
+                        return Err(msg(format!(
+                            "ikev2-client: unsupported EAP type {other}"
+                        )));
+                    }
+                    EapPacket {
+                        code: 2,
+                        id: eap.id,
+                        eap_type: Some(3), // Nak
+                        data: vec![wanted],
+                    }
+                }
+                None => return Err(msg("ikev2-client: EAP request without type")),
+            },
+            code => return Err(msg(format!("ikev2-client: unexpected EAP code {code}"))),
+        };
+        inner = vec![eap_payload(&reply)];
+    };
+    let find = |payload_type: u8| inner.iter().find(|p| p.payload_type == payload_type);
     let sa2 = find(PL_SA).ok_or_else(|| msg("ikev2-client: missing SAr2"))?;
     let chosen = parse_sa(&sa2.body)?;
     let esp_spi_out = chosen
@@ -1445,6 +2116,8 @@ pub async fn start_client(
         inner_tx,
         packet_out_rx,
         dpd_interval,
+        message_id + 1,
+        iv_counter,
     ));
     Ok(handle)
 }
@@ -1490,9 +2163,11 @@ async fn client_pump(
     inner_tx: mpsc::Sender<Vec<u8>>,
     mut packet_out: mpsc::Receiver<Vec<u8>>,
     dpd_interval: Duration,
+    next_message_id: u32,
+    next_iv: u64,
 ) {
-    let message_id = AtomicU32::new(2);
-    let iv_counter = AtomicU64::new(2);
+    let message_id = AtomicU32::new(next_message_id);
+    let iv_counter = AtomicU64::new(next_iv);
     let mut buf = vec![0u8; 65536];
     let mut keepalive = tokio::time::interval(Duration::from_secs(20));
     let mut dpd = tokio::time::interval(dpd_interval);
@@ -1570,7 +2245,46 @@ struct ServerSession {
     esp: Option<Arc<EspSa>>,
     client_ips: Vec<IpAddr>,
     iv_counter: AtomicU64,
-    last_auth_response: Option<Vec<u8>>,
+    peer_schemes: Option<Vec<u16>>,
+    stage: AuthStage,
+    /// (message_id, response) retransmission cache.
+    last_response: Option<(u32, Vec<u8>)>,
+}
+
+enum AuthStage {
+    Initial,
+    Eap(Box<EapServerState>),
+    Done,
+}
+
+struct EapServerState {
+    id_i_body: Vec<u8>,
+    esp_spi_out: u32,
+    eap_id: u8,
+    kind: EapServerKind,
+}
+
+enum EapServerKind {
+    MsChap {
+        username: Option<String>,
+        authenticator_challenge: Option<Vec<u8>>,
+        msk: Option<[u8; 64]>,
+        success_sent: bool,
+    },
+    Tls {
+        peer: EapTlsPeer,
+        msk: Option<[u8; 64]>,
+        success_sent: bool,
+    },
+}
+
+/// Preloaded server authentication material (option/ikev2.go):
+/// own certificate identity, client-certificate trust roots,
+/// and EAP-TLS client roots.
+struct ServerAuth {
+    identity: Option<crate::ikev2_auth::CertIdentity>,
+    client_roots: Vec<Vec<u8>>,
+    eap_tls_client_roots: Vec<Vec<u8>>,
 }
 
 pub async fn start_server(
@@ -1580,14 +2294,58 @@ pub async fn start_server(
 ) -> Result<Arc<StackHandle>, CoreError> {
     let mut problems = options.common.start_problems("ikev2-server");
     problems.extend(crate::stack::listen_problems(&options.listen));
-    if !options.certificate.is_empty() || !options.certificate_path.is_empty() {
-        problems.push("certificate (certificate authentication unimplemented)".into());
+    // Authentication (option/ikev2.go): responder authenticates
+    // with certificate/key when configured, else pre_shared_key.
+    // Initiators authenticate with PSK, a client certificate
+    // chaining to client_certificate, EAP-MSCHAPv2 against
+    // users, or EAP-TLS when eap_tls is set (preferred over
+    // users when both are configured).
+    let identity = crate::ikev2_auth::load_identity(
+        &options.certificate,
+        &options.certificate_path,
+        &options.key,
+        &options.key_path,
+        "server",
+    )?;
+    let client_roots = crate::ikev2_auth::load_certificates(
+        &options.client_certificate,
+        &options.client_certificate_path,
+        "client",
+    )?;
+    let mut eap_tls_client_roots = Vec::new();
+    if let Some(eap_tls) = &options.eap_tls {
+        eap_tls_client_roots = crate::ikev2_auth::load_certificates(
+            &eap_tls.client_certificate,
+            &eap_tls.client_certificate_path,
+            "eap_tls client",
+        )?;
+        if eap_tls_client_roots.is_empty() {
+            eap_tls_client_roots = client_roots.clone();
+        }
+        if identity.is_none() {
+            problems.push("eap_tls requires certificate/key (EAP-TLS server certificate)".into());
+        }
+        if eap_tls_client_roots.is_empty() {
+            problems.push(
+                "eap_tls requires client_certificate trust roots for client certificates".into(),
+            );
+        }
     }
-    if !options.users.is_empty() {
-        problems.push("users (EAP authentication unimplemented)".into());
+    let has_psk = !options.pre_shared_key.is_empty();
+    if identity.is_none() && !has_psk {
+        problems.push(
+            "missing responder authentication (certificate/key or pre_shared_key)".into(),
+        );
     }
-    if options.pre_shared_key.is_empty() {
-        problems.push("missing pre_shared_key (only PSK authentication implemented)".into());
+    if !has_psk
+        && client_roots.is_empty()
+        && options.users.is_empty()
+        && options.eap_tls.is_none()
+    {
+        problems.push(
+            "no initiator authentication configured (pre_shared_key, client_certificate, users or eap_tls)"
+                .into(),
+        );
     }
     if !problems.is_empty() {
         return Err(msg(format!(
@@ -1595,6 +2353,11 @@ pub async fn start_server(
             problems.join(", ")
         )));
     }
+    let server_auth = Arc::new(ServerAuth {
+        identity,
+        client_roots,
+        eap_tls_client_roots,
+    });
     check_proposal_strings(&options.ike_proposals, "ike_proposals")?;
     check_proposal_strings(&options.esp_proposals, "esp_proposals")?;
     let addresses = parse_addresses(&options.address);
@@ -1654,15 +2417,24 @@ pub async fn start_server(
     });
     let assigned: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
     tokio::spawn(server_loop(
-        socket, tag, options, addresses, inner_tx, sessions, assigned,
+        socket,
+        tag,
+        options,
+        server_auth,
+        addresses,
+        inner_tx,
+        sessions,
+        assigned,
     ));
     Ok(handle)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn server_loop(
     socket: Arc<UdpSocket>,
     tag: String,
     options: IkeV2ServerOptions,
+    server_auth: Arc<ServerAuth>,
     addresses: Vec<(IpAddr, u8)>,
     inner_tx: mpsc::Sender<Vec<u8>>,
     sessions: IkeSessions,
@@ -1686,7 +2458,7 @@ async fn server_loop(
             match message.exchange {
                 EX_SA_INIT => {
                     if let Ok(response) =
-                        handle_sa_init(&message, peer, local_addr, &sessions).await
+                        handle_sa_init(&message, peer, local_addr, &sessions, &server_auth).await
                     {
                         let mut wire = vec![0, 0, 0, 0];
                         wire.extend_from_slice(&response);
@@ -1695,7 +2467,14 @@ async fn server_loop(
                 }
                 EX_AUTH => {
                     if let Ok(response) = handle_auth(
-                        &message, peer, &tag, &options, &addresses, &sessions, &assigned,
+                        &message,
+                        peer,
+                        &tag,
+                        &options,
+                        &server_auth,
+                        &addresses,
+                        &sessions,
+                        &assigned,
                     )
                     .await
                     {
@@ -1780,6 +2559,7 @@ async fn handle_sa_init(
     peer: SocketAddr,
     local_addr: SocketAddr,
     sessions: &IkeSessions,
+    server_auth: &ServerAuth,
 ) -> Result<Vec<u8>, CoreError> {
     let sa = message
         .find(PL_SA)
@@ -1836,7 +2616,7 @@ async fn handle_sa_init(
     ke_body.extend_from_slice(&ke_group.to_be_bytes());
     ke_body.extend_from_slice(&[0, 0]);
     ke_body.extend_from_slice(&keypair.public);
-    let payloads = vec![
+    let mut payloads = vec![
         sa_payload(&[chosen]),
         IkePayload {
             payload_type: PL_KE,
@@ -1848,7 +2628,14 @@ async fn handle_sa_init(
         },
         nat_d_payload(NOTIFY_NAT_D_SRC, message.spi_i, spi_r, local_addr),
         nat_d_payload(NOTIFY_NAT_D_DST, message.spi_i, spi_r, peer),
+        sig_hash_notify(),
     ];
+    if let Some(body) = crate::ikev2_auth::certreq_body(&server_auth.client_roots) {
+        payloads.push(IkePayload {
+            payload_type: PL_CERTREQ,
+            body,
+        });
+    }
     let response = build_message(message.spi_i, spi_r, EX_SA_INIT, 0x28, 0, &payloads);
     let session = ServerSession {
         peer,
@@ -1862,7 +2649,9 @@ async fn handle_sa_init(
         esp: None,
         client_ips: Vec::new(),
         iv_counter: AtomicU64::new(1),
-        last_auth_response: None,
+        peer_schemes: peer_sig_schemes(&message.notifies()),
+        stage: AuthStage::Initial,
+        last_response: None,
     };
     sessions
         .lock()
@@ -1871,11 +2660,13 @@ async fn handle_sa_init(
     Ok(response)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_auth(
     message: &Message,
     peer: SocketAddr,
     _tag: &str,
     options: &IkeV2ServerOptions,
+    server_auth: &ServerAuth,
     addresses: &[(IpAddr, u8)],
     sessions: &IkeSessions,
     assigned: &Arc<Mutex<HashSet<IpAddr>>>,
@@ -1888,37 +2679,444 @@ async fn handle_auth(
         .ok_or_else(|| msg("ikev2-server: unknown IKE SA"))?;
     let mut session = session.lock().await;
     session.peer = peer;
-    if let Some(cached) = &session.last_auth_response {
-        return Ok(cached.clone());
+    if let Some((message_id, cached)) = &session.last_response {
+        if *message_id == message.message_id {
+            return Ok(cached.clone());
+        }
     }
     let inner = sk_decrypt(message, &session.keys.sk_ei)?;
     let find = |payload_type: u8| inner.iter().find(|p| p.payload_type == payload_type);
-    let id_i = find(PL_IDI).ok_or_else(|| msg("ikev2-server: missing IDi"))?;
-    let auth = find(PL_AUTH).ok_or_else(|| msg("ikev2-server: missing AUTH"))?;
-    let mut signed = session.message1.clone();
-    signed.extend_from_slice(&session.nonce_r);
-    signed.extend_from_slice(&prf(&session.keys.sk_pi, &id_i.body));
-    if !verify_auth(options.pre_shared_key.as_bytes(), &signed, auth) {
-        let response = build_sk_message(
-            session.spi_i,
-            session.spi_r,
-            EX_AUTH,
-            0x28,
-            message.message_id,
-            &session.keys.sk_er,
-            &[notify_payload(NOTIFY_AUTH_FAILED, &[])],
-            session.iv_counter.fetch_add(1, Ordering::SeqCst),
+
+    let auth_failed = |session: &ServerSession| -> Vec<IkePayload> {
+        let _ = session;
+        vec![notify_payload(NOTIFY_AUTH_FAILED, &[])]
+    };
+
+    // Responder identity + AUTH body for the given signed octets.
+    let responder_auth = |session: &ServerSession,
+                          signed_r: &[u8]|
+     -> Result<(IkePayload, Vec<IkePayload>), CoreError> {
+        if let Some(identity) = &server_auth.identity {
+            let body = identity
+                .key
+                .auth_payload(signed_r, session.peer_schemes.as_deref())?;
+            Ok((
+                IkePayload {
+                    payload_type: PL_AUTH,
+                    body,
+                },
+                cert_payloads(&identity.chain_der),
+            ))
+        } else {
+            Ok((
+                auth_payload(options.pre_shared_key.as_bytes(), signed_r),
+                Vec::new(),
+            ))
+        }
+    };
+    let id_r_payload = |session: &ServerSession| -> (IkePayload, Vec<u8>) {
+        let _ = session;
+        let id_r = id_payload(
+            PL_IDR,
+            &options.local_id,
+            addresses.first().map(|(ip, _)| *ip),
         );
-        return Ok(response);
+        (id_r.clone(), id_r.body)
+    };
+    let signed_r_for = |session: &ServerSession, id_r_body: &[u8]| -> Vec<u8> {
+        let mut signed_r = session.message2.clone();
+        signed_r.extend_from_slice(&session.nonce_i);
+        signed_r.extend_from_slice(&prf(&session.keys.sk_pr, id_r_body));
+        signed_r
+    };
+
+    let response_inner: Vec<IkePayload> = match std::mem::replace(&mut session.stage, AuthStage::Done)
+    {
+        AuthStage::Done => auth_failed(&session),
+        AuthStage::Initial => {
+            let Some(id_i) = find(PL_IDI).cloned() else {
+                session.stage = AuthStage::Initial;
+                return Err(msg("ikev2-server: missing IDi"));
+            };
+            let mut signed = session.message1.clone();
+            signed.extend_from_slice(&session.nonce_r);
+            signed.extend_from_slice(&prf(&session.keys.sk_pi, &id_i.body));
+            let esp_spi_out = find(PL_SA)
+                .and_then(|sa| parse_sa(&sa.body).ok())
+                .and_then(|proposals| proposals.into_iter().next())
+                .and_then(|proposal| <[u8; 4]>::try_from(proposal.spi.as_slice()).ok())
+                .map(u32::from_be_bytes);
+            match find(PL_AUTH).cloned() {
+                Some(auth) => {
+                    let certs = collect_certs(&inner);
+                    let verified = if auth.body.first() == Some(&2) && certs.is_empty() {
+                        !options.pre_shared_key.is_empty()
+                            && verify_auth(options.pre_shared_key.as_bytes(), &signed, &auth)
+                    } else {
+                        crate::ikev2_auth::verify_peer_certificate(
+                            &certs,
+                            &server_auth.client_roots,
+                            id_string(&id_i.body).as_deref(),
+                            false,
+                            &auth.body,
+                            &signed,
+                        )
+                        .is_ok()
+                    };
+                    if !verified {
+                        session.stage = AuthStage::Initial;
+                        auth_failed(&session)
+                    } else if let Some(esp_spi_out) = esp_spi_out {
+                        let (id_r, id_r_body) = id_r_payload(&session);
+                        let signed_r = signed_r_for(&session, &id_r_body);
+                        let (auth, certs) = responder_auth(&session, &signed_r)?;
+                        final_auth_response(
+                            &mut session,
+                            options,
+                            addresses,
+                            assigned,
+                            esp_spi_out,
+                            id_r,
+                            certs,
+                            auth,
+                        )
+                        .await?
+                    } else {
+                        session.stage = AuthStage::Initial;
+                        return Err(msg("ikev2-server: missing SAi2 ESP SPI"));
+                    }
+                }
+                None => {
+                    // EAP (RFC 7296 §2.16): responder AUTH first,
+                    // then EAP rounds, then MSK-keyed final AUTH.
+                    if options.users.is_empty() && options.eap_tls.is_none() {
+                        session.stage = AuthStage::Initial;
+                        auth_failed(&session)
+                    } else if let Some(esp_spi_out) = esp_spi_out {
+                        let (id_r, id_r_body) = id_r_payload(&session);
+                        let signed_r = signed_r_for(&session, &id_r_body);
+                        let (auth, certs) = responder_auth(&session, &signed_r)?;
+                        let kind = if options.eap_tls.is_some() {
+                            let identity = server_auth
+                                .identity
+                                .as_ref()
+                                .ok_or_else(|| msg("ikev2-server: eap_tls without identity"))?;
+                            let key_der = crate::ikev2_auth::load_key_der(
+                                &options.key,
+                                &options.key_path,
+                                "server",
+                            )?
+                            .unwrap_or_default();
+                            EapServerKind::Tls {
+                                peer: EapTlsPeer::server(
+                                    &server_auth.eap_tls_client_roots,
+                                    identity.chain_der.clone(),
+                                    key_der,
+                                )?,
+                                msk: None,
+                                success_sent: false,
+                            }
+                        } else {
+                            EapServerKind::MsChap {
+                                username: None,
+                                authenticator_challenge: None,
+                                msk: None,
+                                success_sent: false,
+                            }
+                        };
+                        session.stage = AuthStage::Eap(Box::new(EapServerState {
+                            id_i_body: id_i.body.clone(),
+                            esp_spi_out,
+                            eap_id: 1,
+                            kind,
+                        }));
+                        let mut response = vec![id_r];
+                        response.extend(certs);
+                        response.push(auth);
+                        response.push(eap_payload(&EapPacket {
+                            code: 1,
+                            id: 1,
+                            eap_type: Some(EAP_TYPE_IDENTITY),
+                            data: Vec::new(),
+                        }));
+                        response
+                    } else {
+                        session.stage = AuthStage::Initial;
+                        return Err(msg("ikev2-server: missing SAi2 ESP SPI"));
+                    }
+                }
+            }
+        }
+        AuthStage::Eap(mut state) => {
+            // Final AUTH after EAP-Success.
+            let (msk, success_sent) = match &state.kind {
+                EapServerKind::MsChap {
+                    msk, success_sent, ..
+                } => (*msk, *success_sent),
+                EapServerKind::Tls {
+                    msk, success_sent, ..
+                } => (*msk, *success_sent),
+            };
+            if success_sent {
+                if let (Some(auth), Some(msk)) = (find(PL_AUTH).cloned(), msk) {
+                    let mut signed = session.message1.clone();
+                    signed.extend_from_slice(&session.nonce_r);
+                    signed.extend_from_slice(&prf(&session.keys.sk_pi, &state.id_i_body));
+                    if !verify_auth(&msk, &signed, &auth) {
+                        session.stage = AuthStage::Eap(state);
+                        auth_failed(&session)
+                    } else {
+                        let (id_r, id_r_body) = id_r_payload(&session);
+                        let signed_r = signed_r_for(&session, &id_r_body);
+                        let auth = auth_payload(&msk, &signed_r);
+                        final_auth_response(
+                            &mut session,
+                            options,
+                            addresses,
+                            assigned,
+                            state.esp_spi_out,
+                            id_r,
+                            Vec::new(),
+                            auth,
+                        )
+                        .await?
+                    }
+                } else {
+                    session.stage = AuthStage::Eap(state);
+                    auth_failed(&session)
+                }
+            } else {
+                let Some(eap) = find(PL_EAP).and_then(|payload| parse_eap(&payload.body))
+                else {
+                    session.stage = AuthStage::Eap(state);
+                    return Err(msg("ikev2-server: missing EAP payload"));
+                };
+                if eap.code != 2 {
+                    session.stage = AuthStage::Eap(state);
+                    auth_failed(&session)
+                } else {
+                    state.eap_id = state.eap_id.wrapping_add(1);
+                    let next_id = state.eap_id;
+                    let request = eap_server_step(&mut state, options, &eap, next_id)?;
+                    session.stage = AuthStage::Eap(state);
+                    vec![eap_payload(&request)]
+                }
+            }
+        }
+    };
+    let response = build_sk_message(
+        session.spi_i,
+        session.spi_r,
+        EX_AUTH,
+        0x28,
+        message.message_id,
+        &session.keys.sk_er,
+        &response_inner,
+        session.iv_counter.fetch_add(1, Ordering::SeqCst),
+    );
+    session.last_response = Some((message.message_id, response.clone()));
+    Ok(response)
+}
+
+/// One EAP server round: consume the peer response, produce the
+/// next request (or EAP-Success/Failure).
+fn eap_server_step(
+    state: &mut EapServerState,
+    options: &IkeV2ServerOptions,
+    eap: &EapPacket,
+    next_id: u8,
+) -> Result<EapPacket, CoreError> {
+    let request = |eap_type: u8, data: Vec<u8>| EapPacket {
+        code: 1,
+        id: next_id,
+        eap_type: Some(eap_type),
+        data,
+    };
+    match eap.eap_type {
+        Some(EAP_TYPE_IDENTITY) => {
+            let identity = String::from_utf8_lossy(&eap.data).into_owned();
+            match &mut state.kind {
+                EapServerKind::MsChap {
+                    username,
+                    authenticator_challenge,
+                    ..
+                } => {
+                    *username = Some(identity);
+                    let challenge = random_bytes(16);
+                    *authenticator_challenge = Some(challenge.clone());
+                    let mut data = vec![1, next_id, 0, 0, 16];
+                    data.extend_from_slice(&challenge);
+                    data.extend_from_slice(options.local_id.as_bytes());
+                    let length = (data.len() + 5) as u16;
+                    data[2..4].copy_from_slice(&length.to_be_bytes());
+                    Ok(request(EAP_TYPE_MSCHAPV2, data))
+                }
+                EapServerKind::Tls { .. } => {
+                    // EAP-TLS start (S flag, no TLS data).
+                    Ok(request(EAP_TYPE_TLS, vec![0x20]))
+                }
+            }
+        }
+        Some(EAP_TYPE_MSCHAPV2) => {
+            let EapServerKind::MsChap {
+                username,
+                authenticator_challenge,
+                msk,
+                success_sent,
+            } = &mut state.kind
+            else {
+                return Err(msg("ikev2-server: MSCHAPv2 response in EAP-TLS session"));
+            };
+            if eap.data.is_empty() {
+                return Err(msg("ikev2-server: truncated EAP-MSCHAPv2"));
+            }
+            match eap.data[0] {
+                2 => {
+                    // Response: opcode, id, length, value-size=49,
+                    // peer challenge, reserved, NT response, flags, name.
+                    if eap.data.len() < 5 + 49 {
+                        return Err(msg("ikev2-server: truncated MSCHAPv2 response"));
+                    }
+                    let value = &eap.data[5..5 + 49];
+                    let peer_challenge = &value[..16];
+                    let nt_response = &value[24..48];
+                    let name = String::from_utf8_lossy(&eap.data[5 + 49..]).into_owned();
+                    let name = if name.is_empty() {
+                        username.clone().unwrap_or_default()
+                    } else {
+                        name
+                    };
+                    let Some(challenge) = authenticator_challenge.clone() else {
+                        return Err(msg("ikev2-server: MSCHAPv2 response before challenge"));
+                    };
+                    let user = options.users.iter().find(|user| user.username == name);
+                    let verified = user.and_then(|user| {
+                        let result = crate::ikev2_auth::mschapv2(
+                            &name,
+                            &user.password,
+                            &challenge,
+                            peer_challenge,
+                        );
+                        (result.nt_response == nt_response).then_some(result)
+                    });
+                    match verified {
+                        Some(result) => {
+                            *msk = Some(result.msk);
+                            let message =
+                                format!("{} M=Access granted", result.authenticator_response);
+                            let mut data = vec![3, next_id, 0, 0];
+                            data.extend_from_slice(message.as_bytes());
+                            let length = (data.len() + 5) as u16;
+                            data[2..4].copy_from_slice(&length.to_be_bytes());
+                            Ok(request(EAP_TYPE_MSCHAPV2, data))
+                        }
+                        None => {
+                            let mut data = vec![4, next_id, 0, 0];
+                            data.extend_from_slice(b"E=691 R=0");
+                            let length = (data.len() + 5) as u16;
+                            data[2..4].copy_from_slice(&length.to_be_bytes());
+                            Ok(request(EAP_TYPE_MSCHAPV2, data))
+                        }
+                    }
+                }
+                3 => {
+                    // Success response: EAP-Success next.
+                    if msk.is_none() {
+                        return Ok(EapPacket {
+                            code: 4,
+                            id: next_id,
+                            eap_type: None,
+                            data: Vec::new(),
+                        });
+                    }
+                    *success_sent = true;
+                    Ok(EapPacket {
+                        code: 3,
+                        id: next_id,
+                        eap_type: None,
+                        data: Vec::new(),
+                    })
+                }
+                _ => Err(msg("ikev2-server: unsupported MSCHAPv2 opcode")),
+            }
+        }
+        Some(EAP_TYPE_TLS) => {
+            let EapServerKind::Tls {
+                peer,
+                msk,
+                success_sent,
+            } = &mut state.kind
+            else {
+                return Err(msg("ikev2-server: EAP-TLS response in MSCHAPv2 session"));
+            };
+            let was_ack = eap.data.len() <= 1;
+            let complete = peer.feed(&eap.data)?;
+            if peer.handshake_complete() && msk.is_none() {
+                *msk = Some(peer.msk()?);
+            }
+            if was_ack && peer.handshake_complete() && msk.is_some() {
+                // Client ACKed our Finished flight.
+                *success_sent = true;
+                return Ok(EapPacket {
+                    code: 3,
+                    id: next_id,
+                    eap_type: None,
+                    data: Vec::new(),
+                });
+            }
+            let data = if complete {
+                peer.next_outbound()
+            } else {
+                vec![0]
+            };
+            Ok(request(EAP_TYPE_TLS, data))
+        }
+        Some(3) => {
+            // Nak: switch to the method the peer asks for when
+            // it is the configured one; otherwise fail.
+            let wanted = eap.data.first().copied();
+            match (&state.kind, wanted) {
+                (EapServerKind::MsChap { .. }, Some(EAP_TYPE_MSCHAPV2))
+                | (EapServerKind::Tls { .. }, Some(EAP_TYPE_TLS)) => {
+                    // Re-drive via a synthetic identity response.
+                    let identity = EapPacket {
+                        code: 2,
+                        id: eap.id,
+                        eap_type: Some(EAP_TYPE_IDENTITY),
+                        data: Vec::new(),
+                    };
+                    eap_server_step(state, options, &identity, next_id)
+                }
+                _ => Ok(EapPacket {
+                    code: 4,
+                    id: next_id,
+                    eap_type: None,
+                    data: Vec::new(),
+                }),
+            }
+        }
+        _ => Ok(EapPacket {
+            code: 4,
+            id: next_id,
+            eap_type: None,
+            data: Vec::new(),
+        }),
     }
-    let sa2 = find(PL_SA).ok_or_else(|| msg("ikev2-server: missing SAi2"))?;
-    let proposals = parse_sa(&sa2.body)?;
-    let esp_spi_out = proposals
-        .first()
-        .and_then(|p| <[u8; 4]>::try_from(p.spi.as_slice()).ok())
-        .map(u32::from_be_bytes)
-        .ok_or_else(|| msg("ikev2-server: missing ESP SPI in SAi2"))?;
-    // Assign client addresses.
+}
+
+/// Final IKE_AUTH response: IDr, [CERT], AUTH, CP, SAr2, TSi,
+/// TSr; installs the ESP SA and address assignment.
+#[allow(clippy::too_many_arguments)]
+async fn final_auth_response(
+    session: &mut ServerSession,
+    options: &IkeV2ServerOptions,
+    addresses: &[(IpAddr, u8)],
+    assigned: &Arc<Mutex<HashSet<IpAddr>>>,
+    esp_spi_out: u32,
+    id_r: IkePayload,
+    certs: Vec<IkePayload>,
+    auth: IkePayload,
+) -> Result<Vec<IkePayload>, CoreError> {
     let mut client_addresses: Vec<(IpAddr, u8)> = Vec::new();
     {
         let mut assigned = assigned.lock().await;
@@ -1946,15 +3144,6 @@ async fn handle_auth(
             bitmap: 0,
         }),
     }));
-    // Response: IDr, AUTH, CP, SAr2, TSi, TSr.
-    let id_r = id_payload(
-        PL_IDR,
-        &options.local_id,
-        addresses.first().map(|(ip, _)| *ip),
-    );
-    let mut signed_r = session.message2.clone();
-    signed_r.extend_from_slice(&session.nonce_i);
-    signed_r.extend_from_slice(&prf(&session.keys.sk_pr, &id_r.body));
     let mut cp_attrs: Vec<(u16, Vec<u8>)> = Vec::new();
     for (ip, bits) in &client_addresses {
         match ip {
@@ -2001,31 +3190,19 @@ async fn handle_auth(
     }
     let ts_i_ranges: Vec<(IpAddr, IpAddr)> =
         client_addresses.iter().map(|(ip, _)| (*ip, *ip)).collect();
-    let inner = vec![
-        id_r,
-        auth_payload(options.pre_shared_key.as_bytes(), &signed_r),
-        cp_payload(2, &cp_attrs),
-        sa_payload(&[Proposal {
-            num: 1,
-            protocol: 3,
-            spi: esp_spi_in.to_be_bytes().to_vec(),
-            dh_group: None,
-        }]),
-        ts_payload(PL_TSI, &ts_i_ranges),
-        ts_payload(PL_TSR, &ts_r_ranges),
-    ];
-    let response = build_sk_message(
-        session.spi_i,
-        session.spi_r,
-        EX_AUTH,
-        0x28,
-        message.message_id,
-        &session.keys.sk_er,
-        &inner,
-        session.iv_counter.fetch_add(1, Ordering::SeqCst),
-    );
-    session.last_auth_response = Some(response.clone());
-    Ok(response)
+    let mut inner = vec![id_r];
+    inner.extend(certs);
+    inner.push(auth);
+    inner.push(cp_payload(2, &cp_attrs));
+    inner.push(sa_payload(&[Proposal {
+        num: 1,
+        protocol: 3,
+        spi: esp_spi_in.to_be_bytes().to_vec(),
+        dh_group: None,
+    }]));
+    inner.push(ts_payload(PL_TSI, &ts_i_ranges));
+    inner.push(ts_payload(PL_TSR, &ts_r_ranges));
+    Ok(inner)
 }
 
 fn next_ip(ip: IpAddr) -> IpAddr {

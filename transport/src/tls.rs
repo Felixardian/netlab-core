@@ -998,6 +998,16 @@ async fn rustls_wrap(
     tls: &TlsOptions,
     server: &str,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
+    let (stream, alpn, _) = rustls_wrap_exporter(stream, tls, server, None).await?;
+    Ok((stream, alpn))
+}
+
+async fn rustls_wrap_exporter(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+    exporter: Option<(&[u8], usize)>,
+) -> Result<(BoxStream, Option<String>, Option<Vec<u8>>), CoreError> {
     let config = tls_client_config(tls, server, None)?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let name = tls_server_name(tls, server)?;
@@ -1010,7 +1020,67 @@ async fn rustls_wrap(
         .1
         .alpn_protocol()
         .map(|proto| String::from_utf8_lossy(proto).into_owned());
-    Ok((Box::pin(tls_stream), alpn))
+    // RFC 5705 keying-material exporter (OpenConnect DTLS PSK,
+    // draft-mavrogiannopoulos-openconnect).
+    let exported = exporter.and_then(|(label, length)| {
+        let mut material = vec![0u8; length];
+        match tls_stream
+            .get_ref()
+            .1
+            .export_keying_material(&mut material, label, None)
+        {
+            Ok(_) => Some(material),
+            Err(_) => None,
+        }
+    });
+    Ok((Box::pin(tls_stream), alpn, exported))
+}
+
+/// Like `tls_wrap`, also returning RFC 5705 exporter material
+/// for `label` when the rustls path is taken (the only path
+/// OpenConnect options can select); `None` on other paths or
+/// when export fails, so callers fall back explicitly.
+pub async fn tls_wrap_exporter(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+    label: &[u8],
+    length: usize,
+) -> Result<(BoxStream, Option<Vec<u8>>), CoreError> {
+    let bad = unimplemented_tls_fields(tls);
+    if !bad.is_empty() {
+        return Err(msg(format!(
+            "tls: unimplemented fields: {}",
+            bad.join(", ")
+        )));
+    }
+    let timeout = if tls.handshake_timeout.is_empty() {
+        Some(std::time::Duration::from_secs(15))
+    } else {
+        Some(
+            option::parse_duration(&tls.handshake_timeout)
+                .ok_or_else(|| msg("tls: invalid handshake_timeout"))?,
+        )
+    };
+    let handshake = async {
+        match select_client_path(tls, common::current_vision_splice().is_some()) {
+            TlsClientPath::Rustls => {
+                let (stream, _, exported) =
+                    rustls_wrap_exporter(stream, tls, server, Some((label, length))).await?;
+                Ok((stream, exported))
+            }
+            _ => {
+                let (stream, _) = tls_wrap_alpn(stream, tls, server).await?;
+                Ok((stream, None))
+            }
+        }
+    };
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, handshake)
+            .await
+            .map_err(|_| msg("tls: handshake timeout"))?,
+        None => handshake.await,
+    }
 }
 
 /// TLS handshake only, returning the raw underlying stream

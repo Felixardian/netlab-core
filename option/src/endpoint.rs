@@ -688,6 +688,7 @@ pub struct OpenConnectOptions {
     pub version: String,
     pub local_hostname: String,
     pub no_udp: bool,
+    pub dtls_local_port: u16,
     pub compression_disabled: bool,
     pub ipv6_disabled: bool,
     pub base_mtu: u32,
@@ -750,6 +751,31 @@ pub struct IkeV2ClientOptions {
     pub pre_shared_key: String,
     pub username: String,
     pub password: String,
+    pub client_certificate: Vec<String>,
+    pub client_certificate_path: String,
+    pub client_key: Vec<String>,
+    pub client_key_path: String,
+    pub eap_tls: Option<IkeV2ClientEapTlsOptions>,
+}
+
+/// `option/ikev2.go` IKEv2ClientEAPTLSOptions.
+#[derive(Debug, Clone, Default)]
+pub struct IkeV2ClientEapTlsOptions {
+    pub identity: String,
+    pub server_name: String,
+    pub certificate: Vec<String>,
+    pub certificate_path: String,
+    pub client_certificate: Vec<String>,
+    pub client_certificate_path: String,
+    pub client_key: Vec<String>,
+    pub client_key_path: String,
+}
+
+/// `option/ikev2.go` IKEv2ServerEAPTLSOptions.
+#[derive(Debug, Clone, Default)]
+pub struct IkeV2ServerEapTlsOptions {
+    pub client_certificate: Vec<String>,
+    pub client_certificate_path: String,
 }
 
 /// `option/ikev2.go` IKEv2ServerEndpointOptions (subset).
@@ -768,6 +794,9 @@ pub struct IkeV2ServerOptions {
     pub key_path: String,
     pub pre_shared_key: String,
     pub users: Vec<VpnUser>,
+    pub client_certificate: Vec<String>,
+    pub client_certificate_path: String,
+    pub eap_tls: Option<IkeV2ServerEapTlsOptions>,
     pub address: Vec<String>,
     pub advertise_routes: Vec<String>,
     pub dns: Vec<String>,
@@ -2004,7 +2033,6 @@ pub(crate) fn parse_openconnect(
         what,
         &allowed,
         &[
-            "dtls_local_port",
             "compression_mode",
             "http_keepalive_disabled",
             "xml_post_disabled",
@@ -2031,6 +2059,7 @@ pub(crate) fn parse_openconnect(
         version: get_str(obj, "version").unwrap_or_default(),
         local_hostname: get_str(obj, "local_hostname").unwrap_or_default(),
         no_udp: get_bool(obj, "no_udp"),
+        dtls_local_port: get_u16(obj, "dtls_local_port").unwrap_or(0),
         compression_disabled: get_bool(obj, "compression_disabled"),
         ipv6_disabled: get_bool(obj, "ipv6_disabled"),
         ..Default::default()
@@ -2263,6 +2292,65 @@ fn parse_ike_proposals(
     (ike, esp)
 }
 
+fn parse_ikev2_client_eap_tls(
+    obj: &Map<String, Value>,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Option<IkeV2ClientEapTlsOptions> {
+    let eap = obj.get("eap_tls")?;
+    let Some(eap) = eap.as_object() else {
+        problems.push(format!("{what} endpoint: eap_tls must be an object"));
+        return None;
+    };
+    for key in eap.keys() {
+        if ![
+            "identity",
+            "server_name",
+            "certificate",
+            "certificate_path",
+            "client_certificate",
+            "client_certificate_path",
+            "client_key",
+            "client_key_path",
+        ]
+        .contains(&key.as_str())
+        {
+            problems.push(format!("{what} endpoint: eap_tls: unknown field: {key}"));
+        }
+    }
+    Some(IkeV2ClientEapTlsOptions {
+        identity: get_str(eap, "identity").unwrap_or_default(),
+        server_name: get_str(eap, "server_name").unwrap_or_default(),
+        certificate: get_str_list(eap, "certificate"),
+        certificate_path: get_str(eap, "certificate_path").unwrap_or_default(),
+        client_certificate: get_str_list(eap, "client_certificate"),
+        client_certificate_path: get_str(eap, "client_certificate_path").unwrap_or_default(),
+        client_key: get_str_list(eap, "client_key"),
+        client_key_path: get_str(eap, "client_key_path").unwrap_or_default(),
+    })
+}
+
+fn parse_ikev2_server_eap_tls(
+    obj: &Map<String, Value>,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Option<IkeV2ServerEapTlsOptions> {
+    let eap = obj.get("eap_tls")?;
+    let Some(eap) = eap.as_object() else {
+        problems.push(format!("{what} endpoint: eap_tls must be an object"));
+        return None;
+    };
+    for key in eap.keys() {
+        if !["client_certificate", "client_certificate_path"].contains(&key.as_str()) {
+            problems.push(format!("{what} endpoint: eap_tls: unknown field: {key}"));
+        }
+    }
+    Some(IkeV2ServerEapTlsOptions {
+        client_certificate: get_str_list(eap, "client_certificate"),
+        client_certificate_path: get_str(eap, "client_certificate_path").unwrap_or_default(),
+    })
+}
+
 pub(crate) fn parse_ikev2_client(
     obj: &Map<String, Value>,
 ) -> Result<IkeV2ClientOptions, ConfigError> {
@@ -2308,11 +2396,6 @@ pub(crate) fn parse_ikev2_client(
             "child_lifetime",
             "tcp_fallback",
             "tcp_fallback_port",
-            "client_certificate",
-            "client_certificate_path",
-            "client_key",
-            "client_key_path",
-            "eap_tls",
         ],
     );
     let (ike_proposals, esp_proposals) = parse_ike_proposals(obj, what, &mut problems);
@@ -2404,9 +2487,6 @@ pub(crate) fn parse_ikev2_server(
             "tcp_encapsulation",
             "tcp_port",
             "certificate_provider",
-            "client_certificate",
-            "client_certificate_path",
-            "eap_tls",
             "split_dns_domains",
         ],
     );
@@ -2423,6 +2503,9 @@ pub(crate) fn parse_ikev2_server(
         key_path: get_str(obj, "key_path").unwrap_or_default(),
         pre_shared_key: get_str(obj, "pre_shared_key").unwrap_or_default(),
         users: parse_vpn_users(obj, what, &mut problems, false),
+        client_certificate: get_str_list(obj, "client_certificate"),
+        client_certificate_path: get_str(obj, "client_certificate_path").unwrap_or_default(),
+        eap_tls: parse_ikev2_server_eap_tls(obj, what, &mut problems),
         address: get_str_list(obj, "address"),
         advertise_routes: get_str_list(obj, "advertise_routes"),
         dns: get_str_list(obj, "dns"),
