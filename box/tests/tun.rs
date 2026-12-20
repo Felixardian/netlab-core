@@ -773,18 +773,21 @@ async fn tun_multi_queue_engines_and_memory_pressure() {
         .await
         .unwrap();
     async fn recv_any_tcp(hosts: &mut [PacketChannel]) -> TcpView {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
+        // State wait, not a sleep poll: poll every queue's
+        // receiver so the task wakes on the first packet.
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            std::future::poll_fn(|cx| {
                 for host in hosts.iter_mut() {
-                    while let Ok(packet) = host.rx.try_recv() {
+                    while let std::task::Poll::Ready(Some(packet)) = host.rx.poll_recv(cx) {
                         if let Some(view) = parse_tcp(&packet) {
-                            return view;
+                            return std::task::Poll::Ready(view);
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
+                std::task::Poll::Pending
+            }),
+        )
         .await
         .expect("timed out waiting for TCP packet on any queue")
     }

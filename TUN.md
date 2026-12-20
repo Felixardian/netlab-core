@@ -447,6 +447,43 @@ the batch-4 range, no regression (default go stack path
 unchanged; system/mixed kernel TCP is not in this
 harness).
 
+Stage-4 tail multi-round baseline (2026-12-20, branch
+`s4-tail` on 8a130b7 + sleep-conversion changes, sandbox
+x86_64, debug build, in-memory channel, shared CPU with load
+~2-4 during rounds; regression signal only, NOT real-device
+throughput). Own engine:
+- 4 flows 2s x3: 15.15 / 13.80 / 12.77 MiB/s, fairness
+  1.000 / 0.997 / 0.999, RTT p50 0.177 / 0.169 / 0.178ms,
+  p95 0.307 / 0.403 / 0.320ms, p99 0.915 / 0.624 / 0.957ms,
+  max 1.112 / 1.060 / 2.248ms, RSS +17.2 / +16.8 / +16.6MiB,
+  ingress ~63 packets/batch, no drops/rejects.
+- 8 flows 5s x1: 12.88 MiB/s, fairness 0.996, RTT p50
+  0.155ms p95 0.319ms p99 0.981ms max 1.115ms, RSS +19.6MiB.
+- 16 flows 3s x2: 14.41 / 13.63 MiB/s, RTT p50 0.199 /
+  0.224ms p95 0.357 / 0.551ms p99 0.747 / 1.344ms, RSS
+  +22.3 / +22.1MiB, BUT fairness 0.000 both rounds:
+  per-flow min 0 bytes and only 11 / 10 of 16 flows reached
+  tcp_flows. Reproducible at 16 flows in this harness;
+  whether the bench client's SYN handling or the engine
+  starves the remaining flows is not yet distinguished —
+  recorded as an open finding, not hidden by the aggregate
+  throughput. 4/8-flow fairness is unaffected.
+smoltcp fallback (`SING_BOX_TUN_TCP_ENGINE=smoltcp`), 4 flows
+2s x2: 0.95 / 0.90 MiB/s, fairness 0.000 / 0.711 (3 / 4 flows
+established), RTT p50 1.396 / 1.363ms p95 1.642 / 1.668ms
+p99 2.369 / 1.802ms, RSS +13.7 / +13.9MiB, ingress unbatched
+(1 packet/batch). The fallback is ~14x slower than the own
+engine in this harness and stays only as the device-parity
+escape hatch; deletion gate is the VM/device matrix in
+`docs/vm-verification.md`, not these numbers.
+tun-matrix in this sandbox (2026-12-20): 0 passed / 12
+failed / 3 skipped, every failure the same sandbox limit —
+`TUNSETIFF sbtun0: Operation not permitted` even inside
+user+netns; batch-6 nft/iptables cases skipped (peer netns
+or nft unavailable). That is an environment limit, not a
+matrix result: the matrix still only counts on CI (sudo) and
+the user VM/device run in `docs/vm-verification.md`.
+
 ## sing-tun 1:1 gap list (batches 1-6 done; rest pending)
 
 Target: sing-tun as shipped in the SBR fork — default `go`
@@ -620,3 +657,62 @@ internals.
    Residuals above; 1:1 is not claimed complete —
    literal netstack, listener-in-netns, Android variants
    and darwin/windows backends remain.
+
+## Sleep audit (stage-4 tail, 2026-12-20)
+
+TUN-scope `sleep` sites, audited one by one. Converted to
+state waits where a state source exists; the rest are timers
+whose interval *is* the semantics, with the reason stated.
+
+Converted:
+- Bridge egress resync thread (`engine/src/bridge.rs`): was
+  `sleep(5s)` then check `closed`; now `Condvar::wait_timeout`
+  on the close signal — same 5s resync cadence, teardown wakes
+  it immediately.
+- auto_redirect monitor thread
+  (`engine/src/auto_redirect/install.rs`): same conversion on
+  the stop signal; 5s Docker/local-address reconcile cadence
+  unchanged, `close()` wakes it immediately.
+- Multi-queue test `recv_any_tcp` (`box/tests/tun.rs`): was a
+  2ms sleep poll over queue receivers; now `poll_fn` over
+  `poll_recv`, woken by the first packet.
+
+Already state waits (no change): the stack loop sleeps only
+until the earliest engine/smoltcp deadline inside a `select!`
+with ingress/judged/wake channels, and not at all while work
+is pending (`proto/src/inbound/tun.rs`); the endpoint stack
+loop is the same shape (`endpoint/src/stack.rs`).
+
+Kept, with reason:
+- `route_address_set` live update 1s poll
+  (`engine/src/engine_tun_endpoint.rs`): rule-set contents
+  change via the local-file watcher (itself 1s mtime polling,
+  upstream fsnotify) and remote refresh; there is no change
+  notification to wait on without touching every rule-set
+  insert path. The poll matches the watcher cadence, so a
+  notify would not make updates faster than 1s anyway.
+- system/mixed listener bind retry 1s
+  (`proto/src/inbound/tun.rs`): EADDRNOTAVAIL until the
+  platform assigns the interface address; no address-change
+  notification is wired (netlink monitor is a platform batch,
+  not a sleep conversion). Mirrors upstream retry cadence.
+- ICMP ping-socket receive error backoff 50ms
+  (`engine/src/ping.rs`): `recv_from` is already the state
+  wait; the sleep only rate-limits a persistent error so it
+  cannot busy-loop.
+- Test `wait_for_stats` 5ms poll (`box/tests/tun.rs`): stats
+  are plain atomics with no notify source; it is a
+  deadline-bounded condition wait, not a fixed sleep. Adding
+  a notify to every stats increment for tests alone was
+  rejected.
+- Test netns holder-exit 50ms poll (`box/tests/netns.rs`):
+  only the holder pid is known, no child handle to `waitpid`;
+  deadline-bounded condition wait.
+- UDP egress classification 5s poll and dispatcher sweep
+  timers: interval semantics (interface state has no wired
+  monitor), documented in the gap list above.
+
+Out of TUN scope (stage-3/5 lines): provider/rule-set
+refresh, NTP, cache flush, anytls/vision idle watchdogs,
+clash streaming ticks, ACME polling, DHCP retry — timers and
+backoffs, not busy polls (see `docs/parity/README.md`).
