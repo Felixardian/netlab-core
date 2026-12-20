@@ -19,10 +19,24 @@
 //! SplicableTlsStream, implemented independently): the read
 //! side acks every plaintext chunk it parses and flags raw
 //! mode on the server's direct block; the write side sends
-//! its own direct block for the first inner application-data
-//! record when XTLS is enabled (TLS 1.3 ServerHello seen),
-//! waits for the TLS bridge to ack the encrypted flush, and
-//! only then flags raw write. Without XTLS (TLS 1.2 or
+//! its own direct block for the first chunk that *starts*
+//! with an inner application-data record when XTLS is
+//! enabled (TLS 1.3 ServerHello seen), exactly like
+//! vision.go Write (`tlsApplicationDataStart` at offset 0
+//! of a reshaped buffer). A coalesced CCS+Finished chunk
+//! therefore stays padding-continue and the following HEAD
+//! record travels inside the direct block; scanning inside
+//! the chunk and directing on Finished instead put HEAD on
+//! the wire as raw bytes immediately behind the direct
+//! record, where a detour coalescing the two (or the
+//! server's TLS read-ahead into rawInput) races the
+//! server's splice switch and the inner TLS fails to
+//! decrypt at HEAD (urltest phase=head class=tls-decrypt,
+//! diag xtls=true uplink_cmd=2 raw_read=raw_write=true).
+//! After the direct block the write side waits for the TLS
+//! bridge to ack the encrypted flush, sleeps 5ms like
+//! vision.go does before raw tail buffers, and only then
+//! flags raw write. Without XTLS (TLS 1.2 or
 //! non-TLS) the write side sends commandPaddingEnd and keeps
 //! writing unpadded inside the outer TLS, as vision.go does.
 //! Padding the uplink forever instead broke servers that had
@@ -157,36 +171,20 @@ impl Filter {
     }
 }
 
-/// Whether `data` contains an inner TLS application-data
-/// record anywhere, not only at offset 0: the inner TLS stack
-/// may coalesce CCS + Finished, or ClientHello + CCS +
-/// Finished, into one write, and checking only the first
-/// record missed the padding-direct transition.
-fn contains_app_data(data: &[u8]) -> bool {
-    app_data_span(data).is_some()
+/// vision.go Write: a reshaped buffer ends padding only
+/// when it *starts* with an inner TLS application-data
+/// record (`tlsApplicationDataStart` = 17 03 03, len > 6).
+/// Records coalesced behind CCS/handshake stay in a
+/// continue block; the next chunk starting with
+/// application data (typically the first HEAD) is the
+/// direct block. Scanning for application data anywhere
+/// in the chunk directed on the handshake Finished and
+/// sent HEAD raw behind the direct record, racing the
+/// server's splice switch (see module docs).
+fn starts_app_data(data: &[u8]) -> bool {
+    data.len() > 6 && data[..3] == [23, 3, 3]
 }
 
-/// Span (start, end) of the first application-data record in
-/// `data`, scanning coalesced records. End is clamped to the
-/// buffer when the record is incomplete.
-fn app_data_span(data: &[u8]) -> Option<(usize, usize)> {
-    let mut pos = 0;
-    while pos + 5 <= data.len() {
-        let record_type = data[pos];
-        if data[pos + 1] != 3 {
-            return None;
-        }
-        let len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
-        if record_type == 23 {
-            return Some((pos, (pos + 5 + len).min(data.len())));
-        }
-        if record_type != 20 && record_type != 21 && record_type != 22 {
-            return None;
-        }
-        pos += 5 + len;
-    }
-    None
-}
 fn padding_block(uuid: Option<&[u8; 16]>, command: u8, content: &[u8], is_tls: bool) -> Vec<u8> {
     let rand = transport::tls13::rand_bytes(2);
     let padding_len = if content.len() < 900 && is_tls {
@@ -283,7 +281,7 @@ fn wrap_vless(
                     // needs the splice handover; without it
                     // (server side, transports) end padding
                     // inside the outer TLS instead.
-                    let is_app_data = contains_app_data(data);
+                    let is_app_data = starts_app_data(data);
                     let command = if is_tls && is_app_data {
                         if enable_xtls && splice_write.as_ref().is_some_and(|s| s.bridge_armed()) {
                             COMMAND_DIRECT
@@ -300,45 +298,21 @@ fn wrap_vless(
                             splice.set_diag_uplink_command(command);
                         }
                     }
-                    // Split a coalesced chunk at the first
-                    // application-data record: records before
-                    // it (CCS/handshake) go in a continue
-                    // block, the app-data record itself in
-                    // the direct block, and anything after it
-                    // raw once the bridge acks. Putting the
-                    // whole chunk in one block either delayed
-                    // direct past Finished or padded HEAD.
-                    let mut raw_tail: &[u8] = &[];
-                    let segments: Vec<(u8, &[u8])> = if command == COMMAND_DIRECT {
-                        match app_data_span(data) {
-                            Some((start, end)) => {
-                                raw_tail = &data[end..];
-                                let mut segments = Vec::new();
-                                if start > 0 {
-                                    segments.push((COMMAND_CONTINUE, &data[..start]));
-                                }
-                                segments.push((COMMAND_DIRECT, &data[start..end]));
-                                segments
-                            }
-                            None => vec![(command, data)],
-                        }
-                    } else {
-                        vec![(command, data)]
-                    };
-                    let mut write_failed = false;
-                    for (segment_command, segment) in segments {
-                        let block =
-                            padding_block(write_uuid.as_ref(), segment_command, segment, is_tls);
-                        write_uuid = None;
-                        if wr.write_all(&block).await.is_err() {
-                            write_failed = true;
-                            break;
-                        }
-                        written_bytes += block.len() as u64;
-                    }
-                    if write_failed {
+                    // vision.go Write: the whole reshaped
+                    // buffer goes in one padding block. A
+                    // direct block therefore carries the
+                    // complete first application-data chunk
+                    // (e.g. HEAD, possibly coalesced with
+                    // following records) and no raw tail
+                    // follows it in the same write; raw bytes
+                    // only start with the next chunk, after
+                    // the barrier below.
+                    let block = padding_block(write_uuid.as_ref(), command, data, is_tls);
+                    write_uuid = None;
+                    if wr.write_all(&block).await.is_err() {
                         break;
                     }
+                    written_bytes += block.len() as u64;
                     if command == COMMAND_DIRECT {
                         // Barrier: raw bytes may only follow
                         // once the TLS bridge has encrypted and
@@ -347,7 +321,18 @@ fn wrap_vless(
                         // coalesce with it inside the bridge
                         // duplex and be encrypted (or the block
                         // sent raw) — either way the peer's
-                        // inner TLS fails to decrypt.
+                        // inner TLS fails to decrypt. The 5ms
+                        // pause mirrors vision.go's sleep
+                        // before raw tail buffers: it gives
+                        // the server a window to parse the
+                        // direct block and switch its reader
+                        // to raw/splice before raw bytes
+                        // arrive coalesced behind the direct
+                        // record (detour copy tasks and Nagle
+                        // otherwise merge the two, and the
+                        // server's TLS read-ahead can strand
+                        // the raw record in rawInput across
+                        // the splice switch).
                         let Some(splice) = &splice_write else {
                             break;
                         };
@@ -359,11 +344,9 @@ fn wrap_vless(
                         if flushed.is_err() {
                             break;
                         }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                         splice.set_raw_write();
                         is_padding = false;
-                        if !raw_tail.is_empty() && wr.write_all(raw_tail).await.is_err() {
-                            break;
-                        }
                     } else if command == COMMAND_END {
                         is_padding = false;
                     }
@@ -669,12 +652,68 @@ mod tests {
     }
 
     #[test]
-    fn contains_app_data_scans_coalesced_records() {
-        // CCS + application-data coalesced in one write.
-        let data = [20u8, 3, 3, 0, 1, 1, 23, 3, 3, 0, 4, 1, 2, 3, 4];
-        assert!(contains_app_data(&data));
+    fn starts_app_data_only_at_chunk_offset_zero() {
+        // vision.go Write: only a buffer starting with
+        // 17 03 03 ends padding. CCS + Finished coalesced
+        // in one chunk stays continue, so the following
+        // HEAD record travels inside the direct block
+        // instead of raw behind a direct-on-Finished block.
+        let ccs_finished = [20u8, 3, 3, 0, 1, 1, 23, 3, 3, 0, 4, 1, 2, 3, 4];
+        assert!(!starts_app_data(&ccs_finished));
+        let head = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
+        assert!(starts_app_data(&head));
         let hello_only = [22u8, 3, 1, 0, 4, 1, 0, 0, 0];
-        assert!(!contains_app_data(&hello_only));
+        assert!(!starts_app_data(&hello_only));
+        // len > 6 required (vision.go buffer.Len() > 6).
+        assert!(!starts_app_data(&[23u8, 3, 3, 0, 1, 1]));
+    }
+
+    #[tokio::test]
+    async fn downlink_direct_fragmented_and_coalesced_raw() {
+        // Server direct downlink under detour-style
+        // segmentation: the direct block arrives in tiny
+        // fragments, and in a second connection coalesced
+        // with the raw bytes that follow it in one chunk
+        // (pending bytes already decrypted with the block).
+        // Both must deliver the exact inner byte stream and
+        // flag raw_read only at the direct boundary.
+        for fragment in [true, false] {
+            let uuid = [11u8; 16];
+            let (client, mut server) = tokio::io::duplex(64 * 1024);
+            let splice = common::VisionSplice::new();
+            splice.set_bridge_armed();
+            let mut stream = common::with_vision_splice(splice.clone(), async move {
+                wrap_vless_response(Box::pin(client), Some(uuid), 0)
+            })
+            .await;
+            let mut wire = vec![0u8, 0];
+            wire.extend_from_slice(&uuid);
+            // continue block: "hello-"
+            wire.push(COMMAND_CONTINUE);
+            wire.extend_from_slice(&6u16.to_be_bytes());
+            wire.extend_from_slice(&4u16.to_be_bytes());
+            wire.extend_from_slice(b"hello-");
+            wire.extend_from_slice(&[0u8; 4]);
+            // direct block: "inner" + padding, then raw tail
+            wire.push(COMMAND_DIRECT);
+            wire.extend_from_slice(&5u16.to_be_bytes());
+            wire.extend_from_slice(&3u16.to_be_bytes());
+            wire.extend_from_slice(b"inner");
+            wire.extend_from_slice(&[0u8; 3]);
+            wire.extend_from_slice(b"raw-after-direct");
+            if fragment {
+                for piece in wire.chunks(3) {
+                    server.write_all(piece).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            } else {
+                server.write_all(&wire).await.unwrap();
+            }
+            let mut got = vec![0u8; 6 + 5 + 16];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"hello-innerraw-after-direct");
+            assert!(splice.raw_read(), "fragment={fragment}");
+        }
     }
 
     #[tokio::test]
@@ -711,45 +750,59 @@ mod tests {
         let mut got = vec![0u8; hello.len()];
         stream.read_exact(&mut got).await.unwrap();
         assert_eq!(got, hello);
-        // Coalesced CCS + Finished(app-data) + HEAD tail in one
-        // write: continue block for CCS, direct block for the
-        // app-data record only, tail raw after the bridge ack.
-        // The ack must also cover the 50-byte VLESS request
-        // header written before the wrap.
-        let app_data = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
+        // Coalesced CCS + Finished + HEAD in one write
+        // (inner TLS flight + first request, detour-style
+        // coalescing): vision.go Write keeps the whole
+        // chunk in ONE continue block because it does not
+        // start with application data. Directing on the
+        // Finished inside it sent HEAD raw behind the
+        // direct record and raced the server splice.
+        let finished = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
+        let head = [23u8, 3, 3, 0, 4, 5, 6, 7, 8];
         let mut coalesced = vec![20u8, 3, 3, 0, 1, 1];
-        coalesced.extend_from_slice(&app_data);
-        coalesced.extend_from_slice(b"raw-uplink");
+        coalesced.extend_from_slice(&finished);
+        coalesced.extend_from_slice(&head);
         stream.write_all(&coalesced).await.unwrap();
-        let mut head = [0u8; 21];
-        server.read_exact(&mut head).await.unwrap();
-        assert_eq!(&head[..16], &uuid);
-        assert_eq!(head[16], COMMAND_CONTINUE);
-        let ccs_content = u16::from_be_bytes([head[17], head[18]]) as usize;
-        let ccs_padding = u16::from_be_bytes([head[19], head[20]]) as usize;
-        assert_eq!(ccs_content, 6);
-        let mut ccs_rest = vec![0u8; ccs_content + ccs_padding];
-        server.read_exact(&mut ccs_rest).await.unwrap();
+        let mut block_head = [0u8; 21];
+        server.read_exact(&mut block_head).await.unwrap();
+        assert_eq!(&block_head[..16], &uuid);
+        assert_eq!(block_head[16], COMMAND_CONTINUE);
+        let content = u16::from_be_bytes([block_head[17], block_head[18]]) as usize;
+        let padding = u16::from_be_bytes([block_head[19], block_head[20]]) as usize;
+        assert_eq!(content, coalesced.len());
+        let mut rest = vec![0u8; content + padding];
+        server.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest[..content], &coalesced[..]);
+        assert!(!splice.raw_write(), "continue chunk must not flip raw");
+        let mut written = (21 + content + padding) as u64;
+        // Next chunk starts with application data: the
+        // whole chunk travels inside the direct block.
+        stream.write_all(&head).await.unwrap();
         let mut direct_head = [0u8; 5];
         server.read_exact(&mut direct_head).await.unwrap();
         assert_eq!(direct_head[0], COMMAND_DIRECT);
         let content = u16::from_be_bytes([direct_head[1], direct_head[2]]) as usize;
         let padding = u16::from_be_bytes([direct_head[3], direct_head[4]]) as usize;
-        assert_eq!(content, app_data.len());
+        assert_eq!(content, head.len());
         let mut rest = vec![0u8; content + padding];
         server.read_exact(&mut rest).await.unwrap();
-        assert_eq!(&rest[..content], &app_data);
-        let blocks = (21 + ccs_content + ccs_padding + 5 + content + padding) as u64;
-        splice.ack_write(blocks);
+        assert_eq!(&rest[..content], &head);
+        written += (5 + content + padding) as u64;
+        // The ack must also cover the 50-byte VLESS request
+        // header written before the wrap.
+        splice.ack_write(written);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             !splice.raw_write(),
             "ack without request header must not flip raw"
         );
         splice.ack_write(50);
+        // Raw only after the ack barrier + 5ms pause.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(splice.raw_write());
+        stream.write_all(b"raw-uplink").await.unwrap();
         let mut raw = [0u8; 10];
         server.read_exact(&mut raw).await.unwrap();
         assert_eq!(&raw, b"raw-uplink");
-        assert!(splice.raw_write());
     }
 }
