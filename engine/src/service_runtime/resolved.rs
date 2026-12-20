@@ -37,8 +37,9 @@ pub(crate) async fn start_resolved_inner(
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     start_resolved_dbus(engine, service.tag.clone()).await?;
     #[cfg(target_os = "android")]
-    engine.log(
+    engine.log_tagged(
         LogLevel::Warn,
+        "service/resolved",
         "resolved service: no system D-Bus on Android, DNS listener only",
     );
     let listen = service.listen.clone().unwrap_or_default();

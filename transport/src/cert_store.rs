@@ -44,8 +44,9 @@
 //!   pattern as the socket protector in common::platform):
 //!   the last engine to start wins; there is no per-engine
 //!   isolation for concurrent engines in one process.
-//! - Roots are DER lists; trust anchors are re-derived per
-//!   handshake in tls13::verify_chain (no anchor cache).
+//! - Roots are DER lists; trust anchors derived from them
+//!   are cached by pool content in
+//!   tls13::anchors_for_roots (single-entry cache).
 
 use common::{msg, CoreError};
 use option::CertificateOptions;
@@ -472,6 +473,24 @@ mod tests {
         assert_eq!(mozilla.roots().unwrap().len(), 173);
         assert_eq!(chrome.roots().unwrap().len(), 107);
         assert!(mozilla.exclusive_anchors());
+    }
+
+    #[test]
+    fn trust_anchors_cached_by_pool_content() {
+        // C2 residual: anchors are derived once per pool,
+        // not per handshake; a different pool re-derives.
+        let mozilla = CertificateStore::new(options("mozilla"), None).unwrap();
+        let roots = mozilla.roots().unwrap();
+        let first = crate::tls13::anchors_for_roots(&roots);
+        assert_eq!(first.len(), 173);
+        let second = crate::tls13::anchors_for_roots(&roots);
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        let chrome = CertificateStore::new(options("chrome"), None).unwrap();
+        let other = crate::tls13::anchors_for_roots(&chrome.roots().unwrap());
+        assert_eq!(other.len(), 107);
+        assert!(!std::sync::Arc::ptr_eq(&first, &other));
+        // Empty pool (store: none) derives no anchors.
+        assert!(crate::tls13::anchors_for_roots(&[]).is_empty());
     }
 
     #[test]

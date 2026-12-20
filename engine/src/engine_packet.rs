@@ -64,8 +64,9 @@ impl Engine {
                 )
                 .await
                 .map_err(|error| {
-                    self.log(
+                    self.log_tagged(
                         common::LogLevel::Warn,
+                        "router",
                         format!(
                             "udp listen {}:{} via {leaf} failed: {error}",
                             udp_target.host, udp_target.port
@@ -76,8 +77,9 @@ impl Engine {
                 Ok(self.track_packet_connection(conn, &udp_target, &leaf, plan.matched_rule))
             }
             RouteDecision::Reject { .. } => {
-                self.log(
+                self.log_tagged(
                     common::LogLevel::Info,
+                    "router",
                     format!(
                         "udp connection to {}:{} rejected by route rule",
                         udp_target.host, udp_target.port

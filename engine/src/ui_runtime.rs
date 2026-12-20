@@ -404,6 +404,7 @@ impl Engine {
             used_server: None,
             lookup: false,
             used_strategy: None,
+            strategy: None,
         };
         let start = Instant::now();
         let response =

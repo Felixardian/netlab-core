@@ -37,6 +37,9 @@ impl DialContext for Engine {
     fn log(&self, level: common::LogLevel, message: String) {
         Engine::log(self, level, message);
     }
+    fn log_tagged(&self, level: common::LogLevel, tag: &str, message: String) {
+        Engine::log_tagged(self, level, tag, message);
+    }
     fn logger(&self) -> Option<std::sync::Arc<common::Logger>> {
         Some(self.logger.clone())
     }
@@ -156,8 +159,8 @@ impl DialContext for Engine {
                     ping::icmp_echo(src, dst, identifier, sequence, payload).await
                 }
                 _ => {
-                    self.log(
-                        common::LogLevel::Debug,
+                    self.log_tagged(
+                        common::LogLevel::Debug, "router",
                         format!(
                             "icmp echo {dst} via outbound {leaf}: not carried (direct only), dropped"
                         ),

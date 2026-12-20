@@ -172,9 +172,11 @@ impl CacheFile {
             // (upstream reset recreates the database file).
             let mut state = cache.state.lock().unwrap();
             if let Err(e) = cache.save_locked(&mut state) {
-                cache
-                    .logger
-                    .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+                cache.logger.log_tagged(
+                    LogLevel::Warn,
+                    "cache-file",
+                    format!("cache_file save failed: {e}"),
+                );
             }
         }
         Ok(cache)
@@ -264,8 +266,11 @@ impl CacheFile {
         let mut state = self.state.lock().unwrap();
         f(self, &mut state.root);
         if let Err(e) = self.save_locked(&mut state) {
-            self.logger
-                .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+            self.logger.log_tagged(
+                LogLevel::Warn,
+                "cache-file",
+                format!("cache_file save failed: {e}"),
+            );
         }
     }
 

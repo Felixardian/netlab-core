@@ -46,8 +46,9 @@ impl Engine {
         if let Some(cache) = self.cache_file() {
             if let Some(saved) = cache.load_external_ui("ExternalUI") {
                 if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
-                    self.log(
+                    self.log_tagged(
                         LogLevel::Info,
+                        "clash-api",
                         "cached external UI was downloaded from another URL, will refetch",
                     );
                     force_update = true;
@@ -62,8 +63,9 @@ impl Engine {
             .check_and_download_external_ui(api, &dir, &url, force_update)
             .await
         {
-            self.log(
+            self.log_tagged(
                 LogLevel::Error,
+                "clash-api",
                 format!("download external UI error: {error}"),
             );
         }
@@ -86,8 +88,9 @@ impl Engine {
                         .check_and_download_external_ui(&api, &dir, &url, true)
                         .await
                     {
-                        engine.log(
+                        engine.log_tagged(
                             LogLevel::Error,
+                            "clash-api",
                             format!("download external UI error: {error}"),
                         );
                     }
@@ -98,8 +101,9 @@ impl Engine {
                         .check_and_download_external_ui(&api, &dir, &url, true)
                         .await
                     {
-                        engine.log(
+                        engine.log_tagged(
                             LogLevel::Error,
+                            "clash-api",
                             format!("download external UI error: {error}"),
                         );
                     }
@@ -156,7 +160,7 @@ impl Engine {
         dir: &str,
         url: &str,
     ) -> Result<(), CoreError> {
-        self.log(LogLevel::Info, "downloading external UI");
+        self.log_tagged(LogLevel::Info, "clash-api", "downloading external UI");
         let client = self.resolve_http_client(
             &api.external_ui_http_client,
             api.external_ui_download_detour.as_deref(),
@@ -193,7 +197,11 @@ impl Engine {
                         cache.save_external_ui("ExternalUI", &saved);
                     }
                 }
-                self.log(LogLevel::Info, "update external UI: not modified");
+                self.log_tagged(
+                    LogLevel::Info,
+                    "clash-api",
+                    "update external UI: not modified",
+                );
                 return Ok(());
             }
             other => {
@@ -228,7 +236,7 @@ impl Engine {
                 },
             );
         }
-        self.log(LogLevel::Info, "updated external UI");
+        self.log_tagged(LogLevel::Info, "clash-api", "updated external UI");
         Ok(())
     }
 
@@ -243,8 +251,9 @@ impl Engine {
             // Mode manager still runs (default_mode + rules), only
             // the HTTP listener is absent (box.go needClashAPI).
             if api.external_ui.is_some() {
-                self.log(
+                self.log_tagged(
                     LogLevel::Warn,
+                    "clash-api",
                     "experimental.clash_api.external_ui ignored: external_controller is not set",
                 );
             }
@@ -266,7 +275,11 @@ impl Engine {
             .map_err(|e| msg(format!("external controller listen error: {e}")))?;
         let addr = listener.local_addr()?;
         *self.clash_api_addr.lock().unwrap() = Some(addr);
-        self.log(LogLevel::Info, format!("restful api listening at {addr}"));
+        self.log_tagged(
+            LogLevel::Info,
+            "clash-api",
+            format!("restful api listening at {addr}"),
+        );
         let engine = self.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {

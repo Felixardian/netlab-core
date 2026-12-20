@@ -536,8 +536,9 @@ impl Engine {
                             .dispatch_conn(synthetic, stream, source, local, Vec::new())
                             .await
                         {
-                            engine.log(
+                            engine.log_tagged(
                                 common::LogLevel::Warn,
+                                "inbound",
                                 format!("xhttp h3 inbound dispatch error: {e}"),
                             );
                         }
@@ -627,8 +628,9 @@ impl Engine {
                             .dispatch_conn(synthetic, stream, source, local, Vec::new())
                             .await
                         {
-                            engine.log(
+                            engine.log_tagged(
                                 common::LogLevel::Warn,
+                                "inbound",
                                 format!("quic transport inbound dispatch error: {e}"),
                             );
                         }
@@ -692,8 +694,9 @@ impl Engine {
                         )
                         .await
                         {
-                            engine.log(
+                            engine.log_tagged(
                                 common::LogLevel::Debug,
+                                "inbound",
                                 format!("auto_redirect[{tag}] tcp {target} ended: {error}"),
                             );
                         }
@@ -722,8 +725,9 @@ impl Engine {
                 let (n, source, original) = match common::recv_tproxy_udp(&socket, &mut buf).await {
                     Ok(v) => v,
                     Err(e) => {
-                        engine.log(
+                        engine.log_tagged(
                             common::LogLevel::Warn,
+                            "inbound",
                             format!("tproxy udp recv error: {e}"),
                         );
                         continue;
@@ -746,8 +750,9 @@ impl Engine {
                                     let _ = socket.send_to(&data, source).await;
                                 }
                                 Err(e) => {
-                                    engine_log.log(
+                                    engine_log.log_tagged(
                                         common::LogLevel::Warn,
+                                        "inbound",
                                         format!("tproxy udp writeback bind error: {e}"),
                                     );
                                     break;
@@ -794,8 +799,9 @@ impl Engine {
                     InboundKind::Redirect { .. } => match common::original_destination(&stream) {
                         Ok(dst) => dst,
                         Err(e) => {
-                            engine.log(
+                            engine.log_tagged(
                                 common::LogLevel::Warn,
+                                "inbound",
                                 format!("redirect get original destination: {e}"),
                             );
                             continue;
@@ -812,8 +818,9 @@ impl Engine {
                         .dispatch_conn(inbound, Box::pin(stream), source, local, Vec::new())
                         .await
                     {
-                        engine.log(
+                        engine.log_tagged(
                             common::LogLevel::Warn,
+                            "inbound",
                             format!("inbound[{tag}] dispatch error: {e}"),
                         );
                     }

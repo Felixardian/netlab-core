@@ -98,3 +98,21 @@
 | 是否确认偏差 | 已源码验证 |
 | 修复优先级/处理决定 | P2，已修复（`cf61a73` 仅 clash_api external_controller 或 api service 时启用，`2708e84` `/logs` live-only；`1052fae`+`961403e` observable push channel（容量128）已接 clash /logs 与 daemon SubscribeLog，ring 仅留 saved-lines；慢订阅者 lag 丢弃） |
 
+
+### Update (s3-residual)
+
+L5 residual (subsystem call sites without tag) addressed on
+branch `s3-residual`: `adapter::DialContext::log_tagged`
+added and ~170 untagged call sites across
+engine/proto/endpoint/transport/ffi converted to subsystem
+tags following official logger names (`router`, `dns`,
+`clash-api`, `rule-set`, `provider`, `ntp`, `cache-file`,
+`inbound/...`, `outbound/...`, `endpoint/...`,
+`service/...`, `certificate-provider`, `observability`).
+Lifecycle lines that are untagged upstream (`sing-box
+started`) and the host-log passthrough stay untagged.
+Per-instance tags (`inbound/<type>[<tag>]`) are still only
+on connection logs; other sites carry the subsystem tag
+with the instance tag in the message text where it was
+already there. Pending coordinator merge + CI/Interop
+evidence before this counts as closed.

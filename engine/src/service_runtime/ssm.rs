@@ -486,7 +486,11 @@ pub(crate) fn ssm_load_cache(engine: &Engine, routes: &[(String, Arc<SsmState>)]
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
-            engine.log(LogLevel::Error, format!("load cache: {e}, saving disabled"));
+            engine.log_tagged(
+                LogLevel::Error,
+                "service/ssm-api",
+                format!("load cache: {e}, saving disabled"),
+            );
             return;
         }
     };
@@ -498,7 +502,11 @@ pub(crate) fn ssm_load_cache(engine: &Engine, routes: &[(String, Arc<SsmState>)]
         Err(e) => {
             // loadCache removes a corrupt cache file.
             let _ = std::fs::remove_file(path);
-            engine.log(LogLevel::Error, format!("load cache: {e}, saving disabled"));
+            engine.log_tagged(
+                LogLevel::Error,
+                "service/ssm-api",
+                format!("load cache: {e}, saving disabled"),
+            );
             return;
         }
     };

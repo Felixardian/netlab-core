@@ -216,8 +216,9 @@ impl Engine {
             .and_then(|cache| cache.load_rule_set(tag))
             .filter(|saved| {
                 if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
-                    self.log(
+                    self.log_tagged(
                         common::LogLevel::Info,
+                        "rule-set",
                         "cached rule-set was downloaded from another URL, will refetch",
                     );
                     false
@@ -232,8 +233,9 @@ impl Engine {
                     None => true,
                 };
                 if !valid {
-                    self.log(
+                    self.log_tagged(
                         common::LogLevel::Warn,
+                        "rule-set",
                         "load rule-set cache file failed: validation failed",
                     );
                 } else if let Ok(rules) = Self::parse_rule_set_content(format, &content) {
@@ -305,8 +307,9 @@ impl Engine {
                         seeded = true;
                     }
                     Err(error) => {
-                        self.log(
+                        self.log_tagged(
                             common::LogLevel::Warn,
+                            "rule-set",
                             format!("load rule-set initial path failed: {error}"),
                         );
                     }
@@ -336,8 +339,9 @@ impl Engine {
                 let tag = tag.to_string();
                 tokio::spawn(async move {
                     if let Err(error) = engine.refresh_rule_set(&tag).await {
-                        engine.log(
+                        engine.log_tagged(
                             common::LogLevel::Warn,
+                            "rule-set",
                             format!("rule-set {tag} background refresh failed: {error}"),
                         );
                     }
@@ -369,8 +373,8 @@ impl Engine {
         match initial {
             Ok(()) => Ok(()),
             Err(error) => {
-                self.log(
-                    common::LogLevel::Warn,
+                self.log_tagged(
+                    common::LogLevel::Warn, "rule-set",
                     format!(
                         "initial rule-set {tag} fetch failed: {error}; starting with empty rules, retrying in background"
                     ),
@@ -393,15 +397,17 @@ impl Engine {
                         }
                         match engine.refresh_rule_set(&tag).await {
                             Ok(()) => {
-                                engine.log(
+                                engine.log_tagged(
                                     common::LogLevel::Info,
+                                    "rule-set",
                                     format!("rule-set {tag} loaded after initial fetch retry"),
                                 );
                                 return;
                             }
                             Err(error) => {
-                                engine.log(
+                                engine.log_tagged(
                                     common::LogLevel::Warn,
+                                    "rule-set",
                                     format!("rule-set {tag} initial fetch retry failed: {error}"),
                                 );
                             }
@@ -597,8 +603,9 @@ impl Engine {
                 }
                 let prefixes = self.rule_set_ip_prefixes(tag);
                 if prefixes.is_empty() {
-                    self.log(
+                    self.log_tagged(
                         common::LogLevel::Warn,
+                        "rule-set",
                         format!("{field}: no destination IP CIDR rules found in rule-set: {tag}"),
                     );
                 }

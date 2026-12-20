@@ -422,23 +422,23 @@ pub(crate) fn start_oom_killer(
             if decision.triggered {
                 state.triggers.fetch_add(1, Ordering::Relaxed);
                 if decision.rate_triggered {
-                    engine.log(
-                        LogLevel::Error,
+                    engine.log_tagged(
+                        LogLevel::Error, "service/oom-killer",
                         format!(
                             "memory growth rate critical, usage: {usage}, limit: {memory_limit}, resetting network"
                         ),
                     );
                 } else if memory_limit > 0 {
-                    engine.log(
-                        LogLevel::Error,
+                    engine.log_tagged(
+                        LogLevel::Error, "service/oom-killer",
                         format!(
                             "memory threshold reached, usage: {usage}, limit: {memory_limit}, headroom: {}, resetting network",
                             memory_limit.saturating_sub(usage)
                         ),
                     );
                 } else {
-                    engine.log(
-                        LogLevel::Error,
+                    engine.log_tagged(
+                        LogLevel::Error, "service/oom-killer",
                         format!(
                             "memory threshold reached, usage: {usage}, available: {}, resetting network",
                             available.unwrap_or(0)

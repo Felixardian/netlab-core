@@ -32,6 +32,16 @@ pub struct QueryCtx<'a> {
     /// reported back for Lookup family ordering (legacy mode
     /// client.Lookup sortAddresses).
     pub used_strategy: Option<Arc<Mutex<Option<String>>>>,
+    /// Effective strategy for this exchange (rule action,
+    /// else global `dns.strategy`), carried into
+    /// exchange_via so HTTPS hints are stripped before the
+    /// response enters the cache, mirroring
+    /// dns/client.go finishExchange: applyResponseOptions
+    /// runs before storeCache (and before the persistent
+    /// dns_cache write), so a later unrestricted query
+    /// hitting the same entry sees the stripped form,
+    /// exactly like upstream.
+    pub strategy: Option<String>,
 }
 
 impl<'a> QueryCtx<'a> {
@@ -50,6 +60,7 @@ impl<'a> QueryCtx<'a> {
             used_server: None,
             lookup: false,
             used_strategy: None,
+            strategy: None,
         }
     }
     pub(crate) fn with_deadline(&self, deadline: tokio::time::Instant) -> Self {
@@ -67,6 +78,7 @@ impl<'a> QueryCtx<'a> {
             used_server: self.used_server.clone(),
             lookup: self.lookup,
             used_strategy: self.used_strategy.clone(),
+            strategy: self.strategy.clone(),
         }
     }
 }
@@ -75,10 +87,10 @@ impl<'a> QueryCtx<'a> {
 /// for exchanges launched as concurrent futures (evaluate /
 /// race / speculative / group members): each future owns its
 /// context instead of borrowing the rule walk's stack frame.
-/// `QueryCtx` itself cannot grow a strategy field without
-/// breaking exhaustive constructions outside this file, so
-/// strategy is applied by the launching wrapper
-/// (`launch_exchange`) around `exchange_via`.
+/// The launching wrapper (`launch_exchange`) resolves the
+/// effective strategy and passes it down through
+/// `QueryCtx::strategy` so hint stripping happens inside
+/// exchange_via, before caching.
 #[derive(Clone)]
 pub(crate) struct OwnedQueryCtx {
     pub(crate) inbound: String,
@@ -116,7 +128,7 @@ impl OwnedQueryCtx {
             used_server: ctx.used_server.clone(),
             lookup: ctx.lookup,
             used_strategy: ctx.used_strategy.clone(),
-            strategy: None,
+            strategy: ctx.strategy.clone(),
         }
     }
     pub(crate) fn with_options(&self, options: &option::DnsActionOptions) -> Self {
@@ -176,6 +188,7 @@ impl OwnedQueryCtx {
             used_server: self.used_server.clone(),
             lookup: self.lookup,
             used_strategy: self.used_strategy.clone(),
+            strategy: self.strategy.clone(),
         }
     }
 }

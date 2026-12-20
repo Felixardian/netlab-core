@@ -314,7 +314,7 @@ impl DnsState {
                     Some((domain, "6")) => (domain.to_string(), TYPE_AAAA),
                     _ => (key, if ip.is_ipv6() { TYPE_AAAA } else { TYPE_A }),
                 };
-                let key = (domain.trim_end_matches('.').to_ascii_lowercase(), qtype);
+                let key = (domain.trim_end_matches('.').to_string(), qtype);
                 if state.by_domain.insert(key.clone(), ip).is_none() {
                     restored += 1;
                 }
@@ -346,10 +346,15 @@ impl DnsState {
 
     /// Restore one persisted DNS cache entry (cache_file
     /// store_dns, experimental/cachefile/dns_cache.go).
+    /// `expiry` may lie in the past: an entry expired
+    /// inside the optimistic window (or any expired entry
+    /// under disable_expire) is restored as stale, like
+    /// upstream loadPersistentResponseWithOptions serving
+    /// it after a restart instead of dropping it.
     pub(crate) fn restore_dns_cache(
         &self,
         key: CacheKey,
-        ttl: Duration,
+        expiry: Instant,
         message: Message,
         capacity: usize,
     ) {
@@ -358,7 +363,7 @@ impl DnsState {
         cache.insert(
             key,
             CachedEntry {
-                expiry: Instant::now() + ttl,
+                expiry,
                 message,
                 ipv4_index: 0,
                 ipv6_index: 0,

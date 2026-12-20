@@ -1097,8 +1097,9 @@ async fn dial_upstream(
                     .handle_hijack_dns(Box::pin(server_side), &tag2)
                     .await
                 {
-                    engine2.log(
+                    engine2.log_tagged(
                         common::LogLevel::Warn,
+                        "inbound/tun",
                         format!("tun[{tag2}] hijack-dns tcp failed: {error}"),
                     );
                 }
@@ -1111,8 +1112,9 @@ async fn dial_upstream(
             {
                 Ok(stream) => stream,
                 Err(error) => {
-                    engine.log(
+                    engine.log_tagged(
                         common::LogLevel::Warn,
+                        "inbound/tun",
                         format!(
                             "tun[{tag}] tcp dial {}:{} failed: {error}",
                             target.host, target.port
@@ -1207,8 +1209,9 @@ async fn system_accept_loop(
             session.map(|tuple| (tuple, pending))
         };
         let Some(((src, dst), pending)) = session else {
-            engine.log(
+            engine.log_tagged(
                 common::LogLevel::Debug,
+                "inbound/tun",
                 format!("tun[{tag}] system stack: unknown session with port {nat_port}"),
             );
             continue;
@@ -1478,8 +1481,9 @@ async fn run_stack(
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows: HashMap<SocketHandle, Flow> = HashMap::new();
     let own_engine = !stack_runtime.kind.kernel_tcp() && own_engine_enabled();
-    engine.log(
+    engine.log_tagged(
         common::LogLevel::Info,
+        "inbound/tun",
         format!(
             "tun[{tag}] stack: {}, tcp engine: {}, {queue_count} queue(s), profile {profile:?}",
             stack_runtime.kind.name(),
@@ -1674,8 +1678,9 @@ async fn run_stack(
                 dispatcher.sweep();
                 sweep_system(&stack_runtime, &mut flow_index, &stats);
                 if dispatcher.take_exhausted_log() {
-                    engine.log(
+                    engine.log_tagged(
                         common::LogLevel::Warn,
+                        "inbound/tun",
                         format!("tun[{tag}] port selector range exhausted, rejecting flow"),
                     );
                 }
@@ -1700,8 +1705,9 @@ async fn run_stack(
                         engine_tcp.set_memory_pressure(pressure);
                     }
                     slab.trim_idle(pressure != MemoryPressure::None);
-                    engine.log(
+                    engine.log_tagged(
                         common::LogLevel::Info,
+                        "inbound/tun",
                         format!("tun[{tag}] memory pressure: {pressure:?}"),
                     );
                 }
@@ -1830,8 +1836,9 @@ async fn run_stack(
                 dispatcher.sweep();
                 sweep_system(&stack_runtime, &mut flow_index, &stats);
                 if dispatcher.take_exhausted_log() {
-                    engine.log(
+                    engine.log_tagged(
                         common::LogLevel::Warn,
+                        "inbound/tun",
                         format!("tun[{tag}] port selector range exhausted, rejecting flow"),
                     );
                 }
@@ -2473,8 +2480,9 @@ async fn handle_packet(
                 let verdict = match engine.judge_flow(&request).await {
                     Ok(verdict) => verdict,
                     Err(error) => {
-                        engine.log(
+                        engine.log_tagged(
                             common::LogLevel::Warn,
+                            "inbound/tun",
                             format!(
                                 "tun[{tag}] judge flow {} {} -> {} failed: {error}",
                                 request.network, request.source, request.destination
@@ -2728,8 +2736,9 @@ fn execute_outputs(
                     {
                         Ok(Ok(resp)) => resp,
                         Ok(Err(error)) => {
-                            engine.log(
+                            engine.log_tagged(
                                 common::LogLevel::Warn,
+                                "inbound/tun",
                                 format!(
                                     "tun[{tag}] dns hijack exchange {question} failed: {error}"
                                 ),
@@ -2737,8 +2746,8 @@ fn execute_outputs(
                             dns_servfail(&query)
                         }
                         Err(_) => {
-                            engine.log(
-                                common::LogLevel::Warn,
+                            engine.log_tagged(
+                                common::LogLevel::Warn, "inbound/tun",
                                 format!(
                                     "tun[{tag}] dns hijack exchange {question} timeout after {bound:?}"
                                 ),
@@ -2822,8 +2831,9 @@ fn execute_outputs(
                             stats.udp_forwarded.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(error) => {
-                            engine.log(
+                            engine.log_tagged(
                                 common::LogLevel::Warn,
+                                "inbound/tun",
                                 format!(
                                     "tun[{tag}] udp forward {}:{} failed: {error}",
                                     dst.host, dst.port
@@ -2876,8 +2886,9 @@ fn execute_outputs(
                             stats.icmp_dropped.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(error) => {
-                            engine.log(
+                            engine.log_tagged(
                                 common::LogLevel::Warn,
+                                "inbound/tun",
                                 format!("tun[{tag}] icmp echo {dst} failed: {error}"),
                             );
                             stats.icmp_dropped.fetch_add(1, Ordering::Relaxed);

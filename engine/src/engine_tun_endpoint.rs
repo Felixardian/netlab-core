@@ -148,8 +148,8 @@ impl Engine {
                                         .update_route_address_set(&current.0, &current.1)
                                     {
                                         Ok(()) => last = current,
-                                        Err(error) => engine.log(
-                                            common::LogLevel::Error,
+                                        Err(error) => engine.log_tagged(
+                                            common::LogLevel::Error, "router",
                                             format!("update route address set: {error}"),
                                         ),
                                     }

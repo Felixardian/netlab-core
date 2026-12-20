@@ -185,9 +185,12 @@ impl FakeIpState {
     /// first allocation is network+2 and wrap returns to
     /// network+2 (usable offsets 2..=range_size-2; a range
     /// with < 2 host bits is rejected at parse and yields
-    /// no usable offset here). Domain keys and the reverse
-    /// table are case-normalized (lowercase, no trailing
-    /// dot). Wrap reuse evicts the previous owner; the
+    /// no usable offset here). Domain keys keep their
+    /// case: dns/transport/fakeip FqdnToDomain only strips
+    /// the trailing dot, so case variants allocate
+    /// distinct addresses and the reverse table returns
+    /// the original case, like upstream. Wrap reuse
+    /// evicts the previous owner; the
     /// table has no size cap (fakeip/store.go keeps every
     /// mapping until Reset or address wrap). Allocation
     /// never leaves the
@@ -201,7 +204,7 @@ impl FakeIpState {
         prefix: u32,
         bits: u32,
     ) -> IpAddr {
-        let key = (domain.trim_end_matches('.').to_ascii_lowercase(), qtype);
+        let key = (domain.trim_end_matches('.').to_string(), qtype);
         if let Some(ip) = self.by_domain.get(&key) {
             return *ip;
         }

@@ -330,8 +330,9 @@ impl Engine {
         let mut nodes = parsed.outbounds;
         let mut endpoints = parsed.endpoints;
         for note in parsed.notes {
-            self.log(
+            self.log_tagged(
                 common::LogLevel::Warn,
+                "provider",
                 format!("provider[{provider_tag}]: {note}"),
             );
         }
@@ -480,8 +481,8 @@ impl Engine {
                         .and_then(|cache| cache.load_subscription(&provider.tag))
                         .filter(|saved| {
                             if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
-                                self.log(
-                                    common::LogLevel::Info,
+                                self.log_tagged(
+                                    common::LogLevel::Info, "provider",
                                     "cached outbound provider was downloaded from another URL, will refetch",
                                 );
                                 false
@@ -500,8 +501,9 @@ impl Engine {
                                 None => true,
                             };
                             if !valid {
-                                self.log(
+                                self.log_tagged(
                                     common::LogLevel::Warn,
+                                    "provider",
                                     "load outbound provider cache file failed: validation failed",
                                 );
                             } else {
@@ -559,8 +561,9 @@ impl Engine {
                                     .and_then(|t| t.elapsed().ok());
                             }
                             Err(error) => {
-                                self.log(
+                                self.log_tagged(
                                     common::LogLevel::Warn,
+                                    "provider",
                                     format!("load outbound provider initial path failed: {error}"),
                                 );
                             }
@@ -580,8 +583,9 @@ impl Engine {
                         let tag = provider.tag.clone();
                         tokio::spawn(async move {
                             if let Err(error) = engine.fetch_remote(&tag).await {
-                                engine.log(
+                                engine.log_tagged(
                                     common::LogLevel::Warn,
+                                    "provider",
                                     format!("provider {tag} background refresh failed: {error}"),
                                 );
                             }

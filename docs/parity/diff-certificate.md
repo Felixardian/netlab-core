@@ -26,3 +26,16 @@
 | 是否确认偏差 | 已源码验证 |
 | 修复优先级/处理决定 | P1 + 已修复（`594510e`，内嵌 mozilla 173/chrome 107 PEM 快照、none 真空池、500ms mtime 轮询热重载；残留：锚点每握手重导无缓存、store 进程全局槽多 engine 后启动者胜） |
 
+
+### Update (s3-residual)
+
+C2 residual "anchors re-derived per handshake" closed
+in code: `tls13::anchors_for_roots` caches owned trust
+anchors by root-pool content (single entry), so the
+installed store's pool is parsed once, not per
+handshake. Remaining C1/C2 residuals: non-Go
+SystemCertPool / Android JNI KeyStore, per-app
+network-security-config unmodeled, Windows system
+store explicit error, process-global installed store
+(last engine wins).
+Pending coordinator merge + CI/Interop evidence.

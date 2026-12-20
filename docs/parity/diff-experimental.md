@@ -194,3 +194,20 @@
 > and the rquickjs/jaq dependencies. This is a deliberate
 > deviation from the SBR baseline (`ca1dd3b1`), aligned with
 > official v1.15.0-beta.1. X10 (script gRPC streaming) is moot.
+
+### Update (s3-residual)
+
+E2 residual "no Flush hook on close" closed in code:
+`CacheFile` now flushes pending dns/rdrc writes on
+`Drop` (official cache_file Close), before the
+lifetime flock is released. The flush-interval timer
+already arms on the first pending entry. E3 residual
+stands: rdrc storage exists but there is no
+responseChecker consumer — official's only checker is
+the DNS-rule address-limit check
+(`addressLimitResponseCheck`), which this kernel does
+not model as a legacy DNS-rule condition, so rdrc
+never intercepts a query. E15 subject deleted by user
+decision (see removal update above); explicit parse
+errors stand.
+Pending coordinator merge + CI/Interop evidence.

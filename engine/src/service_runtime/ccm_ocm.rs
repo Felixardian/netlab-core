@@ -161,7 +161,11 @@ impl CredentialProxy {
         let path = self.default_credential_path();
         let encoded = serde_json::to_vec_pretty(&refreshed).unwrap_or_default();
         if let Err(e) = std::fs::write(&path, encoded) {
-            engine.log(LogLevel::Warn, format!("persist refreshed token: {e}"));
+            engine.log_tagged(
+                LogLevel::Warn,
+                "service/ccm",
+                format!("persist refreshed token: {e}"),
+            );
         } else {
             #[cfg(unix)]
             {

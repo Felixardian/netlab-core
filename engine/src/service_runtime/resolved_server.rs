@@ -232,7 +232,11 @@ pub(crate) async fn start_resolved_dbus(
                     });
                 }
                 Some(Err(error)) => {
-                    engine.log(LogLevel::Warn, format!("resolved dbus: {error}"));
+                    engine.log_tagged(
+                        LogLevel::Warn,
+                        "service/resolved",
+                        format!("resolved dbus: {error}"),
+                    );
                     break;
                 }
                 None => match read_half.read(&mut chunk).await {

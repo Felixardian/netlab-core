@@ -364,7 +364,20 @@ impl Engine {
         .await
         .map_err(|_| msg(format!("dns: exchange via {tag} timeout")))??;
         resp.id = query.id;
-        // dns/client.go finishExchange + applyResponseOptions:
+        // dns/client.go finishExchange: applyResponseOptions
+        // (HTTPS hint stripping for ipv4_only/ipv6_only)
+        // runs before storeCache and the persistent
+        // dns_cache write, so the cached/persisted form is
+        // the stripped one and a later query under a
+        // different strategy hitting this entry sees it
+        // as stored. Cache hits are not re-stripped.
+        if query.questions.first().map_or(0, |q| q.qtype) == TYPE_HTTPS {
+            let strategy = ctx
+                .strategy
+                .clone()
+                .or_else(|| self.options.dns.strategy.clone());
+            strip_https_hints(&mut resp, strategy.as_deref());
+        }
         // TTLs are normalized across all sections on every
         // response (rewrite_ttl included), and NOERROR plus
         // NXDOMAIN (SOA negative TTL) are cacheable; other

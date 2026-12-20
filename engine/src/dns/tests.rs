@@ -5,8 +5,9 @@ fn fakeip_allocation_wraps_inside_range_and_evicts() {
     // Stage-1 D25 (fakeip store.go addressPool + official
     // store_test.go): /29 usable .2-.6 (.0 network, .1
     // reserved, .7 broadcast never allocated), wrap
-    // returns to .2 evicting its owner, domains are
-    // case-normalized.
+    // returns to .2 evicting its owner. Domain keys keep
+    // their case (FqdnToDomain only strips the trailing
+    // dot): case variants are distinct mappings.
     let mut state = FakeIpState::default();
     let base = u32::from(Ipv4Addr::new(198, 18, 0, 0)) as u128;
     let a = state.allocate("a.test", TYPE_A, base, 29, 32);
@@ -19,15 +20,24 @@ fn fakeip_allocation_wraps_inside_range_and_evicts() {
             IpAddr::V4(Ipv4Addr::new(198, 18, 0, last))
         );
     }
-    // Existing mapping is stable across case.
-    assert_eq!(state.allocate("b.TEST.", TYPE_A, base, 29, 32), b);
-    assert_eq!(state.by_ip.get(&b).map(String::as_str), Some("b.test"));
-    let f = state.allocate("f.test", TYPE_A, base, 29, 32);
-    assert_eq!(f, a, "wrap returns to network+2, never broadcast");
-    assert_eq!(state.by_ip.get(&f).map(String::as_str), Some("f.test"));
+    // Same case (trailing dot aside) is stable; a case
+    // variant is a new mapping, here wrapping to .2 and
+    // evicting a.test. The reverse table keeps the
+    // original case.
+    assert_eq!(state.allocate("B.Test.", TYPE_A, base, 29, 32), b);
+    assert_eq!(state.by_ip.get(&b).map(String::as_str), Some("B.Test"));
+    let variant = state.allocate("b.TEST", TYPE_A, base, 29, 32);
+    assert_eq!(variant, a, "wrap returns to network+2, never broadcast");
+    assert_eq!(
+        state.by_ip.get(&variant).map(String::as_str),
+        Some("b.TEST")
+    );
     assert!(!state
         .by_domain
         .contains_key(&("a.test".to_string(), TYPE_A)));
+    let f = state.allocate("f.test", TYPE_A, base, 29, 32);
+    assert_eq!(f, b, "wrap continues to .3, evicting B.Test");
+    assert_eq!(state.by_ip.get(&f).map(String::as_str), Some("f.test"));
 }
 
 #[test]

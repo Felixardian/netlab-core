@@ -262,8 +262,9 @@ impl Engine {
                         // A failed probe must not leave a stale
                         // success in history: panels render the
                         // node alive with the old delay.
-                        self.log(
+                        self.log_tagged(
                             LogLevel::Warn,
+                            "clash-api",
                             format!(
                                 "urltest probe failed {} {}",
                                 crate::urltest::member_descriptor(self, name),

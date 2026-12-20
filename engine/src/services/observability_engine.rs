@@ -13,8 +13,9 @@ impl Engine {
             return;
         }
         let state = Arc::new(ObservabilityState::new(options));
-        self.log(
+        self.log_tagged(
             LogLevel::Info,
+            "observability",
             format!(
                 "observability started with {} recent connections in memory",
                 state.recent_limit
@@ -51,8 +52,9 @@ impl Engine {
             knobs.push(format!("memory_limit={value}"));
         }
         if !knobs.is_empty() {
-            self.log(
+            self.log_tagged(
                 LogLevel::Warn,
+                "observability",
                 format!(
                     "experimental.debug Go runtime options have no effect in this kernel: {}",
                     knobs.join(", ")
@@ -70,8 +72,9 @@ impl Engine {
             .lock()
             .unwrap()
             .insert("debug".to_string(), addr);
-        self.log(
+        self.log_tagged(
             LogLevel::Info,
+            "observability",
             format!("debug HTTP server listening at {addr}"),
         );
         let engine = self.clone();

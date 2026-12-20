@@ -327,7 +327,7 @@ impl Engine {
                             .await;
                     }
                     Some(dir) => {
-                        self.log(LogLevel::Info, "upgrading external UI");
+                        self.log_tagged(LogLevel::Info, "clash-api", "upgrading external UI");
                         let url = api
                             .external_ui_download_url
                             .clone()
@@ -341,7 +341,11 @@ impl Engine {
                                     .await;
                             }
                             Err(error) => {
-                                self.log(LogLevel::Error, format!("upgrade external UI: {error}"));
+                                self.log_tagged(
+                                    LogLevel::Error,
+                                    "clash-api",
+                                    format!("upgrade external UI: {error}"),
+                                );
                                 self.respond_error(&mut stream, api, 500, &error.to_string())
                                     .await;
                             }
@@ -376,7 +380,7 @@ impl Engine {
                     self.respond_json(&mut stream, api, 200, json!({"status": "ok"}))
                         .await;
                     let _ = stream.flush().await;
-                    self.log(LogLevel::Info, "sing-box restarting");
+                    self.log_tagged(LogLevel::Info, "clash-api", "sing-box restarting");
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         restart_process();
