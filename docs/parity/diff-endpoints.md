@@ -158,3 +158,12 @@
 |是否确认偏差|已源码验证（无偏差）|
 |修复优先级/处理决定|P2；保留（无偏差，74e8589 未动）|
 
+
+### Update (s5-endpoint merged)
+
+IKEv2 certificate/EAP auth (`endpoint/src/ikev2_auth.rs`,
+client cert + eap_tls fields wired in option parsing) and
+OpenConnect DTLS (`endpoint/src/dtls.rs`, CSTP TLS exporter
+PSK) landed. Evidence: CI loopback tests only; real
+IKEv2/OpenConnect server and real-device verification remain
+open — not claimed usable against real servers.

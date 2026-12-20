@@ -494,10 +494,7 @@ async fn spawn_openconnect_gateway(
                 assert!(head.contains("Cookie: webvpn=test-cookie"), "{head}");
                 let mut response = "HTTP/1.1 200 CONNECTED\r\nX-CSTP-Version: 1\r\nX-CSTP-Address: 10.8.0.2\r\nX-CSTP-Netmask: 255.255.255.0\r\nX-CSTP-MTU: 1400\r\nX-CSTP-DPD: 30\r\nX-CSTP-Keepalive: 20\r\n".to_string();
                 if dtls {
-                    assert!(
-                        head.contains("X-DTLS-CipherSuite: PSK-NEGOTIATE"),
-                        "{head}"
-                    );
+                    assert!(head.contains("X-DTLS-CipherSuite: PSK-NEGOTIATE"), "{head}");
                     // PSK from the CSTP TLS exporter, DTLS server
                     // on a UDP socket (draft-mavrogiannopoulos-
                     // openconnect).
@@ -506,9 +503,7 @@ async fn spawn_openconnect_gateway(
                         .1
                         .export_keying_material(&mut psk, b"EXPORTER-openconnect-psk", None)
                         .unwrap();
-                    let udp = std::sync::Arc::new(
-                        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
-                    );
+                    let udp = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
                     let dtls_port = udp.local_addr().unwrap().port();
                     let app_id = [0x5au8; 16];
                     response += &format!(
@@ -516,22 +511,20 @@ async fn spawn_openconnect_gateway(
                         app_id.iter().map(|b| format!("{b:02x}")).collect::<String>()
                     );
                     let transport = endpoint::dtls::UdpServerPeer::new(udp);
-                    let (dtls_tx, dtls_rx) =
-                        tokio::sync::oneshot::channel::<(
-                            endpoint::dtls::UdpServerPeer,
-                            endpoint::dtls::DtlsSession,
-                        )>();
+                    let (dtls_tx, dtls_rx) = tokio::sync::oneshot::channel::<(
+                        endpoint::dtls::UdpServerPeer,
+                        endpoint::dtls::DtlsSession,
+                    )>();
                     dtls_ready = Some(dtls_rx);
                     tokio::spawn(async move {
-                        let (session, session_id, _identity) =
-                            endpoint::dtls::server_handshake(
-                                &transport,
-                                &psk,
-                                endpoint::dtls::DtlsCipher::Aes128GcmSha256,
-                                Duration::from_secs(10),
-                            )
-                            .await
-                            .unwrap();
+                        let (session, session_id, _identity) = endpoint::dtls::server_handshake(
+                            &transport,
+                            &psk,
+                            endpoint::dtls::DtlsCipher::Aes128GcmSha256,
+                            Duration::from_secs(10),
+                        )
+                        .await
+                        .unwrap();
                         assert_eq!(session_id, app_id);
                         let _ = dtls_tx.send((transport, session));
                     });
@@ -575,10 +568,8 @@ async fn spawn_openconnect_gateway(
             out.extend_from_slice(payload);
             out
         }
-        let mut dtls_channel: Option<(
-            endpoint::dtls::UdpServerPeer,
-            endpoint::dtls::DtlsSession,
-        )> = None;
+        let mut dtls_channel: Option<(endpoint::dtls::UdpServerPeer, endpoint::dtls::DtlsSession)> =
+            None;
         let mut dtls_buf = vec![0u8; 65536];
         loop {
             if dtls_channel.is_none() {
@@ -748,7 +739,6 @@ async fn ikev2_real_chain_tcp_and_udp_echo() {
     udp_echo(&client, "127.0.0.1", echo_udp, b"ikev2-udp").await;
 }
 
-
 #[tokio::test]
 #[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
 async fn openconnect_dtls_real_chain_tcp_echo() {
@@ -810,13 +800,16 @@ fn ikev2_test_pki() -> (String, String, String, String, String) {
         "client.example.com",
         rcgen::ExtendedKeyUsagePurpose::ClientAuth,
     );
-    (ca_cert.pem(), server_cert, server_key, client_cert, client_key)
+    (
+        ca_cert.pem(),
+        server_cert,
+        server_key,
+        client_cert,
+        client_key,
+    )
 }
 
-async fn run_ikev2_auth_pair(
-    server_auth: serde_json::Value,
-    client_auth: serde_json::Value,
-) {
+async fn run_ikev2_auth_pair(server_auth: serde_json::Value, client_auth: serde_json::Value) {
     let echo_tcp = spawn_tcp_echo().await;
     let echo_udp = spawn_udp_echo().await;
     let server_port = free_port();

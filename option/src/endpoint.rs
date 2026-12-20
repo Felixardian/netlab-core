@@ -2414,6 +2414,11 @@ pub(crate) fn parse_ikev2_client(
         pre_shared_key: get_str(obj, "pre_shared_key").unwrap_or_default(),
         username: get_str(obj, "username").unwrap_or_default(),
         password: get_str(obj, "password").unwrap_or_default(),
+        client_certificate: get_str_list(obj, "client_certificate"),
+        client_certificate_path: get_str(obj, "client_certificate_path").unwrap_or_default(),
+        client_key: get_str_list(obj, "client_key"),
+        client_key_path: get_str(obj, "client_key_path").unwrap_or_default(),
+        eap_tls: parse_ikev2_client_eap_tls(obj, what, &mut problems),
         ..Default::default()
     };
     out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");

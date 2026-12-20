@@ -335,8 +335,7 @@ impl HandshakeReassembler {
                 fragment[offset + 2],
                 fragment[offset + 3],
             ]) as usize;
-            let message_seq =
-                u16::from_be_bytes([fragment[offset + 4], fragment[offset + 5]]);
+            let message_seq = u16::from_be_bytes([fragment[offset + 4], fragment[offset + 5]]);
             let fragment_offset = u32::from_be_bytes([
                 0,
                 fragment[offset + 6],
@@ -429,8 +428,12 @@ fn derive_keys(
 }
 
 fn finished_verify_data(keys: &KeyMaterial, label: &str, transcript: &[u8]) -> Vec<u8> {
-    keys.cipher
-        .prf(&keys.master_secret, label, &keys.cipher.hash(transcript), 12)
+    keys.cipher.prf(
+        &keys.master_secret,
+        label,
+        &keys.cipher.hash(transcript),
+        12,
+    )
 }
 
 /// Established DTLS session (epoch 1 AEAD record layer).
@@ -478,7 +481,15 @@ impl DtlsSession {
         self.cipher
     }
 
-    fn encrypt(&self, key: &[u8], iv: &[u8; 4], epoch: u16, sequence: u64, content_type: u8, plaintext: &[u8]) -> Vec<u8> {
+    fn encrypt(
+        &self,
+        key: &[u8],
+        iv: &[u8; 4],
+        epoch: u16,
+        sequence: u64,
+        content_type: u8,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
         let mut explicit_nonce = epoch.to_be_bytes().to_vec();
         explicit_nonce.extend_from_slice(&sequence.to_be_bytes()[2..]);
         let mut nonce = iv.to_vec();
@@ -488,24 +499,24 @@ impl DtlsSession {
         aad.extend_from_slice(&VERSION);
         aad.extend_from_slice(&(plaintext.len() as u16).to_be_bytes());
         let ciphertext = match self.cipher {
-            DtlsCipher::Aes128GcmSha256 => Aes128Gcm::new_from_slice(key)
-                .expect("key length")
-                .encrypt(
+            DtlsCipher::Aes128GcmSha256 => {
+                Aes128Gcm::new_from_slice(key).expect("key length").encrypt(
                     Nonce::from_slice(&nonce),
                     AeadPayload {
                         msg: plaintext,
                         aad: &aad,
                     },
-                ),
-            DtlsCipher::Aes256GcmSha384 => Aes256Gcm::new_from_slice(key)
-                .expect("key length")
-                .encrypt(
+                )
+            }
+            DtlsCipher::Aes256GcmSha384 => {
+                Aes256Gcm::new_from_slice(key).expect("key length").encrypt(
                     Nonce::from_slice(&nonce),
                     AeadPayload {
                         msg: plaintext,
                         aad: &aad,
                     },
-                ),
+                )
+            }
         }
         .expect("AEAD encrypt");
         let mut fragment = explicit_nonce;
@@ -674,7 +685,7 @@ pub async fn client_handshake<T: DtlsTransport + ?Sized>(
         body.extend_from_slice(&DtlsCipher::Aes256GcmSha384.suite().to_be_bytes());
         body.push(1); // compression methods length
         body.push(0); // null
-        // Extensions: renegotiation_info (empty).
+                      // Extensions: renegotiation_info (empty).
         body.extend_from_slice(&5u16.to_be_bytes());
         body.extend_from_slice(&0xff01u16.to_be_bytes());
         body.extend_from_slice(&1u16.to_be_bytes());
@@ -693,7 +704,8 @@ pub async fn client_handshake<T: DtlsTransport + ?Sized>(
         let mut retransmit = Duration::from_millis(500);
         let outcome = loop {
             let mut buf = vec![0u8; 65536];
-            let wait = retransmit.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let wait =
+                retransmit.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             if wait.is_zero() {
                 return Err(msg("dtls: handshake timeout"));
             }
@@ -724,7 +736,9 @@ pub async fn client_handshake<T: DtlsTransport + ?Sized>(
                                     }
                                     let cookie_len = message.body[2] as usize;
                                     if message.body.len() < 3 + cookie_len {
-                                        return Err(msg("dtls: truncated HelloVerifyRequest cookie"));
+                                        return Err(msg(
+                                            "dtls: truncated HelloVerifyRequest cookie",
+                                        ));
                                     }
                                     cookie = message.body[3..3 + cookie_len].to_vec();
                                 }
@@ -762,8 +776,7 @@ pub async fn client_handshake<T: DtlsTransport + ?Sized>(
                         break None; // resend ClientHello with cookie
                     }
                     if got_done {
-                        let (Some(server_random), Some(cipher)) = (server_random, cipher)
-                        else {
+                        let (Some(server_random), Some(cipher)) = (server_random, cipher) else {
                             return Err(msg("dtls: server flight without ServerHello"));
                         };
                         break Some((server_random, cipher, transcript));
@@ -886,16 +899,18 @@ fn parse_server_hello(body: &[u8]) -> Result<(Vec<u8>, DtlsCipher), CoreError> {
     }
     let suite = u16::from_be_bytes([body[offset], body[offset + 1]]);
     offset += 3; // cipher + compression
-    let cipher = DtlsCipher::from_suite(suite)
-        .ok_or_else(|| msg(format!("dtls: server selected unsupported suite {suite:#06x}")))?;
+    let cipher = DtlsCipher::from_suite(suite).ok_or_else(|| {
+        msg(format!(
+            "dtls: server selected unsupported suite {suite:#06x}"
+        ))
+    })?;
     if body.len() > offset + 2 {
         let extensions_len = u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
         let extensions = &body[offset + 2..(offset + 2 + extensions_len).min(body.len())];
         let mut at = 0;
         while at + 4 <= extensions.len() {
             let ext_type = u16::from_be_bytes([extensions[at], extensions[at + 1]]);
-            let ext_len =
-                u16::from_be_bytes([extensions[at + 2], extensions[at + 3]]) as usize;
+            let ext_len = u16::from_be_bytes([extensions[at + 2], extensions[at + 3]]) as usize;
             if ext_type == 23 {
                 return Err(msg(
                     "dtls: server selected extended master secret, unimplemented",
@@ -1055,10 +1070,9 @@ async fn finish_server_handshake<T: DtlsTransport + ?Sized>(
                             for message in reassembler.feed(&record.fragment)? {
                                 if message.msg_type == HS_CLIENT_KEY_EXCHANGE {
                                     if message.body.len() >= 2 {
-                                        let len = u16::from_be_bytes([
-                                            message.body[0],
-                                            message.body[1],
-                                        ]) as usize;
+                                        let len =
+                                            u16::from_be_bytes([message.body[0], message.body[1]])
+                                                as usize;
                                         identity = String::from_utf8_lossy(
                                             &message.body[2..(2 + len).min(message.body.len())],
                                         )
@@ -1151,7 +1165,10 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHello, CoreError> {
     let suites_len = u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
     offset += 2;
     let mut suites = Vec::new();
-    for pair in body[offset..(offset + suites_len).min(body.len())].chunks_exact(2) {
+    for pair in body[offset..(offset + suites_len).min(body.len())]
+        .as_chunks::<2>()
+        .0
+    {
         suites.push(u16::from_be_bytes([pair[0], pair[1]]));
     }
     Ok(ClientHello {
@@ -1230,10 +1247,7 @@ mod tests {
 
     #[tokio::test]
     async fn dtls_psk_handshake_and_application_data() {
-        for preferred in [
-            DtlsCipher::Aes128GcmSha256,
-            DtlsCipher::Aes256GcmSha384,
-        ] {
+        for preferred in [DtlsCipher::Aes128GcmSha256, DtlsCipher::Aes256GcmSha384] {
             let (client_transport, server_transport, psk) = channel_pair();
             let app_id = vec![0xaau8; 16];
             let server_psk = psk.clone();
@@ -1269,7 +1283,10 @@ mod tests {
             let mut buf = vec![0u8; 65536];
             let n = server_transport.recv(&mut buf).await.unwrap();
             let records = server_session.decrypt_datagram(&buf[..n]);
-            assert_eq!(records, vec![(RECORD_APPLICATION, b"\x00hello dtls".to_vec())]);
+            assert_eq!(
+                records,
+                vec![(RECORD_APPLICATION, b"\x00hello dtls".to_vec())]
+            );
             assert!(server_session.decrypt_datagram(&buf[..n]).is_empty());
             let reply = server_session.encrypt_application(b"\x00reply");
             server_transport.send(&reply).await.unwrap();

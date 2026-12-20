@@ -652,7 +652,16 @@ async fn finish_with_response(
         .or(keepalive);
     let mut dtls_channel: Option<DtlsChannel> = None;
     if !options.no_udp {
-        match establish_dtls(engine, options, tag, server_host, &response, &http).await {
+        match establish_dtls(
+            engine,
+            options,
+            tag,
+            server_host,
+            &response,
+            http.dtls_psk.as_deref(),
+        )
+        .await
+        {
             Ok(Some(channel)) => {
                 engine.log(
                     common::LogLevel::Info,
@@ -671,9 +680,7 @@ async fn finish_with_response(
             Err(e) => {
                 engine.log(
                     common::LogLevel::Warn,
-                    format!(
-                        "openconnect endpoint {tag}: DTLS failed ({e}), running CSTP-only"
-                    ),
+                    format!("openconnect endpoint {tag}: DTLS failed ({e}), running CSTP-only"),
                 );
             }
         }
@@ -689,9 +696,7 @@ async fn finish_with_response(
         packet_out_tx,
         StackOptions::from_common(&options.common),
     );
-    let HttpConn {
-        stream, buffer, ..
-    } = http;
+    let HttpConn { stream, buffer, .. } = http;
     let mut initial = response.rest;
     initial.extend_from_slice(&buffer);
     tokio::spawn(async move {
@@ -721,7 +726,7 @@ struct DtlsChannel {
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
     let text = text.trim();
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     (0..text.len())
@@ -739,9 +744,9 @@ async fn establish_dtls(
     tag: &str,
     server_host: &str,
     response: &HttpResponse,
-    http: &HttpConn,
+    dtls_psk: Option<&[u8]>,
 ) -> Result<Option<DtlsChannel>, CoreError> {
-    let Some(psk) = &http.dtls_psk else {
+    let Some(psk) = dtls_psk else {
         return Ok(None);
     };
     let offered = response

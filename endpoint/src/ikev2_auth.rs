@@ -96,9 +96,7 @@ pub fn load_identity(
             let key = SignKey::parse(&key_der)?;
             let leaf = Certificate::parse(&chain[0])?;
             if !key.matches_public(&leaf.public_key) {
-                return Err(msg(format!(
-                    "ikev2: {what} key does not match certificate"
-                )));
+                return Err(msg(format!("ikev2: {what} key does not match certificate")));
             }
             Ok(Some(CertIdentity {
                 chain_der: chain,
@@ -241,9 +239,9 @@ impl SignKey {
                         .content
                         .try_into()
                         .map_err(|_| msg("ikev2: invalid Ed25519 key"))?;
-                    Ok(SignKey::Ed25519(
-                        ed25519_dalek::SigningKey::from_bytes(&seed),
-                    ))
+                    Ok(SignKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(
+                        &seed,
+                    )))
                 }
                 other => Err(msg(format!(
                     "ikev2: unsupported private key algorithm {other}"
@@ -344,15 +342,24 @@ impl SignKey {
         use signature2::hazmat::PrehashSigner as _;
         use signature3::Signer as _;
         match (self, scheme) {
-            (SignKey::Rsa { n, d, .. }, 0x0401) => {
-                Ok(rsa_pkcs1_sign(n, d, &sha2::Sha256::digest(data), HASH_SHA256))
-            }
-            (SignKey::Rsa { n, d, .. }, 0x0501) => {
-                Ok(rsa_pkcs1_sign(n, d, &sha2::Sha384::digest(data), HASH_SHA384))
-            }
-            (SignKey::Rsa { n, d, .. }, 0x0601) => {
-                Ok(rsa_pkcs1_sign(n, d, &sha2::Sha512::digest(data), HASH_SHA512))
-            }
+            (SignKey::Rsa { n, d, .. }, 0x0401) => Ok(rsa_pkcs1_sign(
+                n,
+                d,
+                &sha2::Sha256::digest(data),
+                HASH_SHA256,
+            )),
+            (SignKey::Rsa { n, d, .. }, 0x0501) => Ok(rsa_pkcs1_sign(
+                n,
+                d,
+                &sha2::Sha384::digest(data),
+                HASH_SHA384,
+            )),
+            (SignKey::Rsa { n, d, .. }, 0x0601) => Ok(rsa_pkcs1_sign(
+                n,
+                d,
+                &sha2::Sha512::digest(data),
+                HASH_SHA512,
+            )),
             (SignKey::EcP256(key), 0x0403) => {
                 let signature: p256::ecdsa::Signature = key
                     .sign_prehash(&sha2::Sha256::digest(data))
@@ -407,8 +414,7 @@ impl SignKey {
             SignKey::Rsa { n, d, .. } => {
                 // Legacy method 1: RSA signature with SHA-1
                 // DigestInfo (RFC 7296 §3.8, method 1).
-                let signature =
-                    rsa_pkcs1_sign(n, d, &sha1::Sha1::digest(signed_octets), HASH_SHA1);
+                let signature = rsa_pkcs1_sign(n, d, &sha1::Sha1::digest(signed_octets), HASH_SHA1);
                 let mut body = vec![1, 0, 0, 0];
                 body.extend_from_slice(&signature);
                 Ok(body)
@@ -500,10 +506,7 @@ fn rsa_pkcs1_verify(
     let bytes = m.to_bytes_be();
     let mut em = vec![0u8; k - bytes.len()];
     em.extend_from_slice(&bytes);
-    if em.len() < prefix.len() + digest.len() + 11
-        || em[0] != 0x00
-        || em[1] != 0x01
-    {
+    if em.len() < prefix.len() + digest.len() + 11 || em[0] != 0x00 || em[1] != 0x01 {
         return false;
     }
     let tail = &em[em.len() - prefix.len() - digest.len()..];
@@ -622,13 +625,8 @@ fn parse_time(tag: u8, content: &[u8]) -> Result<i64, CoreError> {
             .and_then(|part| part.parse().ok())
             .ok_or_else(|| msg("ikev2: invalid certificate time"))
     };
-    let (month, day, hour, minute, second) = (
-        parse2(0)?,
-        parse2(2)?,
-        parse2(4)?,
-        parse2(6)?,
-        parse2(8)?,
-    );
+    let (month, day, hour, minute, second) =
+        (parse2(0)?, parse2(2)?, parse2(4)?, parse2(6)?, parse2(8)?);
     // Days from civil (Howard Hinnant's algorithm).
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -832,7 +830,13 @@ impl Certificate {
     }
 
     fn verify_signature_by(&self, issuer: &PublicKey) -> Result<bool, CoreError> {
-        verify_signed(issuer, &self.signature_oid, &self.signature_params, &self.tbs_raw, &self.signature)
+        verify_signed(
+            issuer,
+            &self.signature_oid,
+            &self.signature_params,
+            &self.tbs_raw,
+            &self.signature,
+        )
     }
 
     fn identity_matches(&self, identity: &str) -> bool {
@@ -841,10 +845,7 @@ impl Certificate {
                 return true;
             }
         }
-        if self
-            .san_dns
-            .iter()
-            .any(|name| dns_matches(name, identity))
+        if self.san_dns.iter().any(|name| dns_matches(name, identity))
             || self
                 .san_email
                 .iter()
@@ -1137,10 +1138,9 @@ pub fn verify_peer_certificate(
         if depth > 8 {
             return Err(msg("ikev2: peer certificate chain too deep"));
         }
-        if roots
-            .iter()
-            .any(|root| root.subject_raw == current.subject_raw && root.public_key == current.public_key)
-            && current.verify_signature_by(&current.public_key)?
+        if roots.iter().any(|root| {
+            root.subject_raw == current.subject_raw && root.public_key == current.public_key
+        }) && current.verify_signature_by(&current.public_key)?
         {
             break;
         }
@@ -1237,10 +1237,12 @@ pub fn md4(data: &[u8]) -> [u8; 16] {
     }
     message.extend_from_slice(&bit_len.to_le_bytes());
     let (mut a, mut b, mut c, mut d) = (0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476);
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let x: Vec<u32> = block
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
             .collect();
         let (aa, bb, cc, dd) = (a, b, c, d);
         // Round 1.
@@ -1348,7 +1350,11 @@ fn nt_password_hash(password: &str) -> [u8; 16] {
     md4(&utf16)
 }
 
-fn challenge_hash(peer_challenge: &[u8], authenticator_challenge: &[u8], username: &str) -> [u8; 8] {
+fn challenge_hash(
+    peer_challenge: &[u8],
+    authenticator_challenge: &[u8],
+    username: &str,
+) -> [u8; 8] {
     let mut hasher = sha1::Sha1::new();
     hasher.update(peer_challenge);
     hasher.update(authenticator_challenge);
@@ -1620,9 +1626,7 @@ CFofakmb1mV44posjDi5Oseb
             .distinguished_name
             .push(rcgen::DnType::CommonName, "client.example.com");
         leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &ca_cert, &ca_key)
-            .unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
         let identity = load_identity(
             &[leaf_cert.pem()],
             "",
@@ -1634,10 +1638,7 @@ CFofakmb1mV44posjDi5Oseb
         .unwrap();
         let roots = load_certificates(&[ca_cert.pem()], "", "test").unwrap();
         let signed = b"ecdsa signed octets";
-        let auth = identity
-            .key
-            .auth_payload(signed, Some(&[0x0403]))
-            .unwrap();
+        let auth = identity.key.auth_payload(signed, Some(&[0x0403])).unwrap();
         assert_eq!(auth[0], 14);
         verify_peer_certificate(
             &identity.chain_der,
@@ -1669,5 +1670,4 @@ CFofakmb1mV44posjDi5Oseb
         )
         .is_err());
     }
-
 }
