@@ -17,7 +17,7 @@ pub use flow::{
     FlowAction, FlowCloseReason, FlowHandle, FlowJudgeRequest, FlowPort, FlowReturn, FlowTracker,
     FlowVerdict,
 };
-pub use inbound::{PacketChannel, TunPlatform};
+pub use inbound::{PacketChannel, PacketQueue, TunPlatform};
 pub use outbound::{channel_pair, DatagramTransport, PacketConn, PacketConnection};
 pub use provider::ProviderMembers;
 pub use route::{NatBehavior, ReplySink, ResolveRequest, RouteDecision, RoutePlan, SniffRequest};

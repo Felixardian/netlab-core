@@ -563,6 +563,80 @@ else
   tail -30 "$WORK/sb.log" >&2
 fi
 
+
+echo "== case J: packet IO batch/GSO/GRO + multi-queue engines (batch 4) =="
+# mtu 1500 < 49152 enables IFF_VNET_HDR + TUNSETOFFLOAD
+# (protocol/tun/inbound.go enableGSO); multi_queue opens one
+# queue fd per CPU and the stack runs an engine per queue.
+cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"],
+    "mtu": 1500, "auto_route": true, "multi_queue": true
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {"final": "direct"}
+}
+EOF
+if start_sb; then
+  check "J stack log reports queue count + profile" sh -c \
+    'grep -Eq "tcp engine: own, [0-9]+ queue\(s\), profile (Full|Compact)" '"$WORK"'/sb.log'
+  check "J tun device exposes queue(s)" sh -c \
+    'ls -d /sys/class/net/sbtun0/queues/rx-* >/dev/null 2>&1'
+  cat > "$WORK/bulk.py" <<'BULKPY'
+import socket, threading
+# 4 parallel flows x 1MiB echo: exercises ingress burst
+# reads, GSO aggregate split, GRO coalesce on egress and
+# per-queue engine flow hashing.
+errors = []
+def flow(n):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(20)
+        s.connect(("10.99.0.2", 18080))
+        payload = bytes([n]) * (1024 * 1024)
+        def send():
+            s.sendall(payload)
+            s.shutdown(socket.SHUT_WR)
+        t = threading.Thread(target=send); t.start()
+        data = b""
+        while len(data) < len(payload):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        t.join()
+        assert data == payload, (n, len(data))
+        s.close()
+    except Exception as e:
+        errors.append((n, repr(e)))
+threads = [threading.Thread(target=flow, args=(n,)) for n in range(4)]
+for t in threads: t.start()
+for t in threads: t.join()
+assert not errors, errors
+# UDP segment run: 50 pipelined 1200-byte datagrams.
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(10)
+for i in range(50):
+    s.sendto(bytes([i]) * 1200, ("10.99.0.2", 18081))
+got = 0
+while got < 50:
+    data, _ = s.recvfrom(65536)
+    assert len(data) == 1200, len(data)
+    got += 1
+print("bulk ok")
+BULKPY
+  check_data "J 4x1MiB TCP bulk + 50x1200B UDP via GSO/multi-queue" \
+    python3 "$WORK/bulk.py"
+  check_data "J IPv6 TCP echo via GSO/multi-queue" \
+    python3 "$WORK/probe.py" tcp fd99::2 18080
+  stop_sb
+  check "J stop cleanup" rules_clean
+else
+  bad "J start"
+  tail -30 "$WORK/sb.log" >&2
+fi
+
 echo
 echo "tun-matrix: $PASS passed, $FAIL failed, $SKIP skipped${FAILED_CASES:+ (failed:$FAILED_CASES)}"
 [ "$FAIL" -eq 0 ]

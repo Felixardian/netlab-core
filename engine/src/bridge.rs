@@ -28,10 +28,13 @@
 //!   dispatcher return paths until consumed.
 //!
 //! Deviations, stated explicitly:
-//! - No iptables fallback, no full-cone NAT, no GSO/batch IO
-//!   (packet-IO batch), no platform bridge session
+//! - No iptables fallback, no full-cone NAT, no platform
+//!   bridge session
 //!   (Android/host-provided fd), no darwin pf / Windows
 //!   WinDivert backend (explicit start error off Linux).
+//!   Packet IO is burst-batched (batch 4); GSO stays off —
+//!   the bridge MTU is 65535, above the upstream
+//!   `tunMTU < 49152` GSO threshold.
 //! - Egress resync is a 5s poll comparing desired vs kernel
 //!   route counts, not an interface-monitor callback.
 //! - IPv6 setup failure disables the IPv6 port instead of
@@ -315,6 +318,14 @@ mod linux {
                 std::io::Error::last_os_error()
             )));
         }
+        // Nonblocking for burst reads (batch 4).
+        // SAFETY: fcntl on the owned fd.
+        unsafe {
+            let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
         let read_file = file
             .try_clone()
             .map_err(|e| msg(format!("bridge outbound {tag}: dup fd: {e}")))?;
@@ -400,22 +411,26 @@ mod linux {
                 if rc <= 0 {
                     continue;
                 }
-                match read_file.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let mut packet = buf[..n].to_vec();
-                        fix_return_checksum(&mut packet);
-                        if let Some(port) = weak.upgrade() {
-                            let returns = port.returns.lock().unwrap().clone();
-                            for return_path in &returns {
-                                if return_path.return_packet(&packet) {
-                                    break;
+                // Burst drain (fd is nonblocking).
+                for _ in 0..transport::packet_io::PACKET_BATCH_SIZE {
+                    match read_file.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            let mut packet = buf[..n].to_vec();
+                            fix_return_checksum(&mut packet);
+                            if let Some(port) = weak.upgrade() {
+                                let returns = port.returns.lock().unwrap().clone();
+                                for return_path in &returns {
+                                    if return_path.return_packet(&packet) {
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return,
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
                 }
             }
         });
@@ -914,8 +929,15 @@ mod linux {
                 if packet.is_empty() || packet.len() > 65535 {
                     continue;
                 }
-                file.write_all(packet)
-                    .map_err(|e| msg(format!("bridge tun write: {e}")))?;
+                match file.write_all(packet) {
+                    Ok(()) => {}
+                    // Backlog full: drop the frame, keep the
+                    // batch going (sing-tun frame-drop path).
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(error) => {
+                        return Err(msg(format!("bridge tun write: {error}")));
+                    }
+                }
             }
             Ok(())
         }

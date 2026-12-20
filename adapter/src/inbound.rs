@@ -1,6 +1,18 @@
 use common::CoreError;
 use option::TunOptions;
+use std::sync::atomic::AtomicU8;
+use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// One device queue of a multi-queue TUN (sing-tun
+/// `stack_go_io_linux.go` per-queue platform IO): packets the
+/// kernel steered to this queue arrive on `rx`; egress for
+/// flows hashed to this queue leaves on `tx`. The first
+/// queue is the channel's own `tx`/`rx` pair.
+pub struct PacketQueue {
+    pub tx: mpsc::Sender<Vec<u8>>,
+    pub rx: mpsc::Receiver<Vec<u8>>,
+}
 
 /// One raw IP packet per message, both directions. This is the host
 /// boundary: Android VpnService fd, desktop TUN fd, or an in-memory
@@ -8,6 +20,20 @@ use tokio::sync::mpsc;
 pub struct PacketChannel {
     pub tx: mpsc::Sender<Vec<u8>>,
     pub rx: mpsc::Receiver<Vec<u8>>,
+    /// Additional device queues beyond the first (Linux
+    /// `multi_queue`, IFF_MULTI_QUEUE). Empty for single-queue
+    /// devices and every host fd (Android VpnService has one
+    /// queue). The stack runs one engine per queue and hashes
+    /// flows across them.
+    pub extra_queues: Vec<PacketQueue>,
+    /// Host memory-pressure source (sing-tun
+    /// `StackOptions.MemoryPressure`): 0 none, 1 warning,
+    /// 2 critical — the oom-killer service state
+    /// (`service/oomkiller`, armed/triggered). `None` when no
+    /// oom-killer service is configured, as upstream passes a
+    /// nil callback then. The engine injects its shared state
+    /// before starting the stack; hosts may set their own.
+    pub memory_pressure: Option<Arc<AtomicU8>>,
     /// Platform teardown guard: dropped when the channel (and
     /// thus the TUN stack task owning it) goes away. The Linux
     /// desktop platform parks its route/rule cleanup here so
@@ -27,14 +53,23 @@ impl PacketChannel {
             PacketChannel {
                 tx: a_tx,
                 rx: a_rx,
+                extra_queues: Vec::new(),
+                memory_pressure: None,
                 close_guard: None,
             },
             PacketChannel {
                 tx: b_tx,
                 rx: b_rx,
+                extra_queues: Vec::new(),
+                memory_pressure: None,
                 close_guard: None,
             },
         )
+    }
+
+    /// Total device queues including the first.
+    pub fn queue_count(&self) -> usize {
+        1 + self.extra_queues.len()
     }
 }
 

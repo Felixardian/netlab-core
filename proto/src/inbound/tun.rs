@@ -40,6 +40,21 @@
 //! engine by channels. See TUN.md for engine semantics and
 //! stated deviations.
 //!
+//! Packet IO (batch 4, sing-tun `stack_go_io_linux.go` /
+//! `tun_offload*.go` / `stack_go_profile.go` /
+//! `stack_go_ring.go` semantics): ingress drains in batches
+//! of the buffer profile's `readBatch` (full 64 / compact
+//! 32), one TCP engine per device queue with symmetric
+//! flow hashing (Linux `multi_queue`; host/Android fds are
+//! single-queue), egress leaves on the flow's queue and the
+//! Linux fd pump GRO-coalesces / GSO-splits virtio
+//! aggregates. Buffer profile is the platform default
+//! (compact iOS, full else — no sing-box config surface
+//! selects it upstream); host memory pressure comes from
+//! the oom-killer service state (Warning caps receive
+//! growth, Critical shrinks to base and drops pooled slab
+//! buffers).
+//!
 //! Explicit deviations / unimplemented (error, never silent):
 //! - Only stack ""/"go" (userspace). "system"/"gvisor"/"mixed" error
 //!   at start (official falls back when built without gVisor; we do
@@ -126,15 +141,16 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+use transport::packet_io::{flow_hash, SlabPool, PACKET_BATCH_SIZE};
 use transport::stack::{parse_ip, QueueDevice, PROTO_ICMPV4, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
-use transport::tcp_engine::{ConnId, TcpEngine, TcpEngineConfig};
+use transport::tcp_engine::{BufferProfile, ConnId, MemoryPressure, TcpEngine, TcpEngineConfig};
 
 pub use adapter::PacketChannel as TunPacketChannel;
 
@@ -145,6 +161,8 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> PacketChannel {
     let PacketChannel {
         tx,
         mut rx,
+        extra_queues: _,
+        memory_pressure: _,
         close_guard: _,
     } = kernel;
     // SAFETY: caller transfers ownership of a valid TUN fd.
@@ -203,9 +221,27 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> PacketChannel {
         // fd; the host closes its original separately.
     });
     std::thread::spawn(move || {
-        while let Some(packet) = rx.blocking_recv() {
+        // Batch drain: one wakeup writes up to
+        // PACKET_BATCH_SIZE queued packets. The host fd has
+        // no virtio header (Android VpnService / desktop fd
+        // handed over by the host), so each packet is still
+        // one write — writev would merge them into a single
+        // packet. GSO/GRO applies to the Linux-owned TUN in
+        // engine::linux_tun, as upstream enables it only
+        // without a platform interface.
+        'outer: while let Some(packet) = rx.blocking_recv() {
             if write_half.write_all(&packet).is_err() {
                 break;
+            }
+            for _ in 1..PACKET_BATCH_SIZE {
+                match rx.try_recv() {
+                    Ok(packet) => {
+                        if write_half.write_all(&packet).is_err() {
+                            break 'outer;
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
         }
     });
@@ -242,6 +278,15 @@ pub struct TunStats {
     pub dispatcher_udp_returned: u64,
     pub dispatcher_udp_unmapped: u64,
     pub dispatcher_non_unicast_dropped: u64,
+    /// Device queues / per-queue engines (multi_queue).
+    pub queue_count: u64,
+    /// Ingress batches drained from the packet channel(s)
+    /// and packets they carried (packet-IO batch).
+    pub ingress_batches: u64,
+    pub ingress_batch_packets: u64,
+    /// Current host memory pressure: 0 none, 1 warning,
+    /// 2 critical (sing-tun MemoryPressure).
+    pub memory_pressure: u64,
 }
 
 #[derive(Default)]
@@ -261,6 +306,10 @@ struct StatsInner {
     icmp_dropped: AtomicU64,
     fragments_dropped: AtomicU64,
     fragments_reassembled: AtomicU64,
+    queue_count: AtomicU64,
+    ingress_batches: AtomicU64,
+    ingress_batch_packets: AtomicU64,
+    memory_pressure: AtomicU64,
     dispatcher: std::sync::Mutex<Option<std::sync::Weak<FlowDispatcher>>>,
 }
 
@@ -303,6 +352,10 @@ impl StatsInner {
             dispatcher_udp_returned: dispatcher.udp_returned,
             dispatcher_udp_unmapped: dispatcher.udp_unmapped,
             dispatcher_non_unicast_dropped: dispatcher.non_unicast_dropped,
+            queue_count: self.queue_count.load(Ordering::Relaxed),
+            ingress_batches: self.ingress_batches.load(Ordering::Relaxed),
+            ingress_batch_packets: self.ingress_batch_packets.load(Ordering::Relaxed),
+            memory_pressure: self.memory_pressure.load(Ordering::Relaxed),
         }
     }
 }
@@ -648,6 +701,9 @@ struct Flow {
     notified_eof: bool,
     /// Own-engine connection id (None on the smoltcp fallback).
     conn: Option<ConnId>,
+    /// Device queue / engine index owning this flow
+    /// (multi-queue flow hashing, batch 4).
+    queue: usize,
     close_write_sent: bool,
     /// Read chunks waiting for bridge channel room (own engine).
     pending_read: VecDeque<Vec<u8>>,
@@ -707,12 +763,50 @@ fn own_engine_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Queue index for a packet: symmetric flow hash over the
+/// 4-tuple (sing-tun per-queue engines; a flow and its
+/// replies always land on the same engine). Non-TCP/UDP
+/// packets hash on addresses + protocol.
+fn queue_for_packet(packet: &[u8], queues: usize) -> usize {
+    if queues <= 1 {
+        return 0;
+    }
+    let Some(parsed) = parse_ip(packet) else {
+        return 0;
+    };
+    let payload = &packet[parsed.payload_offset.min(packet.len())..];
+    let (src_port, dst_port) =
+        if matches!(parsed.protocol, PROTO_TCP | PROTO_UDP) && payload.len() >= 4 {
+            (
+                u16::from_be_bytes([payload[0], payload[1]]),
+                u16::from_be_bytes([payload[2], payload[3]]),
+            )
+        } else {
+            (0, 0)
+        };
+    (flow_hash(parsed.src, src_port, parsed.dst, dst_port, parsed.protocol) % queues as u64)
+        as usize
+}
+
+/// Send one egress packet on its flow's queue.
+fn send_egress(host_txs: &[mpsc::Sender<Vec<u8>>], packet: Vec<u8>, stats: &Arc<StatsInner>) {
+    if packet.is_empty() {
+        return;
+    }
+    let queue = queue_for_packet(&packet, host_txs.len());
+    stats.packets_out.fetch_add(1, Ordering::Relaxed);
+    let _ = host_txs[queue].try_send(packet);
+}
+
 fn drain_engine(
     tcp_engine: &mut Option<TcpEngine>,
     host_tx: &mpsc::Sender<Vec<u8>>,
     stats: &Arc<StatsInner>,
 ) {
     if let Some(engine) = tcp_engine.as_mut() {
+        // Engine output is already a batch; hand it to the
+        // queue channel in one drain (the fd pump coalesces
+        // GRO aggregates from consecutive packets).
         for packet in engine.take_output() {
             stats.packets_out.fetch_add(1, Ordering::Relaxed);
             let _ = host_tx.try_send(packet);
@@ -721,17 +815,19 @@ fn drain_engine(
     }
 }
 
-/// Hand one packet to the TCP stack (own engine or smoltcp).
+/// Hand one packet to the TCP stack (own engine of its
+/// hashed queue, or the single smoltcp fallback).
 #[allow(clippy::too_many_arguments)]
 fn stack_ingress(
-    tcp_engine: &mut Option<TcpEngine>,
+    tcp_engines: &mut [Option<TcpEngine>],
     device: &mut QueueDevice,
     packet: Vec<u8>,
     now_ms: u64,
-    host_tx: &mpsc::Sender<Vec<u8>>,
+    host_txs: &[mpsc::Sender<Vec<u8>>],
     stats: &Arc<StatsInner>,
 ) {
-    match tcp_engine.as_mut() {
+    let queue = queue_for_packet(&packet, tcp_engines.len());
+    match tcp_engines[queue].as_mut() {
         Some(engine) => {
             match parse_ip(&packet).map(|p| p.protocol) {
                 Some(PROTO_TCP) => engine.input(&packet, now_ms),
@@ -745,17 +841,14 @@ fn stack_ingress(
                     if echo {
                         // Local-stack echo (tun/hijack address).
                         let reply = build_icmp_echo_reply(&packet);
-                        if !reply.is_empty() {
-                            stats.packets_out.fetch_add(1, Ordering::Relaxed);
-                            let _ = host_tx.try_send(reply);
-                        }
+                        send_egress(host_txs, reply, stats);
                     } else {
                         engine.input_icmp(&packet, now_ms);
                     }
                 }
                 _ => {}
             }
-            drain_engine(tcp_engine, host_tx, stats);
+            drain_engine(&mut tcp_engines[queue], &host_txs[queue], stats);
         }
         None => device.rx.push_back(packet),
     }
@@ -941,12 +1034,67 @@ async fn run_stack(
 ) {
     let PacketChannel {
         tx: host_tx,
-        rx: mut host_rx,
+        rx: host_rx,
+        extra_queues,
+        memory_pressure: pressure_source,
         // Held for the stack task's lifetime: dropping it runs
         // platform teardown (Linux route/rule cleanup) when the
         // task ends or is aborted on shutdown.
         close_guard: _close_guard,
     } = channel;
+    // Multi-queue (sing-tun stack_go_io_linux.go): one engine
+    // per device queue, flows hashed across them. Ingress
+    // from every queue merges into one batch channel (the
+    // kernel already steered by flow; hashing here keeps a
+    // flow on one engine even when a queue delivers a packet
+    // the kernel steered elsewhere — sing-tun's inject
+    // handover). Egress leaves on the flow's queue.
+    let mut host_txs = vec![host_tx];
+    let mut queue_rxs = vec![host_rx];
+    for queue in extra_queues {
+        host_txs.push(queue.tx);
+        queue_rxs.push(queue.rx);
+    }
+    let queue_count = host_txs.len();
+    stats
+        .queue_count
+        .store(queue_count as u64, Ordering::Relaxed);
+    let (ingress_tx, mut ingress_rx) = mpsc::channel::<Vec<u8>>(4096);
+    for mut queue_rx in queue_rxs {
+        let ingress_tx = ingress_tx.clone();
+        tokio::spawn(async move {
+            // Exit when the stack task goes away even if the
+            // queue is idle, so the queue rx drops and the fd
+            // pump reader sees its channel close (stop/reload
+            // must not leak the interface).
+            loop {
+                tokio::select! {
+                    packet = queue_rx.recv() => {
+                        let Some(packet) = packet else { break };
+                        if ingress_tx.send(packet).await.is_err() {
+                            break;
+                        }
+                    }
+                    () = ingress_tx.closed() => break,
+                }
+            }
+        });
+    }
+    drop(ingress_tx);
+    // Buffer profile (sing-tun stack_go_profile.go): no
+    // sing-box config surface selects it upstream
+    // (StackOptions.BufferProfile is unset by
+    // protocol/tun/inbound.go), so the platform default
+    // applies — compact on iOS, full elsewhere. Its values
+    // drive the ingress batch size, slab low-water mark and
+    // idle buffer release below, and each engine's receive/
+    // transmit/flow capacities.
+    let profile = BufferProfile::platform_default();
+    let profile_params = profile.params();
+    let mut slab = SlabPool::new(profile_params.slab_pool_low_water);
+    let mut batch_buffers: Vec<Vec<u8>> = Vec::new();
+    let mut current_pressure = MemoryPressure::None;
+    let mut last_ingress = Instant::now();
     // protocol/tun/inbound.go MTU default (non-Android/non-NE): 65535.
     let mtu = if options.mtu == 0 {
         65535usize
@@ -1050,29 +1198,38 @@ async fn run_stack(
                 Some(std::net::Ipv4Addr::from((u32::from(v4) & mask) | !mask))
             }),
         },
-        host_tx.clone(),
+        host_txs[0].clone(),
     );
     *stats.dispatcher.lock().unwrap() = Some(Arc::downgrade(&dispatcher));
     let (judged_tx, mut judged_rx) = mpsc::channel::<Vec<DispatchOutput>>(1024);
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows: HashMap<SocketHandle, Flow> = HashMap::new();
-    let mut tcp_engine: Option<TcpEngine> = if own_engine_enabled() {
+    let own_engine = own_engine_enabled();
+    if own_engine {
         engine.log(
             common::LogLevel::Info,
             format!(
-                "tun[{tag}] tcp engine: own (smoltcp fallback via SING_BOX_TUN_TCP_ENGINE=smoltcp)"
+                "tun[{tag}] tcp engine: own, {queue_count} queue(s), profile {profile:?} \
+                 (smoltcp fallback via SING_BOX_TUN_TCP_ENGINE=smoltcp)"
             ),
         );
-        Some(TcpEngine::new(TcpEngineConfig {
-            mtu,
-            ..Default::default()
-        }))
-    } else {
-        None
-    };
+    }
+    // One engine per queue (sing-tun goEngine per platform
+    // IO); the smoltcp fallback stays single-stack.
+    let mut tcp_engines: Vec<Option<TcpEngine>> = (0..queue_count)
+        .map(|_| {
+            own_engine.then(|| {
+                TcpEngine::new(TcpEngineConfig {
+                    mtu,
+                    profile,
+                    ..Default::default()
+                })
+            })
+        })
+        .collect();
     let mut own_flows: HashMap<FlowKey, Flow> = HashMap::new();
-    let mut last_engine_stats = transport::tcp_engine::TcpEngineStats::default();
-    let mut flow_index: HashSet<FlowKey> = HashSet::new();
+    let mut last_engine_stats = vec![transport::tcp_engine::TcpEngineStats::default(); queue_count];
+    let mut flow_index: HashMap<FlowKey, usize> = HashMap::new();
     let mut fragments = FragmentCache::default();
     let mut last_sweep = Instant::now();
     let wake = Arc::new(tokio::sync::Notify::new());
@@ -1081,10 +1238,17 @@ async fn run_stack(
     while !stop.load(Ordering::Relaxed) {
         let now = SmolInstant::from_millis(started.elapsed().as_millis() as i64);
         let now_ms = started.elapsed().as_millis() as u64;
-        if let Some(engine_tcp) = tcp_engine.as_mut() {
-            // Own-engine service: bridge <-> engine per flow.
+        if own_engine {
+            // Own-engine service: bridge <-> engine per flow,
+            // each flow on its hashed queue's engine.
             let keys: Vec<FlowKey> = own_flows.keys().copied().collect();
             for key in keys {
+                let Some(queue) = own_flows.get(&key).map(|flow| flow.queue) else {
+                    continue;
+                };
+                let Some(engine_tcp) = tcp_engines[queue].as_mut() else {
+                    continue;
+                };
                 let Some(flow) = own_flows.get_mut(&key) else {
                     continue;
                 };
@@ -1118,21 +1282,26 @@ async fn run_stack(
                 if engine_tcp.is_established(conn) {
                     flow.established = true;
                 }
-                // Bridge -> engine (bounded by transmit profile).
+                // Bridge -> engine (bounded by transmit
+                // profile; chunk buffer from the slab pool,
+                // discarded instead of pooled under pressure).
                 while !flow.inbound.is_empty() {
                     let space = engine_tcp.write_space(conn);
                     if space == 0 {
                         break;
                     }
-                    let chunk: Vec<u8> = flow
-                        .inbound
-                        .drain(..flow.inbound.len().min(space).min(256 * 1024))
-                        .collect();
+                    let take = flow.inbound.len().min(space).min(256 * 1024);
+                    let mut chunk = slab.acquire(take);
+                    chunk.extend(flow.inbound.drain(..take));
                     let accepted = engine_tcp.write(conn, &chunk, now_ms);
-                    if accepted < chunk.len() {
+                    let short = accepted < chunk.len();
+                    if short {
                         for b in chunk[accepted..].iter().rev() {
                             flow.inbound.push_front(*b);
                         }
+                    }
+                    slab.release(chunk, current_pressure != MemoryPressure::None);
+                    if short {
                         break;
                     }
                 }
@@ -1173,19 +1342,24 @@ async fn run_stack(
                     }
                 }
             }
-            engine_tcp.poll(now_ms);
-            // Merge engine counters into tun stats.
-            let engine_stats = engine_tcp.stats();
-            stats.tcp_dropped_capacity.fetch_add(
-                engine_stats.syn_dropped_capacity - last_engine_stats.syn_dropped_capacity,
-                Ordering::Relaxed,
-            );
-            stats.tcp_evicted.fetch_add(
-                engine_stats.flows_evicted - last_engine_stats.flows_evicted,
-                Ordering::Relaxed,
-            );
-            last_engine_stats = engine_stats;
-            drain_engine(&mut tcp_engine, &host_tx, &stats);
+            for queue in 0..queue_count {
+                if let Some(engine_tcp) = tcp_engines[queue].as_mut() {
+                    engine_tcp.poll(now_ms);
+                    // Merge engine counters into tun stats.
+                    let engine_stats = engine_tcp.stats();
+                    stats.tcp_dropped_capacity.fetch_add(
+                        engine_stats.syn_dropped_capacity
+                            - last_engine_stats[queue].syn_dropped_capacity,
+                        Ordering::Relaxed,
+                    );
+                    stats.tcp_evicted.fetch_add(
+                        engine_stats.flows_evicted - last_engine_stats[queue].flows_evicted,
+                        Ordering::Relaxed,
+                    );
+                    last_engine_stats[queue] = engine_stats;
+                }
+                drain_engine(&mut tcp_engines[queue], &host_txs[queue], &stats);
+            }
             if last_sweep.elapsed() >= std::time::Duration::from_secs(1) {
                 last_sweep = Instant::now();
                 let expired: Vec<FlowKey> = own_flows
@@ -1198,7 +1372,7 @@ async fn run_stack(
                 for key in expired {
                     if let Some(flow) = own_flows.remove(&key) {
                         if let Some(conn) = flow.conn {
-                            if let Some(engine_tcp) = tcp_engine.as_mut() {
+                            if let Some(engine_tcp) = tcp_engines[flow.queue].as_mut() {
                                 engine_tcp.abort(conn, now_ms);
                             }
                         }
@@ -1215,7 +1389,41 @@ async fn run_stack(
                         format!("tun[{tag}] port selector range exhausted, rejecting flow"),
                     );
                 }
-                drain_engine(&mut tcp_engine, &host_tx, &stats);
+                for queue in 0..queue_count {
+                    drain_engine(&mut tcp_engines[queue], &host_txs[queue], &stats);
+                }
+                // Host memory pressure (oom-killer service
+                // state): Warning caps receive growth,
+                // Critical shrinks to the profile base and
+                // drops pooled buffers (sing-tun stack.go /
+                // stack_go_ring.go semantics).
+                let pressure = pressure_source
+                    .as_ref()
+                    .map(|source| MemoryPressure::from_u8(source.load(Ordering::Relaxed)))
+                    .unwrap_or_default();
+                if pressure != current_pressure {
+                    current_pressure = pressure;
+                    stats
+                        .memory_pressure
+                        .store(pressure.as_u8() as u64, Ordering::Relaxed);
+                    for engine_tcp in tcp_engines.iter_mut().flatten() {
+                        engine_tcp.set_memory_pressure(pressure);
+                    }
+                    slab.trim_idle(pressure != MemoryPressure::None);
+                    engine.log(
+                        common::LogLevel::Info,
+                        format!("tun[{tag}] memory pressure: {pressure:?}"),
+                    );
+                }
+                // Idle buffer release (profile readBufferIdle):
+                // a burst must not pin its peak footprint.
+                if last_ingress.elapsed()
+                    >= std::time::Duration::from_millis(profile_params.read_buffer_idle_ms)
+                {
+                    slab.trim_idle(current_pressure != MemoryPressure::None);
+                    batch_buffers.clear();
+                    batch_buffers.shrink_to_fit();
+                }
             }
         } else {
             // Service sockets: bridge buffer -> stack, stack -> bridge.
@@ -1340,15 +1548,17 @@ async fn run_stack(
 
             iface.poll(now, &mut device, &mut sockets);
             while let Some(packet) = device.tx.pop_front() {
-                stats.packets_out.fetch_add(1, Ordering::Relaxed);
-                if host_tx.try_send(packet).is_err() {
-                    // Host not draining; drop rather than stall the stack.
-                }
+                // Host not draining; drop rather than stall
+                // the stack (send_egress try_send).
+                send_egress(&host_txs, packet, &stats);
             }
         }
-        let delay = if let Some(engine_tcp) = tcp_engine.as_ref() {
-            engine_tcp
-                .next_deadline_ms()
+        let delay = if own_engine {
+            tcp_engines
+                .iter()
+                .flatten()
+                .filter_map(|engine_tcp| engine_tcp.next_deadline_ms())
+                .min()
                 .map(|deadline| std::time::Duration::from_millis(deadline.saturating_sub(now_ms)))
                 .unwrap_or(std::time::Duration::from_millis(100))
                 .min(std::time::Duration::from_millis(100))
@@ -1374,7 +1584,7 @@ async fn run_stack(
                     && flow
                         .conn
                         .map(|conn| {
-                            tcp_engine
+                            tcp_engines[flow.queue]
                                 .as_ref()
                                 .map(|engine_tcp| engine_tcp.write_space(conn) > 0)
                                 .unwrap_or(false)
@@ -1389,29 +1599,51 @@ async fn run_stack(
         };
         tokio::select! {
             biased;
-            packet = host_rx.recv() => {
-                let Some(packet) = packet else { break };
-                // One packet per iteration: batching ingress
-                // into device.rx panics smoltcp 0.12
-                // (window_to_update sequence underflow) under
-                // bulk load; see TUN.md baseline notes.
-                stats.packets_in.fetch_add(1, Ordering::Relaxed);
-                handle_packet(
-                    &engine, &tag, packet, &hijack_addrs, &local_addrs,
-                    &mut device, &mut sockets, &mut flows, &mut tcp_engine,
-                    &mut own_flows, now_ms, &mut flow_index,
-                    &mut fragments, &wake, &host_tx, &stats,
-                    udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
-                    &dispatcher, &judged_tx,
-                ).await;
+            packet = ingress_rx.recv() => {
+                let Some(first) = packet else { break };
+                // Packet-IO batch (sing-tun readBurst /
+                // profile readBatch): drain up to read_batch
+                // already-queued packets and dispatch them
+                // before servicing engines again, instead of
+                // one select wakeup per packet. The smoltcp
+                // fallback keeps one packet per iteration:
+                // batching ingress into device.rx panics
+                // smoltcp 0.12 (window_to_update sequence
+                // underflow) under bulk load; see TUN.md.
+                batch_buffers.clear();
+                batch_buffers.push(first);
+                if own_engine {
+                    while batch_buffers.len() < profile_params.read_batch {
+                        match ingress_rx.try_recv() {
+                            Ok(packet) => batch_buffers.push(packet),
+                            Err(_) => break,
+                        }
+                    }
+                }
+                stats.ingress_batches.fetch_add(1, Ordering::Relaxed);
+                stats
+                    .ingress_batch_packets
+                    .fetch_add(batch_buffers.len() as u64, Ordering::Relaxed);
+                last_ingress = Instant::now();
+                for packet in batch_buffers.drain(..) {
+                    stats.packets_in.fetch_add(1, Ordering::Relaxed);
+                    handle_packet(
+                        &engine, &tag, packet, &hijack_addrs, &local_addrs,
+                        &mut device, &mut sockets, &mut flows, &mut tcp_engines,
+                        &mut own_flows, now_ms, &mut flow_index,
+                        &mut fragments, &wake, &host_txs, &stats,
+                        udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
+                        &dispatcher, &judged_tx,
+                    ).await;
+                }
             }
             outputs = judged_rx.recv() => {
                 if let Some(outputs) = outputs {
                     execute_outputs(
                         &engine, &tag, outputs, &hijack_addrs,
-                        &mut device, &mut sockets, &mut flows, &mut tcp_engine,
+                        &mut device, &mut sockets, &mut flows, &mut tcp_engines,
                         &mut own_flows, now_ms, &mut flow_index,
-                        &wake, &host_tx, &stats,
+                        &wake, &host_txs, &stats,
                         udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
                         &dispatcher,
                     );
@@ -1756,13 +1988,13 @@ async fn handle_packet(
     device: &mut QueueDevice,
     sockets: &mut SocketSet<'_>,
     flows: &mut HashMap<SocketHandle, Flow>,
-    tcp_engine: &mut Option<TcpEngine>,
+    tcp_engines: &mut [Option<TcpEngine>],
     own_flows: &mut HashMap<FlowKey, Flow>,
     now_ms: u64,
-    flow_index: &mut HashSet<FlowKey>,
+    flow_index: &mut HashMap<FlowKey, usize>,
     fragments: &mut FragmentCache,
     wake: &Arc<tokio::sync::Notify>,
-    host_tx: &mpsc::Sender<Vec<u8>>,
+    host_txs: &[mpsc::Sender<Vec<u8>>],
     stats: &Arc<StatsInner>,
     udp_timeout: std::time::Duration,
     udp_mapping: adapter::NatBehavior,
@@ -1803,8 +2035,8 @@ async fn handle_packet(
     if parsed.protocol == PROTO_TCP && payload.len() >= 20 {
         let src_port = u16::from_be_bytes([payload[0], payload[1]]);
         let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
-        if flow_index.contains(&((parsed.src, src_port), (parsed.dst, dst_port))) {
-            stack_ingress(tcp_engine, device, packet, now_ms, host_tx, stats);
+        if flow_index.contains_key(&((parsed.src, src_port), (parsed.dst, dst_port))) {
+            stack_ingress(tcp_engines, device, packet, now_ms, host_txs, stats);
             return;
         }
     }
@@ -1824,7 +2056,7 @@ async fn handle_packet(
         Begin::Unhandled(packet) => {
             // Non-flow packet (other protocol / non-echo
             // ICMP): stack path (PMTU etc.).
-            stack_ingress(tcp_engine, device, packet, now_ms, host_tx, stats);
+            stack_ingress(tcp_engines, device, packet, now_ms, host_txs, stats);
         }
         Begin::Outputs(outputs) => execute_outputs(
             engine,
@@ -1834,12 +2066,12 @@ async fn handle_packet(
             device,
             sockets,
             flows,
-            tcp_engine,
+            tcp_engines,
             own_flows,
             now_ms,
             flow_index,
             wake,
-            host_tx,
+            host_txs,
             stats,
             udp_timeout,
             udp_mapping,
@@ -1910,7 +2142,7 @@ async fn handle_packet(
 /// creates the smoltcp flow, accepted UDP/ICMP spawn the
 /// engine paths, DNS hijack spawns the exchange, synthesized
 /// replies go back to the host.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::map_entry)]
 fn execute_outputs(
     engine: &Arc<dyn DialContext>,
     tag: &str,
@@ -1919,12 +2151,12 @@ fn execute_outputs(
     device: &mut QueueDevice,
     sockets: &mut SocketSet<'_>,
     flows: &mut HashMap<SocketHandle, Flow>,
-    tcp_engine: &mut Option<TcpEngine>,
+    tcp_engines: &mut [Option<TcpEngine>],
     own_flows: &mut HashMap<FlowKey, Flow>,
     now_ms: u64,
-    flow_index: &mut HashSet<FlowKey>,
+    flow_index: &mut HashMap<FlowKey, usize>,
     wake: &Arc<tokio::sync::Notify>,
-    host_tx: &mpsc::Sender<Vec<u8>>,
+    host_txs: &[mpsc::Sender<Vec<u8>>],
     stats: &Arc<StatsInner>,
     udp_timeout: std::time::Duration,
     udp_mapping: adapter::NatBehavior,
@@ -1936,10 +2168,7 @@ fn execute_outputs(
         match output {
             DispatchOutput::Consumed => {}
             DispatchOutput::Reply(reply) => {
-                if !reply.is_empty() {
-                    stats.packets_out.fetch_add(1, Ordering::Relaxed);
-                    let _ = host_tx.try_send(reply);
-                }
+                send_egress(host_txs, reply, stats);
             }
             DispatchOutput::Stack { packet, verdict } => {
                 let Some(parsed) = parse_ip(&packet) else {
@@ -1950,15 +2179,16 @@ fn execute_outputs(
                     && payload.len() >= 20
                     && payload[13] & 0x02 != 0
                     && payload[13] & 0x10 == 0;
-                if is_syn && verdict.is_some() && tcp_engine.is_some() {
+                let queue = queue_for_packet(&packet, tcp_engines.len());
+                if is_syn && verdict.is_some() && tcp_engines[queue].is_some() {
                     let src_port = u16::from_be_bytes([payload[0], payload[1]]);
                     let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
                     let key = ((parsed.src, src_port), (parsed.dst, dst_port));
-                    if !flow_index.contains(&key) {
-                        let conn = tcp_engine
+                    if !flow_index.contains_key(&key) {
+                        let conn = tcp_engines[queue]
                             .as_mut()
                             .and_then(|engine_tcp| engine_tcp.accept_syn(&packet, now_ms));
-                        drain_engine(tcp_engine, host_tx, stats);
+                        drain_engine(&mut tcp_engines[queue], &host_txs[queue], stats);
                         let Some(conn) = conn else {
                             // Capacity: SYN dropped silently
                             // (counted in engine stats).
@@ -1966,7 +2196,7 @@ fn execute_outputs(
                         };
                         let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
                         let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(8);
-                        flow_index.insert(key);
+                        flow_index.insert(key, queue);
                         own_flows.insert(
                             key,
                             Flow {
@@ -1978,6 +2208,7 @@ fn execute_outputs(
                                 bridge_eof: false,
                                 notified_eof: false,
                                 conn: Some(conn),
+                                queue,
                                 close_write_sent: false,
                                 pending_read: VecDeque::new(),
                                 created: Instant::now(),
@@ -2004,7 +2235,7 @@ fn execute_outputs(
                     let src_port = u16::from_be_bytes([payload[0], payload[1]]);
                     let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
                     let known =
-                        flow_index.contains(&((parsed.src, src_port), (parsed.dst, dst_port)));
+                        flow_index.contains_key(&((parsed.src, src_port), (parsed.dst, dst_port)));
                     if !known {
                         match admit_flow(flows, MAX_TCP_FLOWS) {
                             Admission::Admit => {}
@@ -2037,7 +2268,7 @@ fn execute_outputs(
                         let handle = sockets.add(socket);
                         let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
                         let (to_stack, from_bridge) = mpsc::channel::<FlowMsg>(8);
-                        flow_index.insert(((parsed.src, src_port), (parsed.dst, dst_port)));
+                        flow_index.insert(((parsed.src, src_port), (parsed.dst, dst_port)), 0);
                         flows.insert(
                             handle,
                             Flow {
@@ -2049,6 +2280,7 @@ fn execute_outputs(
                                 bridge_eof: false,
                                 notified_eof: false,
                                 conn: None,
+                                queue: 0,
                                 close_write_sent: false,
                                 pending_read: VecDeque::new(),
                                 created: Instant::now(),
@@ -2070,7 +2302,7 @@ fn execute_outputs(
                         ));
                     }
                 }
-                stack_ingress(tcp_engine, device, packet, now_ms, host_tx, stats);
+                stack_ingress(tcp_engines, device, packet, now_ms, host_txs, stats);
             }
             DispatchOutput::Dns { packet } => {
                 let Some(parsed) = parse_ip(&packet) else {
@@ -2085,7 +2317,7 @@ fn execute_outputs(
                 stats.udp_dns_hijacked.fetch_add(1, Ordering::Relaxed);
                 let engine = engine.clone();
                 let tag = tag.to_string();
-                let host_tx = host_tx.clone();
+                let host_txs = host_txs.to_vec();
                 let stats = stats.clone();
                 let query = payload[8..].to_vec();
                 let (dst_ip, src_ip) = (parsed.dst, parsed.src);
@@ -2120,10 +2352,7 @@ fn execute_outputs(
                     };
                     if !resp.is_empty() {
                         let reply = build_udp_packet(dst_ip, dst_port, src_ip, src_port, &resp);
-                        if !reply.is_empty() {
-                            stats.packets_out.fetch_add(1, Ordering::Relaxed);
-                            let _ = host_tx.try_send(reply);
-                        }
+                        send_egress(&host_txs, reply, &stats);
                     }
                 });
             }
@@ -2143,7 +2372,7 @@ fn execute_outputs(
                 let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
                 let engine = engine.clone();
                 let tag = tag.to_string();
-                let host_tx = host_tx.clone();
+                let host_txs = host_txs.to_vec();
                 let stats = stats.clone();
                 let src = (parsed.src, src_port);
                 // Pre-match handoff destination (override /
@@ -2169,7 +2398,7 @@ fn execute_outputs(
                         }))
                     }
                     None => adapter::ReplySink::Tun {
-                        host_tx: host_tx.clone(),
+                        host_tx: host_txs[queue_for_packet(&packet, host_txs.len())].clone(),
                         client: src,
                     },
                 };
@@ -2222,7 +2451,7 @@ fn execute_outputs(
                 let data = payload[8..].to_vec();
                 let engine = engine.clone();
                 let tag = tag.to_string();
-                let host_tx = host_tx.clone();
+                let host_txs = host_txs.to_vec();
                 let stats = stats.clone();
                 let (src, dst) = (parsed.src, parsed.dst);
                 tokio::spawn(async move {
@@ -2232,8 +2461,7 @@ fn execute_outputs(
                     {
                         Ok(Some(reply)) if !reply.is_empty() => {
                             stats.icmp_forwarded.fetch_add(1, Ordering::Relaxed);
-                            stats.packets_out.fetch_add(1, Ordering::Relaxed);
-                            let _ = host_tx.try_send(reply);
+                            send_egress(&host_txs, reply, &stats);
                         }
                         Ok(_) => {
                             stats.icmp_dropped.fetch_add(1, Ordering::Relaxed);
@@ -2354,6 +2582,7 @@ mod dns_hijack_tests {
             bridge_eof: false,
             notified_eof: false,
             conn: None,
+            queue: 0,
             close_write_sent: false,
             pending_read: VecDeque::new(),
             created: Instant::now() - age,

@@ -13,6 +13,7 @@ pub mod cert_store;
 pub mod ech_server;
 pub mod hpke;
 pub mod mux;
+pub mod packet_io;
 pub mod quic;
 pub mod realm;
 pub mod record_io;

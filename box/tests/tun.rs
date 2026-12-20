@@ -6,7 +6,7 @@
 //! never index unchecked: a malformed packet parses to `None`,
 //! it does not panic the test.
 
-use singbox::tun::{PacketChannel, TunHandle, TunStats};
+use singbox::tun::{PacketChannel, PacketQueue, TunHandle, TunStats};
 use singbox::Engine;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -720,6 +720,112 @@ async fn tun_tcp_flow_via_memory_channel_to_direct_echo() {
     let stats = handle.stats();
     assert_eq!(stats.tcp_flows, 1);
     assert!(stats.packets_in >= 3 && stats.packets_out >= 3);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn tun_multi_queue_engines_and_memory_pressure() {
+    // Batch 4: three device queues (one engine each, flow
+    // hashing), ingress batching, and the host memory-
+    // pressure source (oom-killer state: 1 = Warning).
+    let echo = echo_server().await;
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in",
+        "address": ["172.19.0.1/24"], "mtu": 1500, "stack": "go"
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {"final": "direct"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (host0, mut kernel) = PacketChannel::pair();
+    let mut hosts = vec![host0];
+    for _ in 0..2 {
+        let (host_q, kernel_q) = PacketChannel::pair();
+        hosts.push(host_q);
+        kernel.extra_queues.push(PacketQueue {
+            tx: kernel_q.tx,
+            rx: kernel_q.rx,
+        });
+    }
+    let pressure = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(1));
+    kernel.memory_pressure = Some(pressure.clone());
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+
+    // SYN enters on queue 2; replies may leave on any queue
+    // (the flow's hashed queue), data re-enters on queue 0:
+    // hashing, not the arrival queue, owns the flow.
+    let client: IpAddr = Ipv4Addr::new(172, 19, 0, 3).into();
+    let server: IpAddr = Ipv4Addr::new(127, 0, 0, 1).into();
+    let isn = 7000u32;
+    hosts[2]
+        .tx
+        .send(tcp_segment_ip(
+            client,
+            23456,
+            server,
+            echo.port(),
+            isn,
+            0,
+            0x02,
+            &[],
+        ))
+        .await
+        .unwrap();
+    async fn recv_any_tcp(hosts: &mut [PacketChannel]) -> TcpView {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                for host in hosts.iter_mut() {
+                    while let Ok(packet) = host.rx.try_recv() {
+                        if let Some(view) = parse_tcp(&packet) {
+                            return view;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for TCP packet on any queue")
+    }
+    let synack = recv_any_tcp(&mut hosts).await;
+    assert_eq!(synack.flags & 0x12, 0x12, "expected SYN+ACK");
+    assert_eq!(synack.ack, isn + 1);
+    let payload = b"multi queue batch";
+    hosts[0]
+        .tx
+        .send(tcp_segment_ip(
+            client,
+            23456,
+            server,
+            echo.port(),
+            isn + 1,
+            synack.seq + 1,
+            0x18,
+            payload,
+        ))
+        .await
+        .unwrap();
+    let mut echoed = Vec::new();
+    while echoed.len() < payload.len() {
+        let view = recv_any_tcp(&mut hosts).await;
+        echoed.extend_from_slice(&view.payload);
+    }
+    assert_eq!(echoed, payload);
+
+    let stats = wait_for_stats(&handle, "memory pressure warning applied", |s| {
+        s.memory_pressure == 1
+    })
+    .await;
+    assert_eq!(stats.queue_count, 3);
+    assert_eq!(stats.tcp_flows, 1);
+    assert!(stats.ingress_batches >= 1 && stats.ingress_batch_packets >= 2);
+    // Pressure clears back to none.
+    pressure.store(0, std::sync::atomic::Ordering::Relaxed);
+    wait_for_stats(&handle, "memory pressure cleared", |s| {
+        s.memory_pressure == 0
+    })
+    .await;
     handle.shutdown().await;
 }
 

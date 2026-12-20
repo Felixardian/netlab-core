@@ -20,7 +20,7 @@ pub mod quic {
     pub use transport::quic::{salamander_decode, salamander_encode, varint_decode, varint_encode};
 }
 pub mod tun {
-    pub use adapter::PacketChannel;
+    pub use adapter::{PacketChannel, PacketQueue};
     pub use proto::inbound::tun::*;
 }
 pub mod udp {

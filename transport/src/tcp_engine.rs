@@ -74,19 +74,35 @@ impl BufferProfile {
         }
     }
     pub fn params(self) -> ProfileParams {
+        // sing-tun stack_go_profile.go goCompactProfile /
+        // goFullProfile, field for field.
         match self {
             BufferProfile::Compact => ProfileParams {
                 receive_base: 32 << 10,
                 receive_max: 256 << 10,
                 transmit_max: 512 << 10,
+                engine_burst_bytes: 256 << 10,
                 flow_capacity: 1024,
+                receive_batch_min: 4,
+                read_batch: 32,
+                read_buffer_idle_ms: 250,
+                descriptor_blocks: 8,
+                reassembly_entries: 4,
+                slab_pool_low_water: 8,
                 udp_nat_max: 4096,
             },
             BufferProfile::Full => ProfileParams {
                 receive_base: 64 << 10,
                 receive_max: 4 << 20,
                 transmit_max: 2 << 20,
+                engine_burst_bytes: 1 << 20,
                 flow_capacity: 16384,
+                receive_batch_min: 8,
+                read_batch: 64,
+                read_buffer_idle_ms: 1000,
+                descriptor_blocks: 32,
+                reassembly_entries: 8,
+                slab_pool_low_water: 128,
                 udp_nat_max: 16384,
             },
         }
@@ -98,17 +114,51 @@ pub struct ProfileParams {
     pub receive_base: u64,
     pub receive_max: u64,
     pub transmit_max: u64,
+    /// Per-engine service burst budget (packet-IO batch).
+    pub engine_burst_bytes: usize,
     pub flow_capacity: usize,
+    pub receive_batch_min: usize,
+    /// Packets drained per ingress batch.
+    pub read_batch: usize,
+    /// Idle time after which pooled read buffers release.
+    pub read_buffer_idle_ms: u64,
+    pub descriptor_blocks: u32,
+    pub reassembly_entries: usize,
+    /// Slab pool low-water mark kept across idle trims.
+    pub slab_pool_low_water: usize,
     pub udp_nat_max: u32,
 }
 
-/// sing-tun `MemoryPressure` (stack.go).
+/// sing-tun `MemoryPressure` (stack.go). The host source is
+/// the oom-killer service (`service/oomkiller`): its timer
+/// pressure state maps armed -> Warning, triggered ->
+/// Critical (`timer.go` memoryPressure), and
+/// `protocol/tun/inbound.go` passes `oomKiller.MemoryPressure`
+/// as the stack callback when the service exists. Values
+/// match the wire order so a shared `AtomicU8` can carry it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryPressure {
     #[default]
     None,
     Warning,
     Critical,
+}
+
+impl MemoryPressure {
+    pub fn from_u8(value: u8) -> Self {
+        match value {
+            1 => MemoryPressure::Warning,
+            2 => MemoryPressure::Critical,
+            _ => MemoryPressure::None,
+        }
+    }
+    pub fn as_u8(self) -> u8 {
+        match self {
+            MemoryPressure::None => 0,
+            MemoryPressure::Warning => 1,
+            MemoryPressure::Critical => 2,
+        }
+    }
 }
 
 /// Congestion control selection (sing-tun
@@ -2827,6 +2877,34 @@ mod tests {
         let out = e2.take_output();
         assert_eq!(out.len(), 1);
         assert_ne!(parse_segment(&out[0]).unwrap().flags & FLAG_RST, 0);
+    }
+
+    #[test]
+    fn profile_params_match_sing_tun_and_pressure_values() {
+        // stack_go_profile.go field for field.
+        let compact = BufferProfile::Compact.params();
+        assert_eq!(compact.engine_burst_bytes, 256 << 10);
+        assert_eq!(compact.receive_batch_min, 4);
+        assert_eq!(compact.read_batch, 32);
+        assert_eq!(compact.read_buffer_idle_ms, 250);
+        assert_eq!(compact.descriptor_blocks, 8);
+        assert_eq!(compact.reassembly_entries, 4);
+        assert_eq!(compact.slab_pool_low_water, 8);
+        assert_eq!(compact.udp_nat_max, 4096);
+        let full = BufferProfile::Full.params();
+        assert_eq!(full.engine_burst_bytes, 1 << 20);
+        assert_eq!(full.receive_batch_min, 8);
+        assert_eq!(full.read_batch, 64);
+        assert_eq!(full.read_buffer_idle_ms, 1000);
+        assert_eq!(full.descriptor_blocks, 32);
+        assert_eq!(full.reassembly_entries, 8);
+        assert_eq!(full.slab_pool_low_water, 128);
+        assert_eq!(full.udp_nat_max, 16384);
+        // oom-killer timer state -> MemoryPressure mapping.
+        assert_eq!(MemoryPressure::from_u8(0), MemoryPressure::None);
+        assert_eq!(MemoryPressure::from_u8(1), MemoryPressure::Warning);
+        assert_eq!(MemoryPressure::from_u8(2), MemoryPressure::Critical);
+        assert_eq!(MemoryPressure::Critical.as_u8(), 2);
     }
 
     #[test]

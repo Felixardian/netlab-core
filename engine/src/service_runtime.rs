@@ -8041,7 +8041,10 @@ async fn start_api(engine: &Arc<Engine>, service: &option::Service) -> Result<()
 /// Pressure state (oomkiller policy.go): 0 normal, 1 armed,
 /// 2 triggered.
 pub struct OomState {
-    pub pressure: AtomicU8,
+    /// Shared with TUN stacks as their memory-pressure
+    /// source (sing-tun StackOptions.MemoryPressure;
+    /// armed=1 Warning, triggered=2 Critical).
+    pub pressure: Arc<AtomicU8>,
     pub last_usage: AtomicU64,
     pub triggers: AtomicU64,
     pub recorder: Mutex<Option<Arc<OomRecorder>>>,
@@ -8053,7 +8056,7 @@ pub struct OomState {
 impl Default for OomState {
     fn default() -> Self {
         Self {
-            pressure: AtomicU8::new(0),
+            pressure: Arc::new(AtomicU8::new(0)),
             last_usage: AtomicU64::new(0),
             triggers: AtomicU64::new(0),
             recorder: Mutex::new(None),

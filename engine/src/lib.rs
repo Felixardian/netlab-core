@@ -4814,7 +4814,15 @@ impl Engine {
                             .await?;
                         platform.set_auto_redirect_port(port);
                     }
-                    let channel = platform.open_tun(&inbound.tag, options)?;
+                    let mut channel = platform.open_tun(&inbound.tag, options)?;
+                    // protocol/tun/inbound.go: the oom-killer
+                    // service state is the stack memory-
+                    // pressure source (nil upstream when the
+                    // service is absent; ours stays None=0
+                    // until the timer runs).
+                    if channel.memory_pressure.is_none() {
+                        channel.memory_pressure = Some(self.oom_state.pressure.clone());
+                    }
                     let ctx: Arc<dyn DialContext> = self.clone();
                     proto::inbound::tun::start_tun_platform_applied(
                         ctx,
@@ -4847,8 +4855,11 @@ impl Engine {
     pub async fn start_tun(
         self: &Arc<Self>,
         tag: &str,
-        channel: adapter::PacketChannel,
+        mut channel: adapter::PacketChannel,
     ) -> Result<proto::inbound::tun::TunHandle, CoreError> {
+        if channel.memory_pressure.is_none() {
+            channel.memory_pressure = Some(self.oom_state.pressure.clone());
+        }
         let options = self
             .tun_options(tag)
             .ok_or_else(|| msg(format!("tun inbound not found: {tag}")))?;

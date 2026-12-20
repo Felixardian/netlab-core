@@ -10,7 +10,13 @@ Reference: official sing-box `option/tun.go`,
 `flow.go`, `flow_dispatch.go`, `flow_nat.go`, `flow_reject.go`,
 `flow_dns.go`, `flow_parse.go`, `flow_fragment.go`,
 `nfqueue_linux.go`, `stack_go_profile.go`,
-`stack_go_tcp_input.go` (semantics compared, not copied).
+`stack_go_tcp_input.go`, `tun_offload.go`,
+`tun_offload_linux.go`, `tun_linux_flags.go`,
+`stack_go_io_linux.go`, `stack_go_ring.go`,
+`stack_go_memory.go` (semantics compared, not copied);
+sing-box `protocol/tun/inbound.go` (GSO enablement,
+oom-killer memory-pressure callback) and
+`service/oomkiller` (armed/triggered pressure state).
 
 ## Data plane (userspace stack, all platforms)
 
@@ -36,8 +42,8 @@ Reference: official sing-box `option/tun.go`,
   close reason; group interrupt + clash close tear the flow
   down). Deviations: fragments are reassembled before
   dispatch (not judged per fragment), hijack-dns verdicts
-  are cached, no inspector callbacks, no batch/GSO relay
-  buffers (packet-IO batch).
+  are cached, no inspector callbacks. Relay buffers batch
+  at the packet-IO layer (batch 4, below).
 - Pre-match bypass: route/bypass to a flow outbound
   packet-forwards without terminating TCP — bridge outbound
   (Linux backend below), endpoints (WireGuard + generic
@@ -71,11 +77,16 @@ Reference: official sing-box `option/tun.go`,
   (profile base, doubling on drain to profile max /
   pressure limit; advertised edge never shrinks),
   compact/full buffer profiles with sing-tun values
-  (full: recv 64KiB-4MiB, xmit 2MiB, 16384 flows;
-  compact: 32KiB-256KiB, 512KiB, 1024 flows; iOS
-  compact default), memory-pressure hook
-  (Warning caps growth, Critical shrinks to base;
-  no host pressure source wired yet), chunk-move reads
+  field for field (full: recv 64KiB-4MiB, xmit 2MiB,
+  16384 flows, readBatch 64, slab low-water 128,
+  idle release 1s; compact: 32KiB-256KiB, 512KiB,
+  1024 flows, readBatch 32, low-water 8, 250ms; iOS
+  compact default, no config surface selects it
+  upstream), host memory pressure wired from the
+  oom-killer service state (armed = Warning caps
+  growth, triggered = Critical shrinks to base and
+  drops pooled slab buffers; no service = no pressure,
+  as upstream's nil callback), chunk-move reads
   (no copy engine->bridge; no kernel splice).
   smoltcp remains as fallback via
   `SING_BOX_TUN_TCP_ENGINE=smoltcp` until device parity.
@@ -97,7 +108,7 @@ Reference: official sing-box `option/tun.go`,
   ICMP inside endpoints drops (echo to stack address
   answered locally, other echo routed via the forwarder
   when configured). Deviations: no RACK/FRTO undo, pacing
-  only for BBR, no GSO/batch (batch 4), TimeWait 60s
+  only for BBR, TimeWait 60s
   vs sing-tun 5s fin-linger detach.
 - TCP flow table cap 16384 (sing-tun full-profile
   `flowCapacity` / dispatcher `flowTableCapacity`). At
@@ -174,6 +185,44 @@ Reference: official sing-box `option/tun.go`,
 - `address` may be empty (official has no default and no
   requirement outside the system stack). No DNS-hijack
   address or local ICMP answer is derived then.
+- Packet IO (batch 4, `transport/src/packet_io.rs`):
+  ingress drains in profile `readBatch` batches (own
+  engine; the smoltcp fallback stays one packet per
+  iteration, its 0.12 window_to_update panic under bulk
+  batching is unchanged), one TCP engine per device
+  queue with symmetric flow hashing (a flow and its
+  replies share an engine; egress leaves on the flow's
+  queue; the dispatcher return path writes queue 0, as
+  sing-tun's goWriteback), slab buffer pool with profile
+  low-water mark, pressure discard and idle trim.
+  Linux fd pump: burst reads (32 frames, nonblocking fd,
+  slab read slots), batch writes, GSO/GRO via
+  IFF_VNET_HDR + TUNSETOFFLOAD (CSUM|TSO4|TSO6|USO4|USO6)
+  when `protocol/tun/inbound.go` enables GSO (Linux, no
+  platform interface, stack ""/go/gvisor, MTU < 49152) —
+  ingress aggregates split to MTU packets with full
+  checksums (FIN/PSH last segment only, IPv4 ID
+  increments, NEEDS_CSUM completion), egress batches
+  GRO-coalesce consecutive same-flow TCP segments /
+  same-tuple UDP datagrams into one aggregate writev
+  (partial pseudo-header checksum); transmit offload is
+  probed on first aggregate write and disabled
+  device-wide on failure or EINVAL/EIO/EOPNOTSUPP, with
+  plain resend of the segments. TUN chardev has no
+  recvmmsg/sendmmsg; burst read + writev is the sing-tun
+  equivalent. Android/host fd path is unchanged except
+  writer batch drain (no virtio header — upstream enables
+  GSO only without a platform interface). Bridge TUN
+  (MTU 65535, above the GSO threshold) burst-reads and
+  batch-writes without offload. Deviations: the host
+  channel boundary is still one Vec per packet (slab
+  reuse covers fd slots, bridge-to-engine chunks and
+  batch slots, not channel messages); engines share one
+  stack task (per-queue flow tables, not per-queue
+  threads); GRO coalescing is consecutive-batch only
+  (no cross-batch table); endpoint stacks keep the
+  platform-default profile and have no pressure source
+  wired yet.
 
 ## Linux platform (`engine/src/linux_tun.rs`)
 
@@ -182,7 +231,10 @@ routing (iproute2), include/exclude interface/uid,
 route_address/route_exclude_address, `netns` (interface
 created/configured/torn down inside the named namespace),
 `multi_queue` (IFF_MULTI_QUEUE, one queue per CPU, EINVAL
-fallback to single queue on persistent devices),
+fallback to single queue on persistent devices, one
+engine per queue with flow hashing), GSO/GRO offload
+(IFF_VNET_HDR/TUNSETOFFLOAD under the inbound.go
+enablement rule),
 `auto_redirect` mark-mode subset (nftables inet table
 `sing-box`, sing-tun mark-mode structure: TCP REDIRECT to
 the redirect server with SO_ORIGINAL_DST, UDP marked and
@@ -194,7 +246,7 @@ Explicit errors (never silent): `auto_redirect_disable_mark_mode`
 combined with netns/loopback_address/route_*_set/
 include/exclude interface/uid/mac/exclude_mptcp,
 include/exclude package/android_user/mac, stack
-system/gvisor/mixed, GSO. DNS under auto_redirect is
+system/gvisor/mixed. DNS under auto_redirect is
 marked into the TUN stack like other UDP and hijacked by
 route rule (no nfqueue DNS interception, no
 Docker/bridge-ingress chains).
@@ -215,7 +267,7 @@ main-table host route to the port address, return packets
 checksum-fixed and offered to dispatcher return paths.
 Started before TUN inbounds; startup failure is explicit.
 Deviations: no iptables fallback, no full-cone NAT, no
-GSO/batch IO, no platform bridge session, darwin pf /
+platform bridge session, darwin pf /
 Windows WinDivert unimplemented (explicit start error),
 egress resync is a 5s poll, IPv6 setup failure disables
 the IPv6 port (as upstream).
@@ -230,7 +282,11 @@ layout, TCP/UDP/ICMP/IPv6 echo through packet forwarding,
 cleanup), accepted-UDP dispatcher session (one socket, two
 destinations, address-and-port filtering), multicast drop,
 WireGuard endpoint with tcp_congestion_control=bbr start
-(case I, batch 3). Sandboxes that EPERM non-loopback connect skip
+(case I, batch 3), packet-IO batch/GSO/GRO + multi-queue
+engines (case J, batch 4: queue/profile log, device
+queues, 4x1MiB TCP bulk + 50x1200B UDP, IPv6 echo;
+all matrix configs use MTU 1500, so every case now also
+runs the vnet-hdr data plane). Sandboxes that EPERM non-loopback connect skip
 the data-plane cases loudly; control-plane and cleanup
 still run.
 
@@ -274,8 +330,18 @@ real clients offer MSS. Debug/sandbox numbers are
 regression signals only. Batch 3 sandbox debug bench,
 4 flows 2s: 0.65 MiB/s, fairness 0.964, RTT p50 0.248ms
 (host load varies; no regression vs batch 2 signal).
+Batch 4 (packet IO) sandbox debug bench, same host and
+harness back-to-back (stash baseline vs batch), 4 flows
+2s: baseline 11.81 MiB/s, fairness 0.997, RTT p50
+0.115ms p95 0.230ms, RSS +16.6MiB; batch 4 two runs
+17.59 / 15.85 MiB/s, fairness 0.995/0.994, RTT p50
+0.157/0.128ms p95 3.195/0.239ms, RSS +15.9/+16.3MiB,
+ingress ~64 packets/batch. In-memory channel only: no
+TUN fd/GSO/multi-queue in this harness, debug build,
+shared sandbox CPU — regression signal, not a device
+throughput claim.
 
-## sing-tun 1:1 gap list (batches 1-3 done; rest pending)
+## sing-tun 1:1 gap list (batches 1-4 done; rest pending)
 
 Target: sing-tun as shipped in the SBR fork — default `go`
 stack is sing-tun's own engine on a gVisor-derived TCP/IP
@@ -314,14 +380,21 @@ internals.
   reassembly (bounded; v6 chain restriction remains).
 - Linux auto_route/strict_route policy-rule layout,
   route/exclude subtraction, uid/interface rules, cleanup.
-- netns device placement, multi_queue device queues
-  (merged into one stack, see below), empty `address`.
+- netns device placement, multi_queue device queues with
+  per-queue engines + flow hashing, empty `address`.
+- Packet IO (batch 4): ingress batching (profile
+  readBatch), burst fd reads, batch writes, GSO split /
+  GRO coalesce over IFF_VNET_HDR with the upstream
+  enablement rule and transmit-offload probe/disable,
+  slab pool with low-water/pressure/idle semantics,
+  buffer profiles field-for-field, oom-killer host
+  memory-pressure source (Warning/Critical).
 
 ### Gaps needing a self-written stack (data plane)
 - TCP engine residuals (batch 2 landed the engine):
   RACK/FRTO undo, cubic/BBR pacing parity, MPTCP
-  exclusion option handling, kernel splice, host
-  memory-pressure source wiring, device parity vs the
+  exclusion option handling, kernel splice, device
+  parity vs the
   smoltcp TUN fallback (fallback removal gate). Endpoint
   stacks migrated batch 3 (residuals: inner UDP > MTU
   drops, client-endpoint unsolicited TCP no RST, endpoint
@@ -337,20 +410,18 @@ internals.
   errors generated from flow state beyond dispatcher
   PTB/return/ingress translation remain; direct ping-port
   unknown non-echo types are untracked.
-- Packet IO: GSO/GRO (IFF_VNET_HDR, offload segmentation),
-  batch read/write, multi-queue engines with flow hashing
-  and per-engine flow tables, slab/arena buffer management,
-  idle buffer release. Today: one packet per channel
-  message (ingress batching panics smoltcp 0.12
-  window_to_update under bulk load, measured this batch),
-  merged queues. (Own engine buffers allocate on use,
-  bounded by profile transmit/receive caps; no per-flow
-  preallocation.)
+- Packet IO residuals (batch 4 landed the above): host
+  channel boundary is one Vec per packet (no slab across
+  the channel), engines share one stack task instead of
+  per-queue threads, GRO coalescing is consecutive-batch
+  only, no arena/mmap slab store, endpoint stacks have
+  no memory-pressure source, smoltcp fallback ingress
+  stays unbatched (0.12 window_to_update panic).
 - Stack options: `system` (kernel NAT/forwarding),
   `gvisor` (netstack), `mixed` (TCP system/UDP gvisor)
-  all error today instead of running. Buffer profile /
-  memory-pressure exist in the engine; no config/host
-  surface selects them yet (platform default only).
+  all error today instead of running. Buffer profile is
+  platform-default only, matching upstream (no sing-box
+  surface selects it).
 - Multicast forwarding has no config surface upstream
   (ForwardMulticast unset by sing-box/SBR); drop behavior
   matches. IncludeAllNetworks, interface monitor
@@ -398,8 +469,14 @@ internals.
    case I, bench, interop. Residuals above (engine UDP
    transport table, poll-based classification, proxy ICMP
    impossible upstream).
-4. Packet IO: batch + GSO/GRO + multi-queue engines,
-   buffer profiles/memory pressure.
+4. DONE (batch 4): packet IO batch + GSO/GRO (virtio
+   header, probe/disable) + multi-queue engines with
+   flow hashing + slab pool/idle release, buffer
+   profiles field-for-field, oom-killer memory-pressure
+   source. Gate: packet_io golden tests, tun-matrix
+   case J, bench, interop. Residuals above (channel
+   Vec boundary, single stack task, consecutive-batch
+   GRO, endpoint pressure).
 5. Stack options system/mixed (kernel forwarding NAT),
    gvisor-equivalent behavior is covered by (2) semantics;
    literal netstack is not portable to Rust.
