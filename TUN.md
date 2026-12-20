@@ -162,7 +162,13 @@ CI runs a short smoke in the `tun-matrix` job.
 
 Baseline numbers are recorded in the stage-4 report with
 their environment; re-run before/after any stack change and
-compare on the same host.
+compare on the same host. Batch 1 (dispatcher) CI debug
+smoke, same harness both runs: before (df4cdc3) 4 flows
+1.38 MiB/s, fairness 0.816, RTT p50 1.297ms; after
+(769a4b6) 2.44 MiB/s, fairness 0.751, RTT p50 1.178ms —
+no regression in the smoke; sandbox release bench was
+blocked by disk quota, so no same-host release comparison
+this batch.
 
 ## sing-tun 1:1 gap list (batch 1 done; rest pending)
 
