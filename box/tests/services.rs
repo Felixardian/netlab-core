@@ -1392,7 +1392,7 @@ async fn clash_api_slash_tags_in_providers() {
             {{"type":"selector","tag":"Proxy","outbounds":["direct"],"providers":["sub/one"],"default":"direct"}}
           ],
           "providers": [{{"type":"remote","tag":"sub/one","url":"http://{addr}/sub",
-                         "update_interval":"-1s"}}],
+                         "update_interval":"-1s","download_detour":"direct"}}],
           "route": {{
             "rule_set": [{{"type":"remote","tag":"geosite/google","format":"source",
                            "url":"http://{addr}/rs.json","update_interval":"1h",

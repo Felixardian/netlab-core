@@ -184,8 +184,19 @@ pub fn packet_channel_from_fd(fd: std::os::fd::RawFd) -> PacketChannel {
         memory_pressure: _,
         close_guard: _,
     } = kernel;
-    // SAFETY: caller transfers ownership of a valid TUN fd.
-    let mut read_half = unsafe { std::fs::File::from_raw_fd(fd) };
+    // Dup first: the host keeps its own handle (Android
+    // VpnService ParcelFileDescriptor, closed by the host on
+    // stop) while the kernel owns only this dup. Adopting the
+    // caller's fd number meant both sides closed the same
+    // number (double-close / fd-reuse hazard) and the VPN
+    // interface lived until every dup closed anyway.
+    // SAFETY: fd is a valid TUN fd for the call.
+    let dup_fd = unsafe { libc::dup(fd) };
+    if dup_fd < 0 {
+        return host;
+    }
+    // SAFETY: dup_fd is owned by us.
+    let mut read_half = unsafe { std::fs::File::from_raw_fd(dup_fd) };
     let mut write_half = match read_half.try_clone() {
         Ok(f) => f,
         Err(_) => return host,
