@@ -26,3 +26,13 @@
 | 是否确认偏差 | 已源码验证 |
 | 修复优先级/处理决定 | P2 + 已修复（`594510e`，校验/默认值全对齐、报错带规范化摘要、密钥只验存在不存储；残留：校验在 parse 期，官方在构造期） |
 
+
+### Update (s5-acme merged)
+
+ACME + cloudflare-origin-ca certificate_provider runtime
+landed (`engine/src/cert_provider.rs`): account key stored
+0600 under the provider data directory, api_token/account_key
+held in a Debug-redacted SecretString. Tailscale provider
+remains explicit-error (tailscale endpoint out of scope).
+Evidence: CI loopback/mock ACME tests; real ACME CA and
+real-device verification remain open.

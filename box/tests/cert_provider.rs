@@ -92,10 +92,14 @@ async fn mock_acme(http_challenge_port: u16) -> MockAcme {
         server_cert.der().to_vec(),
     )];
     let key = rustls::pki_types::PrivateKeyDer::try_from(server_key.serialize_der()).unwrap();
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .unwrap();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
@@ -377,10 +381,14 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
 
 /// TLS handshake to the inbound; returns leaf DER on success.
 async fn tls_leaf(addr: SocketAddr, sni: &str) -> Option<Vec<u8>> {
-    let config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
+    .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let stream = TcpStream::connect(addr).await.ok()?;
     let name = rustls::pki_types::ServerName::try_from(sni.to_string()).ok()?;

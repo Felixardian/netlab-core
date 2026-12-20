@@ -550,9 +550,8 @@ impl SigningKey {
                     (_, true) => &aws_lc_rs::signature::ECDSA_P384_SHA384_FIXED_SIGNING,
                     (_, false) => &aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
                 };
-                let key =
-                    aws_lc_rs::signature::EcdsaKeyPair::from_pkcs8(alg, &self.pkcs8_der)
-                        .map_err(|_| err())?;
+                let key = aws_lc_rs::signature::EcdsaKeyPair::from_pkcs8(alg, &self.pkcs8_der)
+                    .map_err(|_| err())?;
                 key.sign(&rng, message)
                     .map(|s| s.as_ref().to_vec())
                     .map_err(|_| err())
@@ -1625,8 +1624,7 @@ async fn cloudflare_dns_present(
         if create.status >= 300 || body["success"].as_bool() != Some(true) {
             return Err(msg(format!(
                 "acme: cloudflare dns01 create record: HTTP {} {}",
-                create.status,
-                body["errors"].to_string()
+                create.status, body["errors"]
             )));
         }
         let record_id = body["result"]["id"]
