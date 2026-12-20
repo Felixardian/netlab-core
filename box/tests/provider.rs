@@ -865,3 +865,65 @@ proxies:
     assert!(engine.endpoint_options("p/wg-node").is_some());
     let _ = std::fs::remove_file(&path);
 }
+
+/// remote.go loadCacheFile: when the subscription URL changes,
+/// neither the cache_file record nor the path cache file may be
+/// loaded — the provider refetches and the old subscription's
+/// nodes must not survive the restart.
+#[tokio::test]
+async fn remote_provider_url_change_refetches_instead_of_old_cache() {
+    let upstream = upstream_socks().await;
+    let subscription = |tag: &str| {
+        format!(
+            r#"{{"outbounds":[{{"type":"socks","tag":"{tag}","server":"127.0.0.1","server_port":{}}}]}}"#,
+            upstream.port()
+        )
+    };
+    let state = Arc::new(Mutex::new(RemoteState {
+        body: subscription("old-node"),
+        etag: "v1".into(),
+        status: 200,
+        ..Default::default()
+    }));
+    let server = remote_server(state.clone()).await;
+    let cache_path = temp_path("url-change-cache.txt");
+    let db_path = temp_path("url-change-cache.db");
+    let _ = std::fs::remove_file(&cache_path);
+    let _ = std::fs::remove_file(&db_path);
+    let config = |url_path: &str| {
+        format!(
+            r#"{{
+              "dns": {{"servers":[{{"type":"local","tag":"local"}}],"final":"local"}},
+              "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+              "outbounds": [{{"type":"direct","tag":"direct"}}],
+              "providers": [{{"type":"remote","tag":"p",
+                              "url":"http://{server}{url_path}",
+                              "path":{},
+                              "update_interval":"-1s",
+                              "download_detour":"direct"}}],
+              "route": {{"final":"direct"}},
+              "experimental": {{"cache_file": {{"enabled":true,"path":{}}}}}
+            }}"#,
+            serde_json::to_string(&cache_path.to_string_lossy()).unwrap(),
+            serde_json::to_string(&db_path.to_string_lossy()).unwrap()
+        )
+    };
+    let engine = Engine::new(option::parse(&config("/sub-a")).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/old-node"]);
+    drop(engine);
+
+    // Same cache files, new URL + new subscription content: the
+    // old cache must be ignored and the new nodes fetched.
+    {
+        let mut state = state.lock().unwrap();
+        state.body = subscription("new-node");
+        state.etag = "v2".into();
+        state.seen_if_none_match.clear();
+    }
+    let engine = Engine::new(option::parse(&config("/sub-b")).unwrap());
+    engine.start_inbounds().await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/new-node"]);
+    let _ = std::fs::remove_file(&cache_path);
+    let _ = std::fs::remove_file(&db_path);
+}

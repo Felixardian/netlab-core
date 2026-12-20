@@ -474,25 +474,31 @@ impl Engine {
                     if initial_path.is_some() && self.cache_file().is_none() {
                         return Err(msg("provider initial_path requires cache_file"));
                     }
-                    // remote.go loadCacheFile.
+                    // remote.go loadCacheFile: a URL-hash mismatch
+                    // returns not-loaded immediately — neither the
+                    // cache_file record nor the path cache file may
+                    // be loaded, the subscription is refetched.
+                    // (Loading the path file anyway kept the old
+                    // subscription's nodes after a URL change.)
                     let url_hash = crate::services::sha256_hash(url.as_bytes());
-                    let saved = self
+                    let saved_raw = self
                         .cache_file()
-                        .and_then(|cache| cache.load_subscription(&provider.tag))
-                        .filter(|saved| {
-                            if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
-                                self.log_tagged(
-                                    common::LogLevel::Info, "provider",
-                                    "cached outbound provider was downloaded from another URL, will refetch",
-                                );
-                                false
-                            } else {
-                                true
-                            }
-                        });
+                        .and_then(|cache| cache.load_subscription(&provider.tag));
+                    let url_mismatch = saved_raw.as_ref().is_some_and(|saved| {
+                        !saved.url_hash.is_empty() && saved.url_hash != url_hash
+                    });
+                    if url_mismatch {
+                        self.log_tagged(
+                            common::LogLevel::Info, "provider",
+                            "cached outbound provider was downloaded from another URL, will refetch",
+                        );
+                    }
+                    let saved = if url_mismatch { None } else { saved_raw };
                     let mut loaded_from_cache = false;
                     let mut cache_age: Option<Duration> = None;
-                    if let Some(cache_path) = path {
+                    if url_mismatch {
+                        // Refetch below; do not touch any cache.
+                    } else if let Some(cache_path) = path {
                         if let Ok(content) = std::fs::read_to_string(cache_path) {
                             let valid = match &saved {
                                 Some(saved) => {

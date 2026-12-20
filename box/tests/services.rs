@@ -1140,11 +1140,26 @@ async fn fakeip_mappings_survive_concurrent_queries_and_restart() {
 async fn clash_api_provider_refresh_and_selector_switch() {
     use std::sync::Mutex;
     let echo = echo_server().await;
+    // Upstream socks the subscription nodes point at.
+    let upstream = {
+        let options = option::parse(
+            r#"{"dns":{"servers":[{"type":"local","tag":"local"}],"final":"local"},
+                "inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}],
+                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        let engine = Engine::new(options);
+        let addrs = engine.start_inbounds().await.unwrap();
+        *addrs.values().next().unwrap()
+    };
+    let subscription = |tag: &str| {
+        format!(
+            r#"{{"outbounds":[{{"type":"socks","tag":"{tag}","server":"127.0.0.1","server_port":{}}}]}}"#,
+            upstream.port()
+        )
+    };
     // Mock subscription server with swappable body/status.
-    let state = Arc::new(Mutex::new((
-        200u16,
-        r#"{"outbounds":[{"type":"direct","tag":"node-a"}]}"#.to_string(),
-    )));
+    let state = Arc::new(Mutex::new((200u16, subscription("node-a"))));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sub_addr = listener.local_addr().unwrap();
     {
@@ -1167,11 +1182,12 @@ async fn clash_api_provider_refresh_and_selector_switch() {
     }
     let json = format!(
         r#"{{
+          "dns": {{"servers":[{{"type":"local","tag":"local"}}],"final":"local"}},
           "inbounds": [{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
           "outbounds": [
             {{"type":"direct","tag":"direct"}},
             {{"type":"selector","tag":"Proxy","outbounds":["direct"],"providers":["p"],"default":"direct"}},
-            {{"type":"urltest","tag":"auto","providers":["p"],"url":"http://{echo}/","interval":"3m"}}
+            {{"type":"urltest","tag":"auto","providers":["p"],"url":"http://{sub_addr}/generate_204","interval":"3m"}}
           ],
           "providers": [{{"type":"remote","tag":"p","url":"http://{sub_addr}/sub",
                          "update_interval":"-1s",
