@@ -1865,6 +1865,9 @@ mod tests {
         let mut system = base.clone();
         system.stack = "system".into();
         assert!(!gso_enabled(&system));
+        let mut mixed = base.clone();
+        mixed.stack = "mixed".into();
+        assert!(!gso_enabled(&mixed));
         let mut gvisor = base;
         gvisor.stack = "gvisor".into();
         assert!(gso_enabled(&gvisor));

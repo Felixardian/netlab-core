@@ -61,6 +61,11 @@ const TS_OPTION_LEN: usize = 12;
 pub enum BufferProfile {
     Compact,
     Full,
+    /// gVisor local stack (`stack_gvisor.go` isLocalStack:
+    /// receive/send default 32KiB, max 128KiB). Used when
+    /// stack=gvisor runs on the own engine (literal netstack
+    /// is not portable to Rust).
+    GVisor,
 }
 
 impl BufferProfile {
@@ -90,6 +95,12 @@ impl BufferProfile {
                 reassembly_entries: 4,
                 slab_pool_low_water: 8,
                 udp_nat_max: 4096,
+            },
+            BufferProfile::GVisor => ProfileParams {
+                receive_base: 32 << 10,
+                receive_max: 128 << 10,
+                transmit_max: 128 << 10,
+                ..BufferProfile::Full.params()
             },
             BufferProfile::Full => ProfileParams {
                 receive_base: 64 << 10,

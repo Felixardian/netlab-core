@@ -13,7 +13,10 @@ Reference: official sing-box `option/tun.go`,
 `stack_go_tcp_input.go`, `tun_offload.go`,
 `tun_offload_linux.go`, `tun_linux_flags.go`,
 `stack_go_io_linux.go`, `stack_go_ring.go`,
-`stack_go_memory.go` (semantics compared, not copied);
+`stack_go_memory.go`, `stack.go`, `stack_system.go`,
+`stack_system_nat.go`, `stack_system_packet.go`,
+`stack_mixed.go`, `stack_gvisor*.go` (semantics compared,
+not copied);
 sing-box `protocol/tun/inbound.go` (GSO enablement,
 oom-killer memory-pressure callback) and
 `service/oomkiller` (armed/triggered pressure state).
@@ -185,6 +188,68 @@ oom-killer memory-pressure callback) and
 - `address` may be empty (official has no default and no
   requirement outside the system stack). No DNS-hijack
   address or local ICMP answer is derived then.
+- Stack options (batch 5, sing-tun `stack.go` NewStack;
+  unknown stack errors, `multi_queue` requires ""/"go" per
+  protocol/tun/inbound.go, GSO enablement ""/go/gvisor
+  only, IncludeAllNetworks has no sing-box config surface
+  here so the system/mixed gate is unreachable):
+  - `system`: accepted TCP is NAT-rewritten
+    (`proto/src/inbound/tun_system.rs`) to
+    next-address:nat-port -> interface-address:listener-port
+    and written back to the TUN, so the kernel TCP stack
+    terminates it at a local listener (keepalive 2h/75s/9);
+    the accept loop maps the NAT port back to the original
+    tuple and dials with the judged verdict. NAT ports
+    allocate from 10000 wrapping, session observe/timeouts
+    match `stack_system_nat.go` (established 2h4m,
+    transitory 4m, closing 10s; closed session refuses a
+    new pure SYN and gets a fresh port). Return packets
+    bypass the dispatcher and rewrite back. Rejected SYNs
+    get a synthesized RST (never reach the listener).
+    Address validation matches NewSystem (next address in
+    first prefix per family, else explicit error); the
+    listener binds the interface address with
+    EADDRNOTAVAIL-only retry (3x1s) and bind failure is a
+    start error. UDP uses the dispatcher NAT sessions
+    (sing-tun UDPNat); accepted ICMP echo is answered
+    locally (rewriteEchoReply), flow/bypass verdicts still
+    packet-forward first. Deviations: checksums recomputed
+    in full instead of incremental/TX-offload zeroing
+    (same wire packet), no Windows firewall fixup, no
+    forwarder-bind-interface, `netns` + system/mixed
+    errors explicitly (listener-in-netns unimplemented;
+    upstream listenNetworkNamespace), fragments are
+    reassembled before dispatch instead of dropped by the
+    system stack, non-echo ICMP drops (as upstream).
+  - `mixed`: system TCP/ICMP exactly as above; UDP runs
+    the dispatcher NAT sessions. Upstream injects UDP
+    into a gVisor stack whose UDP forwarder uses the same
+    UDPNat — deviation: no netstack UDP validation or
+    ICMP-error generation, and non-unicast destinations
+    drop in the dispatcher instead of writing back
+    unchanged (mixed processIPv4 writeBack=true quirk not
+    replicated).
+  - `gvisor`: literal gVisor netstack is not portable to
+    Rust; the own TCP engine runs with gVisor local-stack
+    buffer sizes (receive/send 32KiB default, 128KiB max,
+    `stack_gvisor.go` isLocalStack; SACK and moderate
+    receive-buffer growth are already engine semantics)
+    and accepted ICMP echo answered locally (gVisor ICMP
+    forwarder). Deviations: congestion control is the
+    engine's cubic default (netstack default differs),
+    ECN is offered (netstack/go stack do not), RTO/
+    recovery/pacing are the engine's, no netstack
+    raw endpoints, buffer growth caps at 128KiB instead
+    of netstack moderate-buffer autotuning beyond it.
+    Unlike official builds without gVisor, gvisor/mixed
+    do not fall back to the default stack — they run as
+    above, never silently renamed.
+  - `loopback_address` hairpin now honored in every stack
+    (TCP to a loopback address: addresses swapped, ports
+    kept, written back before judging; go
+    handleLoopbackHairpin / system+gVisor rewrite).
+    Checksums are fixed on rewrite (go hairpin leaves
+    them to the write path).
 - Packet IO (batch 4, `transport/src/packet_io.rs`):
   ingress drains in profile `readBatch` batches (own
   engine; the smoltcp fallback stays one packet per
@@ -245,8 +310,10 @@ Explicit errors (never silent): `auto_redirect_disable_mark_mode`
 (nfqueue mode), `auto_redirect_nfqueue`, auto_redirect
 combined with netns/loopback_address/route_*_set/
 include/exclude interface/uid/mac/exclude_mptcp,
-include/exclude package/android_user/mac, stack
-system/gvisor/mixed. DNS under auto_redirect is
+include/exclude package/android_user/mac, system/mixed
+with netns (listener-in-netns). Stack system/mixed/gvisor
+run (batch 5; system/mixed get no GSO, multi_queue with
+them errors). DNS under auto_redirect is
 marked into the TUN stack like other UDP and hijacked by
 route rule (no nfqueue DNS interception, no
 Docker/bridge-ingress chains).
@@ -286,7 +353,9 @@ WireGuard endpoint with tcp_congestion_control=bbr start
 engines (case J, batch 4: queue/profile log, device
 queues, 4x1MiB TCP bulk + 50x1200B UDP, IPv6 echo;
 all matrix configs use MTU 1500, so every case now also
-runs the vnet-hdr data plane). Sandboxes that EPERM non-loopback connect skip
+runs the vnet-hdr data plane), stack options (cases
+K system / L mixed / M gvisor, batch 5: stack log,
+TCP/UDP/ICMP/DNS/IPv6 TCP+UDP through auto_route). Sandboxes that EPERM non-loopback connect skip
 the data-plane cases loudly; control-plane and cleanup
 still run.
 
@@ -339,9 +408,14 @@ harness back-to-back (stash baseline vs batch), 4 flows
 ingress ~64 packets/batch. In-memory channel only: no
 TUN fd/GSO/multi-queue in this harness, debug build,
 shared sandbox CPU — regression signal, not a device
-throughput claim.
+throughput claim. Batch 5 (stack options) sandbox debug
+bench, same harness, 4 flows 2s: 15.15 MiB/s, fairness
+1.000, RTT p50 0.176ms p95 0.342ms, RSS +17.9MiB — in
+the batch-4 range, no regression (default go stack path
+unchanged; system/mixed kernel TCP is not in this
+harness).
 
-## sing-tun 1:1 gap list (batches 1-4 done; rest pending)
+## sing-tun 1:1 gap list (batches 1-5 done; rest pending)
 
 Target: sing-tun as shipped in the SBR fork — default `go`
 stack is sing-tun's own engine on a gVisor-derived TCP/IP
@@ -417,11 +491,14 @@ internals.
   only, no arena/mmap slab store, endpoint stacks have
   no memory-pressure source, smoltcp fallback ingress
   stays unbatched (0.12 window_to_update panic).
-- Stack options: `system` (kernel NAT/forwarding),
-  `gvisor` (netstack), `mixed` (TCP system/UDP gvisor)
-  all error today instead of running. Buffer profile is
-  platform-default only, matching upstream (no sing-box
-  surface selects it).
+- Stack options (batch 5 landed): system/mixed kernel
+  listener NAT, gvisor on the own engine with gVisor
+  buffer sizes. Residuals: literal netstack semantics
+  (congestion/recovery/buffer autotuning, UDP netstack
+  validation/ICMP errors in mixed), listener-in-netns,
+  forwarder-bind-interface, mixed non-unicast writeback
+  quirk. Buffer profile is platform-default only,
+  matching upstream (no sing-box surface selects it).
 - Multicast forwarding has no config surface upstream
   (ForwardMulticast unset by sing-box/SBR); drop behavior
   matches. IncludeAllNetworks, interface monitor
@@ -477,9 +554,14 @@ internals.
    case J, bench, interop. Residuals above (channel
    Vec boundary, single stack task, consecutive-batch
    GRO, endpoint pressure).
-5. Stack options system/mixed (kernel forwarding NAT),
-   gvisor-equivalent behavior is covered by (2) semantics;
-   literal netstack is not portable to Rust.
+5. DONE (batch 5): stack options system/mixed (kernel
+   listener NAT, stack_system_nat semantics), gvisor on
+   the own engine with gVisor local-stack buffers +
+   local ICMP echo reply; loopback_address hairpin in
+   all stacks. Gate: tun_system golden tests, box tun
+   stack tests, tun-matrix cases K/L/M, bench, interop.
+   Residuals above (literal netstack not portable,
+   listener-in-netns).
 6. Platform completion: auto_redirect nfqueue/iptables/
    sets/docker, bridge L3 backend, darwin/windows routes,
    DNS native mode.

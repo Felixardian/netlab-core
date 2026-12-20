@@ -637,6 +637,55 @@ else
   tail -30 "$WORK/sb.log" >&2
 fi
 
+# Cases K/L/M: stack options (batch 5). system/mixed NAT
+# accepted TCP to a kernel listener on the tun address
+# (next address as NAT source); gvisor runs the own engine
+# with gVisor buffer sizes. All must carry TCP/UDP/ICMP/DNS
+# and IPv6 TCP through auto_route.
+for stack_case in "K system" "L mixed" "M gvisor"; do
+  set -- $stack_case
+  letter=$1; stack=$2
+  echo "== case $letter: stack=$stack =="
+  cat > "$WORK/config.json" <<EOF
+{
+  "log": {"level": "info"},
+  "dns": {
+    "servers": [{"type": "hosts", "tag": "hosts",
+                 "predefined": {"host.test": ["10.99.0.2"]}}],
+    "final": "hosts"
+  },
+  "inbounds": [{
+    "type": "tun", "tag": "tun-in", "interface_name": "sbtun0",
+    "address": ["172.19.0.1/24", "fdfe:dcba:9876::1/126"],
+    "mtu": 1500, "auto_route": true, "stack": "$stack"
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {"final": "direct"}
+}
+EOF
+  if start_sb; then
+    check "$letter stack log reports $stack" sh -c \
+      'grep -q "stack: '"$stack"'," '"$WORK"'/sb.log'
+    check_data "$letter TCP echo via stack=$stack" \
+      python3 "$WORK/probe.py" tcp 10.99.0.2 18080
+    check_data "$letter UDP echo via stack=$stack" \
+      python3 "$WORK/probe.py" udp 10.99.0.2 18081
+    check_data "$letter ICMP echo to veth peer via stack=$stack" \
+      ping -c 1 -W 3 10.99.0.2
+    check_data "$letter DNS hijack via stack=$stack" \
+      python3 "$WORK/probe.py" dns 172.19.0.2 53
+    check_data "$letter IPv6 TCP echo via stack=$stack" \
+      python3 "$WORK/probe.py" tcp fd99::2 18080
+    check_data "$letter IPv6 UDP echo via stack=$stack" \
+      python3 "$WORK/probe.py" udp fd99::2 18081
+    stop_sb
+    check "$letter stop cleanup" rules_clean
+  else
+    bad "$letter start"
+    tail -30 "$WORK/sb.log" >&2
+  fi
+done
+
 echo
 echo "tun-matrix: $PASS passed, $FAIL failed, $SKIP skipped${FAILED_CASES:+ (failed:$FAILED_CASES)}"
 [ "$FAIL" -eq 0 ]

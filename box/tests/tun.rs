@@ -1106,16 +1106,13 @@ async fn tun_platform_fields_error_listed_at_start() {
     let (_host, kernel) = PacketChannel::pair();
     let err = engine.start_tun("tun-in", kernel).await.err().unwrap();
     let text = err.to_string();
-    for needle in [
-        "auto_route",
-        "strict_route",
-        "stack=gvisor",
-        "include_package",
-    ] {
+    for needle in ["auto_route", "strict_route", "include_package"] {
         assert!(text.contains(needle), "missing {needle} in: {text}");
     }
     // udp_mapping is implemented (NAT session table), not an error.
     assert!(!text.contains("udp_mapping"), "{text}");
+    // stack=gvisor is implemented (batch 5), not an error.
+    assert!(!text.contains("stack=gvisor"), "{text}");
     // Host-owned fields are named as such without a platform.
     assert!(text.contains("host-owned"), "{text}");
     // start_inbounds refuses tun without a host open_tun callback.
@@ -1829,4 +1826,316 @@ async fn tun_pre_match_bypass_without_outbound_accepts_and_continues() {
     );
     assert!(stats.dispatcher_judged >= 1, "{stats:?}");
     handle.shutdown().await;
+}
+
+// ----------------------------------------------------------------
+// Stack options (batch 5): system / mixed / gvisor
+// ----------------------------------------------------------------
+
+#[tokio::test]
+async fn tun_gvisor_stack_echo_and_local_icmp_reply() {
+    // stack=gvisor: own engine with gVisor local-stack buffer
+    // sizes; TCP/UDP echo like the go stack, accepted ICMP
+    // echo answered locally (gVisor ICMP forwarder), and
+    // loopback_address hairpin before judging.
+    let echo = echo_server().await;
+    let udp_echo = udp_echo_server_on("127.0.0.1:0").await;
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in",
+        "address": ["172.19.0.1/24"], "mtu": 1500, "stack": "gvisor",
+        "loopback_address": ["10.0.0.1"]
+      }],
+      "outbounds": [
+        {"type": "direct", "tag": "direct"},
+        {"type": "socks", "tag": "proxy", "server": "127.0.0.1", "server_port": 1}
+      ],
+      "route": {
+        "rules": [{"network": "icmp", "outbound": "proxy"}],
+        "final": "direct"
+      }
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+    let client: IpAddr = Ipv4Addr::new(172, 19, 0, 3).into();
+
+    run_tcp_echo_flow(
+        &mut host,
+        client,
+        12345,
+        Ipv4Addr::new(127, 0, 0, 1).into(),
+        echo.port(),
+        b"hello gvisor",
+    )
+    .await;
+
+    host.tx
+        .send(udp_packet(
+            client,
+            53000,
+            Ipv4Addr::new(127, 0, 0, 1).into(),
+            udp_echo.port(),
+            b"udp gvisor",
+        ))
+        .await
+        .unwrap();
+    // Some sandboxes EPERM UDP egress even on loopback (see
+    // fragmented-UDP test): forwarded must echo, rejected
+    // must be explicit, never silent.
+    let stats = wait_for_stats(&handle, "gvisor udp forwarded/rejected", |s| {
+        s.udp_forwarded + s.udp_rejected >= 1
+    })
+    .await;
+    if stats.udp_forwarded >= 1 {
+        let reply = recv_udp(&mut host).await;
+        assert_eq!(reply.payload, b"udp gvisor");
+    }
+
+    // Accepted ICMP echo (proxy leaf cannot carry ICMP):
+    // local synthesized reply, source = destination.
+    host.tx
+        .send(icmp_echo_packet(
+            client,
+            Ipv4Addr::new(192, 0, 2, 1).into(),
+            7,
+            1,
+            b"ping",
+        ))
+        .await
+        .unwrap();
+    let reply = parse_icmp(&recv_packet(&mut host).await).expect("icmp reply");
+    assert_eq!(reply.kind, 0);
+    assert_eq!(reply.src, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+    assert_eq!(reply.dst, client);
+
+    // loopback_address hairpin: addresses swapped, ports kept.
+    host.tx
+        .send(tcp_segment_ip(
+            client,
+            23456,
+            Ipv4Addr::new(10, 0, 0, 1).into(),
+            8080,
+            1000,
+            0,
+            0x02,
+            &[],
+        ))
+        .await
+        .unwrap();
+    let hairpin = recv_tcp(&mut host).await;
+    assert_eq!(hairpin.src, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+    assert_eq!(hairpin.dst, client);
+    assert_eq!(hairpin.src_port, 23456);
+    assert_eq!(hairpin.dst_port, 8080);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn tun_system_stack_nat_listener_and_mixed_udp() {
+    // stack=system/mixed: accepted TCP is NAT-rewritten to
+    // next:nat -> interface:listener and written back for
+    // kernel termination. The test plays the kernel: it
+    // connects to the listener from next:nat-port, which the
+    // accept loop maps back to the original tuple and dials.
+    // Distinct interface/next per stack: rebinding the same
+    // NAT tuple in the second iteration races TIME_WAIT.
+    for (stack, iface, next) in [
+        ("system", "127.0.0.1", "127.0.0.2"),
+        ("mixed", "127.0.0.3", "127.0.0.4"),
+    ] {
+        let echo = echo_server().await;
+        let udp_echo = udp_echo_server_on("127.0.0.1:0").await;
+        let json = format!(
+            r#"{{
+          "inbounds": [{{
+            "type": "tun", "tag": "tun-in",
+            "address": ["{iface}/24"], "mtu": 1500, "stack": "{stack}"
+          }}],
+          "outbounds": [
+            {{"type": "direct", "tag": "direct"}},
+            {{"type": "socks", "tag": "proxy", "server": "127.0.0.1", "server_port": 1}}
+          ],
+          "route": {{
+            "rules": [
+              {{"network": "icmp", "outbound": "proxy"}},
+              {{"ip_cidr": "192.0.2.9/32", "action": "reject"}}
+            ],
+            "final": "direct"
+          }}
+        }}"#
+        );
+        let engine = Engine::new(option::parse(&json).unwrap());
+        let (mut host, kernel) = PacketChannel::pair();
+        let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+        let client: IpAddr = Ipv4Addr::new(172, 19, 0, 3).into();
+        let server: IpAddr = Ipv4Addr::new(127, 0, 0, 1).into();
+
+        // SYN judged accept -> rewritten writeback (golden:
+        // src next 127.0.0.2, NAT port 10000, dst interface).
+        host.tx
+            .send(tcp_segment_ip(
+                client,
+                12345,
+                server,
+                echo.port(),
+                1000,
+                0,
+                0x02,
+                &[],
+            ))
+            .await
+            .unwrap();
+        let rewritten = recv_tcp(&mut host).await;
+        assert_eq!(rewritten.src, next.parse::<IpAddr>().unwrap(), "{stack}");
+        assert_eq!(rewritten.src_port, 10000, "{stack} NAT port from 10000");
+        assert_eq!(rewritten.dst, iface.parse::<IpAddr>().unwrap(), "{stack}");
+        let listener_port = rewritten.dst_port;
+        assert_ne!(listener_port, echo.port());
+        assert_eq!(rewritten.flags & 0x02, 0x02);
+
+        // Kernel side: connect from next:nat to the listener;
+        // accept maps to client->echo and relays.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket
+            .bind(SocketAddr::from((next.parse::<Ipv4Addr>().unwrap(), 10000)))
+            .unwrap();
+        let mut stream = socket
+            .connect(SocketAddr::from((
+                iface.parse::<Ipv4Addr>().unwrap(),
+                listener_port,
+            )))
+            .await
+            .unwrap();
+        stream.write_all(b"hello system").await.unwrap();
+        let mut buf = [0u8; 12];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello system", "{stack}");
+        drop(stream);
+
+        // Return packet from the listener is rewritten back
+        // to destination -> source.
+        host.tx
+            .send(tcp_segment_ip(
+                iface.parse::<IpAddr>().unwrap(),
+                listener_port,
+                next.parse::<IpAddr>().unwrap(),
+                10000,
+                5000,
+                1001,
+                0x12,
+                &[],
+            ))
+            .await
+            .unwrap();
+        let back = recv_tcp(&mut host).await;
+        assert_eq!(back.src, server, "{stack}");
+        assert_eq!(back.src_port, echo.port(), "{stack}");
+        assert_eq!(back.dst, client, "{stack}");
+        assert_eq!(back.dst_port, 12345, "{stack}");
+
+        // UDP: system UDPNat / mixed gVisor-forwarder NAT,
+        // both dispatcher sessions here.
+        host.tx
+            .send(udp_packet(
+                client,
+                53000,
+                server,
+                udp_echo.port(),
+                b"udp nat",
+            ))
+            .await
+            .unwrap();
+        let stats = wait_for_stats(&handle, "udp forwarded/rejected", |s| {
+            s.udp_forwarded + s.udp_rejected >= 1
+        })
+        .await;
+        if stats.udp_forwarded >= 1 {
+            let reply = recv_udp(&mut host).await;
+            assert_eq!(reply.payload, b"udp nat", "{stack}");
+        }
+
+        // Accepted ICMP echo answered locally.
+        host.tx
+            .send(icmp_echo_packet(
+                client,
+                Ipv4Addr::new(192, 0, 2, 1).into(),
+                7,
+                1,
+                b"ping",
+            ))
+            .await
+            .unwrap();
+        let reply = parse_icmp(&recv_packet(&mut host).await).expect("icmp reply");
+        assert_eq!(reply.kind, 0, "{stack}");
+        assert_eq!(reply.src, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+
+        // Rejected SYN: RST from the stack, never NATed.
+        host.tx
+            .send(tcp_segment_ip(
+                client,
+                12346,
+                Ipv4Addr::new(192, 0, 2, 9).into(),
+                80,
+                2000,
+                0,
+                0x02,
+                &[],
+            ))
+            .await
+            .unwrap();
+        let rst = recv_tcp(&mut host).await;
+        assert_eq!(rst.flags & 0x04, 0x04, "{stack} RST");
+        assert_eq!(rst.src, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)));
+        assert_eq!(rst.dst_port, 12346);
+        assert_eq!(rst.ack, 2001);
+
+        let stats = handle.stats();
+        assert_eq!(stats.system_nat_sessions, 1, "{stack}: {stats:?}");
+        assert_eq!(stats.tcp_flows, 1, "{stack}");
+        handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn tun_system_stack_validation_errors() {
+    // NewSystem: missing interface address / no next address.
+    for (address, needle) in [
+        ("[]", "missing interface address"),
+        (
+            r#"["172.19.0.1/32"]"#,
+            "need one more IPv4 address in first prefix for system stack",
+        ),
+        (
+            r#"["fd00::1/128"]"#,
+            "need one more IPv6 address in first prefix for system stack",
+        ),
+    ] {
+        let json = format!(
+            r#"{{
+          "inbounds": [{{
+            "type": "tun", "tag": "tun-in",
+            "address": {address}, "mtu": 1500, "stack": "system"
+          }}],
+          "outbounds": [{{"type": "direct", "tag": "direct"}}]
+        }}"#
+        );
+        let engine = Engine::new(option::parse(&json).unwrap());
+        let (_host, kernel) = PacketChannel::pair();
+        let err = engine.start_tun("tun-in", kernel).await.err().unwrap();
+        assert!(err.to_string().contains(needle), "{err}");
+    }
+    // protocol/tun/inbound.go: multi_queue requires ""/"go".
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/24"],
+        "stack": "mixed", "multi_queue": true
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}]
+    }"#;
+    let err = option::parse(json).err().unwrap().to_string();
+    assert!(
+        err.contains("`multi_queue` requires sing-tun's own TCP/IP stack"),
+        "{err}"
+    );
 }

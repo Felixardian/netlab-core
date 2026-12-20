@@ -52,10 +52,12 @@ host (Android `VpnService.Builder`), matching libbox. Without an
 `open_tun` callback, starting such a tun errors naming them.
 Kernel-unimplemented fields (`auto_redirect` + marks/nfqueue,
 iproute2 indices, netns, multi_queue, exclude_mptcp,
-loopback_address, `route_address_set`/`route_exclude_address_set`,
-include/exclude interface/uid/android_user/mac, stack
-system/gvisor/mixed) error at start listing all of them, host or
-not.
+`route_address_set`/`route_exclude_address_set`,
+include/exclude interface/uid/android_user/mac) error at start
+listing all of them, host or not. Stack system/mixed/gvisor and
+`loopback_address` are implemented in the kernel stack layer
+(system/mixed bind a kernel listener on the tun address, which
+the host must have assigned; see TUN.md).
 
 ## Inventory: not ported (explicit, never silent)
 

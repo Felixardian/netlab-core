@@ -888,13 +888,13 @@ impl TunOptions {
             65535
         }
     }
-    /// Built without gVisor, official falls back from
-    /// gvisor/mixed to the default stack (protocol/tun).
+    /// Stack as configured. Official built without gVisor
+    /// falls back from gvisor/mixed to the default stack
+    /// (protocol/tun); this kernel implements all four
+    /// stacks (gvisor/mixed on the own engine / system NAT,
+    /// see TUN.md), so no fallback applies.
     pub fn effective_stack(&self) -> &str {
-        match self.stack.as_str() {
-            "gvisor" | "mixed" => "",
-            other => other,
-        }
+        &self.stack
     }
 }
 
@@ -2278,6 +2278,13 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
         "" | "go" | "system" | "gvisor" | "mixed"
     ) {
         problems.push(format!("unknown stack: {}", tun.stack));
+    }
+    // protocol/tun/inbound.go: multi_queue requires the
+    // sing-tun own stack ("" / "go").
+    if tun.multi_queue && !matches!(tun.stack.as_str(), "" | "go") {
+        problems.push(
+            "`multi_queue` requires sing-tun's own TCP/IP stack, remove `stack` to use it".into(),
+        );
     }
     // protocol/tun/inbound.go: auto_redirect requires auto_route.
     if tun.auto_redirect && !tun.auto_route {

@@ -55,10 +55,26 @@
 //! growth, Critical shrinks to base and drops pooled slab
 //! buffers).
 //!
+//! Stack options (batch 5, sing-tun `stack.go` NewStack):
+//! ""/"go" is the own-engine userspace stack; "gvisor" runs the
+//! same own engine with gVisor local-stack buffer sizes
+//! (32KiB default / 128KiB max, `stack_gvisor.go`
+//! isLocalStack) and accepted-ICMP echo answered locally —
+//! literal gVisor netstack is not portable to Rust, so TCP
+//! congestion/recovery, ECN offering and buffer growth are
+//! the own engine's (stated deviations, TUN.md). "system"
+//! NAT-rewrites accepted TCP to a kernel listener on the
+//! interface address (`stack_system.go`, see `tun_system`);
+//! "mixed" is system TCP + UDP through the dispatcher NAT
+//! sessions (upstream: gVisor UDP forwarder over the same
+//! UDPNat). Unknown stack errors; `multi_queue` requires
+//! ""/"go" (protocol/tun/inbound.go). System/mixed need a
+//! next address in the first prefix per family and a
+//! bindable interface address (the kernel listener); with
+//! `netns` they error explicitly (listener-in-netns not
+//! implemented; upstream listenNetworkNamespace).
+//!
 //! Explicit deviations / unimplemented (error, never silent):
-//! - Only stack ""/"go" (userspace). "system"/"gvisor"/"mixed" error
-//!   at start (official falls back when built without gVisor; we do
-//!   not silently change stack semantics).
 //! - Platform side effects split in two: host-applied fields
 //!   (auto_route, strict_route, route_address,
 //!   route_exclude_address, include/exclude_package, platform
@@ -68,7 +84,7 @@
 //!   without a host platform while any is set is a start-time error
 //!   naming them as host-owned. Kernel-unimplemented fields
 //!   (auto_redirect +marks/nfqueue/fallback index, iproute2 indices,
-//!   netns, multi_queue, exclude_mptcp, loopback_address,
+//!   netns, multi_queue, exclude_mptcp,
 //!   route_address_set/route_exclude_address_set, include/exclude
 //!   interface/uid/uid_range/android_user/mac) error at start
 //!   listing all of them, host or not. The host owns interface
@@ -132,6 +148,9 @@
 //!   no DNS-hijack addresses and no local ICMP answers.
 
 use crate::inbound::tun_dispatch::{Begin, DispatchOutput, DispatcherConfig, FlowDispatcher};
+use crate::inbound::tun_system::{
+    build_tcp_rst, rewrite_tcp, system_addresses, SystemAddresses, TcpNat,
+};
 use adapter::{
     DialContext, FlowAction, FlowJudgeRequest, FlowVerdict, PacketChannel, RouteDecision,
 };
@@ -287,6 +306,8 @@ pub struct TunStats {
     /// Current host memory pressure: 0 none, 1 warning,
     /// 2 critical (sing-tun MemoryPressure).
     pub memory_pressure: u64,
+    /// Live system/mixed TCP NAT sessions (stack_system_nat).
+    pub system_nat_sessions: u64,
 }
 
 #[derive(Default)]
@@ -310,6 +331,7 @@ struct StatsInner {
     ingress_batches: AtomicU64,
     ingress_batch_packets: AtomicU64,
     memory_pressure: AtomicU64,
+    system_nat_sessions: AtomicU64,
     dispatcher: std::sync::Mutex<Option<std::sync::Weak<FlowDispatcher>>>,
 }
 
@@ -356,6 +378,7 @@ impl StatsInner {
             ingress_batches: self.ingress_batches.load(Ordering::Relaxed),
             ingress_batch_packets: self.ingress_batch_packets.load(Ordering::Relaxed),
             memory_pressure: self.memory_pressure.load(Ordering::Relaxed),
+            system_nat_sessions: self.system_nat_sessions.load(Ordering::Relaxed),
         }
     }
 }
@@ -433,10 +456,6 @@ fn unimplemented_platform_fields(options: &TunOptions) -> Vec<String> {
             out.push(name.to_string());
         }
     };
-    push(
-        matches!(options.stack.as_str(), "system" | "gvisor" | "mixed"),
-        &format!("stack={} (only \"\"/\"go\" userspace stack)", options.stack),
-    );
     push(options.auto_redirect, "auto_redirect");
     // Sub-fields are inert without auto_redirect (official
     // protocol/tun/inbound.go only consumes marks/nfqueue/
@@ -468,7 +487,6 @@ fn unimplemented_platform_fields(options: &TunOptions) -> Vec<String> {
     push(options.netns.is_some(), "netns");
     push(options.multi_queue, "multi_queue");
     push(options.exclude_mptcp, "exclude_mptcp");
-    push(!options.loopback_address.is_empty(), "loopback_address");
     push(!options.route_address_set.is_empty(), "route_address_set");
     push(
         !options.route_exclude_address_set.is_empty(),
@@ -763,6 +781,172 @@ fn own_engine_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Stack option (sing-tun `stack.go` NewStack names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StackKind {
+    Go,
+    GVisor,
+    System,
+    Mixed,
+}
+
+impl StackKind {
+    fn parse(stack: &str) -> Result<Self, String> {
+        match stack {
+            "" | "go" => Ok(StackKind::Go),
+            "gvisor" => Ok(StackKind::GVisor),
+            "system" => Ok(StackKind::System),
+            "mixed" => Ok(StackKind::Mixed),
+            other => Err(format!("unknown stack: {other}")),
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            StackKind::Go => "go",
+            StackKind::GVisor => "gvisor",
+            StackKind::System => "system",
+            StackKind::Mixed => "mixed",
+        }
+    }
+    /// TCP terminates at the kernel listener (system/mixed).
+    fn kernel_tcp(self) -> bool {
+        matches!(self, StackKind::System | StackKind::Mixed)
+    }
+    /// Accepted ICMP echo is answered locally instead of
+    /// forwarded (system/mixed rewriteEchoReply, gVisor ICMP
+    /// forwarder); the go stack forwards via the ping port
+    /// for direct leaves and drops for proxy leaves.
+    fn local_echo_reply(self) -> bool {
+        !matches!(self, StackKind::Go)
+    }
+}
+
+/// Judged verdict waiting for the kernel listener accept
+/// (system/mixed): keyed by (is_v6, NAT port).
+struct PendingSystemFlow {
+    verdict: Option<FlowVerdict>,
+    hijack_dns: bool,
+    created: Instant,
+}
+
+#[derive(Default)]
+struct SystemNatState {
+    nat4: TcpNat,
+    nat6: TcpNat,
+    pending: HashMap<(bool, u16), PendingSystemFlow>,
+}
+
+impl SystemNatState {
+    fn nat(&mut self, v6: bool) -> &mut TcpNat {
+        if v6 {
+            &mut self.nat6
+        } else {
+            &mut self.nat4
+        }
+    }
+    fn sessions(&self) -> usize {
+        self.nat4.len() + self.nat6.len()
+    }
+}
+
+/// Live system/mixed runtime: interface/next addresses,
+/// kernel listener ports, shared NAT + pending verdicts
+/// (the accept tasks share it with the stack loop).
+struct SystemRuntime {
+    addresses: SystemAddresses,
+    port4: u16,
+    port6: u16,
+    state: Arc<std::sync::Mutex<SystemNatState>>,
+}
+
+impl SystemRuntime {
+    fn listener_port(&self, v6: bool) -> u16 {
+        if v6 {
+            self.port6
+        } else {
+            self.port4
+        }
+    }
+}
+
+/// Everything stack-specific the packet path needs.
+struct StackRuntime {
+    kind: StackKind,
+    system: Option<SystemRuntime>,
+    /// `loopback_address` hairpin destinations (all stacks:
+    /// go handleLoopbackHairpin, system/gVisor rewrite).
+    loopback: Vec<IpAddr>,
+}
+
+impl StackRuntime {
+    /// Forward one accepted TCP packet through the system
+    /// NAT: rewrite to next:nat -> interface:listener and
+    /// write back to the TUN for kernel termination.
+    /// Returns false when the packet must drop (no address
+    /// pair for its family, NAT exhaustion — upstream
+    /// processIPv4TCP errors and does not write back).
+    fn system_forward(
+        &self,
+        mut packet: Vec<u8>,
+        parsed: &transport::stack::ParsedPacket,
+        verdict: Option<FlowVerdict>,
+        hijack_dns: bool,
+        host_txs: &[mpsc::Sender<Vec<u8>>],
+        stats: &Arc<StatsInner>,
+    ) -> bool {
+        let Some(system) = &self.system else {
+            return false;
+        };
+        let payload = &packet[parsed.payload_offset.min(packet.len())..];
+        if payload.len() < 20 {
+            return false;
+        }
+        let src = (parsed.src, u16::from_be_bytes([payload[0], payload[1]]));
+        let dst = (parsed.dst, u16::from_be_bytes([payload[2], payload[3]]));
+        let flags = payload[13];
+        let v6 = parsed.dst.is_ipv6();
+        let Some((interface, next)) = system.addresses.pair(parsed.dst) else {
+            return false;
+        };
+        let listener_port = system.listener_port(v6);
+        if listener_port == 0 {
+            return false;
+        }
+        let nat_port = {
+            let mut state = system.state.lock().unwrap();
+            let Some(nat_port) = state.nat(v6).lookup(src, dst, flags, Instant::now()) else {
+                return false;
+            };
+            if verdict.is_some() {
+                state
+                    .pending
+                    .entry((v6, nat_port))
+                    .or_insert(PendingSystemFlow {
+                        verdict,
+                        hijack_dns,
+                        created: Instant::now(),
+                    });
+            }
+            stats
+                .system_nat_sessions
+                .store(state.sessions() as u64, Ordering::Relaxed);
+            nat_port
+        };
+        if !rewrite_tcp(
+            &mut packet,
+            parsed.payload_offset,
+            next,
+            Some(nat_port),
+            interface,
+            Some(listener_port),
+        ) {
+            return false;
+        }
+        send_egress(host_txs, packet, stats);
+        true
+    }
+}
+
 /// Queue index for a packet: symmetric flow hash over the
 /// 4-tuple (sing-tun per-queue engines; a flow and its
 /// replies always land on the same engine). Non-TCP/UDP
@@ -854,18 +1038,21 @@ fn stack_ingress(
     }
 }
 
+/// Dial the upstream for one accepted TCP flow (pre-match
+/// verdict handoff, hijack-dns stream, deep processing, or
+/// plain dial). `None` is a dial failure, already logged;
+/// the caller aborts/resets the client side. Shared by the
+/// userspace-stack bridge and the system-stack accept loop
+/// (sing-tun handler.NewConnectionEx).
 #[allow(clippy::too_many_arguments)]
-async fn bridge_flow(
-    engine: Arc<dyn DialContext>,
-    tag: String,
+async fn dial_upstream(
+    engine: &Arc<dyn DialContext>,
+    tag: &str,
     src: (IpAddr, u16),
     dst: (IpAddr, u16),
-    mut from_stack: mpsc::Receiver<Vec<u8>>,
-    to_stack: mpsc::Sender<FlowMsg>,
-    wake: Arc<tokio::sync::Notify>,
     hijack_dns: bool,
     verdict: Option<FlowVerdict>,
-) {
+) -> Option<common::BoxStream> {
     // Pre-match handoff: the judged target/leaf are reused so
     // the L4 dial does not re-walk rules or re-pick a group
     // member. Without a verdict (legacy path) route normally.
@@ -883,7 +1070,7 @@ async fn bridge_flow(
             host: dst.0.to_string(),
             port: dst.1,
             network: "tcp".into(),
-            inbound: tag.clone(),
+            inbound: tag.to_string(),
             meta: common::TargetMeta {
                 source_ip: Some(src.0),
                 source_port: Some(src.1),
@@ -901,11 +1088,11 @@ async fn bridge_flow(
     // UDP-only, TCP to a hijack address is marked ProtocolDNS and
     // routed normally unless a rule hijacks it).
     let decision = engine.route(&target);
-    let mut upstream: common::BoxStream =
+    let upstream: common::BoxStream =
         if hijack_dns && matches!(decision, Ok(RouteDecision::HijackDns)) {
             let (client_side, server_side) = tokio::io::duplex(64 * 1024);
             let engine2 = engine.clone();
-            let tag2 = tag.clone();
+            let tag2 = tag.to_string();
             tokio::spawn(async move {
                 if let Err(error) = engine2
                     .handle_hijack_dns(Box::pin(server_side), &tag2)
@@ -983,12 +1170,32 @@ async fn bridge_flow(
                             target.host, target.port
                         ),
                     );
-                    let _ = to_stack.send(FlowMsg::Abort).await;
-                    wake.notify_one();
-                    return;
+                    return None;
                 }
             }
         };
+    Some(upstream)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bridge_flow(
+    engine: Arc<dyn DialContext>,
+    tag: String,
+    src: (IpAddr, u16),
+    dst: (IpAddr, u16),
+    mut from_stack: mpsc::Receiver<Vec<u8>>,
+    to_stack: mpsc::Sender<FlowMsg>,
+    wake: Arc<tokio::sync::Notify>,
+    hijack_dns: bool,
+    verdict: Option<FlowVerdict>,
+) {
+    let Some(mut upstream) = dial_upstream(&engine, &tag, src, dst, hijack_dns, verdict).await
+    else {
+        let _ = to_stack.send(FlowMsg::Abort).await;
+        wake.notify_one();
+        return;
+    };
+
     let mut buf = vec![0u8; 16 * 1024];
     let mut stack_eof = false;
     let mut upstream_eof = false;
@@ -1024,6 +1231,118 @@ async fn bridge_flow(
     wake.notify_one();
 }
 
+/// System/mixed accept loop (sing-tun `System.acceptLoop`):
+/// the accepted kernel socket's remote port is the NAT port;
+/// look the session back up, mark it established, and hand
+/// the socket to the router with the original source and
+/// destination. Unknown sessions are closed.
+async fn system_accept_loop(
+    engine: Arc<dyn DialContext>,
+    tag: String,
+    listener: tokio::net::TcpListener,
+    v6: bool,
+    state: Arc<std::sync::Mutex<SystemNatState>>,
+) {
+    loop {
+        let (stream, remote) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(_) => return,
+        };
+        let nat_port = remote.port();
+        let session = {
+            let mut state = state.lock().unwrap();
+            let session = state.nat(v6).lookup_back(nat_port, 0);
+            if session.is_some() {
+                state.nat(v6).mark_established(nat_port);
+            }
+            let pending = state.pending.remove(&(v6, nat_port));
+            session.map(|tuple| (tuple, pending))
+        };
+        let Some(((src, dst), pending)) = session else {
+            engine.log(
+                common::LogLevel::Debug,
+                format!("tun[{tag}] system stack: unknown session with port {nat_port}"),
+            );
+            continue;
+        };
+        // Keepalive idle 2h / interval 75s / count 9
+        // (stack_system.go ListenConfig KeepAliveConfig).
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = stream.as_raw_fd();
+            for (opt, value) in [
+                (libc::SO_KEEPALIVE, 1),
+                (libc::TCP_KEEPIDLE, 2 * 3600),
+                (libc::TCP_KEEPINTVL, 75),
+                (libc::TCP_KEEPCNT, 9),
+            ] {
+                // SAFETY: fd is the owned accepted socket.
+                unsafe {
+                    libc::setsockopt(
+                        fd,
+                        if opt == libc::SO_KEEPALIVE {
+                            libc::SOL_SOCKET
+                        } else {
+                            libc::IPPROTO_TCP
+                        },
+                        opt,
+                        &value as *const i32 as *const libc::c_void,
+                        std::mem::size_of::<i32>() as libc::socklen_t,
+                    );
+                }
+            }
+        }
+        let (verdict, hijack_dns) = match pending {
+            Some(pending) => (pending.verdict, pending.hijack_dns),
+            None => (None, false),
+        };
+        let engine = engine.clone();
+        let tag = tag.clone();
+        tokio::spawn(async move {
+            let mut stream = stream;
+            match dial_upstream(&engine, &tag, src, dst, hijack_dns, verdict).await {
+                Some(mut upstream) => {
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                }
+                None => {
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+    }
+}
+
+/// Expire system NAT sessions / stale pending verdicts and
+/// prune the flow index to live sessions.
+fn sweep_system(
+    stack_runtime: &StackRuntime,
+    flow_index: &mut HashMap<FlowKey, usize>,
+    stats: &Arc<StatsInner>,
+) {
+    let Some(system) = &stack_runtime.system else {
+        return;
+    };
+    let now = Instant::now();
+    let mut state = system.state.lock().unwrap();
+    state.nat4.sweep(now);
+    state.nat6.sweep(now);
+    state
+        .pending
+        .retain(|_, pending| now.duration_since(pending.created) < TCP_TRANSITORY_TIMEOUT);
+    flow_index.retain(|(src, dst), _| {
+        if dst.0.is_ipv6() {
+            state.nat6.contains(*src, *dst)
+        } else {
+            state.nat4.contains(*src, *dst)
+        }
+    });
+    stats
+        .system_nat_sessions
+        .store(state.sessions() as u64, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_stack(
     engine: Arc<dyn DialContext>,
     tag: String,
@@ -1031,6 +1350,8 @@ async fn run_stack(
     channel: PacketChannel,
     stats: Arc<StatsInner>,
     stop: Arc<AtomicBool>,
+    stack_runtime: StackRuntime,
+    system_listeners: Vec<(bool, tokio::net::TcpListener)>,
 ) {
     let PacketChannel {
         tx: host_tx,
@@ -1089,7 +1410,11 @@ async fn run_stack(
     // drive the ingress batch size, slab low-water mark and
     // idle buffer release below, and each engine's receive/
     // transmit/flow capacities.
-    let profile = BufferProfile::platform_default();
+    let profile = if stack_runtime.kind == StackKind::GVisor {
+        BufferProfile::GVisor
+    } else {
+        BufferProfile::platform_default()
+    };
     let profile_params = profile.params();
     let mut slab = SlabPool::new(profile_params.slab_pool_low_water);
     let mut batch_buffers: Vec<Vec<u8>> = Vec::new();
@@ -1204,15 +1529,31 @@ async fn run_stack(
     let (judged_tx, mut judged_rx) = mpsc::channel::<Vec<DispatchOutput>>(1024);
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows: HashMap<SocketHandle, Flow> = HashMap::new();
-    let own_engine = own_engine_enabled();
-    if own_engine {
-        engine.log(
-            common::LogLevel::Info,
-            format!(
-                "tun[{tag}] tcp engine: own, {queue_count} queue(s), profile {profile:?} \
-                 (smoltcp fallback via SING_BOX_TUN_TCP_ENGINE=smoltcp)"
-            ),
-        );
+    let own_engine = !stack_runtime.kind.kernel_tcp() && own_engine_enabled();
+    engine.log(
+        common::LogLevel::Info,
+        format!(
+            "tun[{tag}] stack: {}, tcp engine: {}, {queue_count} queue(s), profile {profile:?}",
+            stack_runtime.kind.name(),
+            if stack_runtime.kind.kernel_tcp() {
+                "kernel (system NAT listener)"
+            } else if own_engine {
+                "own"
+            } else {
+                "smoltcp fallback"
+            },
+        ),
+    );
+    if let Some(system) = &stack_runtime.system {
+        for (v6, listener) in system_listeners {
+            tokio::spawn(system_accept_loop(
+                engine.clone(),
+                tag.clone(),
+                listener,
+                v6,
+                system.state.clone(),
+            ));
+        }
     }
     // One engine per queue (sing-tun goEngine per platform
     // IO); the smoltcp fallback stays single-stack.
@@ -1383,6 +1724,7 @@ async fn run_stack(
                 }
                 fragments.sweep();
                 dispatcher.sweep();
+                sweep_system(&stack_runtime, &mut flow_index, &stats);
                 if dispatcher.take_exhausted_log() {
                     engine.log(
                         common::LogLevel::Warn,
@@ -1538,6 +1880,7 @@ async fn run_stack(
                 }
                 fragments.sweep();
                 dispatcher.sweep();
+                sweep_system(&stack_runtime, &mut flow_index, &stats);
                 if dispatcher.take_exhausted_log() {
                     engine.log(
                         common::LogLevel::Warn,
@@ -1612,7 +1955,7 @@ async fn run_stack(
                 // underflow) under bulk load; see TUN.md.
                 batch_buffers.clear();
                 batch_buffers.push(first);
-                if own_engine {
+                if own_engine || stack_runtime.kind.kernel_tcp() {
                     while batch_buffers.len() < profile_params.read_batch {
                         match ingress_rx.try_recv() {
                             Ok(packet) => batch_buffers.push(packet),
@@ -1633,7 +1976,7 @@ async fn run_stack(
                         &mut own_flows, now_ms, &mut flow_index,
                         &mut fragments, &wake, &host_txs, &stats,
                         udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
-                        &dispatcher, &judged_tx,
+                        &dispatcher, &judged_tx, &stack_runtime,
                     ).await;
                 }
             }
@@ -1645,7 +1988,7 @@ async fn run_stack(
                         &mut own_flows, now_ms, &mut flow_index,
                         &wake, &host_txs, &stats,
                         udp_timeout, udp_mapping, udp_filtering, udp_nat_max,
-                        &dispatcher,
+                        &dispatcher, &stack_runtime,
                     );
                 }
             }
@@ -2002,6 +2345,7 @@ async fn handle_packet(
     udp_nat_max: u32,
     dispatcher: &Arc<FlowDispatcher>,
     judged_tx: &mpsc::Sender<Vec<DispatchOutput>>,
+    stack_runtime: &StackRuntime,
 ) {
     let Some(mut parsed) = parse_ip(&packet) else {
         return;
@@ -2029,14 +2373,71 @@ async fn handle_packet(
         return;
     };
     let payload = &packet[parsed.payload_offset.min(packet.len())..];
-    // Established TCP flows are owned by the stack; the
-    // dispatcher only sees new flows (sing-tun go engine
-    // handles known conns before dispatch).
     if parsed.protocol == PROTO_TCP && payload.len() >= 20 {
         let src_port = u16::from_be_bytes([payload[0], payload[1]]);
         let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+        // loopback_address hairpin, before judging in every
+        // stack (go handleLoopbackHairpin, system
+        // dispatchIPv4/6 + processIPv4/6TCP loopback rewrite,
+        // gVisor TCP forwarder): swap addresses, keep ports,
+        // write back to the TUN.
+        if stack_runtime.loopback.contains(&parsed.dst) {
+            let mut packet = packet;
+            if rewrite_tcp(
+                &mut packet,
+                parsed.payload_offset,
+                parsed.dst,
+                None,
+                parsed.src,
+                None,
+            ) {
+                send_egress(host_txs, packet, stats);
+            }
+            return;
+        }
+        // System/mixed return path: kernel listener ->
+        // next:nat packets bypass the dispatcher
+        // (dispatchIPv4/6 source check) and are rewritten
+        // back to destination -> source. Unknown NAT port
+        // drops (upstream "session not found").
+        if let Some(system) = &stack_runtime.system {
+            let v6 = parsed.src.is_ipv6();
+            if let Some((interface, _next)) = system.addresses.pair(parsed.src) {
+                if parsed.src == interface && src_port == system.listener_port(v6) {
+                    let flags = payload[13];
+                    let session = system
+                        .state
+                        .lock()
+                        .unwrap()
+                        .nat(v6)
+                        .lookup_back(dst_port, flags);
+                    if let Some((orig_src, orig_dst)) = session {
+                        let mut packet = packet;
+                        if rewrite_tcp(
+                            &mut packet,
+                            parsed.payload_offset,
+                            orig_dst.0,
+                            Some(orig_dst.1),
+                            orig_src.0,
+                            Some(orig_src.1),
+                        ) {
+                            send_egress(host_txs, packet, stats);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        // Established TCP flows are owned by the stack; the
+        // dispatcher only sees new flows (sing-tun go engine
+        // handles known conns before dispatch). System/mixed
+        // flows rewrite through the NAT instead.
         if flow_index.contains_key(&((parsed.src, src_port), (parsed.dst, dst_port))) {
-            stack_ingress(tcp_engines, device, packet, now_ms, host_txs, stats);
+            if stack_runtime.system.is_some() {
+                stack_runtime.system_forward(packet, &parsed, None, false, host_txs, stats);
+            } else {
+                stack_ingress(tcp_engines, device, packet, now_ms, host_txs, stats);
+            }
             return;
         }
     }
@@ -2055,8 +2456,12 @@ async fn handle_packet(
     match dispatcher.begin(packet) {
         Begin::Unhandled(packet) => {
             // Non-flow packet (other protocol / non-echo
-            // ICMP): stack path (PMTU etc.).
-            stack_ingress(tcp_engines, device, packet, now_ms, host_txs, stats);
+            // ICMP): stack path (PMTU etc.). System/mixed
+            // drop it (processIPv4/6 default: no writeback;
+            // non-echo ICMP is not answered).
+            if stack_runtime.system.is_none() {
+                stack_ingress(tcp_engines, device, packet, now_ms, host_txs, stats);
+            }
         }
         Begin::Outputs(outputs) => execute_outputs(
             engine,
@@ -2078,6 +2483,7 @@ async fn handle_packet(
             udp_filtering,
             udp_nat_max,
             dispatcher,
+            stack_runtime,
         ),
         Begin::Judge { key, first_packet } => {
             // JudgeFlow runs off the stack loop; later packets
@@ -2163,6 +2569,7 @@ fn execute_outputs(
     udp_filtering: adapter::NatBehavior,
     udp_nat_max: u32,
     dispatcher: &Arc<FlowDispatcher>,
+    stack_runtime: &StackRuntime,
 ) {
     for output in outputs {
         match output {
@@ -2174,6 +2581,47 @@ fn execute_outputs(
                 let Some(parsed) = parse_ip(&packet) else {
                     continue;
                 };
+                // System/mixed: accepted TCP NAT-rewrites to
+                // the kernel listener; a rejected SYN (no
+                // verdict) is answered RST here so it never
+                // reaches the listener; local ICMP echo is
+                // answered directly. Other protocols drop.
+                if stack_runtime.system.is_some() {
+                    match parsed.protocol {
+                        PROTO_TCP => {
+                            let payload = &packet[parsed.payload_offset.min(packet.len())..];
+                            if payload.len() >= 20 {
+                                let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+                                let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+                                let is_syn = payload[13] & 0x02 != 0 && payload[13] & 0x10 == 0;
+                                if verdict.is_none() && is_syn {
+                                    let rst = build_tcp_rst(&packet, parsed.payload_offset);
+                                    send_egress(host_txs, rst, stats);
+                                    stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    let hijack = hijack_addrs.contains(&parsed.dst);
+                                    let key = ((parsed.src, src_port), (parsed.dst, dst_port));
+                                    let known = flow_index.contains_key(&key);
+                                    if stack_runtime.system_forward(
+                                        packet, &parsed, verdict, hijack, host_txs, stats,
+                                    ) && !known
+                                    {
+                                        flow_index.insert(key, 0);
+                                        stats.tcp_flows.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                        PROTO_ICMPV4 | PROTO_ICMPV6 => {
+                            let reply = build_icmp_echo_reply(&packet);
+                            if !reply.is_empty() {
+                                send_egress(host_txs, reply, stats);
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 let payload = &packet[parsed.payload_offset.min(packet.len())..];
                 let is_syn = parsed.protocol == PROTO_TCP
                     && payload.len() >= 20
@@ -2439,6 +2887,19 @@ fn execute_outputs(
                 });
             }
             DispatchOutput::Icmp { packet, verdict: _ } => {
+                // system/mixed/gvisor answer accepted echo
+                // locally (rewriteEchoReply / gVisor ICMP
+                // forwarder), no ping-port forwarding.
+                if stack_runtime.kind.local_echo_reply() {
+                    let reply = build_icmp_echo_reply(&packet);
+                    if reply.is_empty() {
+                        stats.icmp_dropped.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        stats.icmp_forwarded.fetch_add(1, Ordering::Relaxed);
+                        send_egress(host_txs, reply, stats);
+                    }
+                    continue;
+                }
                 let Some(parsed) = parse_ip(&packet) else {
                     continue;
                 };
@@ -2552,13 +3013,116 @@ async fn start_tun_inner(
     // address may be empty: official option/tun.go has no
     // default and no requirement (only the system stack errors
     // on a missing interface address, sing-tun stack_system.go).
+    let kind = StackKind::parse(&options.stack)
+        .map_err(|error| msg(format!("tun inbound {tag}: {error}")))?;
+    // protocol/tun/inbound.go: multi_queue requires the
+    // sing-tun own stack ("" / "go").
+    if options.multi_queue && kind != StackKind::Go {
+        return Err(msg(
+            "`multi_queue` requires sing-tun's own TCP/IP stack, remove `stack` to use it",
+        ));
+    }
+    // System/mixed bind the kernel listener on the interface
+    // address; inside a named netns that listener must live
+    // in the namespace (upstream listenNetworkNamespace),
+    // which is not implemented — explicit error, no silent
+    // host-namespace bind.
+    if kind.kernel_tcp() && options.netns.is_some() {
+        return Err(msg(format!(
+            "tun inbound {tag}: stack={} with netns is not implemented \
+             (kernel listener must bind inside the namespace)",
+            kind.name()
+        )));
+    }
+    let mut system_listeners: Vec<(bool, tokio::net::TcpListener)> = Vec::new();
+    let system = if kind.kernel_tcp() {
+        let addresses = system_addresses(&options.address)
+            .map_err(|error| msg(format!("tun inbound {tag}: {error}")))?;
+        let mut port4 = 0u16;
+        let mut port6 = 0u16;
+        // stack_system.go start(): listen on the interface
+        // address, retrying transient failures 3 times.
+        for (v6, pair) in [
+            (false, addresses.v4.map(|(a, _)| IpAddr::V4(a))),
+            (true, addresses.v6.map(|(a, _)| IpAddr::V6(a))),
+        ] {
+            let Some(interface) = pair else { continue };
+            let mut last_error = None;
+            let mut bound = None;
+            for _ in 0..3 {
+                match tokio::net::TcpListener::bind((interface, 0)).await {
+                    Ok(listener) => {
+                        bound = Some(listener);
+                        break;
+                    }
+                    Err(error) => {
+                        // retryableListenError: only
+                        // EADDRNOTAVAIL retries (address not
+                        // yet assigned by the platform).
+                        let retryable = error.raw_os_error() == Some(99);
+                        last_error = Some(error);
+                        if !retryable {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+            }
+            let listener = match bound {
+                Some(listener) => listener,
+                None => {
+                    return Err(msg(format!(
+                        "tun inbound {tag}: stack={} listen on {interface}: {} \
+                         (the interface address must be local to this process; \
+                         on Linux the TUN address must be assigned before start)",
+                        kind.name(),
+                        last_error.map(|e| e.to_string()).unwrap_or_default()
+                    )));
+                }
+            };
+            let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
+            if v6 {
+                port6 = port;
+            } else {
+                port4 = port;
+            }
+            system_listeners.push((v6, listener));
+        }
+        Some(SystemRuntime {
+            addresses,
+            port4,
+            port6,
+            state: Arc::new(std::sync::Mutex::new(SystemNatState::default())),
+        })
+    } else {
+        None
+    };
+    let stack_runtime = StackRuntime {
+        kind,
+        system,
+        loopback: options
+            .loopback_address
+            .iter()
+            .filter_map(|addr| addr.parse().ok())
+            .collect(),
+    };
     let stats = Arc::new(StatsInner::default());
     let stop = Arc::new(AtomicBool::new(false));
     let tag = tag.to_string();
     let task_stats = stats.clone();
     let task_stop = stop.clone();
     let task = tokio::spawn(async move {
-        run_stack(engine, tag, options, channel, task_stats, task_stop).await;
+        run_stack(
+            engine,
+            tag,
+            options,
+            channel,
+            task_stats,
+            task_stop,
+            stack_runtime,
+            system_listeners,
+        )
+        .await;
     });
     Ok(TunHandle { stats, stop, task })
 }
