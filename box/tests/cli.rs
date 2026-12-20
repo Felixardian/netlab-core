@@ -554,6 +554,14 @@ fn tools_fetch_connect_synctime_and_api_client() {
         .spawn()
         .unwrap();
     let api_url = format!("http://127.0.0.1:{api_port}");
+    // Wait for the listener before the first api call (each
+    // call has a 30s idle timeout, so polling with it under
+    // load can burn the whole deadline on one attempt).
+    let tcp_deadline = Instant::now() + Duration::from_secs(30);
+    while TcpListener::bind(("127.0.0.1", api_port)).is_ok() {
+        assert!(Instant::now() < tcp_deadline, "api service never listened");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let deadline = Instant::now() + Duration::from_secs(30);
     let (code, out, err) = loop {
         let result = run_cli(&["api", "version", "--url", &api_url], &dir);
