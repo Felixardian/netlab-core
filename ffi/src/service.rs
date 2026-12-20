@@ -230,8 +230,8 @@ impl ServiceInner {
         let engine = self
             .ensure_engine()
             .map_err(|e| format!("startup stage engine-create: {e}"))?;
-        engine.logger().log(
-            common::LogLevel::Info,
+        engine.logger().log_tagged(
+            common::LogLevel::Info, "ffi",
             format!(
                 "startup pre-start ok config_bytes={} working_directory={} protect_callback={} open_tun_callback={}",
                 self.config.len(),
@@ -247,8 +247,9 @@ impl ServiceInner {
             .build()
             .map_err(|e| format!("startup stage runtime: create failed: {e}"))?;
         self.install_protector();
-        engine.logger().log(
+        engine.logger().log_tagged(
             common::LogLevel::Info,
+            "ffi",
             if self.installed_protector.is_some() {
                 "platform: socket protector registered (host protect_socket)"
             } else {
@@ -261,8 +262,9 @@ impl ServiceInner {
         });
         let start_stage = std::time::Instant::now();
         let result = runtime.block_on(engine.start_with_platform(Some(platform)));
-        engine.logger().log(
+        engine.logger().log_tagged(
             common::LogLevel::Info,
+            "ffi",
             format!(
                 "ffi start total: {}ms ({})",
                 start_stage.elapsed().as_millis(),
@@ -344,8 +346,9 @@ impl ServiceInner {
         self.listen_addrs.clear();
         self.started_at = None;
         if let Some(engine) = &self.engine {
-            engine.logger().log(
+            engine.logger().log_tagged(
                 common::LogLevel::Info,
+                "ffi",
                 format!("ffi stop total: {}ms", stop_stage.elapsed().as_millis()),
             );
         }

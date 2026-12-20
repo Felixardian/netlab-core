@@ -71,7 +71,11 @@ pub(crate) async fn derp_mesh_loop(
         match derp_mesh_session(&engine, &state, &mesh, id).await {
             Ok(()) => backoff = Duration::from_secs(1),
             Err(e) => {
-                engine.log(LogLevel::Warn, format!("derp mesh({}): {e}", mesh.server));
+                engine.log_tagged(
+                    LogLevel::Warn,
+                    "service/derp",
+                    format!("derp mesh({}): {e}", mesh.server),
+                );
             }
         }
         state
@@ -223,8 +227,9 @@ pub(crate) async fn derp_mesh_session(
         .write_all(&derp_encode_frame(derp_frame::WATCH_CONNS, &[]))
         .await?;
     stream.flush().await?;
-    engine.log(
+    engine.log_tagged(
         LogLevel::Info,
+        "service/derp",
         format!("derp mesh({}) connected", mesh.server),
     );
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);

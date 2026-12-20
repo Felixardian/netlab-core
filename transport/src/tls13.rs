@@ -1043,6 +1043,60 @@ pub(crate) fn decode_pins(pins: &[String]) -> Result<Vec<Vec<u8>>, CoreError> {
         .collect()
 }
 
+/// Trust anchors derived from a root pool, cached by
+/// pool content (single-entry): the installed
+/// certificate store hands the same pool to every
+/// handshake, and re-parsing ~173 roots per handshake
+/// was the C2 residual. A different pool (per-outbound
+/// custom roots, hot-reloaded store) replaces the entry.
+pub(crate) fn anchors_for_roots(
+    roots_der: &[Vec<u8>],
+) -> std::sync::Arc<Vec<rustls::pki_types::TrustAnchor<'static>>> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    for der in roots_der {
+        hasher.update((der.len() as u64).to_be_bytes());
+        hasher.update(der);
+    }
+    let key: Vec<u8> = hasher.finalize().to_vec();
+    type AnchorCache = std::sync::Mutex<
+        Option<(
+            Vec<u8>,
+            std::sync::Arc<Vec<rustls::pki_types::TrustAnchor<'static>>>,
+        )>,
+    >;
+    static CACHE: AnchorCache = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((cached_key, anchors)) = &*cache {
+        if *cached_key == key {
+            return anchors.clone();
+        }
+    }
+    let anchors: Vec<rustls::pki_types::TrustAnchor<'static>> = roots_der
+        .iter()
+        .filter_map(|der| {
+            let cert = rustls::pki_types::CertificateDer::from(der.as_slice());
+            webpki::anchor_from_trusted_cert(&cert).ok().map(|anchor| {
+                rustls::pki_types::TrustAnchor {
+                    subject: anchor.subject.as_ref().to_vec().into(),
+                    subject_public_key_info: anchor
+                        .subject_public_key_info
+                        .as_ref()
+                        .to_vec()
+                        .into(),
+                    name_constraints: anchor
+                        .name_constraints
+                        .as_ref()
+                        .map(|der| der.as_ref().to_vec().into()),
+                }
+            })
+        })
+        .collect();
+    let anchors = std::sync::Arc::new(anchors);
+    *cache = Some((key, anchors.clone()));
+    anchors
+}
+
 /// Certificate chain + name + CertificateVerify verification.
 /// `roots_der` is the effective root pool (per-outbound
 /// custom roots or the top-level certificate store); an
@@ -1064,18 +1118,11 @@ pub(crate) fn verify_chain(
         .iter()
         .map(|c| rustls::pki_types::CertificateDer::from(c.clone()))
         .collect();
-    let root_ders: Vec<rustls::pki_types::CertificateDer> = roots_der
-        .iter()
-        .map(|der| rustls::pki_types::CertificateDer::from(der.clone()))
-        .collect();
-    let anchors: Vec<rustls::pki_types::TrustAnchor> = root_ders
-        .iter()
-        .filter_map(|der| webpki::anchor_from_trusted_cert(der).ok())
-        .collect();
+    let anchors = anchors_for_roots(roots_der);
     if !roots_der.is_empty() && anchors.is_empty() {
         return Err(msg("tls13: failed to parse certificate roots"));
     }
-    let anchor_refs: &[rustls::pki_types::TrustAnchor] = &anchors;
+    let anchor_refs: &[rustls::pki_types::TrustAnchor<'_>] = &anchors;
     ee.verify_for_usage(
         webpki::ALL_VERIFICATION_ALGS,
         anchor_refs,

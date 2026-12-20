@@ -298,8 +298,8 @@ pub(crate) async fn handle_usbip_server(
             }
             // Default provider: URB forwarding to a real sysfs
             // device (usbfs) is not ported.
-            engine.log(
-                LogLevel::Warn,
+            engine.log_tagged(
+                LogLevel::Warn, "service/usbip-server",
                 format!(
                     "usbip-server: import {bus_id} rejected, default-provider URB forwarding unimplemented"
                 ),

@@ -98,8 +98,9 @@ impl Engine {
                     return Err(msg(format!("unknown service type: {other}")));
                 }
             }
-            self.log(
+            self.log_tagged(
                 LogLevel::Info,
+                "service",
                 format!("service {}[{}] started", service.service_type, service.tag),
             );
         }

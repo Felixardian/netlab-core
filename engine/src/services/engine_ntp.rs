@@ -10,11 +10,12 @@ impl Engine {
     /// loop re-syncs every interval on a fixed grid.
     pub(crate) async fn start_ntp(self: &Arc<Self>) {
         match self.ntp_update().await {
-            Ok(_) => self.log(
+            Ok(_) => self.log_tagged(
                 LogLevel::Info,
+                "ntp",
                 format!("updated time: {}", format_ntp_time(self.time_now())),
             ),
-            Err(e) => self.log(LogLevel::Error, format!("initialize time: {e}")),
+            Err(e) => self.log_tagged(LogLevel::Error, "ntp", format!("initialize time: {e}")),
         }
         let interval = self.options.ntp.interval_or_default();
         // Weak: no engine Close hook exists to cancel this loop
@@ -49,11 +50,14 @@ impl Engine {
                     return;
                 };
                 match engine.ntp_update().await {
-                    Ok(_) => engine.log(
+                    Ok(_) => engine.log_tagged(
                         LogLevel::Info,
+                        "ntp",
                         format!("updated time: {}", format_ntp_time(engine.time_now())),
                     ),
-                    Err(e) => engine.log(LogLevel::Error, format!("update time: {e}")),
+                    Err(e) => {
+                        engine.log_tagged(LogLevel::Error, "ntp", format!("update time: {e}"))
+                    }
                 }
                 tick = ntp_next_tick(tick, start.elapsed(), interval);
             }
@@ -67,14 +71,15 @@ impl Engine {
     pub async fn ntp_sync_once(self: &Arc<Self>) -> Result<NtpStatus, CoreError> {
         match self.ntp_update().await {
             Ok(status) => {
-                self.log(
+                self.log_tagged(
                     LogLevel::Info,
+                    "ntp",
                     format!("updated time: {}", format_ntp_time(self.time_now())),
                 );
                 Ok(status)
             }
             Err(e) => {
-                self.log(LogLevel::Error, format!("update time: {e}"));
+                self.log_tagged(LogLevel::Error, "ntp", format!("update time: {e}"));
                 Err(e)
             }
         }
@@ -112,7 +117,7 @@ impl Engine {
         let _ = result?;
         if self.options.ntp.write_to_system {
             if let Err(e) = set_system_time(self.time_now()) {
-                self.log(LogLevel::Error, format!("write time to system: {e}"));
+                self.log_tagged(LogLevel::Error, "ntp", format!("write time to system: {e}"));
             }
         }
         Ok(self.ntp_status())

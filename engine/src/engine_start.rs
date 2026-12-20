@@ -32,15 +32,17 @@ impl Engine {
         result: &Result<(), CoreError>,
     ) {
         match result {
-            Ok(()) => self.log(
+            Ok(()) => self.log_tagged(
                 common::LogLevel::Info,
+                "router",
                 format!(
                     "startup stage {stage}: ok {}ms",
                     started.elapsed().as_millis()
                 ),
             ),
-            Err(error) => self.log(
+            Err(error) => self.log_tagged(
                 common::LogLevel::Error,
+                "router",
                 format!(
                     "startup stage {stage}: FAILED {}ms class={}",
                     started.elapsed().as_millis(),
@@ -70,8 +72,8 @@ impl Engine {
         // Desensitized config summary + stage timing: "startup
         // stuck/failed" reports need the stage and shape, not
         // tags, servers or subscription URLs.
-        self.log(
-            common::LogLevel::Info,
+        self.log_tagged(
+            common::LogLevel::Info, "router",
             format!(
                 "startup begin inbounds={} outbounds={} endpoints={} providers={} services={} dns_servers={} dns_rules={} route_rules={} rule_sets={} platform={}",
                 self.options.inbounds.len(),
@@ -143,15 +145,16 @@ impl Engine {
             // loop back into the tun and every direct/DoH dial
             // times out. Warn loudly, do not block startup
             // (host may register late / route may not need it).
-            self.log(
-                common::LogLevel::Warn,
+            self.log_tagged(
+                common::LogLevel::Warn, "router",
                 "platform: tun inbound on Android but no socket protector registered; egress sockets will loop into the tun (host must provide protect_socket)",
             );
         }
         if !tun_tags.is_empty() {
             let stage = std::time::Instant::now();
-            self.log(
+            self.log_tagged(
                 common::LogLevel::Info,
+                "router",
                 format!("startup stage tun: begin count={}", tun_tags.len()),
             );
             match platform {
@@ -169,8 +172,9 @@ impl Engine {
                     }
                 }
                 None => {
-                    self.log(
+                    self.log_tagged(
                         common::LogLevel::Error,
+                        "router",
                         "startup stage tun: FAILED class=no-platform".to_string(),
                     );
                     return Err(msg(format!(

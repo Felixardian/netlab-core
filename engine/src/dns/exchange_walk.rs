@@ -313,7 +313,7 @@ impl Engine {
         self: &Arc<Self>,
         query: &Message,
         server: Option<String>,
-        owned: OwnedQueryCtx,
+        mut owned: OwnedQueryCtx,
     ) -> ExchangeFuture {
         let engine = self.clone();
         let query = query.clone();
@@ -324,6 +324,12 @@ impl Engine {
         if let Some(slot) = &owned.used_strategy {
             *slot.lock().unwrap() = strategy.clone();
         }
+        // Carry the effective strategy into exchange_via:
+        // hint stripping happens there, before the response
+        // is cached (dns/client.go finishExchange applies
+        // response options before storeCache; a cache hit
+        // is returned as stored, without re-applying).
+        owned.strategy = strategy.clone();
         Box::pin(async move {
             let qtype = query.questions.first().map_or(0, |question| question.qtype);
             if strategy_rejects(strategy.as_deref(), qtype) {
@@ -338,15 +344,20 @@ impl Engine {
                         .await?
                 }
             };
-            if qtype == TYPE_HTTPS {
+            if server.is_none() && qtype == TYPE_HTTPS {
+                // No-servers local fallback bypasses
+                // exchange_via (and its cache), so apply the
+                // hint strip here.
                 strip_https_hints(&mut response, strategy.as_deref());
             }
             Ok(response)
         })
     }
 
-    /// Group member exchange without strategy re-application
-    /// (the group-level exchange already applied it). A
+    /// Group member exchange; the owned ctx carries the
+    /// group exchange's effective strategy (from_ctx), so
+    /// member cache entries store the stripped form like
+    /// the group entry does. A
     /// separate fn boundary also breaks the recursive
     /// future Send inference through transport_exchange.
     pub(crate) fn launch_member_exchange(

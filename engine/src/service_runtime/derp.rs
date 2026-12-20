@@ -241,7 +241,11 @@ pub(crate) async fn derp_serve_client(
         _ => false,
     };
     if !mesh && !state.verify_keys.is_empty() && !state.verify_keys.contains(&client_public) {
-        engine.log(LogLevel::Warn, "derp: client key not in verify_client_key");
+        engine.log_tagged(
+            LogLevel::Warn,
+            "service/derp",
+            "derp: client key not in verify_client_key",
+        );
         return;
     }
     // Admission controller (derpserver verifyClient): POST
@@ -267,22 +271,25 @@ pub(crate) async fn derp_serve_client(
                     .unwrap_or(false)
                 }
                 Ok(Ok(response)) => {
-                    engine.log(
+                    engine.log_tagged(
                         LogLevel::Warn,
+                        "service/derp",
                         format!("derp: admission controller: {}", response.status),
                     );
                     false
                 }
                 Ok(Err(e)) => {
-                    engine.log(
+                    engine.log_tagged(
                         LogLevel::Warn,
+                        "service/derp",
                         format!("derp: admission controller unreachable: {e}"),
                     );
                     false
                 }
                 Err(_) => {
-                    engine.log(
+                    engine.log_tagged(
                         LogLevel::Warn,
+                        "service/derp",
                         "derp: admission controller timeout".to_string(),
                     );
                     false

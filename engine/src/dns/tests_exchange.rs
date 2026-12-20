@@ -880,3 +880,51 @@ async fn resolved_transport_selects_link_by_routing_domain() {
         .unwrap();
     assert_eq!(resp.rcode(), 3, "no matching link: NXDOMAIN");
 }
+
+#[tokio::test]
+async fn https_hints_stripped_before_cache_store() {
+    // D8 residual: dns/client.go finishExchange applies
+    // response options before storeCache, and cache hits
+    // are returned as stored (loadResponseWithOptions does
+    // not re-apply). So an ipv4_only first query caches
+    // the stripped form for later unrestricted queries,
+    // and an unrestricted first query caches both hints
+    // for a later ipv4_only hit.
+    let server = fake_dns(0, 0, 0, Some("192.0.2.1"), false).await;
+    let config = format!(
+        r#"{{"dns":{{"servers":[{}],"final":"x"}}}}"#,
+        udp_server("x", server.port)
+    );
+    let query = Message::query(1, "example.org", TYPE_HTTPS);
+    let hints = |resp: &Message| record_addresses(&resp.answers[0]);
+
+    let engine = Engine::new(option::parse(&config).unwrap());
+    let mut ctx = QueryCtx::basic("test");
+    ctx.strategy = Some("ipv4_only".into());
+    let resp = engine.exchange_via(&query, "x", &ctx).await.unwrap();
+    assert_eq!(hints(&resp), vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
+    let before = server.count();
+    let ctx = QueryCtx::basic("test");
+    let resp = engine.exchange_via(&query, "x", &ctx).await.unwrap();
+    assert_eq!(server.count(), before, "second query is a cache hit");
+    assert_eq!(
+        hints(&resp),
+        vec!["192.0.2.1".parse::<IpAddr>().unwrap()],
+        "cached form was stripped before storing"
+    );
+
+    let engine = Engine::new(option::parse(&config).unwrap());
+    let ctx = QueryCtx::basic("test");
+    let resp = engine.exchange_via(&query, "x", &ctx).await.unwrap();
+    assert_eq!(hints(&resp).len(), 2);
+    let before = server.count();
+    let mut ctx = QueryCtx::basic("test");
+    ctx.strategy = Some("ipv4_only".into());
+    let resp = engine.exchange_via(&query, "x", &ctx).await.unwrap();
+    assert_eq!(server.count(), before, "second query is a cache hit");
+    assert_eq!(
+        hints(&resp).len(),
+        2,
+        "cache hit returned as stored, not re-stripped"
+    );
+}

@@ -479,8 +479,9 @@ impl Engine {
                     Err(error) => {
                         let descriptor = member_descriptor(&engine, &member);
                         let summary = probe_error_summary(&error.to_string());
-                        engine.log(
+                        engine.log_tagged(
                             common::LogLevel::Warn,
+                            "outbound/urltest",
                             format!("urltest probe failed {descriptor} {summary}"),
                         );
                         (None, Some(summary))
@@ -508,8 +509,9 @@ impl Engine {
             .map(|(summary, count)| format!("{summary} x{count}"))
             .collect();
         classes.sort();
-        self.log(
+        self.log_tagged(
             common::LogLevel::Info,
+            "outbound/urltest",
             format!(
                 "urltest batch done total={} ok={} failed={} {}",
                 results.len(),
@@ -981,8 +983,9 @@ impl Engine {
                             .get(&leaf)
                             .map(|splice| splice.diag_summary())
                             .unwrap_or_default();
-                        self.log(
+                        self.log_tagged(
                             common::LogLevel::Warn,
+                            "outbound/urltest",
                             format!(
                                 "urltest probe retry {} {} elapsed_ms={} {vision}",
                                 member_descriptor(self, member),
@@ -999,8 +1002,8 @@ impl Engine {
         };
         let total_ms = start.elapsed().as_millis();
         if total_ms >= 1000 {
-            self.log(
-                common::LogLevel::Info,
+            self.log_tagged(
+                common::LogLevel::Info, "outbound/urltest",
                 format!(
                     "urltest probe slow {} delay {total_ms}ms (dial {dial_ms}ms, tls {tls_ms}ms, head {}ms)",
                     member_descriptor(self, member),

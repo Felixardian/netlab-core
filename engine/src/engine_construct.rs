@@ -303,8 +303,9 @@ impl Engine {
                 if let Some(cache) = self.cache_file() {
                     cache.store_selected(group, member);
                 }
-                self.log(
+                self.log_tagged(
                     common::LogLevel::Info,
+                    "outbound/selector",
                     format!("selector {group} selected {member}"),
                 );
                 self.fire_select_hook(group, member);

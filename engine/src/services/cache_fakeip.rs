@@ -130,8 +130,11 @@ impl CacheFile {
                 state.fakeip_next4 = 0;
                 state.fakeip_next6 = 0;
                 if let Err(e) = self.save_locked(&mut state) {
-                    self.logger
-                        .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+                    self.logger.log_tagged(
+                        LogLevel::Warn,
+                        "cache-file",
+                        format!("cache_file save failed: {e}"),
+                    );
                 }
             }
             return (HashMap::new(), 0, 0);
@@ -216,8 +219,11 @@ impl CacheFile {
             .bucket_mut(BUCKET_FAKEIP)
             .put(KEY_FAKEIP_METADATA.to_vec(), metadata);
         if let Err(e) = self.save_locked(&mut state) {
-            self.logger
-                .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+            self.logger.log_tagged(
+                LogLevel::Warn,
+                "cache-file",
+                format!("cache_file save failed: {e}"),
+            );
         }
     }
 
@@ -233,8 +239,11 @@ impl CacheFile {
         state.fakeip_next4 = 0;
         state.fakeip_next6 = 0;
         if let Err(e) = self.save_locked(&mut state) {
-            self.logger
-                .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+            self.logger.log_tagged(
+                LogLevel::Warn,
+                "cache-file",
+                format!("cache_file save failed: {e}"),
+            );
         }
     }
 }

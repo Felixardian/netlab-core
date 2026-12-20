@@ -131,8 +131,11 @@ impl CacheFile {
         }
         self.delete_bucket(&mut state.root, BUCKET_DNS_CACHE);
         if let Err(e) = self.save_locked(&mut state) {
-            self.logger
-                .log(LogLevel::Warn, format!("cache_file save failed: {e}"));
+            self.logger.log_tagged(
+                LogLevel::Warn,
+                "cache-file",
+                format!("cache_file save failed: {e}"),
+            );
         }
     }
 

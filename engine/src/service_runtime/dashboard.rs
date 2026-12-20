@@ -75,8 +75,9 @@ pub(crate) async fn dashboard_fetch(
         .dashboard_download_url
         .clone()
         .unwrap_or_else(|| DEFAULT_DASHBOARD_URL.to_string());
-    engine.log(
+    engine.log_tagged(
         LogLevel::Info,
+        "service/api",
         format!("dashboard: updating dashboard from URL: {url}"),
     );
     let client = engine
@@ -87,13 +88,21 @@ pub(crate) async fn dashboard_fetch(
         200 => {}
         304 => {
             let _ = std::fs::write(std::path::Path::new(dir).join(".etag"), etag);
-            engine.log(LogLevel::Info, "dashboard: not modified".to_string());
+            engine.log_tagged(
+                LogLevel::Info,
+                "service/api",
+                "dashboard: not modified".to_string(),
+            );
             return Ok(etag.to_string());
         }
         other => return Err(msg(format!("unexpected status: {other}"))),
     }
     extract_zip_dir(dir, &response.body, &response.etag, "dashboard")?;
-    engine.log(LogLevel::Info, "dashboard: updated".to_string());
+    engine.log_tagged(
+        LogLevel::Info,
+        "service/api",
+        "dashboard: updated".to_string(),
+    );
     Ok(response.etag)
 }
 
@@ -258,8 +267,9 @@ pub(crate) fn start_dashboard(engine: &Arc<Engine>, service: &option::Service) {
     let dir = dashboard_dir(service);
     let (status, etag, modified) = dashboard_state(&dir);
     if status == 2 {
-        engine.log(
+        engine.log_tagged(
             LogLevel::Info,
+            "service/api",
             format!("dashboard: serving user-provided files at {dir}, auto-update disabled"),
         );
         return;
@@ -289,7 +299,11 @@ pub(crate) fn start_dashboard(engine: &Arc<Engine>, service: &option::Service) {
             }
             match dashboard_fetch(&engine, &service, &dir, &etag).await {
                 Ok(new_etag) => etag = new_etag,
-                Err(e) => engine.log(LogLevel::Error, format!("update dashboard: {e}")),
+                Err(e) => engine.log_tagged(
+                    LogLevel::Error,
+                    "service/api",
+                    format!("update dashboard: {e}"),
+                ),
             }
             next_update = std::time::Instant::now() + interval;
         }

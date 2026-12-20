@@ -63,6 +63,16 @@ pub struct CacheFile {
     pub(crate) lock_file: Mutex<Option<std::fs::File>>,
 }
 
+impl Drop for CacheFile {
+    /// experimental/cachefile Close: pending dns/rdrc
+    /// writes flush before the lifetime flock is
+    /// released, instead of waiting for the flush loop
+    /// (which exits when the last Arc drops).
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 pub(crate) const BUCKET_SELECTED: &[u8] = b"selected";
 pub(crate) const BUCKET_EXPAND: &[u8] = b"group_expand";
 pub(crate) const BUCKET_MODE: &[u8] = b"clash_mode";

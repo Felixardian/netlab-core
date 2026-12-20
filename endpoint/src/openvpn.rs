@@ -2124,8 +2124,9 @@ pub async fn start_client(
         {
             Ok(handle) => return Ok(handle),
             Err(e) => {
-                engine.log(
+                engine.log_tagged(
                     common::LogLevel::Warn,
+                    "endpoint/openvpn-client",
                     format!("openvpn-client endpoint {tag}: remote {server} failed: {e}"),
                 );
                 last_err = e;

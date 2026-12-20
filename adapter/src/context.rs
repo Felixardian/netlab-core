@@ -30,6 +30,17 @@ pub trait DialContext: Send + Sync {
     fn log(&self, level: LogLevel, message: String) {
         let _ = (level, message);
     }
+    /// Tagged log point (official logFactory.NewLogger(tag):
+    /// subsystem loggers carry tags like `dns`, `router`,
+    /// `inbound/<type>[<tag>]`). The default routes through
+    /// the shared logger when one is exposed, else falls
+    /// back to the untagged log with the tag prefixed.
+    fn log_tagged(&self, level: LogLevel, tag: &str, message: String) {
+        match self.logger() {
+            Some(logger) => logger.log_tagged(level, tag, message),
+            None => self.log(level, format!("{tag}: {message}")),
+        }
+    }
     /// Shared logger for long-lived data-plane components
     /// (brutal_debug sender stats).
     fn logger(&self) -> Option<std::sync::Arc<common::Logger>> {

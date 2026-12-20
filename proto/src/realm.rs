@@ -273,8 +273,9 @@ pub async fn realm_dial(
                     mapped_family = Some(family.name);
                     port_mapper = Some(Arc::new(mapper));
                 }
-                Err(e) => engine.log(
+                Err(e) => engine.log_tagged(
                     LogLevel::Warn,
+                    "inbound/hysteria2",
                     format!("port mapping unavailable; continuing without it: {e}"),
                 ),
             }
@@ -429,8 +430,8 @@ pub fn start_realm_server(
                     *state.port_mapper.lock().unwrap() = Some(mapper.clone());
                     spawn_port_mapper_keepalive(mapper, options.lifetime);
                 }
-                Err(e) => engine.log(
-                    LogLevel::Warn,
+                Err(e) => engine.log_tagged(
+                    LogLevel::Warn, "inbound/hysteria2",
                     format!(
                         "hysteria2 inbound[{tag}] port mapping unavailable; continuing without it: {e}"
                     ),
@@ -566,16 +567,18 @@ async fn re_register(
             *state.session_id.lock().unwrap() = registration.session_id.clone();
             *state.ttl.lock().unwrap() = registration.ttl;
             *state.last_published.lock().unwrap() = addresses;
-            engine.log(
+            engine.log_tagged(
                 LogLevel::Info,
+                "inbound/hysteria2",
                 format!(
                     "hysteria2 inbound[{tag}] re-registered with control, session: {}",
                     registration.session_id
                 ),
             );
         }
-        Err(e) => engine.log(
+        Err(e) => engine.log_tagged(
             LogLevel::Warn,
+            "inbound/hysteria2",
             format!("hysteria2 inbound[{tag}] re-register: {e}"),
         ),
     }
@@ -629,19 +632,22 @@ async fn handle_heartbeat(
         Err(e) => {
             let text = e.to_string();
             if text.contains("control 401/") || text.contains("control 404/") {
-                engine.log(
+                engine.log_tagged(
                     LogLevel::Warn,
+                    "inbound/hysteria2",
                     format!("hysteria2 inbound[{tag}] session invalid, re-registering"),
                 );
                 re_register(engine, realm, control, state, tag).await;
             } else if text.contains("control 400/") {
-                engine.log(
+                engine.log_tagged(
                     LogLevel::Error,
+                    "inbound/hysteria2",
                     format!("hysteria2 inbound[{tag}] heartbeat fatal error: {e}"),
                 );
             } else {
-                engine.log(
+                engine.log_tagged(
                     LogLevel::Error,
+                    "inbound/hysteria2",
                     format!("hysteria2 inbound[{tag}] heartbeat: {e}"),
                 );
             }
@@ -658,16 +664,18 @@ async fn handle_reset(
     demux: &RealmDemux,
     tag: &str,
 ) {
-    engine.log(
+    engine.log_tagged(
         LogLevel::Info,
+        "inbound/hysteria2",
         format!("hysteria2 inbound[{tag}] network reset, re-discovering"),
     );
     if let Some((_, at)) = state.addresses.lock().unwrap().as_mut() {
         *at = std::time::Instant::now() - Duration::from_secs(11);
     }
     if let Err(e) = connect_addresses(engine, realm, state, socket, demux).await {
-        engine.log(
+        engine.log_tagged(
             LogLevel::Warn,
+            "inbound/hysteria2",
             format!("hysteria2 inbound[{tag}] STUN re-discovery on reset: {e}"),
         );
         return;
@@ -694,8 +702,9 @@ async fn event_stream_loop(
     loop {
         let session_id = state.session_id.lock().unwrap().clone();
         if session_id.is_empty() {
-            engine.log(
+            engine.log_tagged(
                 LogLevel::Debug,
+                "inbound/hysteria2",
                 format!("hysteria2 inbound[{tag}] no session ID, deferring event stream"),
             );
         } else {
@@ -720,8 +729,9 @@ async fn event_stream_loop(
                             }
                             Ok(None) => break,
                             Err(e) => {
-                                engine.log(
+                                engine.log_tagged(
                                     LogLevel::Error,
+                                    "inbound/hysteria2",
                                     format!("hysteria2 inbound[{tag}] read event stream: {e}"),
                                 );
                                 break;
@@ -729,14 +739,16 @@ async fn event_stream_loop(
                         }
                     }
                 }
-                Err(e) => engine.log(
+                Err(e) => engine.log_tagged(
                     LogLevel::Error,
+                    "inbound/hysteria2",
                     format!("hysteria2 inbound[{tag}] open event stream: {e}"),
                 ),
             }
         }
-        engine.log(
+        engine.log_tagged(
             LogLevel::Info,
+            "inbound/hysteria2",
             format!(
                 "hysteria2 inbound[{tag}] event stream disconnected, reconnecting in {backoff:?}"
             ),
@@ -772,8 +784,8 @@ fn spawn_punch_respond(
         let fresh = match fresh {
             Ok(addresses) => addresses,
             Err(e) => {
-                engine.log(
-                    LogLevel::Warn,
+                engine.log_tagged(
+                    LogLevel::Warn, "inbound/hysteria2",
                     format!(
                         "hysteria2 inbound[{tag}] connect STUN failed; using last-known addresses: {e}"
                     ),
@@ -786,20 +798,23 @@ fn spawn_punch_respond(
             let nonce_hex = hex_encode(&metadata.nonce);
             let post = control.connect_response(&realm.realm_id, &session_id, &nonce_hex, &fresh);
             match tokio::time::timeout(Duration::from_secs(4), post).await {
-                Ok(Err(e)) => engine.log(
+                Ok(Err(e)) => engine.log_tagged(
                     LogLevel::Warn,
+                    "inbound/hysteria2",
                     format!("hysteria2 inbound[{tag}] connect response post: {e}"),
                 ),
-                Err(_) => engine.log(
+                Err(_) => engine.log_tagged(
                     LogLevel::Warn,
+                    "inbound/hysteria2",
                     format!("hysteria2 inbound[{tag}] connect response post: timeout"),
                 ),
                 Ok(Ok(())) => {}
             }
         }
         if candidate_punch_addrs(&peer_addresses).is_empty() {
-            engine.log(
+            engine.log_tagged(
                 LogLevel::Error,
+                "inbound/hysteria2",
                 format!("hysteria2 inbound[{tag}] punch respond: no compatible peer addresses"),
             );
             return;
@@ -825,15 +840,17 @@ fn spawn_punch_respond(
         .await;
         attempts.lock().unwrap().remove(&attempt_id);
         match result {
-            Ok(result) => engine.log(
+            Ok(result) => engine.log_tagged(
                 LogLevel::Info,
+                "inbound/hysteria2",
                 format!(
                     "hysteria2 inbound[{tag}] punch successful, peer: {}",
                     result.peer_addr
                 ),
             ),
-            Err(e) => engine.log(
+            Err(e) => engine.log_tagged(
                 LogLevel::Error,
+                "inbound/hysteria2",
                 format!("hysteria2 inbound[{tag}] punch respond: {e}"),
             ),
         }

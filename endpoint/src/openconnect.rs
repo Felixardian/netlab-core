@@ -663,23 +663,25 @@ async fn finish_with_response(
         .await
         {
             Ok(Some(channel)) => {
-                engine.log(
+                engine.log_tagged(
                     common::LogLevel::Info,
+                    "endpoint/openconnect",
                     format!("openconnect endpoint {tag}: DTLS data channel established"),
                 );
                 dtls_channel = Some(channel);
             }
             Ok(None) => {
-                engine.log(
-                    common::LogLevel::Warn,
+                engine.log_tagged(
+                    common::LogLevel::Warn, "endpoint/openconnect",
                     format!(
                         "openconnect endpoint {tag}: server did not offer DTLS-PSK, running CSTP-only"
                     ),
                 );
             }
             Err(e) => {
-                engine.log(
+                engine.log_tagged(
                     common::LogLevel::Warn,
+                    "endpoint/openconnect",
                     format!("openconnect endpoint {tag}: DTLS failed ({e}), running CSTP-only"),
                 );
             }

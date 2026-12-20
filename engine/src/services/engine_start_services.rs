@@ -35,7 +35,7 @@ impl Engine {
         let cert_store = transport::cert_store::CertificateStore::new(
             self.options.certificate.clone(),
             Some(std::sync::Arc::new(move |message: String| {
-                logger.log(common::LogLevel::Error, message);
+                logger.log_tagged(common::LogLevel::Error, "certificate", message);
             })),
         )?;
         transport::cert_store::install_certificate_store(Some(cert_store));
@@ -202,8 +202,8 @@ impl Engine {
         }
         let Some(options) = &self.options.experimental.cache_file else {
             if has_fakeip {
-                self.log(
-                    LogLevel::Warn,
+                self.log_tagged(
+                    LogLevel::Warn, "dns",
                     "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
                 );
             }
@@ -211,16 +211,16 @@ impl Engine {
         };
         if !options.enabled {
             if has_fakeip {
-                self.log(
-                    LogLevel::Warn,
+                self.log_tagged(
+                    LogLevel::Warn, "dns",
                     "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
                 );
             }
             return Ok(());
         }
         if has_fakeip && !options.store_fakeip {
-            self.log(
-                LogLevel::Warn,
+            self.log_tagged(
+                LogLevel::Warn, "dns",
                 "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
             );
         }
@@ -229,8 +229,8 @@ impl Engine {
         // deprecated with rdrc_timeout default 7d.
         let path = options.path.clone().unwrap_or_else(|| "cache.db".into());
         let rdrc_timeout = if options.store_rdrc {
-            self.log(
-                LogLevel::Warn,
+            self.log_tagged(
+                LogLevel::Warn, "cache-file",
                 "`store_rdrc` cache file option is deprecated in sing-box 1.14.0 and will be removed in sing-box 1.16.0, use `store_dns` instead",
             );
             options
@@ -279,8 +279,9 @@ impl Engine {
             }
         }
         if !restored.is_empty() {
-            self.log(
+            self.log_tagged(
                 LogLevel::Info,
+                "outbound/selector",
                 format!(
                     "selector: restored {} selection(s) from cache_file",
                     restored.len()
@@ -291,15 +292,29 @@ impl Engine {
         if cache.store_fakeip {
             let (map, next4, next6) = cache.load_fakeip();
             let restored = self.dns_state.restore_fakeip(map, next4, next6);
-            self.log(
+            self.log_tagged(
                 LogLevel::Info,
+                "dns",
                 format!("fakeip: restored {restored} mappings from cache_file"),
             );
         }
         if cache.store_dns {
             let now = unix_now();
+            // dns/client.go loadPersistentResponseWithOptions:
+            // expired entries still serve after a restart
+            // when disable_expire is set, or as stale
+            // (TTL 1 + background refresh) inside the
+            // optimistic window; only entries past both
+            // are dropped.
+            let optimistic_secs = self
+                .optimistic_window()
+                .map(|window| window.as_secs())
+                .unwrap_or(0);
             for (bucket, qname, qtype, expire, raw) in cache.load_dns() {
-                if expire <= now {
+                if expire <= now
+                    && !self.options.dns.disable_expire
+                    && now >= expire.saturating_add(optimistic_secs)
+                {
                     continue;
                 }
                 let Ok(message) = crate::dns::Message::decode(&raw) else {
@@ -309,9 +324,16 @@ impl Engine {
                 else {
                     continue;
                 };
+                let expiry = if expire > now {
+                    Instant::now() + Duration::from_secs(expire - now)
+                } else {
+                    Instant::now()
+                        .checked_sub(Duration::from_secs(now - expire))
+                        .unwrap_or_else(Instant::now)
+                };
                 self.dns_state.restore_dns_cache(
                     key,
-                    Duration::from_secs(expire - now),
+                    expiry,
                     message,
                     crate::dns::cache_capacity(self.options.dns.cache_capacity),
                 );

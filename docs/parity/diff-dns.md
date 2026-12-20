@@ -326,3 +326,37 @@
 | 是否确认偏差 | 已源码验证 |
 | 修复优先级/处理决定 | P1，已修复（`16a13cf` local resolv.conf 原始交换、prefer_go/detour 真实现、mdns detour 忽略；残留：local 默认仍系统解析器合成、Linux resolv.conf/D-Bus resolved 未实现、.local 未转 mDNS、endpoint 类 server 显式报错） |
 
+
+### Update (s3-residual)
+
+- D8 residual closed in code: effective strategy now
+  travels in `QueryCtx` into `exchange_via`, and HTTPS
+  hints are stripped in `exchange_via_upstream` before
+  the memory cache store and the persistent dns_cache
+  write (official `finishExchange`: applyResponseOptions
+  before storeCache). Cache hits return as stored
+  without re-stripping, matching
+  `loadResponseWithOptions`. Regression test:
+  `https_hints_stripped_before_cache_store` (both
+  orderings).
+- D14 residual closed in code: cache key name keeps its
+  case (`newCacheKey` embeds the Question as-is); case
+  variants are separate memory/persistent entries.
+- D25 case direction aligned to official: fakeip keys
+  keep case (FqdnToDomain only strips the trailing
+  dot); case variants allocate distinct addresses and
+  the reverse table returns the original case. The
+  earlier "大小写归一" was the deviation.
+- D19 residual closed in code: persisted dns_cache
+  entries expired inside the optimistic window (or any
+  expired entry under `disable_expire`) are restored
+  as stale at startup instead of dropped, matching
+  `loadPersistentResponseWithOptions` after a restart.
+- Still open in this segment: D5 tls sub-fields
+  (explicit error), D23 rcode name case-insensitivity
+  (superset, kept), D27 local default resolver
+  synthesis / Linux resolv.conf+resolved path /
+  `.local` mDNS routing / endpoint-class DNS servers
+  (explicit error; tailscale-dependent part out of
+  scope by user decision).
+Pending coordinator merge + CI/Interop evidence.

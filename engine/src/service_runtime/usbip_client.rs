@@ -79,8 +79,9 @@ pub(crate) async fn usbip_vhci_attach(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (engine, service);
-        engine.log(
+        engine.log_tagged(
             LogLevel::Warn,
+            "service/usbip-client",
             format!(
                 "usbip-client: VHCI attach for {} is only supported on Linux",
                 device.bus_id
@@ -91,8 +92,8 @@ pub(crate) async fn usbip_vhci_attach(
     {
         use std::os::unix::io::AsRawFd;
         if service.detour.is_some() || !service.dialer.is_empty() {
-            engine.log(
-                LogLevel::Warn,
+            engine.log_tagged(
+                LogLevel::Warn, "service/usbip-client",
                 format!(
                     "usbip-client: cannot VHCI-attach {} through detour/dialer options (no raw socket fd)",
                     device.bus_id
@@ -104,8 +105,9 @@ pub(crate) async fn usbip_vhci_attach(
         let status = match std::fs::read_to_string(status_path) {
             Ok(status) => status,
             Err(e) => {
-                engine.log(
+                engine.log_tagged(
                     LogLevel::Warn,
+                    "service/usbip-client",
                     format!(
                         "usbip-client: vhci_hcd not available for {}: {e}",
                         device.bus_id
@@ -115,8 +117,9 @@ pub(crate) async fn usbip_vhci_attach(
             }
         };
         let Some(vhci_port) = vhci_free_port(&status) else {
-            engine.log(
+            engine.log_tagged(
                 LogLevel::Warn,
+                "service/usbip-client",
                 format!("usbip-client: no free vhci port for {}", device.bus_id),
             );
             return;
@@ -140,8 +143,9 @@ pub(crate) async fn usbip_vhci_attach(
         {
             Ok(ips) => ips,
             Err(e) => {
-                engine.log(
+                engine.log_tagged(
                     LogLevel::Warn,
+                    "service/usbip-client",
                     format!("usbip-client: resolve for VHCI attach failed: {e}"),
                 );
                 return;
@@ -157,8 +161,9 @@ pub(crate) async fn usbip_vhci_attach(
             }
         }
         let Some(mut stream) = stream else {
-            engine.log(
+            engine.log_tagged(
                 LogLevel::Warn,
+                "service/usbip-client",
                 format!(
                     "usbip-client: connect for VHCI attach of {} failed",
                     device.bus_id
@@ -180,8 +185,9 @@ pub(crate) async fn usbip_vhci_attach(
         }
         let status_code = u32::from_be_bytes(header[4..8].try_into().unwrap());
         if status_code != 0 {
-            engine.log(
+            engine.log_tagged(
                 LogLevel::Warn,
+                "service/usbip-client",
                 format!(
                     "usbip-client: import {} failed with status {status_code}",
                     device.bus_id
@@ -203,8 +209,9 @@ pub(crate) async fn usbip_vhci_attach(
         );
         match std::fs::write("/sys/devices/platform/vhci_hcd.0/attach", &attach) {
             Ok(()) => {
-                engine.log(
+                engine.log_tagged(
                     LogLevel::Info,
+                    "service/usbip-client",
                     format!(
                         "usbip-client: attached {} to vhci port {vhci_port}",
                         device.bus_id
@@ -232,8 +239,9 @@ pub(crate) async fn usbip_vhci_attach(
                 });
             }
             Err(e) => {
-                engine.log(
+                engine.log_tagged(
                     LogLevel::Warn,
+                    "service/usbip-client",
                     format!("usbip-client: vhci attach {} failed: {e}", device.bus_id),
                 );
             }
@@ -296,8 +304,9 @@ pub(crate) async fn start_usbip_client(
                                 && (m.vendor_id == 0 || m.vendor_id == device.vendor_id)
                                 && (m.product_id == 0 || m.product_id == device.product_id)
                         });
-                    engine.log(
+                    engine.log_tagged(
                         LogLevel::Info,
+                        "service/usbip-client",
                         format!(
                             "usbip-client: device {} {:04x}:{:04x} {}",
                             device.bus_id,
@@ -312,8 +321,9 @@ pub(crate) async fn start_usbip_client(
                 }
             }
             Err(e) => {
-                engine.log(
+                engine.log_tagged(
                     LogLevel::Warn,
+                    "service/usbip-client",
                     format!("usbip-client: connect {server}:{port} failed: {e}"),
                 );
             }

@@ -671,8 +671,8 @@ pub async fn start_client(
             Ok(handle) => return Ok(handle),
             Err(e) => {
                 if version > 1 && !disable_fallback {
-                    engine.log(
-                        common::LogLevel::Warn,
+                    engine.log_tagged(
+                        common::LogLevel::Warn, "endpoint/masque",
                         format!(
                             "masque-client endpoint {tag}: HTTP/{version} failed ({e}), falling back"
                         ),

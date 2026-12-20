@@ -458,3 +458,50 @@ fn https_hint_addresses_for_reverse_mapping() {
         ]
     );
 }
+
+#[test]
+fn cache_key_name_case_and_stale_restore() {
+    // D14 residual: newCacheKey embeds the Question
+    // as-is, so name case splits entries (and persistent
+    // qnames keep case).
+    let lower = test_key("a", "example.com");
+    let upper = test_key("a", "Example.COM");
+    assert_ne!(lower, upper);
+    assert_eq!(upper.persistent_qname(), "Example.COM.");
+    let restored =
+        parse_persistent_cache_key(&upper.persistent_name(), &upper.persistent_qname(), 1).unwrap();
+    assert_eq!(restored.name, "Example.COM");
+
+    // D19 residual: a persisted entry restored with a
+    // past expiry (expired inside the optimistic window
+    // across a restart) serves stale with TTL 1; past
+    // the window it is dropped.
+    let state = DnsState::new();
+    let key = test_key("a", "stale.example");
+    let now = Instant::now();
+    state.restore_dns_cache(
+        key.clone(),
+        now - Duration::from_secs(60),
+        a_response("stale.example", 300, &[(1, 2, 3, 4)]),
+        1024,
+    );
+    let (resp, stale) = state
+        .cache_load(
+            &key,
+            now,
+            false,
+            Some(Duration::from_secs(3600)),
+            true,
+            false,
+        )
+        .unwrap();
+    assert!(stale);
+    assert_eq!(resp.answers[0].ttl, 1);
+    // disable_expire serves the restored expired entry
+    // with its stored TTLs.
+    let (resp, stale) = state
+        .cache_load(&key, now, true, None, true, false)
+        .unwrap();
+    assert!(!stale);
+    assert_eq!(resp.answers[0].ttl, 300);
+}

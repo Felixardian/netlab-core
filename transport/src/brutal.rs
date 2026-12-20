@@ -48,8 +48,9 @@ impl Brutal {
         }
         self.last_debug = Some(now);
         if let Some(logger) = &self.logger {
-            logger.log(
+            logger.log_tagged(
                 common::LogLevel::Debug,
+                "multiplex",
                 format!(
                     "[brutal] ACK rate: {:.2} (total={}, ack={}, loss={}, rtt={})",
                     self.ack_rate,

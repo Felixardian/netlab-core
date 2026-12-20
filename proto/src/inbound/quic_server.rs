@@ -193,8 +193,9 @@ pub async fn serve_hysteria2(
         let params = params.clone();
         tokio::spawn(async move {
             if let Err(e) = hy2_connection(engine.clone(), incoming, &tag, &params).await {
-                engine.log(
+                engine.log_tagged(
                     common::LogLevel::Warn,
+                    "inbound",
                     format!("hysteria2 inbound[{tag}] connection error: {e}"),
                 );
             }
@@ -398,8 +399,9 @@ async fn hy2_connection_raw(
                 if let Err(e) =
                     hy2_tcp_stream(engine.clone(), send, recv, &tag, source, &auth).await
                 {
-                    engine.log(
+                    engine.log_tagged(
                         common::LogLevel::Warn,
+                        "inbound",
                         format!("hysteria2 inbound[{tag}] tcp stream error: {e}"),
                     );
                 }
@@ -416,8 +418,9 @@ async fn hy2_connection_raw(
                 )
                 .await
                 {
-                    engine.log(
+                    engine.log_tagged(
                         common::LogLevel::Warn,
+                        "inbound",
                         format!("hysteria2 inbound[{tag}] h3 request error: {e}"),
                     );
                 }
@@ -770,8 +773,9 @@ pub async fn serve_hysteria1(
         let params = params.clone();
         tokio::spawn(async move {
             if let Err(e) = hy1_connection(engine.clone(), incoming, &tag, &params).await {
-                engine.log(
+                engine.log_tagged(
                     common::LogLevel::Warn,
+                    "inbound",
                     format!("hysteria inbound[{tag}] connection error: {e}"),
                 );
             }
@@ -933,8 +937,9 @@ async fn hy1_connection(
             )
             .await
             {
-                engine.log(
+                engine.log_tagged(
                     common::LogLevel::Warn,
+                    "inbound",
                     format!("hysteria inbound[{tag}] stream error: {e}"),
                 );
             }

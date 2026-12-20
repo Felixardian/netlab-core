@@ -78,7 +78,11 @@ pub(crate) async fn handle_credential_proxy(
     let (access_token, account_id, api_key_mode) = match proxy.access_token_refresh(&engine).await {
         Ok(v) => v,
         Err(e) => {
-            engine.log(LogLevel::Error, format!("get access token: {e}"));
+            engine.log_tagged(
+                LogLevel::Error,
+                "service/ccm",
+                format!("get access token: {e}"),
+            );
             write_proxy_error(
                 &mut stream,
                 401,
@@ -241,8 +245,9 @@ pub(crate) async fn start_credential_proxy(
         match UsageTracker::load(&service.service_type, path) {
             Ok(tracker) => Some(tracker),
             Err(e) => {
-                engine.log(
+                engine.log_tagged(
                     LogLevel::Error,
+                    "service/ccm",
                     format!("load usage statistics: {e}, usage tracking and saving disabled"),
                 );
                 None

@@ -15,7 +15,11 @@ impl Engine {
         let question = &query.questions[0];
         CacheKey {
             transport: tag.to_string(),
-            name: question.name.to_ascii_lowercase(),
+            // dns/client.go newCacheKey embeds the Question
+            // as-is: the name keeps its case, so case
+            // variants are separate cache entries (and
+            // separate persistent qnames), like upstream.
+            name: question.name.clone(),
             qtype: question.qtype,
             qclass: question.qclass,
             client_subnet: self.effective_client_subnet(query, ctx),
@@ -89,6 +93,7 @@ impl Engine {
         }
         let engine = self.clone();
         let inbound = ctx.inbound.to_string();
+        let strategy = ctx.strategy.clone();
         let client_subnet = ctx.client_subnet.clone();
         let remove_client_subnet = ctx.remove_client_subnet;
         let rewrite_ttl = ctx.rewrite_ttl;
@@ -124,6 +129,7 @@ impl Engine {
                     used_server: None,
                     lookup: false,
                     used_strategy: None,
+                    strategy,
                 };
                 let deadline = tokio::time::Instant::now() + timeout;
                 if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()

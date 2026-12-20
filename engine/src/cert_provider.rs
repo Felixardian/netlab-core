@@ -1138,8 +1138,9 @@ impl ProviderState {
                 let listener = match bind_dual_stack(port).await {
                     Ok(listener) => listener,
                     Err(error) => {
-                        engine.log(
+                        engine.log_tagged(
                             common::LogLevel::Warn,
+                            "certificate-provider",
                             format!("acme: http-01 challenge listener on port {port}: {error}"),
                         );
                         return;
@@ -1184,8 +1185,9 @@ impl ProviderState {
                 let listener = match bind_dual_stack(port).await {
                     Ok(listener) => listener,
                     Err(error) => {
-                        engine.log(
+                        engine.log_tagged(
                             common::LogLevel::Warn,
+                            "certificate-provider",
                             format!("acme: tls-alpn-01 challenge listener on port {port}: {error}"),
                         );
                         return;
@@ -2669,8 +2671,9 @@ async fn obtain_and_store(
     });
     state.storage.store(&cert_pem, &key_pem, &meta)?;
     let leaf = state.set_current(&cert_pem, &key_pem)?;
-    engine.log(
+    engine.log_tagged(
         common::LogLevel::Info,
+        "certificate-provider",
         format!(
             "certificate-provider/{}[{}]: updated certificate for {}, expires at {}",
             state.options.provider_type,
@@ -2740,8 +2743,9 @@ fn spawn_renewal(engine: Arc<Engine>, state: Arc<ProviderState>) {
             match obtain_and_store(&engine, &state).await {
                 Ok(()) => retry_delay = None,
                 Err(error) => {
-                    engine.log(
+                    engine.log_tagged(
                         common::LogLevel::Error,
+                        "certificate-provider",
                         format!(
                             "certificate-provider/{}[{}]: renew certificate: {error}",
                             state.options.provider_type, state.options.tag
@@ -2853,8 +2857,9 @@ impl Engine {
                     obtain_and_store(self, &state).await?;
                 } else if state.needs_obtain() {
                     if let Err(error) = obtain_and_store(self, &state).await {
-                        self.log(
+                        self.log_tagged(
                             common::LogLevel::Warn,
+                            "certificate-provider",
                             format!("renew cached Cloudflare Origin CA certificate: {error}"),
                         );
                     }
@@ -2870,8 +2875,9 @@ impl Engine {
                 let state = state.clone();
                 tokio::spawn(async move {
                     if let Err(error) = obtain_and_store(&engine, &state).await {
-                        engine.log(
+                        engine.log_tagged(
                             common::LogLevel::Error,
+                            "certificate-provider",
                             format!(
                                 "certificate-provider/acme[{}]: obtain certificate: {error}",
                                 state.options.tag

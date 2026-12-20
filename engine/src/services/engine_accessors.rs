@@ -49,7 +49,11 @@ impl Engine {
         if let Some(cache) = self.cache_file() {
             cache.store_mode(&canonical);
         }
-        self.log(LogLevel::Info, format!("updated mode: {canonical}"));
+        self.log_tagged(
+            LogLevel::Info,
+            "clash-api",
+            format!("updated mode: {canonical}"),
+        );
         self.fire_clash_mode_hook(&canonical);
     }
 
