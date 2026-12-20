@@ -24,13 +24,22 @@ explicit-error (named unimplemented) / missing (absent).
 
 Conditional/runtime items still explicit-error (field script
 counts them implemented because the fields parse):
-tailscale certificate provider, snell v6 shaped,
-server ECH over QUIC + retry_configs
-(TCP inbound server ECH implemented), bbr_profile
-conservative/aggressive, multiplex brutal,
-set_system_proxy, bridge L3 backend. Provider endpoints done
-2026-12-20 (dynamic wireguard/masque/box/inline endpoints;
-tailscale proxies counted-skip, tsnet not ported).
+tailscale certificate provider, snell psk multi-user +
+shaped/unsafe-raw (shaped itself done), server ECH over
+QUIC + retry_configs (TCP inbound server ECH implemented),
+bbr_profile conservative/aggressive, multiplex brutal,
+set_system_proxy, tls spoof/tls_spoof + kernel_tx/kernel_rx
+(raw-socket/kTLS, see README remaining list for reasons),
+tor pluggable-transport bridges, bridge off Linux (Linux L3
+backend done). Provider endpoints done 2026-12-20 (dynamic
+wireguard/masque/box/inline endpoints; tailscale proxies
+counted-skip, tsnet not ported). Certificate providers
+(acme + cloudflare-origin-ca) and the api service
+(streaming included) are implemented; cache_file is bbolt
+(hand-written, official bucket layout; legacy JSON
+auto-migrates). Config precheck (parse + construction) is
+shared by CLI check, SIGHUP reload (bad config keeps the old
+instance) and ffi check/reload.
 Runtime deviations: duration fields accept d/w/y beyond Go
 units (client configs use e.g. update_interval "10d"). DNS
 failure negative-cache/detour breaker and warn rate limiting

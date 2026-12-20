@@ -25,17 +25,34 @@ pub unsafe extern "C" fn sbffi_free_string(ptr: *mut c_char) {
     }
 }
 
-/// libbox `CheckConfig`: parse + strict validation only, no
-/// instance is created.
+/// Config precheck shared by CheckConfig and reload: parse +
+/// strict validation + construction-time validation (box.New:
+/// netns manager, DNS transport-manager checks), without
+/// starting anything. A reload runs this before stopping the
+/// old instance, so a bad new config never kills it.
+pub(crate) fn precheck_config(config: &str) -> Result<(), String> {
+    let options = option::parse(config).map_err(|e| e.to_string())?;
+    let engine = Engine::new(options);
+    engine
+        .validate_dns_startup()
+        .map_err(|error| error.to_string())?;
+    match engine.construction_error() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// libbox `CheckConfig`: precheck only, no instance is
+/// started (construction validation included, like box.New).
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_check_config(
     config: *const c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
     guard(err_out, || match cstr_to_string(config) {
-        Ok(config) => match option::parse(&config) {
-            Ok(_) => SBFFI_OK,
-            Err(error) => fail(err_out, SBFFI_ERROR, error.to_string()),
+        Ok(config) => match precheck_config(&config) {
+            Ok(()) => SBFFI_OK,
+            Err(error) => fail(err_out, SBFFI_ERROR, error),
         },
         Err(message) => fail(err_out, SBFFI_INVALID, message),
     })

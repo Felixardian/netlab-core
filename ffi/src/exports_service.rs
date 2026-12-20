@@ -20,6 +20,9 @@ pub unsafe extern "C" fn sbffi_service_create(
             Ok(config) => config,
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
         };
+        // Parse-only at create (a stored profile that fails
+        // construction can still be opened/edited); the full
+        // precheck runs at check/reload/start.
         if let Err(error) = option::parse(&config) {
             return fail(err_out, SBFFI_ERROR, error.to_string());
         }
@@ -79,8 +82,12 @@ pub unsafe extern "C" fn sbffi_service_stop(
 }
 
 /// libbox `StartOrReloadService`: replace the config and restart
-/// with the same platform callbacks. On failure the service is
-/// left stopped with the new config stored.
+/// with the same platform callbacks. The new config is
+/// prechecked (parse + construction) before the old instance
+/// is stopped, so a bad config leaves the old instance
+/// running untouched; only a start failure of an accepted
+/// config (e.g. a port taken meanwhile) leaves the service
+/// stopped with the new config stored.
 #[no_mangle]
 pub unsafe extern "C" fn sbffi_service_reload(
     service: *mut SbService,
@@ -95,8 +102,8 @@ pub unsafe extern "C" fn sbffi_service_reload(
             Ok(config) => config,
             Err(message) => return fail(err_out, SBFFI_INVALID, message),
         };
-        if let Err(error) = option::parse(&config) {
-            return fail(err_out, SBFFI_ERROR, error.to_string());
+        if let Err(error) = precheck_config(&config) {
+            return fail(err_out, SBFFI_ERROR, error);
         }
         with_service(
             service,

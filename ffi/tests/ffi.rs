@@ -522,6 +522,26 @@ fn ffi_service_real_chain() {
         .iter()
         .any(|(_, text)| text.contains("host says hi")));
 
+    // Reload with a bad config: precheck rejects it before
+    // the old instance is stopped; traffic keeps flowing on
+    // the same listener. Construction-level errors (netns
+    // duplicate tag) are prechecked too, not just parse.
+    for bad_config in [
+        r#"{"outbounds":[{"type":"nope","tag":"x"}]}"#,
+        r#"{"network_namespaces":[{"tag":"a","path":"/proc/self/ns/net"},{"type":"unshare","tag":"a"}],"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    ] {
+        let bad_c = cstring(bad_config);
+        let result = call_void(|err| unsafe { sbffi_service_reload(service, bad_c.as_ptr(), err) });
+        assert_eq!(result.code, SBFFI_ERROR, "{bad_config}");
+        assert_eq!(
+            socks5_echo(proxy, echo, b"still up").unwrap(),
+            b"still up",
+            "bad reload killed the old instance: {bad_config}"
+        );
+    }
+    let result = call_void(|err| unsafe { sbffi_check_config(bad.as_ptr(), err) });
+    assert_eq!(result.code, SBFFI_ERROR);
+
     // Stop closes the listener; restart works from stored config.
     let result = call_void(|err| unsafe { sbffi_service_stop(service, err) });
     assert_eq!(result.code, SBFFI_OK);

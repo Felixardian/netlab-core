@@ -1169,6 +1169,28 @@ async fn snell_v6_shaped_server_chain() {
         b"snell-shaped-reuse",
         "snell v6 shaped reuse echo"
     );
+    // psk multi-user + shaped (default) / unsafe-raw: explicit
+    // parse error (per-user shaped offsets defeat psk trial
+    // decryption); unshaped parses.
+    for (mode, ok) in [
+        ("", false),
+        ("default", false),
+        ("unsafe-raw", false),
+        ("unshaped", true),
+    ] {
+        let mode_field = if mode.is_empty() {
+            String::new()
+        } else {
+            format!(r#","mode":"{mode}""#)
+        };
+        let json = format!(
+            r#"{{"inbounds":[{{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":0,
+                 "version":6{mode_field},"multi_user_authentication":"psk",
+                 "users":[{{"name":"u","psk":"user-psk-123456"}}]}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+        );
+        assert_eq!(option::parse(&json).is_ok(), ok, "mode {mode:?}");
+    }
     // Unknown v6 mode stays an explicit parse error.
     assert!(option::parse(
         r#"{"inbounds":[{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":0,

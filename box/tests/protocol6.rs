@@ -1239,6 +1239,94 @@ async fn tls_fields_implemented_and_unimplemented_listed() {
     }
 }
 
+/// Stage-5 corners that stay explicit errors (technical /
+/// ecosystem reasons in README "Explicit remaining list"):
+/// each must fail loudly listing the field, never silently
+/// narrow or ignore.
+#[tokio::test]
+async fn stage5_corners_explicit_errors() {
+    // Inbound kernel TLS: both fields listed at parse.
+    let err = option::parse(
+        r#"{"inbounds":[{"type":"vless","tag":"in","listen":"127.0.0.1","listen_port":0,
+             "users":[{"name":"u","uuid":"123e4567-e89b-12d3-a456-426614174000"}],
+             "tls":{"enabled":true,"kernel_tx":true,"kernel_rx":true}}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("kernel_tx") && err.contains("kernel_rx"),
+        "{err}"
+    );
+    // Route tls_spoof: parse error naming the field.
+    let err = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"action":"route-options","tls_spoof":"x.example"}],
+                     "final":"direct"}}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("tls_spoof"), "{err}");
+    // Server curve_preferences / cipher_suites: a mixed list
+    // errors listing the unsupported entries instead of
+    // silently narrowing (P521, unknown suite).
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut tls = option::InboundTlsOptions {
+        enabled: true,
+        certificate: vec![cert.cert.pem()],
+        key: vec![cert.key_pair.serialize_pem()],
+        curve_preferences: vec!["X25519".into(), "P521".into()],
+        ..Default::default()
+    };
+    let err = transport::tls::tls_server_config(&tls, &["h2"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("curve_preferences") && err.contains("P521"),
+        "{err}"
+    );
+    tls.curve_preferences = vec!["X25519".into()];
+    tls.cipher_suites = vec![
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into(),
+        "TLS_RSA_WITH_RC4_128_SHA".into(),
+    ];
+    let err = transport::tls::tls_server_config(&tls, &["h2"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("cipher_suites") && err.contains("TLS_RSA_WITH_RC4_128_SHA"),
+        "{err}"
+    );
+    // Supported-only lists build.
+    tls.cipher_suites = vec!["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into()];
+    assert!(transport::tls::tls_server_config(&tls, &["h2"]).is_ok());
+    // Server ECH over QUIC: explicit error at QUIC server
+    // config (TCP inbounds support server ECH).
+    tls.ech_enabled = true;
+    let err = proto::inbound::quic_server::quic_server_config(
+        &tls,
+        &["h3"],
+        &option::QuicOptions::default(),
+        "",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("server ECH over QUIC unimplemented"), "{err}");
+    // ECH + client authentication combination: explicit
+    // error listing the combination, before any handshake.
+    tls.client_authentication = "require-and-verify".into();
+    let (a, _b) = tokio::io::duplex(64);
+    let err =
+        match transport::ech_server::tls_accept_options(Box::pin(a), &tls, &["h2"], None).await {
+            Ok(_) => panic!("ech + client_authentication must error"),
+            Err(e) => e.to_string(),
+        };
+    assert!(
+        err.contains("unimplemented combinations") && err.contains("client_authentication"),
+        "{err}"
+    );
+}
+
 // ---------- v2ray transports ----------
 
 async fn read_http_head(s: &mut TcpStream) -> (String, Vec<u8>) {

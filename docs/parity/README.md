@@ -37,9 +37,9 @@ diff-experimental E15 updates).
 |---|---|---|---:|---|
 | log | diff-log.md | L1-L8 | 8 | stage-2 aligned; residuals per item |
 | dns | diff-dns.md | D1-D27 | 27 | stage-2 aligned; residuals per item |
-| ntp | diff-ntp.md | N1-N6 | 6 | N4 consumer wiring is the open tail (see external corners X14) |
+| ntp | diff-ntp.md | N1-N6 | 6 | N4 consumer wiring done (s5-n4; see external corners X14 update) |
 | certificate | diff-certificate.md | C1-C2 | 2 | split out from providers below |
-| certificate_providers | diff-certificate_providers.md | C3-C4 | 2 | independent segment; provider runtime is stage-5 |
+| certificate_providers | diff-certificate_providers.md | C3-C4 | 2 | independent segment; provider runtime done (acme + cloudflare-origin-ca; tailscale provider explicit error) |
 | http_clients | diff-http_clients.md | H1-H17 | 17 | H13 was no-difference |
 | network_namespaces | diff-network_namespaces.md | NN1-NN8 | 8 | real creation needs a privileged environment |
 | endpoints | diff-endpoints.md | EP1-EP13 | 13 | tailscale stays explicit-error |
@@ -60,6 +60,9 @@ external review after stage 1, each verified against the locked
 official/SBR source and the Rust tree at `2d10e29`, classified as
 true gap / partial gap / already aligned / official-does-not-support.
 These are additional to the 164 and are not folded into that count.
+Updates at the end of that file record later closures (X1, X10
+moot, X14) and the stage-5 corner pass; the per-item bodies are
+the inventory-time record.
 
 ## Differential testing
 
