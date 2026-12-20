@@ -24,6 +24,10 @@ pub struct RedirectState {
     pub(crate) addresses: Mutex<RouteAddresses>,
     pub(crate) local: Mutex<(Vec<String>, Vec<String>)>,
     pub(crate) stop_monitor: Arc<AtomicBool>,
+    /// State-wait signal for the monitor thread: close()
+    /// sets it and notifies, so the thread wakes on stop
+    /// instead of after a fixed sleep.
+    pub(crate) stop_signal: Arc<(Mutex<bool>, std::sync::Condvar)>,
     pub(crate) netns: bool,
 }
 
@@ -60,6 +64,11 @@ impl RedirectState {
 
     pub fn close(&self) {
         self.stop_monitor.store(true, Ordering::Relaxed);
+        {
+            let (lock, signal) = &*self.stop_signal;
+            *lock.lock().unwrap() = true;
+            signal.notify_all();
+        }
         // Rules first (queue bypass covers packets in
         // flight), then unbind the queue.
         match self.backend {
@@ -278,6 +287,7 @@ pub fn install(
         addresses: Mutex::new(addresses),
         local: Mutex::new(local),
         stop_monitor: Arc::new(AtomicBool::new(false)),
+        stop_signal: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
         netns: options.netns.is_some(),
     });
     let setup = (|| -> Result<(), CoreError> {
@@ -311,30 +321,39 @@ pub fn install(
     // reconcile (poll instead of nftables monitor).
     {
         let weak = Arc::downgrade(&state);
-        let stop = state.stop_monitor.clone();
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                if stop.load(Ordering::Relaxed) {
+        let stop_signal = state.stop_signal.clone();
+        std::thread::spawn(move || loop {
+            // 5s reconcile cadence, waited on the stop signal
+            // so close() wakes the thread at once instead of
+            // after a fixed sleep.
+            {
+                let (lock, signal) = &*stop_signal;
+                let stopped = lock.lock().unwrap();
+                let (stopped, _) = signal
+                    .wait_timeout_while(stopped, std::time::Duration::from_secs(5), |stopped| {
+                        !*stopped
+                    })
+                    .unwrap();
+                if *stopped {
                     break;
                 }
-                let Some(state) = weak.upgrade() else {
-                    break;
-                };
-                if !state.netns {
-                    match state.backend {
-                        Backend::Nftables => docker_nft_reconcile(&state.name, false),
-                        Backend::Iptables => docker_iptables_reconcile(&state.name, false),
-                    }
+            }
+            let Some(state) = weak.upgrade() else {
+                break;
+            };
+            if !state.netns {
+                match state.backend {
+                    Backend::Nftables => docker_nft_reconcile(&state.name, false),
+                    Backend::Iptables => docker_iptables_reconcile(&state.name, false),
                 }
-                if state.backend == Backend::Nftables {
-                    let current = local_addresses(&state.name);
-                    let mut stored = state.local.lock().unwrap();
-                    if *stored != current {
-                        let _ = nft_set_update("inet4_local_address_set", &current.0);
-                        let _ = nft_set_update("inet6_local_address_set", &current.1);
-                        *stored = current;
-                    }
+            }
+            if state.backend == Backend::Nftables {
+                let current = local_addresses(&state.name);
+                let mut stored = state.local.lock().unwrap();
+                if *stored != current {
+                    let _ = nft_set_update("inet4_local_address_set", &current.0);
+                    let _ = nft_set_update("inet6_local_address_set", &current.1);
+                    *stored = current;
                 }
             }
         });

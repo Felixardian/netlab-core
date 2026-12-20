@@ -279,6 +279,10 @@ mod linux {
         returns: Mutex<Vec<Arc<dyn FlowReturn>>>,
         write_file: Mutex<std::fs::File>,
         closed: Arc<AtomicBool>,
+        /// State-wait signal for the egress resync thread:
+        /// cleanup sets it and notifies, so the thread wakes
+        /// on close instead of after a fixed sleep.
+        closed_signal: Arc<(Mutex<bool>, std::sync::Condvar)>,
         sysctl_restore: Mutex<Vec<(String, String)>>,
         clamp_mtu: Mutex<u32>,
         last_routes: Mutex<Vec<String>>,
@@ -376,6 +380,7 @@ mod linux {
             returns: Mutex::new(Vec::new()),
             write_file: Mutex::new(file),
             closed: Arc::new(AtomicBool::new(false)),
+            closed_signal: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
             sysctl_restore: Mutex::new(Vec::new()),
             clamp_mtu: Mutex::new(0),
             last_routes: Mutex::new(Vec::new()),
@@ -459,14 +464,22 @@ mod linux {
                 }
             }
         });
-        // Egress resync poll (interface-monitor substitute).
+        // Egress resync (interface-monitor substitute): the
+        // 5s cadence is the resync interval, waited on the
+        // close signal so teardown wakes the thread at once
+        // instead of after a fixed sleep.
         let weak = Arc::downgrade(&port);
-        let closed = port.closed.clone();
+        let closed_signal = port.closed_signal.clone();
         std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            if closed.load(Ordering::Relaxed) {
+            let (lock, signal) = &*closed_signal;
+            let closed = lock.lock().unwrap();
+            let (closed, _) = signal
+                .wait_timeout_while(closed, std::time::Duration::from_secs(5), |closed| !*closed)
+                .unwrap();
+            if *closed {
                 break;
             }
+            drop(closed);
             match weak.upgrade() {
                 Some(port) => port.sync_egress(),
                 None => break,
@@ -1147,6 +1160,11 @@ mod linux {
         fn cleanup(&self) {
             if self.closed.swap(true, Ordering::Relaxed) {
                 return;
+            }
+            {
+                let (lock, signal) = &*self.closed_signal;
+                *lock.lock().unwrap() = true;
+                signal.notify_all();
             }
             self.remove_family(false);
             if self.v6.lock().unwrap().is_some() {
