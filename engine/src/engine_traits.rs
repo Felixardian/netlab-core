@@ -1,0 +1,354 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl adapter::ProviderMembers for Engine {
+    fn group_members(&self, group: &str) -> Vec<String> {
+        Engine::group_members(self, group)
+    }
+}
+
+impl DialContext for Engine {
+    fn options(&self) -> &Options {
+        &self.options
+    }
+    fn mux_inbound_options(&self, tag: &str) -> Option<(bool, Option<(i64, i64)>)> {
+        self.options
+            .inbounds
+            .iter()
+            .find(|i| i.tag == tag)
+            .and_then(|i| {
+                let mux = match &i.kind {
+                    option::InboundKind::Shadowsocks { multiplex, .. }
+                    | option::InboundKind::Vless { multiplex, .. }
+                    | option::InboundKind::Vmess { multiplex, .. }
+                    | option::InboundKind::Trojan { multiplex, .. } => multiplex,
+                    _ => return None,
+                };
+                mux.enabled.then_some((
+                    mux.padding,
+                    mux.brutal_enabled
+                        .then_some((mux.brutal_up_mbps, mux.brutal_down_mbps)),
+                ))
+            })
+    }
+    fn log(&self, level: common::LogLevel, message: String) {
+        Engine::log(self, level, message);
+    }
+    fn logger(&self) -> Option<std::sync::Arc<common::Logger>> {
+        Some(self.logger.clone())
+    }
+    fn resolve_domain<'a>(
+        &'a self,
+        host: &'a str,
+        server: Option<&'a str>,
+        strategy: Option<&'a str>,
+        inbound: &'a str,
+        tcp: bool,
+    ) -> adapter::BoxFuture<'a, Result<Vec<std::net::IpAddr>, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine
+                .resolve_domain(host, server, strategy, inbound, tcp)
+                .await
+        })
+    }
+    fn dial<'a>(
+        &'a self,
+        target: &'a Target,
+    ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine.dial(target).await
+        })
+    }
+    fn dial_detour<'a>(
+        &'a self,
+        detour: Option<&'a str>,
+        target: &'a Target,
+    ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            match detour {
+                Some(detour) => {
+                    if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+                        let leaf = engine.resolve_group(detour, 0)?;
+                        return engine.dial_leaf(&leaf, target, 0).await;
+                    }
+                    let chain = Arc::new(Mutex::new((Vec::new(), false)));
+                    let engine2 = engine.clone();
+                    let detour = detour.to_string();
+                    let target = target.clone();
+                    let stream = GROUP_CHAIN
+                        .scope(chain.clone(), async move {
+                            let leaf = engine2.resolve_group(&detour, 0)?;
+                            engine2.dial_leaf(&leaf, &target, 0).await
+                        })
+                        .await?;
+                    let groups = chain.lock().unwrap().0.clone();
+                    Ok(engine.wrap_group_stream(stream, &groups, false))
+                }
+                None => {
+                    // Direct dial (official net.Dialer without detour).
+                    let resolver = engine.options.route.default_domain_resolver.as_ref();
+                    let ips = engine
+                        .resolve_domain(
+                            &target.host,
+                            resolver.and_then(|r| r.server_tag()),
+                            resolver.and_then(|r| r.strategy.as_deref()),
+                            &target.inbound,
+                            true,
+                        )
+                        .await?;
+                    let addrs: Vec<std::net::SocketAddr> = ips
+                        .iter()
+                        .map(|ip| std::net::SocketAddr::new(*ip, target.port))
+                        .collect();
+                    // connect_tcp_any, not TcpStream::connect:
+                    // egress protection (Android
+                    // VpnService.protect) must run before each
+                    // SYN, else it loops into the tun; addresses
+                    // race staggered instead of serial 5s waits.
+                    match common::connect_tcp_any(&addrs).await {
+                        Ok(stream) => {
+                            let _ = stream.set_nodelay(true);
+                            Ok(Box::pin(stream) as BoxStream)
+                        }
+                        Err(e) => Err(msg(format!("dial {}:{}: {e}", target.host, target.port))),
+                    }
+                }
+            }
+        })
+    }
+    fn icmp_echo<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: std::net::IpAddr,
+        dst: std::net::IpAddr,
+        identifier: u16,
+        sequence: u16,
+        payload: &'a [u8],
+    ) -> adapter::BoxFuture<'a, Result<Option<Vec<u8>>, CoreError>> {
+        Box::pin(async move {
+            let target = Target {
+                host: dst.to_string(),
+                port: 0,
+                network: "icmp".into(),
+                inbound: inbound.to_string(),
+                meta: common::TargetMeta {
+                    source_ip: Some(src),
+                    ..Default::default()
+                },
+            };
+            let tag = match self.route(&target)? {
+                RouteDecision::Outbound(tag) => tag,
+                _ => return Ok(None),
+            };
+            let leaf = self.resolve_group_network(&tag, 0, "icmp")?;
+            // Only a plain direct outbound carries ICMP (ping
+            // socket, sing-tun ping/destination.go); a detour
+            // or proxy/endpoint leaf cannot here, and no reply
+            // is faked.
+            match self.kind_clone(&leaf) {
+                Some(OutboundKind::Direct { detour: None, .. }) => {
+                    ping::icmp_echo(src, dst, identifier, sequence, payload).await
+                }
+                _ => {
+                    self.log(
+                        common::LogLevel::Debug,
+                        format!(
+                            "icmp echo {dst} via outbound {leaf}: not carried (direct only), dropped"
+                        ),
+                    );
+                    Ok(None)
+                }
+            }
+        })
+    }
+    fn judge_flow<'a>(
+        &'a self,
+        request: &'a adapter::FlowJudgeRequest,
+    ) -> adapter::BoxFuture<'a, Result<adapter::FlowVerdict, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine.judge_flow(request).await
+        })
+    }
+    fn dial_accepted<'a>(
+        &'a self,
+        target: &'a Target,
+        leaf: Option<&'a str>,
+        matched_rule: Option<usize>,
+        groups: &'a [String],
+    ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine
+                .dial_accepted(target, leaf, matched_rule, groups)
+                .await
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn udp_forward_accepted<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: (std::net::IpAddr, u16),
+        dst: &'a UdpAddr,
+        payload: &'a [u8],
+        route_timeout: Option<std::time::Duration>,
+        tun_timeout: std::time::Duration,
+        mapping: adapter::NatBehavior,
+        filtering: adapter::NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+        leaf: Option<&'a str>,
+        matched_rule: Option<usize>,
+        groups: &'a [String],
+        target: Option<&'a Target>,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine
+                .udp_forward_accepted(
+                    inbound,
+                    src,
+                    dst,
+                    payload,
+                    route_timeout,
+                    tun_timeout,
+                    mapping,
+                    filtering,
+                    nat_max,
+                    reply,
+                    leaf,
+                    matched_rule,
+                    groups,
+                    target,
+                )
+                .await
+        })
+    }
+    fn route(&self, target: &Target) -> Result<RouteDecision, CoreError> {
+        Engine::route(self, target)
+    }
+    fn route_plan(
+        &self,
+        target: &Target,
+        from_index: usize,
+        allow_sniff: bool,
+    ) -> Result<adapter::RoutePlan, CoreError> {
+        Engine::route_plan(self, target, from_index, allow_sniff)
+    }
+    fn resolve_group_network(
+        &self,
+        tag: &str,
+        depth: usize,
+        network: &str,
+    ) -> Result<String, CoreError> {
+        Engine::resolve_group_network(self, tag, depth, network)
+    }
+    fn listen_packet_leaf<'a>(
+        &'a self,
+        tag: &'a str,
+        dst: &'a UdpAddr,
+        inbound: &'a str,
+        depth: usize,
+    ) -> adapter::BoxFuture<'a, Result<PacketConn, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine.listen_packet_leaf(tag, dst, inbound, depth).await
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn udp_forward<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: (std::net::IpAddr, u16),
+        dst: &'a UdpAddr,
+        payload: &'a [u8],
+        timeout: std::time::Duration,
+        mapping: adapter::NatBehavior,
+        filtering: adapter::NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine
+                .udp_forward(
+                    inbound, src, dst, payload, timeout, mapping, filtering, nat_max, reply,
+                )
+                .await
+        })
+    }
+    fn dns_exchange_raw<'a>(
+        &'a self,
+        query: &'a [u8],
+        inbound: &'a str,
+    ) -> adapter::BoxFuture<'a, Result<Vec<u8>, CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            let query = dns::Message::decode(query)?;
+            let resp = engine.dns_exchange(&query, inbound).await?;
+            Ok(resp.encode())
+        })
+    }
+    fn dns_hijack_timeout(&self) -> std::time::Duration {
+        match self.arc_self() {
+            Ok(engine) => engine.dns_hijack_timeout(),
+            Err(_) => std::time::Duration::from_secs(35),
+        }
+    }
+    fn reverse_domain(&self, ip: std::net::IpAddr) -> Option<String> {
+        if !self.options.dns.reverse_mapping {
+            return None;
+        }
+        self.dns_state.reverse_lookup(ip)
+    }
+    fn processing_wants(&self, target: &Target) -> bool {
+        self.processing.wants_tcp(target)
+    }
+    fn handle_tcp<'a>(
+        &'a self,
+        stream: common::BoxStream,
+        target: &'a Target,
+        prefix: Vec<u8>,
+    ) -> adapter::BoxFuture<'a, adapter::HandleTcpResult> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine
+                .processing
+                .clone()
+                .handle_tcp(&engine, stream, target, prefix)
+                .await
+        })
+    }
+    fn handle_hijack_dns<'a>(
+        &'a self,
+        mut stream: BoxStream,
+        inbound: &'a str,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            // hijack-dns over TCP: length-framed DNS queries into
+            // the DNS router (route/route.go HijackDNS).
+            let engine = self.arc_self()?;
+            loop {
+                let mut len = [0u8; 2];
+                if stream.read_exact(&mut len).await.is_err() {
+                    return Ok(());
+                }
+                let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+                stream.read_exact(&mut buf).await?;
+                let query = dns::Message::decode(&buf)?;
+                let resp = engine.dns_exchange(&query, inbound).await?;
+                let payload = resp.encode();
+                stream
+                    .write_all(&(payload.len() as u16).to_be_bytes())
+                    .await?;
+                stream.write_all(&payload).await?;
+            }
+        })
+    }
+}

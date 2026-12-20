@@ -1,0 +1,72 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl Engine {
+    // Boxed future: the ECH query handler installed below calls
+    // back into the DNS router, whose detour path re-enters
+    // dial_leaf; an opaque async-fn type here makes Send
+    // inference cyclic (E0391).
+    pub(crate) fn dial_leaf<'a>(
+        self: &'a Arc<Self>,
+        tag: &'a str,
+        target: &'a Target,
+        depth: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<BoxStream, CoreError>> + Send + 'a>,
+    > {
+        let engine = self.clone();
+        let tag_owned = tag.to_string();
+        Box::pin(async move {
+            with_exchange_dial_guard(
+                &format!("dial {tag_owned}"),
+                Box::pin(async move { engine.dial_leaf_scoped(&tag_owned, target, depth).await }),
+            )
+            .await?
+        })
+    }
+
+    pub(crate) async fn dial_leaf_scoped(
+        self: &Arc<Self>,
+        tag: &str,
+        target: &Target,
+        depth: usize,
+    ) -> Result<BoxStream, CoreError> {
+        // Internal dial (detour/probe/dns): registers under the
+        // groups it resolves so a selection switch interrupts it
+        // even without interrupt_exist_connections.
+        // Query-only ECH (common/tls/ech.go): the TLS layer
+        // fetches the config list through this leaf's
+        // domain_resolver via the DNS router (dns.rs).
+        let ech_query = self.ech_config_query_handler(tag);
+        if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+            let dialer = self.dialer_for(tag);
+            return transport::tls::with_ech_config_query(
+                ech_query,
+                Box::pin(common::with_dialer_options(
+                    dialer,
+                    Box::pin(self.dial_leaf_inner(tag, target, depth)),
+                )),
+            )
+            .await;
+        }
+        let chain = Arc::new(Mutex::new((Vec::new(), false)));
+        let dialer = self.dialer_for(tag);
+        let stream = GROUP_CHAIN
+            .scope(
+                chain.clone(),
+                transport::tls::with_ech_config_query(
+                    ech_query,
+                    Box::pin(common::with_dialer_options(
+                        dialer,
+                        Box::pin(self.dial_leaf_inner(tag, target, depth)),
+                    )),
+                ),
+            )
+            .await?;
+        let groups = chain.lock().unwrap().0.clone();
+        Ok(self.wrap_group_stream(stream, &groups, false))
+    }
+}

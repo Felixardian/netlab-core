@@ -1,0 +1,254 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl Engine {
+    pub(crate) fn vless_encryption_client(
+        &self,
+        tag: &str,
+        encryption: Option<&str>,
+    ) -> Result<Option<Arc<proto::outbound::encryption::VlessEncryption>>, CoreError> {
+        let mut cache = self.vless_encryption.lock().unwrap();
+        if let Some(client) = cache.get(tag) {
+            return Ok(client.clone());
+        }
+        let client = match encryption {
+            Some(value) => {
+                proto::outbound::encryption::VlessEncryption::parse(value)?.map(Arc::new)
+            }
+            None => None,
+        };
+        cache.insert(tag.to_string(), client.clone());
+        Ok(client)
+    }
+
+    /// Per-tag HTTP outbound client + dial parts
+    /// (protocol/http/outbound.go keeps one transport/http
+    /// client per outbound).
+    pub(crate) fn http_client(
+        &self,
+        tag: &str,
+        kind: &OutboundKind,
+    ) -> (Arc<protocol::HttpClient>, HttpParts) {
+        let OutboundKind::Http {
+            server,
+            server_port,
+            username,
+            password,
+            path,
+            headers,
+            version,
+            disable_version_fallback,
+            del_host,
+            h3_congestion_control,
+            quic: quic_options,
+            tls,
+            detour,
+            domain_resolver,
+        } = kind
+        else {
+            unreachable!("http_client on non-http outbound")
+        };
+        let authority = if server.contains(':') && !server.starts_with('[') {
+            format!("[{server}]:{server_port}")
+        } else {
+            format!("{server}:{server_port}")
+        };
+        let params = protocol::HttpClientParams {
+            username: username.clone(),
+            password: password.clone(),
+            path: path.clone(),
+            headers: headers.clone(),
+            version: *version,
+            disable_version_fallback: *disable_version_fallback,
+            del_host: *del_host,
+            authority,
+            tls_enabled: tls.as_ref().is_some_and(|t| t.enabled),
+            quic: quic_options.clone(),
+        };
+        let client = self
+            .http_clients
+            .lock()
+            .unwrap()
+            .entry(tag.to_string())
+            .or_insert_with(|| Arc::new(protocol::HttpClient::new(params)))
+            .clone();
+        let parts = HttpParts {
+            server: server.clone(),
+            server_port: *server_port,
+            tls: tls.clone(),
+            detour: detour.clone(),
+            domain_resolver: domain_resolver.clone(),
+            quic: quic_options.clone(),
+            h3_congestion_control: h3_congestion_control.clone(),
+        };
+        (client, parts)
+    }
+
+    // Boxed futures: the connect closure recurses into
+    // dial_leaf (detour), so an async fn here creates a Send
+    // computation cycle.
+    pub(crate) fn http_dial(
+        self: &Arc<Self>,
+        tag: &str,
+        kind: &OutboundKind,
+        target: &Target,
+        depth: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BoxStream, CoreError>> + Send>>
+    {
+        let (client, parts) = self.http_client(tag, kind);
+        let connect = self.http_connect_fn(&parts, target.clone(), depth);
+        let http3 = self.http3_fn(tag, &parts, target.inbound.clone());
+        let target = target.clone();
+        Box::pin(async move { client.dial_tcp(&target, connect, http3).await })
+    }
+
+    pub(crate) fn http_listen_packet(
+        self: &Arc<Self>,
+        tag: &str,
+        kind: &OutboundKind,
+        dst: &UdpAddr,
+        inbound: &str,
+        depth: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PacketConn, CoreError>> + Send>>
+    {
+        let (client, parts) = self.http_client(tag, kind);
+        let target = Target {
+            host: dst.host.clone(),
+            port: dst.port,
+            network: "udp".into(),
+            inbound: inbound.to_string(),
+            meta: Default::default(),
+        };
+        let connect = self.http_connect_fn(&parts, target, depth);
+        let http3 = self.http3_fn(tag, &parts, inbound.to_string());
+        let dst = dst.clone();
+        Box::pin(async move {
+            let conn = client.listen_packet(&dst, connect, http3).await?;
+            Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Generic(
+                conn,
+            )))
+        })
+    }
+
+    /// TCP dial to the HTTP proxy server with TLS layering.
+    /// ALPN follows transport/http/client.go NewClientWithTLS:
+    /// default [h2, http/1.1] for the HTTP/2 attempt,
+    /// [http/1.1] for HTTP/1 when ALPN is default or already
+    /// lists it.
+    pub(crate) fn http_connect_fn(
+        self: &Arc<Self>,
+        parts: &HttpParts,
+        target: Target,
+        depth: usize,
+    ) -> impl Fn(
+        protocol::HttpAlpn,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<BoxStream, CoreError>> + Send>,
+    > {
+        let engine = self.clone();
+        let parts = parts.clone();
+        move |alpn| {
+            let engine = engine.clone();
+            let parts = parts.clone();
+            let target = target.clone();
+            let fut: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<BoxStream, CoreError>> + Send>,
+            > = Box::pin(async move {
+                let stream = engine
+                    .connect_server(
+                        &parts.server,
+                        parts.server_port,
+                        parts.detour.as_deref(),
+                        parts.domain_resolver.as_ref(),
+                        &target,
+                        depth,
+                    )
+                    .await?;
+                match parts.tls.as_ref().filter(|t| t.enabled) {
+                    Some(tls) => {
+                        let mut tls = tls.clone();
+                        match alpn {
+                            protocol::HttpAlpn::H2OrH1 => {
+                                if tls.alpn.is_empty() {
+                                    tls.alpn = vec!["h2".into(), "http/1.1".into()];
+                                }
+                            }
+                            protocol::HttpAlpn::H1Only => {
+                                if tls.alpn.is_empty() || tls.alpn.iter().any(|a| a == "http/1.1") {
+                                    tls.alpn = vec!["http/1.1".into()];
+                                }
+                            }
+                        }
+                        transport::tls::tls_wrap(stream, &tls, &parts.server).await
+                    }
+                    None => Ok(stream),
+                }
+            });
+            fut
+        }
+    }
+
+    /// HTTP/3 opener (transport/http/client_h3.go). A detour
+    /// rides the detour outbound's UDP relay as the QUIC socket.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn http3_fn(
+        self: &Arc<Self>,
+        tag: &str,
+        parts: &HttpParts,
+        inbound: String,
+    ) -> impl Fn(
+        http::Request<()>,
+        bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<BoxStream, quic::Http3OpenError>> + Send>,
+    > {
+        let engine = self.clone();
+        let cache = self.quic_cache(tag);
+        let parts = parts.clone();
+        move |request, extended_connect| {
+            let engine = engine.clone();
+            let cache = cache.clone();
+            let parts = parts.clone();
+            let inbound = inbound.clone();
+            let fut: std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<BoxStream, quic::Http3OpenError>>
+                        + Send,
+                >,
+            > = Box::pin(async move {
+                let tls = parts.tls.as_ref().expect("config requires tls");
+                let ctx: Arc<dyn DialContext> = engine.clone();
+                quic::http3_open(
+                    &ctx,
+                    &cache,
+                    &quic::Http3Params {
+                        detour: parts.detour.as_deref(),
+                        server: &parts.server,
+                        server_port: parts.server_port,
+                        tls,
+                        quic: &parts.quic,
+                        domain_resolver: parts.domain_resolver.as_ref(),
+                        congestion: &parts.h3_congestion_control,
+                    },
+                    &inbound,
+                    request,
+                    extended_connect,
+                )
+                .await
+            });
+            fut
+        }
+    }
+
+    pub(crate) fn quic_cache(&self, tag: &str) -> Arc<quic::QuicCache> {
+        self.quic_clients
+            .lock()
+            .unwrap()
+            .entry(tag.to_string())
+            .or_insert_with(|| Arc::new(quic::QuicCache::new()))
+            .clone()
+    }
+}

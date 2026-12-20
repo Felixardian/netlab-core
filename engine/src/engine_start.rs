@@ -1,0 +1,213 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl Engine {
+    /// Start all mixed inbounds; returns bound addresses by tag.
+    pub async fn start_inbounds(
+        self: &Arc<Self>,
+    ) -> Result<HashMap<String, SocketAddr>, CoreError> {
+        let (addrs, _tun_handles) = self.start_with_platform(None).await?;
+        Ok(addrs)
+    }
+
+    /// Full service start (official `box.go` Start stages +
+    /// libbox `CommandServer.StartOrReloadService`): services,
+    /// rule-sets, providers, endpoints, then inbounds. Tun
+    /// inbounds go through the host platform (`OpenTun`) when one
+    /// is supplied; without a platform they error explicitly
+    /// listing the host-owned fields. Returns mixed listen
+    /// addresses and tun handles (host keeps them for shutdown).
+    /// Desensitized startup stage log: stage, elapsed, result
+    /// and error class only. Raw startup errors embed tags,
+    /// listen addresses, provider/rule-set URLs and paths, so
+    /// they stay in the returned error for the host UI, not in
+    /// exported logs.
+    pub(crate) fn log_startup_stage(
+        &self,
+        stage: &str,
+        started: std::time::Instant,
+        result: &Result<(), CoreError>,
+    ) {
+        match result {
+            Ok(()) => self.log(
+                common::LogLevel::Info,
+                format!(
+                    "startup stage {stage}: ok {}ms",
+                    started.elapsed().as_millis()
+                ),
+            ),
+            Err(error) => self.log(
+                common::LogLevel::Error,
+                format!(
+                    "startup stage {stage}: FAILED {}ms class={}",
+                    started.elapsed().as_millis(),
+                    dns::error_class(&error.to_string())
+                ),
+            ),
+        }
+    }
+
+    pub async fn start_with_platform(
+        self: &Arc<Self>,
+        platform: Option<Arc<dyn adapter::TunPlatform>>,
+    ) -> Result<
+        (
+            HashMap<String, SocketAddr>,
+            HashMap<String, proto::inbound::tun::TunHandle>,
+        ),
+        CoreError,
+    > {
+        // route.auto_detect_interface: egress control through the
+        // host platform (protect callback / default-interface
+        // binding, common::platform). Set before any service or
+        // provider dial.
+        common::set_auto_detect_interface(self.options.route.auto_detect_interface);
+        common::set_bind_interface(self.options.route.default_interface.clone());
+        common::set_default_mark(self.options.route.default_mark);
+        // Desensitized config summary + stage timing: "startup
+        // stuck/failed" reports need the stage and shape, not
+        // tags, servers or subscription URLs.
+        self.log(
+            common::LogLevel::Info,
+            format!(
+                "startup begin inbounds={} outbounds={} endpoints={} providers={} services={} dns_servers={} dns_rules={} route_rules={} rule_sets={} platform={}",
+                self.options.inbounds.len(),
+                self.options.outbounds.len(),
+                self.options.endpoints.len(),
+                self.options.providers.len(),
+                self.options.services.len(),
+                self.options.dns.servers.len(),
+                self.options.dns.rules.len(),
+                self.options.route.rules.len(),
+                self.options.route.rule_sets.len(),
+                if platform.is_some() { "host" } else { "none" }
+            ),
+        );
+        let stage = std::time::Instant::now();
+        let result = self.start_services().await;
+        self.log_startup_stage("services", stage, &result);
+        result?;
+        // Providers before rule-sets: a remote rule-set's
+        // download_detour is commonly a selector over provider
+        // nodes (use_all_providers). Starting rule-sets first
+        // resolved that selector to its static default (usually
+        // direct, since no provider nodes existed yet), so the
+        // first uncached rule-set (e.g. a newly added
+        // category-ads-all) fetched direct, failed on networks
+        // where the rule-set host is unreachable direct, and
+        // killed startup even though the intended proxy node
+        // was available in the provider cache.
+        let stage = std::time::Instant::now();
+        let result = self.start_providers().await;
+        self.log_startup_stage("providers", stage, &result);
+        result?;
+        let stage = std::time::Instant::now();
+        let result = self.start_rule_sets().await;
+        self.log_startup_stage("rule-sets", stage, &result);
+        result?;
+        let stage = std::time::Instant::now();
+        let result = self.start_endpoints().await;
+        self.log_startup_stage("endpoints", stage, &result);
+        result?;
+        // Bridge backends (protocol/bridge Start stage) before
+        // TUN inbounds judge flows towards them.
+        let stage = std::time::Instant::now();
+        let result = self.start_bridges();
+        self.log_startup_stage("bridge", stage, &result);
+        result?;
+        // urltest initial checks are PostStart upstream (box.go
+        // postStart stage, after inbounds): touching here spawned
+        // probes that dialed outbounds before the TUN interface
+        // was established, racing VpnService.establish(). A probe
+        // socket created in that window can be routed into the
+        // TUN and blackholed; for session-pooling outbounds
+        // (anytls) the dead session was then pooled and reused
+        // for real traffic, so anytls stayed broken while
+        // fresh-dial protocols (vless/direct) worked.
+        let tun_tags: Vec<&str> = self
+            .options
+            .inbounds
+            .iter()
+            .filter(|i| matches!(i.kind, InboundKind::Tun(_)))
+            .map(|i| i.tag.as_str())
+            .collect();
+        let mut tun_handles = HashMap::new();
+        if !tun_tags.is_empty()
+            && cfg!(target_os = "android")
+            && common::socket_protector().is_none()
+        {
+            // Without VpnService.protect, kernel egress sockets
+            // loop back into the tun and every direct/DoH dial
+            // times out. Warn loudly, do not block startup
+            // (host may register late / route may not need it).
+            self.log(
+                common::LogLevel::Warn,
+                "platform: tun inbound on Android but no socket protector registered; egress sockets will loop into the tun (host must provide protect_socket)",
+            );
+        }
+        if !tun_tags.is_empty() {
+            let stage = std::time::Instant::now();
+            self.log(
+                common::LogLevel::Info,
+                format!("startup stage tun: begin count={}", tun_tags.len()),
+            );
+            match platform {
+                Some(platform) => {
+                    let result = self.start_tun_with_platform(platform).await;
+                    match result {
+                        Ok(handles) => {
+                            tun_handles = handles;
+                            self.log_startup_stage("tun", stage, &Ok(()));
+                        }
+                        Err(error) => {
+                            self.log_startup_stage("tun", stage, &Err(msg(error.to_string())));
+                            return Err(error);
+                        }
+                    }
+                }
+                None => {
+                    self.log(
+                        common::LogLevel::Error,
+                        "startup stage tun: FAILED class=no-platform".to_string(),
+                    );
+                    return Err(msg(format!(
+                        "tun inbound(s) {} require a host platform open_tun callback (libbox PlatformInterface.OpenTun): auto_route/strict_route/package filters are host-owned",
+                        tun_tags.join(", ")
+                    )));
+                }
+            }
+        }
+        let stage = std::time::Instant::now();
+        let addrs = match self.start_all_inbounds().await {
+            Ok(addrs) => {
+                self.log_startup_stage("inbounds", stage, &Ok(()));
+                addrs
+            }
+            Err(error) => {
+                self.log_startup_stage("inbounds", stage, &Err(msg(error.to_string())));
+                // TUN is already established at this point; shut
+                // its stack down explicitly instead of dropping
+                // the handles (drop neither aborts the task nor
+                // closes the host fd channel, so a failed start
+                // left a live TUN data plane behind a Stopped UI
+                // and the next start fought the old interface).
+                for (_, handle) in tun_handles.drain() {
+                    handle.shutdown().await;
+                }
+                return Err(error);
+            }
+        };
+        // PostStart: urltest/loadbalance initial checks, now
+        // that TUN + inbounds are up and egress protect() applies
+        // to an established VPN.
+        self.urltest_touch();
+        // Official box.go logs started only after every stage
+        // (services/endpoints/inbounds) is bound; readiness
+        // probes key on this line.
+        self.log(common::LogLevel::Info, "sing-box started");
+        Ok((addrs, tun_handles))
+    }
+}

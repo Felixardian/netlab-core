@@ -1,0 +1,176 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl Engine {
+    /// Dial `target` through the routed outbound. `via` forces a leaf tag
+    /// (used for detour chains).
+    pub async fn dial(self: &Arc<Self>, target: &Target) -> Result<BoxStream, CoreError> {
+        // Routed inbound connection: external for interrupt
+        // purposes (route/route.go). Nested dials inside an
+        // existing scope keep that scope's classification.
+        if GROUP_CHAIN.try_with(|_| ()).is_ok() {
+            return self.dial_routed(target).await;
+        }
+        let chain = Arc::new(Mutex::new((Vec::new(), true)));
+        let stream = GROUP_CHAIN
+            .scope(chain.clone(), self.dial_routed(target))
+            .await?;
+        let groups = chain.lock().unwrap().0.clone();
+        Ok(self.wrap_group_stream(stream, &groups, true))
+    }
+
+    pub(crate) async fn dial_routed(
+        self: &Arc<Self>,
+        target: &Target,
+    ) -> Result<BoxStream, CoreError> {
+        self.urltest_touch();
+        // FakeIP reverse mapping: route/dial by domain (dns/router.go).
+        let mut owned;
+        let target = if let Ok(ip) = target.host.parse::<IpAddr>() {
+            match self.dns_state.fakeip_reverse(ip) {
+                Some(domain) => {
+                    owned = target.clone();
+                    owned.host = domain;
+                    &owned
+                }
+                None if self.is_fakeip_ip(ip) => {
+                    // No mapping (restart without store_fakeip,
+                    // or another app's fake address): dialing
+                    // the fake address literally only times
+                    // out, fail fast with the reason instead.
+                    return Err(msg(format!(
+                        "fakeip {ip} has no domain mapping (mapping lost or not allocated by this instance)"
+                    )));
+                }
+                None => target,
+            }
+        } else {
+            target
+        };
+        let mut owned_target = target.clone();
+        let plan = self.route_async(&mut owned_target).await?;
+        plan.apply_override(&mut owned_target);
+        let target = &owned_target;
+        match plan
+            .decision
+            .ok_or_else(|| msg("route: no terminal decision"))?
+        {
+            RouteDecision::Outbound(leaf) => {
+                let stream = common::with_route_dialer_override(
+                    common::RouteDialerOverride {
+                        network_strategy: target.meta.route_network_strategy.clone(),
+                        fallback_delay: target.meta.route_fallback_delay,
+                    },
+                    transport::tls::with_route_tls_fragment(
+                        transport::tls::RouteTlsFragment {
+                            fragment: target.meta.tls_fragment,
+                            record_fragment: target.meta.tls_record_fragment,
+                            fallback_delay: target.meta.tls_fragment_fallback_delay,
+                        },
+                        Box::pin(self.dial_leaf(&leaf, target, 0)),
+                    ),
+                )
+                .await
+                .map_err(|error| {
+                    self.log(
+                        common::LogLevel::Warn,
+                        format!(
+                            "dial {}:{} via {leaf} failed: {error}",
+                            target.host, target.port
+                        ),
+                    );
+                    error
+                })?;
+                Ok(self.track_connection(stream, target, &leaf, plan.matched_rule))
+            }
+            RouteDecision::Reject { .. } => {
+                self.log(
+                    common::LogLevel::Info,
+                    format!(
+                        "connection to {}:{} rejected by route rule",
+                        target.host, target.port
+                    ),
+                );
+                Err(msg("rejected by route rule"))
+            }
+            RouteDecision::HijackDns => Err(msg("hijack-dns handled at inbound")),
+        }
+    }
+
+    /// Dial an accepted TUN flow whose leaf pre-match already
+    /// resolved (handoff: no second rule walk/group pick).
+    pub(crate) async fn dial_accepted(
+        self: &Arc<Self>,
+        target: &Target,
+        leaf: Option<&str>,
+        matched_rule: Option<usize>,
+        groups: &[String],
+    ) -> Result<BoxStream, CoreError> {
+        let Some(leaf) = leaf else {
+            return self.dial(target).await;
+        };
+        self.urltest_touch();
+        let stream = common::with_route_dialer_override(
+            common::RouteDialerOverride {
+                network_strategy: target.meta.route_network_strategy.clone(),
+                fallback_delay: target.meta.route_fallback_delay,
+            },
+            transport::tls::with_route_tls_fragment(
+                transport::tls::RouteTlsFragment {
+                    fragment: target.meta.tls_fragment,
+                    record_fragment: target.meta.tls_record_fragment,
+                    fallback_delay: target.meta.tls_fragment_fallback_delay,
+                },
+                Box::pin(self.dial_leaf(leaf, target, 0)),
+            ),
+        )
+        .await
+        .map_err(|error| {
+            self.log(
+                common::LogLevel::Warn,
+                format!(
+                    "dial {}:{} via {leaf} failed: {error}",
+                    target.host, target.port
+                ),
+            );
+            error
+        })?;
+        let stream = self.track_connection(stream, target, leaf, matched_rule);
+        Ok(self.wrap_group_stream(stream, groups, true))
+    }
+
+    /// Listen packet for an accepted TUN UDP flow (handoff).
+    pub(crate) async fn listen_packet_accepted(
+        self: &Arc<Self>,
+        target: &Target,
+        leaf: &str,
+        matched_rule: Option<usize>,
+        groups: &[String],
+    ) -> Result<PacketConn, CoreError> {
+        self.urltest_touch();
+        let dst = UdpAddr::new(target.host.clone(), target.port);
+        let conn = common::with_route_dialer_override(
+            common::RouteDialerOverride {
+                network_strategy: target.meta.route_network_strategy.clone(),
+                fallback_delay: target.meta.route_fallback_delay,
+            },
+            self.listen_packet_leaf(leaf, &dst, &target.inbound, 0),
+        )
+        .await
+        .map_err(|error| {
+            self.log(
+                common::LogLevel::Warn,
+                format!(
+                    "udp listen {}:{} via {leaf} failed: {error}",
+                    target.host, target.port
+                ),
+            );
+            error
+        })?;
+        let conn = self.track_packet_connection(conn, target, leaf, matched_rule);
+        Ok(self.wrap_group_packet(conn, groups, true))
+    }
+}
