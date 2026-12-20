@@ -1,0 +1,303 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+/// Create a service from config JSON (libbox `NewCommandServer`
+/// plus config). `callbacks` may be NULL (no platform). The
+/// config is validated now; the engine starts on
+/// `sbffi_service_start`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_create(
+    config: *const c_char,
+    callbacks: *const SbPlatformCallbacks,
+    err_out: *mut *mut c_char,
+) -> *mut SbService {
+    let mut result: *mut SbService = std::ptr::null_mut();
+    guard(err_out, || {
+        let config = match cstr_to_string(config) {
+            Ok(config) => config,
+            Err(message) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        if let Err(error) = option::parse(&config) {
+            return fail(err_out, SBFFI_ERROR, error.to_string());
+        }
+        let callbacks = if callbacks.is_null() {
+            SbPlatformCallbacks::default()
+        } else {
+            // SAFETY: caller contract; struct is copied.
+            unsafe { *callbacks }
+        };
+        result = Box::into_raw(Box::new(SbService {
+            inner: Mutex::new(ServiceInner {
+                config,
+                callbacks,
+                engine: None,
+                runtime: None,
+                tun_handles: HashMap::new(),
+                listen_addrs: HashMap::new(),
+                started_at: None,
+                host_environment: HostEnvironment::default(),
+                mitm_cert_pem: None,
+                mitm_key_pem: None,
+                processing_directory: None,
+                working_directory: None,
+                installed_protector: None,
+            }),
+        }));
+        SBFFI_OK
+    });
+    result
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_start(
+    service: *mut SbService,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| inner.start().map(|_| None),
+        std::ptr::null_mut(),
+    )
+}
+
+/// libbox `CloseService`. Idempotent.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_stop(
+    service: *mut SbService,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            inner.stop();
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// libbox `StartOrReloadService`: replace the config and restart
+/// with the same platform callbacks. On failure the service is
+/// left stopped with the new config stored.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_reload(
+    service: *mut SbService,
+    config: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    // Whole body inside guard: config conversion and parse used
+    // to run outside it, so a panic there would unwind across
+    // the C boundary.
+    guard(err_out, move || {
+        let config = match cstr_to_string(config) {
+            Ok(config) => config,
+            Err(message) => return fail(err_out, SBFFI_INVALID, message),
+        };
+        if let Err(error) = option::parse(&config) {
+            return fail(err_out, SBFFI_ERROR, error.to_string());
+        }
+        with_service(
+            service,
+            err_out,
+            |inner| {
+                inner.stop();
+                inner.config = config;
+                inner.start().map(|_| None)
+            },
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+/// Destroy the service (stops it first). NULL is a no-op.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_destroy(service: *mut SbService) {
+    if service.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: handle from sbffi_service_create, destroyed once.
+        let service = unsafe { Box::from_raw(service) };
+        service
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop();
+    }));
+}
+
+/// Unix seconds when the service started, 0 when stopped
+/// (libbox `CommandClient.GetStartedAt`).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_service_started_at(
+    service: *mut SbService,
+    out_started_at: *mut i64,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            if !out_started_at.is_null() {
+                // SAFETY: caller-provided out pointer.
+                unsafe { *out_started_at = inner.started_at.unwrap_or(0) };
+            }
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// libbox `CommandClient.SelectOutbound`.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_select_outbound(
+    service: *mut SbService,
+    group: *const c_char,
+    member: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let (group, member) = match (cstr_to_string(group), cstr_to_string(member)) {
+        (Ok(group), Ok(member)) => (group, member),
+        (Err(message), _) | (_, Err(message)) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            engine
+                .select(&group, &member)
+                .map(|_| None)
+                .map_err(|e| e.to_string())
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// libbox `CommandClient.URLTest`: blocking probe of one urltest
+/// group; JSON object member -> delay ms (reachable only).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_urltest(
+    service: *mut SbService,
+    group: *const c_char,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let group = match cstr_to_string(group) {
+        Ok(group) => group,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    // with_running_engine drops the service lock before the
+    // blocking probe: holding it (with_service) froze every
+    // other command (select node included) for the whole test.
+    with_running_engine(service, err_out, out_json, |engine, handle| {
+        let delays = handle
+            .block_on(engine.urltest_check(&group))
+            .map_err(|e| e.to_string())?;
+        Ok(Some(json!(delays).to_string()))
+    })
+}
+
+/// libbox `CommandClient.SetClashMode`. Unknown modes error
+/// explicitly here (the clashmode manager itself no-ops).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_set_clash_mode(
+    service: *mut SbService,
+    mode: *const c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    let mode = match cstr_to_string(mode) {
+        Ok(mode) => mode,
+        Err(message) => return fail(err_out, SBFFI_INVALID, message),
+    };
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            if !engine
+                .clash_mode_list()
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&mode))
+            {
+                return Err(format!(
+                    "unknown clash mode: {mode} (available: {})",
+                    engine.clash_mode_list().join(", ")
+                ));
+            }
+            engine.set_clash_mode(&mode);
+            // Clash-mode change clears the kernel DNS cache
+            // upstream; mirror to the host cache too.
+            if let Some(clear) = inner.callbacks.clear_dns_cache {
+                // SAFETY: host callback contract.
+                unsafe { clear(inner.callbacks.user_data) };
+            }
+            Ok(None)
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// JSON `{mode, mode_list}` (libbox `InitializeClashMode`).
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_clash_mode(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            Ok(Some(
+                json!({
+                    "mode": engine.clash_mode(),
+                    "mode_list": engine.clash_mode_list(),
+                })
+                .to_string(),
+            ))
+        },
+        out_json,
+    )
+}
+
+/// JSON array of groups (libbox `CommandGroup`):
+/// `[{tag,type,selected,members:[{tag,delay_ms}]}]`,
+/// `delay_ms` is null when unknown/unreachable.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_groups(
+    service: *mut SbService,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    with_service(
+        service,
+        err_out,
+        |inner| {
+            let engine = inner.ensure_engine()?;
+            let groups: Vec<Value> = engine
+                .groups_info()
+                .iter()
+                .map(|group| {
+                    json!({
+                        "tag": group.tag,
+                        "type": group.group_type,
+                        "selected": group.selected,
+                        "members": group.members.iter().map(|member| json!({
+                            "tag": member,
+                            "delay_ms": group.delays.get(member),
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            Ok(Some(Value::Array(groups).to_string()))
+        },
+        out_json,
+    )
+}

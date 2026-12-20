@@ -1,0 +1,158 @@
+// Split out of the former single-file module (move-only);
+// items are re-exported from the parent module.
+
+#[allow(unused_imports)]
+use super::*;
+
+pub const SBFFI_OK: i32 = 0;
+pub const SBFFI_ERROR: i32 = 1;
+pub const SBFFI_INVALID: i32 = 2;
+
+/// ABI version of the `sbffi_*` surface; bump on breaking change.
+pub const SBFFI_ABI_VERSION: u32 = 2;
+
+pub(crate) type ProtectFn = unsafe extern "C" fn(user_data: *mut c_void, fd: i32) -> i32;
+pub(crate) type OpenTunFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    tag: *const c_char,
+    tun_options_json: *const c_char,
+    out_fd: *mut i32,
+) -> i32;
+pub(crate) type BufferFn =
+    unsafe extern "C" fn(user_data: *mut c_void, buf: *mut c_char, cap: i32) -> i32;
+pub(crate) type WifiFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    ssid_buf: *mut c_char,
+    ssid_cap: i32,
+    bssid_buf: *mut c_char,
+    bssid_cap: i32,
+) -> i32;
+pub(crate) type OwnerFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    ip_protocol: i32,
+    source_address: *const c_char,
+    source_port: i32,
+    destination_address: *const c_char,
+    destination_port: i32,
+    buf: *mut c_char,
+    cap: i32,
+) -> i32;
+pub(crate) type NotifyFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    identifier: *const c_char,
+    type_name: *const c_char,
+    type_id: i32,
+    title: *const c_char,
+    body: *const c_char,
+    open_url: *const c_char,
+) -> i32;
+pub(crate) type CancelNotifyFn =
+    unsafe extern "C" fn(user_data: *mut c_void, identifier: *const c_char, type_id: i32) -> i32;
+pub(crate) type VoidFn = unsafe extern "C" fn(user_data: *mut c_void);
+pub(crate) type LogFn =
+    unsafe extern "C" fn(user_data: *mut c_void, level: i32, message: *const c_char);
+pub(crate) type StringFn = unsafe extern "C" fn(user_data: *mut c_void, value: *const c_char);
+pub(crate) type SelectFn =
+    unsafe extern "C" fn(user_data: *mut c_void, group: *const c_char, member: *const c_char);
+/// libbox LocalDNSTransport.Raw: 1 raw, 0 lookup, negative =
+/// unavailable.
+pub(crate) type LocalDnsRawFn = unsafe extern "C" fn(user_data: *mut c_void) -> i32;
+/// libbox LocalDNSTransport.Exchange: raw wire query in, raw
+/// wire response into out_buf. Return 0 and set *out_len on
+/// success; return 2 and set *out_len to the needed capacity
+/// when out_buf is too small (kernel retries once); any other
+/// non-zero is failure.
+pub(crate) type LocalDnsExchangeFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    query: *const u8,
+    query_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32;
+/// libbox LocalDNSTransport.Lookup: network "ip4"/"ip6", domain;
+/// snprintf-style buffer of newline-separated addresses
+/// (ExchangeContext.Success shape).
+pub(crate) type LocalDnsLookupFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    network: *const c_char,
+    domain: *const c_char,
+    buf: *mut c_char,
+    cap: i32,
+) -> i32;
+
+/// Host platform callbacks (libbox `PlatformInterface` +
+/// `CommandClientHandler` push events). Any field may be NULL;
+/// features that need a missing callback fail explicitly (e.g. a
+/// tun inbound without `open_tun` errors at start, it is not
+/// silently skipped). The struct is copied at creation.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SbPlatformCallbacks {
+    pub user_data: *mut c_void,
+    /// `AutoDetectInterfaceControl`: protect an egress socket fd
+    /// (Android `VpnService.protect`). Called before connect/send.
+    pub protect_socket: Option<ProtectFn>,
+    /// `OpenTun`: create the tun interface from the full
+    /// `TunOptions` JSON (host applies auto_route/strict_route/
+    /// package filters/http_proxy/native DNS), return its fd in
+    /// `out_fd`. Ownership of the fd transfers to the kernel.
+    pub open_tun: Option<OpenTunFn>,
+    /// `GetInterfaces`: JSON array of
+    /// `{index,mtu,name,addresses[],flags,type,dns_server[],
+    /// dns_search_domain[],gateway[],metered}` (type: 0 wifi,
+    /// 1 cellular, 2 ethernet, 3 other — libbox InterfaceType*).
+    pub get_interfaces: Option<BufferFn>,
+    /// `ReadWIFIState`: fill ssid/bssid buffers; non-zero return =
+    /// unavailable (permission/state), treated as no wifi state.
+    pub read_wifi_state: Option<WifiFn>,
+    /// `FindConnectionOwner`: JSON
+    /// `{user_id,user_name,process_path,package_names[]}`.
+    pub find_connection_owner: Option<OwnerFn>,
+    /// `SendNotification` / `CancelNotification`.
+    pub send_notification: Option<NotifyFn>,
+    pub cancel_notification: Option<CancelNotifyFn>,
+    /// `ClearDNSCache` (host-side cache; kernel cache is cleared
+    /// by the kernel itself on clash-mode change).
+    pub clear_dns_cache: Option<VoidFn>,
+    /// `CommandClientHandler.WriteLogs` (one entry per call).
+    pub on_log: Option<LogFn>,
+    /// `CommandClientHandler.UpdateClashMode`.
+    pub on_clash_mode: Option<StringFn>,
+    /// Selector changed (narrowed `WriteGroups` push).
+    pub on_select: Option<SelectFn>,
+    /// `LocalDNSTransport` (ABI 2): platform local DNS so a
+    /// `local` DNS server does not loop into the TUN on Android.
+    /// All three may be NULL on desktop (system resolver); on
+    /// Android a local server without them fails explicitly.
+    pub local_dns_raw: Option<LocalDnsRawFn>,
+    pub local_dns_exchange: Option<LocalDnsExchangeFn>,
+    pub local_dns_lookup: Option<LocalDnsLookupFn>,
+}
+
+impl Default for SbPlatformCallbacks {
+    fn default() -> Self {
+        SbPlatformCallbacks {
+            user_data: std::ptr::null_mut(),
+            protect_socket: None,
+            open_tun: None,
+            get_interfaces: None,
+            read_wifi_state: None,
+            find_connection_owner: None,
+            send_notification: None,
+            cancel_notification: None,
+            clear_dns_cache: None,
+            on_log: None,
+            on_clash_mode: None,
+            on_select: None,
+            local_dns_raw: None,
+            local_dns_exchange: None,
+            local_dns_lookup: None,
+        }
+    }
+}
+
+// SAFETY: the host contract requires user_data + callbacks to be
+// callable from any kernel thread until service destruction.
+unsafe impl Send for SbPlatformCallbacks {}
+unsafe impl Sync for SbPlatformCallbacks {}
