@@ -845,7 +845,7 @@ EOF
     "address": ["172.19.0.1/24"], "mtu": 1500, "auto_route": true,
     "route_address_set": ["route-set"]
   }],
-  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "outbounds": [{"type": "direct", "tag": "direct", "bind_interface": "veth2"}],
   "route": {
     "rule_set": [{"type": "local", "tag": "route-set", "path": "$WORK/route-set.json"}],
     "final": "direct"

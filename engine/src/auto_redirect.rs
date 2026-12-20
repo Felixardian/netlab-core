@@ -473,7 +473,8 @@ pub fn render_nft(
         } else {
             rules.push_str("    meta l4proto != tcp return\n");
         }
-        rules.push_str("    meta l4proto tcp ct state & { new, related } == 0 return\n");
+        rules
+            .push_str("    meta l4proto tcp ct state { established, invalid, untracked } return\n");
         rules.push_str(&nft_exclude_rules(
             options, name, context, &addresses, hook, true,
         ));
@@ -779,6 +780,7 @@ fn docker_iptables_reconcile(name: &str, cleanup: bool) {
 
 const IPT_CHAINS: &[(&str, &str)] = &[
     ("mangle", "sing-box-prematch"),
+    ("mangle", "sing-box-prematch-out"),
     ("mangle", "sing-box-include"),
     ("mangle", "sing-box-mac"),
     ("mangle", "sing-box-mark"),
@@ -791,7 +793,7 @@ fn iptables_cleanup() {
     for binary in ["iptables", "ip6tables"] {
         for (table, base, chain) in [
             ("mangle", "PREROUTING", "sing-box-prematch"),
-            ("mangle", "OUTPUT", "sing-box-prematch"),
+            ("mangle", "OUTPUT", "sing-box-prematch-out"),
             ("mangle", "PREROUTING", "sing-box-mark"),
             ("mangle", "OUTPUT", "sing-box-mark"),
             ("nat", "PREROUTING", "sing-box-nat"),
@@ -837,103 +839,259 @@ fn iptables_install(
             run(binary, &["-w", "-t", table, "-N", chain], None)?;
         }
         // Pre-match chain (mangle): returns, then NFQUEUE.
-        let pre = "sing-box-prematch";
-        add(
-            "mangle",
-            pre,
-            &[
-                "-p",
-                "tcp",
-                "-m",
-                "mark",
-                "--mark",
-                &format!("{reset_mark:#x}"),
-                "-j",
-                "RETURN",
-            ],
-        )?;
-        for mark in [output_mark, input_mark] {
+        // Two prematch chains: owner matches are OUTPUT-only and
+        // mac matches PREROUTING-only in iptables, so a shared
+        // chain cannot be jumped from both hooks.
+        for (pre, output_hook) in [
+            ("sing-box-prematch", false),
+            ("sing-box-prematch-out", true),
+        ] {
             add(
                 "mangle",
                 pre,
                 &[
+                    "-p",
+                    "tcp",
                     "-m",
                     "mark",
                     "--mark",
-                    &format!("{mark:#x}"),
+                    &format!("{reset_mark:#x}"),
                     "-j",
                     "RETURN",
                 ],
             )?;
-            add(
-                "mangle",
-                pre,
-                &[
-                    "-m",
-                    "connmark",
-                    "--mark",
-                    &format!("{mark:#x}"),
-                    "-j",
-                    "MARK",
-                    "--set-xmark",
-                    &format!("{mark:#x}"),
-                ],
-            )?;
-            add(
-                "mangle",
-                pre,
-                &[
-                    "-m",
-                    "connmark",
-                    "--mark",
-                    &format!("{mark:#x}"),
-                    "-j",
-                    "RETURN",
-                ],
-            )?;
-        }
-        add("mangle", pre, &["-i", name, "-j", "RETURN"])?;
-        for bridge in &context.bridge_interfaces {
-            add("mangle", pre, &["-i", bridge, "-j", "RETURN"])?;
-        }
-        add(
-            "mangle",
-            pre,
-            &["-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"],
-        )?;
-        // Interface / MAC / UID excludes. OUTPUT-only matches
-        // (owner) and PREROUTING-only matches (mac) are added
-        // to the shared chain guarded by hook-specific
-        // conditions iptables tolerates: owner matches nothing
-        // for forwarded packets, mac matches nothing locally.
-        for iface in &options.exclude_interface {
-            add("mangle", pre, &["-i", iface, "-j", "RETURN"])?;
-            add("mangle", pre, &["-o", iface, "-j", "RETURN"])?;
-        }
-        if !options.include_interface.is_empty() {
-            // Included interfaces jump over the return via a
-            // negated match per interface is not expressible;
-            // approximate with one return per non-included
-            // known interface is wrong, so use the upstream
-            // includeOnly shape: a sub-chain.
-            run(
-                binary,
-                &["-w", "-t", "mangle", "-N", "sing-box-include"],
-                None,
-            )?;
-            for iface in &options.include_interface {
-                add("mangle", pre, &["-i", iface, "-j", "sing-box-include"])?;
-                add("mangle", pre, &["-o", iface, "-j", "sing-box-include"])?;
+            for mark in [output_mark, input_mark] {
+                add(
+                    "mangle",
+                    pre,
+                    &[
+                        "-m",
+                        "mark",
+                        "--mark",
+                        &format!("{mark:#x}"),
+                        "-j",
+                        "RETURN",
+                    ],
+                )?;
+                add(
+                    "mangle",
+                    pre,
+                    &[
+                        "-m",
+                        "connmark",
+                        "--mark",
+                        &format!("{mark:#x}"),
+                        "-j",
+                        "MARK",
+                        "--set-xmark",
+                        &format!("{mark:#x}"),
+                    ],
+                )?;
+                add(
+                    "mangle",
+                    pre,
+                    &[
+                        "-m",
+                        "connmark",
+                        "--mark",
+                        &format!("{mark:#x}"),
+                        "-j",
+                        "RETURN",
+                    ],
+                )?;
             }
-            add("mangle", pre, &["-j", "RETURN"])?;
-            // Continue judging inside the include chain by
-            // falling through to the queue rules appended
-            // there below (chain switch).
-            let queue_args: Vec<&str> =
-                vec!["-j", "NFQUEUE", "--queue-num", &queue, "--queue-bypass"];
+            add("mangle", pre, &["-i", name, "-j", "RETURN"])?;
+            for bridge in &context.bridge_interfaces {
+                add("mangle", pre, &["-i", bridge, "-j", "RETURN"])?;
+            }
             add(
                 "mangle",
-                "sing-box-include",
+                pre,
+                &["-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"],
+            )?;
+            // Interface / MAC / UID excludes. OUTPUT-only matches
+            // (owner) and PREROUTING-only matches (mac) are added
+            // to the shared chain guarded by hook-specific
+            // conditions iptables tolerates: owner matches nothing
+            // for forwarded packets, mac matches nothing locally.
+            for iface in &options.exclude_interface {
+                add("mangle", pre, &["-i", iface, "-j", "RETURN"])?;
+                add("mangle", pre, &["-o", iface, "-j", "RETURN"])?;
+            }
+            if !output_hook && !options.include_interface.is_empty() {
+                // Included interfaces jump over the return via a
+                // negated match per interface is not expressible;
+                // approximate with one return per non-included
+                // known interface is wrong, so use the upstream
+                // includeOnly shape: a sub-chain.
+                run(
+                    binary,
+                    &["-w", "-t", "mangle", "-N", "sing-box-include"],
+                    None,
+                )?;
+                for iface in &options.include_interface {
+                    add("mangle", pre, &["-i", iface, "-j", "sing-box-include"])?;
+                    add("mangle", pre, &["-o", iface, "-j", "sing-box-include"])?;
+                }
+                add("mangle", pre, &["-j", "RETURN"])?;
+                // Continue judging inside the include chain by
+                // falling through to the queue rules appended
+                // there below (chain switch).
+                let queue_args: Vec<&str> =
+                    vec!["-j", "NFQUEUE", "--queue-num", &queue, "--queue-bypass"];
+                add(
+                    "mangle",
+                    "sing-box-include",
+                    &[
+                        "-p",
+                        "tcp",
+                        "-j",
+                        "NFQUEUE",
+                        "--queue-num",
+                        &queue,
+                        "--queue-bypass",
+                    ],
+                )?;
+                if mark_mode {
+                    add(
+                        "mangle",
+                        "sing-box-include",
+                        &[
+                            "-p",
+                            "udp",
+                            "-j",
+                            "NFQUEUE",
+                            "--queue-num",
+                            &queue,
+                            "--queue-bypass",
+                        ],
+                    )?;
+                    let icmp = if v6 { "ipv6-icmp" } else { "icmp" };
+                    let icmp_type = "echo-request";
+                    add(
+                        "mangle",
+                        "sing-box-include",
+                        &[
+                            "-p",
+                            icmp,
+                            if v6 { "--icmpv6-type" } else { "--icmp-type" },
+                            icmp_type,
+                            "-j",
+                            "NFQUEUE",
+                            "--queue-num",
+                            &queue,
+                            "--queue-bypass",
+                        ],
+                    )?;
+                }
+                let _ = queue_args;
+            }
+            if output_hook && !options.include_interface.is_empty() {
+                // Output-side include gate into the same
+                // sub-chain (populated in the prerouting pass).
+                for iface in &options.include_interface {
+                    add("mangle", pre, &["-o", iface, "-j", "sing-box-include"])?;
+                }
+                add("mangle", pre, &["-j", "RETURN"])?;
+            }
+            for mac in if output_hook {
+                &[][..]
+            } else {
+                &options.exclude_mac_address[..]
+            } {
+                add(
+                    "mangle",
+                    pre,
+                    &["-m", "mac", "--mac-source", mac, "-j", "RETURN"],
+                )?;
+            }
+            if !output_hook && !options.include_mac_address.is_empty() {
+                run(binary, &["-w", "-t", "mangle", "-N", "sing-box-mac"], None)?;
+                for mac in &options.include_mac_address {
+                    add(
+                        "mangle",
+                        pre,
+                        &["-m", "mac", "--mac-source", mac, "-j", "sing-box-mac"],
+                    )?;
+                }
+                // Locally generated packets have no MAC; let them
+                // through the gate (output hook), forwarded
+                // non-matching sources return.
+                add("mangle", pre, &["-i", "lo", "-j", "sing-box-mac"])?;
+                add("mangle", pre, &["-j", "RETURN"])?;
+                add(
+                    "mangle",
+                    "sing-box-mac",
+                    &[
+                        "-p",
+                        "tcp",
+                        "-j",
+                        "NFQUEUE",
+                        "--queue-num",
+                        &queue,
+                        "--queue-bypass",
+                    ],
+                )?;
+                if mark_mode {
+                    add(
+                        "mangle",
+                        "sing-box-mac",
+                        &[
+                            "-p",
+                            "udp",
+                            "-j",
+                            "NFQUEUE",
+                            "--queue-num",
+                            &queue,
+                            "--queue-bypass",
+                        ],
+                    )?;
+                }
+            }
+            let exclude_uid = uid_ranges(&options.exclude_uid, &options.exclude_uid_range);
+            for uid in if output_hook {
+                &exclude_uid[..]
+            } else {
+                &[][..]
+            } {
+                add(
+                    "mangle",
+                    pre,
+                    &["-m", "owner", "--uid-owner", uid, "-j", "RETURN"],
+                )?;
+            }
+            // Local / link-local / multicast destinations.
+            let local_dests: &[&str] = if v6 {
+                &["fe80::/10", "ff00::/8", "::1/128"]
+            } else {
+                &[
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32",
+                    "127.0.0.0/8",
+                ]
+            };
+            for dest in local_dests {
+                add(
+                    "mangle",
+                    pre,
+                    &[
+                        "-d", dest, "-p", "tcp", "!", "--dport", "53", "-j", "RETURN",
+                    ],
+                )?;
+                add(
+                    "mangle",
+                    pre,
+                    &[
+                        "-d", dest, "-p", "udp", "!", "--dport", "53", "-j", "RETURN",
+                    ],
+                )?;
+                let icmp = if v6 { "ipv6-icmp" } else { "icmp" };
+                add("mangle", pre, &["-d", dest, "-p", icmp, "-j", "RETURN"])?;
+            }
+            add(
+                "mangle",
+                pre,
                 &[
                     "-p",
                     "tcp",
@@ -947,7 +1105,7 @@ fn iptables_install(
             if mark_mode {
                 add(
                     "mangle",
-                    "sing-box-include",
+                    pre,
                     &[
                         "-p",
                         "udp",
@@ -959,66 +1117,14 @@ fn iptables_install(
                     ],
                 )?;
                 let icmp = if v6 { "ipv6-icmp" } else { "icmp" };
-                let icmp_type = "echo-request";
-                add(
-                    "mangle",
-                    "sing-box-include",
-                    &[
-                        "-p",
-                        icmp,
-                        "--icmp-type",
-                        icmp_type,
-                        "-j",
-                        "NFQUEUE",
-                        "--queue-num",
-                        &queue,
-                        "--queue-bypass",
-                    ],
-                )?;
-            }
-            let _ = queue_args;
-        }
-        for mac in &options.exclude_mac_address {
-            add(
-                "mangle",
-                pre,
-                &["-m", "mac", "--mac-source", mac, "-j", "RETURN"],
-            )?;
-        }
-        if !options.include_mac_address.is_empty() {
-            run(binary, &["-w", "-t", "mangle", "-N", "sing-box-mac"], None)?;
-            for mac in &options.include_mac_address {
                 add(
                     "mangle",
                     pre,
-                    &["-m", "mac", "--mac-source", mac, "-j", "sing-box-mac"],
-                )?;
-            }
-            // Locally generated packets have no MAC; let them
-            // through the gate (output hook), forwarded
-            // non-matching sources return.
-            add("mangle", pre, &["-i", "lo", "-j", "sing-box-mac"])?;
-            add("mangle", pre, &["-j", "RETURN"])?;
-            add(
-                "mangle",
-                "sing-box-mac",
-                &[
-                    "-p",
-                    "tcp",
-                    "-j",
-                    "NFQUEUE",
-                    "--queue-num",
-                    &queue,
-                    "--queue-bypass",
-                ],
-            )?;
-            if mark_mode {
-                add(
-                    "mangle",
-                    "sing-box-mac",
                     &[
                         "-p",
-                        "udp",
+                        icmp,
+                        if v6 { "--icmpv6-type" } else { "--icmp-type" },
+                        "echo-request",
                         "-j",
                         "NFQUEUE",
                         "--queue-num",
@@ -1028,87 +1134,7 @@ fn iptables_install(
                 )?;
             }
         }
-        let exclude_uid = uid_ranges(&options.exclude_uid, &options.exclude_uid_range);
-        for uid in &exclude_uid {
-            add(
-                "mangle",
-                pre,
-                &["-m", "owner", "--uid-owner", uid, "-j", "RETURN"],
-            )?;
-        }
-        // Local / link-local / multicast destinations.
-        let local_dests: &[&str] = if v6 {
-            &["fe80::/10", "ff00::/8", "::1/128"]
-        } else {
-            &[
-                "169.254.0.0/16",
-                "224.0.0.0/4",
-                "255.255.255.255/32",
-                "127.0.0.0/8",
-            ]
-        };
-        for dest in local_dests {
-            add(
-                "mangle",
-                pre,
-                &[
-                    "-d", dest, "-p", "tcp", "!", "--dport", "53", "-j", "RETURN",
-                ],
-            )?;
-            add(
-                "mangle",
-                pre,
-                &[
-                    "-d", dest, "-p", "udp", "!", "--dport", "53", "-j", "RETURN",
-                ],
-            )?;
-            let icmp = if v6 { "ipv6-icmp" } else { "icmp" };
-            add("mangle", pre, &["-d", dest, "-p", icmp, "-j", "RETURN"])?;
-        }
-        add(
-            "mangle",
-            pre,
-            &[
-                "-p",
-                "tcp",
-                "-j",
-                "NFQUEUE",
-                "--queue-num",
-                &queue,
-                "--queue-bypass",
-            ],
-        )?;
-        if mark_mode {
-            add(
-                "mangle",
-                pre,
-                &[
-                    "-p",
-                    "udp",
-                    "-j",
-                    "NFQUEUE",
-                    "--queue-num",
-                    &queue,
-                    "--queue-bypass",
-                ],
-            )?;
-            let icmp = if v6 { "ipv6-icmp" } else { "icmp" };
-            add(
-                "mangle",
-                pre,
-                &[
-                    "-p",
-                    icmp,
-                    "--icmp-type",
-                    "echo-request",
-                    "-j",
-                    "NFQUEUE",
-                    "--queue-num",
-                    &queue,
-                    "--queue-bypass",
-                ],
-            )?;
-        }
+
         // Mark chain: UDP/ICMP into the tun stack.
         if mark_mode {
             for proto in ["udp", if v6 { "ipv6-icmp" } else { "icmp" }] {
@@ -1295,7 +1321,7 @@ fn iptables_install(
         }
         insert("mangle", "PREROUTING", "sing-box-prematch")?;
         if mark_mode && !skip_output_chain(options) {
-            insert("mangle", "OUTPUT", "sing-box-prematch")?;
+            insert("mangle", "OUTPUT", "sing-box-prematch-out")?;
         }
     }
     Ok(())
