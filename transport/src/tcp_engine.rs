@@ -412,6 +412,9 @@ struct Conn {
     // Send side. Offsets are data bytes after our SYN.
     send_isn: u32,
     tx: Vec<u8>,
+    /// Bytes compacted off the front of `tx`; buffer offsets
+    /// plus tx_base are stream offsets after our SYN.
+    tx_base: usize,
     tx_una: usize,
     tx_sent: usize,
     fin_queued: bool,
@@ -493,7 +496,9 @@ impl Conn {
         (self.published_edge - self.rcv_nxt).max(0) as u64
     }
     fn seq_of(&self, off: usize) -> u32 {
-        self.send_isn.wrapping_add(1).wrapping_add(off as u32)
+        self.send_isn
+            .wrapping_add(1)
+            .wrapping_add((self.tx_base + off) as u32)
     }
     fn ack_seq(&self) -> u32 {
         self.peer_isn
@@ -760,6 +765,7 @@ impl TcpEngine {
             last_activity_ms: now_ms,
             send_isn: isn,
             tx: Vec::new(),
+            tx_base: 0,
             tx_una: 0,
             tx_sent: 0,
             fin_queued: false,
@@ -1510,11 +1516,17 @@ impl TcpEngine {
         let mut ecn_reduce = false;
         {
             let conn = self.conns.get_mut(&id).unwrap();
-            let ack_off = seq_diff(seg.ack, conn.send_isn.wrapping_add(1)) as i64;
+            // Buffer offset of the ACK (stream offset minus
+            // compacted prefix).
+            let ack_off =
+                seq_diff(seg.ack, conn.send_isn.wrapping_add(1)) as i64 - conn.tx_base as i64;
             let sent_total = conn.tx_sent as i64 + i64::from(conn.fin_sent);
-            if ack_off < 0 || ack_off > sent_total {
+            if ack_off > sent_total {
                 conn.force_ack = true; // ACK of unsent data
                 return;
+            }
+            if ack_off < 0 {
+                return; // old ACK from before compaction
             }
             // Window update (only from newer segments).
             let prev_window = conn.peer_wnd;
@@ -1541,7 +1553,10 @@ impl TcpEngine {
                 self.stats.sack_blocks_received += seg.sack_blocks.len() as u64;
                 let base = conn.send_isn.wrapping_add(1);
                 for &(a, b) in &seg.sack_blocks {
-                    let (a, b) = (seq_diff(a, base) as i64, seq_diff(b, base) as i64);
+                    let (a, b) = (
+                        seq_diff(a, base) as i64 - conn.tx_base as i64,
+                        seq_diff(b, base) as i64 - conn.tx_base as i64,
+                    );
                     if b > a && a >= ack_off {
                         newly_sacked +=
                             insert_range(&mut conn.sacked, (a, b.min(conn.tx_sent as i64)));
@@ -1625,6 +1640,7 @@ impl TcpEngine {
                     }
                     conn.tx_sent -= una;
                     conn.tx_una = 0;
+                    conn.tx_base += una;
                     for range in conn.sacked.iter_mut() {
                         range.0 -= una as i64;
                         range.1 -= una as i64;
@@ -2495,6 +2511,43 @@ mod tests {
         let ack = client_packet(1006, isn + 1 + 2896, FLAG_ACK, 65535, &[], &[], 0);
         e.input(&ack, 70);
         assert!(e.cwnd_bytes(id) > before, "slow start growth");
+    }
+
+    #[test]
+    fn tx_compaction_keeps_sequence_numbers() {
+        // Regression: acked-prefix compaction (>=64KiB) must
+        // not shift sequence numbers backwards (WG interop
+        // bulk stall: peer dup-ACK storm after ~160KiB).
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let total = 8 * 32768u32;
+        let mut written = 0usize;
+        let mut acked = 0u32;
+        let mut now = 100u64;
+        while acked < total {
+            if written < total as usize {
+                written += e.write(id, &[7u8; 32768], now);
+            }
+            let out = e.take_output();
+            for packet in &out {
+                let seg = parse_segment(packet).unwrap();
+                assert_eq!(seg.seq, base.wrapping_add(acked), "seq continuity");
+                acked += seg.payload.len() as u32;
+            }
+            now += 10;
+            let ack = client_packet(1001, base.wrapping_add(acked), FLAG_ACK, 65535, &[], &[], 0);
+            e.input(&ack, now);
+            e.poll(now);
+            now += 10;
+        }
+        assert_eq!(acked, total);
+        // More data after several compactions: seq continues.
+        assert_eq!(e.write(id, b"tail", now), 4);
+        let out = e.take_output();
+        assert_eq!(out.len(), 1);
+        let seg = parse_segment(&out[0]).unwrap();
+        assert_eq!(seg.seq, base.wrapping_add(acked));
+        assert_eq!(seg.payload, b"tail");
     }
 
     #[test]

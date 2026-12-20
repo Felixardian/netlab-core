@@ -391,7 +391,10 @@ internals.
    unmapping), non-echo ICMP forwarding + ingress/return
    error translation, multicast/non-unicast drop, endpoint
    stack migration to the own engine (WG on the generic
-   stack, bbr). Gate: packet golden tests, tun-matrix
+   stack, bbr). Also fixed a batch-2 engine bug found by
+   WG interop bulk: acked-prefix tx compaction shifted
+   sequence numbers backwards (tx_base now tracked,
+   regression test). Gate: packet golden tests, tun-matrix
    case I, bench, interop. Residuals above (engine UDP
    transport table, poll-based classification, proxy ICMP
    impossible upstream).
