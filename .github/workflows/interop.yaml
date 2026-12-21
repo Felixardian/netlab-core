@@ -187,8 +187,19 @@ jobs:
         include:
           - name: ikev2-strongswan
             script: real_ikev2_strongswan.py
+            # libstrongswan-standard-plugins is required, not
+            # optional: on Ubuntu it ships the gcm + openssl
+            # plugins. Without it charon still selects
+            # aes256gcm16-prfsha256-curve25519 in IKE_SA_INIT
+            # but has no AES-GCM AEAD implementation, so
+            # IKE_AUTH dies with "ENCRYPTION_ALGORITHM
+            # AES_GCM_16 (key size 256) not supported! / key
+            # derivation failed" (dispatch 50835403132).
+            # openssl also provides ECP_256 ECDH + ECDSA for
+            # the cert/EAP-TLS cases.
             apt: >-
               strongswan strongswan-swanctl strongswan-pki
+              libstrongswan-standard-plugins
               libstrongswan-extra-plugins
               libcharon-extra-plugins iproute2 openssl
             args: ""

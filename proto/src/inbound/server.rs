@@ -2253,9 +2253,9 @@ pub async fn handle_vless(
         return Err(msg("vless: flow mismatch"));
     }
     let command = read_exact_vec(&mut stream, 1).await?[0];
-    let dst = read_vmess_addrport(&mut stream).await?;
     match command {
         0x01 => {
+            let dst = read_vmess_addrport(&mut stream).await?;
             // Response header: version + addons len 0. With vision
             // flow the padding layer wraps both directions.
             let target = target_of(tag, dst.host, dst.port, "tcp", Some(source), auth_user);
@@ -2277,7 +2277,34 @@ pub async fn handle_vless(
         0x02 => {
             // CommandUDP: length-prefixed packets (plain), or
             // packetaddr/xudp magic destinations.
+            let dst = read_vmess_addrport(&mut stream).await?;
             stream.write_all(&[0, 0]).await?;
+            handle_vless_udp(engine, stream, tag, source, dst, udp_timeout, auth_user).await
+        }
+        0x03 => {
+            // CommandMux carries no address/port in the header
+            // (Xray encoding.EncodeRequestHeader omits it for
+            // Mux/Rvs; sing-vmess DialEarlyXUDPPacketConn does
+            // the same). UDP clients reach here by default:
+            // Xray cone NAT (on unless xray.cone.disabled)
+            // turns UDP into Mux/XUDP to v1.mux.cool:666, and
+            // sing-box packet_encoding absent/xudp does too.
+            // Per-packet destinations ride in the XUDP frames.
+            // Reading an addrport here would eat the first
+            // frame and hang the client waiting for the
+            // response header.
+            stream.write_all(&[0, 0]).await?;
+            let stream = if flow == "xtls-rprx-vision" {
+                // Response header is raw; vision padding wraps
+                // the XUDP frames after it (XRV UDP path).
+                crate::outbound::vision::wrap_vless_server(stream, uuid)
+            } else {
+                stream
+            };
+            let dst = UdpAddr {
+                host: "v1.mux.cool".to_string(),
+                port: 666,
+            };
             handle_vless_udp(engine, stream, tag, source, dst, udp_timeout, auth_user).await
         }
         other => Err(msg(format!("vless: unknown command {other}"))),
@@ -2322,29 +2349,67 @@ async fn handle_vless_udp(
         }
         let _ = wr.shutdown().await;
     });
+    // Last XUDP destination: a Keep frame may omit it.
+    let mut last_dst: Option<UdpAddr> = None;
     loop {
         let packet: Vec<u8>;
         let mut packet_dst = bound.clone();
         if xudp {
-            // XUDP frames via the shared parser in udp.rs is
-            // client-side; server reads length+meta+data here.
+            // XUDP is Mux.Cool with session ID 0 (Xray
+            // common/xudp + common/mux frame semantics):
+            // [meta length][id 0][status][option] then, for
+            // New and for Keep carrying a destination,
+            // [network 2=UDP][addrport] and, on New, an
+            // 8-byte GlobalID after the addrport; option
+            // bit 0 (data) appends [data length][data].
+            // Status: 1=New, 2=Keep, 3=End, 4=KeepAlive.
             let mut head = [0u8; 6];
             if rd.read_exact(&mut head).await.is_err() {
                 return Ok(());
             }
             let length = u16::from_be_bytes([head[0], head[1]]) as usize;
-            if length < 4 {
-                return Err(msg("xudp: invalid frame length"));
+            if !(4..=512).contains(&length) {
+                return Err(msg(format!("xudp: invalid frame length {length}")));
+            }
+            if head[2] != 0 || head[3] != 0 {
+                // General Mux.Cool sub-connections are not
+                // implemented; fail explicitly instead of
+                // misrouting them as XUDP.
+                return Err(msg(
+                    "vless mux: general mux sub-connections unimplemented (only XUDP session 0)",
+                ));
             }
             let status = head[4];
             let option = head[5];
             let meta_len = length - 4;
             let mut meta = vec![0u8; meta_len];
             rd.read_exact(&mut meta).await?;
-            if status == 2 && meta_len > 0 {
-                // meta: [network][addrport]
-                let mut cursor = Box::pin(std::io::Cursor::new(meta[1..].to_vec())) as BoxStream;
-                packet_dst = read_vmess_addrport(&mut cursor).await?;
+            match status {
+                1 | 2 => {
+                    if meta_len > 0 {
+                        if meta[0] != 2 {
+                            return Err(msg(format!(
+                                "vless mux: network {} unimplemented (only XUDP/UDP)",
+                                meta[0]
+                            )));
+                        }
+                        // meta: [network][addrport][GlobalID?];
+                        // the addrport parser stops before the
+                        // trailing GlobalID/padding.
+                        let mut cursor =
+                            Box::pin(std::io::Cursor::new(meta[1..].to_vec())) as BoxStream;
+                        packet_dst = read_vmess_addrport(&mut cursor).await?;
+                        last_dst = Some(packet_dst.clone());
+                    } else if let Some(dst) = &last_dst {
+                        packet_dst = dst.clone();
+                    } else if status == 1 {
+                        return Err(msg("xudp: New frame without destination"));
+                    } else {
+                        return Err(msg("xudp: Keep frame before any destination"));
+                    }
+                }
+                3 | 4 => {}
+                other => return Err(msg(format!("xudp: unknown frame status {other}"))),
             }
             if option & 1 == 1 {
                 let mut len = [0u8; 2];
@@ -2353,9 +2418,17 @@ async fn handle_vless_udp(
                 let mut data = vec![0u8; data_len];
                 rd.read_exact(&mut data).await?;
                 if status == 4 {
-                    continue;
+                    continue; // keepalive payload is discarded
+                }
+                if status == 3 {
+                    return Ok(()); // End: session closed
+                }
+                if option & 2 == 2 {
+                    return Err(msg("xudp: remote closed with error"));
                 }
                 packet = data;
+            } else if status == 3 {
+                return Ok(());
             } else {
                 continue;
             }

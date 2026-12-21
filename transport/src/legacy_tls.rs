@@ -44,6 +44,19 @@
 //! authentication mirrors tls_server_config's mapping the
 //! same way (accept during the handshake, verify after).
 //!
+//! Security-level scope: level 0 is what lets TLS 1.0/1.1
+//! negotiate at all, but a legacy range (e.g. min 1.0 /
+//! max 1.3) can also negotiate TLS 1.3, and that handshake
+//! must not inherit the relaxation. When the negotiated
+//! version is TLS 1.3 the peer chain is therefore checked
+//! for weak keys/signatures (RSA < 2048, EC < 256-bit,
+//! MD5/SHA1/SHA224 chain signatures) and rejected before
+//! the stream is handed out, in every verification mode
+//! including `insecure` and correct-pin: those policies
+//! waive identity checks, not key strength at TLS 1.3.
+//! Negotiated TLS 1.0-1.2 keeps the explicitly configured
+//! legacy tolerance.
+//!
 //! Deviations (explicit): ECH/uTLS/REALITY/Vision and
 //! certificate_provider/acme combined with 1.0/1.1 error in
 //! the dispatchers / below; no session resumption across
@@ -296,6 +309,133 @@ fn peer_chain_der(ssl: &openssl::ssl::SslRef, server_side: bool) -> Vec<Vec<u8>>
     certs
 }
 
+/// One DER TLV: (tag, content, rest). Lengths above the
+/// 4-byte long form do not occur in certificate headers.
+fn der_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = data.split_first()?;
+    let (&first_len, rest) = rest.split_first()?;
+    let (len, rest) = if first_len & 0x80 == 0 {
+        (usize::from(first_len), rest)
+    } else {
+        let count = usize::from(first_len & 0x7f);
+        if count == 0 || count > 4 || rest.len() < count {
+            return None;
+        }
+        let mut len = 0usize;
+        for &byte in &rest[..count] {
+            len = (len << 8) | usize::from(byte);
+        }
+        (len, &rest[count..])
+    };
+    if rest.len() < len {
+        return None;
+    }
+    Some((tag, &rest[..len], &rest[len..]))
+}
+
+/// Weak chain-signature check for one certificate DER:
+/// MD5/SHA1/SHA224 signature algorithms (RSA/ECDSA/DSA),
+/// including RSASSA-PSS whose hash lives in the parameters.
+/// Returns the weak algorithm description, if any. An
+/// unparseable header is weak-by-default here: this only
+/// runs on a TLS 1.3 peer chain OpenSSL already accepted,
+/// so failing closed costs nothing legitimate.
+fn weak_signature_algorithm(cert_der: &[u8]) -> Option<&'static str> {
+    // Certificate ::= SEQUENCE { tbs, signatureAlgorithm, sig }
+    let parsed = (|| {
+        let (_, outer, _) = der_tlv(cert_der)?;
+        let (_, _tbs, rest) = der_tlv(outer)?;
+        let (_, alg, _) = der_tlv(rest)?;
+        der_tlv(alg)
+    })();
+    let Some((tag, oid, params)) = parsed else {
+        return Some("unparseable signature algorithm");
+    };
+    if tag != 0x06 {
+        return Some("unparseable signature algorithm");
+    }
+    // OID content bytes (tag/length stripped).
+    const MD5_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04];
+    const SHA1_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05];
+    const SHA224_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0e];
+    const ECDSA_WITH_SHA1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01];
+    const ECDSA_WITH_SHA224: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x01];
+    const DSA_WITH_SHA1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x03];
+    const RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+    match oid {
+        MD5_WITH_RSA => return Some("MD5 chain signature"),
+        SHA1_WITH_RSA | ECDSA_WITH_SHA1 | DSA_WITH_SHA1 => return Some("SHA1 chain signature"),
+        SHA224_WITH_RSA | ECDSA_WITH_SHA224 => return Some("SHA224 chain signature"),
+        RSASSA_PSS => {
+            // PSS parameters carry hashAlgorithm (and the
+            // MGF1 hash); a weak hash OID anywhere in them
+            // is a weak signature. OID TLVs: 06 <len> <oid>.
+            const WEAK_HASH_OID_TLVS: &[&[u8]] = &[
+                &[0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a], // SHA1
+                &[0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x05], // MD5
+                &[
+                    0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04,
+                ], // SHA224
+            ];
+            for weak in WEAK_HASH_OID_TLVS {
+                if params.windows(weak.len()).any(|window| window == *weak) {
+                    return Some("weak-hash RSASSA-PSS chain signature");
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Reject a weak peer chain when the legacy range actually
+/// negotiated TLS 1.3 (see module docs): security level 0
+/// exists for TLS 1.0/1.1 and must not relax a modern
+/// handshake. Applies in every verification mode; the
+/// caller runs it before handing out the stream.
+fn reject_weak_peer_chain_at_tls13(certs: &[Vec<u8>]) -> Result<(), CoreError> {
+    use openssl::pkey::Id;
+    for der in certs {
+        if let Some(weak) = weak_signature_algorithm(der) {
+            return Err(msg(format!(
+                "legacy tls: weak peer certificate at negotiated TLS 1.3: {weak}; \
+                 security-level relaxation applies only to TLS 1.0/1.1"
+            )));
+        }
+        let cert = X509::from_der(der)
+            .map_err(|e| msg(format!("legacy tls: parse peer certificate: {e}")))?;
+        let key = cert
+            .public_key()
+            .map_err(|e| msg(format!("legacy tls: peer public key: {e}")))?;
+        let weak = match key.id() {
+            // pkey size is the modulus byte length for RSA;
+            // byte length (not exact bit count) matches the
+            // webpki 2048-8192 range, so a 2047-bit modulus
+            // in a 256-byte key is not rejected.
+            Id::RSA | Id::RSA_PSS if key.size() < 256 => {
+                Some(format!("RSA key {} bits (< 2048)", key.size() * 8))
+            }
+            Id::RSA | Id::RSA_PSS => None,
+            Id::EC => match key.ec_key() {
+                Ok(ec) if ec.group().order_bits() < 256 => {
+                    Some(format!("EC key {} bits (< 256)", ec.group().order_bits()))
+                }
+                Ok(_) => None,
+                Err(_) => Some("unparseable EC key".into()),
+            },
+            Id::ED25519 | Id::ED448 => None,
+            other => Some(format!("{other:?} key")),
+        };
+        if let Some(weak) = weak {
+            return Err(msg(format!(
+                "legacy tls: weak peer certificate at negotiated TLS 1.3: {weak}; \
+                 security-level relaxation applies only to TLS 1.0/1.1"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Legacy TLS client dial. Caller (tls::tls_wrap_alpn, via
 /// the Capability Resolver) guarantees an explicit 1.0/1.1
 /// bound and no ECH/uTLS/REALITY/Vision combination. The
@@ -385,6 +525,30 @@ pub async fn dial_legacy(
         .connect()
         .await
         .map_err(|e| msg(format!("legacy tls handshake: {e}")))?;
+    let ssl = tls_stream.ssl();
+    // SslRef::version() is OpenSSL's version string.
+    let version = match ssl.version() {
+        "TLSv1" => crate::tls_dispatch::TlsVersion::V10,
+        "TLSv1.1" => crate::tls_dispatch::TlsVersion::V11,
+        "TLSv1.2" => crate::tls_dispatch::TlsVersion::V12,
+        "TLSv1.3" => crate::tls_dispatch::TlsVersion::V13,
+        other => {
+            return Err(msg(format!(
+                "legacy tls: negotiated unexpected version {other}"
+            )))
+        }
+    };
+    let cipher = ssl.current_cipher().map(|c| c.name().to_string());
+    let selected_alpn = ssl
+        .selected_alpn_protocol()
+        .map(|proto| String::from_utf8_lossy(proto).into_owned());
+    let certs = peer_chain_der(ssl, false);
+    // A legacy range that negotiated TLS 1.3 does not
+    // inherit the security-level-0 relaxation (module
+    // docs), whatever the verification policy below says.
+    if version == crate::tls_dispatch::TlsVersion::V13 {
+        reject_weak_peer_chain_at_tls13(&certs)?;
+    }
     // Post-handshake verification, mirroring the resolver's
     // verify policy: pins are checked even with `insecure`
     // (a configured pin is never bypassed by another field);
@@ -396,7 +560,6 @@ pub async fn dial_legacy(
     {
         crate::tls_dispatch::VerificationOutcome::InsecureSkipped
     } else {
-        let certs = peer_chain_der(tls_stream.ssl(), false);
         if !tls.certificate_pin_sha256.is_empty() {
             crate::tls13::verify_certificate_pin(tls, server, &certs)?;
         } else {
@@ -411,25 +574,10 @@ pub async fn dial_legacy(
         }
         crate::tls_dispatch::VerificationOutcome::Verified
     };
-    let ssl = tls_stream.ssl();
-    // SslRef::version() is OpenSSL's version string.
-    let version = match ssl.version() {
-        "TLSv1" => crate::tls_dispatch::TlsVersion::V10,
-        "TLSv1.1" => crate::tls_dispatch::TlsVersion::V11,
-        "TLSv1.2" => crate::tls_dispatch::TlsVersion::V12,
-        "TLSv1.3" => crate::tls_dispatch::TlsVersion::V13,
-        other => {
-            return Err(msg(format!(
-                "legacy tls: negotiated unexpected version {other}"
-            )))
-        }
-    };
     let negotiated = crate::tls_dispatch::NegotiatedTls {
         version,
-        cipher: ssl.current_cipher().map(|c| c.name().to_string()),
-        alpn: ssl
-            .selected_alpn_protocol()
-            .map(|proto| String::from_utf8_lossy(proto).into_owned()),
+        cipher,
+        alpn: selected_alpn,
         verification,
     };
     let alpn = negotiated.alpn.clone();
@@ -622,6 +770,15 @@ pub async fn accept_legacy(
         .await
         .map_err(|e| msg(format!("legacy tls handshake: {e}")))?;
 
+    // Same security-level scope as the client: a legacy
+    // range that negotiated TLS 1.3 does not accept a weak
+    // client certificate chain.
+    if tls_stream.ssl().version() == "TLSv1.3" {
+        let certs = peer_chain_der(tls_stream.ssl(), true);
+        if !certs.is_empty() {
+            reject_weak_peer_chain_at_tls13(&certs)?;
+        }
+    }
     if !matches!(tls.client_authentication.as_str(), "" | "no") {
         let certs = peer_chain_der(tls_stream.ssl(), true);
         if tls.client_authentication == "require-and-verify" && certs.is_empty() {
@@ -737,6 +894,147 @@ mod tests {
         Ok((client?.0, server?.0))
     }
 
+    /// Client-side outcome only: a post-handshake rejection
+    /// (wrong/weak certificate, pin mismatch) still lets the
+    /// server accept return Ok, so rejection rows assert on
+    /// the dial result and its error text.
+    async fn legacy_dial_result(
+        client_tls: TlsOptions,
+        server_tls: InboundTlsOptions,
+    ) -> Result<crate::tls_dispatch::NegotiatedTls, String> {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _server) = tokio::join!(
+            dial_legacy(Box::pin(client_io), &client_tls, "localhost"),
+            accept_legacy(Box::pin(server_io), &server_tls, &["http/1.1"])
+        );
+        client
+            .map(|(_, _, negotiated)| negotiated)
+            .map_err(|e| e.to_string())
+    }
+
+    fn server_tls(cert_pem: &str, key_pem: &str, min: &str, max: &str) -> InboundTlsOptions {
+        InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert_pem.into()],
+            key: vec![key_pem.into()],
+            min_version: min.into(),
+            max_version: max.into(),
+            ..Default::default()
+        }
+    }
+
+    fn client_tls(min: &str, max: &str) -> TlsOptions {
+        TlsOptions {
+            enabled: true,
+            insecure: true,
+            min_version: min.into(),
+            max_version: max.into(),
+            ..Default::default()
+        }
+    }
+
+    /// CA + localhost leaf (strong P-256), for roots-mode
+    /// verification rows: (ca_pem, leaf_chain_pem, leaf_key).
+    fn ca_and_leaf() -> (String, String, String) {
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .signed_by(&leaf_key, &ca_cert, &ca_key)
+            .unwrap();
+        (
+            ca_cert.pem(),
+            format!("{}{}", leaf.pem(), ca_cert.pem()),
+            leaf_key.serialize_pem(),
+        )
+    }
+
+    /// Self-signed RSA certificate with a chosen key size and
+    /// signature digest: the weak-certificate rows (RSA-1024
+    /// and/or SHA1 signature) that security level 0 exists to
+    /// tolerate at TLS 1.0/1.1 only.
+    fn rsa_self_signed(bits: u32, digest: openssl::hash::MessageDigest) -> (String, String) {
+        use openssl::asn1::Asn1Time;
+        use openssl::bn::BigNum;
+        use openssl::nid::Nid;
+        use openssl::rsa::Rsa;
+        use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
+        use openssl::x509::{X509Builder, X509NameBuilder};
+        let key = PKey::from_rsa(Rsa::generate(bits).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_nid(Nid::COMMONNAME, "localhost")
+            .unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder
+            .set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+            .unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder
+            .set_not_before(&Asn1Time::from_unix(1_600_000_000).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(3650).unwrap())
+            .unwrap();
+        builder.set_pubkey(&key).unwrap();
+        let san = SubjectAlternativeName::new()
+            .dns("localhost")
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(san).unwrap();
+        let bc = BasicConstraints::new().ca().build().unwrap();
+        builder.append_extension(bc).unwrap();
+        builder.sign(&key, digest).unwrap();
+        let cert = builder.build();
+        (
+            String::from_utf8(cert.to_pem().unwrap()).unwrap(),
+            String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap(),
+        )
+    }
+
+    fn cert_der(pem: &str) -> Vec<u8> {
+        crate::tls::pem_blocks(pem, "CERTIFICATE")
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn sha256_base64(data: &[u8]) -> String {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(data);
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in digest.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = u32::from_be_bytes([0, b[0], b[1], b[2]]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
     #[tokio::test]
     async fn legacy_client_server_tls10_and_tls11() {
         let (cert_pem, key_pem) = self_signed();
@@ -849,11 +1147,220 @@ mod tests {
         assert!(client.is_err(), "min 1.2 must not downgrade to TLS 1.1");
     }
 
+    /// The legacy backend serves the whole explicit range:
+    /// min 1.0/1.1 with max 1.3 (or no max) against a
+    /// TLS 1.3-only peer negotiates 1.3 on this backend, in
+    /// both insecure and roots-verified modes, with data
+    /// flowing. (The dispatch layer routes the range here
+    /// because only this backend can honor its legacy end.)
+    #[tokio::test]
+    async fn legacy_range_negotiates_tls13() {
+        let (ca_pem, leaf_pem, leaf_key) = ca_and_leaf();
+        for (min, max) in [("1.0", "1.3"), ("1.0", ""), ("1.1", "1.3")] {
+            let negotiated = legacy_dial_result(
+                client_tls(min, max),
+                server_tls(&leaf_pem, &leaf_key, "1.3", "1.3"),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("legacy range {min}-{max} vs TLS 1.3 peer: {e}"));
+            assert_eq!(negotiated.version.label(), "1.3", "{min}-{max}");
+        }
+        // Roots-verified (not insecure) at negotiated 1.3.
+        let mut verified = client_tls("1.0", "1.3");
+        verified.insecure = false;
+        verified.certificate = vec![ca_pem];
+        let (mut client, mut server) =
+            legacy_pair(verified, server_tls(&leaf_pem, &leaf_key, "1.3", "1.3"))
+                .await
+                .expect("roots-verified legacy range negotiating TLS 1.3");
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+    }
+
+    /// Wrong certificates are rejected on the legacy backend
+    /// exactly as on rustls: an untrusted chain (roots point
+    /// at a different CA) and a name mismatch both fail the
+    /// dial, at legacy versions and when the range negotiates
+    /// up to TLS 1.3. Post-handshake verification runs before
+    /// the stream is handed out, so no application data can
+    /// be sent to the unverified peer.
+    #[tokio::test]
+    async fn legacy_wrong_certificate_rejected() {
+        let (ca_pem, leaf_pem, leaf_key) = ca_and_leaf();
+        let (other_ca_pem, _other_leaf, _other_key) = ca_and_leaf();
+        for (min, max, server_min, server_max) in
+            [("1.0", "1.1", "1.1", "1.1"), ("1.0", "1.3", "1.3", "1.3")]
+        {
+            // Untrusted: roots are a different CA.
+            let mut untrusted = client_tls(min, max);
+            untrusted.insecure = false;
+            untrusted.certificate = vec![other_ca_pem.clone()];
+            let err = legacy_dial_result(
+                untrusted,
+                server_tls(&leaf_pem, &leaf_key, server_min, server_max),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("certificate"), "{min}-{max}: {err}");
+            // Name mismatch: right CA, wrong verification name.
+            let mut wrong_name = client_tls(min, max);
+            wrong_name.insecure = false;
+            wrong_name.certificate = vec![ca_pem.clone()];
+            wrong_name.certificate_server_name = "other.example".into();
+            let err = legacy_dial_result(
+                wrong_name,
+                server_tls(&leaf_pem, &leaf_key, server_min, server_max),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("certificate"), "{min}-{max}: {err}");
+        }
+    }
+
+    /// Certificate pins are never bypassed by `insecure` on
+    /// the legacy backend: a wrong pin (both the base64
+    /// certificate_sha256 list and the hex
+    /// certificate_pin_sha256 fingerprint) rejects the dial
+    /// even with insecure set, at TLS 1.1 and at negotiated
+    /// TLS 1.3; the correct pin accepts.
+    #[tokio::test]
+    async fn legacy_certificate_pin_rejected_and_accepted() {
+        let (cert_pem, key_pem) = self_signed();
+        let leaf_der = cert_der(&cert_pem);
+        let wrong_b64 = sha256_base64(b"not the peer certificate");
+        let wrong_hex = sha256_hex(b"not the peer certificate");
+        for (min, max, server_min, server_max) in
+            [("1.0", "1.1", "1.1", "1.1"), ("1.0", "1.3", "1.3", "1.3")]
+        {
+            let mut wrong_pin = client_tls(min, max);
+            wrong_pin.certificate_sha256 = vec![wrong_b64.clone()];
+            let err = legacy_dial_result(
+                wrong_pin,
+                server_tls(&cert_pem, &key_pem, server_min, server_max),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("pin"), "{min}-{max}: {err}");
+
+            let mut wrong_fingerprint = client_tls(min, max);
+            wrong_fingerprint.certificate_pin_sha256 = wrong_hex.clone();
+            let err = legacy_dial_result(
+                wrong_fingerprint,
+                server_tls(&cert_pem, &key_pem, server_min, server_max),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("pin"), "{min}-{max}: {err}");
+
+            let mut right_pin = client_tls(min, max);
+            right_pin.certificate_sha256 = vec![sha256_base64(&leaf_der)];
+            legacy_dial_result(
+                right_pin,
+                server_tls(&cert_pem, &key_pem, server_min, server_max),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("correct pin {min}-{max}: {e}"));
+
+            let mut right_fingerprint = client_tls(min, max);
+            right_fingerprint.certificate_pin_sha256 = sha256_hex(&leaf_der);
+            legacy_dial_result(
+                right_fingerprint,
+                server_tls(&cert_pem, &key_pem, server_min, server_max),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("correct fingerprint {min}-{max}: {e}"));
+        }
+    }
+
+    /// Key security row: security level 0 is lowered on the
+    /// per-connection context so TLS 1.0/1.1 can negotiate at
+    /// all, but that relaxation must not leak into a
+    /// handshake that actually negotiates TLS 1.3. A weak
+    /// certificate (RSA-1024 key, SHA1 signature) is accepted
+    /// at explicitly configured TLS 1.0 (the legacy purpose,
+    /// insecure mode), yet the same peer forced to TLS 1.3
+    /// under a 1.0-1.3 range is rejected in insecure mode,
+    /// with a correct pin, and in roots mode; a strong-key
+    /// certificate with a weak SHA1 signature is likewise
+    /// rejected at negotiated TLS 1.3.
+    #[tokio::test]
+    async fn legacy_weak_certificate_not_relaxed_at_tls13() {
+        use openssl::hash::MessageDigest;
+        let (weak_pem, weak_key) = rsa_self_signed(1024, MessageDigest::sha1());
+        // Positive control: explicit TLS 1.0 + insecure is
+        // exactly the legacy configuration this backend
+        // exists for.
+        legacy_dial_result(
+            client_tls("1.0", "1.0"),
+            server_tls(&weak_pem, &weak_key, "1.0", "1.0"),
+        )
+        .await
+        .expect("weak certificate at explicit TLS 1.0");
+
+        // Same weak peer, range 1.0-1.3, peer pinned to 1.3:
+        // negotiated 1.3 must not inherit the relaxation.
+        let err = legacy_dial_result(
+            client_tls("1.0", "1.3"),
+            server_tls(&weak_pem, &weak_key, "1.3", "1.3"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("weak"), "insecure weak at 1.3: {err}");
+
+        // A correct pin identifies the certificate; it does
+        // not waive key/signature strength at TLS 1.3.
+        let mut pinned = client_tls("1.0", "1.3");
+        pinned.certificate_sha256 = vec![sha256_base64(&cert_der(&weak_pem))];
+        let err = legacy_dial_result(pinned, server_tls(&weak_pem, &weak_key, "1.3", "1.3"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("weak"), "pinned weak at 1.3: {err}");
+
+        // Roots mode: the weak self-signed certificate as its
+        // own root still fails at negotiated TLS 1.3.
+        let mut rooted = client_tls("1.0", "1.3");
+        rooted.insecure = false;
+        rooted.certificate = vec![weak_pem.clone()];
+        let err = legacy_dial_result(rooted, server_tls(&weak_pem, &weak_key, "1.3", "1.3"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("weak") || err.contains("certificate"),
+            "roots weak at 1.3: {err}"
+        );
+
+        // Strong key, weak signature: RSA-2048 signed with
+        // SHA1, negotiated TLS 1.3, insecure mode.
+        let (sha1_pem, sha1_key) = rsa_self_signed(2048, MessageDigest::sha1());
+        let err = legacy_dial_result(
+            client_tls("1.0", "1.3"),
+            server_tls(&sha1_pem, &sha1_key, "1.3", "1.3"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("weak"), "SHA1-signed at 1.3: {err}");
+
+        // Weak key, strong signature: RSA-1024 signed with
+        // SHA256, negotiated TLS 1.3, insecure mode.
+        let (small_pem, small_key) = rsa_self_signed(1024, MessageDigest::sha256());
+        let err = legacy_dial_result(
+            client_tls("1.0", "1.3"),
+            server_tls(&small_pem, &small_key, "1.3", "1.3"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("weak"), "RSA-1024 at 1.3: {err}");
+    }
+
     /// Interop against the system OpenSSL `s_server` pinned
     /// to TLS 1.1 / TLS 1.0 with a CBC suite (the legacy
     /// servers this backend exists for). Skips when no
     /// `openssl` binary is available; the in-process pair
-    /// test above still covers the handshake.
+    /// test above still covers the handshake. CI sets
+    /// NC_REQUIRE_OPENSSL_S_SERVER=1 so the interop row
+    /// cannot silently skip there.
     #[tokio::test]
     async fn legacy_client_openssl_s_server_tls11_and_tls10() {
         if std::process::Command::new("openssl")
@@ -861,6 +1368,10 @@ mod tests {
             .output()
             .is_err()
         {
+            assert!(
+                std::env::var_os("NC_REQUIRE_OPENSSL_S_SERVER").is_none(),
+                "openssl binary required (NC_REQUIRE_OPENSSL_S_SERVER set) but not found"
+            );
             eprintln!("skipping: no openssl binary");
             return;
         }

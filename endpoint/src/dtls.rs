@@ -301,12 +301,19 @@ fn handshake_message(msg_type: u8, message_seq: u16, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Transcript form: type + length(3) + body.
-fn transcript_form(msg_type: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![msg_type];
-    out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
-    out.extend_from_slice(body);
-    out
+/// Transcript form for Finished verify_data (RFC 6347
+/// section 4.2.6): the entire DTLS handshake message,
+/// including the DTLS-specific message_seq / fragment_offset /
+/// fragment_length fields, as if sent as a single fragment --
+/// i.e. the 12-byte DTLS handshake header + body, not the TLS
+/// 4-byte header. (Identical bytes to `handshake_message`;
+/// kept separate so call sites state the transcript intent
+/// and pass the message_seq the peer used/saw. Using the TLS
+/// form here made every real DTLS peer -- ocserv/GnuTLS,
+/// OpenSSL -- reject our Finished with a digest error while
+/// our own client/server pair stayed self-consistent.)
+fn transcript_form(msg_type: u8, message_seq: u16, body: &[u8]) -> Vec<u8> {
+    handshake_message(msg_type, message_seq, body)
 }
 
 #[derive(Debug, Clone)]
@@ -531,7 +538,14 @@ impl DtlsSession {
         let (explicit_nonce, ciphertext) = record.fragment.split_at(8);
         let mut nonce = self.read_iv.to_vec();
         nonce.extend_from_slice(explicit_nonce);
-        let mut aad = explicit_nonce.to_vec();
+        // RFC 5288 section 3: the AAD sequence number is the
+        // record epoch+sequence, which is not necessarily the
+        // explicit nonce (OpenSSL sends a random explicit
+        // nonce; we send epoch+sequence). Using the explicit
+        // nonce bytes here fails AEAD verification against
+        // such peers.
+        let mut aad = record.epoch.to_be_bytes().to_vec();
+        aad.extend_from_slice(&record.sequence.to_be_bytes()[2..]);
         aad.push(record.content_type);
         aad.extend_from_slice(&VERSION);
         aad.extend_from_slice(&((ciphertext.len() - 16) as u16).to_be_bytes());
@@ -699,7 +713,7 @@ pub async fn client_handshake<T: DtlsTransport + ?Sized>(
         let mut reassembler = HandshakeReassembler::default();
         let mut server_random: Option<Vec<u8>> = None;
         let mut cipher: Option<DtlsCipher> = None;
-        let mut transcript = transcript_form(HS_CLIENT_HELLO, &body);
+        let mut transcript = transcript_form(HS_CLIENT_HELLO, message_seq, &body);
         let mut got_done = false;
         let mut retransmit = Duration::from_millis(500);
         let outcome = loop {
@@ -748,18 +762,21 @@ pub async fn client_handshake<T: DtlsTransport + ?Sized>(
                                     cipher = Some(parsed.1);
                                     transcript.extend_from_slice(&transcript_form(
                                         HS_SERVER_HELLO,
+                                        message.message_seq,
                                         &message.body,
                                     ));
                                 }
                                 HS_SERVER_KEY_EXCHANGE => {
                                     transcript.extend_from_slice(&transcript_form(
                                         HS_SERVER_KEY_EXCHANGE,
+                                        message.message_seq,
                                         &message.body,
                                     ));
                                 }
                                 HS_SERVER_HELLO_DONE => {
                                     transcript.extend_from_slice(&transcript_form(
                                         HS_SERVER_HELLO_DONE,
+                                        message.message_seq,
                                         &message.body,
                                     ));
                                     got_done = true;
@@ -802,7 +819,11 @@ pub async fn client_handshake<T: DtlsTransport + ?Sized>(
     let mut cke_body = Vec::new();
     cke_body.extend_from_slice(&(identity.len() as u16).to_be_bytes());
     cke_body.extend_from_slice(identity.as_bytes());
-    transcript.extend_from_slice(&transcript_form(HS_CLIENT_KEY_EXCHANGE, &cke_body));
+    transcript.extend_from_slice(&transcript_form(
+        HS_CLIENT_KEY_EXCHANGE,
+        message_seq,
+        &cke_body,
+    ));
     let verify_data = finished_verify_data(&keys, "client finished", &transcript);
     let mut flight = Vec::new();
     flight.extend_from_slice(&plain_record(
@@ -824,7 +845,7 @@ pub async fn client_handshake<T: DtlsTransport + ?Sized>(
     );
     session.write_sequence = 1;
     flight.extend_from_slice(&finished);
-    transcript.extend_from_slice(&transcript_form(HS_FINISHED, &verify_data));
+    transcript.extend_from_slice(&transcript_form(HS_FINISHED, message_seq + 1, &verify_data));
     transport.send(&flight).await?;
 
     // Wait for server CCS + Finished; retransmit flight 2 on
@@ -977,7 +998,8 @@ pub async fn server_handshake<T: DtlsTransport + ?Sized>(
                         .find_map(|suite| DtlsCipher::from_suite(*suite))
                         .ok_or_else(|| msg("dtls: no common PSK cipher suite"))?
                 };
-                let transcript = transcript_form(HS_CLIENT_HELLO, &message.body);
+                let transcript =
+                    transcript_form(HS_CLIENT_HELLO, message.message_seq, &message.body);
                 // Break out with the accepted ClientHello. The
                 // outer loop label is emulated by returning via
                 // a labelled block value.
@@ -1025,13 +1047,14 @@ async fn finish_server_handshake<T: DtlsTransport + ?Sized>(
     hello_body.push(0);
     let ske_body = vec![0u8, 0]; // empty psk_identity_hint
     let mut flight = Vec::new();
-    let mut sequence = 0u64;
+    // HelloVerifyRequest already used record/handshake seq 0.
+    let mut sequence = 1u64;
     for (msg_type, body) in [
         (HS_SERVER_HELLO, hello_body.as_slice()),
         (HS_SERVER_KEY_EXCHANGE, ske_body.as_slice()),
         (HS_SERVER_HELLO_DONE, &[][..]),
     ] {
-        transcript.extend_from_slice(&transcript_form(msg_type, body));
+        transcript.extend_from_slice(&transcript_form(msg_type, sequence as u16, body));
         flight.extend_from_slice(&plain_record(
             RECORD_HANDSHAKE,
             0,
@@ -1062,7 +1085,7 @@ async fn finish_server_handshake<T: DtlsTransport + ?Sized>(
             }
             Ok(Err(e)) => return Err(e),
             Ok(Ok(n)) => {
-                let mut finished: Option<Vec<u8>> = None;
+                let mut finished: Option<(u16, Vec<u8>)> = None;
                 for record in parse_records(&buf[..n])? {
                     match (record.content_type, record.epoch) {
                         (RECORD_ALERT, 0) => return Err(alert_error(&record.fragment)),
@@ -1080,6 +1103,7 @@ async fn finish_server_handshake<T: DtlsTransport + ?Sized>(
                                     }
                                     transcript.extend_from_slice(&transcript_form(
                                         HS_CLIENT_KEY_EXCHANGE,
+                                        message.message_seq,
                                         &message.body,
                                     ));
                                 } else if message.msg_type == HS_CLIENT_HELLO
@@ -1099,19 +1123,23 @@ async fn finish_server_handshake<T: DtlsTransport + ?Sized>(
                             let mut inner = HandshakeReassembler::default();
                             for message in inner.feed(&plaintext)? {
                                 if message.msg_type == HS_FINISHED {
-                                    finished = Some(message.body);
+                                    finished = Some((message.message_seq, message.body));
                                 }
                             }
                         }
                         _ => {}
                     }
                 }
-                if let Some(verify_data) = finished {
+                if let Some((finished_seq, verify_data)) = finished {
                     let expected = finished_verify_data(&keys, "client finished", &transcript);
                     if verify_data != expected {
                         return Err(msg("dtls: client Finished verification failed"));
                     }
-                    transcript.extend_from_slice(&transcript_form(HS_FINISHED, &verify_data));
+                    transcript.extend_from_slice(&transcript_form(
+                        HS_FINISHED,
+                        finished_seq,
+                        &verify_data,
+                    ));
                     break DtlsSession::new(&keys, false);
                 }
             }
@@ -1127,7 +1155,7 @@ async fn finish_server_handshake<T: DtlsTransport + ?Sized>(
         1,
         0,
         RECORD_HANDSHAKE,
-        &handshake_message(HS_FINISHED, 3, &verify_data),
+        &handshake_message(HS_FINISHED, sequence as u16, &verify_data),
     ));
     session.write_sequence = 1;
     session.replay_check(0);
@@ -1296,6 +1324,106 @@ mod tests {
                 vec![(RECORD_APPLICATION, b"\x00reply".to_vec())]
             );
         }
+    }
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Regression (ocserv real-server interop, 2026-12-21):
+    /// GnuTLS rejected our client Finished ("error at the TLS
+    /// Finished packet calculation") because the transcript
+    /// used the TLS 4-byte handshake header. RFC 6347
+    /// section 4.2.6 requires the entire DTLS handshake
+    /// message, including message_seq/fragment fields.
+    /// Known-answer vector captured from a live OpenSSL
+    /// DTLS-PSK handshake (cookie exchange, so ClientHello
+    /// seq 1; ServerHello/SKE/SHD seq 1/2/3; CKE seq 2) and
+    /// cross-checked with an independent PRF computation;
+    /// OpenSSL and GnuTLS both accept this verify_data and
+    /// rejected the TLS-form one.
+    #[test]
+    fn finished_transcript_uses_dtls_handshake_header() {
+        let client_hello = hex_bytes(
+            "fefdc11cc55a8f5b8d8c384f7a282ffc1146a830c5569a3c37a57df1e74172c79bb1\
+             20aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+             10636f6f6b696531323334353637383930000400a800a901000005ff01000100",
+        );
+        let server_hello = hex_bytes(
+            "fefd10d32d3b41a817bd8ac69cb341fa47893c8dfa0a4e2d6323e4a69cc9b813818d2\
+             0993998b85c1d0c15876a3efdddae9c94f9dcb87eb5e0607f705bfbf85360291c\
+             00a8000005ff01000100",
+        );
+        let identity = hex_bytes("0005616c696365");
+        let mut transcript = transcript_form(HS_CLIENT_HELLO, 1, &client_hello);
+        transcript.extend_from_slice(&transcript_form(HS_SERVER_HELLO, 1, &server_hello));
+        transcript.extend_from_slice(&transcript_form(HS_SERVER_KEY_EXCHANGE, 2, &identity));
+        transcript.extend_from_slice(&transcript_form(HS_SERVER_HELLO_DONE, 3, &[]));
+        transcript.extend_from_slice(&transcript_form(HS_CLIENT_KEY_EXCHANGE, 2, &identity));
+        // Each message carries the 12-byte DTLS header:
+        // type, length(3), message_seq(2), fragment_offset(3),
+        // fragment_length(3).
+        assert_eq!(
+            &transcript[..12],
+            &[1, 0, 0, 0x63, 0, 1, 0, 0, 0, 0, 0, 0x63]
+        );
+        let keys = KeyMaterial {
+            cipher: DtlsCipher::Aes128GcmSha256,
+            client_key: vec![0; 16],
+            server_key: vec![0; 16],
+            client_iv: [0; 4],
+            server_iv: [0; 4],
+            master_secret: hex_bytes(
+                "46a6fc0da8658be7a379a28d26e3a85c0ab887c1151d827d1ae75a889cd1f91d\
+                 7879ba3aa1f838f3c6b36a0536fc1389",
+            ),
+        };
+        assert_eq!(
+            finished_verify_data(&keys, "client finished", &transcript),
+            hex_bytes("bf254b7a89b76a33cfb11dea")
+        );
+    }
+
+    /// Regression (same interop round): OpenSSL sends a
+    /// random AEAD explicit nonce, so the AAD sequence number
+    /// must come from the record epoch+sequence (RFC 5288
+    /// section 3), not from the explicit nonce bytes.
+    #[test]
+    fn decrypt_accepts_random_explicit_nonce() {
+        let psk: Vec<u8> = (0u8..32).collect();
+        let keys = derive_keys(DtlsCipher::Aes128GcmSha256, &psk, &[1u8; 32], &[2u8; 32]);
+        let mut client = DtlsSession::new(&keys, true);
+        // Craft a server application record with an explicit
+        // nonce that differs from epoch+sequence.
+        let explicit_nonce = [0xaau8; 8];
+        let plaintext = b"\x00reply";
+        let mut nonce = keys.server_iv.to_vec();
+        nonce.extend_from_slice(&explicit_nonce);
+        let mut aad = 1u16.to_be_bytes().to_vec();
+        aad.extend_from_slice(&0u64.to_be_bytes()[2..]);
+        aad.push(RECORD_APPLICATION);
+        aad.extend_from_slice(&VERSION);
+        aad.extend_from_slice(&(plaintext.len() as u16).to_be_bytes());
+        let ciphertext = Aes128Gcm::new_from_slice(&keys.server_key)
+            .unwrap()
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                AeadPayload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let mut fragment = explicit_nonce.to_vec();
+        fragment.extend_from_slice(&ciphertext);
+        let record = plain_record(RECORD_APPLICATION, 1, 0, &fragment);
+        assert_eq!(
+            client.decrypt_datagram(&record),
+            vec![(RECORD_APPLICATION, plaintext.to_vec())]
+        );
     }
 
     /// Interop against OpenSSL: run
