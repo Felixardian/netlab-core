@@ -1411,11 +1411,10 @@ async fn remote_providers_same_url_both_load_manual_collision_errors() {
     // Concurrent manual updates: exactly one wins, the other
     // gets "provider is updating" (reF1nd semantics).
     let (a, b) = tokio::join!(engine.refresh_provider("p2"), engine.refresh_provider("p2"));
-    let (ok, err) = match (a, b) {
-        (Ok(()), Err(e)) | (Err(e), Ok(())) => ((), e.to_string()),
+    let err = match (a, b) {
+        (Ok(()), Err(e)) | (Err(e), Ok(())) => e.to_string(),
         other => panic!("expected one ok one updating error: {other:?}"),
     };
-    let _ = ok;
     assert!(err.contains("provider is updating"), "{err}");
     assert_eq!(engine.provider_nodes("p2"), ["p2/node"]);
 }
