@@ -197,7 +197,8 @@ impl Engine {
         if pool {
             transport.shared.state.lock().unwrap().pools[Self::pool_index(resource_download)]
                 .h3
-                .insert(key, session.clone());
+                .entry(key)
+                .or_insert_with(|| session.clone());
         }
         Ok(session)
     }

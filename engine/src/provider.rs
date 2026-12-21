@@ -999,10 +999,19 @@ impl Engine {
     /// provider (prism.11) must not. Bound the startup wait to
     /// 5s, start with empty nodes, retry in background.
     async fn initial_fetch_bounded(self: &Arc<Self>, tag: &str) {
-        let initial = tokio::time::timeout(Duration::from_secs(5), self.fetch_remote(tag))
-            .await
-            .map_err(|_| msg("initial fetch timed out after 5s"))
-            .and_then(|result| result);
+        // Spawn the fetch: timing out the future at 5s dropped
+        // it mid-exchange (guard cleared, connection torn
+        // down), and the retry then raced a second fetch of
+        // the same provider. Let it run to its own 60s bound
+        // in the background; startup only waits 5s.
+        let engine = self.clone();
+        let owned = tag.to_string();
+        let mut join = tokio::spawn(async move { engine.fetch_remote(&owned).await });
+        let initial = match tokio::time::timeout(Duration::from_secs(5), &mut join).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(join_error)) => Err(msg(format!("initial fetch task failed: {join_error}"))),
+            Err(_) => Err(msg("initial fetch timed out after 5s")),
+        };
         if let Err(error) = initial {
             self.log_tagged(
                 common::LogLevel::Warn,
@@ -1015,14 +1024,27 @@ impl Engine {
             let tag = tag.to_string();
             let cancel = self.providers_cancel_token();
             tokio::spawn(async move {
-                for delay_secs in [5u64, 15, 30, 60, 300] {
+                // Retry until loaded (backoff capped at 300s):
+                // the finite 5-try loop gave up for the rest of
+                // the process when every retry hit the same
+                // transient failure, leaving the provider at
+                // 0/0 until the hourly ticker (prism.15
+                // Provider3). Cancel on close/reload.
+                let mut delay_secs = 5u64;
+                loop {
                     tokio::select! {
                         _ = cancel.cancelled() => return,
                         _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
                     }
+                    delay_secs = (delay_secs * 3).min(300);
                     let Some(engine) = weak.upgrade() else { return };
                     if !engine.provider_nodes(&tag).is_empty() {
                         return;
+                    }
+                    // The spawned initial fetch may still be
+                    // running; do not race a second fetch.
+                    if engine.providers_updating.lock().unwrap().contains_key(&tag) {
+                        continue;
                     }
                     match engine.fetch_remote(&tag).await {
                         Ok(()) => {
@@ -1170,6 +1192,18 @@ impl Engine {
     pub async fn refresh_provider(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
         match self.provider_kind(tag) {
             Some(ProviderKind::Remote { .. }) => {
+                // Manual update during a background fetch:
+                // reF1nd returns "provider is updating", which
+                // reads as stuck when the background fetch is a
+                // slow initial/retry fetch (prism.15). Wait for
+                // it to finish (bounded by the fetch bound),
+                // then run the manual fetch. Stated deviation.
+                let wait_deadline = std::time::Instant::now() + Duration::from_secs(75);
+                while self.providers_updating.lock().unwrap().contains_key(tag)
+                    && std::time::Instant::now() < wait_deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
                 let result = self.fetch_remote(tag).await;
                 if result.is_ok() {
                     // notify_one stores a permit when the loop
@@ -1297,7 +1331,22 @@ impl Engine {
         }
         {
             let mut updating = self.providers_updating.lock().unwrap();
-            if !updating.insert(tag.to_string()) {
+            // A mark older than the fetch bound plus margin can
+            // only be a leaked/stuck fetch (the bound drops the
+            // future, which drops the guard); steal it instead
+            // of failing every later update for the process
+            // life (prism.15 Provider2 updated 1m ago, manual
+            // update still "provider is updating").
+            let stale = updating
+                .get(tag)
+                .is_some_and(|since| since.elapsed() > Duration::from_secs(75));
+            if stale {
+                updating.remove(tag);
+            }
+            if updating
+                .insert(tag.to_string(), std::time::Instant::now())
+                .is_some()
+            {
                 return Err(msg("provider is updating"));
             }
         }

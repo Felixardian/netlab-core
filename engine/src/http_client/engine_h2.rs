@@ -173,16 +173,22 @@ impl Engine {
                             }
                         });
                     }
+                    // Concurrent dials to the same authority
+                    // (two providers, same subscription URL):
+                    // inserting over a live session drops it,
+                    // and H2Session::drop aborts its connection
+                    // task, killing the other fetch mid-stream
+                    // (prism.15 Provider3 never loaded). Keep
+                    // the first session pooled; ours stays
+                    // unpooled for this request only.
                     transport.shared.state.lock().unwrap().pools
                         [Self::pool_index(resource_download)]
                     .h2
-                    .insert(
-                        key.clone(),
-                        H2Session {
-                            send: send_request.clone(),
-                            task: abort_handle,
-                        },
-                    );
+                    .entry(key.clone())
+                    .or_insert(H2Session {
+                        send: send_request.clone(),
+                        task: abort_handle,
+                    });
                     send_request
                 }
             };

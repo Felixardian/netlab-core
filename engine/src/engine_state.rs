@@ -146,7 +146,7 @@ pub struct Engine {
     /// update path is synchronous and cannot take wg_clients).
     pub(crate) stale_endpoints: Mutex<HashSet<String>>,
     pub(crate) providers_state: Mutex<HashMap<String, provider::ProviderState>>,
-    pub(crate) providers_updating: Mutex<HashSet<String>>,
+    pub(crate) providers_updating: Mutex<HashMap<String, std::time::Instant>>,
     pub(crate) providers_started: std::sync::atomic::AtomicBool,
     /// Cancellation generation for provider background tasks and
     /// in-flight fetches (reF1nd remote.go ctx/cancel on Close).

@@ -106,7 +106,7 @@ impl Engine {
             dynamic_endpoints: Mutex::new(HashMap::new()),
             stale_endpoints: Mutex::new(HashSet::new()),
             providers_state: Mutex::new(HashMap::new()),
-            providers_updating: Mutex::new(HashSet::new()),
+            providers_updating: Mutex::new(HashMap::new()),
             providers_started: std::sync::atomic::AtomicBool::new(false),
             providers_cancel: Mutex::new(Arc::new(provider::ProviderCancel::new())),
             provider_ticker_resets: Mutex::new(HashMap::new()),

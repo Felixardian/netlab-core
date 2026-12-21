@@ -1364,3 +1364,50 @@ async fn inline_provider_conflict_is_per_node() {
     let err = engine.start_inbounds().await.unwrap_err().to_string();
     assert!(err.contains("conflicts with existing outbound"), "{err}");
 }
+
+/// prism.15: two providers sharing one subscription URL (one
+/// with override_dialer) must both load, and a manual update
+/// issued while another update is in flight must wait and
+/// succeed instead of failing "provider is updating".
+#[tokio::test]
+async fn remote_providers_same_url_both_load_and_manual_update_coalesces() {
+    let upstream = upstream_socks().await;
+    let subscription = format!(
+        r#"{{"outbounds":[{{"type":"socks","tag":"node","server":"127.0.0.1","server_port":{}}}]}}"#,
+        upstream.port()
+    );
+    let state = Arc::new(Mutex::new(RemoteState {
+        body: subscription,
+        etag: "v1".into(),
+        status: 200,
+        ..Default::default()
+    }));
+    let server = remote_server(state).await;
+    let json = format!(
+        r#"{{
+          "outbounds": [{{"type":"direct","tag":"direct"}}],
+          "providers": [
+            {{"type":"remote","tag":"p2","url":"http://{server}/sub",
+              "update_interval":"-1s","health_check":{{"enabled":false}},
+              "download_detour":"direct"}},
+            {{"type":"remote","tag":"p3","url":"http://{server}/sub",
+              "update_interval":"-1s","health_check":{{"enabled":false}},
+              "download_detour":"direct",
+              "override_dialer":{{"detour":"direct"}}}}
+          ],
+          "route": {{"final":"direct"}}
+        }}"#
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    engine.start_providers().await.unwrap();
+    assert_eq!(engine.provider_nodes("p2"), ["p2/node"]);
+    assert_eq!(engine.provider_nodes("p3"), ["p3/node"]);
+    // Update after success works again for both.
+    engine.refresh_provider("p2").await.unwrap();
+    engine.refresh_provider("p3").await.unwrap();
+    // Concurrent manual updates of the same provider coalesce.
+    let (a, b) = tokio::join!(engine.refresh_provider("p2"), engine.refresh_provider("p2"));
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(engine.provider_nodes("p2"), ["p2/node"]);
+}
