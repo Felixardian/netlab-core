@@ -124,6 +124,10 @@ pub struct Engine {
     pub(crate) mux_clients: Mutex<HashMap<String, Arc<transport::mux::MuxClient>>>,
     pub(crate) vless_encryption:
         Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessEncryption>>>>,
+    /// Per-inbound-tag VLESS decryption server instances; the
+    /// ticket/session table must persist across connections.
+    pub(crate) vless_decryption:
+        Mutex<HashMap<String, Option<Arc<proto::outbound::encryption::VlessDecryption>>>>,
     pub(crate) ssh_clients: Mutex<HashMap<String, Arc<ssh::SshClient>>>,
     pub(crate) snell_clients: Mutex<HashMap<String, Arc<snell::SnellClient>>>,
     pub(crate) tor_clients:

@@ -1272,12 +1272,11 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                     )));
                 }
             }
+            // SBR extension decryption (mlkem768x25519plus
+            // server) is parsed/validated by proto when the
+            // inbound starts; keep the raw string here (mirrors
+            // outbound encryption).
             let decryption = get_str(obj, "decryption").unwrap_or_default();
-            if !decryption.is_empty() && decryption != "none" {
-                return Err(invalid(
-                    "vless inbound: decryption (mlkem768x25519plus server) unimplemented",
-                ));
-            }
             InboundKind::Vless {
                 listen: parse_listen(obj, "vless inbound")?,
                 users,

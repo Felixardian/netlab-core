@@ -2823,6 +2823,45 @@ async fn vless_encryption_modes_echo() {
     assert!(err.contains("invalid VLESS encryption"), "{err}");
 }
 
+#[tokio::test]
+async fn vless_decryption_inbound_echo() {
+    let echo = echo_server().await;
+    let secret = x25519_dalek::StaticSecret::from([7u8; 32]);
+    let private = b64url(&[7u8; 32]);
+    let public = b64url(x25519_dalek::PublicKey::from(&secret).as_bytes());
+    for mode in ["native", "xorpub", "random"] {
+        let server_config = format!(
+            r#"{{"inbounds":[{{"type":"vless","tag":"vin","listen":"127.0.0.1","listen_port":0,
+                "users":[{{"uuid":"{UUID}"}}],
+                "decryption":"mlkem768x25519plus.{mode}.600s.{private}"}}],
+                "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+        );
+        let server_engine = Engine::new(option::parse(&server_config).unwrap());
+        let addrs = server_engine.start_inbounds().await.unwrap();
+        let server_port = addrs["vin"].port();
+        let mixed = run_config(format!(
+            r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server_port},"uuid":"{UUID}",
+                "encryption":"mlkem768x25519plus.{mode}.0rtt.{public}"}}"#
+        ))
+        .await;
+        // Second connection resumes with the 0-RTT ticket.
+        for payload in [b"dec one".as_slice(), b"dec two".as_slice()] {
+            assert_eq!(socks5_echo(mixed, echo, payload).await, payload, "{mode}");
+        }
+        drop(server_engine);
+    }
+    // Invalid decryption fails when the inbound starts.
+    let bad_config = format!(
+        r#"{{"inbounds":[{{"type":"vless","tag":"vin","listen":"127.0.0.1","listen_port":0,
+            "users":[{{"uuid":"{UUID}"}}],
+            "decryption":"mlkem768x25519plus.native.0rtt.{private}"}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    );
+    let engine = Engine::new(option::parse(&bad_config).unwrap());
+    let err = engine.start_inbounds().await.unwrap_err().to_string();
+    assert!(err.contains("invalid VLESS decryption"), "{err}");
+}
+
 // ---------- provider links + client certificate ----------
 
 #[tokio::test]

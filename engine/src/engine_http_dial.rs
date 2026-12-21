@@ -24,6 +24,23 @@ impl Engine {
         Ok(client)
     }
 
+    pub(crate) fn vless_decryption_server(
+        &self,
+        tag: &str,
+        decryption: &str,
+    ) -> Result<Option<Arc<proto::outbound::encryption::VlessDecryption>>, CoreError> {
+        // Keyed by tag + value so a config reload with a new
+        // decryption string does not reuse the old instance.
+        let key = format!("{tag}\0{decryption}");
+        let mut cache = self.vless_decryption.lock().unwrap();
+        if let Some(server) = cache.get(&key) {
+            return Ok(server.clone());
+        }
+        let server = proto::outbound::encryption::VlessDecryption::parse(decryption)?.map(Arc::new);
+        cache.insert(key, server.clone());
+        Ok(server)
+    }
+
     /// Per-tag HTTP outbound client + dial parts
     /// (protocol/http/outbound.go keeps one transport/http
     /// client per outbound).

@@ -95,6 +95,7 @@ impl Engine {
             vision_diags: Mutex::new(HashMap::new()),
             mux_clients: Mutex::new(HashMap::new()),
             vless_encryption: Mutex::new(HashMap::new()),
+            vless_decryption: Mutex::new(HashMap::new()),
             ssh_clients: Mutex::new(HashMap::new()),
             snell_clients: Mutex::new(HashMap::new()),
             tor_clients: tokio::sync::Mutex::new(HashMap::new()),

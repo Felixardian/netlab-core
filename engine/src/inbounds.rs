@@ -90,6 +90,11 @@ impl Engine {
             .listen()
             .ok_or_else(|| msg(format!("inbound {} has no listen options", inbound.tag)))?;
         let udp_timeout = listen.udp_timeout_duration();
+        // Validate (and cache) the VLESS decryption server
+        // instance up front so a bad string fails at start.
+        if let InboundKind::Vless { decryption, .. } = &inbound.kind {
+            self.vless_decryption_server(&inbound.tag, decryption)?;
+        }
         match &inbound.kind {
             InboundKind::Hysteria {
                 obfs,
@@ -1138,12 +1143,17 @@ impl Engine {
                 }
                 InboundKind::Vless {
                     users,
+                    decryption,
                     tls,
                     transport,
                     ..
                 } => {
                     let (stream, negotiated_alpn) =
                         server::accept_tls_optional_alpn(stream, tls, &["h2", "http/1.1"]).await?;
+                    // Decryption handshake runs inside TLS +
+                    // transport, directly under the VLESS header
+                    // (mirrors the outbound encryption order).
+                    let decryption_server = self.vless_decryption_server(&tag, decryption)?;
                     let users = users.clone();
                     server::accept_transport_handler(
                         stream,
@@ -1152,7 +1162,22 @@ impl Engine {
                             let engine = engine.clone();
                             let tag = tag.clone();
                             let users = users.clone();
+                            let decryption_server = decryption_server.clone();
                             Box::pin(async move {
+                                let stream = match &decryption_server {
+                                    Some(server) => match server.handshake(stream).await {
+                                        Ok(stream) => stream,
+                                        Err(e) => {
+                                            engine.log_tagged(
+                                                common::LogLevel::Warn,
+                                                "inbound",
+                                                format!("vless decryption handshake: {e}"),
+                                            );
+                                            return;
+                                        }
+                                    },
+                                    None => stream,
+                                };
                                 let _ = server::handle_vless(
                                     engine,
                                     stream,
