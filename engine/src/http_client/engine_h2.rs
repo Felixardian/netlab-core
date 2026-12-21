@@ -84,7 +84,7 @@ impl Engine {
         // retried once on a fresh connection.
         // Unpooled concurrent session must stay alive for the
         // exchange; dropping it aborts its connection task.
-        let mut unpooled: Option<H2Session> = None;
+        let mut _unpooled: Option<H2Session> = None;
         for attempt in 0..2 {
             let pooled = if attempt == 0 {
                 transport.shared.state.lock().unwrap().pools[Self::pool_index(resource_download)]
@@ -202,7 +202,7 @@ impl Engine {
                             v.insert(session);
                         }
                         std::collections::hash_map::Entry::Occupied(_) => {
-                            unpooled = Some(session);
+                            _unpooled = Some(session);
                         }
                     }
                     send_request
