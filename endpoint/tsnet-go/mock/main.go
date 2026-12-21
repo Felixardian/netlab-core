@@ -13,6 +13,7 @@ package main
 import "C"
 
 import (
+	"bufio"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -497,6 +498,202 @@ func SbTsnetClose(handle int64) *C.char {
 	if !ok {
 		return reply(nil, fmt.Errorf("unknown tailscale handle: %d", handle))
 	}
+	return reply(map[string]any{"ok": true}, nil)
+}
+
+// ---- API-surface extensions (peers / ssh / taildrop) ----
+//
+// Fixed node keys so host tests can assert DERP admission:
+// self is 0x11*32; the one peer ("mock-peer") node key is
+// X25519([7;32]) so DERP admission tests can hold the
+// matching private key.
+
+func mockPeer(stableID, keyHex, dnsName string) map[string]any {
+	return map[string]any{
+		"stable_id": stableID, "node_key": keyHex,
+		"hostname": stableID, "dns_name": dnsName, "os": "linux",
+		"user_id": 1, "ips": []string{"100.64.0.2"}, "online": true,
+		"exit_node": false, "exit_node_option": false,
+		"peer_api_urls": []string{"http://100.64.0.2:8080"},
+		"ssh_host_keys": []string{}, "taildrop_target": 1,
+		"can_receive_files": true,
+	}
+}
+
+//export SbTsnetPeers
+func SbTsnetPeers(handle int64) *C.char {
+	n, err := lookup(handle)
+	if err != nil {
+		return reply(nil, err)
+	}
+	n.mu.Lock()
+	state := n.state
+	n.mu.Unlock()
+	return reply(map[string]any{
+		"state":           state,
+		"can_share_files": true,
+		"self":            mockPeer("mock-self", strings.Repeat("11", 32), "mock.ts.net"),
+		"peers": []map[string]any{
+			mockPeer("mock-peer", "13be4feaeaf204c7fd3358fc9c00721881d174278128227ec674f37f7fe97b6d", "peer.ts.net"),
+		},
+	}, nil)
+}
+
+type mockFrames struct {
+	conn   net.Conn
+	reader *bufio.Reader
+	mu     sync.Mutex
+}
+
+func dialMockCallback(callback, token string) (*mockFrames, error) {
+	conn, err := net.DialTimeout("tcp", callback, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	header, _ := json.Marshal(map[string]any{"token": token})
+	if _, err := conn.Write(append(header, '\n')); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return &mockFrames{conn: conn, reader: bufio.NewReader(conn)}, nil
+}
+
+func (f *mockFrames) send(frame map[string]any) error {
+	raw, _ := json.Marshal(frame)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, err := f.conn.Write(append(raw, '\n'))
+	return err
+}
+
+func (f *mockFrames) recv() (map[string]any, error) {
+	line, err := f.reader.ReadBytes('\n')
+	if err != nil {
+		return nil, err
+	}
+	var frame map[string]any
+	if err := json.Unmarshal(line, &frame); err != nil {
+		return nil, err
+	}
+	return frame, nil
+}
+
+func mockFrameData(frame map[string]any) []byte {
+	encoded, _ := frame["data_b64"].(string)
+	data, _ := base64.StdEncoding.DecodeString(encoded)
+	return data
+}
+
+// Mock SSH: banner + ready, echo input as output, "exit"
+// input ends the session with exit_code 0; a peer_address
+// containing "unreachable" fails setup in-band.
+//
+//export SbTsnetSSH
+func SbTsnetSSH(handle int64, requestJSON *C.char) *C.char {
+	if _, err := lookup(handle); err != nil {
+		return reply(nil, err)
+	}
+	request, err := decode[struct {
+		PeerAddress string `json:"peer_address"`
+		Callback    string `json:"callback"`
+		Token       string `json:"token"`
+	}](requestJSON)
+	if err != nil {
+		return reply(nil, err)
+	}
+	go func() {
+		frames, err := dialMockCallback(request.Callback, request.Token)
+		if err != nil {
+			return
+		}
+		defer frames.conn.Close()
+		if strings.Contains(request.PeerAddress, "unreachable") {
+			_ = frames.send(map[string]any{"type": "error", "message": "dial peer: mock unreachable"})
+			return
+		}
+		_ = frames.send(map[string]any{"type": "banner", "message": "mock banner"})
+		_ = frames.send(map[string]any{"type": "ready"})
+		for {
+			frame, err := frames.recv()
+			if err != nil {
+				return
+			}
+			switch frame["type"] {
+			case "input":
+				data := mockFrameData(frame)
+				if strings.Contains(string(data), "exit") {
+					_ = frames.send(map[string]any{
+						"type": "exit", "exit_code": 0, "signal": "", "error_message": "",
+					})
+					return
+				}
+				_ = frames.send(map[string]any{
+					"type":     "output",
+					"data_b64": base64.StdEncoding.EncodeToString(data),
+				})
+			case "resize":
+				// Accepted, no output.
+			}
+		}
+	}()
+	return reply(map[string]any{"ok": true}, nil)
+}
+
+// Mock taildrop send: sink chunks, report progress, verify
+// the declared size on done; unknown peer fails in-band.
+//
+//export SbTsnetTaildropSend
+func SbTsnetTaildropSend(handle int64, requestJSON *C.char) *C.char {
+	if _, err := lookup(handle); err != nil {
+		return reply(nil, err)
+	}
+	request, err := decode[struct {
+		PeerStableID string `json:"peer_stable_id"`
+		Name         string `json:"name"`
+		Size         int64  `json:"size"`
+		Callback     string `json:"callback"`
+		Token        string `json:"token"`
+	}](requestJSON)
+	if err != nil {
+		return reply(nil, err)
+	}
+	go func() {
+		frames, err := dialMockCallback(request.Callback, request.Token)
+		if err != nil {
+			return
+		}
+		defer frames.conn.Close()
+		if request.PeerStableID != "mock-peer" {
+			_ = frames.send(map[string]any{
+				"type":    "error",
+				"message": fmt.Sprintf("taildrop: peer not found: %s", request.PeerStableID),
+			})
+			return
+		}
+		_ = frames.send(map[string]any{"type": "progress", "sent_bytes": int64(0)})
+		var received int64
+		for {
+			frame, err := frames.recv()
+			if err != nil {
+				return
+			}
+			switch frame["type"] {
+			case "chunk":
+				received += int64(len(mockFrameData(frame)))
+				_ = frames.send(map[string]any{"type": "progress", "sent_bytes": received})
+			case "done":
+				if request.Size >= 0 && received != request.Size {
+					_ = frames.send(map[string]any{
+						"type":    "error",
+						"message": fmt.Sprintf("taildrop: send %s: size mismatch %d != %d", request.Name, received, request.Size),
+					})
+					return
+				}
+				_ = frames.send(map[string]any{"type": "done"})
+				return
+			}
+		}
+	}()
 	return reply(map[string]any{"ok": true}, nil)
 }
 

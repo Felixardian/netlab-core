@@ -333,6 +333,7 @@ pub(crate) async fn start_derp(
         watchers: Mutex::new(Vec::new()),
         verify_keys,
         verify_urls,
+        verify_endpoint_tags: service.verify_client_endpoint.clone(),
         forwarders: Mutex::new(HashMap::new()),
         mesh_key,
         home: service.home.clone(),

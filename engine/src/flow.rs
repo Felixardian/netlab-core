@@ -123,6 +123,11 @@ impl Engine {
             // before any later sniff/resolve/terminal action
             // in the same walk (route PreMatch).
             if plan.bypass_rule.is_some() {
+                if plan.options.tls_spoof.is_some() || collected_options.tls_spoof.is_some() {
+                    return Err(msg(
+                        "route tls_spoof: cannot inject on a bypassed TUN flow (no stream)",
+                    ));
+                }
                 let mut verdict = FlowVerdict::new(FlowAction::Bypass);
                 verdict.bypass = true;
                 verdict.dns_hijack_address = request.dns_hijack_address;
@@ -244,6 +249,11 @@ impl Engine {
         udp_timeout: Option<std::time::Duration>,
         bypass_outbound: bool,
     ) -> Result<FlowVerdict, CoreError> {
+        if bypass_outbound && target.meta.tls_spoof.is_some() {
+            return Err(msg(
+                "route tls_spoof: cannot inject on a bypassed TUN flow (no stream)",
+            ));
+        }
         let dst_ip = request.destination.ip();
         let accept = |action: FlowAction| {
             let mut verdict = FlowVerdict::new(action.clone());

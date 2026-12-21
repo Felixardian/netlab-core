@@ -45,4 +45,5 @@ pub mod tcp_engine;
 pub mod tls;
 pub mod tls13;
 pub mod tls_dispatch;
+pub mod tls_spoof;
 pub mod xhttp;

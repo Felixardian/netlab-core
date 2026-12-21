@@ -1225,10 +1225,14 @@ async fn tls_fields_implemented_and_unimplemented_listed() {
         Ok(_) => panic!("expected error"),
         Err(e) => e.to_string(),
     };
-    // kernel_tx/kernel_rx are implemented (kTLS) and must
-    // not be listed; engine/spoof still error together.
+    // kernel_tx/kernel_rx and spoof are implemented
+    // (kTLS / raw-socket injection) but cannot combine:
+    // the error lists engine and the kernel+spoof
+    // conflict, never spoof as unimplemented.
     assert!(
-        err.contains("engine") && err.contains("spoof") && !err.contains("kernel_tx"),
+        err.contains("engine")
+            && err.contains("kernel_tx/kernel_rx with spoof")
+            && !err.contains("unimplemented"),
         "{err}"
     );
     // handshake_timeout against a silent server.
@@ -1298,15 +1302,34 @@ async fn stage5_corners_explicit_errors() {
         other => panic!("{other:?}"),
     };
     assert!(inbound_tls.kernel_tx && inbound_tls.kernel_rx);
-    // Route tls_spoof: parse error naming the field.
+    // Route tls_spoof: parses and is carried (raw-socket
+    // injection in transport tls_spoof.rs); spoof_method
+    // alone still errors naming the requirement.
+    let options = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"action":"route-options","tls_spoof":"x.example",
+                                "tls_spoof_method":"wrong-checksum"}],
+                     "final":"direct"}}"#,
+    )
+    .unwrap();
+    match &options.route.rules[0] {
+        option::Rule::Default { action, .. } => match action {
+            option::RuleAction::RouteOptions { options } => {
+                assert_eq!(options.tls_spoof.as_deref(), Some("x.example"));
+                assert_eq!(options.tls_spoof_method.as_deref(), Some("wrong-checksum"));
+            }
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
     let err = option::parse(
         r#"{"outbounds":[{"type":"direct","tag":"direct"}],
-            "route":{"rules":[{"action":"route-options","tls_spoof":"x.example"}],
+            "route":{"rules":[{"action":"route-options","tls_spoof_method":"wrong-ack"}],
                      "final":"direct"}}"#,
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("tls_spoof"), "{err}");
+    assert!(err.contains("spoof_method requires spoof"), "{err}");
     // Server curve_preferences: all five official values
     // build (P521 via the p521 kx group, X25519MLKEM768 via
     // aws-lc-rs); an unknown curve errors listing it instead

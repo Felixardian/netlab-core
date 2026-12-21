@@ -10,9 +10,11 @@
 //!   from engine-recorded transitions), STUN and
 //!   network-quality tests, ProvideUSBDevices bidi (h2 and
 //!   websocket; gRPC-Web carries a single message).
-//!   Tailscale/taildrop methods resolve the endpoint with the
-//!   official errors, then return Unimplemented (tsnet not
-//!   ported). Deviations: SubscribeServiceStatus only reports
+//!   Tailscale SSH session and taildrop send bidi streams
+//!   run through the tsnet sidecar (api_tailscale.rs);
+//!   remaining tailscale/taildrop unary/subscribe methods
+//!   resolve the endpoint with the official errors, then
+//!   return Unimplemented. Deviations: SubscribeServiceStatus only reports
 //!   STARTED, network-quality is a simplified single-flow
 //!   measurement reporting Low accuracy.
 //! - resolved (`service/resolved`): DNS listener (UDP+TCP)
@@ -32,11 +34,14 @@
 //!   mesh key), probe/bootstrap-dns/home/robots/generate_204,
 //!   STUN binding responder, mesh dial-out (`mesh_with`:
 //!   WatchConns + packet forwarders, reconnect loop).
-//!   verify_client_endpoint/inbound validate with the
-//!   official errors; a real tailscale/tailcat peer fails
-//!   startup explicitly (runtime not ported).
+//!   verify_client_endpoint admits self + netmap peer node
+//!   keys from the tsnet sidecar (official Admission
+//!   Sources); verify_client_inbound validates with the
+//!   official errors and a real tailcat peer still fails
+//!   startup explicitly (tailcat runtime not ported).
 //!   verify_client_key and verify_client_url (admission
-//!   POST) are enforced.
+//!   POST) are enforced; admission is any-of across
+//!   keys/sources/URLs (sing-tailscale derp/admission.go).
 //! - hysteria-realm (`protocol/hysteria2/realm_server.go`):
 //!   full HTTP API incl. SSE events and punch connect flow,
 //!   over HTTP/1.1 and h2.
@@ -89,6 +94,7 @@ mod api_nq;
 mod api_proto;
 mod api_stream;
 mod api_stun;
+mod api_tailscale;
 mod api_ws;
 mod ccm_ocm;
 mod ccm_ocm_relay;
@@ -129,6 +135,8 @@ pub use api_proto::*;
 pub use api_stream::*;
 #[allow(unused_imports)]
 pub use api_stun::*;
+#[allow(unused_imports)]
+pub use api_tailscale::*;
 #[allow(unused_imports)]
 pub use api_ws::*;
 #[allow(unused_imports)]

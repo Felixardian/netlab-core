@@ -140,17 +140,21 @@ impl Engine {
             .ok_or_else(|| msg("route: no terminal decision"))?
         {
             RouteDecision::Outbound(leaf) => {
+                let route_tls = transport::tls::RouteTlsFragment {
+                    fragment: target.meta.tls_fragment,
+                    record_fragment: target.meta.tls_record_fragment,
+                    fallback_delay: target.meta.tls_fragment_fallback_delay,
+                    spoof: target.meta.tls_spoof.clone(),
+                    spoof_method: target.meta.tls_spoof_method.clone(),
+                    spoof_consumed: Default::default(),
+                };
                 let stream = common::with_route_dialer_override(
                     common::RouteDialerOverride {
                         network_strategy: target.meta.route_network_strategy.clone(),
                         fallback_delay: target.meta.route_fallback_delay,
                     },
                     transport::tls::with_route_tls_fragment(
-                        transport::tls::RouteTlsFragment {
-                            fragment: target.meta.tls_fragment,
-                            record_fragment: target.meta.tls_record_fragment,
-                            fallback_delay: target.meta.tls_fragment_fallback_delay,
-                        },
+                        route_tls.clone(),
                         Box::pin(self.dial_leaf(&leaf, target, 0)),
                     ),
                 )
@@ -166,6 +170,11 @@ impl Engine {
                     );
                     error
                 })?;
+                // Route tls_spoof not consumed by an outbound
+                // TLS dial (direct outbound) wraps the
+                // returned stream: the user's own
+                // ClientHello gets the decoy injection.
+                let stream = transport::tls::wrap_route_spoof(stream, &route_tls)?;
                 Ok(self.track_connection(stream, target, &leaf, plan.matched_rule))
             }
             RouteDecision::Reject { .. } => {
@@ -196,17 +205,21 @@ impl Engine {
             return self.dial(target).await;
         };
         self.urltest_touch();
+        let route_tls = transport::tls::RouteTlsFragment {
+            fragment: target.meta.tls_fragment,
+            record_fragment: target.meta.tls_record_fragment,
+            fallback_delay: target.meta.tls_fragment_fallback_delay,
+            spoof: target.meta.tls_spoof.clone(),
+            spoof_method: target.meta.tls_spoof_method.clone(),
+            spoof_consumed: Default::default(),
+        };
         let stream = common::with_route_dialer_override(
             common::RouteDialerOverride {
                 network_strategy: target.meta.route_network_strategy.clone(),
                 fallback_delay: target.meta.route_fallback_delay,
             },
             transport::tls::with_route_tls_fragment(
-                transport::tls::RouteTlsFragment {
-                    fragment: target.meta.tls_fragment,
-                    record_fragment: target.meta.tls_record_fragment,
-                    fallback_delay: target.meta.tls_fragment_fallback_delay,
-                },
+                route_tls.clone(),
                 Box::pin(self.dial_leaf(leaf, target, 0)),
             ),
         )
@@ -222,6 +235,7 @@ impl Engine {
             );
             error
         })?;
+        let stream = transport::tls::wrap_route_spoof(stream, &route_tls)?;
         let stream = self.track_connection(stream, target, leaf, matched_rule);
         Ok(self.wrap_group_stream(stream, groups, true))
     }
@@ -235,6 +249,11 @@ impl Engine {
         groups: &[String],
     ) -> Result<PacketConn, CoreError> {
         self.urltest_touch();
+        if target.meta.tls_spoof.is_some() {
+            return Err(msg(
+                "route tls_spoof: TCP ClientHello injection only, not applicable to UDP",
+            ));
+        }
         let dst = UdpAddr::new(target.host.clone(), target.port);
         let conn = common::with_udp_connect(
             target.meta.udp_connect,

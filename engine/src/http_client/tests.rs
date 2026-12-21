@@ -102,3 +102,74 @@ fn referenced_http_client_validation_is_lazy() {
         "{err}"
     );
 }
+
+#[test]
+fn apple_engine_validation_matches_official() {
+    // common/httpclient/apple_transport_darwin.go
+    // newAppleSessionConfig + common/tls/system_client.go
+    // ValidateSystemTLSOptions error surface.
+    let client = |json: &str| {
+        let options = option::parse(&format!(
+            r#"{{"http_clients":[{{"tag":"a","engine":"apple",{json}}}]}}"#
+        ))
+        .unwrap();
+        options.http_clients[0].clone()
+    };
+    assert!(super::validate_apple_client(&client(r#""version":2"#)).is_ok());
+    assert!(super::validate_apple_client(&client(r#""version":0"#)).is_ok());
+    let err = |json: &str| {
+        super::validate_apple_client(&client(json))
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        err(r#""version":1"#),
+        "HTTP/1.1 is unsupported in Apple HTTP engine"
+    );
+    assert_eq!(
+        err(r#""version":3"#),
+        "HTTP/3 is unsupported in Apple HTTP engine"
+    );
+    assert_eq!(
+        err(r#""disable_version_fallback":true"#),
+        "disable_version_fallback is unsupported in Apple HTTP engine"
+    );
+    assert_eq!(
+        err(r#""idle_timeout":"1m""#),
+        "HTTP/2 options are unsupported in Apple HTTP engine"
+    );
+    // initial_packet_size is parse-gated to version 3 in
+    // this kernel, so construct the client directly.
+    let mut quic_client = client(r#""version":2"#);
+    quic_client.quic.initial_packet_size = 1200;
+    assert_eq!(
+        super::validate_apple_client(&quic_client)
+            .unwrap_err()
+            .to_string(),
+        "QUIC options are unsupported in Apple HTTP engine"
+    );
+    assert_eq!(
+        err(r#""tls":{"alpn":["h2"]}"#),
+        "tls.alpn is unsupported in Apple HTTP engine"
+    );
+    assert_eq!(
+        err(r#""tls":{"disable_sni":true}"#),
+        "disable_sni is unsupported in Apple HTTP engine"
+    );
+    assert_eq!(
+        err(r#""tls":{"cipher_suites":["TLS_AES_128_GCM_SHA256"]}"#),
+        "cipher_suites is unsupported in Apple HTTP engine"
+    );
+    // Officially supported but not ported: explicit, never
+    // silently ignored.
+    assert!(
+        err(r#""tls":{"certificate_public_key_sha256":["AAAA"]}"#).contains("not yet supported")
+    );
+    assert!(err(r#""tls":{"certificate_path":"ca.pem"}"#).contains("not yet supported"));
+    assert!(super::validate_apple_client(&client(
+        r#""tls":{"insecure":true,"min_version":"1.2","max_version":"1.3"}"#
+    ))
+    .is_ok());
+    assert_eq!(super::tls_version_code("1.3"), Some(0x0304));
+    assert_eq!(super::tls_version_code("2.0"), None);
+}

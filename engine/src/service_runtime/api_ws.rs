@@ -241,16 +241,22 @@ pub(crate) async fn handle_api_websocket(
         )
     } else if api_is_streaming_method(&method) {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-        // ProvideUSBDevices is bidi: client messages keep
-        // arriving as websocket data frames.
+        // Bidi methods (ProvideUSBDevices, tailscale ssh,
+        // taildrop send): client messages keep arriving as
+        // websocket data frames.
         let mut usb_client_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>> = None;
-        let producer = if method == "ProvideUSBDevices" {
+        let producer = if api_is_bidi_method(&method) {
             let (client_tx, client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
             if !payload.is_empty() {
                 let _ = client_tx.try_send(payload.clone());
             }
             usb_client_tx = Some(client_tx);
-            common::spawn_scoped(api_provide_usb_devices(engine.clone(), client_rx, tx))
+            common::spawn_scoped(api_bidi_produce(
+                engine.clone(),
+                method.clone(),
+                client_rx,
+                tx,
+            ))
         } else {
             common::spawn_scoped(api_stream_produce(
                 engine.clone(),

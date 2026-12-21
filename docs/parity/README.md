@@ -430,3 +430,21 @@ kTLS+ECH residual, X2 REALITY/plain HRR, OUT-12/IN-32
 darwin/windows backends (real-device unverified, not
 closed), R2 tls_spoof still explicit. Residual 27 -> 24
 (5/3/16/0) pending CI. NOT zero.
+Addendum 2026-12-22 (reF1nd batch 15): R2 tls_spoof
+Linux/Android raw-socket injection, all five methods
+(wrong-sequence/checksum/ack/md5/timestamp; official
+common/tlsspoof semantics; no CAP_NET_RAW in sandbox, so
+real injection/DPI visibility unverified, failure is
+explicit), X4 legacy TLS1.0/1.1 client+server public
+dispatch verified/completed, S2 tailscale SSH/taildrop
+API via tsnet sidecar optional exports (mock e2e only,
+real tailnet unverified; ssh_server/taildrop_directory
+still explicit start error), S4 DERP verify_client
+endpoint admission against sidecar netmap node keys
+(any-of semantics; tailcat inbound still explicit), H6
+http_client engine=apple URLSession backend on Darwin
+(shared validation all platforms; Darwin runtime
+unverified, user anchors/SPKI pin explicit error).
+Residual 24 -> 21 (5/0/16/0) pending CI. NOT zero:
+A-class retained supersets and C-class device/privilege
+evidence remain.

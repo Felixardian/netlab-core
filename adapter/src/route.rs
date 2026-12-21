@@ -130,6 +130,10 @@ impl RoutePlan {
             }
         }
         target.meta.tls_record_fragment |= options.tls_record_fragment;
+        if options.tls_spoof.is_some() {
+            target.meta.tls_spoof = options.tls_spoof.clone();
+            target.meta.tls_spoof_method = options.tls_spoof_method.clone();
+        }
     }
 }
 

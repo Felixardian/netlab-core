@@ -454,8 +454,31 @@ pub fn resolve(
     if !tls.engine.is_empty() && tls.engine != "go" {
         problems.push(format!("engine={} (platform TLS)", tls.engine));
     }
+    // spoof/spoof_method (common/tlsspoof, tls_spoof.rs):
+    // honored by every TCP backend via the wrapping
+    // stream in tls::maybe_spoof; the combinations that
+    // cannot honor it error here, before any byte: the
+    // QUIC/config entry (no TCP segment to inject on),
+    // kernel TLS (hello leaves through the kernel, not
+    // the wrapping stream), REALITY (option layer also
+    // rejects it), and non-Linux/Android platforms (no
+    // raw-socket injection port).
     if !tls.spoof.is_empty() || !tls.spoof_method.is_empty() {
-        problems.push("spoof/spoof_method (raw-socket fake ClientHello)".into());
+        if let Err(err) = crate::tls_spoof::parse_options(&tls.spoof, &tls.spoof_method) {
+            problems.push(err.to_string());
+        }
+        if entry == EntryKind::RustlsConfig {
+            problems.push("spoof/spoof_method (TCP ClientHello only)".into());
+        }
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            problems.push(
+                "spoof/spoof_method is only supported on Linux/Android (raw-socket injection)"
+                    .into(),
+            );
+        }
+        if reality {
+            problems.push("spoof is unsupported in reality".into());
+        }
     }
     // kernel_tx/kernel_rx (kTLS, IN-34/OUT-20): the
     // hand-written TLS 1.3 backend owns the traffic secrets
@@ -481,6 +504,9 @@ pub fn resolve(
         }
         if tls.fragment || tls.record_fragment {
             problems.push("kernel_tx/kernel_rx with fragment/record_fragment".into());
+        }
+        if !tls.spoof.is_empty() || !tls.spoof_method.is_empty() {
+            problems.push("kernel_tx/kernel_rx with spoof/spoof_method".into());
         }
         if entry == EntryKind::RustlsConfig {
             problems.push("kernel_tx/kernel_rx (kTLS) on the QUIC/config path (TCP only)".into());
@@ -1386,6 +1412,59 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn spoof_resolves_on_tcp_and_combos_error() {
+        // Plain spoof on TCP resolves (injection wraps the
+        // stream in tls::maybe_spoof, every backend).
+        let mut options = tls("", "");
+        options.spoof = "decoy.example".into();
+        options.spoof_method = "wrong-ack".into();
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            assert_eq!(resolve_tcp(&options).unwrap().backend, TlsBackend::Rustls);
+            // Legacy range + spoof: legacy backend, spoof
+            // still wraps its stream.
+            let mut legacy = options.clone();
+            legacy.min_version = "1.0".into();
+            if cfg!(feature = "legacy-tls") {
+                assert_eq!(
+                    resolve_tcp(&legacy).unwrap().backend,
+                    TlsBackend::OpenSslLegacy
+                );
+            } else {
+                let err = resolve_tcp(&legacy).unwrap_err().to_string();
+                assert!(err.contains("legacy-tls"), "{err}");
+                assert!(!err.contains("spoof"), "{err}");
+            }
+        } else {
+            assert!(resolve_tcp(&options).is_err());
+        }
+        // spoof_method alone and unknown methods error.
+        let mut method_only = tls("", "");
+        method_only.spoof_method = "wrong-ack".into();
+        let err = resolve_tcp(&method_only).unwrap_err().to_string();
+        assert!(err.contains("spoof_method requires spoof"), "{err}");
+        let mut bogus = options.clone();
+        bogus.spoof_method = "bogus".into();
+        assert!(resolve_tcp(&bogus).is_err());
+        // QUIC/config entry and kernel TLS cannot honor it.
+        let err = resolve(
+            &options,
+            "example.com",
+            &ResolveContext::rustls_config(Some(vec![TlsVersion::V13])),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("spoof/spoof_method (TCP ClientHello only)"),
+            "{err}"
+        );
+        let mut kernel = options.clone();
+        kernel.kernel_tx = true;
+        let err = resolve_tcp(&kernel).unwrap_err().to_string();
+        assert!(err.contains("kernel_tx/kernel_rx with spoof"), "{err}");
+    }
+
     #[test]
     fn kernel_tls_resolves_to_custom_tls13_and_combos_error() {
         // Plain kernel_tx/kernel_rx: hand-written backend

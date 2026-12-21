@@ -34,6 +34,13 @@
 //! - `system_interface`, `ssh_server` and `taildrop_directory`
 //!   are explicit start errors listing every unsupported
 //!   field at once; nothing is silently ignored.
+//! - Optional ABI v1 extensions (`SbTsnetPeers`,
+//!   `SbTsnetSSH`, `SbTsnetTaildropSend`, see
+//!   `endpoint/tsnet-go/api.go`) back the daemon api
+//!   tailscale SSH/taildrop-send methods and DERP
+//!   `verify_client_endpoint` admission. A sidecar built
+//!   without them still loads; each feature then errors
+//!   explicitly naming the missing symbol.
 
 use crate::on_demand::{OnDemandController, OnDemandLease};
 use adapter::{DialContext, PacketConn};
@@ -79,6 +86,11 @@ struct Sidecar {
     set_suspended: FnHandleReq,
     close: FnHandle,
     free: FnFree,
+    // Optional ABI v1 extensions; None when the loaded
+    // library predates them.
+    peers: Option<FnHandle>,
+    ssh: Option<FnHandleReq>,
+    taildrop_send: Option<FnHandleReq>,
 }
 
 // The function pointers are immutable after load and the Go
@@ -160,6 +172,17 @@ impl Sidecar {
         if lib.is_null() {
             return Err(dl_error());
         }
+        macro_rules! optional_symbol {
+            ($name:literal, $ty:ty) => {{
+                let c_name = CString::new($name).unwrap();
+                let ptr = unsafe { libc::dlsym(lib, c_name.as_ptr()) };
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) })
+                }
+            }};
+        }
         macro_rules! symbol {
             ($name:literal, $ty:ty) => {{
                 let c_name = CString::new($name).unwrap();
@@ -184,6 +207,9 @@ impl Sidecar {
             set_suspended: symbol!("SbTsnetSetSuspended", FnHandleReq),
             close: symbol!("SbTsnetClose", FnHandle),
             free: symbol!("SbTsnetFree", FnFree),
+            peers: optional_symbol!("SbTsnetPeers", FnHandle),
+            ssh: optional_symbol!("SbTsnetSSH", FnHandleReq),
+            taildrop_send: optional_symbol!("SbTsnetTaildropSend", FnHandleReq),
         };
         let version = sidecar.call0(sidecar.version)?;
         let abi = version.get("abi").and_then(Value::as_i64).unwrap_or(0);
@@ -353,6 +379,128 @@ impl TailscaleStatus {
             health: strings("health"),
         }
     }
+}
+
+// ----------------------------------------------------------------
+// Peers (netmap view for api + DERP admission)
+// ----------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct TailscalePeer {
+    pub stable_id: String,
+    /// Node public key, hex (64 chars).
+    pub node_key: String,
+    pub hostname: String,
+    pub dns_name: String,
+    pub os: String,
+    pub user_id: i64,
+    pub ips: Vec<IpAddr>,
+    pub online: bool,
+    pub exit_node: bool,
+    pub exit_node_option: bool,
+    pub peer_api_urls: Vec<String>,
+    pub ssh_host_keys: Vec<String>,
+    pub can_receive_files: bool,
+}
+
+impl TailscalePeer {
+    fn from_json(value: &Value) -> TailscalePeer {
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let strings = |key: &str| -> Vec<String> {
+            value
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
+        TailscalePeer {
+            stable_id: text("stable_id"),
+            node_key: text("node_key"),
+            hostname: text("hostname"),
+            dns_name: text("dns_name"),
+            os: text("os"),
+            user_id: value.get("user_id").and_then(Value::as_i64).unwrap_or(0),
+            ips: strings("ips")
+                .iter()
+                .filter_map(|ip| ip.parse().ok())
+                .collect(),
+            online: flag("online"),
+            exit_node: flag("exit_node"),
+            exit_node_option: flag("exit_node_option"),
+            peer_api_urls: strings("peer_api_urls"),
+            ssh_host_keys: strings("ssh_host_keys"),
+            can_receive_files: flag("can_receive_files"),
+        }
+    }
+
+    pub fn node_key_bytes(&self) -> Option<[u8; 32]> {
+        let bytes = hex_decode(&self.node_key)?;
+        bytes.try_into().ok()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TailscalePeers {
+    pub state: String,
+    pub can_share_files: bool,
+    pub self_peer: Option<TailscalePeer>,
+    pub peers: Vec<TailscalePeer>,
+}
+
+impl TailscalePeers {
+    fn from_json(value: &Value) -> TailscalePeers {
+        TailscalePeers {
+            state: value
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            can_share_files: value
+                .get("can_share_files")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            self_peer: value
+                .get("self")
+                .filter(|v| !v.is_null())
+                .map(TailscalePeer::from_json),
+            peers: value
+                .get("peers")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().map(TailscalePeer::from_json).collect())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let digit = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+        .collect()
 }
 
 // ----------------------------------------------------------------
@@ -728,6 +876,11 @@ pub struct TailscaleEndpoint {
     dial_timeout: Duration,
     status: Mutex<TailscaleStatus>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// DERP admission node keys, refreshed at most every
+    /// few seconds (official HasNodeKey reads the live
+    /// netmap; the sidecar status call is the expensive
+    /// part).
+    node_keys_cache: Mutex<Option<(std::time::Instant, Vec<[u8; 32]>)>>,
 }
 
 impl Drop for TailscaleEndpoint {
@@ -952,6 +1105,164 @@ impl TailscaleEndpoint {
     pub fn set_keep_idle_connections(&self, keep: bool) {
         self.on_demand.set_keep_idle_connections(keep);
     }
+
+    fn require_symbol<T>(&self, symbol: Option<T>, name: &str) -> Result<T, CoreError> {
+        symbol.ok_or_else(|| {
+            msg(format!(
+                "tailscale endpoint {}: tsnet sidecar {} lacks {name}; \
+                 rebuild the sidecar (endpoint/tsnet-go) to enable this feature",
+                self.tag,
+                self.sidecar.path.display()
+            ))
+        })
+    }
+
+    /// Netmap view (self + peers) from the sidecar local
+    /// status API.
+    pub async fn peers(&self) -> Result<TailscalePeers, CoreError> {
+        let peers_fn = self.require_symbol(self.sidecar.peers, "SbTsnetPeers")?;
+        let sidecar = self.sidecar.clone();
+        let handle = self.handle;
+        let value = tokio::task::spawn_blocking(move || sidecar.call_handle(peers_fn, handle))
+            .await
+            .map_err(|e| msg(format!("tailscale peers task: {e}")))??;
+        Ok(TailscalePeers::from_json(&value))
+    }
+
+    /// Node keys admitted by DERP `verify_client_endpoint`
+    /// (official derp.Admission Sources / HasNodeKey: self
+    /// plus every netmap peer). Empty before login, so
+    /// admission fails closed.
+    pub async fn node_keys(&self) -> Result<Vec<[u8; 32]>, CoreError> {
+        const TTL: Duration = Duration::from_secs(5);
+        if let Some((at, keys)) = &*self.node_keys_cache.lock().unwrap() {
+            if at.elapsed() < TTL {
+                return Ok(keys.clone());
+            }
+        }
+        let peers = self.peers().await?;
+        let mut keys = Vec::new();
+        if let Some(self_peer) = &peers.self_peer {
+            if let Some(key) = self_peer.node_key_bytes() {
+                keys.push(key);
+            }
+        }
+        for peer in &peers.peers {
+            if let Some(key) = peer.node_key_bytes() {
+                keys.push(key);
+            }
+        }
+        *self.node_keys_cache.lock().unwrap() = Some((std::time::Instant::now(), keys.clone()));
+        Ok(keys)
+    }
+
+    /// Start an SSH client session to a peer (daemon
+    /// StartTailscaleSSHSession); frames are exchanged over
+    /// the returned session. Setup failures arrive as an
+    /// in-band `error` frame, matching the official daemon.
+    pub async fn ssh_session(&self, request: Value) -> Result<SidecarSession, CoreError> {
+        let ssh_fn = self.require_symbol(self.sidecar.ssh, "SbTsnetSSH")?;
+        self.framed_session(ssh_fn, request).await
+    }
+
+    /// Start a taildrop file send to a peer (daemon
+    /// SendTaildropFiles, one file per session).
+    pub async fn taildrop_send(&self, request: Value) -> Result<SidecarSession, CoreError> {
+        let send_fn = self.require_symbol(self.sidecar.taildrop_send, "SbTsnetTaildropSend")?;
+        self.framed_session(send_fn, request).await
+    }
+
+    async fn framed_session(
+        &self,
+        start_fn: FnHandleReq,
+        mut request: Value,
+    ) -> Result<SidecarSession, CoreError> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let callback = listener.local_addr()?.to_string();
+        let token = new_token();
+        request["callback"] = json!(callback);
+        request["token"] = json!(token);
+        self.sidecar_req(start_fn, request).await?;
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+            .await
+            .map_err(|_| msg("tailscale sidecar session: callback timeout"))??;
+        let header = read_header_line(&mut stream).await?;
+        if header.get("token").and_then(Value::as_str) != Some(token.as_str()) {
+            return Err(msg("tailscale sidecar session: bad callback token"));
+        }
+        let (read_half, write_half) = stream.into_split();
+        Ok(SidecarSession {
+            reader: tokio::io::BufReader::new(read_half),
+            writer: write_half,
+        })
+    }
+}
+
+/// One framed session to the sidecar (SSH / taildrop send):
+/// newline-delimited JSON frames in both directions (see
+/// `endpoint/tsnet-go/api.go`). Dropping the session closes
+/// the callback connection and aborts the sidecar session.
+pub struct SidecarSession {
+    reader: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: tokio::net::tcp::OwnedWriteHalf,
+}
+
+impl SidecarSession {
+    pub async fn send_frame(&mut self, frame: &Value) -> Result<(), CoreError> {
+        let mut line = frame.to_string();
+        line.push('\n');
+        self.writer.write_all(line.as_bytes()).await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+
+    /// Next sidecar frame, or None at end of session.
+    pub async fn recv_frame(&mut self) -> Result<Option<Value>, CoreError> {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        let read = self.reader.read_line(&mut line).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        let value: Value = serde_json::from_str(line.trim_end())
+            .map_err(|e| msg(format!("tailscale sidecar frame: {e}")))?;
+        Ok(Some(value))
+    }
+
+    /// Split for concurrent send/receive pumps.
+    pub fn split(
+        self,
+    ) -> (
+        tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+        tokio::net::tcp::OwnedWriteHalf,
+    ) {
+        (self.reader, self.writer)
+    }
+}
+
+pub async fn read_session_frame(
+    reader: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+) -> Result<Option<Value>, CoreError> {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    let read = reader.read_line(&mut line).await?;
+    if read == 0 {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(line.trim_end())
+        .map_err(|e| msg(format!("tailscale sidecar frame: {e}")))?;
+    Ok(Some(value))
+}
+
+pub async fn write_session_frame(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    frame: &Value,
+) -> Result<(), CoreError> {
+    let mut line = frame.to_string();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 impl adapter::Endpoint for TailscaleEndpoint {
@@ -1261,6 +1572,7 @@ pub async fn start_endpoint(
         dial_timeout: dialer.connect_timeout.unwrap_or(DEFAULT_DIAL_TIMEOUT),
         status: Mutex::new(status),
         tasks: Mutex::new(tasks),
+        node_keys_cache: Mutex::new(None),
     });
 
     // Inbound fallback TCP forwarding to the engine router.
@@ -1484,6 +1796,29 @@ mod tests {
         assert_eq!(status.ips.len(), 2);
         assert_eq!(status.dns_routes[0].0, "a.corp.example");
         assert!(status.exit_node_applied);
+    }
+
+    #[test]
+    fn peers_parsing_and_node_keys() {
+        let peers = TailscalePeers::from_json(&json!({
+            "state": "Running",
+            "can_share_files": true,
+            "self": {"stable_id": "self", "node_key": "11".repeat(32),
+                     "ips": ["100.64.0.1"], "online": true},
+            "peers": [{"stable_id": "peer", "node_key": "22".repeat(32),
+                       "dns_name": "peer.ts.net", "ips": ["100.64.0.2"],
+                       "peer_api_urls": ["http://100.64.0.2:8080"],
+                       "can_receive_files": true},
+                      {"stable_id": "bad", "node_key": "zz"}],
+        }));
+        assert!(peers.can_share_files);
+        assert_eq!(
+            peers.self_peer.as_ref().unwrap().node_key_bytes(),
+            Some([0x11; 32])
+        );
+        assert_eq!(peers.peers[0].node_key_bytes(), Some([0x22; 32]));
+        assert!(peers.peers[0].can_receive_files);
+        assert_eq!(peers.peers[1].node_key_bytes(), None);
     }
 
     #[test]

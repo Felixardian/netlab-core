@@ -12,8 +12,11 @@
 //! all parsed (option/rule_action.go); the RawRouteOptions fields
 //! network_strategy/fallback_delay/udp_*/tls_fragment/
 //! tls_record_fragment are carried to the dialer/UDP/TLS layers.
-//! Deviations (explicit errors): tls_spoof (raw-packet ClientHello
-//! injection, common/tlsspoof, is not ported) and platform-gated
+//! tls_spoof (raw-packet ClientHello injection,
+//! common/tlsspoof) is carried to the TLS/dial layers and
+//! injected on Linux/Android (transport tls_spoof.rs);
+//! other platforms error explicitly at dial time.
+//! Deviations (explicit errors): platform-gated
 //! fields on unsupported platforms (route/network.go
 //! NewNetworkManager checks). find_process: process/package/user
 //! conditions are filled by the host find_connection_owner
@@ -497,8 +500,8 @@ fn parse_action(
         return Err(invalid("nested rule must not carry an action"));
     }
     // RawRouteOptionsActionOptions (option/rule_action.go):
-    // parsed for route/route-options/bypass. tls_spoof is the
-    // one explicit deviation (raw injection not ported).
+    // parsed for route/route-options/bypass, tls_spoof
+    // included (injected by transport tls_spoof.rs).
     let parse_fields =
         |obj: &serde_json::Map<String, Value>| -> Result<RouteOptionsFields, ConfigError> {
             let duration = |key: &str| -> Result<Option<std::time::Duration>, ConfigError> {
@@ -545,11 +548,6 @@ fn parse_action(
                 ) {
                     return Err(invalid(format!("tls_spoof: unknown method: {method}")));
                 }
-            }
-            if tls_spoof.is_some() {
-                return Err(invalid(
-                "route rule action: unimplemented fields: tls_spoof (raw ClientHello injection is not ported)",
-            ));
             }
             Ok(RouteOptionsFields {
                 override_address: get_str(obj, "override_address").filter(|v| !v.is_empty()),

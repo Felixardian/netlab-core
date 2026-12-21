@@ -117,7 +117,7 @@ pub(crate) async fn handle_api_h2_request(
         let known_service =
             path.contains("daemon.StartedService") || path.contains("grpc.health.v1.Health");
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-        let producer = if authorized && known_service && method == "ProvideUSBDevices" {
+        let producer = if authorized && known_service && api_is_bidi_method(method) {
             // Bidi: keep reading client messages from the
             // request body stream.
             let (client_tx, client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
@@ -161,8 +161,9 @@ pub(crate) async fn handle_api_h2_request(
                     }
                 }
             });
-            Some(common::spawn_scoped(api_provide_usb_devices(
+            Some(common::spawn_scoped(api_bidi_produce(
                 engine.clone(),
+                method.to_string(),
                 client_rx,
                 tx,
             )))

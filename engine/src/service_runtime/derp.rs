@@ -53,6 +53,11 @@ pub(crate) struct DerpState {
     pub(crate) watchers: Mutex<Vec<tokio::sync::mpsc::Sender<Vec<u8>>>>,
     pub(crate) verify_keys: Vec<[u8; 32]>,
     pub(crate) verify_urls: Vec<(String, crate::http_client::HttpTransport)>,
+    /// verify_client_endpoint tags (official Admission
+    /// Sources): resolved lazily per admission because
+    /// services start before endpoints here; node keys come
+    /// from the endpoint's tsnet sidecar netmap view.
+    pub(crate) verify_endpoint_tags: Vec<String>,
     /// Remote peer key -> (mesh connection id, frame sender)
     /// (derpserver AddPacketForwarder).
     #[allow(clippy::type_complexity)]
@@ -244,62 +249,107 @@ pub(crate) async fn derp_serve_client(
         (Some(expected), Some(given)) => given == expected,
         _ => false,
     };
-    if !mesh && !state.verify_keys.is_empty() && !state.verify_keys.contains(&client_public) {
-        engine.log_tagged(
-            LogLevel::Warn,
-            &state.log_tag(),
-            "derp: client key not in verify_client_key",
-        );
-        return;
-    }
-    // Admission controller (derpserver verifyClient): POST
-    // {NodePublic, Source} to each verify_client_url, 5s
-    // timeout, expect 200 {Allow:true}. Mesh peers skip.
-    if !mesh {
-        for (url, client) in &state.verify_urls {
-            let body = serde_json::json!({
-                "NodePublic": format!("nodekey:{}", hex_encode(&client_public)),
-                "Source": source.ip().to_string(),
-            });
-            let response = tokio::time::timeout(
-                Duration::from_secs(5),
-                engine.http_post_json(url, client, body.to_string().as_bytes()),
-            )
-            .await;
-            let allowed = match response {
-                Ok(Ok(response)) if response.status == 200 => {
-                    serde_json::from_slice::<serde_json::Value>(
-                        &response.body[..response.body.len().min(4096)],
-                    )
-                    .map(|v| v["Allow"].as_bool().unwrap_or(false))
-                    .unwrap_or(false)
+    // Admission (sing-tailscale derp/admission.go verify):
+    // no configured mechanism admits everyone; otherwise
+    // any of verify_client_key, a verify_client_endpoint
+    // node-key source, or a verify_client_url controller
+    // admitting the client is enough. Mesh peers skip.
+    if !mesh
+        && !(state.verify_keys.is_empty()
+            && state.verify_endpoint_tags.is_empty()
+            && state.verify_urls.is_empty())
+    {
+        let mut admitted = state.verify_keys.contains(&client_public);
+        if !admitted {
+            for tag in &state.verify_endpoint_tags {
+                match engine.tailscale_node(tag).await {
+                    Ok(node) => match node.node_keys().await {
+                        Ok(keys) if keys.contains(&client_public) => {
+                            admitted = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            engine.log_tagged(
+                                LogLevel::Warn,
+                                &state.log_tag(),
+                                format!("derp: verify_client_endpoint[{tag}] node keys: {error}"),
+                            );
+                        }
+                    },
+                    Err(error) => {
+                        engine.log_tagged(
+                            LogLevel::Warn,
+                            &state.log_tag(),
+                            format!("derp: verify_client_endpoint[{tag}]: {error}"),
+                        );
+                    }
                 }
-                Ok(Ok(response)) => {
-                    engine.log_tagged(
-                        LogLevel::Warn,
-                        &state.log_tag(),
-                        format!("derp: admission controller: {}", response.status),
-                    );
-                    false
+            }
+        }
+        if admitted {
+            // Skip URL controllers (any-of semantics).
+        } else if state.verify_urls.is_empty() {
+            engine.log_tagged(
+                LogLevel::Warn,
+                &state.log_tag(),
+                format!(
+                    "derp: client nodekey:{} not authorized",
+                    hex_encode(&client_public)
+                ),
+            );
+            return;
+        } else {
+            let mut url_admitted = false;
+            for (url, client) in &state.verify_urls {
+                let body = serde_json::json!({
+                    "NodePublic": format!("nodekey:{}", hex_encode(&client_public)),
+                    "Source": source.ip().to_string(),
+                });
+                let response = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    engine.http_post_json(url, client, body.to_string().as_bytes()),
+                )
+                .await;
+                let allowed = match response {
+                    Ok(Ok(response)) if response.status == 200 => {
+                        serde_json::from_slice::<serde_json::Value>(
+                            &response.body[..response.body.len().min(4096)],
+                        )
+                        .map(|v| v["Allow"].as_bool().unwrap_or(false))
+                        .unwrap_or(false)
+                    }
+                    Ok(Ok(response)) => {
+                        engine.log_tagged(
+                            LogLevel::Warn,
+                            &state.log_tag(),
+                            format!("derp: admission controller: {}", response.status),
+                        );
+                        false
+                    }
+                    Ok(Err(e)) => {
+                        engine.log_tagged(
+                            LogLevel::Warn,
+                            &state.log_tag(),
+                            format!("derp: admission controller unreachable: {e}"),
+                        );
+                        false
+                    }
+                    Err(_) => {
+                        engine.log_tagged(
+                            LogLevel::Warn,
+                            &state.log_tag(),
+                            "derp: admission controller timeout".to_string(),
+                        );
+                        false
+                    }
+                };
+                if allowed {
+                    url_admitted = true;
+                    break;
                 }
-                Ok(Err(e)) => {
-                    engine.log_tagged(
-                        LogLevel::Warn,
-                        &state.log_tag(),
-                        format!("derp: admission controller unreachable: {e}"),
-                    );
-                    false
-                }
-                Err(_) => {
-                    engine.log_tagged(
-                        LogLevel::Warn,
-                        &state.log_tag(),
-                        "derp: admission controller timeout".to_string(),
-                    );
-                    false
-                }
-            };
-            if !allowed {
+            }
+            if !url_admitted {
                 return;
             }
         }

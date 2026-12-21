@@ -946,3 +946,24 @@ async fn openvpn_missing_credentials_auth_pending_then_cancel() {
     assert_eq!(state, "error");
     assert!(api_pending_challenge(&engine, "ovpn").is_none());
 }
+
+#[test]
+fn tailscale_ssh_host_key_validation() {
+    // daemon started_service_tailscale_ssh.go parses host
+    // keys before resolving the endpoint.
+    assert!(validate_authorized_key(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA comment"
+    )
+    .is_ok());
+    assert!(validate_authorized_key("").is_err());
+    assert!(validate_authorized_key("ssh-ed25519").is_err());
+    assert!(validate_authorized_key("ssh-ed25519 !!!not-base64!!!").is_err());
+    // Blob type does not match the declared type.
+    assert!(validate_authorized_key(
+        "ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    )
+    .is_err());
+    assert!(api_is_bidi_method("StartTailscaleSSHSession"));
+    assert!(api_is_bidi_method("SendTaildropFiles"));
+    assert!(!api_is_bidi_method("GetVersion"));
+}

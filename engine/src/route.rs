@@ -600,14 +600,27 @@ mod tests {
             Some("fallback")
         );
         assert!(applied.meta.tls_fragment);
-        // tls_spoof stays an explicit error; spoof_method alone
-        // and fragment+record_fragment conflict match upstream.
+        // tls_spoof is carried to the dial/TLS layers
+        // (transport tls_spoof.rs); spoof_method alone and
+        // fragment+record_fragment conflict match upstream.
+        let engine = Engine::new(
+            option::parse(
+                r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+                    "route":{"rules":[
+                      {"action":"route-options","tls_spoof":"decoy.example",
+                       "tls_spoof_method":"wrong-ack"}],
+                      "final":"direct"}}"#,
+            )
+            .unwrap(),
+        );
+        let plan = engine.route_plan(&target("example.com"), 0, false).unwrap();
+        assert_eq!(plan.options.tls_spoof.as_deref(), Some("decoy.example"));
+        assert_eq!(plan.options.tls_spoof_method.as_deref(), Some("wrong-ack"));
+        let mut applied = target("example.com");
+        plan.apply_override(&mut applied);
+        assert_eq!(applied.meta.tls_spoof.as_deref(), Some("decoy.example"));
+        assert_eq!(applied.meta.tls_spoof_method.as_deref(), Some("wrong-ack"));
         for (config, needle) in [
-            (
-                r#"{"outbounds":[{"type":"direct","tag":"d"}],
-                    "route":{"rules":[{"action":"route-options","tls_spoof":"x.example"}]}}"#,
-                "tls_spoof",
-            ),
             (
                 r#"{"outbounds":[{"type":"direct","tag":"d"}],
                     "route":{"rules":[{"action":"route-options","tls_spoof_method":"wrong-ack"}]}}"#,

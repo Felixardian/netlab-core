@@ -33,6 +33,13 @@ char *SbTsnetCert(int64_t handle, const char *request_json);
 /* {"suspended":true|false} -> {"ok":true} */
 char *SbTsnetSetSuspended(int64_t handle, const char *request_json);
 char *SbTsnetClose(int64_t handle);
+/* Optional in ABI v1 (missing symbol = feature unavailable,
+ * reported explicitly by the host): netmap peers/node keys,
+ * SSH client session and taildrop send over framed host
+ * callback connections (see api.go). */
+char *SbTsnetPeers(int64_t handle);
+char *SbTsnetSSH(int64_t handle, const char *request_json);
+char *SbTsnetTaildropSend(int64_t handle, const char *request_json);
 void SbTsnetFree(char *ptr);
 
 #ifdef __cplusplus

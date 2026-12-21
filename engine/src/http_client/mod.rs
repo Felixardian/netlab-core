@@ -34,8 +34,10 @@
 //!   stripping cross-host, Referer; Transport: connection
 //!   pooling (max 2 idle per host), transparent gzip.
 //!
-//! Deviations (explicit): engine "apple" (Darwin URLSession)
-//! is not ported and errors at resolve; ResetNetwork is
+//! Deviations (explicit): engine "apple" runs URLSession
+//! on Darwin (apple.rs; per-round-trip SOCKS bridge, user
+//! anchors / SPKI pins still explicit errors) and errors
+//! with the official stub text elsewhere; ResetNetwork is
 //! driven by the host interface-update callbacks (no OS
 //! interface monitor in this engine), and pooled connections
 //! are additionally validated by a single retry on reuse
@@ -57,6 +59,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // Split into submodules below (move-only refactor); the
 // glob re-exports keep every `crate::...` path unchanged.
+mod apple;
 mod engine_exchange;
 mod engine_h2;
 mod engine_h3;
@@ -68,6 +71,8 @@ mod request_spec;
 mod transport_types;
 mod url;
 
+#[allow(unused_imports)]
+pub use apple::*;
 #[allow(unused_imports)]
 pub use engine_exchange::*;
 #[allow(unused_imports)]

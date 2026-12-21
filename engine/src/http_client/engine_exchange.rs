@@ -192,6 +192,9 @@ impl Engine {
         resource_download: bool,
     ) -> Result<HttpResponse, CoreError> {
         let client = &transport.client;
+        if client.engine.as_deref() == Some("apple") {
+            return self.apple_round_trip(client, spec).await;
+        }
         let https = spec.url.scheme == "https";
         // requestRequiresHTTP1: websocket upgrade stays HTTP/1.
         let websocket_upgrade = client.headers.iter().any(|(k, v)| {

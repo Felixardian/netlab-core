@@ -59,10 +59,11 @@ pub(crate) fn service_unimplemented(
                 Some(endpoint) if endpoint.type_name() != "tailscale" => bad.push(format!(
                     "verify_client_endpoint: endpoint is not Tailscale: {endpoint_tag}"
                 )),
-                Some(_) => bad.push(format!(
-                    "{label} verify_client_endpoint[{endpoint_tag}] unimplemented: \
-                     tailscale endpoint runtime is not ported"
-                )),
+                // Real tailscale endpoint: admission reads
+                // self + netmap peer node keys from the tsnet
+                // sidecar at connect time (official
+                // derp.Admission Sources / HasNodeKey).
+                Some(_) => {}
             }
         }
     }

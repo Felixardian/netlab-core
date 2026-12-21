@@ -896,8 +896,11 @@ pub(crate) fn parse_legacy_acme(v: &Value) -> Result<Option<CertificateProvider>
 /// memory, version 3 = HTTP/3 racing the HTTP/2 fallback after
 /// `fallback_delay` (default 300ms) with broken-authority
 /// backoff, version 1 = HTTP/1.1; `disable_version_fallback`
-/// pins the version. Deviation (explicit at use): engine
-/// "apple" (Darwin URLSession) is not ported and errors.
+/// pins the version. Engine "apple" is the Darwin
+/// URLSession transport (official apple_transport_darwin.go);
+/// it errors with the official stub text on non-Apple
+/// platforms, and user anchors / SPKI pins are explicit
+/// errors until ported.
 #[derive(Debug, Clone, Default)]
 pub struct HttpClient {
     pub tag: String,

@@ -194,6 +194,47 @@ func SbTsnetClose(handle int64) *C.char {
 	return replyJSON(map[string]any{"ok": true}, nil)
 }
 
+//export SbTsnetPeers
+func SbTsnetPeers(handle int64) *C.char {
+	n, err := lookup(handle)
+	if err != nil {
+		return replyJSON(nil, err)
+	}
+	return replyJSON(n.peers(), nil)
+}
+
+//export SbTsnetSSH
+func SbTsnetSSH(handle int64, requestJSON *C.char) *C.char {
+	n, err := lookup(handle)
+	if err != nil {
+		return replyJSON(nil, err)
+	}
+	request, err := decodeRequest[sshRequest](requestJSON)
+	if err != nil {
+		return replyJSON(nil, err)
+	}
+	if err := n.startSSH(request); err != nil {
+		return replyJSON(nil, err)
+	}
+	return replyJSON(map[string]any{"ok": true}, nil)
+}
+
+//export SbTsnetTaildropSend
+func SbTsnetTaildropSend(handle int64, requestJSON *C.char) *C.char {
+	n, err := lookup(handle)
+	if err != nil {
+		return replyJSON(nil, err)
+	}
+	request, err := decodeRequest[taildropSendRequest](requestJSON)
+	if err != nil {
+		return replyJSON(nil, err)
+	}
+	if err := n.startTaildropSend(request); err != nil {
+		return replyJSON(nil, err)
+	}
+	return replyJSON(map[string]any{"ok": true}, nil)
+}
+
 //export SbTsnetFree
 func SbTsnetFree(ptr *C.char) {
 	C.free(unsafe.Pointer(ptr))

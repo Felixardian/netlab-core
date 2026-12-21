@@ -332,25 +332,16 @@ pub(crate) async fn api_stream_produce(
             }
         }
         "StartTailscaleSSHSession" | "SendTaildropFiles" => {
-            // Bidi streams: the first client message carries
-            // start{endpointTag=1} (TailscaleSSHStart /
-            // TaildropSendStart, started_service.proto). Resolve
-            // it like the other tailscale methods so a missing
-            // endpoint reports NotFound instead of Unimplemented.
-            let tag = pw::Reader::new(&request)
-                .bytes_field(1)
-                .map(|start| pw::Reader::new(start).string_field(1).unwrap_or_default())
-                .unwrap_or_default();
-            match api_resolve_tailscale_provider(&engine, &tag) {
-                Err((code, message)) => (code, message),
-                Ok(()) => (
-                    GRPC_UNIMPLEMENTED,
-                    format!(
-                        "method {method} unimplemented in sing-box-rust api service: \
-                         the tailscale endpoint runs via the tsnet sidecar, but this api surface is not wired to it"
-                    ),
-                ),
+            // Bidi streams reached via gRPC-Web (single
+            // request message, then client EOF); native h2
+            // and the websocket bridge feed the bidi stream
+            // directly (api_tailscale.rs).
+            let (client_tx, client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+            if !request.is_empty() {
+                let _ = client_tx.send(request.clone()).await;
             }
+            drop(client_tx);
+            api_bidi_produce(engine.clone(), method.clone(), client_rx, tx.clone()).await
         }
         "Watch" => {
             // grpc.health.v1.Health/Watch: SERVING, then block.

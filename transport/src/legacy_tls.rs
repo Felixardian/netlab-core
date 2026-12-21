@@ -453,6 +453,7 @@ pub async fn dial_legacy(
     ),
     CoreError,
 > {
+    crate::tls::check_legacy_version_pair(&tls.min_version, &tls.max_version)?;
     let mut builder = SslConnector::builder(SslMethod::tls_client())
         .map_err(|e| msg(format!("legacy tls: connector: {e}")))?;
     // Security level 0 on this fresh per-connection context
@@ -627,6 +628,7 @@ pub async fn accept_legacy(
     tls: &InboundTlsOptions,
     default_alpn: &[&str],
 ) -> Result<(BoxStream, Option<String>), CoreError> {
+    crate::tls::check_legacy_version_pair(&tls.min_version, &tls.max_version)?;
     if tls.certificate_provider.is_some() || tls.acme.is_some() {
         // A provider's CertifiedKey signing key is not
         // exportable to OpenSSL; error instead of silently
@@ -1068,6 +1070,84 @@ mod tests {
             client.read_exact(&mut buf).await.unwrap();
             assert_eq!(&buf, b"pong");
         }
+    }
+
+    /// Both public dispatch entries together: the client
+    /// reaches the legacy backend through tls_wrap's
+    /// resolver and the server through
+    /// ech_server::tls_accept_options, at TLS 1.0 and 1.1,
+    /// with ALPN and data flowing. (The pair tests above
+    /// call dial_legacy/accept_legacy directly; this pins
+    /// the dispatch wiring on both sides.)
+    #[tokio::test]
+    async fn legacy_public_dispatch_client_and_server() {
+        let (cert_pem, key_pem) = self_signed();
+        for version in ["1.0", "1.1"] {
+            let server_tls = InboundTlsOptions {
+                enabled: true,
+                certificate: vec![cert_pem.clone()],
+                key: vec![key_pem.clone()],
+                min_version: version.into(),
+                max_version: version.into(),
+                ..Default::default()
+            };
+            let client_tls = TlsOptions {
+                enabled: true,
+                insecure: true,
+                min_version: version.into(),
+                max_version: version.into(),
+                alpn: vec!["http/1.1".into()],
+                ..Default::default()
+            };
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (client, server) = tokio::join!(
+                crate::tls::tls_wrap_alpn(Box::pin(client_io), &client_tls, "localhost"),
+                crate::ech_server::tls_accept_options(
+                    Box::pin(server_io),
+                    &server_tls,
+                    &["http/1.1"],
+                    None,
+                )
+            );
+            let (mut client, client_alpn) =
+                client.unwrap_or_else(|e| panic!("TLS {version} client dispatch: {e}"));
+            let (mut server, server_alpn) =
+                server.unwrap_or_else(|e| panic!("TLS {version} server dispatch: {e}"));
+            assert_eq!(client_alpn.as_deref(), Some("http/1.1"));
+            assert_eq!(server_alpn.as_deref(), Some("http/1.1"));
+            client.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 4];
+            server.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+        }
+        // min > max errors on both legacy entries directly,
+        // not only through the dispatchers.
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        let bad_client = TlsOptions {
+            enabled: true,
+            min_version: "1.1".into(),
+            max_version: "1.0".into(),
+            ..Default::default()
+        };
+        let err = match dial_legacy(Box::pin(client_io), &bad_client, "localhost").await {
+            Ok(_) => panic!("min > max client must error"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("min_version greater"), "{err}");
+        let (_client_io, server_io) = tokio::io::duplex(1024);
+        let bad_server = InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert_pem],
+            key: vec![key_pem],
+            min_version: "1.1".into(),
+            max_version: "1.0".into(),
+            ..Default::default()
+        };
+        let err = match accept_legacy(Box::pin(server_io), &bad_server, &[]).await {
+            Ok(_) => panic!("min > max server must error"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("min_version greater"), "{err}");
     }
 
     #[tokio::test]

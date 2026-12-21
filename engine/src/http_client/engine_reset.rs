@@ -76,12 +76,19 @@ impl Engine {
             }
         }
         if client.engine.as_deref() == Some("apple") {
-            // apple_transport_stub.go; the Darwin URLSession
-            // transport is not ported, so this errors on every
-            // platform instead of silently using the Go engine.
+            // apple_transport_darwin.go newAppleSessionConfig
+            // validation runs at resolve on every platform;
+            // the transport itself errors with the official
+            // stub text on non-Apple platforms (apple.rs).
+            validate_apple_client(client)?;
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "visionos"
+            )))]
             return Err(msg(
-                "Apple HTTP engine is not available on non-Apple platforms \
-                 (engine \"apple\" unimplemented in this kernel)",
+                "Apple HTTP engine is not available on non-Apple platforms",
             ));
         }
         if client.quic.max_concurrent_streams < 0 {

@@ -21,9 +21,11 @@
 //! handler installed by the engine (`with_ech_config_query`,
 //! common/tls/ech.go loadECHConfigList) on the TCP path; the
 //! synchronous QUIC config path errors explicitly for query-only
-//! ECH. spoof (raw-socket fake ClientHello, common/tlsspoof)
-//! and non-go engines (apple/windows platform TLS) error
-//! explicitly listing all that are set. kernel_tx/kernel_rx
+//! ECH. spoof (raw-socket fake ClientHello, common/tlsspoof,
+//! tls_spoof.rs) wraps the stream on Linux/Android and
+//! injects the decoy hello before the real one; non-go
+//! engines (apple/windows platform TLS) error explicitly.
+//! kernel_tx/kernel_rx
 //! (kTLS, ktls.rs) route to the hand-written TLS 1.3 backend
 //! and install the traffic secrets into the Linux kernel on
 //! a bare TcpStream; combinations no backend honors together
@@ -504,7 +506,7 @@ async fn tls_wrap_alpn_inner(
         ));
         #[cfg(feature = "legacy-tls")]
         {
-            let stream = maybe_fragment(stream, tls);
+            let stream = maybe_spoof(maybe_fragment(stream, tls), Some(tls))?;
             let handshake = async {
                 let (stream, alpn, negotiated) =
                     crate::legacy_tls::dial_legacy(stream, tls, server).await?;
@@ -525,7 +527,7 @@ async fn tls_wrap_alpn_inner(
         server,
         &crate::tls_dispatch::ResolveContext::tcp(vision),
     )?;
-    let stream = maybe_fragment(stream, tls);
+    let stream = maybe_spoof(maybe_fragment(stream, tls), Some(tls))?;
     // common/tls: handshake_timeout defaults to TCPTimeout
     // (15s); without it a REALITY dest-fallback or dead node
     // hangs the dial forever with no error.
@@ -591,6 +593,17 @@ pub struct RouteTlsFragment {
     pub fragment: bool,
     pub record_fragment: bool,
     pub fallback_delay: Option<std::time::Duration>,
+    /// Route-action tls_spoof/tls_spoof_method
+    /// (adapter.InboundContext TLSSpoof/TLSSpoofMethod).
+    pub spoof: Option<String>,
+    pub spoof_method: Option<String>,
+    /// Set when a TLS dial inside the scope consumed the
+    /// route spoof (injected before its ClientHello), so
+    /// the engine does not inject a second fake hello on
+    /// the returned stream; when no TLS dial consumed it
+    /// (direct outbound), the engine wraps the returned
+    /// stream and the user's own ClientHello is spoofed.
+    pub spoof_consumed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 tokio::task_local! {
@@ -611,6 +624,9 @@ fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
     let split_packet = tls.fragment || route.fragment;
     let split_record = tls.record_fragment || route.record_fragment;
     if split_packet || split_record {
+        // Keep the underlay fd reachable through the
+        // fragment layer (tls_spoof injects on it).
+        let underlay_fd = common::box_stream_raw_fd(&stream);
         let delay = if let (true, Some(delay)) = (route.fragment, route.fallback_delay) {
             delay
         } else if tls.fragment_fallback_delay.is_empty() {
@@ -619,16 +635,19 @@ fn maybe_fragment(stream: BoxStream, tls: &TlsOptions) -> BoxStream {
             option::parse_duration(&tls.fragment_fallback_delay)
                 .unwrap_or(std::time::Duration::from_millis(500))
         };
-        Box::pin(FragmentStream {
-            inner: stream,
-            split_packet,
-            split_record,
-            delay,
-            done: false,
-            pending: Vec::new(),
-            pending_pos: 0,
-            sleep: None,
-        })
+        common::preserve_raw_fd(
+            Box::pin(FragmentStream {
+                inner: stream,
+                split_packet,
+                split_record,
+                delay,
+                done: false,
+                pending: Vec::new(),
+                pending_pos: 0,
+                sleep: None,
+            }),
+            underlay_fd,
+        )
     } else {
         stream
     }
@@ -825,6 +844,87 @@ impl FragmentStream {
         }
         Poll::Ready(Ok(()))
     }
+}
+
+/// Effective spoof for one TLS dial: the outbound's own
+/// tls.spoof wins, else the route-action tls_spoof from
+/// the task-local scope. Wraps `stream` (already
+/// fragment-wrapped, so the spoof layer sees the whole
+/// ClientHello as its template and injects before the
+/// first fragment) or errors explicitly when spoof is
+/// configured but cannot run (no underlay TCP fd, or a
+/// non-Linux/Android platform — the resolver already
+/// rejects the outbound-field form there; the route form
+/// is checked here).
+pub fn maybe_spoof(stream: BoxStream, tls: Option<&TlsOptions>) -> Result<BoxStream, CoreError> {
+    let route = ROUTE_TLS_FRAGMENT
+        .try_with(|fragment| fragment.clone())
+        .unwrap_or_default();
+    let (spoof, method) = match tls {
+        Some(tls) if !tls.spoof.is_empty() || !tls.spoof_method.is_empty() => {
+            (tls.spoof.as_str(), tls.spoof_method.as_str())
+        }
+        _ => (
+            route.spoof.as_deref().unwrap_or_default(),
+            route.spoof_method.as_deref().unwrap_or_default(),
+        ),
+    };
+    let Some((fake_sni, method)) = crate::tls_spoof::parse_options(spoof, method)? else {
+        return Ok(stream);
+    };
+    wrap_spoof(stream, fake_sni, method, Some(&route))
+}
+
+/// Wrap a returned dial stream with the route-action
+/// tls_spoof when no TLS dial inside the scope consumed
+/// it (direct outbound: the first write is the user's own
+/// ClientHello). `route` is the scope the engine opened
+/// around the dial.
+pub fn wrap_route_spoof(
+    stream: BoxStream,
+    route: &RouteTlsFragment,
+) -> Result<BoxStream, CoreError> {
+    if route
+        .spoof_consumed
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Ok(stream);
+    }
+    let Some((fake_sni, method)) = crate::tls_spoof::parse_options(
+        route.spoof.as_deref().unwrap_or_default(),
+        route.spoof_method.as_deref().unwrap_or_default(),
+    )?
+    else {
+        return Ok(stream);
+    };
+    wrap_spoof(stream, fake_sni, method, Some(route))
+}
+
+fn wrap_spoof(
+    stream: BoxStream,
+    fake_sni: String,
+    method: crate::tls_spoof::SpoofMethod,
+    route: Option<&RouteTlsFragment>,
+) -> Result<BoxStream, CoreError> {
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        return Err(msg(
+            "tls_spoof: raw-socket ClientHello injection is only supported on Linux/Android",
+        ));
+    }
+    let fd = common::box_stream_raw_fd(&stream).ok_or_else(|| {
+        msg(
+            "tls_spoof: requires an underlay TCP socket (stream has no TCP fd;              QUIC/mux-nested/endpoint streams cannot inject a raw segment)",
+        )
+    })?;
+    if let Some(route) = route {
+        route
+            .spoof_consumed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let wrapped: BoxStream = Box::pin(crate::tls_spoof::SpoofStream::new(
+        stream, fd, fake_sni, method,
+    ));
+    Ok(common::preserve_raw_fd(wrapped, Some(fd)))
 }
 
 // ---- rustls path ----
@@ -1454,7 +1554,7 @@ async fn tls_wrap_exporter_inner(
         server,
         &crate::tls_dispatch::ResolveContext::tcp(vision),
     )?;
-    let stream = maybe_fragment(stream, tls);
+    let stream = maybe_spoof(maybe_fragment(stream, tls), Some(tls))?;
     let handshake = async {
         let (stream, _alpn, exported, negotiated, _peer_certificate) =
             rustls_wrap_exporter(stream, tls, server, Some((label, length))).await?;
@@ -1492,8 +1592,8 @@ pub async fn tls_wrap_peer_certificate(
         server,
         &crate::tls_dispatch::ResolveContext::tcp(false),
     )?;
-    let stream = maybe_fragment(stream, tls);
     let underlay_fd = common::box_stream_raw_fd(&stream);
+    let stream = maybe_spoof(maybe_fragment(stream, tls), Some(tls))?;
     let handshake = async {
         let (stream, _alpn, _exported, negotiated, peer_certificate) =
             rustls_wrap_exporter(stream, tls, server, None).await?;

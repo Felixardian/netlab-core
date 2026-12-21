@@ -35,7 +35,33 @@ JSON in/out over C strings; see `sbtsnet.h`. Exports:
 `SbTsnetVersion`, `SbTsnetStart`, `SbTsnetStatus`,
 `SbTsnetDial`, `SbTsnetListen`, `SbTsnetCloseListener`,
 `SbTsnetDNS`, `SbTsnetCert`, `SbTsnetSetSuspended`,
-`SbTsnetClose`, `SbTsnetFree`.
+`SbTsnetClose`, `SbTsnetFree`, plus the optional (ABI v1,
+detected per symbol; an old sidecar still loads and the
+host errors explicitly per feature) `SbTsnetPeers`,
+`SbTsnetSSH`, `SbTsnetTaildropSend` in `api.go`.
+
+- **peers**: self + netmap peers (stable ID, node key hex,
+  IPs, peer API URLs, SSH host keys, file-sharing state)
+  for the daemon api surface and DERP
+  `verify_client_endpoint` admission. Fail-closed: not
+  logged in reports state with no peers.
+- **ssh session** (daemon `StartTailscaleSSHSession`):
+  none-auth SSH client to a peer through the tailnet,
+  exact host-key pinning, PTY + resize + keepalive.
+  Framed JSON lines over a token-guarded loopback callback
+  (`banner`/`ready`/`output`/`exit`/`error` out,
+  `input`/`resize` in); setup failures are in-band `error`
+  frames like official. Agent forwarding is accepted and
+  ignored (no host platform agent handler, official's
+  `handler == nil` case).
+- **taildrop send** (daemon `SendTaildropFiles`): peerapi
+  `PUT /v0/put/<name>` streaming host `chunk` frames,
+  `progress`/`done`/`error` back. Deviations: no resume
+  probe (upload always starts at offset 0; wire result
+  identical), and the cross-user file-sharing-target
+  capability is enforced by the receiving peerapi instead
+  of a local pre-check (not exposed by the local status
+  API).
 
 Start config mirrors `option/tailscale.go`
 TailscaleEndpointOptions: `state_directory`, `auth_key`,
@@ -77,10 +103,11 @@ DNS transport. DNS exchanges go to MagicDNS
 
 - **No system interface**: `system_interface` (and
   name/mtu/gso) is a start error; the node is userspace-only.
-- **No SSH server / Taildrop**: `ssh_server` and
+- **No SSH server / Taildrop receive**: `ssh_server` and
   `taildrop_directory` are start errors; upstream tsnet
-  exposes neither sing-box SSH semantics nor a Taildrop
-  receiving hook.
+  exposes neither sing-box SSH server semantics nor a
+  Taildrop receiving hook. The client side (SSH to a peer,
+  sending taildrop files) is implemented, see above.
 - **Detour scope**: `detour`/`domain_resolver` apply to
   control-plane dials via `SystemDial`. DERP and WireGuard
   peer traffic dial directly; upstream tsnet has no hook

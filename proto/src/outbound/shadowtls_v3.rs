@@ -266,8 +266,11 @@ fn validate_tls_fields(tls: &TlsOptions) -> Result<HelloParams, CoreError> {
     if !tls.engine.is_empty() && tls.engine != "go" {
         bad.push(format!("engine={} (platform TLS)", tls.engine));
     }
-    if !tls.spoof.is_empty() || !tls.spoof_method.is_empty() {
-        bad.push("spoof/spoof_method (raw-socket fake ClientHello)".into());
+    // spoof/spoof_method is honored by wrapping the
+    // stream in dial_v3 (transport tls_spoof.rs); only
+    // the pair validation runs here.
+    if let Err(err) = transport::tls_spoof::parse_options(&tls.spoof, &tls.spoof_method) {
+        bad.push(err.to_string());
     }
     if tls.kernel_tx {
         bad.push("kernel_tx (kTLS)".into());
@@ -1756,6 +1759,7 @@ pub async fn dial_v3(
     server: &str,
 ) -> Result<BoxStream, CoreError> {
     let params = validate_tls_fields(tls)?;
+    let stream = transport::tls::maybe_spoof(stream, Some(tls))?;
     tokio::time::timeout(
         params.handshake_timeout,
         dial_v3_inner(stream, password, tls, server, &params),
