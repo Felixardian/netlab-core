@@ -2321,7 +2321,7 @@ pub(crate) fn parse_tun(obj: &Map<String, Value>) -> Result<TunOptions, ConfigEr
     // FwMark (option/tun.go): number, or string parsed base-0 ("0x...").
     let mut get_mark = |key: &str| -> u32 {
         match obj.get(key) {
-            None => 0,
+            None | Some(Value::Null) => 0,
             Some(Value::Number(n)) => match n.as_u64().and_then(|n| u32::try_from(n).ok()) {
                 Some(n) => n,
                 None => {
