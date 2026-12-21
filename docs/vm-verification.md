@@ -4,6 +4,25 @@ Evidence layers stay distinct: mock self-consistency, CI
 loopback, official-binary interop, real server, real device.
 CI green is not "usable".
 
+## One-command kit (2026-12-21)
+
+`scripts/vm-verify.sh` automates sections 0-8 below and writes
+`vm-report.txt` (per-item PASS/FAIL/SKIP, synthetic configs
+only). In the VM:
+
+```sh
+chmod +x vm-verify.sh
+./vm-verify.sh --bin ./sing-box        # mixed smoke, no root
+sudo ./vm-verify.sh --bin ./sing-box   # + TUN matrix
+```
+
+Send back `vm-report.txt`. Sandbox pre-check 2026-12-21
+(Linux x86_64, no CAP_NET_ADMIN, **not** the Parallels VM):
+`--mixed-only` against a local HTTP target PASS 4/4
+(version, mixed check, socks5h 200, http 200). TUN sections
+cannot run in the sandbox; VM evidence is still pending the
+user run above.
+
 ## Parallels Ubuntu 24.04 arm64 VM
 
 1. Build or download the `sing-box` binary for linux/arm64.
