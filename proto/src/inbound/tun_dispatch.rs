@@ -41,7 +41,7 @@ use adapter::{
     FlowAction, FlowCloseReason, FlowHandle, FlowPort, FlowReturn, FlowTracker, FlowVerdict,
     NatBehavior,
 };
-use common::{build_icmp_echo_reply, build_icmp_unreachable};
+use common::{build_icmp_echo_reply, build_icmp_info_reply, build_icmp_unreachable};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -1402,9 +1402,19 @@ impl FlowDispatcher {
                 if is_icmp(info.protocol)
                     && icmp_kind(info.protocol, info.icmp_type) == IcmpKind::Info
                 {
+                    // Local-stack informational requests are
+                    // answered locally (timestamp/information).
+                    let reply = if state.verdict.local_stack {
+                        build_icmp_info_reply(&packet)
+                    } else {
+                        Vec::new()
+                    };
                     inner.entries.insert(key, entry);
-                    StatsInner::bump(&self.stats.icmp_error_dropped);
-                    return vec![DispatchOutput::Consumed];
+                    if reply.is_empty() {
+                        StatsInner::bump(&self.stats.icmp_error_dropped);
+                        return vec![DispatchOutput::Consumed];
+                    }
+                    return vec![DispatchOutput::Reply(reply)];
                 }
                 let verdict = state.verdict.clone();
                 // Session may have been evicted/closed by an
@@ -1931,10 +1941,17 @@ impl FlowDispatcher {
         }
         // Accepted non-echo ICMP: no proxy protocol carries
         // it (only direct/bridge/endpoint flow ports do, and
-        // those verdicts are Flow). Drop counted, cache the
+        // those verdicts are Flow). Addressed to the stack
+        // itself (local-stack verdict) it is answered
+        // locally where a reply exists (timestamp /
+        // information); otherwise drop counted. Cache the
         // accept so later packets do not re-judge.
         if is_icmp(info.protocol) && icmp_kind(info.protocol, info.icmp_type) == IcmpKind::Info {
-            StatsInner::bump(&self.stats.icmp_error_dropped);
+            let reply = if verdict.local_stack {
+                build_icmp_info_reply(&packet)
+            } else {
+                Vec::new()
+            };
             self.install_simple(
                 inner,
                 key,
@@ -1945,7 +1962,11 @@ impl FlowDispatcher {
                 info.protocol,
                 now,
             );
-            return vec![DispatchOutput::Consumed];
+            if reply.is_empty() {
+                StatsInner::bump(&self.stats.icmp_error_dropped);
+                return vec![DispatchOutput::Consumed];
+            }
+            return vec![DispatchOutput::Reply(reply)];
         }
         let session = if info.protocol == PROTO_UDP {
             StatsInner::bump(&self.stats.udp_accepted);

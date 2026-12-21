@@ -248,8 +248,13 @@ impl OomTimer {
 /// with `metadata.json`; a pre-existing draft is promoted to
 /// `oom_reports/<unix>` on setup (PromoteDraft), and
 /// write_oom_report copies the current draft there
-/// (WriteReport). Heap dumps / Go runtime stats have no Rust
-/// equivalent and are omitted.
+/// (WriteReport). On a triggered reset the recorder also
+/// writes a heap-dump approximation (legacy Go heap
+/// profile text shape carrying process figures, mappings
+/// and the thread list — no Go object graph exists here;
+/// the file header states that) and the service returns
+/// free allocator pages to the OS (releaseIdleMemory /
+/// debug.FreeOSMemory analogue: malloc_trim).
 pub struct OomRecorder {
     pub base_path: std::path::PathBuf,
     pub(crate) last_row: Mutex<Option<(Instant, u8)>>,
@@ -308,6 +313,48 @@ impl OomRecorder {
 
     pub(crate) fn event(&self, value: serde_json::Value) {
         self.append_jsonl("events.jsonl", &value);
+    }
+
+    /// Heap-dump approximation (S6): `heap-<unix>.prof.txt`
+    /// in the draft, legacy heap-profile shape. Real
+    /// contents: RSS/anon figures, /proc/self/maps
+    /// mappings, OS thread list. Not a Go heap dump (no
+    /// object graph / allocation sites in this kernel).
+    pub(crate) fn heap_dump(&self, usage: u64, reason: &str) -> Option<std::path::PathBuf> {
+        let draft = self.draft_path();
+        std::fs::create_dir_all(&draft).ok()?;
+        let path = draft.join(format!("heap-{}.prof.txt", unix_now()));
+        let anon = crate::services::clash_memory_inuse_bytes();
+        let mut out = format!(
+            "heap profile: 1: {anon} [1: {anon}] @ heap/1048576\n1: {anon} [1: {anon}] @ 0x0\n#\t0x0\trust-kernel process (no allocation-site tracking)\n\n# runtime.MemStats\n# Alloc = {anon}\n# Sys = {usage}\n# NumGC = 0\n# approximation: heap dump from process figures (reason: {reason}), not a Go heap dump; no object graph in this Rust kernel\n"
+        );
+        if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+            out.push_str("\n# mappings (/proc/self/maps)\n");
+            out.push_str(&maps);
+        }
+        if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+            out.push_str("\n# threads\n");
+            let mut tids: Vec<String> = entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            tids.sort();
+            for tid in tids {
+                let name = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
+                    .map(|name| name.trim().to_string())
+                    .unwrap_or_default();
+                out.push_str(&format!("thread {tid} {name}\n"));
+            }
+        }
+        std::fs::write(&path, out).ok()?;
+        self.event(serde_json::json!({
+            "t": "heap_dump",
+            "at": unix_to_rfc3339(unix_now() as i64),
+            "file": path.file_name().map(|name| name.to_string_lossy().into_owned()),
+            "reason": reason,
+            "memoryBytes": usage,
+        }));
+        Some(path)
     }
 
     pub(crate) fn write_report(&self) -> Result<std::path::PathBuf, CoreError> {
@@ -446,7 +493,20 @@ pub(crate) fn start_oom_killer(
                         ),
                     );
                 }
+                if let Some(recorder) = &recorder {
+                    recorder.heap_dump(
+                        usage,
+                        if decision.rate_triggered {
+                            "rate"
+                        } else {
+                            "threshold"
+                        },
+                    );
+                }
                 engine.close_all_connections();
+                // releaseIdleMemory analogue: return free
+                // allocator pages to the OS after the reset.
+                crate::services::free_os_memory();
                 if let Some(recorder) = &recorder {
                     let after = process_rss_bytes().unwrap_or(0);
                     recorder.event(serde_json::json!({

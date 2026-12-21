@@ -20,8 +20,21 @@
 //! originated flows ([`TcpEngine::connect`], for endpoint
 //! stacks).
 //!
-//! Stated deviations from sing-tun's go engine: no RACK/FRTO
-//! undo, no pacing except BBR, no GSO/TSO descriptor batching
+//! Loss recovery: SACK scoreboard + fast retransmit, RACK
+//! (RFC 8985: time-based loss detection from segment send
+//! times, reordering window min_rtt/4, ACK-driven plus a
+//! RACK timer) and spurious-recovery undo via DSACK
+//! (RFC 3708) and Eifel timestamp detection (RFC 3522, the
+//! F-RTO undo signal; the F-RTO send-new-data step is not
+//! implemented — after an RTO only the hole is
+//! retransmitted, as before). Pacing: token bucket for all
+//! congestion controls — BBR at bw x pacing gain, cubic/
+//! reno at cwnd/srtt — burst cap max(10 MSS, half a window
+//! of rate), timer wakeup through `next_deadline_ms`;
+//! retransmits/probes are not paced, the initial window is
+//! unpaced. This is not fq-style per-segment scheduling.
+//!
+//! Stated deviations from sing-tun's go engine: no GSO/TSO descriptor batching
 //! (packet IO batch), no slab arena (buffers allocate on use,
 //! which also removes the per-flow preallocation), ECN is
 //! negotiated (sing-tun go stack does not offer ECE/CWR in its
@@ -250,6 +263,8 @@ pub struct TcpEngineStats {
     pub syn_dropped_capacity: u64,
     pub retransmits: u64,
     pub fast_retransmits: u64,
+    pub rack_retransmits: u64,
+    pub recovery_undos: u64,
     pub rto_timeouts: u64,
     pub dup_acks: u64,
     pub sack_blocks_received: u64,
@@ -301,6 +316,8 @@ impl Congestion {
             cwnd: (INITIAL_WINDOW_SEGMENTS * mss as u64) as f64,
             ssthresh: f64::INFINITY,
             bbr_min_rtt_ms: f64::INFINITY,
+            // Initial window is unpaced.
+            pacing_tokens: (INITIAL_WINDOW_SEGMENTS * mss as u64) as f64,
             ..Default::default()
         }
     }
@@ -464,6 +481,10 @@ impl Congestion {
     }
 }
 
+/// (prior cwnd, prior ssthresh, episode start off,
+/// episode recover off, RTO retransmit (end, sent ms)).
+type UndoState = (f64, f64, usize, usize, Option<(usize, u64)>);
+
 struct Conn {
     id: ConnId,
     key: FlowKey, // (peer, local)
@@ -515,6 +536,20 @@ struct Conn {
     dup_acks: u32,
     recover_off: Option<usize>,
     sent_marks: VecDeque<(usize, u64, bool)>, // (end off, sent ms, retransmitted)
+    /// Per-segment send records for RACK (RFC 8985):
+    /// (start off, end off, sent ms, retransmitted).
+    tx_segments: VecDeque<(usize, usize, u64, bool)>,
+    /// Latest send time of a segment known delivered
+    /// (cumulatively ACKed or SACKed), RACK's xmit clock.
+    rack_delivered_ms: Option<u64>,
+    rack_deadline_ms: Option<u64>,
+    /// Spurious-recovery undo state (DSACK/Eifel), saved on
+    /// recovery entry: (prior cwnd, prior ssthresh,
+    /// episode start off, episode recover off, RTO
+    /// retransmit (end off, sent ms) when from a timeout).
+    undo: Option<UndoState>,
+    min_rtt_ms: Option<f64>,
+    pacing_deadline_ms: Option<u64>,
     last_send_ms: u64,
     last_ack_advance_ms: u64,
     tlp_armed: bool,
@@ -876,6 +911,12 @@ impl TcpEngine {
             dup_acks: 0,
             recover_off: None,
             sent_marks: VecDeque::new(),
+            tx_segments: VecDeque::new(),
+            rack_delivered_ms: None,
+            rack_deadline_ms: None,
+            undo: None,
+            min_rtt_ms: None,
+            pacing_deadline_ms: None,
             last_send_ms: now_ms,
             last_ack_advance_ms: now_ms,
             tlp_armed: false,
@@ -1588,6 +1629,9 @@ impl TcpEngine {
         let mut fast_retransmit = false;
         let mut hole_retransmit = false;
         let mut ecn_reduce = false;
+        let mut rack_lost: Vec<(usize, usize)> = Vec::new();
+        let mut undo_restore = false;
+        let started_ms = self.started_ms;
         {
             let conn = self.conns.get_mut(&id).unwrap();
             // Buffer offset of the ACK (stream offset minus
@@ -1634,11 +1678,39 @@ impl TcpEngine {
                     if b > a && a >= ack_off {
                         newly_sacked +=
                             insert_range(&mut conn.sacked, (a, b.min(conn.tx_sent as i64)));
+                    } else if b > a && b <= ack_off {
+                        // DSACK (RFC 3708): the peer reports a
+                        // duplicate of already-ACKed data — our
+                        // retransmit was spurious. Undo the
+                        // recovery cwnd/ssthresh reduction when
+                        // the duplicate overlaps the episode.
+                        if let Some((_, _, ep_start, ep_recover, _)) = conn.undo {
+                            if a < ep_recover as i64 && b > ep_start as i64 {
+                                undo_restore = true;
+                            }
+                        }
                     }
                 }
             }
             let una = conn.tx_una as i64;
             if ack_off > una {
+                // Eifel detection (RFC 3522): an ACK covering
+                // the RTO retransmit whose TS echo predates
+                // that retransmit was triggered by the
+                // original segment — the timeout was spurious,
+                // undo the cwnd collapse (F-RTO undo signal).
+                if let Some((_, _, _, _, Some((rexmit_end, rexmit_ms)))) = conn.undo {
+                    if ack_off >= rexmit_end as i64 {
+                        if let Some((_, tsecr)) = seg.ts {
+                            if conn.ts_enabled
+                                && tsecr != 0
+                                && (tsecr as u64) < rexmit_ms.saturating_sub(started_ms)
+                            {
+                                undo_restore = true;
+                            }
+                        }
+                    }
+                }
                 let acked = (ack_off.min(conn.tx_sent as i64) - una) as usize;
                 if ack_off > conn.tx_sent as i64 && conn.fin_sent {
                     conn.fin_acked = true;
@@ -1729,8 +1801,19 @@ impl TcpEngine {
                     for mark in conn.sent_marks.iter_mut() {
                         mark.0 = mark.0.saturating_sub(una);
                     }
+                    for segment in conn.tx_segments.iter_mut() {
+                        segment.0 = segment.0.saturating_sub(una);
+                        segment.1 = segment.1.saturating_sub(una);
+                    }
                     if let Some(recover) = conn.recover_off.as_mut() {
                         *recover = recover.saturating_sub(una);
+                    }
+                    if let Some(undo) = conn.undo.as_mut() {
+                        undo.2 = undo.2.saturating_sub(una);
+                        undo.3 = undo.3.saturating_sub(una);
+                        if let Some(marker) = undo.4.as_mut() {
+                            marker.0 = marker.0.saturating_sub(una);
+                        }
                     }
                 }
                 if conn.flight() == 0 && !conn.fin_sent {
@@ -1764,6 +1847,15 @@ impl TcpEngine {
                     }
                 }
             }
+            // RACK (RFC 8985): time-based loss detection on
+            // ACK/SACK evidence, independent of dup-ACK count.
+            if newly_sacked > 0 || ack_off > una {
+                rack_lost = rack_detect(conn, now_ms, false);
+            }
+            if undo_restore {
+                // Spurious recovery: no fresh cwnd reduction.
+                fast_retransmit = false;
+            }
             if seg.flags & FLAG_ECE != 0
                 && conn.ecn_negotiated
                 && now_ms >= conn.ecn_reduced_until_ms
@@ -1781,17 +1873,59 @@ impl TcpEngine {
             let mss = conn.mss;
             conn.cong.on_loss(mss, false);
         }
-        if fast_retransmit {
+        if undo_restore {
             let conn = self.conns.get_mut(&id).unwrap();
-            let mss = conn.mss;
-            conn.cong.on_loss(mss, false);
-            conn.recover_off = Some(conn.tx_sent);
+            if let Some((prior_cwnd, prior_ssthresh, _, _, _)) = conn.undo.take() {
+                conn.cong.cwnd = conn.cong.cwnd.max(prior_cwnd);
+                conn.cong.ssthresh = conn.cong.ssthresh.max(prior_ssthresh);
+                let mss = conn.mss;
+                conn.cong.clamp(mss);
+                conn.recover_off = None;
+                self.stats.recovery_undos += 1;
+            }
+        }
+        if fast_retransmit {
+            self.enter_recovery(id, false, None);
             self.stats.fast_retransmits += 1;
             self.retransmit_holes(id, now_ms);
         } else if hole_retransmit {
             self.stats.fast_retransmits += 1;
             self.retransmit_holes(id, now_ms);
         }
+        if !rack_lost.is_empty() {
+            // RACK loss: one cwnd reduction per recovery
+            // episode, retransmit exactly the lost segments.
+            let in_recovery = self.conns.get(&id).is_some_and(|c| c.recover_off.is_some());
+            if !in_recovery && !undo_restore {
+                self.enter_recovery(id, false, None);
+            }
+            self.stats.rack_retransmits += rack_lost.len() as u64;
+            for (start, end) in rack_lost {
+                let tx_sent = self.conns.get(&id).map(|c| c.tx_sent).unwrap_or(0);
+                if start < tx_sent {
+                    self.emit_segment(id, start, end.min(tx_sent) - start, now_ms, true);
+                }
+            }
+        }
+    }
+
+    /// Enter loss recovery: save undo state (prior cwnd /
+    /// ssthresh for DSACK/Eifel spurious detection), apply
+    /// the congestion reduction, mark the recover point.
+    fn enter_recovery(&mut self, id: ConnId, timeout: bool, rto_marker: Option<(usize, u64)>) {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        conn.undo = Some((
+            conn.cong.cwnd,
+            conn.cong.ssthresh,
+            conn.tx_una,
+            conn.tx_sent,
+            rto_marker,
+        ));
+        let mss = conn.mss;
+        conn.cong.on_loss(mss, timeout);
+        conn.recover_off = Some(conn.tx_sent);
     }
 
     /// Retransmit the oldest unsacked hole (scoreboard).
@@ -1963,6 +2097,15 @@ impl TcpEngine {
         conn.ack_deadline_ms = None;
         conn.force_ack = false;
         conn.sent_marks.push_back((start + len, now_ms, retransmit));
+        if len > 0 {
+            conn.tx_segments
+                .push_back((start, start + len, now_ms, retransmit));
+            // Bound RACK bookkeeping under retransmit storms;
+            // the flight itself is cwnd-bounded well below.
+            while conn.tx_segments.len() > 16384 {
+                conn.tx_segments.pop_front();
+            }
+        }
         if conn.rto_deadline_ms.is_none() {
             conn.rto_deadline_ms = Some(now_ms + conn.rto_ms);
         }
@@ -1987,6 +2130,9 @@ impl TcpEngine {
             }
             let unsent = conn.tx.len() - conn.tx_sent;
             if unsent == 0 {
+                if conn.pacing_deadline_ms.is_some() {
+                    self.conns.get_mut(&id).unwrap().pacing_deadline_ms = None;
+                }
                 break;
             }
             let flight = conn.flight().saturating_sub(conn.sacked_bytes()) as f64;
@@ -1994,14 +2140,43 @@ impl TcpEngine {
             let una = conn.tx_una as u64;
             let wnd_room = (una + conn.peer_wnd).saturating_sub(conn.tx_sent as u64) as usize;
             let mut room = cwnd_room.min(wnd_room);
-            if conn.cong.kind == CongestionControl::Bbr && conn.cong.bbr_bw > 0.0 {
+            // Pacing (all congestion controls): BBR at
+            // bw x gain, cubic/reno at cwnd/srtt. Token
+            // bucket, burst cap max(10 MSS, half a window of
+            // rate); the initial window starts full. Without
+            // a rate estimate (no RTT/BW sample yet) sending
+            // is unpaced, as is a tail smaller than one MSS
+            // when tokens cover it.
+            let pacing_rate = match conn.cong.kind {
+                CongestionControl::Bbr if conn.cong.bbr_bw > 0.0 => {
+                    Some(conn.cong.bbr_bw * conn.cong.pacing_gain())
+                }
+                CongestionControl::Bbr => None,
+                _ => conn
+                    .srtt_ms
+                    .filter(|srtt| *srtt > 0.0)
+                    .map(|srtt| conn.cong.cwnd / srtt),
+            };
+            if let Some(rate) = pacing_rate {
                 let conn = self.conns.get_mut(&id).unwrap();
                 let elapsed = now_ms.saturating_sub(conn.cong.pacing_last_ms) as f64;
                 conn.cong.pacing_last_ms = now_ms;
-                let rate = conn.cong.bbr_bw * conn.cong.pacing_gain();
-                conn.cong.pacing_tokens = (conn.cong.pacing_tokens + rate * elapsed)
-                    .min(rate * 10.0 + conn.mss as f64 * 10.0);
+                let window_ms = conn
+                    .srtt_ms
+                    .unwrap_or(conn.cong.bbr_min_rtt_ms)
+                    .clamp(1.0, 1000.0);
+                let burst_cap = (rate * window_ms / 2.0).max(conn.mss as f64 * 10.0);
+                conn.cong.pacing_tokens = (conn.cong.pacing_tokens + rate * elapsed).min(burst_cap);
                 room = room.min(conn.cong.pacing_tokens.max(0.0) as usize);
+                if room < conn.mss.min(unsent) && cwnd_room > 0 && wnd_room > 0 {
+                    // Wait for tokens for one segment; the
+                    // caller wakes on pacing_deadline_ms.
+                    let deficit = conn.mss.min(unsent) as f64 - conn.cong.pacing_tokens;
+                    let wait_ms = (deficit / rate).ceil().max(1.0) as u64;
+                    conn.pacing_deadline_ms = Some(now_ms + wait_ms);
+                    break;
+                }
+                conn.pacing_deadline_ms = None;
             }
             if room == 0 {
                 // Zero window: arm persist probe.
@@ -2024,7 +2199,7 @@ impl TcpEngine {
             let mss = conn.mss;
             let conn = self.conns.get_mut(&id).unwrap();
             conn.tx_sent += len;
-            if conn.cong.kind == CongestionControl::Bbr {
+            if pacing_rate.is_some() {
                 conn.cong.pacing_tokens -= len as f64;
             }
             len = len.min(mss);
@@ -2217,6 +2392,8 @@ impl TcpEngine {
                     c.ack_deadline_ms,
                     c.persist_deadline_ms,
                     c.keepalive_deadline_ms,
+                    c.rack_deadline_ms,
+                    c.pacing_deadline_ms,
                 ]
             })
             .flatten()
@@ -2301,14 +2478,41 @@ impl TcpEngine {
                     conn.rto_ms = (conn.rto_ms * 2).min(RTO_MAX_MS);
                     conn.rto_deadline_ms = Some(now_ms + conn.rto_ms);
                     conn.dup_acks = 0;
-                    conn.recover_off = Some(conn.tx_sent);
-                    let mss = conn.mss;
-                    conn.cong.on_loss(mss, true);
+                    let rexmit_end = (conn.tx_una + conn.mss).min(conn.tx_sent);
+                    self.enter_recovery(id, true, Some((rexmit_end, now_ms)));
                     if !self.retransmit_hole(id, now_ms) && conn_fin_unacked(self, id) {
                         // Retransmit FIN.
                         let conn = self.conns.get_mut(&id).unwrap();
                         conn.fin_sent = false;
                         self.emit(id, now_ms);
+                    }
+                    continue;
+                }
+            }
+            // RACK timer: reordering window waited out since
+            // the ACK that armed it; declare still-unsacked
+            // earlier-sent segments lost (RFC 8985 6.2).
+            let rack_due = self
+                .conns
+                .get(&id)
+                .is_some_and(|c| c.rack_deadline_ms.is_some_and(|d| now_ms >= d));
+            if rack_due {
+                let lost = {
+                    let conn = self.conns.get_mut(&id).unwrap();
+                    conn.rack_deadline_ms = None;
+                    rack_detect(conn, now_ms, true)
+                };
+                if !lost.is_empty() {
+                    let in_recovery = self.conns.get(&id).is_some_and(|c| c.recover_off.is_some());
+                    if !in_recovery {
+                        self.enter_recovery(id, false, None);
+                    }
+                    self.stats.rack_retransmits += lost.len() as u64;
+                    for (start, end) in lost {
+                        let tx_sent = self.conns.get(&id).map(|c| c.tx_sent).unwrap_or(0);
+                        if start < tx_sent {
+                            self.emit_segment(id, start, end.min(tx_sent) - start, now_ms, true);
+                        }
                     }
                     continue;
                 }
@@ -2396,8 +2600,84 @@ fn ack_threshold(conn: &Conn) -> usize {
         .max(1)
 }
 
+/// RACK loss detection (RFC 8985 section 6): a segment is
+/// lost when a segment sent later than it (by more than the
+/// reordering window, min_rtt/4) is known delivered while it
+/// remains unacked and unsacked. `force` is the RACK timer
+/// expiring after the reordering window was already waited
+/// out since the ACK that armed it. Returns lost
+/// (start, end) ranges, latest transmission per start.
+/// Candidates inside the reordering window arm
+/// `rack_deadline_ms` instead of being declared lost.
+fn rack_detect(conn: &mut Conn, now_ms: u64, force: bool) -> Vec<(usize, usize)> {
+    // Update the delivered xmit clock and prune ACKed
+    // segment records.
+    for &(start, end, sent_ms, _) in &conn.tx_segments {
+        let delivered = end <= conn.tx_una
+            || conn
+                .sacked
+                .iter()
+                .any(|&(a, b)| a <= start as i64 && end as i64 <= b);
+        if delivered {
+            conn.rack_delivered_ms = Some(
+                conn.rack_delivered_ms
+                    .map_or(sent_ms, |d: u64| d.max(sent_ms)),
+            );
+        }
+    }
+    while let Some(&(_, end, _, _)) = conn.tx_segments.front() {
+        if end <= conn.tx_una {
+            conn.tx_segments.pop_front();
+        } else {
+            break;
+        }
+    }
+    let Some(delivered_ms) = conn.rack_delivered_ms else {
+        return Vec::new();
+    };
+    if conn.flight() == 0 {
+        conn.rack_deadline_ms = None;
+        return Vec::new();
+    }
+    let reo_ms = (conn.min_rtt_ms.unwrap_or(20.0) / 4.0).clamp(1.0, 100.0);
+    // Latest transmission per segment start.
+    let mut latest: std::collections::BTreeMap<usize, (usize, u64)> = Default::default();
+    for &(start, end, sent_ms, _) in &conn.tx_segments {
+        if start < conn.tx_una || end > conn.tx_sent {
+            continue;
+        }
+        let entry = latest.entry(start).or_insert((end, sent_ms));
+        if sent_ms >= entry.1 {
+            *entry = (end, sent_ms);
+        }
+    }
+    let mut lost = Vec::new();
+    let mut pending = false;
+    for (start, (end, sent_ms)) in latest {
+        let sacked = conn
+            .sacked
+            .iter()
+            .any(|&(a, b)| (start as i64) < b && a < end as i64);
+        if sacked || sent_ms >= delivered_ms {
+            continue;
+        }
+        if force || (sent_ms as f64) + reo_ms < delivered_ms as f64 {
+            lost.push((start, end));
+        } else {
+            pending = true;
+        }
+    }
+    conn.rack_deadline_ms = if pending && lost.is_empty() {
+        Some(now_ms + reo_ms.ceil() as u64)
+    } else {
+        None
+    };
+    lost
+}
+
 fn update_rtt(conn: &mut Conn, sample_ms: f64) {
     let sample = sample_ms.clamp(1.0, RTO_MAX_MS as f64);
+    conn.min_rtt_ms = Some(conn.min_rtt_ms.map_or(sample, |m: f64| m.min(sample)));
     match conn.srtt_ms {
         None => {
             conn.srtt_ms = Some(sample);
@@ -2948,6 +3228,178 @@ mod tests {
             .map(|p| parse_segment(p).unwrap().payload.len())
             .sum();
         assert_eq!(total, 4);
+    }
+
+    fn sack_options(ranges: &[(u32, u32)]) -> Vec<u8> {
+        let mut opts = vec![1, 1, 5, (2 + ranges.len() * 8) as u8];
+        for &(a, b) in ranges {
+            opts.extend_from_slice(&a.to_be_bytes());
+            opts.extend_from_slice(&b.to_be_bytes());
+        }
+        opts
+    }
+
+    #[test]
+    fn rack_loss_detection_without_three_dup_acks() {
+        // Segment 0 sent at t=40 is lost; segments 1-2 sent
+        // 100ms later are SACKed. One dup ACK only (SACKed
+        // bytes < 3 MSS, so no fast retransmit), but RACK
+        // declares segment 0 lost by send time.
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let mss = 1448usize;
+        e.write(id, &vec![9u8; mss], 40);
+        assert_eq!(e.take_output().len(), 1);
+        e.write(id, &vec![9u8; mss * 2], 140);
+        assert_eq!(e.take_output().len(), 2);
+        let cwnd_before = e.cwnd_bytes(id);
+        let dup = client_packet(
+            1001,
+            base,
+            FLAG_ACK,
+            65535,
+            &sack_options(&[(base + mss as u32, base + 3 * mss as u32)]),
+            &[],
+            0,
+        );
+        e.input(&dup, 150);
+        let out = e.take_output();
+        assert_eq!(out.len(), 1, "RACK retransmits the lost segment");
+        assert_eq!(parse_segment(&out[0]).unwrap().seq, base);
+        assert_eq!(e.stats().rack_retransmits, 1);
+        assert_eq!(e.stats().fast_retransmits, 0);
+        assert!(e.cwnd_bytes(id) < cwnd_before, "one cwnd reduction");
+    }
+
+    #[test]
+    fn rack_reordering_window_and_timer() {
+        // Segments sent 4ms apart: SACK evidence inside the
+        // reordering window (default min_rtt/4 = 5ms) must
+        // not declare loss immediately; the RACK timer
+        // declares it after the window is waited out.
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let mss = 1448usize;
+        e.write(id, &vec![9u8; mss], 40);
+        e.take_output();
+        e.write(id, &vec![9u8; mss * 2], 44);
+        e.take_output();
+        let dup = client_packet(
+            1001,
+            base,
+            FLAG_ACK,
+            65535,
+            &sack_options(&[(base + mss as u32, base + 3 * mss as u32)]),
+            &[],
+            0,
+        );
+        e.input(&dup, 50);
+        assert!(e.take_output().is_empty(), "inside reordering window");
+        e.poll(54);
+        assert!(e.take_output().is_empty());
+        e.poll(56);
+        let out = e.take_output();
+        assert_eq!(out.len(), 1, "RACK timer retransmit");
+        assert_eq!(parse_segment(&out[0]).unwrap().seq, base);
+        assert_eq!(e.stats().rack_retransmits, 1);
+    }
+
+    #[test]
+    fn dsack_undoes_spurious_fast_recovery() {
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let mss = 1448usize;
+        let cwnd_before = e.cwnd_bytes(id);
+        e.write(id, &vec![9u8; mss * 6], 40);
+        e.take_output();
+        // SACK of segments 1..6 triggers fast recovery.
+        let dup = client_packet(
+            1001,
+            base,
+            FLAG_ACK,
+            65535,
+            &sack_options(&[(base + mss as u32, base + 6 * mss as u32)]),
+            &[],
+            0,
+        );
+        e.input(&dup, 50);
+        e.take_output();
+        assert!(e.cwnd_bytes(id) < cwnd_before, "recovery cut cwnd");
+        // Cumulative ACK for everything plus a DSACK block
+        // for segment 0: the original arrived, the
+        // retransmit was spurious — undo the reduction.
+        let ack = client_packet(
+            1001,
+            base + 6 * mss as u32,
+            FLAG_ACK,
+            65535,
+            &sack_options(&[(base, base + mss as u32)]),
+            &[],
+            0,
+        );
+        e.input(&ack, 60);
+        assert_eq!(e.stats().recovery_undos, 1);
+        assert!(
+            e.cwnd_bytes(id) >= cwnd_before,
+            "cwnd restored: {} >= {cwnd_before}",
+            e.cwnd_bytes(id)
+        );
+    }
+
+    #[test]
+    fn eifel_undoes_spurious_rto() {
+        let ts_options = |tsecr: u32| {
+            let mut opts = vec![1, 1, 8, 10];
+            opts.extend_from_slice(&1150u32.to_be_bytes());
+            opts.extend_from_slice(&tsecr.to_be_bytes());
+            opts
+        };
+        // ACK echoing the original segment's timestamp
+        // (t=20), not the RTO retransmit's (t=1100): the
+        // timeout was spurious.
+        let (mut e, id, isn) = established();
+        let cwnd_before = e.cwnd_bytes(id);
+        e.write(id, b"ping", 20);
+        e.take_output();
+        e.poll(1100);
+        assert_eq!(e.take_output().len(), 1, "RTO retransmit");
+        assert!(e.cwnd_bytes(id) < cwnd_before, "RTO collapsed cwnd");
+        let ack = client_packet(1001, isn + 5, FLAG_ACK, 65535, &ts_options(20), &[], 0);
+        e.input(&ack, 1150);
+        assert_eq!(e.stats().recovery_undos, 1);
+        assert!(e.cwnd_bytes(id) >= cwnd_before, "cwnd restored");
+        // ACK echoing the retransmit timestamp: real loss,
+        // no undo.
+        let (mut e, id, isn) = established();
+        e.write(id, b"ping", 20);
+        e.take_output();
+        e.poll(1100);
+        e.take_output();
+        let ack = client_packet(1001, isn + 5, FLAG_ACK, 65535, &ts_options(1100), &[], 0);
+        e.input(&ack, 1150);
+        assert_eq!(e.stats().recovery_undos, 0);
+        assert!(e.cwnd_bytes(id) < cwnd_before);
+    }
+
+    #[test]
+    fn cubic_pacing_token_bucket() {
+        // srtt 100ms, cwnd after slow-start ACK 20 MSS:
+        // pacing rate cwnd/srtt, burst cap half a window
+        // (10 MSS), then one segment per 5ms of tokens.
+        let (mut e, id, isn) = established();
+        let base = isn.wrapping_add(1);
+        let mss = 1448usize;
+        e.write(id, &vec![1u8; mss * 10], 20);
+        assert_eq!(e.take_output().len(), 10, "initial window unpaced");
+        let ack = client_packet(1001, base + 10 * mss as u32, FLAG_ACK, 65535, &[], &[], 0);
+        e.input(&ack, 120);
+        e.write(id, &vec![2u8; mss * 20], 120);
+        assert_eq!(e.take_output().len(), 10, "burst cap = half window");
+        assert_eq!(e.next_deadline_ms(), Some(125), "pacing wakeup");
+        e.poll(124);
+        assert!(e.take_output().is_empty(), "tokens not yet refilled");
+        e.poll(125);
+        assert_eq!(e.take_output().len(), 1, "one segment per token refill");
     }
 
     #[test]

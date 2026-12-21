@@ -109,7 +109,8 @@ pub struct CacheFile {
     /// LOCK_EX until Close; cache.go retries a 1s lock
     /// timeout up to 10 times). Rewrites go through this
     /// handle so the locked inode is never replaced.
-    /// On non-unix the handle is held without a lock.
+    /// Windows uses LockFileEx; other non-unix platforms
+    /// hold the handle without a lock.
     pub(crate) lock_file: Mutex<Option<std::fs::File>>,
 }
 
@@ -147,9 +148,12 @@ pub(crate) const BUCKET_NAME_LIST: &[&[u8]] = &[
     BUCKET_DNS_CACHE,
 ];
 
-/// bbolt flock with timeout (unix flock(2) LOCK_EX|LOCK_NB
-/// polled until the deadline). Non-unix: no lock, always
-/// succeeds (stated deviation; bbolt uses LockFileEx there).
+/// bbolt lifetime lock with timeout: unix flock(2)
+/// LOCK_EX|LOCK_NB, windows LockFileEx
+/// LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY (what
+/// bbolt's flock_windows.go uses), both polled until the
+/// deadline and released by closing the handle. Other
+/// platforms have no lock (stated deviation).
 #[cfg(unix)]
 pub(crate) fn try_flock(file: &std::fs::File, timeout: Duration) -> bool {
     use std::os::unix::io::AsRawFd;
@@ -171,7 +175,64 @@ pub(crate) fn try_flock(file: &std::fs::File, timeout: Duration) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn try_flock(file: &std::fs::File, timeout: Duration) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    // OVERLAPPED is 32 bytes on 64-bit windows (usize
+    // fields + hEvent); zeroed is the documented init for
+    // a synchronous LockFileEx call.
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: isize,
+    }
+    extern "system" {
+        fn LockFileEx(
+            handle: isize,
+            flags: u32,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: 0,
+        };
+        // SAFETY: handle is owned by `file` for the call;
+        // overlapped outlives it (synchronous, no event).
+        let locked = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as isize,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+        if locked != 0 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn try_flock(_file: &std::fs::File, _timeout: Duration) -> bool {
     true
 }

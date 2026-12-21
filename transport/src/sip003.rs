@@ -168,7 +168,15 @@ fn bridge(
 }
 
 /// simple-obfs http mode (transport/simple-obfs/http.go).
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub fn http_obfs_wrap(stream: BoxStream, host: String, port: u16) -> BoxStream {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    common::preserve_raw_fd(http_obfs_wrap_inner(stream, host, port), underlay_fd)
+}
+
+fn http_obfs_wrap_inner(stream: BoxStream, host: String, port: u16) -> BoxStream {
     bridge(
         stream,
         move |mut rd, mut wr| {
@@ -256,7 +264,15 @@ pub fn http_obfs_wrap(stream: BoxStream, host: String, port: u16) -> BoxStream {
 /// write rides in the ClientHello session-ticket extension,
 /// later writes are 0x17 records; reads discard the fake
 /// ServerHello flight (105 bytes) then record headers.
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub fn tls_obfs_wrap(stream: BoxStream, server: String) -> BoxStream {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    common::preserve_raw_fd(tls_obfs_wrap_inner(stream, server), underlay_fd)
+}
+
+fn tls_obfs_wrap_inner(stream: BoxStream, server: String) -> BoxStream {
     bridge(
         stream,
         move |mut rd, mut wr| {
@@ -385,7 +401,15 @@ fn make_client_hello(data: &[u8], server: &str) -> Vec<u8> {
 
 /// sing-vmess MuxConnWrapper: one mux stream (session 0) to
 /// MuxDestination v1.mux.cool:666 over the plugin connection.
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub fn vmess_mux_wrap(stream: BoxStream) -> BoxStream {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    common::preserve_raw_fd(vmess_mux_wrap_inner(stream), underlay_fd)
+}
+
+fn vmess_mux_wrap_inner(stream: BoxStream) -> BoxStream {
     bridge(
         stream,
         move |mut rd, mut wr| {
@@ -513,7 +537,15 @@ fn base64_url(data: &[u8]) -> String {
 /// simple-obfs http server (transport/simple-obfs/http_server.go):
 /// first read is an HTTP GET Upgrade request whose body is the
 /// first payload; first write prepends 101 Switching Protocols.
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub fn http_obfs_server_wrap(stream: BoxStream) -> BoxStream {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    common::preserve_raw_fd(http_obfs_server_wrap_inner(stream), underlay_fd)
+}
+
+fn http_obfs_server_wrap_inner(stream: BoxStream) -> BoxStream {
     bridge(
         stream,
         move |mut rd, mut wr| {
@@ -648,7 +680,15 @@ fn http_date_now() -> String {
 }
 
 /// simple-obfs tls server (transport/simple-obfs/tls_server.go).
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub fn tls_obfs_server_wrap(stream: BoxStream) -> BoxStream {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    common::preserve_raw_fd(tls_obfs_server_wrap_inner(stream), underlay_fd)
+}
+
+fn tls_obfs_server_wrap_inner(stream: BoxStream) -> BoxStream {
     bridge(
         stream,
         move |mut rd, mut wr| {

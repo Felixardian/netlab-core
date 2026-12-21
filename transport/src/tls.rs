@@ -459,7 +459,20 @@ pub async fn tls_wrap(
 /// (None when the server selected none). The xhttp transport
 /// needs it to speak the HTTP version the peer actually
 /// negotiated instead of the configured guess.
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn tls_wrap_alpn(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+) -> Result<(BoxStream, Option<String>), CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    let (stream, rest) = tls_wrap_alpn_inner(stream, tls, server).await?;
+    Ok((common::preserve_raw_fd(stream, underlay_fd), rest))
+}
+
+async fn tls_wrap_alpn_inner(
     stream: BoxStream,
     tls: &TlsOptions,
     server: &str,
@@ -1384,7 +1397,22 @@ async fn rustls_wrap_exporter(
 /// for `label` when the rustls path is taken (the only path
 /// OpenConnect options can select); `None` on other paths or
 /// when export fails, so callers fall back explicitly.
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn tls_wrap_exporter(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+    label: &[u8],
+    length: usize,
+) -> Result<(BoxStream, Option<Vec<u8>>), CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    let (stream, rest) = tls_wrap_exporter_inner(stream, tls, server, label, length).await?;
+    Ok((common::preserve_raw_fd(stream, underlay_fd), rest))
+}
+
+async fn tls_wrap_exporter_inner(
     stream: BoxStream,
     tls: &TlsOptions,
     server: &str,
@@ -1754,7 +1782,22 @@ pub fn tls_server_config(
 }
 
 /// Accept one TLS connection (handshake_timeout honored).
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn tls_accept(
+    stream: BoxStream,
+    config: Arc<rustls::ServerConfig>,
+    handshake_timeout: Option<std::time::Duration>,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        tls_accept_inner(stream, config, handshake_timeout).await?,
+        underlay_fd,
+    ))
+}
+
+async fn tls_accept_inner(
     stream: BoxStream,
     config: Arc<rustls::ServerConfig>,
     handshake_timeout: Option<std::time::Duration>,
@@ -1773,7 +1816,20 @@ pub async fn tls_accept(
 
 /// Like `tls_accept`, also returning negotiated ALPN
 /// (trojan fallback_for_alpn, naive/http h2 selection).
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn tls_accept_alpn(
+    stream: BoxStream,
+    config: Arc<rustls::ServerConfig>,
+    handshake_timeout: Option<std::time::Duration>,
+) -> Result<(BoxStream, Option<String>), CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    let (stream, rest) = tls_accept_alpn_inner(stream, config, handshake_timeout).await?;
+    Ok((common::preserve_raw_fd(stream, underlay_fd), rest))
+}
+
+async fn tls_accept_alpn_inner(
     stream: BoxStream,
     config: Arc<rustls::ServerConfig>,
     handshake_timeout: Option<std::time::Duration>,

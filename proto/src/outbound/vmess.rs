@@ -257,7 +257,22 @@ pub const COMMAND_UDP: u8 = 2;
 pub const COMMAND_MUX: u8 = 3;
 
 /// TCP dial (sing-vmess DialEarlyConn, CommandTCP).
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn vmess_dial(
+    stream: BoxStream,
+    params: &VmessParams,
+    target: &Target,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        vmess_dial_inner(stream, params, target).await?,
+        underlay_fd,
+    ))
+}
+
+async fn vmess_dial_inner(
     stream: BoxStream,
     params: &VmessParams,
     target: &Target,
@@ -930,6 +945,7 @@ pub async fn vmess_accept(
     mut stream: BoxStream,
     users: &[option::NamedUser],
 ) -> Result<VmessAccepted, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
     // Peek the first 16 bytes: AEAD AuthID or legacy id hash.
     let mut first = vec![0u8; 16];
     stream.read_exact(&mut first).await?;
@@ -1082,7 +1098,7 @@ pub async fn vmess_accept(
                 let _ = app_wr.shutdown().await;
             });
             Ok(VmessAccepted::Tcp {
-                stream: Box::pin(app),
+                stream: common::tag_stream(app, underlay_fd),
                 dst: header.dst,
                 auth_user,
             })

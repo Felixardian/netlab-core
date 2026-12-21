@@ -94,10 +94,15 @@ pub fn prefixed(prefix: Vec<u8>, inner: BoxStream) -> BoxStream {
     if prefix.is_empty() {
         inner
     } else {
-        Box::pin(Prefixed {
-            prefix: prefix.into(),
-            inner,
-        })
+        // fd passthrough (multiplex brutal Upstream() walk).
+        let underlay_fd = common::box_stream_raw_fd(&inner);
+        common::preserve_raw_fd(
+            Box::pin(Prefixed {
+                prefix: prefix.into(),
+                inner,
+            }),
+            underlay_fd,
+        )
     }
 }
 
@@ -1322,7 +1327,23 @@ fn reality_enabled(tls: &Option<option::InboundTlsOptions>) -> bool {
         .is_some_and(|t| t.enabled && t.reality.as_ref().is_some_and(|r| r.enabled))
 }
 
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_tls(
+    stream: BoxStream,
+    tls: &Option<option::InboundTlsOptions>,
+    default_alpn: &[&str],
+    what: &str,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        accept_tls_inner(stream, tls, default_alpn, what).await?,
+        underlay_fd,
+    ))
+}
+
+async fn accept_tls_inner(
     stream: BoxStream,
     tls: &Option<option::InboundTlsOptions>,
     default_alpn: &[&str],
@@ -1350,7 +1371,21 @@ pub async fn accept_tls(
     }
 }
 
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_tls_alpn(
+    stream: BoxStream,
+    tls: &Option<option::InboundTlsOptions>,
+    default_alpn: &[&str],
+    what: &str,
+) -> Result<(BoxStream, Option<String>), CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    let (stream, rest) = accept_tls_alpn_inner(stream, tls, default_alpn, what).await?;
+    Ok((common::preserve_raw_fd(stream, underlay_fd), rest))
+}
+
+async fn accept_tls_alpn_inner(
     stream: BoxStream,
     tls: &Option<option::InboundTlsOptions>,
     default_alpn: &[&str],
@@ -1388,7 +1423,20 @@ pub async fn accept_tls_optional(
 /// REALITY (the hand-written server handshake does not surface
 /// its selection; xhttp then sniffs the h2 client preface,
 /// which is unambiguous on the decrypted stream).
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_tls_optional_alpn(
+    stream: BoxStream,
+    tls: &Option<option::InboundTlsOptions>,
+    default_alpn: &[&str],
+) -> Result<(BoxStream, Option<String>), CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    let (stream, rest) = accept_tls_optional_alpn_inner(stream, tls, default_alpn).await?;
+    Ok((common::preserve_raw_fd(stream, underlay_fd), rest))
+}
+
+async fn accept_tls_optional_alpn_inner(
     stream: BoxStream,
     tls: &Option<option::InboundTlsOptions>,
     default_alpn: &[&str],
@@ -1437,7 +1485,21 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 /// WebSocket server accept (transport/v2raywebsocket server):
 /// 101 upgrade, binary frames, early data via
 /// Sec-WebSocket-Protocol base64url when present.
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_websocket(
+    stream: BoxStream,
+    expected_path: Option<&str>,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        accept_websocket_inner(stream, expected_path).await?,
+        underlay_fd,
+    ))
+}
+
+async fn accept_websocket_inner(
     mut stream: BoxStream,
     expected_path: Option<&str>,
 ) -> Result<BoxStream, CoreError> {
@@ -1607,7 +1669,21 @@ fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
 }
 
 /// HTTPUpgrade server accept (transport/v2rayhttpupgrade).
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_httpupgrade(
+    stream: BoxStream,
+    expected_path: &str,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        accept_httpupgrade_inner(stream, expected_path).await?,
+        underlay_fd,
+    ))
+}
+
+async fn accept_httpupgrade_inner(
     mut stream: BoxStream,
     expected_path: &str,
 ) -> Result<BoxStream, CoreError> {
@@ -1635,7 +1711,21 @@ pub async fn accept_httpupgrade(
     Ok(prefixed(leftover, stream))
 }
 
+/// fd-passthrough wrapper: the underlay TCP fd (multiplex
+/// brutal setsockopt, official Upstream() walk) is captured
+/// before wrapping and re-attached to the wrapped stream.
 pub async fn accept_transport(
+    stream: BoxStream,
+    transport: &Option<option::Transport>,
+) -> Result<BoxStream, CoreError> {
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    Ok(common::preserve_raw_fd(
+        accept_transport_inner(stream, transport).await?,
+        underlay_fd,
+    ))
+}
+
+async fn accept_transport_inner(
     stream: BoxStream,
     transport: &Option<option::Transport>,
 ) -> Result<BoxStream, CoreError> {

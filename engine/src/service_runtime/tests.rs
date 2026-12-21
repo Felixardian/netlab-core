@@ -313,6 +313,26 @@ fn oom_timer_available_thresholds_and_rate_trigger() {
 }
 
 #[test]
+fn oom_recorder_heap_dump_approximation() {
+    let dir = std::env::temp_dir().join(format!("oom-heap-dump-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let recorder = OomRecorder {
+        base_path: dir.clone(),
+        last_row: Mutex::new(None),
+    };
+    let path = recorder
+        .heap_dump(123_456, "threshold")
+        .expect("heap dump written");
+    let body = std::fs::read_to_string(&path).unwrap();
+    assert!(body.starts_with("heap profile:"), "{body}");
+    assert!(body.contains("not a Go heap dump"), "{body}");
+    assert!(body.contains("# Sys = 123456"), "{body}");
+    let events = std::fs::read_to_string(dir.join("oom_draft/events.jsonl")).unwrap();
+    assert!(events.contains("heap_dump"), "{events}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn dbus_message_roundtrip() {
     let body = vec![
         DbusValue::Int32(3),

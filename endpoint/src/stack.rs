@@ -19,8 +19,14 @@
 //! forwarder is configured (server endpoints); ICMP echo to a
 //! stack address is answered locally, echo to other
 //! destinations is forwarded through the router when a
-//! forwarder is configured (`DialContext::icmp_echo`), other
-//! non-echo ICMP is dropped.
+//! forwarder is configured (`DialContext::icmp_echo`).
+//! Non-echo ICMP generation mirrors a host stack: timestamp
+//! /information requests to a stack address are answered
+//! locally, UDP to a stack address with no registration (and
+//! no forwarder) answers port-unreachable, and upper
+//! protocols the stack does not implement answer
+//! protocol-unreachable/parameter-problem; other non-echo
+//! ICMP is dropped.
 //!
 //! Device options (option/{wireguard,masque,openvpn,
 //! openconnect,ikev2}.go): `tcp_congestion_control`
@@ -920,6 +926,15 @@ fn handle_inner(
             });
             return;
         }
+        // No registration and no forwarder: a stack address
+        // answers ICMP port-unreachable like a host stack
+        // instead of silently dropping.
+        if local_ips.contains(&parsed.dst) {
+            let reply = common::build_icmp_unreachable(&packet, true);
+            if !reply.is_empty() && reply.len() <= mtu && !suspended.load(Ordering::SeqCst) {
+                let _ = packet_out.try_send(reply);
+            }
+        }
         return;
     }
     if parsed.protocol == PROTO_TCP && payload.len() >= 20 {
@@ -1028,8 +1043,26 @@ fn handle_inner(
             }
             return;
         }
+        // Informational requests to a stack address are
+        // answered locally (timestamp/information).
+        if local_ips.contains(&parsed.dst) {
+            let reply = common::build_icmp_info_reply(&packet);
+            if !reply.is_empty() && reply.len() <= mtu && !suspended.load(Ordering::SeqCst) {
+                let _ = packet_out.try_send(reply);
+            }
+            return;
+        }
         // ICMP errors: PMTU for inner TCP flows.
         engine.input_icmp(&packet, now_ms);
+        return;
+    }
+    // Upper protocol the stack does not implement: generate
+    // ICMP protocol-unreachable / parameter-problem.
+    if !matches!(parsed.protocol, PROTO_TCP | PROTO_UDP) {
+        let reply = common::build_icmp_protocol_unreachable(&packet);
+        if !reply.is_empty() && reply.len() <= mtu && !suspended.load(Ordering::SeqCst) {
+            let _ = packet_out.try_send(reply);
+        }
     }
 }
 

@@ -212,7 +212,11 @@ async fn debug_listen_server_and_oom_killer_rejection() {
     assert_eq!(http(addr, "GET", "/debug/gc", None).await.0, 204);
     assert_eq!(http(addr, "GET", "/debug/pprof/", None).await.0, 200);
     assert_eq!(http(addr, "GET", "/debug/pprof/cmdline", None).await.0, 200);
-    assert_eq!(http(addr, "GET", "/debug/pprof/heap", None).await.0, 501);
+    // E13 approximation: heap answers a pprof profile built
+    // from process figures (comment states it is not Go
+    // heap data); CPU profile stays explicitly 501.
+    assert_eq!(http(addr, "GET", "/debug/pprof/heap", None).await.0, 200);
+    assert_eq!(http(addr, "GET", "/debug/pprof/profile", None).await.0, 501);
 
     let config = r#"{
       "log": {"disabled": true},

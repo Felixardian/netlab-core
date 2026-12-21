@@ -49,7 +49,7 @@ use transport::stream::{base64_encode, random_bytes};
 /// brutal setsockopt, official Upstream() walk) is captured
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn vless_dial(
-    mut stream: BoxStream,
+    stream: BoxStream,
     uuid: &str,
     flow: Option<&str>,
     target: &Target,
@@ -1284,7 +1284,7 @@ pub fn trojan_key_hex(password: &str) -> String {
 /// brutal setsockopt, official Upstream() walk) is captured
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn trojan_dial(
-    mut stream: BoxStream,
+    stream: BoxStream,
     password: &str,
     target: &Target,
 ) -> Result<BoxStream, CoreError> {
@@ -1759,7 +1759,7 @@ async fn shadowsocks_stream_dial(
 /// brutal setsockopt, official Upstream() walk) is captured
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn shadowsocks_dial(
-    mut stream: BoxStream,
+    stream: BoxStream,
     method: &str,
     password: &str,
     target: &Target,
@@ -2255,7 +2255,7 @@ pub async fn vless_packet_request(
 /// brutal setsockopt, official Upstream() walk) is captured
 /// before wrapping and re-attached to the wrapped stream.
 pub async fn shadowsocks_accept(
-    mut stream: BoxStream,
+    stream: BoxStream,
     method: &str,
     passwords: &[String],
 ) -> Result<(BoxStream, common::UdpAddr, usize), CoreError> {
