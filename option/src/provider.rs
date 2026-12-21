@@ -64,9 +64,10 @@ pub struct HealthCheck {
 /// OverrideAnyTLSOptions), pointer semantics throughout: only
 /// fields present in the override object replace node values.
 /// override_tls is implemented field-wise (provider/parser/
-/// parser.go overrideTLSOption) except kernel_tx/kernel_rx=true
-/// (kTLS unimplemented in transport) and fragment="disorder",
-/// which error explicitly and are listed all at once.
+/// parser.go overrideTLSOption) except fragment="disorder",
+/// which errors explicitly. kernel_tx/kernel_rx apply to the
+/// node TLS options and are honored/rejected by the transport
+/// kTLS dispatch like a directly configured field.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderOverrides {
     pub dialer_detour: Option<String>,
@@ -406,14 +407,6 @@ pub(crate) fn parse_provider_overrides(
         }
         overrides.tls_kernel_tx = t.get("kernel_tx").and_then(Value::as_bool);
         overrides.tls_kernel_rx = t.get("kernel_rx").and_then(Value::as_bool);
-        // kTLS is unimplemented in transport; setting it true
-        // errors explicitly instead of silently not applying.
-        if overrides.tls_kernel_tx == Some(true) {
-            bad.push("override_tls.kernel_tx (kTLS)".to_string());
-        }
-        if overrides.tls_kernel_rx == Some(true) {
-            bad.push("override_tls.kernel_rx (kTLS)".to_string());
-        }
         if let Some(u) = t.get("utls") {
             let u = obj_of(u, "override_tls.utls")?;
             check_keys(u, &["enabled", "fingerprint"], "override_tls.utls")?;

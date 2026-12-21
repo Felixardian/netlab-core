@@ -8,6 +8,7 @@ pub mod endpoint;
 pub mod flow;
 pub mod inbound;
 pub mod outbound;
+pub mod platform_tun;
 pub mod provider;
 pub mod route;
 pub mod vpn_auth;

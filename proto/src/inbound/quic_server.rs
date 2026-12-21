@@ -188,14 +188,23 @@ pub fn quic_server_config(
     quic: &option::QuicOptions,
     congestion: &str,
 ) -> Result<quinn::ServerConfig, CoreError> {
+    if tls.kernel_tx || tls.kernel_rx {
+        return Err(msg(
+            "tls kernel_tx/kernel_rx (kTLS) is not supported on QUIC inbounds (TCP only)",
+        ));
+    }
     if tls.ech_enabled {
         // Official serves ECH over QUIC via Go crypto/tls
         // (common/tls/ech_quic.go); quinn/rustls has no server
-        // ECH, so error instead of silently ignoring it. TCP
-        // inbounds support server ECH (transport::ech_server).
-        return Err(msg(
-            "tls ech: server ECH over QUIC unimplemented (TCP inbounds supported)",
-        ));
+        // ECH, so the hand-written flight runs as a custom
+        // quinn crypto session (transport::ech_quic): ECH
+        // accepted/rejected with retry_configs, client
+        // authentication and certificate providers included.
+        // No 0-RTT acceptance (no session tickets issued).
+        let crypto = transport::ech_quic::EchQuicServerConfig::new(tls, default_alpn)?;
+        let mut server_config = quinn::ServerConfig::with_crypto(crypto);
+        server_config.transport_config(Arc::new(server_transport(quic, congestion)));
+        return Ok(server_config);
     }
     let mut config = (*transport::tls::tls_server_config(tls, default_alpn)?).clone();
     config.max_early_data_size = u32::MAX;

@@ -25,3 +25,6 @@ path = "src/lib.rs"
 common = { path = "../common", package = "sing-box-common" }
 option = { path = "../option", package = "sing-box-option" }
 tokio = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

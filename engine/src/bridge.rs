@@ -35,8 +35,10 @@
 //!   nft verb, probe table like upstream) and used instead
 //!   of masquerade when the kernel module exists; stock
 //!   kernels masquerade. No platform bridge session
-//!   (Android/host-provided fd), no darwin pf / Windows
-//!   WinDivert backend (explicit start error off Linux).
+//!   (Android/host-provided fd). Darwin (utun + pf NAT) and
+//!   Windows (wintun + netsh NAT, RRAS required) backends
+//!   live in `adapter::platform_tun`; other OSes error
+//!   explicitly at start.
 //!   Packet IO is burst-batched (batch 4); GSO stays off —
 //!   the bridge MTU is 65535, above the upstream
 //!   `tunMTU < 49152` GSO threshold.
@@ -144,21 +146,45 @@ impl Engine {
     }
 }
 
+/// Non-Linux bridge backends (adapter::platform_tun):
+/// darwin utun + pf NAT + forwarding, windows wintun +
+/// netsh NAT (RRAS required, explicit failure without it).
+/// Instance indexes share the Linux allocation scheme via a
+/// process-local counter (bridge_port_addresses).
 #[cfg(not(target_os = "linux"))]
 mod linux {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_INDEX: AtomicUsize = AtomicUsize::new(0);
 
     pub fn start_bridge(
-        logger: std::sync::Arc<common::Logger>,
+        _logger: std::sync::Arc<common::Logger>,
         tag: &str,
-        _interface: &str,
-        _bridge_name: &str,
+        interface: &str,
+        bridge_name: &str,
         _table_index: i64,
         _rule_index: i64,
     ) -> Result<Arc<dyn FlowPort>, CoreError> {
-        Err(msg(format!(
-            "bridge outbound {tag}: platform backend unimplemented on this OS (Linux nftables/iptables backend only; darwin pf / Windows WinDivert not ported)"
-        )))
+        let index = NEXT_INDEX.fetch_add(1, Ordering::Relaxed);
+        if index >= 254 {
+            return Err(msg("too many bridge outbounds: limit is 254".to_string()));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            adapter::platform_tun::darwin_start_bridge(tag, interface, bridge_name, index)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            adapter::platform_tun::windows_start_bridge(tag, interface, bridge_name, index)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (interface, bridge_name);
+            Err(msg(format!(
+                "bridge outbound {tag}: platform backend unimplemented on this OS (Linux nftables/iptables, darwin pf, windows netsh NAT backends only)"
+            )))
+        }
     }
 }
 

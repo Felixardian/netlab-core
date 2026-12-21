@@ -1561,8 +1561,9 @@ pub(crate) fn server_of(
 /// requires utls and forbids disable_sni/spoof, ech conflicts with
 /// reality, pinning conflicts with certificate roots, client
 /// certificate/key must come together. Runtime-unimplemented items
-/// (ech data plane, spoof, kernel_tx/rx, non-go engine) error at
-/// dial time in the transport layer, listing all of them.
+/// (spoof, non-go engine) error at dial time in the transport
+/// layer, listing all of them; kernel_tx/rx (kTLS) are honored
+/// by the transport layer on bare TCP.
 pub(crate) fn parse_tls(
     obj: &Map<String, Value>,
     what: &str,

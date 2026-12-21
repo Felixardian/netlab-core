@@ -1,8 +1,8 @@
-//! Server-side ECH (Encrypted Client Hello) for inbound TLS,
+//! Server-side ECH (Encrypted Client Hello) and the
+//! hand-written TLS 1.3 server flight for inbound TLS,
 //! official: `common/tls/ech.go` parseECHServerConfig +
 //! `common/tls/std_server.go` (Go crypto/tls
-//! EncryptedClientHelloKeys), wire format
-//! draft-ietf-tls-esni-18 (RFC 9849) §7.
+//! EncryptedClientHelloKeys), wire format RFC 9849 §7.
 //!
 //! rustls has no server ECH, so when `tls.ech.enabled` is set
 //! the first ClientHello is inspected here: the
@@ -13,23 +13,29 @@
 //! expansion, session ID from the outer hello), and the TLS 1.3
 //! handshake completes on the inner hello with the
 //! accept-confirmation signal in the ServerHello random
-//! (§7.2). Connections without ECH, with GREASE ECH, or with
-//! an undecryptable/unknown-config offer are replayed verbatim
-//! into the rustls server (ECH rejected, outer hello
-//! authenticated for the public name).
+//! (§7.2). An ECH offer that cannot be accepted (GREASE,
+//! unknown config, undecryptable) completes on the outer
+//! hello for the public name with `retry_configs` (the
+//! current ECHConfigList) in EncryptedExtensions (§7.1).
+//! Connections without an ECH offer replay verbatim into
+//! the rustls server (TLS 1.2 clients keep working), unless
+//! kernel_tx/kernel_rx is set: then the same hand-written
+//! flight runs plain and the traffic secrets are installed
+//! into the Linux kernel (ktls.rs).
 //!
-//! Deviations (explicit): rejected ECH does not send
-//! retry_configs in EncryptedExtensions (rustls cannot emit
-//! them; clients still complete the outer handshake when the
-//! certificate covers the public name, they just do not learn
-//! fresh configs); no HelloRetryRequest (a key share for
-//! x25519 / X25519MLKEM768 / secp256r1 / secp384r1 must be
-//! present in the inner hello, as Go/rustls clients send);
-//! client authentication combined with ECH errors explicitly;
-//! ECH over QUIC inbounds errors explicitly at the QUIC server
-//! (quinn/rustls has no server ECH); no session tickets are
-//! issued on the ECH path (no resumption/0-RTT acceptance,
-//! early data records are skipped).
+//! Client authentication (request / require-any /
+//! verify-if-given / require-and-verify, certificate pins)
+//! and certificate_provider/acme resolution run on this
+//! flight too, including under ECH. The flight builder and
+//! client-flight verifier are shared with the QUIC ECH
+//! crypto session (ech_quic.rs).
+//!
+//! Deviations (explicit): no HelloRetryRequest is generated
+//! (a key share for x25519 / X25519MLKEM768 / secp256r1 /
+//! secp384r1 / secp521r1 must be present, as Go/rustls
+//! clients send); no session tickets are issued on this
+//! path (no resumption/0-RTT acceptance, early data records
+//! are skipped); kernel TLS is TLS 1.3-only here.
 
 use common::{msg, BoxStream, CoreError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -43,17 +49,21 @@ const EXT_ECH: u16 = 0xfe0d;
 const EXT_ECH_OUTER_EXTENSIONS: u16 = 0xfd00;
 
 /// One ECH key + config (tls.EncryptedClientHelloKey).
-struct EchKey {
-    private_key: Vec<u8>,
+pub(crate) struct EchKey {
+    pub(crate) private_key: Vec<u8>,
     /// Full ECHConfig encoding (version + length + contents),
     /// as it appears in the config list; part of the HPKE info.
-    config: Vec<u8>,
-    config_id: u8,
-    kem_id: u16,
-    suites: Vec<(u16, u16)>,
+    pub(crate) config: Vec<u8>,
+    pub(crate) config_id: u8,
+    pub(crate) kem_id: u16,
+    pub(crate) suites: Vec<(u16, u16)>,
 }
 
-fn read_pem_source(inline: &[String], path: &str, what: &str) -> Result<Option<String>, CoreError> {
+pub(crate) fn read_pem_source(
+    inline: &[String],
+    path: &str,
+    what: &str,
+) -> Result<Option<String>, CoreError> {
     if !inline.is_empty() {
         return Ok(Some(inline.join("\n")));
     }
@@ -68,7 +78,7 @@ fn read_pem_source(inline: &[String], path: &str, what: &str) -> Result<Option<S
 /// common/tls/ech.go parseECHKeys + UnmarshalECHKeys, with the
 /// ECHConfig contents parsed (ech_shared.go marshalECHConfig
 /// inverse).
-fn parse_ech_keys(tls: &option::InboundTlsOptions) -> Result<Vec<EchKey>, CoreError> {
+pub(crate) fn parse_ech_keys(tls: &option::InboundTlsOptions) -> Result<Vec<EchKey>, CoreError> {
     let pem = read_pem_source(&tls.ech_key, &tls.ech_key_path, "ech keys")?
         .ok_or_else(|| msg("tls ech: missing ECH keys"))?;
     let block = crate::tls::pem_blocks(&pem, "ECH KEYS")
@@ -180,21 +190,21 @@ impl tokio::io::AsyncWrite for PrependStream {
     }
 }
 
-struct Extension {
-    ext_type: u16,
-    data: Vec<u8>,
+pub(crate) struct Extension {
+    pub(crate) ext_type: u16,
+    pub(crate) data: Vec<u8>,
     /// Raw type+length+data encoding.
     raw: Vec<u8>,
 }
 
-struct HelloParts {
-    random: [u8; 32],
-    session_id: Vec<u8>,
-    cipher_suites: Vec<u16>,
-    extensions: Vec<Extension>,
+pub(crate) struct HelloParts {
+    pub(crate) random: [u8; 32],
+    pub(crate) session_id: Vec<u8>,
+    pub(crate) cipher_suites: Vec<u16>,
+    pub(crate) extensions: Vec<Extension>,
 }
 
-fn parse_hello_body(body: &[u8]) -> Result<HelloParts, CoreError> {
+pub(crate) fn parse_hello_body(body: &[u8]) -> Result<HelloParts, CoreError> {
     let mut r = Reader::new(body);
     r.take(2)?;
     let random: [u8; 32] = r.take(32)?.try_into().unwrap();
@@ -228,7 +238,7 @@ fn parse_hello_body(body: &[u8]) -> Result<HelloParts, CoreError> {
     })
 }
 
-fn ext_data(hello: &HelloParts, ext_type: u16) -> Option<&[u8]> {
+pub(crate) fn ext_data(hello: &HelloParts, ext_type: u16) -> Option<&[u8]> {
     hello
         .extensions
         .iter()
@@ -333,7 +343,7 @@ fn reconstruct_inner(
 /// Try to decrypt the ECH offer in the outer hello. Ok(None)
 /// means reject (no offer, GREASE, unknown config, or decrypt
 /// failure): the caller replays the outer hello into rustls.
-fn decrypt_ech(
+pub(crate) fn decrypt_ech(
     outer_message: &[u8],
     outer: &HelloParts,
     keys: &[EchKey],
@@ -381,7 +391,7 @@ fn decrypt_ech(
     reconstruct_inner(&encoded, outer).ok()
 }
 
-fn hello_sni(hello: &HelloParts) -> String {
+pub(crate) fn hello_sni(hello: &HelloParts) -> String {
     let Some(data) = ext_data(hello, 0) else {
         return String::new();
     };
@@ -400,7 +410,7 @@ fn hello_sni(hello: &HelloParts) -> String {
     String::new()
 }
 
-fn hello_alpn(hello: &HelloParts) -> Vec<String> {
+pub(crate) fn hello_alpn(hello: &HelloParts) -> Vec<String> {
     let Some(data) = ext_data(hello, 16) else {
         return Vec::new();
     };
@@ -419,7 +429,7 @@ fn hello_alpn(hello: &HelloParts) -> Vec<String> {
     out
 }
 
-fn hello_u16_list(hello: &HelloParts, ext_type: u16) -> Vec<u16> {
+pub(crate) fn hello_u16_list(hello: &HelloParts, ext_type: u16) -> Vec<u16> {
     // supported_versions (43, u8-length list), supported_groups
     // (10) and signature_algorithms (13) use u16-length lists.
     let Some(data) = ext_data(hello, ext_type) else {
@@ -441,7 +451,7 @@ fn hello_u16_list(hello: &HelloParts, ext_type: u16) -> Vec<u16> {
         .collect()
 }
 
-fn hello_key_shares(hello: &HelloParts) -> Vec<(u16, Vec<u8>)> {
+pub(crate) fn hello_key_shares(hello: &HelloParts) -> Vec<(u16, Vec<u8>)> {
     let Some(data) = ext_data(hello, 51) else {
         return Vec::new();
     };
@@ -462,7 +472,10 @@ fn hello_key_shares(hello: &HelloParts) -> Vec<(u16, Vec<u8>)> {
 
 /// Server key share + shared secret for the selected group
 /// (x25519, X25519MLKEM768, secp256r1, secp384r1, secp521r1).
-fn server_key_share(group: u16, client_share: &[u8]) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
+pub(crate) fn server_key_share(
+    group: u16,
+    client_share: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
     match group {
         29 => {
             let peer: [u8; 32] = client_share
@@ -561,38 +574,255 @@ async fn send_alert(stream: &mut BoxStream, description: u8) {
     let _ = stream.write_all(&record).await;
 }
 
-/// TLS 1.3 server handshake on the decrypted inner hello.
+/// How the ClientHello was classified (RFC 9849 §7):
+/// plain (no ECH offer / kernel-TLS plain inbound), ECH
+/// accepted (inner hello, accept confirmation), or ECH
+/// rejected (outer hello authenticated for the public name,
+/// `retry_configs` carried in EncryptedExtensions so the
+/// client learns the current ECHConfigList).
+pub(crate) enum ServerMode {
+    Plain,
+    EchAccepted,
+    EchRejected { retry_configs: Vec<u8> },
+}
+
+/// Handshake failure with the TLS alert to send first
+/// (TCP path; QUIC maps it to a CRYPTO_ERROR instead).
+pub(crate) struct FlightError {
+    pub(crate) alert: Option<u8>,
+    pub(crate) error: CoreError,
+}
+
+impl FlightError {
+    fn new(alert: u8, message: impl Into<String>) -> Self {
+        Self {
+            alert: Some(alert),
+            error: msg(message.into()),
+        }
+    }
+    fn plain(error: CoreError) -> Self {
+        Self { alert: None, error }
+    }
+}
+
+impl From<CoreError> for FlightError {
+    fn from(error: CoreError) -> Self {
+        Self::plain(error)
+    }
+}
+
+/// ECHConfigList encoding of the configured keys
+/// (retry_configs payload, RFC 9849 §7.1).
+pub(crate) fn ech_config_list(keys: &[EchKey]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for key in keys {
+        list.extend_from_slice(&key.config);
+    }
+    let mut out = (list.len() as u16).to_be_bytes().to_vec();
+    out.extend_from_slice(&list);
+    out
+}
+
+fn client_auth_requested(tls: &option::InboundTlsOptions) -> bool {
+    !matches!(tls.client_authentication.as_str(), "" | "no")
+        || !tls.client_certificate_sha256.is_empty()
+        || !tls.client_certificate_public_key_sha256.is_empty()
+}
+
+fn client_roots_der(tls: &option::InboundTlsOptions) -> Result<Vec<Vec<u8>>, CoreError> {
+    let mut pems: Vec<String> = tls.client_certificate.clone();
+    for path in &tls.client_certificate_path {
+        pems.push(
+            std::fs::read_to_string(path)
+                .map_err(|e| msg(format!("tls: read client certificate: {e}")))?,
+        );
+    }
+    let mut roots = Vec::new();
+    for pem in &pems {
+        roots.extend(crate::tls::pem_blocks(pem, "CERTIFICATE"));
+    }
+    Ok(roots)
+}
+
+/// Subject DN (raw DER) of a certificate, for the
+/// CertificateRequest certificate_authorities extension.
+fn cert_subject_dn(cert: &[u8]) -> Option<Vec<u8>> {
+    use crate::tls13::{der_children, der_content};
+    let outer = der_children(der_content(cert));
+    if outer.len() != 3 {
+        return None;
+    }
+    let tbs = der_children(der_content(outer[0]));
+    let subject_index = if !tbs.is_empty() && tbs[0][0] == 0xa0 {
+        5
+    } else {
+        4
+    };
+    tbs.get(subject_index).map(|dn| dn.to_vec())
+}
+
+const CLIENT_SIGALGS: [u16; 7] = [0x0403, 0x0503, 0x0603, 0x0807, 0x0804, 0x0805, 0x0806];
+
+fn certificate_request_body(tls: &option::InboundTlsOptions) -> Vec<u8> {
+    let mut exts = Vec::new();
+    let mut sigalgs = Vec::new();
+    for scheme in CLIENT_SIGALGS {
+        sigalgs.extend_from_slice(&scheme.to_be_bytes());
+    }
+    let mut data = (sigalgs.len() as u16).to_be_bytes().to_vec();
+    data.extend_from_slice(&sigalgs);
+    exts.extend_from_slice(&13u16.to_be_bytes());
+    exts.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    exts.extend_from_slice(&data);
+    // certificate_authorities (47): CA names from the
+    // configured client roots, like Go's ClientCAs subjects.
+    if let Ok(roots) = client_roots_der(tls) {
+        let mut list = Vec::new();
+        for root in &roots {
+            if let Some(dn) = cert_subject_dn(root) {
+                list.extend_from_slice(&(dn.len() as u16).to_be_bytes());
+                list.extend_from_slice(&dn);
+            }
+        }
+        if !list.is_empty() {
+            let mut data = (list.len() as u16).to_be_bytes().to_vec();
+            data.extend_from_slice(&list);
+            exts.extend_from_slice(&47u16.to_be_bytes());
+            exts.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            exts.extend_from_slice(&data);
+        }
+    }
+    let mut body = vec![0u8]; // empty request context
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+    body
+}
+
+type ServerSigner = (Vec<Vec<u8>>, Box<dyn rustls::sign::Signer>);
+
+/// Certificate chain + signer for the hello: static
+/// certificate/key, or the certificate_provider / legacy
+/// acme provider resolved by SNI+ALPN (std_server.go
+/// GetCertificate; a provider miss fails the handshake,
+/// never falls back to a static certificate).
+fn load_server_signer(
+    tls: &option::InboundTlsOptions,
+    sni: &str,
+    client_alpn: &[String],
+    offered_schemes: &[rustls::SignatureScheme],
+) -> Result<ServerSigner, FlightError> {
+    if let Some(key) = crate::cert_provider::tls_provider_key(tls) {
+        if tls.certificate_provider.is_some() && tls.acme.is_some() {
+            return Err(msg("certificate_provider and acme are mutually exclusive").into());
+        }
+        if tls.insecure {
+            return Err(msg("tls: insecure is unused with certificate_provider").into());
+        }
+        let provider = crate::cert_provider::lookup(&key).ok_or_else(|| {
+            FlightError::plain(msg(format!(
+                "certificate provider not found: {}",
+                key.trim_start_matches('\u{1}')
+            )))
+        })?;
+        let alpn: Vec<Vec<u8>> = client_alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
+        let certified = provider
+            .resolve((!sni.is_empty()).then_some(sni), &alpn)
+            .ok_or_else(|| {
+                FlightError::new(112, format!("tls: no certificate for server name {sni}"))
+            })?;
+        let chain: Vec<Vec<u8>> = certified
+            .cert
+            .iter()
+            .map(|cert| cert.as_ref().to_vec())
+            .collect();
+        let signer = certified
+            .key
+            .choose_scheme(offered_schemes)
+            .ok_or_else(|| msg("tls: no common signature scheme for server key"))?;
+        return Ok((chain, signer));
+    }
+    let cert_pem = read_pem_source(&tls.certificate, &tls.certificate_path, "certificate")?
+        .ok_or_else(|| msg("tls: missing certificate"))?;
+    let key_pem =
+        read_pem_source(&tls.key, &tls.key_path, "key")?.ok_or_else(|| msg("tls: missing key"))?;
+    let chain = crate::tls::pem_blocks(&cert_pem, "CERTIFICATE");
+    if chain.is_empty() {
+        return Err(msg("tls: failed to parse certificate").into());
+    }
+    let key_der = crate::tls::pem_blocks(&key_pem, "")
+        .into_iter()
+        .next()
+        .ok_or_else(|| msg("tls: failed to parse key"))?;
+    let key = rustls::pki_types::PrivateKeyDer::try_from(key_der)
+        .map_err(|e| msg(format!("tls: parse key: {e}")))?;
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
+        .map_err(|e| msg(format!("tls: key pair: {e}")))?;
+    let signer = signing_key
+        .choose_scheme(offered_schemes)
+        .ok_or_else(|| msg("tls: no common signature scheme for server key"))?;
+    Ok((chain, signer))
+}
+
+/// Everything a server handshake produces before the client
+/// flight is read: shared by the TCP record layer here and
+/// the QUIC crypto session (ech_quic.rs).
+pub(crate) struct ServerFlight {
+    pub(crate) server_hello: Vec<u8>,
+    /// EncryptedExtensions..Finished handshake messages.
+    pub(crate) flight: Vec<u8>,
+    pub(crate) suite: Suite,
+    pub(crate) client_hs: Vec<u8>,
+    pub(crate) server_hs: Vec<u8>,
+    pub(crate) client_app: Vec<u8>,
+    pub(crate) server_app: Vec<u8>,
+    pub(crate) selected_alpn: Option<String>,
+    /// Transcript through the server Finished.
+    pub(crate) transcript: Vec<u8>,
+    /// Exporter master secret (RFC 8446 7.5).
+    pub(crate) exporter_secret: Vec<u8>,
+}
+
+/// Build the TLS 1.3 server flight for a classified
+/// ClientHello. `extra_ee` carries transport-specific
+/// EncryptedExtensions (QUIC transport parameters, 0x39).
+/// No HelloRetryRequest is generated: a key share for
+/// x25519 / X25519MLKEM768 / secp256r1 / secp384r1 /
+/// secp521r1 must be present, as Go/rustls clients send.
 #[allow(clippy::too_many_arguments)]
-async fn ech_accept(
-    mut stream: BoxStream,
+pub(crate) fn build_server_flight(
     tls: &option::InboundTlsOptions,
     default_alpn: &[&str],
-    inner_message: Vec<u8>,
-    inner: HelloParts,
-    outer_session_id: Vec<u8>,
-) -> Result<(BoxStream, Option<String>), CoreError> {
-    // supported_versions must offer TLS 1.3 (ECH requires it).
-    if !hello_u16_list(&inner, 43).contains(&0x0304) {
-        send_alert(&mut stream, 70).await; // protocol_version
-        return Err(msg("tls ech: inner hello does not offer TLS 1.3"));
+    hello_message: &[u8],
+    hello: &HelloParts,
+    mode: &ServerMode,
+    extra_ee: &[(u16, Vec<u8>)],
+    alpn_required: bool,
+) -> Result<ServerFlight, FlightError> {
+    if !hello_u16_list(hello, 43).contains(&0x0304) {
+        return Err(FlightError::new(
+            70, // protocol_version
+            "tls: client hello does not offer TLS 1.3",
+        ));
     }
-    // SNI policy on the inner name (std_server.go).
-    let sni = hello_sni(&inner);
+    // SNI policy on the (inner, when ECH accepted) name.
+    let sni = hello_sni(hello);
     if tls.reject_unknown_sni {
         let mut names = tls.server_names.clone();
         if let Some(name) = &tls.server_name {
             names.push(name.clone());
         }
         if !names.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(&sni)) {
-            send_alert(&mut stream, 112).await; // unrecognized_name
-            return Err(msg(format!("tls ech: unknown server name {sni}")));
+            return Err(FlightError::new(
+                112, // unrecognized_name
+                format!("tls: unknown server name {sni}"),
+            ));
         }
     }
-    // Cipher suite: server preference, honoring cipher_suites
-    // name filter like tls_server_config.
+    // Cipher suite: server preference, honoring the
+    // cipher_suites name filter like tls_server_config.
     let suite = [0x1301u16, 0x1303, 0x1302]
         .into_iter()
-        .filter(|id| inner.cipher_suites.contains(id))
+        .filter(|id| hello.cipher_suites.contains(id))
         .find(|id| {
             tls.cipher_suites.is_empty()
                 || tls.cipher_suites.iter().any(|name| {
@@ -606,8 +836,10 @@ async fn ech_accept(
         })
         .and_then(Suite::from_id);
     let Some(suite) = suite else {
-        send_alert(&mut stream, 40).await; // handshake_failure
-        return Err(msg("tls ech: no common TLS 1.3 cipher suite"));
+        return Err(FlightError::new(
+            40, // handshake_failure
+            "tls: no common TLS 1.3 cipher suite",
+        ));
     };
     let suite_id = match suite {
         Suite::Aes128Sha256 => 0x1301u16,
@@ -616,7 +848,7 @@ async fn ech_accept(
     };
     // Key share: prefer x25519, then X25519MLKEM768, P-256,
     // P-384, P-521, honoring curve_preferences names.
-    let shares = hello_key_shares(&inner);
+    let shares = hello_key_shares(hello);
     let curve_allowed = |group: u16| {
         tls.curve_preferences.is_empty()
             || tls.curve_preferences.iter().any(|name| {
@@ -641,21 +873,33 @@ async fn ech_accept(
                 .map(|(_, share)| (group, share.clone()))
         });
     let Some((group, client_share)) = selected else {
-        send_alert(&mut stream, 40).await;
-        return Err(msg(
-            "tls ech: no supported key share in inner hello (HelloRetryRequest unimplemented)",
+        return Err(FlightError::new(
+            40,
+            "tls: no supported key share in client hello (HelloRetryRequest unimplemented)",
         ));
     };
     let (server_share, shared) = server_key_share(group, &client_share)?;
-    // ALPN: configured list wins, else caller default; empty
-    // means no ALPN selection (rustls server behavior).
+    // ALPN: configured list wins, else caller default. A
+    // pure acme-tls/1 offer to a provider inbound selects
+    // the challenge protocol (std_server.go).
+    let client_alpn = hello_alpn(hello);
+    let acme_offer = client_alpn == ["acme-tls/1"]
+        && crate::cert_provider::tls_provider_key(tls)
+            .and_then(|key| crate::cert_provider::lookup(&key))
+            .is_some_and(|provider| {
+                provider
+                    .acme_next_protos()
+                    .iter()
+                    .any(|proto| proto == "acme-tls/1")
+            });
     let server_alpn: Vec<String> = if tls.alpn.is_empty() {
         default_alpn.iter().map(|s| s.to_string()).collect()
     } else {
         tls.alpn.clone()
     };
-    let client_alpn = hello_alpn(&inner);
-    let selected_alpn = if server_alpn.is_empty() {
+    let selected_alpn = if acme_offer {
+        Some("acme-tls/1".to_string())
+    } else if server_alpn.is_empty() {
         None
     } else {
         match server_alpn
@@ -664,52 +908,47 @@ async fn ech_accept(
             .cloned()
         {
             Some(alpn) => Some(alpn),
-            None if client_alpn.is_empty() => None,
+            None if client_alpn.is_empty() && !alpn_required => None,
             None => {
-                send_alert(&mut stream, 120).await; // no_application_protocol
-                return Err(msg("tls ech: no common ALPN protocol"));
+                return Err(FlightError::new(
+                    120, // no_application_protocol
+                    "tls: no common ALPN protocol",
+                ));
             }
         }
     };
-    // Certificate + signer (same sources as tls_server_config).
-    let cert_pem = read_pem_source(&tls.certificate, &tls.certificate_path, "certificate")?
-        .ok_or_else(|| msg("tls: missing certificate"))?;
-    let key_pem =
-        read_pem_source(&tls.key, &tls.key_path, "key")?.ok_or_else(|| msg("tls: missing key"))?;
-    let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
-        crate::tls::pem_blocks(&cert_pem, "CERTIFICATE")
-            .into_iter()
-            .map(rustls::pki_types::CertificateDer::from)
-            .collect();
-    if chain.is_empty() {
-        return Err(msg("tls: failed to parse certificate"));
-    }
-    let key_der = crate::tls::pem_blocks(&key_pem, "")
-        .into_iter()
-        .next()
-        .ok_or_else(|| msg("tls: failed to parse key"))?;
-    let key = rustls::pki_types::PrivateKeyDer::try_from(key_der)
-        .map_err(|e| msg(format!("tls: parse key: {e}")))?;
-    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
-        .map_err(|e| msg(format!("tls: key pair: {e}")))?;
-    let offered_schemes: Vec<rustls::SignatureScheme> = hello_u16_list(&inner, 13)
+    let offered_schemes: Vec<rustls::SignatureScheme> = hello_u16_list(hello, 13)
         .into_iter()
         .map(rustls::SignatureScheme::from)
         .collect();
-    let signer = signing_key
-        .choose_scheme(&offered_schemes)
-        .ok_or_else(|| msg("tls ech: no common signature scheme for server key"))?;
+    let (chain, signer) = load_server_signer(tls, &sni, &client_alpn, &offered_schemes)?;
+    if client_auth_requested(tls)
+        && matches!(
+            tls.client_authentication.as_str(),
+            "require-and-verify" | "verify-if-given"
+        )
+        && tls.client_certificate_sha256.is_empty()
+        && tls.client_certificate_public_key_sha256.is_empty()
+        && client_roots_der(tls)?.is_empty()
+    {
+        return Err(msg(format!(
+            "tls: client_authentication {} requires client_certificate roots",
+            tls.client_authentication
+        ))
+        .into());
+    }
 
-    // ServerHello with ECH accept confirmation (§7.2):
-    // confirmation = HKDF-Expand-Label(HKDF-Extract(0,
-    // ClientHelloInner.random), "ech accept confirmation",
-    // transcript_ech_conf, 8), transcript over inner hello +
-    // ServerHello with the last 8 random bytes zeroed.
+    // ServerHello; ECH accept confirmation (§7.2) when the
+    // inner hello was accepted: confirmation =
+    // HKDF-Expand-Label(HKDF-Extract(0, inner.random),
+    // "ech accept confirmation", transcript_ech_conf, 8),
+    // transcript over inner hello + ServerHello with the
+    // last 8 random bytes zeroed.
     let mut sh_body = vec![0x03, 0x03];
     let mut server_random = rand_bytes(32);
     sh_body.extend_from_slice(&server_random);
-    sh_body.push(outer_session_id.len() as u8);
-    sh_body.extend_from_slice(&outer_session_id);
+    sh_body.push(hello.session_id.len() as u8);
+    sh_body.extend_from_slice(&hello.session_id);
     sh_body.extend_from_slice(&suite_id.to_be_bytes());
     sh_body.push(0); // compression
     let mut sh_exts = Vec::new();
@@ -727,14 +966,13 @@ async fn ech_accept(
     let mut server_hello = vec![2u8];
     server_hello.extend_from_slice(&(sh_body.len() as u32).to_be_bytes()[1..]);
     server_hello.extend_from_slice(&sh_body);
-    {
+    if matches!(mode, ServerMode::EchAccepted) {
         let mut conf_hello = server_hello.clone();
-        // Random is at message offset 4 + 2; zero its last 8.
         conf_hello[4 + 2 + 24..4 + 2 + 32].fill(0);
-        let mut conf_transcript = inner_message.clone();
+        let mut conf_transcript = hello_message.to_vec();
         conf_transcript.extend_from_slice(&conf_hello);
         let zeros = vec![0u8; suite.hash_len()];
-        let secret = suite.hkdf_extract(&zeros, &inner.random);
+        let secret = suite.hkdf_extract(&zeros, &hello.random);
         let confirmation = suite.expand_label(
             &secret,
             "ech accept confirmation",
@@ -744,7 +982,7 @@ async fn ech_accept(
         server_random[24..].copy_from_slice(&confirmation);
         server_hello[4 + 2 + 24..4 + 2 + 32].copy_from_slice(&confirmation);
     }
-    let mut transcript = inner_message;
+    let mut transcript = hello_message.to_vec();
     transcript.extend_from_slice(&server_hello);
     let zeros = vec![0u8; suite.hash_len()];
     let early = suite.hkdf_extract(&zeros, &zeros);
@@ -753,20 +991,29 @@ async fn ech_accept(
     let client_hs = suite.derive_secret(&handshake_secret, "c hs traffic", &transcript);
     let server_hs = suite.derive_secret(&handshake_secret, "s hs traffic", &transcript);
 
-    // EncryptedExtensions: ALPN + server_name acknowledgement.
+    // EncryptedExtensions: server_name acknowledgement,
+    // ALPN, ECH retry_configs on rejection, transport extras.
     let mut ee_exts = Vec::new();
+    let push_ext = |ee_exts: &mut Vec<u8>, ext_type: u16, data: &[u8]| {
+        ee_exts.extend_from_slice(&ext_type.to_be_bytes());
+        ee_exts.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        ee_exts.extend_from_slice(data);
+    };
     if !sni.is_empty() {
-        ee_exts.extend_from_slice(&0u16.to_be_bytes());
-        ee_exts.extend_from_slice(&0u16.to_be_bytes());
+        push_ext(&mut ee_exts, 0, &[]);
     }
     if let Some(alpn) = &selected_alpn {
         let mut list = vec![alpn.len() as u8];
         list.extend_from_slice(alpn.as_bytes());
         let mut data = (list.len() as u16).to_be_bytes().to_vec();
         data.extend_from_slice(&list);
-        ee_exts.extend_from_slice(&16u16.to_be_bytes());
-        ee_exts.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        ee_exts.extend_from_slice(&data);
+        push_ext(&mut ee_exts, 16, &data);
+    }
+    if let ServerMode::EchRejected { retry_configs } = mode {
+        push_ext(&mut ee_exts, EXT_ECH, retry_configs);
+    }
+    for (ext_type, data) in extra_ee {
+        push_ext(&mut ee_exts, *ext_type, data);
     }
     let mut flight = Vec::new();
     let push_msg = |flight: &mut Vec<u8>, msg_type: u8, body: &[u8]| {
@@ -778,6 +1025,15 @@ async fn ech_accept(
     ee_body.extend_from_slice(&ee_exts);
     push_msg(&mut flight, 8, &ee_body);
     transcript.extend_from_slice(&flight);
+
+    // CertificateRequest when client authentication is
+    // configured (also under ECH: the request travels in
+    // the encrypted flight, the inner SNI stays hidden).
+    if client_auth_requested(tls) {
+        let start = flight.len();
+        push_msg(&mut flight, 13, &certificate_request_body(tls));
+        transcript.extend_from_slice(&flight[start..]);
+    }
 
     // Certificate.
     let mut cert_list = Vec::new();
@@ -800,7 +1056,7 @@ async fn ech_accept(
     signed.extend_from_slice(&suite.hash(&transcript));
     let signature = signer
         .sign(&signed)
-        .map_err(|e| msg(format!("tls ech: sign CertificateVerify: {e}")))?;
+        .map_err(|e| msg(format!("tls: sign CertificateVerify: {e}")))?;
     let mut cv_body = u16::from(signer.scheme()).to_be_bytes().to_vec();
     cv_body.extend_from_slice(&(signature.len() as u16).to_be_bytes());
     cv_body.extend_from_slice(&signature);
@@ -815,14 +1071,210 @@ async fn ech_accept(
     push_msg(&mut flight, 20, &verify_data);
     transcript.extend_from_slice(&flight[fin_start..]);
 
+    let derived = suite.derive_secret(&handshake_secret, "derived", &[]);
+    let master = suite.hkdf_extract(&derived, &zeros);
+    let client_app = suite.derive_secret(&master, "c ap traffic", &transcript);
+    let server_app = suite.derive_secret(&master, "s ap traffic", &transcript);
+    let exporter_secret = suite.derive_secret(&master, "exp master", &transcript);
+    Ok(ServerFlight {
+        server_hello,
+        flight,
+        suite,
+        client_hs,
+        server_hs,
+        client_app,
+        server_app,
+        selected_alpn,
+        transcript,
+        exporter_secret,
+    })
+}
+
+/// Verify the client flight ([Certificate,
+/// CertificateVerify,] Finished) against the configured
+/// client authentication (std_server.go ClientAuth mapping,
+/// same modes as tls_server_config; pins replace chain
+/// verification like ClientPinVerifier there).
+pub(crate) fn verify_client_flight(
+    tls: &option::InboundTlsOptions,
+    suite: Suite,
+    transcript_through_server_finished: &[u8],
+    client_hs: &[u8],
+    messages: &[(u8, Vec<u8>)],
+) -> Result<(), FlightError> {
+    let mut transcript = transcript_through_server_finished.to_vec();
+    let mut client_certs: Vec<Vec<u8>> = Vec::new();
+    let mut saw_certificate = false;
+    let mut saw_verify = false;
+    let mut saw_finished = false;
+    for (msg_type, body) in messages {
+        let mut raw = vec![*msg_type];
+        raw.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        raw.extend_from_slice(body);
+        match msg_type {
+            11 => {
+                saw_certificate = true;
+                let mut r = Reader::new(body);
+                r.vec8()?;
+                let list = r.vec24()?.to_vec();
+                let mut lr = Reader::new(&list);
+                while lr.pos < list.len() {
+                    client_certs.push(lr.vec24()?.to_vec());
+                    lr.vec16()?;
+                }
+                transcript.extend_from_slice(&raw);
+            }
+            15 => {
+                saw_verify = true;
+                if client_certs.is_empty() {
+                    return Err(FlightError::new(
+                        40,
+                        "tls: client CertificateVerify without certificate",
+                    ));
+                }
+                let mut r = Reader::new(body);
+                let scheme = r.u16()?;
+                if !CLIENT_SIGALGS.contains(&scheme) {
+                    return Err(FlightError::new(
+                        40,
+                        format!("tls: client CertificateVerify scheme {scheme:#06x} not offered"),
+                    ));
+                }
+                let signature = r.vec16()?.to_vec();
+                crate::tls13::verify_cv_signature(
+                    &client_certs,
+                    scheme,
+                    &signature,
+                    &transcript,
+                    suite,
+                    true,
+                )
+                .map_err(|e| FlightError {
+                    alert: Some(51), // decrypt_error
+                    error: e,
+                })?;
+                transcript.extend_from_slice(&raw);
+            }
+            20 => {
+                let finished_key = suite.expand_label(client_hs, "finished", &[], suite.hash_len());
+                let expected = suite.hmac(&finished_key, &suite.hash(&transcript));
+                if body != &expected {
+                    return Err(FlightError::new(
+                        51,
+                        "tls: client Finished verification failed",
+                    ));
+                }
+                saw_finished = true;
+                transcript.extend_from_slice(&raw);
+            }
+            other => {
+                return Err(FlightError::new(
+                    10, // unexpected_message
+                    format!("tls: unexpected client handshake message {other}"),
+                ));
+            }
+        }
+    }
+    if !saw_finished {
+        return Err(msg("tls: client flight missing Finished").into());
+    }
+    if !client_auth_requested(tls) {
+        return Ok(());
+    }
+    let has_pins = !tls.client_certificate_sha256.is_empty()
+        || !tls.client_certificate_public_key_sha256.is_empty();
+    let mode = tls.client_authentication.as_str();
+    let cert_required = has_pins || matches!(mode, "require-and-verify" | "require-any");
+    if cert_required && client_certs.is_empty() {
+        return Err(FlightError::new(
+            116, // certificate_required
+            "tls: client certificate required",
+        ));
+    }
+    if !client_certs.is_empty() && !saw_verify {
+        return Err(FlightError::new(
+            40,
+            "tls: client certificate without CertificateVerify",
+        ));
+    }
+    let _ = saw_certificate;
+    if client_certs.is_empty() {
+        return Ok(());
+    }
+    if has_pins {
+        let cert_pins = crate::tls13::decode_pins(&tls.client_certificate_sha256)?;
+        let spki_pins = crate::tls13::decode_pins(&tls.client_certificate_public_key_sha256)?;
+        crate::tls13::verify_pinned(&cert_pins, &spki_pins, &client_certs).map_err(|e| {
+            FlightError {
+                alert: Some(48), // unknown_ca
+                error: e,
+            }
+        })?;
+        return Ok(());
+    }
+    if matches!(mode, "require-and-verify" | "verify-if-given") {
+        let roots = client_roots_der(tls)?;
+        let anchors = crate::tls13::anchors_for_roots(&roots);
+        let ee_der = rustls::pki_types::CertificateDer::from(client_certs[0].clone());
+        let ee = webpki::EndEntityCert::try_from(&ee_der)
+            .map_err(|e| msg(format!("tls: client certificate: {e}")))?;
+        let intermediates: Vec<rustls::pki_types::CertificateDer> = client_certs[1..]
+            .iter()
+            .map(|c| rustls::pki_types::CertificateDer::from(c.clone()))
+            .collect();
+        let anchor_refs: &[rustls::pki_types::TrustAnchor<'_>] = &anchors;
+        ee.verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            anchor_refs,
+            &intermediates,
+            rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_nanos(
+                common::unix_now_nanos() as u64,
+            )),
+            webpki::KeyUsage::client_auth(),
+            None,
+            None,
+        )
+        .map_err(|e| FlightError {
+            alert: Some(48),
+            error: msg(format!("tls: client certificate verify: {e}")),
+        })?;
+    }
+    // request / require-any: CertificateVerify (checked
+    // above) is the only proof, matching Go
+    // RequestClientCert / RequireAnyClientCert.
+    Ok(())
+}
+
+/// TLS 1.3 server handshake over TCP for a classified
+/// ClientHello (plain / ECH accepted / ECH rejected),
+/// honoring client authentication and kernel_tx/kernel_rx.
+async fn tls13_server_accept(
+    mut stream: BoxStream,
+    tls: &option::InboundTlsOptions,
+    default_alpn: &[&str],
+    hello_message: Vec<u8>,
+    hello: HelloParts,
+    mode: ServerMode,
+) -> Result<(BoxStream, Option<String>), CoreError> {
+    let flight =
+        match build_server_flight(tls, default_alpn, &hello_message, &hello, &mode, &[], false) {
+            Ok(flight) => flight,
+            Err(e) => {
+                if let Some(alert) = e.alert {
+                    send_alert(&mut stream, alert).await;
+                }
+                return Err(e.error);
+            }
+        };
+    let suite = flight.suite;
     // Send ServerHello + CCS + encrypted flight (record-split).
     let mut out = vec![HANDSHAKE, 0x03, 0x03];
-    out.extend_from_slice(&(server_hello.len() as u16).to_be_bytes());
-    out.extend_from_slice(&server_hello);
+    out.extend_from_slice(&(flight.server_hello.len() as u16).to_be_bytes());
+    out.extend_from_slice(&flight.server_hello);
     out.extend_from_slice(&[CHANGE_CIPHER_SPEC, 0x03, 0x03, 0, 1, 1]);
-    let server_key = suite.expand_label(&server_hs, "key", &[], suite.key_len());
-    let server_iv = suite.expand_label(&server_hs, "iv", &[], 12);
-    for (server_seq, chunk) in flight.chunks(16 * 1024 - 64).enumerate() {
+    let server_key = suite.expand_label(&flight.server_hs, "key", &[], suite.key_len());
+    let server_iv = suite.expand_label(&flight.server_hs, "iv", &[], 12);
+    for (server_seq, chunk) in flight.flight.chunks(16 * 1024 - 64).enumerate() {
         let mut inner_plain = chunk.to_vec();
         inner_plain.push(HANDSHAKE);
         let header = record_header(APPLICATION_DATA, inner_plain.len() + 16);
@@ -839,57 +1291,84 @@ async fn ech_accept(
     }
     stream.write_all(&out).await?;
 
-    // Client Finished; skip CCS and any 0-RTT early-data
-    // records (encrypted under early keys, undecryptable here).
-    let client_key = suite.expand_label(&client_hs, "key", &[], suite.key_len());
-    let client_iv = suite.expand_label(&client_hs, "iv", &[], 12);
+    // Client flight; skip CCS and any 0-RTT early-data
+    // records (encrypted under early keys, undecryptable
+    // here) before the first handshake record decrypts.
+    let client_key = suite.expand_label(&flight.client_hs, "key", &[], suite.key_len());
+    let client_iv = suite.expand_label(&flight.client_hs, "iv", &[], 12);
+    let mut messages: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut seq: u64 = 0;
     let mut skipped_early = 0usize;
-    loop {
+    'read: loop {
         let (content_type, payload) = read_record(&mut stream).await?;
         match content_type {
             CHANGE_CIPHER_SPEC => continue,
             APPLICATION_DATA => {
                 let header = record_header(APPLICATION_DATA, payload.len());
-                let plain = match suite.aead(&client_key, &client_iv, 0, &header, &payload, false) {
+                let plain = match suite.aead(&client_key, &client_iv, seq, &header, &payload, false)
+                {
                     Ok(plain) => plain,
-                    Err(_) => {
+                    Err(_) if seq == 0 => {
                         skipped_early += 1;
                         if skipped_early > 1024 {
-                            return Err(msg("tls ech: too many early-data records"));
+                            return Err(msg("tls: too many early-data records"));
                         }
                         continue;
                     }
+                    Err(e) => return Err(e),
                 };
+                seq += 1;
                 let (content, inner_type) = strip_inner(&plain)?;
                 if inner_type != HANDSHAKE {
-                    return Err(msg("tls ech: expected client Finished"));
+                    return Err(msg("tls: expected client handshake flight"));
                 }
-                // Finished may share the record with nothing
-                // else in practice; verify the first message.
-                let mut r = Reader::new(content);
-                if r.u8()? != 20 {
-                    return Err(msg("tls ech: expected client Finished"));
+                pending.extend_from_slice(content);
+                if pending.len() > 256 * 1024 {
+                    return Err(msg("tls: client flight too large"));
                 }
-                let verify = r.vec24()?.to_vec();
-                let finished_key =
-                    suite.expand_label(&client_hs, "finished", &[], suite.hash_len());
-                let expected = suite.hmac(&finished_key, &suite.hash(&transcript));
-                if verify != expected {
-                    return Err(msg("tls ech: client Finished verification failed"));
+                while pending.len() >= 4 {
+                    let msg_len =
+                        u32::from_be_bytes([0, pending[1], pending[2], pending[3]]) as usize;
+                    if pending.len() < 4 + msg_len {
+                        break;
+                    }
+                    let message: Vec<u8> = pending.drain(..4 + msg_len).collect();
+                    let done = message[0] == 20;
+                    messages.push((message[0], message[4..].to_vec()));
+                    if done {
+                        break 'read;
+                    }
                 }
-                break;
             }
-            _ => return Err(msg("tls ech: unexpected record before client Finished")),
+            _ => return Err(msg("tls: unexpected record before client Finished")),
         }
     }
-    let derived = suite.derive_secret(&handshake_secret, "derived", &[]);
-    let master = suite.hkdf_extract(&derived, &zeros);
-    let client_app = suite.derive_secret(&master, "c ap traffic", &transcript);
-    let server_app = suite.derive_secret(&master, "s ap traffic", &transcript);
-    let app_client_key = suite.expand_label(&client_app, "key", &[], suite.key_len());
-    let app_client_iv = suite.expand_label(&client_app, "iv", &[], 12);
-    let app_server_key = suite.expand_label(&server_app, "key", &[], suite.key_len());
-    let app_server_iv = suite.expand_label(&server_app, "iv", &[], 12);
+    if let Err(e) =
+        verify_client_flight(tls, suite, &flight.transcript, &flight.client_hs, &messages)
+    {
+        if let Some(alert) = e.alert {
+            send_alert(&mut stream, alert).await;
+        }
+        return Err(e.error);
+    }
+    if tls.kernel_tx || tls.kernel_rx {
+        return Ok((
+            crate::ktls::wrap(
+                stream,
+                suite,
+                flight.server_app,
+                flight.client_app,
+                tls.kernel_tx,
+                tls.kernel_rx,
+            )?,
+            flight.selected_alpn,
+        ));
+    }
+    let app_client_key = suite.expand_label(&flight.client_app, "key", &[], suite.key_len());
+    let app_client_iv = suite.expand_label(&flight.client_app, "iv", &[], 12);
+    let app_server_key = suite.expand_label(&flight.server_app, "key", &[], suite.key_len());
+    let app_server_iv = suite.expand_label(&flight.server_app, "iv", &[], 12);
     // app_bridge writes with its `client` keys and reads with
     // its `server` keys (client perspective); swap.
     Ok((
@@ -900,13 +1379,14 @@ async fn ech_accept(
             (app_client_key, app_client_iv),
             Vec::new(),
         ),
-        selected_alpn,
+        flight.selected_alpn,
     ))
 }
 
-/// Accept one inbound TLS connection honoring server ECH.
-/// Without ECH this is tls_server_config + tls_accept_alpn.
-/// Explicit min_version/max_version 1.0/1.1 dispatches to the
+/// Accept one inbound TLS connection honoring server ECH
+/// and kernel_tx/kernel_rx. Without either this is
+/// tls_server_config + tls_accept_alpn. Explicit
+/// min_version/max_version 1.0/1.1 dispatches to the
 /// optional legacy backend (feature `legacy-tls`, default
 /// off) before either; the default minimum stays TLS 1.2.
 pub async fn tls_accept_options(
@@ -929,6 +1409,9 @@ pub async fn tls_accept_options(
         }
         if tls.reality.as_ref().is_some_and(|r| r.enabled) {
             conflicts.push("reality");
+        }
+        if tls.kernel_tx || tls.kernel_rx {
+            conflicts.push("kernel_tx/kernel_rx");
         }
         if !conflicts.is_empty() {
             return Err(msg(format!(
@@ -958,11 +1441,22 @@ pub async fn tls_accept_options(
         }
     }
     crate::tls_dispatch::resolve_server_versions(&tls.min_version, &tls.max_version)?;
-    if !tls.ech_enabled {
+    let kernel = tls.kernel_tx || tls.kernel_rx;
+    if kernel && tls.max_version == "1.2" {
+        return Err(msg(
+            "tls kernel_tx/kernel_rx (kTLS) requires TLS 1.3 (max_version is 1.2)",
+        ));
+    }
+    if kernel && tls.reality.as_ref().is_some_and(|r| r.enabled) {
+        return Err(msg(
+            "tls kernel_tx/kernel_rx (kTLS) cannot be combined with reality",
+        ));
+    }
+    if !tls.ech_enabled && !kernel {
         let config = crate::tls::tls_server_config(tls, default_alpn)?;
         return crate::tls::tls_accept_alpn(stream, config, handshake_timeout).await;
     }
-    let accept = ech_accept_outer(stream, tls, default_alpn);
+    let accept = tls13_accept_outer(stream, tls, default_alpn);
     match handshake_timeout {
         Some(timeout) if !timeout.is_zero() => tokio::time::timeout(timeout, accept)
             .await
@@ -971,26 +1465,24 @@ pub async fn tls_accept_options(
     }
 }
 
-async fn ech_accept_outer(
+/// Read and classify the first ClientHello, then complete
+/// the hand-written TLS 1.3 handshake (ECH accepted /
+/// rejected with retry_configs / plain kernel-TLS), or
+/// replay verbatim into rustls when the connection needs
+/// none of that (no ECH offer and no kTLS: TLS 1.2 clients
+/// keep working on an ECH inbound, as upstream).
+async fn tls13_accept_outer(
     mut stream: BoxStream,
     tls: &option::InboundTlsOptions,
     default_alpn: &[&str],
 ) -> Result<(BoxStream, Option<String>), CoreError> {
+    let kernel = tls.kernel_tx || tls.kernel_rx;
     // Combinations this path cannot honor, listed together.
     let mut problems = Vec::new();
-    if tls.reality.as_ref().is_some_and(|r| r.enabled) {
+    if tls.ech_enabled && tls.reality.as_ref().is_some_and(|r| r.enabled) {
         problems.push("reality with ech");
     }
-    if tls.certificate_provider.is_some() || tls.acme.is_some() {
-        problems.push("certificate_provider/acme with ech");
-    }
-    if !matches!(tls.client_authentication.as_str(), "" | "no")
-        || !tls.client_certificate_sha256.is_empty()
-        || !tls.client_certificate_public_key_sha256.is_empty()
-    {
-        problems.push("client_authentication with ech");
-    }
-    if tls.max_version == "1.2" || tls.min_version == "1.0" || tls.min_version == "1.1" {
+    if tls.ech_enabled && tls.max_version == "1.2" {
         problems.push("tls version below 1.3 with ech");
     }
     if !problems.is_empty() {
@@ -999,9 +1491,16 @@ async fn ech_accept_outer(
             problems.join(", ")
         )));
     }
-    let keys = parse_ech_keys(tls)?;
+    if kernel {
+        crate::ktls::require_bare_tcp(&stream)?;
+    }
+    let keys = if tls.ech_enabled {
+        parse_ech_keys(tls)?
+    } else {
+        Vec::new()
+    };
     // Read the first handshake message (ClientHello), keeping
-    // the raw records for verbatim replay on ECH rejection.
+    // the raw records for verbatim replay into rustls.
     let mut raw_records = Vec::new();
     let mut message = Vec::new();
     loop {
@@ -1009,16 +1508,16 @@ async fn ech_accept_outer(
         stream
             .read_exact(&mut header)
             .await
-            .map_err(|e| msg(format!("tls ech: read ClientHello: {e}")))?;
+            .map_err(|e| msg(format!("tls: read ClientHello: {e}")))?;
         let len = u16::from_be_bytes([header[3], header[4]]) as usize;
         if len > 64 * 1024 {
-            return Err(msg("tls ech: ClientHello record too large"));
+            return Err(msg("tls: ClientHello record too large"));
         }
         let mut payload = vec![0u8; len];
         stream
             .read_exact(&mut payload)
             .await
-            .map_err(|e| msg(format!("tls ech: read ClientHello: {e}")))?;
+            .map_err(|e| msg(format!("tls: read ClientHello: {e}")))?;
         raw_records.extend_from_slice(&header);
         raw_records.extend_from_slice(&payload);
         if header[0] != HANDSHAKE {
@@ -1033,7 +1532,7 @@ async fn ech_accept_outer(
             }
         }
         if message.len() > 256 * 1024 {
-            return Err(msg("tls ech: ClientHello too large"));
+            return Err(msg("tls: ClientHello too large"));
         }
     }
     let replay = |stream: BoxStream, raw_records: Vec<u8>| PrependStream {
@@ -1046,29 +1545,52 @@ async fn ech_accept_outer(
         None
     };
     let Some(outer) = outer else {
+        if kernel {
+            return Err(msg("tls kernel_tx/kernel_rx (kTLS): malformed ClientHello"));
+        }
         let config = crate::tls::tls_server_config(tls, default_alpn)?;
         return crate::tls::tls_accept_alpn(Box::pin(replay(stream, raw_records)), config, None)
             .await;
     };
-    match decrypt_ech(&message, &outer, &keys) {
-        Some((inner_message, inner)) => {
-            ech_accept(
+    if tls.ech_enabled {
+        if let Some((inner_message, inner)) = decrypt_ech(&message, &outer, &keys) {
+            return tls13_server_accept(
                 stream,
                 tls,
                 default_alpn,
                 inner_message,
                 inner,
-                outer.session_id.clone(),
+                ServerMode::EchAccepted,
             )
-            .await
+            .await;
         }
-        None => {
-            // ECH rejected / GREASE / no offer: outer hello
-            // through rustls (no retry_configs, see module doc).
-            let config = crate::tls::tls_server_config(tls, default_alpn)?;
-            crate::tls::tls_accept_alpn(Box::pin(replay(stream, raw_records)), config, None).await
+        let offered_ech = outer.extensions.iter().any(|e| e.ext_type == EXT_ECH);
+        if offered_ech && hello_u16_list(&outer, 43).contains(&0x0304) {
+            // ECH rejected (GREASE, unknown config, or
+            // undecryptable): outer hello authenticated for
+            // the public name, retry_configs in
+            // EncryptedExtensions (RFC 9849 §7.1, Go
+            // crypto/tls echRetryConfigs).
+            return tls13_server_accept(
+                stream,
+                tls,
+                default_alpn,
+                message,
+                outer,
+                ServerMode::EchRejected {
+                    retry_configs: ech_config_list(&keys),
+                },
+            )
+            .await;
         }
     }
+    if kernel {
+        return tls13_server_accept(stream, tls, default_alpn, message, outer, ServerMode::Plain)
+            .await;
+    }
+    // No ECH offer (or a pre-1.3 hello): rustls, verbatim.
+    let config = crate::tls::tls_server_config(tls, default_alpn)?;
+    crate::tls::tls_accept_alpn(Box::pin(replay(stream, raw_records)), config, None).await
 }
 
 #[cfg(test)]
@@ -1094,5 +1616,259 @@ mod tests {
             p521::ecdh::diffie_hellman(client_secret.to_nonzero_scalar(), peer.as_affine());
         assert_eq!(shared, expected.raw_secret_bytes().as_slice());
         assert!(server_key_share(25, &client_share[..65]).is_err());
+    }
+    fn b64_encode(data: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let n = ((chunk[0] as u32) << 16)
+                | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+                | (*chunk.get(2).unwrap_or(&0) as u32);
+            out.push(T[(n >> 18) as usize & 63] as char);
+            out.push(T[(n >> 12) as usize & 63] as char);
+            out.push(if chunk.len() > 1 {
+                T[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                T[n as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    /// (ECH KEYS pem, ECH CONFIGS pem, config list bytes)
+    /// for a fresh X25519 ECH key, public_name example.com.
+    fn ech_key_material() -> (String, String, Vec<u8>) {
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).unwrap();
+        let private = x25519_dalek::StaticSecret::from(secret);
+        let public = x25519_dalek::PublicKey::from(&private);
+        let mut contents = vec![0u8];
+        contents.extend_from_slice(&0x0020u16.to_be_bytes());
+        contents.extend_from_slice(&32u16.to_be_bytes());
+        contents.extend_from_slice(public.as_bytes());
+        contents.extend_from_slice(&12u16.to_be_bytes());
+        for aead in [1u16, 2, 3] {
+            contents.extend_from_slice(&1u16.to_be_bytes());
+            contents.extend_from_slice(&aead.to_be_bytes());
+        }
+        contents.push(0);
+        contents.push(11);
+        contents.extend_from_slice(b"example.com");
+        contents.extend_from_slice(&0u16.to_be_bytes());
+        let mut config = vec![0xfe, 0x0d];
+        config.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+        config.extend_from_slice(&contents);
+        let mut list = (config.len() as u16).to_be_bytes().to_vec();
+        list.extend_from_slice(&config);
+        let mut key_bytes = 32u16.to_be_bytes().to_vec();
+        key_bytes.extend_from_slice(&secret);
+        key_bytes.extend_from_slice(&(config.len() as u16).to_be_bytes());
+        key_bytes.extend_from_slice(&config);
+        (
+            format!(
+                "-----BEGIN ECH KEYS-----\n{}\n-----END ECH KEYS-----",
+                b64_encode(&key_bytes)
+            ),
+            format!(
+                "-----BEGIN ECH CONFIGS-----\n{}\n-----END ECH CONFIGS-----",
+                b64_encode(&list)
+            ),
+            list,
+        )
+    }
+
+    fn ech_server_tls(key_pem: String) -> option::InboundTlsOptions {
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["localhost".into(), "example.com".into()])
+                .unwrap();
+        option::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert.cert.pem()],
+            key: vec![cert.key_pair.serialize_pem()],
+            ech_enabled: true,
+            ech_key: vec![key_pem],
+            ..Default::default()
+        }
+    }
+
+    fn ech_client_tls(config_pem: String) -> option::TlsOptions {
+        option::TlsOptions {
+            enabled: true,
+            insecure: true,
+            server_name: Some("localhost".into()),
+            ech: Some(option::EchOptions {
+                enabled: true,
+                config: vec![config_pem],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    async fn echo_round_trip(
+        server_tls: option::InboundTlsOptions,
+        client_tls: option::TlsOptions,
+    ) -> Result<(), String> {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) =
+                tls_accept_options(Box::pin(server_io), &server_tls, &["h2"], None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let mut buf = [0u8; 5];
+            stream
+                .read_exact(&mut buf)
+                .await
+                .map_err(|e| e.to_string())?;
+            stream.write_all(&buf).await.map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
+        });
+        let mut stream = crate::tls::tls_wrap(Box::pin(client_io), &client_tls, "localhost")
+            .await
+            .map_err(|e| e.to_string())?;
+        stream
+            .write_all(b"hello")
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 5];
+        stream
+            .read_exact(&mut buf)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(&buf, b"hello");
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn ech_rejected_sends_retry_configs() {
+        // Client offers ECH for a different key than the
+        // server holds: the server rejects with
+        // retry_configs in EncryptedExtensions (asserted at
+        // flight level below) and rustls surfaces the
+        // rejection carrying the server's current config,
+        // exactly like Go's ECHRejectionError: the client
+        // retries with the fresh config instead of completing
+        // the outer handshake.
+        let (server_key, server_config, _) = ech_key_material();
+        let (_, client_config, _) = ech_key_material();
+        let server_tls = ech_server_tls(server_key);
+        let result = echo_round_trip(server_tls.clone(), ech_client_tls(client_config)).await;
+        let err = result.expect_err("rejected ECH must surface to the client");
+        assert!(err.contains("ServerRejectedEncryptedClientHello"), "{err}");
+        // Retrying with the retry_configs (the server's
+        // current config) succeeds.
+        echo_round_trip(server_tls, ech_client_tls(server_config))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn ech_rejected_flight_carries_retry_configs() {
+        let (key_pem, _, list) = ech_key_material();
+        let server_tls = ech_server_tls(key_pem.clone());
+        // Minimal outer ClientHello: TLS 1.3, x25519 share,
+        // SNI example.com, ALPN h2.
+        let mut exts = Vec::new();
+        let mut push = |ext_type: u16, data: &[u8]| {
+            exts.extend_from_slice(&ext_type.to_be_bytes());
+            exts.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            exts.extend_from_slice(data);
+        };
+        let mut sni = vec![0u8];
+        sni.extend_from_slice(&11u16.to_be_bytes());
+        sni.extend_from_slice(b"example.com");
+        let mut sni_data = (sni.len() as u16).to_be_bytes().to_vec();
+        sni_data.extend_from_slice(&sni);
+        push(0, &sni_data);
+        push(43, &[2, 0x03, 0x04]);
+        let share = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([3u8; 32]));
+        let mut ks_list = 29u16.to_be_bytes().to_vec();
+        ks_list.extend_from_slice(&32u16.to_be_bytes());
+        ks_list.extend_from_slice(share.as_bytes());
+        let mut ks_data = (ks_list.len() as u16).to_be_bytes().to_vec();
+        ks_data.extend_from_slice(&ks_list);
+        push(51, &ks_data);
+        push(13, &[0, 2, 0x04, 0x03]);
+        push(16, &[0, 3, 2, b'h', b'2']);
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[1u8; 32]);
+        body.push(32);
+        body.extend_from_slice(&[2u8; 32]);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&0x1301u16.to_be_bytes());
+        body.extend_from_slice(&[1, 0]);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let mut message = vec![1u8];
+        message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        message.extend_from_slice(&body);
+        let hello = parse_hello_body(&body).unwrap();
+        let keys = parse_ech_keys(&server_tls).unwrap();
+        let retry = ech_config_list(&keys);
+        assert_eq!(retry, list);
+        let flight = build_server_flight(
+            &server_tls,
+            &["h2"],
+            &message,
+            &hello,
+            &ServerMode::EchRejected {
+                retry_configs: retry.clone(),
+            },
+            &[],
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.error));
+        // First flight message is EncryptedExtensions; its
+        // ech extension must carry the retry config list.
+        assert_eq!(flight.flight[0], 8);
+        let ee_len =
+            u32::from_be_bytes([0, flight.flight[1], flight.flight[2], flight.flight[3]]) as usize;
+        let ee_body = &flight.flight[4..4 + ee_len];
+        let mut r = Reader::new(ee_body);
+        let ee_exts = r.vec16().unwrap().to_vec();
+        let mut er = Reader::new(&ee_exts);
+        let mut found = None;
+        while er.pos < ee_exts.len() {
+            let ext_type = er.u16().unwrap();
+            let data = er.vec16().unwrap().to_vec();
+            if ext_type == EXT_ECH {
+                found = Some(data);
+            }
+        }
+        assert_eq!(found.as_deref(), Some(retry.as_slice()));
+    }
+
+    #[tokio::test]
+    async fn ech_accepted_with_client_authentication() {
+        let (key_pem, config_pem, _) = ech_key_material();
+        // Client CA + leaf with clientAuth EKU.
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["client".to_string()]).unwrap();
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let mut server_tls = ech_server_tls(key_pem);
+        server_tls.client_authentication = "require-and-verify".into();
+        server_tls.client_certificate = vec![ca_cert.pem()];
+        let mut client_tls = ech_client_tls(config_pem.clone());
+        client_tls.client_certificate = vec![leaf_cert.pem()];
+        client_tls.client_key = vec![leaf_key.serialize_pem()];
+        echo_round_trip(server_tls.clone(), client_tls)
+            .await
+            .unwrap();
+
+        // Without a client certificate the same inbound
+        // rejects the handshake (certificate_required).
+        let result = echo_round_trip(server_tls, ech_client_tls(config_pem)).await;
+        assert!(result.is_err(), "missing client cert must fail: {result:?}");
     }
 }

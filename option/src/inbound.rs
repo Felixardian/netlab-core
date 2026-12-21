@@ -190,8 +190,9 @@ pub(crate) fn parse_listen(
     })
 }
 
-/// `option/tls.go` InboundTLSOptions (kernel_tx/rx error
-/// explicitly when set; ech (server ECH decryption), reality,
+/// `option/tls.go` InboundTLSOptions (kernel_tx/rx stored and
+/// honored by the transport kTLS data plane on TCP inbounds;
+/// ech (server ECH decryption), reality,
 /// certificate_provider and legacy acme are implemented in
 /// the transport/engine layers).
 #[derive(Debug, Clone, Default)]
@@ -225,6 +226,9 @@ pub struct InboundTlsOptions {
     pub ech_key: Vec<String>,
     pub ech_key_path: String,
     /// option/tls.go CertificateProvider (tag or inline).
+    /// option/tls.go kernel_tx/kernel_rx (Linux kTLS).
+    pub kernel_tx: bool,
+    pub kernel_rx: bool,
     pub certificate_provider: Option<CertificateProviderRef>,
     /// Legacy option/tls.go ACME (option/tls_acme.go); None
     /// when absent or domain empty (std_server.go).
@@ -283,20 +287,10 @@ pub(crate) fn parse_inbound_tls(
         ],
         &format!("{what}.tls"),
     )?;
-    let mut problems: Vec<String> = Vec::new();
     // cipher_suites/curve_preferences/client pins are enforced
-    // in transport::tls_server_config.
-    for key in ["kernel_tx", "kernel_rx"] {
-        if get_bool(tls, key) {
-            problems.push(key.into());
-        }
-    }
-    if !problems.is_empty() {
-        return Err(invalid(format!(
-            "{what}.tls: unimplemented fields: {}",
-            problems.join(", ")
-        )));
-    }
+    // in transport::tls_server_config; kernel_tx/kernel_rx
+    // are stored and honored (or explicitly rejected per
+    // combination) in transport::ech_server/ktls.
     let min_version = get_str(tls, "min_version").unwrap_or_default();
     let max_version = get_str(tls, "max_version").unwrap_or_default();
     for (name, value) in [("min_version", &min_version), ("max_version", &max_version)] {
@@ -435,6 +429,8 @@ pub(crate) fn parse_inbound_tls(
             "client_certificate_public_key_sha256",
         ),
         reality,
+        kernel_tx: get_bool(tls, "kernel_tx"),
+        kernel_rx: get_bool(tls, "kernel_rx"),
         ech_enabled,
         ech_key,
         ech_key_path,

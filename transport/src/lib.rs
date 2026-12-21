@@ -11,8 +11,10 @@ pub mod boring_utls;
 pub mod brutal;
 pub mod cert_provider;
 pub mod cert_store;
+pub mod ech_quic;
 pub mod ech_server;
 pub mod hpke;
+pub mod ktls;
 #[cfg(feature = "legacy-tls")]
 pub mod legacy_tls;
 pub mod mux;

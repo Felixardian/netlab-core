@@ -1225,11 +1225,10 @@ async fn tls_fields_implemented_and_unimplemented_listed() {
         Ok(_) => panic!("expected error"),
         Err(e) => e.to_string(),
     };
+    // kernel_tx/kernel_rx are implemented (kTLS) and must
+    // not be listed; engine/spoof still error together.
     assert!(
-        err.contains("engine")
-            && err.contains("spoof")
-            && err.contains("kernel_tx")
-            && err.contains("kernel_rx"),
+        err.contains("engine") && err.contains("spoof") && !err.contains("kernel_tx"),
         "{err}"
     );
     // handshake_timeout against a silent server.
@@ -1285,19 +1284,20 @@ async fn tls_fields_implemented_and_unimplemented_listed() {
 /// narrow or ignore.
 #[tokio::test]
 async fn stage5_corners_explicit_errors() {
-    // Inbound kernel TLS: both fields listed at parse.
-    let err = option::parse(
+    // Inbound kernel TLS: both fields parse and are stored
+    // (honored by the transport kTLS data plane on TCP).
+    let options = option::parse(
         r#"{"inbounds":[{"type":"vless","tag":"in","listen":"127.0.0.1","listen_port":0,
              "users":[{"name":"u","uuid":"123e4567-e89b-12d3-a456-426614174000"}],
              "tls":{"enabled":true,"kernel_tx":true,"kernel_rx":true}}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#,
     )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        err.contains("kernel_tx") && err.contains("kernel_rx"),
-        "{err}"
-    );
+    .unwrap();
+    let inbound_tls = match &options.inbounds[0].kind {
+        option::InboundKind::Vless { tls, .. } => tls.clone().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(inbound_tls.kernel_tx && inbound_tls.kernel_rx);
     // Route tls_spoof: parse error naming the field.
     let err = option::parse(
         r#"{"outbounds":[{"type":"direct","tag":"direct"}],
@@ -1349,8 +1349,9 @@ async fn stage5_corners_explicit_errors() {
     // Supported-only lists build.
     tls.cipher_suites = vec!["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into()];
     assert!(transport::tls::tls_server_config(&tls, &["h2"]).is_ok());
-    // Server ECH over QUIC: explicit error at QUIC server
-    // config (TCP inbounds support server ECH).
+    // Server ECH over QUIC is implemented (custom quinn
+    // crypto session); without ECH keys it errors naming
+    // the missing keys, not as unimplemented.
     tls.ech_enabled = true;
     let err = proto::inbound::quic_server::quic_server_config(
         &tls,
@@ -1360,20 +1361,18 @@ async fn stage5_corners_explicit_errors() {
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("server ECH over QUIC unimplemented"), "{err}");
-    // ECH + client authentication combination: explicit
-    // error listing the combination, before any handshake.
+    assert!(err.contains("ECH keys"), "{err}");
+    // ECH + client authentication is implemented on the
+    // hand-written flight; without ECH keys it likewise
+    // errors naming the missing keys before any handshake.
     tls.client_authentication = "require-and-verify".into();
     let (a, _b) = tokio::io::duplex(64);
     let err =
         match transport::ech_server::tls_accept_options(Box::pin(a), &tls, &["h2"], None).await {
-            Ok(_) => panic!("ech + client_authentication must error"),
+            Ok(_) => panic!("ech without keys must error"),
             Err(e) => e.to_string(),
         };
-    assert!(
-        err.contains("unimplemented combinations") && err.contains("client_authentication"),
-        "{err}"
-    );
+    assert!(err.contains("ECH keys"), "{err}");
 }
 
 // ---------- v2ray transports ----------

@@ -13,8 +13,20 @@
 //! extension set/order, GREASE (chrome/edge), ALPN defaults and
 //! padding. Deviations (explicit, not equivalent to utls):
 //! - TLS 1.3 only; a TLS 1.2-only server is rejected (utls parrots
-//!   also offer TLS 1.2). HelloRetryRequest for groups other than
-//!   x25519/secp256r1/X25519MLKEM768 is rejected. Chrome shapes
+//!   also offer TLS 1.2). HelloRetryRequest (RFC 8446 4.1.4) is
+//!   answered for every generatable group (x25519, X25519MLKEM768,
+//!   secp256r1/384r1/521r1) and for cookie-only retries: the
+//!   second ClientHello is derived from the first one's bytes
+//!   (only key_share/cookie/padding change), so GREASE values,
+//!   extension order and the GREASE ECH payload cannot drift
+//!   between the two hellos (illegalClientHelloChange). Under
+//!   REALITY the session-ID authentication is re-sealed over
+//!   the second hello with the same auth key/plaintext and the
+//!   x25519 share is retained next to a non-x25519 selected
+//!   share, so a REALITY-aware server can still authenticate
+//!   (official uTLS keeps the first hello's sealed session ID
+//!   and fails verification after HRR; X2). A second
+//!   HelloRetryRequest aborts, as RFC 8446 requires. Chrome shapes
 //!   send a real X25519MLKEM768 key share (draft-ietf-tls-
 //!   ecdhe-mlkem: ek||x25519pk, ct||x25519pk, ss=mlkem||x25519),
 //!   which current XTLS REALITY servers require before X25519.
@@ -395,6 +407,32 @@ fn safari_shape(ios: bool) -> Shape {
     }
 }
 
+/// Plain (non-fingerprint) hello for kernel_tx/kernel_rx
+/// configs without uTLS/REALITY/Vision: this backend is
+/// selected only to obtain the traffic secrets kTLS needs
+/// (ktls.rs), so the hello stays close to a plain TLS 1.3
+/// client (no GREASE, no GREASE ECH, no default ALPN —
+/// ALPN comes from config exactly as on the rustls path).
+fn plain_shape() -> Shape {
+    Shape {
+        ciphers: vec![0x1301, 0x1302, 0x1303],
+        groups: vec![4588, 29, 23, 24],
+        sigalgs: vec![
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+        ],
+        extensions: vec![0, 10, 11, 13, 16, 45, 43, 51],
+        grease: false,
+        grease_last: false,
+        default_alpn: Vec::new(),
+        key_shares: vec![4588, 29],
+        ec_point_formats: vec![1, 0],
+        compress_certificate: vec![2, 0, 2],
+        shuffle_extensions: false,
+        versions: vec![0x0304],
+        grease_ech: None,
+    }
+}
+
 fn shape_for(fingerprint: &str) -> Shape {
     match fingerprint {
         "chrome_pq" | "chrome_pq_psk" => chrome_shape(true),
@@ -509,6 +547,7 @@ struct KeyShare {
     public: Vec<u8>,
 }
 
+#[cfg(test)]
 fn gen_key_share(group: u16) -> Result<KeyShare, CoreError> {
     gen_key_share_with_x25519(group, None)
 }
@@ -957,10 +996,100 @@ fn build_client_hello_hrr(
     (hello, random)
 }
 
+/// Derive the second ClientHello from the first one's bytes
+/// for HelloRetryRequest: identical random, session ID,
+/// ciphers and extension order/values (GREASE included),
+/// except the key_share extension is replaced with
+/// `share_entries` (group, public; a GREASE entry present in
+/// the first hello is preserved in front), any padding
+/// extension is dropped (the length changed) and the HRR
+/// cookie extension is appended when the server sent one.
+/// Rebuilding from the shape instead would re-randomize
+/// GREASE/shuffle/GREASE-ECH, which strict servers reject as
+/// an illegal ClientHello change.
+fn hello_retry_hello(
+    first: &[u8],
+    share_entries: &[(u16, Vec<u8>)],
+    cookie: Option<&[u8]>,
+) -> Result<Vec<u8>, CoreError> {
+    let mut r = Reader::new(first);
+    if r.u8()? != 1 {
+        return Err(msg("tls13: first hello is not a ClientHello"));
+    }
+    let body = r.vec24()?.to_vec();
+    let mut br = Reader::new(&body);
+    let prefix_len = 2 + 32;
+    br.take(prefix_len)?;
+    let session_id = br.vec8()?.to_vec();
+    let ciphers = br.vec16()?.to_vec();
+    let compression = br.vec8()?.to_vec();
+    let head_len = br.pos;
+    let extensions = br.vec16()?.to_vec();
+    let mut out_exts = Vec::new();
+    let mut er = Reader::new(&extensions);
+    let mut replaced_share = false;
+    while er.pos < extensions.len() {
+        let start = er.pos;
+        let ext_type = er.u16()?;
+        let data = er.vec16()?.to_vec();
+        match ext_type {
+            51 => {
+                replaced_share = true;
+                let mut list = Vec::new();
+                // Preserve a GREASE key-share entry verbatim.
+                let mut lr = Reader::new(&data);
+                if let Ok(entries) = lr.vec16() {
+                    let entries = entries.to_vec();
+                    let mut er2 = Reader::new(&entries);
+                    while er2.pos < entries.len() {
+                        let Ok(group) = er2.u16() else { break };
+                        let Ok(share) = er2.vec16() else { break };
+                        if group & 0x0f0f == 0x0a0a {
+                            list.extend_from_slice(&group.to_be_bytes());
+                            list.extend_from_slice(&(share.len() as u16).to_be_bytes());
+                            list.extend_from_slice(share);
+                        }
+                    }
+                }
+                for (group, public) in share_entries {
+                    list.extend_from_slice(&group.to_be_bytes());
+                    list.extend_from_slice(&(public.len() as u16).to_be_bytes());
+                    list.extend_from_slice(public);
+                }
+                let mut ext_data = (list.len() as u16).to_be_bytes().to_vec();
+                ext_data.extend_from_slice(&list);
+                ext(&mut out_exts, 51, &ext_data);
+            }
+            // Padding (length changed) and any stale cookie
+            // are dropped; the fresh cookie is appended.
+            21 | 44 => {}
+            _ => out_exts.extend_from_slice(&extensions[start..er.pos]),
+        }
+    }
+    if !replaced_share {
+        return Err(msg("tls13: first hello has no key_share extension"));
+    }
+    if let Some(cookie) = cookie {
+        let mut data = (cookie.len() as u16).to_be_bytes().to_vec();
+        data.extend_from_slice(cookie);
+        ext(&mut out_exts, 44, &data);
+    }
+    let mut new_body = body[..head_len].to_vec();
+    // head_len already covers version/random/session/ciphers/
+    // compression; keep it byte-identical.
+    let _ = (session_id, ciphers, compression);
+    new_body.extend_from_slice(&(out_exts.len() as u16).to_be_bytes());
+    new_body.extend_from_slice(&out_exts);
+    let mut hello = vec![1u8];
+    hello.extend_from_slice(&(new_body.len() as u32).to_be_bytes()[1..]);
+    hello.extend_from_slice(&new_body);
+    Ok(hello)
+}
+
 // ---- certificate helpers (DER) ----
 
 /// One DER TLV: (tag, header_len, content_len).
-fn der_tlv(data: &[u8]) -> Option<(u8, usize, usize)> {
+pub(crate) fn der_tlv(data: &[u8]) -> Option<(u8, usize, usize)> {
     if data.len() < 2 {
         return None;
     }
@@ -981,7 +1110,7 @@ fn der_tlv(data: &[u8]) -> Option<(u8, usize, usize)> {
     }
 }
 
-fn der_children(content: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn der_children(content: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < content.len() {
@@ -996,7 +1125,7 @@ fn der_children(content: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-fn der_content(tlv: &[u8]) -> &[u8] {
+pub(crate) fn der_content(tlv: &[u8]) -> &[u8] {
     match der_tlv(tlv) {
         Some((_, header, len)) => &tlv[header..header + len],
         None => &[],
@@ -1223,12 +1352,13 @@ pub(crate) fn verify_certificate_pin(
     Err(msg("tls: certificate pinning verification failed"))
 }
 
-fn verify_cert_signature(
+pub(crate) fn verify_cv_signature(
     certs: &[Vec<u8>],
     scheme: u16,
     signature: &[u8],
     transcript_before_cv: &[u8],
     suite: Suite,
+    client: bool,
 ) -> Result<(), CoreError> {
     let ee_der = rustls::pki_types::CertificateDer::from(certs[0].clone());
     let ee = webpki::EndEntityCert::try_from(&ee_der)
@@ -1248,7 +1378,11 @@ fn verify_cert_signature(
         }
     };
     let mut signed = vec![0x20u8; 64];
-    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    signed.extend_from_slice(if client {
+        b"TLS 1.3, client CertificateVerify".as_slice()
+    } else {
+        b"TLS 1.3, server CertificateVerify".as_slice()
+    });
     signed.push(0);
     signed.extend_from_slice(&suite.hash(transcript_before_cv));
     // Same-hash cross-curve ECDSA fallback: some servers pick
@@ -1336,7 +1470,27 @@ pub async fn dial_tls13(
         .as_ref()
         .map(|u| u.fingerprint.as_str())
         .unwrap_or("");
-    let mut shape = shape_for(fingerprint);
+    let utls_enabled = tls.utls.as_ref().is_some_and(|u| u.enabled);
+    // kernel_tx/kernel_rx without uTLS/REALITY/Vision lands
+    // here only for the traffic secrets (ktls.rs); use the
+    // plain hello instead of a Chrome parrot. The bare-TCP
+    // requirement is checked before any byte is written.
+    if tls.kernel_tx || tls.kernel_rx {
+        crate::ktls::require_bare_tcp(&stream)?;
+        if common::current_vision_splice().is_some() {
+            return Err(msg(
+                "tls kernel_tx/kernel_rx (kTLS) cannot be combined with vision splice",
+            ));
+        }
+    }
+    let mut shape = if !utls_enabled
+        && tls.reality.as_ref().is_none_or(|r| !r.enabled)
+        && common::current_vision_splice().is_none()
+    {
+        plain_shape()
+    } else {
+        shape_for(fingerprint)
+    };
     // Version bounds (tls_dispatch): this backend negotiates
     // TLS 1.3 only, so the hello must offer exactly that —
     // the parrot shapes list 1.2 (safari also 1.1/1.0), which
@@ -1378,6 +1532,7 @@ pub async fn dial_tls13(
 
     // REALITY session-ID authentication (reality_client.go).
     let mut reality_auth_key: Option<Vec<u8>> = None;
+    let mut reality_plain: Option<[u8; 16]> = None;
     if let Some(reality) = reality {
         let public_key = crate::tls::base64_decode_url(reality.public_key.trim())
             .ok_or_else(|| msg("reality: decode public_key"))?;
@@ -1436,6 +1591,7 @@ pub async fn dial_tls13(
             .map_err(|_| msg("reality: seal session id failed"))?;
         client_hello[sid_offset..sid_offset + 32].copy_from_slice(&sealed);
         reality_auth_key = Some(auth_key);
+        reality_plain = Some(plain);
     }
 
     let mut record = vec![HANDSHAKE, 0x03, 0x01];
@@ -1449,6 +1605,16 @@ pub async fn dial_tls13(
 
     // ServerHello, with one HelloRetryRequest round (RFC 8446
     // 4.1.4): transcript becomes message_hash(CH1) || HRR || CH2.
+    // CH2 is derived from CH1's bytes (hello_retry_hello) so
+    // GREASE values, extension order and GREASE ECH cannot
+    // drift; under REALITY the session-ID authentication is
+    // re-sealed over CH2 (same auth key, plaintext and nonce,
+    // AAD = CH2 with zeroed session ID) and the x25519 share
+    // is retained beside a non-x25519 selected share so the
+    // server can still derive the auth key. A cookie-only
+    // HRR (no key_share extension) keeps the original shares.
+    let mut current_hello = client_hello.clone();
+    let mut hrr_done = false;
     let (_server_hello, suite, server_share_group, server_share) = loop {
         let (content_type, payload) = read_record(&mut stream).await?;
         let parsed = match content_type {
@@ -1461,32 +1627,79 @@ pub async fn dial_tls13(
         // RFC 8446 4.1.3: ServerHello echoes the ClientHello
         // session_id (meow-rs checks this explicitly; a cover
         // site / MITM that does not echo is not our server).
-        if session_id != client_hello[39..71] {
+        if session_id != current_hello[39..71] {
             return Err(msg("tls13: server did not echo ClientHello session_id"));
         }
         if !is_hrr {
             transcript.extend_from_slice(&message);
             break (message, suite, group, share);
         }
-        if reality_auth_key.is_some() {
-            // REALITY auth is bound to the first ClientHello bytes.
-            return Err(msg("reality: HelloRetryRequest unsupported"));
+        if hrr_done {
+            return Err(msg("tls13: second HelloRetryRequest (RFC 8446 allows one)"));
         }
-        if ![4588u16, 29, 23, 24, 25].contains(&group) {
-            return Err(msg(format!(
-                "tls13: HelloRetryRequest selected unsupported group {group}"
-            )));
+        hrr_done = true;
+        if group != 0 {
+            if ![4588u16, 29, 23, 24, 25].contains(&group) {
+                return Err(msg(format!(
+                    "tls13: HelloRetryRequest selected unsupported group {group}"
+                )));
+            }
+            if !shape.groups.contains(&group) {
+                return Err(msg(format!(
+                    "tls13: HelloRetryRequest selected group {group} not offered in supported_groups"
+                )));
+            }
+            // RFC 8446 4.1.4: a group already present in
+            // key_share must not be selected again (the
+            // cookie/stateless case is the exception: the
+            // server did not retain CH1).
+            if cookie.is_none() && shares.iter().any(|s| s.group == group) {
+                return Err(msg(format!(
+                    "tls13: HelloRetryRequest re-selected key share group {group} already sent"
+                )));
+            }
         }
-        shares = vec![gen_key_share(group)?];
-        let (hello2, _) = build_client_hello_hrr(
-            tls,
-            server,
-            &shape,
-            &shares,
-            &session_id_arr,
-            Some(random),
-            cookie.as_deref(),
-        );
+        if group != 0 {
+            let new_share = gen_key_share_with_x25519(
+                group,
+                if matches!(group, 29 | 4588) {
+                    reality_x25519
+                } else {
+                    None
+                },
+            )?;
+            let mut next = vec![new_share];
+            if reality_auth_key.is_some() && !matches!(group, 29 | 4588) {
+                // Retain the x25519 share for REALITY auth;
+                // the selected share comes first for the
+                // TLS key schedule.
+                if let Some(pos) = shares.iter().position(|s| s.group == 29) {
+                    next.push(shares.into_iter().nth(pos).unwrap());
+                }
+            }
+            shares = next;
+        }
+        let share_entries: Vec<(u16, Vec<u8>)> =
+            shares.iter().map(|s| (s.group, s.public.clone())).collect();
+        let mut hello2 = hello_retry_hello(&client_hello, &share_entries, cookie.as_deref())?;
+        if let (Some(auth_key), Some(plain)) = (&reality_auth_key, &reality_plain) {
+            let sid_offset = 39;
+            for b in &mut hello2[sid_offset..sid_offset + 32] {
+                *b = 0;
+            }
+            use aes_gcm::aead::{Aead, KeyInit, Payload};
+            let cipher = aes_gcm::Aes256Gcm::new_from_slice(auth_key).unwrap();
+            let sealed = cipher
+                .encrypt(
+                    (&random[20..32]).into(),
+                    Payload {
+                        msg: plain,
+                        aad: &hello2,
+                    },
+                )
+                .map_err(|_| msg("reality: re-seal session id after HelloRetryRequest failed"))?;
+            hello2[sid_offset..sid_offset + 32].copy_from_slice(&sealed);
+        }
         let mut record = vec![HANDSHAKE, 0x03, 0x01];
         record.extend_from_slice(&(hello2.len() as u16).to_be_bytes());
         record.extend_from_slice(&hello2);
@@ -1501,6 +1714,7 @@ pub async fn dial_tls13(
         transcript.extend_from_slice(&hash);
         transcript.extend_from_slice(&message);
         transcript.extend_from_slice(&hello2);
+        current_hello = hello2;
     };
 
     let share_index = shares
@@ -1647,7 +1861,7 @@ pub async fn dial_tls13(
                         let mut r = Reader::new(body);
                         let scheme = r.u16()?;
                         let signature = r.vec16()?.to_vec();
-                        verify_cert_signature(&certs, scheme, &signature, &transcript, suite)?;
+                        verify_cv_signature(&certs, scheme, &signature, &transcript, suite, false)?;
                     }
                 }
                 20 => {
@@ -1758,6 +1972,25 @@ pub async fn dial_tls13(
             crate::tls_dispatch::VerificationOutcome::Verified
         },
     };
+    if tls.kernel_tx || tls.kernel_rx {
+        // Hand the traffic secrets to the kernel (ktls.rs).
+        // `pending` holds only decrypted handshake leftovers
+        // (e.g. NewSessionTicket bytes already consumed under
+        // the handshake keys); application records are still
+        // in the socket for the kernel/userspace reader.
+        let _ = pending;
+        return Ok((
+            crate::ktls::wrap(
+                stream,
+                suite,
+                client_app,
+                server_app,
+                tls.kernel_tx,
+                tls.kernel_rx,
+            )?,
+            negotiated,
+        ));
+    }
     Ok((
         app_bridge(
             stream,
@@ -1835,7 +2068,13 @@ fn parse_server_hello(
             "tls13: server did not negotiate TLS 1.3 (utls/reality path is TLS 1.3 only)",
         ));
     }
-    let (group, share) = server_share.ok_or_else(|| msg("tls13: missing key_share"))?;
+    // Cookie-only HelloRetryRequest carries no key_share
+    // extension (group 0); a real ServerHello must carry one.
+    let (group, share) = match server_share {
+        Some(pair) => pair,
+        None if is_hrr => (0, Vec::new()),
+        None => return Err(msg("tls13: missing key_share")),
+    };
     Ok((
         payload[..message_len].to_vec(),
         suite,
@@ -2686,5 +2925,232 @@ mod grease_tests {
             &[0, 3, 2, b'h', b'2']
         );
         assert_eq!(ext_data(&hello, 11).expect("point formats"), &[1, 0]);
+    }
+    #[test]
+    fn hello_retry_hello_preserves_grease_order_and_reseals_reality() {
+        // CH1: chrome shape (GREASE + shuffle + GREASE ECH).
+        let shape = shape_for("chrome");
+        let secret = [9u8; 32];
+        let shares = vec![
+            gen_key_share_with_x25519(4588, Some(secret)).unwrap(),
+            gen_key_share_with_x25519(29, Some(secret)).unwrap(),
+        ];
+        let tls = TlsOptions::default();
+        let (mut hello1, random) =
+            build_client_hello(&tls, "example.com", &shape, &shares, &[0u8; 32]);
+        // Seal a REALITY session ID over CH1.
+        let auth_key = [0xabu8; 32];
+        let plain = [7u8; 16];
+        let seal = |hello: &mut Vec<u8>| {
+            hello[39..71].fill(0);
+            use aes_gcm::aead::{Aead, KeyInit, Payload};
+            let cipher = aes_gcm::Aes256Gcm::new_from_slice(&auth_key).unwrap();
+            let sealed = cipher
+                .encrypt(
+                    (&random[20..32]).into(),
+                    Payload {
+                        msg: &plain,
+                        aad: hello,
+                    },
+                )
+                .unwrap();
+            hello[39..71].copy_from_slice(&sealed);
+        };
+        seal(&mut hello1);
+        // HRR selects secp256r1 + cookie; CH2 keeps the
+        // x25519 share for REALITY auth.
+        let p256 = gen_key_share(23).unwrap();
+        let entries = vec![
+            (23u16, p256.public.clone()),
+            (29u16, shares[1].public.clone()),
+        ];
+        let mut hello2 = hello_retry_hello(&hello1, &entries, Some(b"cookie-value")).unwrap();
+        seal(&mut hello2);
+        // Random identical, extension order identical except
+        // key_share replaced, padding dropped, cookie appended.
+        assert_eq!(&hello1[6..38], &hello2[6..38]);
+        let ext_types = |hello: &[u8]| -> Vec<u16> {
+            let mut pos = 4 + 2 + 32;
+            pos += 1 + hello[pos] as usize;
+            let cipher_len = u16::from_be_bytes([hello[pos], hello[pos + 1]]) as usize;
+            pos += 2 + cipher_len;
+            pos += 1 + hello[pos] as usize;
+            let ext_len = u16::from_be_bytes([hello[pos], hello[pos + 1]]) as usize;
+            pos += 2;
+            let end = pos + ext_len;
+            let mut types = Vec::new();
+            while pos + 4 <= end {
+                types.push(u16::from_be_bytes([hello[pos], hello[pos + 1]]));
+                let len = u16::from_be_bytes([hello[pos + 2], hello[pos + 3]]) as usize;
+                pos += 4 + len;
+            }
+            types
+        };
+        let types1: Vec<u16> = ext_types(&hello1)
+            .into_iter()
+            .filter(|t| *t != 21)
+            .collect();
+        let mut types2 = ext_types(&hello2);
+        assert_eq!(types2.pop(), Some(44), "cookie appended");
+        assert_eq!(types1, types2, "extension order/GREASE preserved");
+        // GREASE ECH payload byte-identical.
+        assert_eq!(
+            ext_data(&hello1, 65037).unwrap(),
+            ext_data(&hello2, 65037).unwrap()
+        );
+        // Key share: GREASE entry first, then selected, then x25519.
+        let ks = ext_data(&hello2, 51).unwrap();
+        let list_len = u16::from_be_bytes([ks[0], ks[1]]) as usize;
+        let mut pos = 2;
+        let mut groups = Vec::new();
+        while pos < 2 + list_len {
+            groups.push(u16::from_be_bytes([ks[pos], ks[pos + 1]]));
+            let len = u16::from_be_bytes([ks[pos + 2], ks[pos + 3]]) as usize;
+            pos += 4 + len;
+        }
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0] & 0x0f0f, 0x0a0a, "GREASE share preserved");
+        assert_eq!(&groups[1..], &[23, 29]);
+        // Re-sealed session ID opens under the same auth key
+        // with CH2 (zeroed) as AAD.
+        let mut aad = hello2.clone();
+        aad[39..71].fill(0);
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&auth_key).unwrap();
+        let opened = cipher
+            .decrypt(
+                (&random[20..32]).into(),
+                Payload {
+                    msg: &hello2[39..71],
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(opened, plain);
+    }
+
+    #[test]
+    fn cookie_only_hrr_parses_without_key_share() {
+        // HRR ServerHello with only supported_versions + cookie.
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&HRR_RANDOM);
+        body.push(32);
+        body.extend_from_slice(&[5u8; 32]);
+        body.extend_from_slice(&0x1301u16.to_be_bytes());
+        body.push(0);
+        let mut exts = Vec::new();
+        ext(&mut exts, 43, &[0x03, 0x04]);
+        let mut cookie = (3u16).to_be_bytes().to_vec();
+        cookie.extend_from_slice(b"abc");
+        ext(&mut exts, 44, &cookie);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let mut message = vec![2u8];
+        message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        message.extend_from_slice(&body);
+        let (_, _, group, share, is_hrr, cookie, _) = parse_server_hello(&message).unwrap();
+        assert!(is_hrr);
+        assert_eq!(group, 0, "cookie-only HRR has no selected group");
+        assert!(share.is_empty());
+        assert_eq!(cookie.as_deref(), Some(b"abc".as_slice()));
+    }
+
+    #[tokio::test]
+    async fn hrr_against_p256_only_server() {
+        // Server accepts only secp256r1 shares; the chrome
+        // hello sends X25519MLKEM768+x25519, so the server
+        // must HelloRetryRequest for P-256 and the client
+        // answers with a derived CH2.
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let server_tls = option::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert.cert.pem()],
+            key: vec![cert.key_pair.serialize_pem()],
+            curve_preferences: vec!["P256".into()],
+            ..Default::default()
+        };
+        let server_config = crate::tls::tls_server_config(&server_tls, &["h2"]).unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) =
+                crate::tls::tls_accept_alpn(Box::pin(server_io), server_config, None)
+                    .await
+                    .unwrap();
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut buf = [0u8; 5];
+            stream.read_exact(&mut buf).await.unwrap();
+            stream.write_all(&buf).await.unwrap();
+        });
+        let client_tls = TlsOptions {
+            enabled: true,
+            insecure: true,
+            utls: Some(option::UtlsOptions {
+                enabled: true,
+                fingerprint: "chrome".into(),
+            }),
+            ..Default::default()
+        };
+        let mut stream = crate::tls::tls_wrap(Box::pin(client_io), &client_tls, "localhost")
+            .await
+            .unwrap();
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        stream.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn second_hello_retry_request_aborts() {
+        // Fake server: HRR (cookie) twice. The client must
+        // abort on the second instead of looping.
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            for _ in 0..2 {
+                let mut header = [0u8; 5];
+                server_io.read_exact(&mut header).await.unwrap();
+                let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+                let mut payload = vec![0u8; len];
+                server_io.read_exact(&mut payload).await.unwrap();
+                // Echo the session ID (offset 39 in message).
+                let mut body = vec![0x03, 0x03];
+                body.extend_from_slice(&HRR_RANDOM);
+                body.push(32);
+                body.extend_from_slice(&payload[39..71]);
+                body.extend_from_slice(&0x1301u16.to_be_bytes());
+                body.push(0);
+                let mut exts = Vec::new();
+                ext(&mut exts, 43, &[0x03, 0x04]);
+                let mut cookie = (3u16).to_be_bytes().to_vec();
+                cookie.extend_from_slice(b"abc");
+                ext(&mut exts, 44, &cookie);
+                body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+                body.extend_from_slice(&exts);
+                let mut message = vec![2u8];
+                message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+                message.extend_from_slice(&body);
+                let mut record = vec![HANDSHAKE, 0x03, 0x03];
+                record.extend_from_slice(&(message.len() as u16).to_be_bytes());
+                record.extend_from_slice(&message);
+                server_io.write_all(&record).await.unwrap();
+            }
+        });
+        let client_tls = TlsOptions {
+            enabled: true,
+            insecure: true,
+            utls: Some(option::UtlsOptions {
+                enabled: true,
+                fingerprint: "chrome".into(),
+            }),
+            ..Default::default()
+        };
+        let err = match crate::tls::tls_wrap(Box::pin(client_io), &client_tls, "localhost").await {
+            Ok(_) => panic!("second HRR must abort"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("second HelloRetryRequest"), "{err}");
+        server.await.unwrap();
     }
 }

@@ -260,6 +260,8 @@ pub struct ResolvedTlsConfig {
     pub reality: bool,
     pub ech: bool,
     pub vision_splice: bool,
+    pub kernel_tx: bool,
+    pub kernel_rx: bool,
     pub verify_policy: VerifyPolicy,
     pub insecure: bool,
     pub handshake_timeout: std::time::Duration,
@@ -300,6 +302,12 @@ impl ResolvedTlsConfig {
         }
         if self.vision_splice {
             features.push("vision=present".into());
+        }
+        if self.kernel_tx {
+            features.push("kernel_tx=present".into());
+        }
+        if self.kernel_rx {
+            features.push("kernel_rx=present".into());
         }
         features
     }
@@ -399,7 +407,10 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
 /// set, chrome/edge stays on the hand-written path (which
 /// honors them) instead of silently dropping one.
 fn boring_eligible(tls: &TlsOptions) -> bool {
-    crate::cert_store::current_certificate_store().is_none_or(|store| store.is_plain_system())
+    !tls.kernel_tx
+        && !tls.kernel_rx
+        && crate::cert_store::current_certificate_store()
+            .is_none_or(|store| store.is_plain_system())
         && tls.certificate.is_empty()
         && tls.certificate_path.is_empty()
         && tls.certificate_sha256.is_empty()
@@ -446,11 +457,34 @@ pub fn resolve(
     if !tls.spoof.is_empty() || !tls.spoof_method.is_empty() {
         problems.push("spoof/spoof_method (raw-socket fake ClientHello)".into());
     }
-    if tls.kernel_tx {
-        problems.push("kernel_tx (kTLS)".into());
-    }
-    if tls.kernel_rx {
-        problems.push("kernel_rx (kTLS)".into());
+    // kernel_tx/kernel_rx (kTLS, IN-34/OUT-20): the
+    // hand-written TLS 1.3 backend owns the traffic secrets
+    // and installs them into the Linux kernel (ktls.rs).
+    // Combinations no backend can honor together error here,
+    // before any byte: ECH (rustls client, no secrets),
+    // Vision splice (record-layer takeover), fragment (the
+    // wrapping stream is not the bare TCP socket kTLS needs),
+    // the QUIC/config entry, legacy versions, non-Linux.
+    let kernel = tls.kernel_tx || tls.kernel_rx;
+    if kernel {
+        if !cfg!(target_os = "linux") {
+            problems.push("kernel_tx/kernel_rx (kTLS) is only supported on Linux".into());
+        }
+        if ech {
+            problems.push(
+                "kernel_tx/kernel_rx with ech (no backend honors both; ECH client secrets are not exposed)"
+                    .into(),
+            );
+        }
+        if vision {
+            problems.push("kernel_tx/kernel_rx with vision splice".into());
+        }
+        if tls.fragment || tls.record_fragment {
+            problems.push("kernel_tx/kernel_rx with fragment/record_fragment".into());
+        }
+        if entry == EntryKind::RustlsConfig {
+            problems.push("kernel_tx/kernel_rx (kTLS) on the QUIC/config path (TCP only)".into());
+        }
     }
     if let Some(fingerprint) = &fingerprint {
         if !FINGERPRINTS.contains(&fingerprint.as_str()) {
@@ -565,7 +599,7 @@ pub fn resolve(
     // and a handshake failure never re-enters this function.
     let mut backend = if entry == EntryKind::RustlsConfig {
         TlsBackend::Rustls
-    } else if reality || vision || utls {
+    } else if reality || vision || utls || kernel {
         let boring_candidate = utls
             && !reality
             && !vision
@@ -600,6 +634,7 @@ pub fn resolve(
             ("utls", utls),
             ("reality", reality),
             ("vision splice", vision),
+            ("kernel_tx/kernel_rx", kernel),
         ] {
             if present {
                 problems.push(format!(
@@ -631,14 +666,13 @@ pub fn resolve(
         }
         if !tls.cipher_suites.is_empty() {
             problems.push(
-                "cipher_suites with custom-tls13 backend (fingerprint shape fixes the cipher list)"
+                "cipher_suites with custom-tls13 backend (hello shape fixes the cipher list)"
                     .into(),
             );
         }
         if !tls.curve_preferences.is_empty() {
             problems.push(
-                "curve_preferences with custom-tls13 backend (fingerprint shape fixes the groups)"
-                    .into(),
+                "curve_preferences with custom-tls13 backend (hello shape fixes the groups)".into(),
             );
         }
     }
@@ -711,6 +745,7 @@ pub fn resolve(
     // rustls offers exactly the configured list.
     let alpn = if tls.alpn.is_empty()
         && matches!(backend, TlsBackend::CustomTls13 | TlsBackend::BoringUtls)
+        && (utls || reality || vision)
     {
         vec!["h2".to_string(), "http/1.1".to_string()]
     } else {
@@ -739,6 +774,8 @@ pub fn resolve(
         reality,
         ech,
         vision_splice: vision,
+        kernel_tx: tls.kernel_tx,
+        kernel_rx: tls.kernel_rx,
         verify_policy,
         insecure: tls.insecure,
         handshake_timeout,
@@ -1347,6 +1384,67 @@ mod tests {
                 }
                 None => assert!(result.is_err(), "{} must error pre-handshake", row.name),
             }
+        }
+    }
+    #[test]
+    fn kernel_tls_resolves_to_custom_tls13_and_combos_error() {
+        // Plain kernel_tx/kernel_rx: hand-written backend
+        // (traffic secrets for kTLS), TLS 1.3 offered.
+        let mut options = tls("", "");
+        options.kernel_tx = true;
+        options.kernel_rx = true;
+        if cfg!(target_os = "linux") {
+            let resolved = resolve_tcp(&options).unwrap();
+            assert_eq!(resolved.backend, TlsBackend::CustomTls13);
+            assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
+            assert!(resolved.kernel_tx && resolved.kernel_rx);
+            assert!(resolved
+                .client_hello_features()
+                .iter()
+                .any(|f| f == "kernel_tx=present"));
+            // No default ALPN on the plain kernel hello.
+            assert!(resolved.alpn.is_empty());
+        } else {
+            assert!(resolve_tcp(&options).is_err());
+        }
+        // Combinations no backend honors together error
+        // pre-handshake, listed.
+        let mut ech_kernel = options.clone();
+        ech_kernel.ech = Some(EchOptions {
+            enabled: true,
+            ..Default::default()
+        });
+        let err = resolve_tcp(&ech_kernel).unwrap_err().to_string();
+        assert!(err.contains("kernel_tx/kernel_rx with ech"), "{err}");
+        let mut fragment_kernel = options.clone();
+        fragment_kernel.fragment = true;
+        let err = resolve_tcp(&fragment_kernel).unwrap_err().to_string();
+        assert!(err.contains("fragment"), "{err}");
+        let err = resolve(
+            &options,
+            "example.com",
+            &ResolveContext::rustls_config(Some(vec![TlsVersion::V13])),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("QUIC/config path"), "{err}");
+        let err = resolve(&options, "example.com", &ResolveContext::tcp(true))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("vision"), "{err}");
+        // max_version 1.2 cannot run on the TLS 1.3 backend.
+        let mut max12 = options.clone();
+        max12.max_version = "1.2".into();
+        assert!(resolve_tcp(&max12).is_err());
+        // uTLS fingerprint + kernel stays on the hand-written
+        // backend (never boring, which cannot expose secrets).
+        let mut utls_kernel = utls("chrome");
+        utls_kernel.kernel_tx = true;
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                resolve_tcp(&utls_kernel).unwrap().backend,
+                TlsBackend::CustomTls13
+            );
         }
     }
 }

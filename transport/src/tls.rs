@@ -21,9 +21,13 @@
 //! handler installed by the engine (`with_ech_config_query`,
 //! common/tls/ech.go loadECHConfigList) on the TCP path; the
 //! synchronous QUIC config path errors explicitly for query-only
-//! ECH. spoof (raw-socket fake ClientHello, common/tlsspoof),
-//! kernel_tx/kernel_rx (kTLS) and non-go engines (apple/windows
-//! platform TLS) error explicitly listing all that are set.
+//! ECH. spoof (raw-socket fake ClientHello, common/tlsspoof)
+//! and non-go engines (apple/windows platform TLS) error
+//! explicitly listing all that are set. kernel_tx/kernel_rx
+//! (kTLS, ktls.rs) route to the hand-written TLS 1.3 backend
+//! and install the traffic secrets into the Linux kernel on
+//! a bare TcpStream; combinations no backend honors together
+//! (ECH/Vision/fragment/legacy/QUIC path) error pre-handshake.
 //!
 //! Explicit min_version/max_version 1.0/1.1 (either bound) is
 //! how a config reaches the OpenSSL 3 legacy backend
