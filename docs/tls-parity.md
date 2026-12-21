@@ -28,10 +28,10 @@ row below claims official interop. Rows marked "unit" are
 | QUIC（v2rayquic/xhttp h3/DNS QUIC/MASQUE/hy2/tuic 等同步配置） | rustls config | Resolver（RustlsConfig 入口）：指纹/REALITY/Vision/fragment 报错；强制 1.3 与 bounds 求交，max=1.2 报错 | QUIC 定义上 TLS1.3，配置 offer 已限定；握手结果由 quinn/rustls 保证，无独立后验（残留，见下） | unit `quic_forced_13_conflicts_with_max_12`、`quic_path_rejects_fingerprint_instead_of_ignoring` |
 | ShadowTLS v1/v2 raw | rustls | 同上，v1 强制 1.2 与 bounds 求交（min=1.3 报错） | Validator（`tls_handshake_raw`） | unit 强制版本冲突行 |
 | ShadowTLS v3 camouflage | 自研 hello（proto） | 自有预检：min>max、1.0/1.1、offer12/offer13（既有） | 自有协商校验（既有） | proto 既有单测 |
-| TLS Server（入站） | rustls server | `resolve_server_versions`：min>max、max<1.2 legacy 报错 | `tls_accept_alpn` 验协商版本存在且为 1.2/1.3；config 已限定 bounds | unit `min_greater_than_max_errors_before_handshake`（含 server）；loopback |
+| TLS Server（入站） | rustls server / OpenSSL legacy（显式 1.0/1.1 + feature） | `resolve_server_versions`：min>max 报错；显式 1.0/1.1 无 feature 报错点名 `legacy-tls`，有 feature 走 legacy accept（ECH/REALITY 组合报错） | `tls_accept_alpn` 验协商版本存在且为 1.2/1.3；config 已限定 bounds | unit `min_greater_than_max_errors_before_handshake`（含 server）；loopback |
 | ECH Server | 自研 ECH accept / rustls 回退 | 入口先 `resolve_server_versions`，再查 ECH 组合（既有） | 同 TLS Server（回退路径）；ECH 内层为 1.3 | 代码路径 + 既有 ech_server 单测 |
 | REALITY Server | Custom TLS1.3 mirror | `resolve_reality_server_versions`：min>max、max<1.3 在拨 dest 前报错（修复前完全不读 bounds） | mirror dest ServerHello，1.3 only | unit resolver；真机/互通未验 |
-| OpenSSL Legacy | 接口槽 | max<1.2 命中，未启用明确报错 | —（未实现） | unit `legacy_versions_hit_unenabled_slot` |
+| OpenSSL Legacy | OpenSSL 3（feature `legacy-tls`，默认关） | 显式 min/max 1.0/1.1 任一命中 Resolver；无 feature 预检报错点名 feature；ECH/uTLS/REALITY/Vision、QUIC/DTLS 入口明确报错；默认不触发、失败不降级重试 | Validator（legacy 回报协商版本/cipher/ALPN/验证结果；pin 即使 insecure 也验） | unit `legacy_versions_resolve_to_openssl_backend`、`legacy_dispatch_is_explicit_only`；feature 开：legacy loopback 1.0/1.1 + openssl s_server 互通 |
 
 ## Version matrix (six cases, tls13 path)
 
@@ -62,7 +62,7 @@ row below claims official interop. Rows marked "unit" are
 | 指纹+ECH | — | 无字节写出 | 预检报错 | — | 未跑 |
 | REALITY | custom-tls13 | fingerprint + reality；supported_versions=1.3 | 1.3（unit offer） | reality-auth | 未跑 |
 | Vision splice | custom-tls13 | vision present；supported_versions=1.3 | 1.3（unit offer） | roots | 未跑 |
-| legacy max1.1 | openssl-legacy（未启用） | 无字节写出 | 预检报错 | — | 未跑 |
+| legacy max1.1 | openssl-legacy（feature 关时预检报错点名 `legacy-tls`，无字节写出） | supported_versions=1.1,1.0 | ≤1.1（feature 开 loopback/s_server） | roots/pins | 未跑 |
 
 ## Residuals
 
@@ -71,8 +71,9 @@ row below claims official interop. Rows marked "unit" are
 - QUIC 入口无握手后 Validator（quinn 不暴露协商版本；
   配置 offer 已限定为 1.3 且与 bounds 求交）。
 - BoringSSL 路径默认 feature 关；开启时协商结果已回报
-  Validator，但本机未编译验证 boring feature（见 commit
-  报告的 clippy 范围）。
+  Validator，tls-contract 门禁的 boring-utls job 编译并跑
+  契约测试（transport/tests/tls_contract.rs，含六例版本
+  矩阵、七类入口、validator 拒绝行）。
 - ECH+uTLS、cipher/curve+指纹从"静默忽略"变为明确报错：
   官方 uTLS 能同时做 ECH+指纹，这是与官方的行为偏差，
   以显式错误呈现而非假装支持，后续如需对齐应在 custom

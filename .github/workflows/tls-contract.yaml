@@ -42,6 +42,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: tls-contract-default
+      - name: Run TLS contract tests (version matrix, seven entries, validator)
+        run: cargo test -p sing-box-transport --test tls_contract
       - name: Run transport TLS and handshake unit tests
         run: cargo test -p sing-box-transport --lib
 
@@ -55,5 +57,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: tls-contract-boring-utls
+      - name: Run TLS contract tests on BoringSSL-backed uTLS path
+        run: cargo test -p sing-box-transport --test tls_contract --features boring-utls
       - name: Compile and test BoringSSL-backed uTLS path
         run: cargo test -p sing-box-transport --lib --features boring-utls

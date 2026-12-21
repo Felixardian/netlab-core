@@ -493,6 +493,10 @@ enum SharePrivate {
     X25519(x25519_dalek::StaticSecret),
     P256(ring::agreement::EphemeralPrivateKey),
     P384(ring::agreement::EphemeralPrivateKey),
+    // Firefox/Safari shapes advertise secp521r1 (25) in
+    // supported_groups; the share must actually be
+    // generatable (HelloRetryRequest may select it).
+    P521(p521::SecretKey),
     X25519MlKem768 {
         dk: ml_kem::DecapsulationKey768,
         x25519: x25519_dalek::StaticSecret,
@@ -567,6 +571,20 @@ fn gen_key_share_with_x25519(
                 public,
             })
         }
+        25 => {
+            use p521::elliptic_curve::sec1::ToEncodedPoint;
+            let secret = crate::tls::p521_secret().map_err(|e| msg(format!("tls13: {e}")))?;
+            let public = secret
+                .public_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec();
+            Ok(KeyShare {
+                group,
+                private: SharePrivate::P521(secret),
+                public,
+            })
+        }
         4588 => {
             // draft-ietf-tls-ecdhe-mlkem X25519MLKEM768 client
             // share: ML-KEM-768 encapsulation key || X25519 pk.
@@ -617,6 +635,13 @@ impl KeyShare {
                 |secret| secret.to_vec(),
             )
             .map_err(|_| msg("tls13: key agreement failed")),
+            SharePrivate::P521(secret) => {
+                let peer = p521::PublicKey::from_sec1_bytes(peer_public)
+                    .map_err(|_| msg("tls13: bad secp521r1 key share"))?;
+                let shared =
+                    p521::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
+                Ok(shared.raw_secret_bytes().as_slice().to_vec())
+            }
             SharePrivate::X25519MlKem768 { dk, x25519 } => {
                 // Server share: ML-KEM ciphertext (1088) ||
                 // X25519 pk (32); shared = mlkem ss || x25519 ss.
@@ -1226,8 +1251,34 @@ fn verify_cert_signature(
     signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
     signed.push(0);
     signed.extend_from_slice(&suite.hash(transcript_before_cv));
-    ee.verify_signature(alg, &signed, signature)
-        .map_err(|e| msg(format!("tls13 certificate verify signature: {e}")))
+    // Same-hash cross-curve ECDSA fallback: some servers pick
+    // ecdsa_secp521r1_sha512 with a P-256 leaf key (Go accepts,
+    // webpki binds curve+hash). Try other curves, same hash.
+    let alts: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] = match scheme {
+        0x0403 => &[
+            webpki::aws_lc_rs::ECDSA_P384_SHA256,
+            webpki::aws_lc_rs::ECDSA_P521_SHA256,
+        ],
+        0x0503 => &[
+            webpki::aws_lc_rs::ECDSA_P256_SHA384,
+            webpki::aws_lc_rs::ECDSA_P521_SHA384,
+        ],
+        0x0603 => &[
+            webpki::aws_lc_rs::ECDSA_P256_SHA512,
+            webpki::aws_lc_rs::ECDSA_P384_SHA512,
+        ],
+        _ => &[],
+    };
+    let mut result = ee.verify_signature(alg, &signed, signature);
+    if result.is_err() {
+        for alt in alts {
+            result = ee.verify_signature(*alt, &signed, signature);
+            if result.is_ok() {
+                break;
+            }
+        }
+    }
+    result.map_err(|e| msg(format!("tls13 certificate verify signature: {e}")))
 }
 
 const HRR_RANDOM: [u8; 32] = [
@@ -1421,7 +1472,7 @@ pub async fn dial_tls13(
             // REALITY auth is bound to the first ClientHello bytes.
             return Err(msg("reality: HelloRetryRequest unsupported"));
         }
-        if ![4588u16, 29, 23, 24].contains(&group) {
+        if ![4588u16, 29, 23, 24, 25].contains(&group) {
             return Err(msg(format!(
                 "tls13: HelloRetryRequest selected unsupported group {group}"
             )));
@@ -2593,6 +2644,26 @@ mod grease_tests {
                 assert_eq!(group_grease & 0x0f0f, 0x0a0a);
             }
         }
+    }
+
+    #[test]
+    fn secp521r1_key_share_agrees() {
+        // Firefox/Safari shapes advertise group 25; a server
+        // selecting it via HelloRetryRequest must get a real
+        // share and a matching ECDH secret.
+        for fingerprint in ["firefox", "safari"] {
+            assert!(shape_for(fingerprint).groups.contains(&25));
+        }
+        let client = gen_key_share(25).unwrap();
+        let server = gen_key_share(25).unwrap();
+        assert_eq!(client.public.len(), 133);
+        let client_public = client.public.clone();
+        let server_public = server.public.clone();
+        let client_secret = client.agree(&server_public).unwrap();
+        let server_secret = server.agree(&client_public).unwrap();
+        assert_eq!(client_secret.len(), 66);
+        assert_eq!(client_secret, server_secret);
+        assert!(gen_key_share(25).unwrap().agree(&[4u8; 133]).is_err());
     }
 
     #[test]

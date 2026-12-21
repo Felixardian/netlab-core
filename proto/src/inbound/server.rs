@@ -1260,6 +1260,14 @@ async fn accept_reality(
     stream: BoxStream,
     tls: &option::InboundTlsOptions,
 ) -> Result<BoxStream, CoreError> {
+    // REALITY is a TLS 1.3 handshake; an explicit TLS 1.0/1.1
+    // range cannot be honored here (the legacy backend does
+    // not cover REALITY), so error instead of ignoring it.
+    if transport::tls::legacy_version_requested(&tls.min_version, &tls.max_version) {
+        return Err(msg(
+            "tls: min_version/max_version 1.0/1.1 cannot be combined with reality (legacy TLS backend)",
+        ));
+    }
     let reality = tls.reality.as_ref().unwrap();
     // REALITY server is TLS-1.3-only: inbound min/max bounds
     // are pre-checked before dialing the handshake dest

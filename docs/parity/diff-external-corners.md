@@ -64,18 +64,31 @@ the appdata-based data-plane switch; strict_mode semantics
 also differ). dial_v3 silently ignores several tls fields —
 close that in the same batch.
 
-## X4 TLS 1.0/1.1 — true gap (explicit error)
+## X4 TLS 1.0/1.1 — optional legacy backend (default off)
 
 Official: `min_version`/`max_version` accept `1.0,1.1,1.2,1.3`
 (`option/tls.go` enum, `common/tls/config.go` ParseTLSVersion maps
 to Go `VersionTLS10/11`); the Go stack can negotiate them when
 explicitly configured.
-Rust: parse accepts the enum, but the rustls paths error
-`tls: min_version 1.0 unimplemented (rustls minimum is TLS 1.2)`
-(client and server, `transport/src/tls.rs`); the boring uTLS path
-is only dispatched for `""`/`1.2`/`1.3`.
-Impact: configs pinning 1.0/1.1 (legacy servers) fail explicitly
-instead of negotiating. Not silent.
+Rust: explicit 1.0/1.1 (either bound) dispatches to the
+optional OpenSSL 3 legacy backend (`transport/src/legacy_tls.rs`,
+feature `legacy-tls` of sing-box-transport, default off;
+vendored openssl `=0.10.82` + tokio-openssl, security level
+lowered only on that connection's fresh context). The
+BoringSSL fingerprint backend stays 1.2+ (its pinned 5.6.1
+was verified to still negotiate 1.0/1.1, but legacy does
+not run there by design). Client and TCP server both run
+there; certificate verification reuses the rustls-path
+roots/pins/name semantics post-handshake. Without the
+feature the config errors naming `legacy-tls`. The default
+minimum stays TLS 1.2 and a failed 1.2+ handshake is never
+retried on the legacy backend (no downgrade). Remaining
+explicit errors: ECH/uTLS/REALITY/Vision or
+certificate_provider/acme combined with 1.0/1.1, QUIC/DTLS
+and ShadowTLS camouflage (TLS 1.2+ by construction).
+Impact: default builds behave exactly as before (explicit
+error); legacy-server configs negotiate only in builds that
+opt into the feature.
 
 ## X5 curve_preferences — partial
 
@@ -213,7 +226,7 @@ TLS/REALITY handshakes, unlike official.
 
 | Class | Items |
 |---|---|
-| True gap | X1 QPACK dynamic, X2 REALITY HRR, X3 ShadowTLS 1.2 fallback, X4 TLS 1.0/1.1, X8 vless decryption, X9 v2ray-plugin quic, X14 N4 consumers |
+| True gap | X1 QPACK dynamic, X2 REALITY HRR, X3 ShadowTLS 1.2 fallback, X8 vless decryption, X9 v2ray-plugin quic, X14 N4 consumers (X4 TLS 1.0/1.1 since closed behind the optional `legacy-tls` feature, see X4) |
 | Partial | X5 curve_preferences, X11 vmess link (provider), X12 predefined record types |
 | Aligned | X7 SSH host_key_algorithms, X13 fakeip +2 |
 | Official-unsupported | X10 script gRPC streaming |
@@ -277,7 +290,7 @@ stated deviation, never a silent drop.
 | X1 QPACK dynamic | closed | dynamic-table codec + h3 wiring (s5-misc) |
 | X2 REALITY HRR | outcome-aligned explicit error | official also fails HRR under REALITY; plain HRR hazards noted in X2 |
 | X3 ShadowTLS v3 TLS 1.2 fallback | **Resolved 2026-12-21** | hand-written TLS 1.2 client branch + inbound HMAC switch point (9f7b673/6d7a2f3/3a27b30, CI 50767928097 green); limits: HRR/CBC/P-521/client-cert explicit error, real camouflage servers unverified |
-| X4 TLS 1.0/1.1 | explicit error | rustls minimum 1.2; parse accepts the enum |
+| X4 TLS 1.0/1.1 | optional feature | `legacy-tls` vendored OpenSSL 3 backend, default off; explicit error naming the feature otherwise |
 | X5 curve_preferences | partial, no silent narrowing | P521/MLKEM explicit error client+server (mixed lists too) |
 | X6 disable_sni | **Resolved 2026-12-21** | QUIC enable_sni=false; ECH+disable_sni QUIC explicit error (limit) |
 | X7 SSH host_key_algorithms | aligned | error timing/text only |
@@ -289,7 +302,8 @@ stated deviation, never a silent drop.
 | X13 fakeip +2 | aligned | no deviation |
 | X14 N4 NTP consumers | closed with stated deviation | process-global seam vs per-box TimeService |
 
-Remaining true gaps (X2/X4/X9) and partials
+Remaining true gaps (X2/X9; X4 closed behind the optional
+`legacy-tls` feature) and partials
 (X5, X12 residual) are deliberate explicit-error
 deviations, not silent acceptance. Closing any of them
 needs the named implementation work (uTLS-fork HRR

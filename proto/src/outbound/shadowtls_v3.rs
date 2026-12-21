@@ -1081,8 +1081,32 @@ fn verify_handshake_signature(
             )))
         }
     };
-    ee.verify_signature(alg, signed, signature)
-        .map_err(|e| msg(format!("tls handshake signature verify: {e}")))
+    // Same-hash cross-curve ECDSA fallback (see transport tls.rs).
+    let alts: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] = match scheme {
+        0x0403 => &[
+            webpki::aws_lc_rs::ECDSA_P384_SHA256,
+            webpki::aws_lc_rs::ECDSA_P521_SHA256,
+        ],
+        0x0503 => &[
+            webpki::aws_lc_rs::ECDSA_P256_SHA384,
+            webpki::aws_lc_rs::ECDSA_P521_SHA384,
+        ],
+        0x0603 => &[
+            webpki::aws_lc_rs::ECDSA_P256_SHA512,
+            webpki::aws_lc_rs::ECDSA_P384_SHA512,
+        ],
+        _ => &[],
+    };
+    let mut result = ee.verify_signature(alg, signed, signature);
+    if result.is_err() {
+        for alt in alts {
+            result = ee.verify_signature(*alt, signed, signature);
+            if result.is_ok() {
+                break;
+            }
+        }
+    }
+    result.map_err(|e| msg(format!("tls handshake signature verify: {e}")))
 }
 
 fn verify_certificate(
