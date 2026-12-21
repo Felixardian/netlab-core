@@ -438,8 +438,18 @@ def main():
     # A main-table route for the pool via lo makes the
     # locally generated reply hit the out policy reliably;
     # ESP itself is still kernel XFRM end to end.
-    sudo(["ip", "route", "replace", POOL, "via", "127.0.0.1",
-          "dev", "lo"])
+    # Route via the default-route device, not lo: a route
+    # via 127.0.0.1/dev lo makes the VIP a local destination
+    # (route get shows cache <local>), and locally delivered
+    # replies bypass the XFRM out policy entirely (outbound
+    # SA stays 0 packets, dispatch 50881172884). On-link via
+    # eth0, the reply is forwarded and XFRM-encapsulated.
+    default_dev = "eth0"
+    route_out = run(["ip", "route", "show", "default"],
+                    check=False).stdout.split()
+    if "dev" in route_out:
+        default_dev = route_out[route_out.index("dev") + 1]
+    sudo(["ip", "route", "replace", POOL, "dev", default_dev])
     # Disable TX checksum offload on lo: replies generated
     # locally carry a partial (placeholder) TCP checksum
     # that XFRM tunnel encapsulation encrypts as-is on this
