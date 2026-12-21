@@ -485,12 +485,22 @@ impl Engine {
             .and_then(|v| v.parse::<u64>().ok())
             .map(std::time::Duration::from_millis)
             .unwrap_or(std::time::Duration::from_secs(30));
-        tokio::time::timeout(bound, async {
-            let _guard = gate.lock().await;
-            self.refresh_rule_set_inner(tag).await
-        })
-        .await
-        .map_err(|_| msg(format!("rule-set {tag} update timed out after {bound:?}")))?
+        // Queue wait and fetch get separate bounds: a manual
+        // WebUI update queued behind a background initial
+        // fetch otherwise burned its whole bound waiting and
+        // timed out before its own fetch even started
+        // (prism.16 rule update). Official gate queues
+        // unbounded; both bounds here are stated deviations.
+        let _guard = tokio::time::timeout(bound + std::time::Duration::from_secs(5), gate.lock())
+            .await
+            .map_err(|_| {
+                msg(format!(
+                    "rule-set {tag} update timed out waiting for fetch gate"
+                ))
+            })?;
+        tokio::time::timeout(bound, self.refresh_rule_set_inner(tag))
+            .await
+            .map_err(|_| msg(format!("rule-set {tag} update timed out after {bound:?}")))?
     }
 
     async fn refresh_rule_set_inner(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {

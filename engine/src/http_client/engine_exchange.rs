@@ -97,6 +97,14 @@ impl Engine {
         port: u16,
         alpn: Option<&[&str]>,
     ) -> Result<(BoxStream, Option<String>), CoreError> {
+        let dial_start = std::time::Instant::now();
+        let detour_desc = self
+            .http_detour_tag(client)
+            .map(|tag| {
+                let leaf = self.resolve_group(&tag, 0).unwrap_or_else(|_| tag.clone());
+                format!("detour {tag} leaf {leaf}")
+            })
+            .unwrap_or_else(|| "direct".to_string());
         let stream: BoxStream = match self.http_detour_tag(client) {
             Some(detour_tag) => {
                 let leaf = self.http_detour_leaf(client, &detour_tag)?;
@@ -156,6 +164,14 @@ impl Engine {
                 Box::pin(stream)
             }
         };
+        self.log_tagged(
+            common::LogLevel::Info,
+            "http-client",
+            format!(
+                "fetch dial {host}:{port} via {detour_desc} tcp {}ms",
+                dial_start.elapsed().as_millis()
+            ),
+        );
         match alpn {
             Some(alpn) => {
                 let mut tls = client.tls.clone().unwrap_or_default();

@@ -1198,11 +1198,22 @@ impl Engine {
                 // slow initial/retry fetch (prism.15). Wait for
                 // it to finish (bounded by the fetch bound),
                 // then run the manual fetch. Stated deviation.
+                let updated_before = self.provider_updated_at(tag);
+                let mut waited = false;
                 let wait_deadline = std::time::Instant::now() + Duration::from_secs(75);
                 while self.providers_updating.lock().unwrap().contains_key(tag)
                     && std::time::Instant::now() < wait_deadline
                 {
+                    waited = true;
                     tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                // Coalesce: the background fetch we waited on
+                // already refreshed the provider; a second
+                // manual fetch only doubles the wait (panel
+                // timeouts on slow links, prism.16 WebUI).
+                if waited && self.provider_updated_at(tag) != updated_before {
+                    self.provider_ticker_reset(tag).notify_one();
+                    return Ok(());
                 }
                 let result = self.fetch_remote(tag).await;
                 if result.is_ok() {
