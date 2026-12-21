@@ -293,3 +293,10 @@ E8 memory formula. C 16: 5 sandbox-closable, 6 partial,
 5 must real-device/privileged (Android ping, TCP Brutal
 module, usbip hardware, override_android_vpn,
 find-process).
+Addendum 2026-12-21 (reF1nd batch 1-2): b561dac CI
+50773230432 + Interop 50773230442 green (IN-36/X9).
+Batch 2: D23 rcode exact-case, OUT-11 snell v4/v5
+tls-obfs explicit error, C4 cert-provider validation at
+construction, S3 resolved SetLink bind interface name.
+Residual 81 -> 77 (35/26/16/0) pending batch-2 CI.
+NOT zero; decision-blocked and Go-runtime faces above.

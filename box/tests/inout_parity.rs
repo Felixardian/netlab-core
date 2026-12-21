@@ -156,19 +156,38 @@ fn snell_multi_user_validation() {
             "outbounds":[{"type":"direct","tag":"direct"}]}"#,
     );
     assert!(err.contains("userkey is required"), "{err}");
-    // v5 obfs tls is not official.
+    // OUT-11: v5 server obfs tls is explicitly rejected
+    // (protocol/snell/inbound.go validateSnellInboundObfs).
     let err = parse_err(
         r#"{"inbounds":[{"type":"snell","tag":"in","listen_port":0,"version":5,"psk":"top",
                          "obfs_mode":"tls"}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#,
     );
-    assert!(err.contains("obfs_mode"), "{err}");
-    // Outbound v4/v5 obfs tls likewise; v3 allows it.
-    let err = parse_err(
-        r#"{"outbounds":[{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":1,
-                          "version":5,"psk":"top","obfs_mode":"tls"}]}"#,
+    assert!(
+        err.contains("snell: TLS obfs is unsupported for version 5; use ShadowTLS instead"),
+        "{err}"
     );
-    assert!(err.contains("obfs"), "{err}");
+    // Outbound v4/v5 obfs tls likewise; v3 allows it, and
+    // v4/v5 http/none stay valid.
+    for version in [4, 5] {
+        let err = parse_err(&format!(
+            r#"{{"outbounds":[{{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "version":{version},"psk":"top","obfs_mode":"tls"}}]}}"#
+        ));
+        assert!(
+            err.contains(&format!(
+                "snell: TLS obfs is unsupported for version {version}; use ShadowTLS instead"
+            )),
+            "{err}"
+        );
+        for mode in ["http", "none"] {
+            option::parse(&format!(
+                r#"{{"outbounds":[{{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "version":{version},"psk":"top","obfs_mode":"{mode}"}}]}}"#
+            ))
+            .unwrap();
+        }
+    }
     option::parse(
         r#"{"outbounds":[{"type":"snell","tag":"proxy","server":"127.0.0.1","server_port":1,
                           "version":3,"psk":"top","obfs_mode":"tls"}]}"#,

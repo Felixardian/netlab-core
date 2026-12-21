@@ -1773,7 +1773,15 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             let mode = get_str(obj, "mode").unwrap_or_default();
             let mut bad: Vec<String> = Vec::new();
             if version == 5 {
-                // option/snell.go v5 obfs: none|http only.
+                // option/snell.go v5 obfs: none|http only;
+                // protocol/snell/inbound.go
+                // validateSnellInboundObfs gives tls the
+                // dedicated ShadowTLS hint (OUT-11).
+                if obfs_mode == "tls" {
+                    return Err(invalid(
+                        "snell: TLS obfs is unsupported for version 5; use ShadowTLS instead",
+                    ));
+                }
                 if !matches!(obfs_mode.as_str(), "" | "none" | "http") {
                     bad.push(format!("obfs_mode {obfs_mode} (unknown obfs mode)"));
                 }

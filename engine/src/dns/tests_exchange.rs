@@ -883,6 +883,61 @@ async fn resolved_transport_selects_link_by_routing_domain() {
     assert_eq!(resp.rcode(), 3, "no matching link: NXDOMAIN");
 }
 
+#[test]
+fn interface_name_by_index_resolves_loopback() {
+    // S3: SetLink resolves ifindex -> interface name
+    // (official InterfaceFinder.ByIndex).
+    if std::path::Path::new("/sys/class/net/lo/ifindex").exists() {
+        assert_eq!(interface_name_by_index(1).as_deref(), Some("lo"));
+    }
+    assert_eq!(interface_name_by_index(0), None);
+    assert_eq!(interface_name_by_index(-1), None);
+    assert_eq!(interface_name_by_index(i32::MAX), None);
+}
+
+#[tokio::test]
+async fn resolved_transport_dials_with_link_bind_interface() {
+    // S3: transport.go updateTransports dials each link's
+    // servers with BindInterface = link.iif.Name. A bogus
+    // name must fail the exchange (SO_BINDTODEVICE), the
+    // loopback name reaches the loopback upstream.
+    let upstream = fake_dns(0, 0, 0, Some("192.0.2.10"), false).await;
+    let config = r#"{"services":[{"type":"resolved","tag":"resolved","listen":"127.0.0.1","listen_port":0}],
+        "dns":{"servers":[{"type":"resolved","tag":"r","service":"resolved"}],
+        "final":"r","disable_cache":true}}"#;
+    let engine = Engine::new(option::parse(config).unwrap());
+    let seed = |name: &str| {
+        let mut links = engine.resolved_links.links.lock().unwrap();
+        links.insert(
+            1,
+            ResolvedLinkState {
+                interface_name: name.into(),
+                dns_ex: vec![(2, vec![127, 0, 0, 1], upstream.port, String::new())],
+                domains: vec![("example.com".into(), true)],
+                ..Default::default()
+            },
+        );
+    };
+    if std::path::Path::new("/sys/class/net/lo").exists() {
+        seed("lo");
+        let resp = engine
+            .dns_exchange(&Message::query(1, "www.example.com", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.10".parse().unwrap()));
+    }
+    seed("no-such-iface-xyz");
+    let result = engine
+        .dns_exchange(&Message::query(2, "www.example.com", TYPE_A), "test")
+        .await;
+    assert!(
+        result
+            .as_ref()
+            .map_or(true, |resp| answer_ip(resp).is_none()),
+        "bogus bind interface must not answer: {result:?}"
+    );
+}
+
 #[tokio::test]
 async fn https_hints_stripped_before_cache_store() {
     // D8 residual: dns/client.go finishExchange applies

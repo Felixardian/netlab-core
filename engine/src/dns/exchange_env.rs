@@ -227,8 +227,9 @@ impl Engine {
     /// accept_default_resolvers; no link or no servers is
     /// NXDOMAIN. Servers are tried sequentially, two
     /// attempts, 5s each (UDP, or DoT when the link set
-    /// DNSOverTLS). Bind-interface dialing per link is not
-    /// modeled (stated deviation).
+    /// DNSOverTLS). Servers dial with the link interface as
+    /// bind_interface (transport.go updateTransports
+    /// BindInterface: link.iif.Name, S3).
     pub(crate) async fn exchange_resolved(
         self: &Arc<Self>,
         query: &Message,
@@ -345,6 +346,10 @@ impl Engine {
         if servers.is_empty() {
             return Ok(query.response_to(3));
         }
+        let dialer = common::DialerOptions {
+            bind_interface: (!link.interface_name.is_empty()).then(|| link.interface_name.clone()),
+            ..Default::default()
+        };
         let mut last_error: Option<CoreError> = None;
         for _attempt in 0..2 {
             for (ip, port, server_name) in &servers {
@@ -360,7 +365,7 @@ impl Engine {
                         domain_resolver: None,
                         tls_server_name: Some(server_name.clone()),
                         tls_insecure: false,
-                        dialer: common::DialerOptions::default(),
+                        dialer: dialer.clone(),
                     };
                     match self.dial_remote(&remote, 853, ctx).await {
                         Ok(stream) => {
@@ -379,7 +384,7 @@ impl Engine {
                     }
                 } else {
                     common::with_dialer_options(
-                        common::DialerOptions::default(),
+                        dialer.clone(),
                         udp_exchange(SocketAddr::new(*ip, *port), query, timeout),
                     )
                     .await

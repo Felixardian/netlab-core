@@ -1360,6 +1360,14 @@ fn parse_outbound_kind(
                 _ => obfs_mode.is_empty() || obfs_mode == "none",
             };
             if !obfs_ok {
+                // protocol/snell/outbound.go
+                // validateSnellOutboundObfs: v4/v5 tls gets the
+                // dedicated ShadowTLS hint (OUT-11).
+                if matches!(version, 4 | 5) && obfs_mode == "tls" {
+                    return Err(invalid(format!(
+                        "snell: TLS obfs is unsupported for version {version}; use ShadowTLS instead"
+                    )));
+                }
                 return Err(invalid(format!(
                     "snell: unsupported obfs mode for version {version}: {obfs_mode}"
                 )));

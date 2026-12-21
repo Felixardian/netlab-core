@@ -3144,23 +3144,33 @@ mod tests {
             .to_string();
         assert!(err.contains("unknown certificate store: bogus"), "{err}");
 
-        // acme defaults: letsencrypt, key_type lowercased,
-        // IP domain on letsencrypt -> shortlived profile.
+        // C4: parse keeps raw values (key_type enum is
+        // lowercased at unmarshal); constructor defaults
+        // (letsencrypt, IP domain -> shortlived profile)
+        // apply in validate_construction.
         let options = parse(
             r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"203.0.113.1","key_type":"P256"}]}"#,
         )
         .unwrap();
-        let provider = &options.certificate_providers[0];
-        assert_eq!(provider.acme_provider, "letsencrypt");
+        let mut provider = options.certificate_providers[0].clone();
+        assert_eq!(provider.acme_provider, "");
         assert_eq!(provider.key_type, "p256");
+        provider.validate_construction(false).unwrap();
+        assert_eq!(provider.acme_provider, "letsencrypt");
         assert_eq!(provider.profile, "shortlived");
+        // Idempotent.
+        provider.validate_construction(false).unwrap();
 
-        // origin-ca defaults + hostname normalization.
+        // origin-ca defaults + hostname normalization are
+        // likewise constructor-time.
         let options = parse(
             r#"{"certificate_providers":[{"type":"cloudflare-origin-ca","tag":"o","domain":["B.Example.COM.","a.example.com","b.example.com"],"api_token":"x"}]}"#,
         )
         .unwrap();
-        let provider = &options.certificate_providers[0];
+        let mut provider = options.certificate_providers[0].clone();
+        assert_eq!(provider.request_type, "");
+        assert_eq!(provider.requested_validity, 0);
+        provider.validate_construction(false).unwrap();
         assert_eq!(provider.domain, ["a.example.com", "b.example.com"]);
         assert_eq!(provider.request_type, "origin-rsa");
         assert_eq!(provider.requested_validity, 5475);
@@ -3200,7 +3210,9 @@ mod tests {
         )
         .unwrap();
         let tls = options.all_inbound_tls()[0];
-        let acme = tls.acme.as_ref().expect("legacy acme");
+        let mut acme = tls.acme.as_ref().expect("legacy acme").clone();
+        assert_eq!(acme.acme_provider, "");
+        acme.validate_construction(true).unwrap();
         assert_eq!(acme.acme_provider, "letsencrypt");
         // Empty legacy domain means no provider (std_server.go).
         let options = parse(
@@ -3217,6 +3229,10 @@ mod tests {
         .to_string();
         assert!(err.contains("missing certificate provider type"), "{err}");
 
+        // C4: constructor errors parse fine and fail in
+        // validate_construction (official
+        // NewCertificateProvider); enum errors stay parse-time
+        // (official option unmarshal).
         for (config, want) in [
             (
                 r#"{"certificate_providers":[{"type":"acme","tag":"a"}]}"#,
@@ -3231,16 +3247,12 @@ mod tests {
                 "email is required to use the ZeroSSL ACME endpoint",
             ),
             (
-                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","key_type":"rsa1024"}]}"#,
-                "unknown ACME key type: rsa1024",
+                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","dns01_challenge":{"provider":"acmedns","username":"u"}}]}"#,
+                "ACME-DNS password cannot be empty",
             ),
             (
-                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","dns01_challenge":{}}]}"#,
-                "missing provider type",
-            ),
-            (
-                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","dns01_challenge":{"provider":"route53"}}]}"#,
-                "unknown provider type: route53",
+                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","dns01_challenge":{"provider":"cloudflare","ttl":"-5s"}}]}"#,
+                "invalid ACME DNS01 ttl: -5s",
             ),
             (
                 r#"{"certificate_providers":[{"type":"cloudflare-origin-ca","tag":"o","domain":"x.example.com"}]}"#,
@@ -3255,16 +3267,56 @@ mod tests {
                 "hostname cannot be an IP address",
             ),
             (
-                r#"{"certificate_providers":[{"type":"cloudflare-origin-ca","tag":"o","domain":"x.example.com","api_token":"x","requested_validity":42}]}"#,
-                "unsupported Cloudflare Origin CA requested validity: 42",
+                r#"{"certificate_providers":[{"type":"cloudflare-origin-ca","tag":"o","api_token":"x"}]}"#,
+                "missing domain",
             ),
             (
                 r#"{"certificate_providers":[{"type":"tailscale","tag":"t"}]}"#,
                 "missing tailscale endpoint tag",
             ),
         ] {
+            let options = parse(config).unwrap();
+            let mut provider = options.certificate_providers[0].clone();
+            let err = provider
+                .validate_construction(false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{err}, want {want}");
+        }
+        for (config, want) in [
+            (
+                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","key_type":"rsa1024"}]}"#,
+                "unknown ACME key type: rsa1024",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","dns01_challenge":{}}]}"#,
+                "missing provider type",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"acme","tag":"a","domain":"x.example.com","dns01_challenge":{"provider":"route53"}}]}"#,
+                "unknown provider type: route53",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"cloudflare-origin-ca","tag":"o","domain":"x.example.com","api_token":"x","requested_validity":42}]}"#,
+                "unsupported Cloudflare Origin CA requested validity: 42",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"bogus","tag":"b"}]}"#,
+                "unknown certificate provider type: bogus",
+            ),
+        ] {
             let err = parse(config).unwrap_err().to_string();
             assert!(err.contains(want), "{err}, want {want}");
         }
+        // Legacy tls.acme provider error is construction-time
+        // with the startACME lowercase text.
+        let options = parse(
+            r#"{"inbounds":[{"type":"mixed","tag":"m","listen_port":1080,
+              "tls":{"enabled":true,"acme":{"domain":"x.example.com","provider":"bogus"}}}]}"#,
+        )
+        .unwrap();
+        let mut acme = options.all_inbound_tls()[0].acme.clone().unwrap();
+        let err = acme.validate_construction(true).unwrap_err().to_string();
+        assert!(err.contains("unsupported acme provider: bogus"), "{err}");
     }
 }

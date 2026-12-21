@@ -1040,10 +1040,11 @@ pub(crate) fn query_type_code(v: &Value) -> Result<u16, ConfigError> {
 
 /// miekg/dns StringToRcode (RcodeToString reversed, plus the
 /// NOTIMPL alias): the full name surface official accepts in
-/// option/dns_record.go. Names are matched case-insensitively
-/// here (official map lookup is exact-case).
+/// option/dns_record.go. The official map lookup is exact-case,
+/// so a non-canonical casing ("nxdomain", "NxDomain") is an
+/// unknown rcode, not a match (D23).
 fn rcode_name_code(name: &str) -> Option<u16> {
-    Some(match name.to_ascii_uppercase().as_str() {
+    Some(match name {
         "NOERROR" => 0,
         "FORMERR" => 1,
         "SERVFAIL" => 2,
@@ -1529,6 +1530,35 @@ mod tests {
         assert_eq!(rcode_code(&json!("NXDOMAIN")).unwrap(), 3);
         assert_eq!(response_rcode_code(&json!(0x1003)).unwrap(), 0x1003);
         assert_eq!(response_rcode_code(&json!(-5)).unwrap(), -5);
+    }
+
+    #[test]
+    fn rcode_names_are_case_sensitive() {
+        // D23: option/dns_record.go looks names up in
+        // miekg/dns StringToRcode exactly; only the canonical
+        // casing (plus the NOTIMPL alias) resolves.
+        use super::{rcode_code, reject_rcode_code, response_rcode_code};
+        use serde_json::json;
+        assert_eq!(rcode_code(&json!("NXDOMAIN")).unwrap(), 3);
+        assert_eq!(rcode_code(&json!("NOTIMP")).unwrap(), 4);
+        assert_eq!(rcode_code(&json!("NOTIMPL")).unwrap(), 4);
+        assert_eq!(rcode_code(&json!("BADCOOKIE")).unwrap(), 23);
+        for name in ["nxdomain", "NxDomain", "notimpl", "badcookie", " NXDOMAIN"] {
+            let err = rcode_code(&json!(name)).unwrap_err().to_string();
+            assert!(err.contains(&format!("unknown rcode: {name}")), "{err}");
+            assert!(response_rcode_code(&json!(name)).is_err(), "{name}");
+            assert!(reject_rcode_code(&json!(name)).is_err(), "{name}");
+        }
+        // Through full config parse (reject + predefined +
+        // default_reject_rcode share the lookup).
+        for config in [
+            r#"{"dns":{"default_reject_rcode":"refused"}}"#,
+            r#"{"dns":{"rules":[{"domain":["a.example"],"action":"reject","rcode":"NxDomain"}]}}"#,
+            r#"{"dns":{"rules":[{"domain":["a.example"],"action":"predefined","rcode":"noerror"}]}}"#,
+        ] {
+            assert!(parse(config).is_err(), "{config}");
+        }
+        parse(r#"{"dns":{"default_reject_rcode":"REFUSED"}}"#).unwrap();
     }
 
     #[test]

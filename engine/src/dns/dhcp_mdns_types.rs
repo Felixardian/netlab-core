@@ -106,6 +106,26 @@ pub(crate) fn list_interfaces() -> Vec<NetInterface> {
     out
 }
 
+/// Interface name for an ifindex (official
+/// InterfaceFinder.ByIndex), from /sys/class/net/*/ifindex.
+/// None for index <= 0 or an unknown index.
+pub(crate) fn interface_name_by_index(index: i32) -> Option<String> {
+    if index <= 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir("/sys/class/net").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let found = std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok());
+        if found == Some(index) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 /// Default-route interface from /proc/net/route (destination
 /// 00000000, lowest metric), the desktop stand-in for official's
 /// interface monitor default interface.

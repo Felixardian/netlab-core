@@ -2615,7 +2615,18 @@ pub(crate) fn provider_problems(options: &option::Options) -> Vec<String> {
         .iter()
         .map(|p| p.tag.as_str())
         .collect();
+    // C4: constructor validation (official
+    // NewCertificateProvider) runs here at engine
+    // construction/start, not at config parse.
+    fn construction(provider: &CertificateProvider, legacy_acme: bool) -> Option<String> {
+        let mut provider = provider.clone();
+        provider
+            .validate_construction(legacy_acme)
+            .err()
+            .map(|error| error.to_string())
+    }
     for provider in &options.certificate_providers {
+        problems.extend(construction(provider, false));
         if provider.provider_type == "tailscale" {
             problems.push(provider.summary());
         }
@@ -2633,12 +2644,16 @@ pub(crate) fn provider_problems(options: &option::Options) -> Vec<String> {
                     problems.push(format!("certificate provider not found: {tag}"));
                 }
             }
-            Some(CertificateProviderRef::Inline(provider))
-                if provider.provider_type == "tailscale" =>
-            {
-                problems.push(provider.summary());
+            Some(CertificateProviderRef::Inline(provider)) => {
+                problems.extend(construction(provider, false));
+                if provider.provider_type == "tailscale" {
+                    problems.push(provider.summary());
+                }
             }
             _ => {}
+        }
+        if let Some(provider) = &tls.acme {
+            problems.extend(construction(provider, true));
         }
     }
     problems
@@ -2821,7 +2836,12 @@ impl Engine {
                 }
             }
         }
-        for job in jobs {
+        for mut job in jobs {
+            // C4: official constructor validation +
+            // normalization at provider construction.
+            job.options
+                .validate_construction(job.legacy_acme)
+                .map_err(|error| msg(error.to_string()))?;
             // service/acme + origin_ca constructors resolve the
             // http_client at creation; empty means a fresh
             // direct transport (manager.ResolveTransport).

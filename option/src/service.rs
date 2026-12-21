@@ -322,13 +322,16 @@ pub struct AcmeDns01Options {
 }
 
 /// One `certificate_providers[]` entry with deep per-type
-/// fields parsed and validated like the official constructors
-/// (`service/acme/service.go` NewCertificateProvider,
-/// `service/origin_ca/service.go` NewCertificateProvider,
-/// `protocol/tailscale/certificate_provider.go`
-/// NewCertificateProvider; field lists `option/acme.go`,
-/// `option/origin_ca.go`, `option/tailscale.go`
-/// TailscaleCertificateProviderOptions). Runtimes:
+/// fields (field lists `option/acme.go`, `option/origin_ca.go`,
+/// `option/tailscale.go` TailscaleCertificateProviderOptions).
+/// Parsing keeps only what official option unmarshal checks
+/// (unknown type/fields, key_type/request_type/validity and
+/// dns01 provider enums); constructor validation and
+/// normalization live in `validate_construction`, called when
+/// the engine constructs the provider like official
+/// `service/acme/service.go` / `service/origin_ca/service.go`
+/// / `protocol/tailscale/certificate_provider.go`
+/// NewCertificateProvider (C4). Runtimes:
 /// engine::cert_provider (acme + cloudflare-origin-ca);
 /// tailscale stays explicit-error (user decision).
 #[derive(Debug, Clone, Default)]
@@ -410,6 +413,167 @@ impl CertificateProvider {
     }
 }
 
+impl CertificateProvider {
+    /// Constructor-time validation + normalization (C4),
+    /// mirroring official NewCertificateProvider
+    /// (service/acme, service/origin_ca,
+    /// protocol/tailscale/certificate_provider.go) and, with
+    /// `legacy_acme`, common/tls/acme.go startACME for
+    /// tls.acme. The engine calls this when constructing a
+    /// provider; parsing alone accepts these configs, like
+    /// official option unmarshal. Idempotent: a normalized
+    /// provider validates again unchanged.
+    pub fn validate_construction(&mut self, legacy_acme: bool) -> Result<(), ConfigError> {
+        match self.provider_type.as_str() {
+            "acme" => {
+                if self.domain.is_empty() {
+                    return Err(invalid("missing domain"));
+                }
+                self.acme_provider = match self.acme_provider.as_str() {
+                    "" | "letsencrypt" => "letsencrypt".to_string(),
+                    "zerossl" => "zerossl".to_string(),
+                    url if url.starts_with("https://") => url.to_string(),
+                    other => {
+                        return Err(invalid(if legacy_acme {
+                            // startACME error text (lowercase).
+                            format!("unsupported acme provider: {other}")
+                        } else {
+                            format!("unsupported ACME provider: {other}")
+                        }));
+                    }
+                };
+                if !legacy_acme
+                    && self.acme_provider == "zerossl"
+                    && self.external_account_key_id.is_empty()
+                    && self.email.trim().is_empty()
+                    && self.account_key.is_empty()
+                {
+                    return Err(invalid(
+                        "email is required to use the ZeroSSL ACME endpoint without external_account or account_key",
+                    ));
+                }
+                if let Some(dns01) = &self.dns01 {
+                    validate_acme_dns01_construction(dns01)?;
+                }
+                if self.profile.is_empty()
+                    && self.acme_provider == "letsencrypt"
+                    && self
+                        .domain
+                        .iter()
+                        .any(|d| d.parse::<std::net::IpAddr>().is_ok())
+                {
+                    // IP domains on Let's Encrypt default to
+                    // the shortlived profile.
+                    self.profile = "shortlived".to_string();
+                }
+                Ok(())
+            }
+            "cloudflare-origin-ca" => {
+                // service/origin_ca normalizeHostnames.
+                let mut domains: Vec<String> = Vec::new();
+                for hostname in &self.domain {
+                    let trimmed = hostname.trim();
+                    let hostname = trimmed.strip_suffix('.').unwrap_or(trimmed).to_lowercase();
+                    if hostname.is_empty() {
+                        return Err(invalid("hostname is empty"));
+                    }
+                    if hostname.parse::<std::net::IpAddr>().is_ok() {
+                        return Err(invalid(format!(
+                            "hostname cannot be an IP address: {hostname}"
+                        )));
+                    }
+                    if hostname.contains('*') {
+                        if !hostname.starts_with("*.") || hostname.matches('*').count() != 1 {
+                            return Err(invalid(format!("invalid wildcard hostname: {hostname}")));
+                        }
+                        if !hostname[2..].contains('.') {
+                            return Err(invalid(format!(
+                                "wildcard hostname must cover a multi-label domain: {hostname}"
+                            )));
+                        }
+                    }
+                    if !domains.contains(&hostname) {
+                        domains.push(hostname);
+                    }
+                }
+                domains.sort();
+                if domains.is_empty() {
+                    return Err(invalid("missing domain"));
+                }
+                self.domain = domains;
+                self.api_token = SecretString(self.api_token.0.trim().to_string());
+                self.origin_ca_key = SecretString(self.origin_ca_key.0.trim().to_string());
+                if self.api_token.is_empty() && self.origin_ca_key.is_empty() {
+                    return Err(invalid("api_token or origin_ca_key is required"));
+                }
+                if !self.api_token.is_empty() && !self.origin_ca_key.is_empty() {
+                    return Err(invalid(
+                        "api_token and origin_ca_key are mutually exclusive",
+                    ));
+                }
+                if self.request_type.is_empty() {
+                    self.request_type = "origin-rsa".to_string();
+                }
+                if self.requested_validity == 0 {
+                    self.requested_validity = 5475;
+                }
+                Ok(())
+            }
+            "tailscale" => {
+                if self.endpoint.is_empty() {
+                    return Err(invalid("missing tailscale endpoint tag"));
+                }
+                Ok(())
+            }
+            other => Err(invalid(format!(
+                "unknown certificate provider type: {other}"
+            ))),
+        }
+    }
+}
+
+/// service/acme newDNSSolver checks, deferred from parse (C4):
+/// duration bounds (negative ttl/propagation_delay,
+/// propagation_timeout < -1s) and acmedns credentials.
+fn validate_acme_dns01_construction(dns01: &AcmeDns01Options) -> Result<(), ConfigError> {
+    for (key, raw) in [
+        ("ttl", &dns01.ttl),
+        ("propagation_delay", &dns01.propagation_delay),
+        ("propagation_timeout", &dns01.propagation_timeout),
+    ] {
+        let Some(raw) = raw.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let negative = raw.strip_prefix('-');
+        let magnitude = negative.unwrap_or(raw);
+        if parse_duration(magnitude).is_none() {
+            return Err(invalid(format!(
+                "certificate_providers[].dns01_challenge: invalid {key}: {raw}"
+            )));
+        }
+        if negative.is_some() {
+            let too_negative = key != "propagation_timeout"
+                || parse_duration(magnitude).is_some_and(|d| d > std::time::Duration::from_secs(1));
+            if too_negative {
+                return Err(invalid(format!("invalid ACME DNS01 {key}: {raw}")));
+            }
+        }
+    }
+    if dns01.provider == "acmedns" {
+        for (key, value) in [
+            ("username", dns01.username.as_str()),
+            ("password", dns01.password.0.as_str()),
+            ("subdomain", dns01.subdomain.as_str()),
+            ("server_url", dns01.server_url.as_str()),
+        ] {
+            if value.is_empty() {
+                return Err(invalid(format!("ACME-DNS {key} cannot be empty")));
+            }
+        }
+    }
+    Ok(())
+}
+
 const ACME_KEYS: &[&str] = &[
     "domain",
     "data_directory",
@@ -488,35 +652,9 @@ fn parse_acme_dns01(
     }
     allowed.extend_from_slice(credential_keys);
     check_keys(dns, &allowed, "certificate_providers[].dns01_challenge")?;
-    // service/acme newDNSSolver duration bounds (negative
-    // ttl/propagation_delay, propagation_timeout < -1s).
-    for key in ["ttl", "propagation_delay", "propagation_timeout"] {
-        if let Some(raw) = get_str(dns, key).filter(|s| !s.is_empty()) {
-            let negative = raw.strip_prefix('-');
-            let magnitude = negative.unwrap_or(&raw);
-            if parse_duration(magnitude).is_none() {
-                return Err(invalid(format!(
-                    "certificate_providers[].dns01_challenge: invalid {key}: {raw}"
-                )));
-            }
-            if negative.is_some() {
-                let too_negative = key != "propagation_timeout"
-                    || parse_duration(magnitude)
-                        .is_some_and(|d| d > std::time::Duration::from_secs(1));
-                if too_negative {
-                    return Err(invalid(format!("invalid ACME DNS01 {key}: {raw}")));
-                }
-            }
-        }
-    }
-    if provider == "acmedns" {
-        // service/acme acmeDNSProvider credential checks.
-        for key in ["username", "password", "subdomain", "server_url"] {
-            if get_str(dns, key).is_none_or(|s| s.is_empty()) {
-                return Err(invalid(format!("ACME-DNS {key} cannot be empty")));
-            }
-        }
-    }
+    // Duration bounds and acmedns credential checks are
+    // constructor-time upstream (service/acme newDNSSolver);
+    // validate_construction re-checks the stored values (C4).
     let secret = |key: &str| SecretString(get_str(dns, key).unwrap_or_default());
     Ok(Some(AcmeDns01Options {
         provider,
@@ -542,17 +680,10 @@ fn parse_acme_provider(
     obj: &Map<String, Value>,
     out: &mut CertificateProvider,
 ) -> Result<(), ConfigError> {
+    // Raw values: missing domain / unsupported provider /
+    // ZeroSSL email are constructor errors upstream (C4).
     out.domain = get_str_list(obj, "domain");
-    if out.domain.is_empty() {
-        return Err(invalid("missing domain"));
-    }
-    let provider = get_str(obj, "provider").unwrap_or_default();
-    out.acme_provider = match provider.as_str() {
-        "" | "letsencrypt" => "letsencrypt".to_string(),
-        "zerossl" => "zerossl".to_string(),
-        url if url.starts_with("https://") => url.to_string(),
-        other => return Err(invalid(format!("unsupported ACME provider: {other}"))),
-    };
+    out.acme_provider = get_str(obj, "provider").unwrap_or_default();
     out.default_server_name = get_str(obj, "default_server_name").unwrap_or_default();
     out.email = get_str(obj, "email").unwrap_or_default();
     out.account_key = SecretString(get_str(obj, "account_key").unwrap_or_default());
@@ -566,15 +697,6 @@ fn parse_acme_provider(
         out.external_account_key_id = get_str(external, "key_id").unwrap_or_default();
         out.external_account_mac_key =
             SecretString(get_str(external, "mac_key").unwrap_or_default());
-    }
-    if out.acme_provider == "zerossl"
-        && out.external_account_key_id.is_empty()
-        && out.email.trim().is_empty()
-        && out.account_key.is_empty()
-    {
-        return Err(invalid(
-            "email is required to use the ZeroSSL ACME endpoint without external_account or account_key",
-        ));
     }
     out.disable_http_challenge = get_bool(obj, "disable_http_challenge");
     out.disable_tls_alpn_challenge = get_bool(obj, "disable_tls_alpn_challenge");
@@ -592,17 +714,6 @@ fn parse_acme_provider(
     }
     out.key_type = key_type;
     out.profile = get_str(obj, "profile").unwrap_or_default();
-    if out.profile.is_empty()
-        && out.acme_provider == "letsencrypt"
-        && out
-            .domain
-            .iter()
-            .any(|d| d.parse::<std::net::IpAddr>().is_ok())
-    {
-        // service/acme: IP domains on Let's Encrypt default
-        // to the shortlived profile.
-        out.profile = "shortlived".to_string();
-    }
     Ok(())
 }
 
@@ -610,69 +721,20 @@ fn parse_origin_ca_provider(
     obj: &Map<String, Value>,
     out: &mut CertificateProvider,
 ) -> Result<(), ConfigError> {
-    // service/origin_ca normalizeHostnames.
-    let mut domains: Vec<String> = Vec::new();
-    for hostname in get_str_list(obj, "domain") {
-        let hostname = hostname
-            .trim()
-            .strip_suffix('.')
-            .unwrap_or(hostname.trim())
-            .to_lowercase();
-        if hostname.is_empty() {
-            return Err(invalid("hostname is empty"));
-        }
-        if hostname.parse::<std::net::IpAddr>().is_ok() {
-            return Err(invalid(format!(
-                "hostname cannot be an IP address: {hostname}"
-            )));
-        }
-        if hostname.contains('*') {
-            if !hostname.starts_with("*.") || hostname.matches('*').count() != 1 {
-                return Err(invalid(format!("invalid wildcard hostname: {hostname}")));
-            }
-            if !hostname[2..].contains('.') {
-                return Err(invalid(format!(
-                    "wildcard hostname must cover a multi-label domain: {hostname}"
-                )));
-            }
-        }
-        if !domains.contains(&hostname) {
-            domains.push(hostname);
-        }
-    }
-    domains.sort();
-    if domains.is_empty() {
-        return Err(invalid("missing domain"));
-    }
-    out.domain = domains;
-    out.api_token = SecretString(
-        get_str(obj, "api_token")
-            .unwrap_or_default()
-            .trim()
-            .to_string(),
-    );
-    out.origin_ca_key = SecretString(
-        get_str(obj, "origin_ca_key")
-            .unwrap_or_default()
-            .trim()
-            .to_string(),
-    );
-    if out.api_token.is_empty() && out.origin_ca_key.is_empty() {
-        return Err(invalid("api_token or origin_ca_key is required"));
-    }
-    if !out.api_token.is_empty() && !out.origin_ca_key.is_empty() {
-        return Err(invalid(
-            "api_token and origin_ca_key are mutually exclusive",
-        ));
-    }
-    // option/origin_ca.go enums lowercased at unmarshal;
-    // constructor defaults origin-rsa / 5475.
+    // Raw values: hostname normalization, missing domain and
+    // token checks are constructor errors upstream
+    // (service/origin_ca NewCertificateProvider, C4).
+    out.domain = get_str_list(obj, "domain");
+    out.api_token = SecretString(get_str(obj, "api_token").unwrap_or_default());
+    out.origin_ca_key = SecretString(get_str(obj, "origin_ca_key").unwrap_or_default());
+    // option/origin_ca.go enums lowercased and rejected at
+    // unmarshal; constructor defaults origin-rsa / 5475 are
+    // applied in validate_construction.
     let request_type = get_str(obj, "request_type")
         .unwrap_or_default()
         .to_lowercase();
     out.request_type = match request_type.as_str() {
-        "" => "origin-rsa".to_string(),
-        "origin-rsa" | "origin-ecc" => request_type,
+        "" | "origin-rsa" | "origin-ecc" => request_type,
         other => {
             return Err(invalid(format!(
                 "unsupported Cloudflare Origin CA request type: {other}"
@@ -687,8 +749,7 @@ fn parse_origin_ca_provider(
             .ok_or_else(|| invalid("certificate_providers[]: invalid requested_validity"))?,
     };
     out.requested_validity = match validity {
-        0 => 5475,
-        7 | 30 | 90 | 365 | 730 | 1095 | 5475 => validity,
+        0 | 7 | 30 | 90 | 365 | 730 | 1095 | 5475 => validity,
         other => {
             return Err(invalid(format!(
                 "unsupported Cloudflare Origin CA requested validity: {other}"
@@ -728,10 +789,9 @@ pub(crate) fn parse_certificate_provider(
         "acme" => parse_acme_provider(obj, &mut out)?,
         "cloudflare-origin-ca" => parse_origin_ca_provider(obj, &mut out)?,
         "tailscale" => {
+            // Missing endpoint is a constructor error
+            // upstream (C4).
             out.endpoint = get_str(obj, "endpoint").unwrap_or_default();
-            if out.endpoint.is_empty() {
-                return Err(invalid("missing tailscale endpoint tag"));
-            }
         }
         _ => unreachable!("provider type checked above"),
     }
@@ -806,14 +866,9 @@ pub(crate) fn parse_legacy_acme(v: &Value) -> Result<Option<CertificateProvider>
         profile: get_str(obj, "profile").unwrap_or_default(),
         ..Default::default()
     };
-    let provider = get_str(obj, "provider").unwrap_or_default();
-    out.acme_provider = match provider.as_str() {
-        "" | "letsencrypt" => "letsencrypt".to_string(),
-        "zerossl" => "zerossl".to_string(),
-        url if url.starts_with("https://") => url.to_string(),
-        // common/tls/acme.go startACME error text (lowercase).
-        other => return Err(invalid(format!("unsupported acme provider: {other}"))),
-    };
+    // Raw provider: startACME validates at construction
+    // (common/tls/acme.go, C4).
+    out.acme_provider = get_str(obj, "provider").unwrap_or_default();
     if let Some(external) = obj.get("external_account").filter(|v| !v.is_null()) {
         let external = obj_of(external, "tls.acme.external_account")?;
         check_keys(
@@ -826,15 +881,6 @@ pub(crate) fn parse_legacy_acme(v: &Value) -> Result<Option<CertificateProvider>
             SecretString(get_str(external, "mac_key").unwrap_or_default());
     }
     out.dns01 = parse_acme_dns01(obj, true)?;
-    if out.profile.is_empty()
-        && out.acme_provider == "letsencrypt"
-        && out
-            .domain
-            .iter()
-            .any(|d| d.parse::<std::net::IpAddr>().is_ok())
-    {
-        out.profile = "shortlived".to_string();
-    }
     Ok(Some(out))
 }
 

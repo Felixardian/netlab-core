@@ -54,6 +54,11 @@ impl Drop for RefreshGuard {
 /// DNSOverTLS write here, the resolved DNS transport reads.
 #[derive(Default, Clone)]
 pub(crate) struct ResolvedLinkState {
+    /// Interface name resolved from the ifindex at SetLink
+    /// time (service/resolved TransportLink.iif.Name); the
+    /// transport dials with it as bind_interface (S3).
+    /// Empty when unknown (directly seeded state).
+    pub interface_name: String,
     pub dns: Vec<(i32, Vec<u8>)>,
     pub dns_ex: Vec<(i32, Vec<u8>, u16, String)>,
     pub domains: Vec<(String, bool)>,

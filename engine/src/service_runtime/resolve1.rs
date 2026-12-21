@@ -219,6 +219,24 @@ pub(crate) fn dbus_failed(message: impl Into<String>) -> (String, String) {
     ("org.freedesktop.DBus.Error.Failed".into(), message.into())
 }
 
+/// service/resolved getLink: a new link resolves its
+/// interface by index (unknown index is a D-Bus error);
+/// the name is stored for bind-interface dialing (S3).
+fn resolved_link_name(links: &ResolvedLinks, if_index: i32) -> Result<String, (String, String)> {
+    if let Some(name) = links
+        .links
+        .lock()
+        .unwrap()
+        .get(&if_index)
+        .map(|link| link.interface_name.clone())
+        .filter(|name| !name.is_empty())
+    {
+        return Ok(name);
+    }
+    crate::dns::interface_name_by_index(if_index)
+        .ok_or_else(|| dbus_failed(format!("interface {if_index} not found")))
+}
+
 pub(crate) async fn resolve1_dispatch(
     engine: &Arc<Engine>,
     tag: &str,
@@ -514,7 +532,11 @@ pub(crate) async fn resolve1_dispatch(
                     }
                 }
             }
-            links.links.lock().unwrap().entry(if_index).or_default().dns = addresses;
+            let name = resolved_link_name(links, if_index)?;
+            let mut guard = links.links.lock().unwrap();
+            let link = guard.entry(if_index).or_default();
+            link.interface_name = name;
+            link.dns = addresses;
             Ok((String::new(), Vec::new()))
         }
         "SetLinkDNSEx" => {
@@ -535,13 +557,11 @@ pub(crate) async fn resolve1_dispatch(
                     }
                 }
             }
-            links
-                .links
-                .lock()
-                .unwrap()
-                .entry(if_index)
-                .or_default()
-                .dns_ex = addresses;
+            let name = resolved_link_name(links, if_index)?;
+            let mut guard = links.links.lock().unwrap();
+            let link = guard.entry(if_index).or_default();
+            link.interface_name = name;
+            link.dns_ex = addresses;
             Ok((String::new(), Vec::new()))
         }
         "SetLinkDomains" => {
@@ -557,25 +577,23 @@ pub(crate) async fn resolve1_dispatch(
                     }
                 }
             }
-            links
-                .links
-                .lock()
-                .unwrap()
-                .entry(if_index)
-                .or_default()
-                .domains = domains;
+            let name = resolved_link_name(links, if_index)?;
+            let mut guard = links.links.lock().unwrap();
+            let link = guard.entry(if_index).or_default();
+            link.interface_name = name;
+            link.domains = domains;
             Ok((String::new(), Vec::new()))
         }
         "SetLinkDefaultRoute" => {
             let if_index = dbus_arg_i32(body, 0);
             let enabled = matches!(body.get(1), Some(DbusValue::Bool(true)));
-            links
-                .links
-                .lock()
-                .unwrap()
-                .entry(if_index)
-                .or_default()
-                .default_route = enabled;
+            let name = resolved_link_name(links, if_index)?;
+            {
+                let mut guard = links.links.lock().unwrap();
+                let link = guard.entry(if_index).or_default();
+                link.interface_name = name;
+                link.default_route = enabled;
+            }
             let mut sequence = links.default_route_sequence.lock().unwrap();
             sequence.retain(|it| *it != if_index);
             if enabled {
@@ -592,17 +610,17 @@ pub(crate) async fn resolve1_dispatch(
         "SetLinkDNSOverTLS" => {
             let if_index = dbus_arg_i32(body, 0);
             let mode = dbus_arg_string(body, 1);
-            links
-                .links
-                .lock()
-                .unwrap()
-                .entry(if_index)
-                .or_default()
-                .dns_over_tls = mode == "yes";
+            let name = resolved_link_name(links, if_index)?;
+            let mut guard = links.links.lock().unwrap();
+            let link = guard.entry(if_index).or_default();
+            link.interface_name = name;
+            link.dns_over_tls = mode == "yes";
             Ok((String::new(), Vec::new()))
         }
         "RevertLink" => {
             let if_index = dbus_arg_i32(body, 0);
+            // getLink errors on an unknown index even here.
+            resolved_link_name(links, if_index)?;
             links.links.lock().unwrap().remove(&if_index);
             links
                 .default_route_sequence

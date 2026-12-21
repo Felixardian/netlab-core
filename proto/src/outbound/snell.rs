@@ -21,11 +21,11 @@
 //! `argon2` (RustCrypto) for Argon2id.
 //!
 //! Deviations (explicit):
-//! - tls obfs is accepted for the v5 server and the v4/v5
-//!   client, following sing-snell (`snellv5` Service +
-//!   `snellv4` Client both accept ObfsModeTLS); SBR
-//!   `protocol/snell` validation rejects tls obfs for v4/v5
-//!   ("use ShadowTLS instead"). Wire format is identical.
+//! - tls obfs wire code (sing-snell `snellv5` Service +
+//!   `snellv4` Client both accept ObfsModeTLS) is kept for
+//!   the v1-v3 client, but v4/v5 client and v5 server reject
+//!   it explicitly like SBR `protocol/snell` validation
+//!   ("use ShadowTLS instead", OUT-11).
 //! - v6 mode=default (shaped profile) is implemented in
 //!   snell_shaped.rs; psk multi-user authentication combined
 //!   with shaped errors explicitly (per-user profiles make
@@ -165,6 +165,35 @@ impl RecordKind {
             _ => MAX_PAYLOAD_V4,
         }
     }
+}
+
+/// protocol/snell validateSnellOutboundObfs /
+/// validateSnellInboundObfs (OUT-11): tls obfs only exists
+/// for the v1-v3 client; v4/v5 (and the v5 server) reject it
+/// with the ShadowTLS hint, other modes are unsupported.
+/// Config parsing rejects these too; this guards params
+/// constructed directly (provider conversion, tests).
+fn validate_obfs(version: i64, obfs_mode: &str, server: bool) -> Result<(), CoreError> {
+    let ok = if server {
+        matches!(obfs_mode, "" | "none" | "http")
+    } else {
+        match version {
+            1..=3 => matches!(obfs_mode, "" | "none" | "http" | "tls"),
+            4..=5 => matches!(obfs_mode, "" | "none" | "http"),
+            _ => matches!(obfs_mode, "" | "none"),
+        }
+    };
+    if ok {
+        return Ok(());
+    }
+    if obfs_mode == "tls" && (server || matches!(version, 4 | 5)) {
+        return Err(msg(format!(
+            "snell: TLS obfs is unsupported for version {version}; use ShadowTLS instead"
+        )));
+    }
+    Err(msg(format!(
+        "snell: unsupported obfs mode for version {version}: {obfs_mode}"
+    )))
 }
 
 fn record_kind(params: &SnellParams) -> Result<RecordKind, CoreError> {
@@ -1071,6 +1100,7 @@ impl SnellClient {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<BoxStream, CoreError>>,
     {
+        validate_obfs(self.params.version, &self.params.obfs_mode, false)?;
         let mut session = if self.params.reuse {
             self.idle.lock().unwrap().take()
         } else {
@@ -1180,6 +1210,7 @@ impl SnellClient {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<BoxStream, CoreError>>,
     {
+        validate_obfs(self.params.version, &self.params.obfs_mode, false)?;
         if self.params.version < 3 {
             return Err(msg("snell: UDP requires version 3 or above"));
         }
@@ -1412,6 +1443,7 @@ impl SnellQuicProxyPacket {
         &self,
         first_payload: &[u8],
     ) -> Result<Arc<dyn adapter::PacketConnection>, CoreError> {
+        validate_obfs(self.params.version, &self.params.obfs_mode, false)?;
         let mut guard = self.inner.lock().await;
         if let Some(conn) = guard.as_ref() {
             return Ok(conn.clone());
@@ -1977,8 +2009,8 @@ fn udp_response_record(src: &UdpAddr, payload: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Snell inbound connection (v5 record layer with none/http/
-/// tls obfs, v6 shaped / unshaped / unsafe-raw).
+/// Snell inbound connection (v5 record layer with none/http
+/// obfs, v6 shaped / unshaped / unsafe-raw).
 /// Supports session reuse: after a clean zero-chunk EOF both
 /// ways the next request is read on the same record layer.
 #[allow(clippy::too_many_arguments)]
@@ -1990,6 +2022,7 @@ pub async fn handle_snell_server(
     params: SnellServerParams,
     udp_timeout: std::time::Duration,
 ) -> Result<(), CoreError> {
+    validate_obfs(params.version, &params.obfs_mode, true)?;
     let kind = record_kind(&SnellParams {
         version: params.version,
         psk: params.psk.clone(),
@@ -2389,6 +2422,37 @@ mod tls_obfs_tests {
         server.write_all(b"reply").await.unwrap();
         server.flush().await.unwrap();
         let _raw_client = feed.await.unwrap();
+    }
+
+    /// OUT-11: directly constructed params get the same
+    /// explicit rejection as config parsing.
+    #[test]
+    fn validate_obfs_matrix() {
+        for version in 1..=3 {
+            validate_obfs(version, "tls", false).unwrap();
+        }
+        for version in [4, 5] {
+            let err = validate_obfs(version, "tls", false).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "snell: TLS obfs is unsupported for version {version}; use ShadowTLS instead"
+                )
+            );
+            validate_obfs(version, "http", false).unwrap();
+            validate_obfs(version, "none", false).unwrap();
+            validate_obfs(version, "", false).unwrap();
+        }
+        let err = validate_obfs(5, "tls", true).unwrap_err();
+        assert!(
+            err.to_string().contains("version 5; use ShadowTLS"),
+            "{err}"
+        );
+        validate_obfs(5, "http", true).unwrap();
+        // Unknown modes and v6 obfs stay generic errors.
+        assert!(validate_obfs(5, "bogus", false).is_err());
+        assert!(validate_obfs(6, "http", false).is_err());
+        assert!(validate_obfs(6, "tls", false).is_err());
     }
 
     /// EOF in the middle of the ClientHello is an error, not
