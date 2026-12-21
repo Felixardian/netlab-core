@@ -1429,8 +1429,16 @@ impl TcpEngine {
             conn.keepalive_probes = 0;
             conn.keepalive_deadline_ms = Some(now_ms + conn.keepalive_idle_ms);
         }
-        // PAWS: stale timestamp on a non-RST segment.
-        if conn.ts_enabled {
+        // PAWS: stale timestamp on a non-RST segment. Only
+        // after timestamp negotiation: in SynSent ts_enabled
+        // merely means the option was offered and ts_recent
+        // is still 0, so comparing the SYN-ACK TSval against
+        // it drops every SYN-ACK whose TSval has the high
+        // bit set (Linux randomizes the timestamp offset per
+        // connection; ocserv/strongSwan real-server interop
+        // dials timed out on exactly those tuples). The
+        // SYN-ACK handler below seeds ts_recent instead.
+        if conn.ts_enabled && state != TcpState::SynSent {
             if let Some((tsval, _)) = seg.ts {
                 if seq_diff(tsval, conn.ts_recent) < 0 && seg.flags & FLAG_RST == 0 {
                     conn.force_ack = true;
@@ -2770,14 +2778,46 @@ mod tests {
         payload: &[u8],
         ecn: u8,
     ) -> Vec<u8> {
+        packet(
+            CLIENT, SERVER, seq, ack, flags, window, options, payload, ecn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn server_packet(
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        options: &[u8],
+        payload: &[u8],
+        ecn: u8,
+    ) -> Vec<u8> {
+        packet(
+            SERVER, CLIENT, seq, ack, flags, window, options, payload, ecn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn packet(
+        src: (IpAddr, u16),
+        dst: (IpAddr, u16),
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        options: &[u8],
+        payload: &[u8],
+        ecn: u8,
+    ) -> Vec<u8> {
         let mut opts = options.to_vec();
         while !opts.len().is_multiple_of(4) {
             opts.push(1);
         }
         let tcp_len = 20 + opts.len() + payload.len();
         let mut seg = Vec::new();
-        seg.extend_from_slice(&CLIENT.1.to_be_bytes());
-        seg.extend_from_slice(&SERVER.1.to_be_bytes());
+        seg.extend_from_slice(&src.1.to_be_bytes());
+        seg.extend_from_slice(&dst.1.to_be_bytes());
         seg.extend_from_slice(&seq.to_be_bytes());
         seg.extend_from_slice(&ack.to_be_bytes());
         seg.push(((20 + opts.len()) / 4) as u8 * 16);
@@ -2786,7 +2826,7 @@ mod tests {
         seg.extend_from_slice(&[0, 0, 0, 0]);
         seg.extend_from_slice(&opts);
         seg.extend_from_slice(payload);
-        let (IpAddr::V4(a), IpAddr::V4(b)) = (CLIENT.0, SERVER.0) else {
+        let (IpAddr::V4(a), IpAddr::V4(b)) = (src.0, dst.0) else {
             unreachable!()
         };
         let mut pseudo = Vec::new();
@@ -3536,6 +3576,76 @@ mod tests {
         let out = e2.take_output();
         assert_eq!(out.len(), 1);
         assert_ne!(parse_segment(&out[0]).unwrap().flags & FLAG_RST, 0);
+    }
+
+    #[test]
+    fn syn_ack_with_high_bit_tsval_is_not_paws_dropped() {
+        // Regression (ocserv/strongSwan real-server interop,
+        // 2026-12-21): Linux randomizes the TCP timestamp
+        // offset per connection, so a SYN-ACK TSval has the
+        // high bit set about half the time. PAWS compared it
+        // against the unseeded ts_recent=0 in SynSent and
+        // dropped the SYN-ACK, answering with a bogus ACK
+        // (ack=1) and retransmitting the SYN until the dial
+        // timed out. Self-consistent peers use small TSvals,
+        // which masked it.
+        let mut e = engine();
+        let id = e.connect(CLIENT, SERVER, 0).unwrap();
+        let out = e.take_output();
+        let syn = parse_segment(&out[0]).unwrap();
+        let syn_ts = syn.ts.expect("SYN offers timestamps").0;
+        let mut opts = vec![2, 4];
+        opts.extend_from_slice(&1460u16.to_be_bytes());
+        opts.extend_from_slice(&[3, 3, 7, 1, 4, 2, 1, 1, 8, 10]);
+        opts.extend_from_slice(&0x8000_3039u32.to_be_bytes());
+        opts.extend_from_slice(&syn_ts.to_be_bytes());
+        let synack = server_packet(
+            7000,
+            syn.seq.wrapping_add(1),
+            FLAG_SYN | FLAG_ACK | FLAG_ECE,
+            65535,
+            &opts,
+            &[],
+            0,
+        );
+        e.input(&synack, 10);
+        assert_eq!(e.state(id), Some(TcpState::Established));
+        let out = e.take_output();
+        assert_eq!(out.len(), 1);
+        let ack = parse_segment(&out[0]).unwrap();
+        assert_eq!(ack.ack, 7001);
+        assert_eq!(ack.ts.map(|(_, echo)| echo), Some(0x8000_3039));
+        // Data with a newer timestamp flows; a stale
+        // timestamp is still PAWS-dropped after negotiation.
+        let mut data_opts = vec![1, 1, 8, 10];
+        data_opts.extend_from_slice(&0x8000_3040u32.to_be_bytes());
+        data_opts.extend_from_slice(&syn_ts.to_be_bytes());
+        let data = server_packet(
+            7001,
+            syn.seq.wrapping_add(1),
+            FLAG_ACK,
+            65535,
+            &data_opts,
+            b"hi",
+            0,
+        );
+        e.input(&data, 20);
+        assert_eq!(e.read(id, 100, 20), b"hi");
+        e.take_output();
+        let mut stale_opts = vec![1, 1, 8, 10];
+        stale_opts.extend_from_slice(&0x8000_3000u32.to_be_bytes());
+        stale_opts.extend_from_slice(&syn_ts.to_be_bytes());
+        let stale = server_packet(
+            7003,
+            syn.seq.wrapping_add(1),
+            FLAG_ACK,
+            65535,
+            &stale_opts,
+            b"old",
+            0,
+        );
+        e.input(&stale, 30);
+        assert!(e.read(id, 100, 30).is_empty(), "stale TS dropped");
     }
 
     #[test]
