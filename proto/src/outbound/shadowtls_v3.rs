@@ -92,7 +92,7 @@ pub(super) fn parse_server_hello(frame: &[u8]) -> Option<([u8; 32], bool)> {
     }
     let msg_len = u32::from_be_bytes([0, record[1], record[2], record[3]]) as usize;
     let message = &record[4..record.len().min(4 + msg_len)];
-    if message.len() < 2 + 32 + 1 {
+    if message.len() < 2 + 32 {
         return None;
     }
     let mut server_random = [0u8; 32];
