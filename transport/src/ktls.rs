@@ -58,8 +58,10 @@ pub(crate) fn crypto_info(suite: Suite, key: &[u8], iv: &[u8], seq: u64) -> Vec<
         Suite::ChaChaSha256 => (54, &iv[0..12], &[]),
     };
     let mut out = Vec::new();
-    out.extend_from_slice(&0x0304u16.to_be_bytes()); // TLS_1_3_VERSION
-    out.extend_from_slice(&cipher_type.to_be_bytes());
+    // linux/tls.h struct tls_crypto_info fields are host-endian
+    // __u16 (not wire order); rec_seq below is big-endian.
+    out.extend_from_slice(&0x0304u16.to_ne_bytes()); // TLS_1_3_VERSION
+    out.extend_from_slice(&cipher_type.to_ne_bytes());
     out.extend_from_slice(iv_part);
     out.extend_from_slice(key);
     out.extend_from_slice(salt);
@@ -489,8 +491,8 @@ mod tests {
         let info = crypto_info(Suite::Aes128Sha256, &key128, &iv, 1);
         // version || cipher || iv[4..12] || key || salt iv[0..4] || seq
         assert_eq!(info.len(), 4 + 8 + 16 + 4 + 8);
-        assert_eq!(&info[0..2], &[0x03, 0x04]);
-        assert_eq!(&info[2..4], &51u16.to_be_bytes());
+        assert_eq!(&info[0..2], &0x0304u16.to_ne_bytes());
+        assert_eq!(&info[2..4], &51u16.to_ne_bytes());
         assert_eq!(&info[4..12], &iv[4..12]);
         assert_eq!(&info[12..28], &key128);
         assert_eq!(&info[28..32], &iv[0..4]);
@@ -499,11 +501,11 @@ mod tests {
         let key256 = [0x22u8; 32];
         let info = crypto_info(Suite::Aes256Sha384, &key256, &iv, 0);
         assert_eq!(info.len(), 4 + 8 + 32 + 4 + 8);
-        assert_eq!(&info[2..4], &52u16.to_be_bytes());
+        assert_eq!(&info[2..4], &52u16.to_ne_bytes());
 
         let info = crypto_info(Suite::ChaChaSha256, &key256, &iv, 7);
         assert_eq!(info.len(), 4 + 12 + 32 + 8);
-        assert_eq!(&info[2..4], &54u16.to_be_bytes());
+        assert_eq!(&info[2..4], &54u16.to_ne_bytes());
         assert_eq!(&info[4..16], &iv[..]);
         assert_eq!(&info[16..48], &key256);
         assert_eq!(&info[48..56], &7u64.to_be_bytes());

@@ -3109,11 +3109,26 @@ mod grease_tests {
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
             for _ in 0..2 {
-                let mut header = [0u8; 5];
-                server_io.read_exact(&mut header).await.unwrap();
-                let len = u16::from_be_bytes([header[3], header[4]]) as usize;
-                let mut payload = vec![0u8; len];
-                server_io.read_exact(&mut payload).await.unwrap();
+                // The uTLS client may split the ClientHello
+                // across records (first record can be 1 byte);
+                // accumulate records until the full handshake
+                // message (4-byte header + body) has arrived.
+                let mut payload = Vec::new();
+                loop {
+                    let mut header = [0u8; 5];
+                    server_io.read_exact(&mut header).await.unwrap();
+                    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+                    let mut record = vec![0u8; len];
+                    server_io.read_exact(&mut record).await.unwrap();
+                    payload.extend_from_slice(&record);
+                    if payload.len() >= 4 {
+                        let body_len =
+                            u32::from_be_bytes([0, payload[1], payload[2], payload[3]]) as usize;
+                        if payload.len() >= 4 + body_len {
+                            break;
+                        }
+                    }
+                }
                 // Echo the session ID (offset 39 in message).
                 let mut body = vec![0x03, 0x03];
                 body.extend_from_slice(&HRR_RANDOM);

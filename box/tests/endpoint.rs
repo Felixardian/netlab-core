@@ -130,9 +130,9 @@ fn endpoint_config_validation_collects_problems() {
     .to_string();
     assert!(err.contains("version"), "{err}");
 
-    // openconnect gp/fortinet flavors parse; f5/pulse/nc
-    // remain explicit unimplemented errors.
-    for flavor in ["gp", "fortinet"] {
+    // openconnect gp/fortinet/f5/pulse/nc flavors parse
+    // (batch 13); unknown flavor is an explicit error.
+    for flavor in ["gp", "fortinet", "f5", "pulse", "nc"] {
         option::parse(&format!(
             r#"{{"endpoints": [{{"type": "openconnect", "tag": "oc",
                  "server": "https://vpn.example.com", "flavor": "{flavor}"}}]}}"#
@@ -141,20 +141,18 @@ fn endpoint_config_validation_collects_problems() {
     }
     let err = option::parse(
         r#"{"endpoints": [{"type": "openconnect", "tag": "oc",
-             "server": "https://vpn.example.com", "flavor": "pulse"}]}"#,
+             "server": "https://vpn.example.com", "flavor": "bogus"}]}"#,
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("flavor=pulse"), "{err}");
+    assert!(err.contains("flavor"), "{err}");
 
-    // ikev2 tcp transport unimplemented.
-    let err = option::parse(
+    // ikev2 tcp transport parses (batch 13).
+    option::parse(
         r#"{"endpoints": [{"type": "ikev2-client", "tag": "i",
              "server": "vpn.example.com", "transport": "tcp"}]}"#,
     )
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("transport=tcp"), "{err}");
+    .unwrap();
 
     // openvpn tls_crypt_v2 parses; unknown fields listed.
     let err = option::parse(
@@ -355,11 +353,12 @@ fn endpoint_device_fields_validation() {
              "server": "vpn.example.com", "post_quantum": "bogus"}]}"#
     )
     .contains("post_quantum"));
-    assert!(parse_err(
+    // post_quantum preferred parses (batch 13 ML-KEM).
+    option::parse(
         r#"{"endpoints": [{"type": "ikev2-client", "tag": "i",
-             "server": "vpn.example.com", "post_quantum": "preferred"}]}"#
+             "server": "vpn.example.com", "post_quantum": "preferred"}]}"#,
     )
-    .contains("post_quantum"));
+    .unwrap();
 }
 
 #[tokio::test]
