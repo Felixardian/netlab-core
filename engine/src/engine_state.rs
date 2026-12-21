@@ -92,6 +92,17 @@ pub(crate) fn headless_find_process_level(rule: &option::HeadlessRule) -> u8 {
 pub struct Engine {
     pub(crate) weak: Mutex<std::sync::Weak<Engine>>,
     pub(crate) options: Options,
+    /// Per-box context scope (box.go service registrations):
+    /// this engine's certificate store + NTP TimeService.
+    /// Installed as the task-local current scope around
+    /// engine entry points and propagated to spawned tasks
+    /// via `common::spawn_scoped`; never shared with another
+    /// engine in the same process.
+    pub(crate) scope: common::EngineScope,
+    /// Certificate store construction error from Engine::new
+    /// (box.New eager-load gate), surfaced at start_services
+    /// like `logger_error` because `new` is infallible.
+    pub(crate) cert_store_error: Mutex<Option<String>>,
     pub(crate) geo_db: Mutex<geo::GeoDb>,
     pub(crate) selections: Mutex<HashMap<String, String>>,
     /// Manual URLTest delays for selector/loadbalance groups

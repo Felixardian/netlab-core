@@ -1088,14 +1088,14 @@ async fn dial_upstream(
             let (client_side, server_side) = tokio::io::duplex(64 * 1024);
             let engine2 = engine.clone();
             let tag2 = tag.to_string();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 if let Err(error) = engine2
                     .handle_hijack_dns(Box::pin(server_side), &tag2)
                     .await
                 {
                     engine2.log_tagged(
                         common::LogLevel::Warn,
-                        "inbound/tun",
+                        &common::instance_log_tag("inbound", "tun", &tag2),
                         format!("tun[{tag2}] hijack-dns tcp failed: {error}"),
                     );
                 }
@@ -1110,7 +1110,7 @@ async fn dial_upstream(
                 Err(error) => {
                     engine.log_tagged(
                         common::LogLevel::Warn,
-                        "inbound/tun",
+                        &common::instance_log_tag("inbound", "tun", tag),
                         format!(
                             "tun[{tag}] tcp dial {}:{} failed: {error}",
                             target.host, target.port
@@ -1207,7 +1207,7 @@ async fn system_accept_loop(
         let Some(((src, dst), pending)) = session else {
             engine.log_tagged(
                 common::LogLevel::Debug,
-                "inbound/tun",
+                &common::instance_log_tag("inbound", "tun", &tag),
                 format!("tun[{tag}] system stack: unknown session with port {nat_port}"),
             );
             continue;
@@ -1246,7 +1246,7 @@ async fn system_accept_loop(
         };
         let engine = engine.clone();
         let tag = tag.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut stream = stream;
             match dial_upstream(&engine, &tag, src, dst, hijack_dns, verdict).await {
                 Some(mut upstream) => {
@@ -1330,7 +1330,7 @@ async fn run_stack(
     let (ingress_tx, mut ingress_rx) = mpsc::channel::<Vec<u8>>(4096);
     for mut queue_rx in queue_rxs {
         let ingress_tx = ingress_tx.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             // Exit when the stack task goes away even if the
             // queue is idle, so the queue rx drops and the fd
             // pump reader sees its channel close (stop/reload
@@ -1427,7 +1427,7 @@ async fn run_stack(
     let own_engine = !stack_runtime.kind.kernel_tcp();
     engine.log_tagged(
         common::LogLevel::Info,
-        "inbound/tun",
+        &common::instance_log_tag("inbound", "tun", &tag),
         format!(
             "tun[{tag}] stack: {}, tcp engine: {}, {queue_count} queue(s), profile {profile:?}",
             stack_runtime.kind.name(),
@@ -1440,7 +1440,7 @@ async fn run_stack(
     );
     if let Some(system) = &stack_runtime.system {
         for (v6, listener) in system_listeners {
-            tokio::spawn(system_accept_loop(
+            common::spawn_scoped(system_accept_loop(
                 engine.clone(),
                 tag.clone(),
                 listener,
@@ -1621,7 +1621,7 @@ async fn run_stack(
                 if dispatcher.take_exhausted_log() {
                     engine.log_tagged(
                         common::LogLevel::Warn,
-                        "inbound/tun",
+                        &common::instance_log_tag("inbound", "tun", &tag),
                         format!("tun[{tag}] port selector range exhausted, rejecting flow"),
                     );
                 }
@@ -1648,7 +1648,7 @@ async fn run_stack(
                     slab.trim_idle(pressure != MemoryPressure::None);
                     engine.log_tagged(
                         common::LogLevel::Info,
-                        "inbound/tun",
+                        &common::instance_log_tag("inbound", "tun", &tag),
                         format!("tun[{tag}] memory pressure: {pressure:?}"),
                     );
                 }
@@ -2331,13 +2331,13 @@ async fn handle_packet(
             let judged_tx = judged_tx.clone();
             let wake = wake.clone();
             let tag = tag.to_string();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let verdict = match engine.judge_flow(&request).await {
                     Ok(verdict) => verdict,
                     Err(error) => {
                         engine.log_tagged(
                             common::LogLevel::Warn,
-                            "inbound/tun",
+                            &common::instance_log_tag("inbound", "tun", &tag),
                             format!(
                                 "tun[{tag}] judge flow {} {} -> {} failed: {error}",
                                 request.network, request.source, request.destination
@@ -2473,7 +2473,7 @@ fn execute_outputs(
                         );
                         stats.tcp_flows.fetch_add(1, Ordering::Relaxed);
                         let hijack = hijack_addrs.contains(&parsed.dst);
-                        tokio::spawn(bridge_flow(
+                        common::spawn_scoped(bridge_flow(
                             engine.clone(),
                             tag.to_string(),
                             (parsed.src, src_port),
@@ -2506,7 +2506,7 @@ fn execute_outputs(
                 let stats = stats.clone();
                 let query = payload[8..].to_vec();
                 let (dst_ip, src_ip) = (parsed.dst, parsed.src);
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let bound = engine.dns_hijack_timeout();
                     let question = dns_question_label(&query);
                     let resp = match tokio::time::timeout(
@@ -2519,7 +2519,7 @@ fn execute_outputs(
                         Ok(Err(error)) => {
                             engine.log_tagged(
                                 common::LogLevel::Warn,
-                                "inbound/tun",
+                                &common::instance_log_tag("inbound", "tun", &tag),
                                 format!(
                                     "tun[{tag}] dns hijack exchange {question} failed: {error}"
                                 ),
@@ -2528,7 +2528,7 @@ fn execute_outputs(
                         }
                         Err(_) => {
                             engine.log_tagged(
-                                common::LogLevel::Warn, "inbound/tun",
+                                common::LogLevel::Warn, &common::instance_log_tag("inbound", "tun", &tag),
                                 format!(
                                     "tun[{tag}] dns hijack exchange {question} timeout after {bound:?}"
                                 ),
@@ -2588,7 +2588,7 @@ fn execute_outputs(
                         client: src,
                     },
                 };
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let result = engine
                         .udp_forward_accepted(
                             &tag,
@@ -2614,7 +2614,7 @@ fn execute_outputs(
                         Err(error) => {
                             engine.log_tagged(
                                 common::LogLevel::Warn,
-                                "inbound/tun",
+                                &common::instance_log_tag("inbound", "tun", &tag),
                                 format!(
                                     "tun[{tag}] udp forward {}:{} failed: {error}",
                                     dst.host, dst.port
@@ -2654,7 +2654,7 @@ fn execute_outputs(
                 let host_txs = host_txs.to_vec();
                 let stats = stats.clone();
                 let (src, dst) = (parsed.src, parsed.dst);
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     match engine
                         .icmp_echo(&tag, src, dst, identifier, sequence, &data)
                         .await
@@ -2669,7 +2669,7 @@ fn execute_outputs(
                         Err(error) => {
                             engine.log_tagged(
                                 common::LogLevel::Warn,
-                                "inbound/tun",
+                                &common::instance_log_tag("inbound", "tun", &tag),
                                 format!("tun[{tag}] icmp echo {dst} failed: {error}"),
                             );
                             stats.icmp_dropped.fetch_add(1, Ordering::Relaxed);
@@ -2855,7 +2855,7 @@ async fn start_tun_inner(
     let tag = tag.to_string();
     let task_stats = stats.clone();
     let task_stop = stop.clone();
-    let task = tokio::spawn(async move {
+    let task = common::spawn_scoped(async move {
         run_stack(
             engine,
             tag,

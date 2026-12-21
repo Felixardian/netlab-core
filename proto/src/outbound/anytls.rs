@@ -299,13 +299,13 @@ impl AnyTlsClient {
             heart_deadline_ms: AtomicU64::new(5_000),
         });
         let reader_session = session.clone();
-        let reader_task = tokio::spawn(async move {
+        let reader_task = common::spawn_scoped(async move {
             let _ = reader_session.read_loop(rd).await;
             reader_session.close();
         });
         *session.reader_task.lock().unwrap() = Some(reader_task);
         let heart_session = session.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             heart_session.heartbeat_loop().await;
         });
         session
@@ -428,7 +428,7 @@ impl Session {
         self.open_watchdog_armed.store(true, Ordering::SeqCst);
         let session = self.clone();
         let watchdog = Duration::from_millis(self.syn_watchdog_ms.load(Ordering::SeqCst));
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             tokio::time::sleep(watchdog).await;
             if session.open_watchdog_armed.load(Ordering::SeqCst)
                 && session.open_watchdog_gen.load(Ordering::SeqCst) == generation
@@ -484,7 +484,7 @@ impl Session {
         let writer = self.writer.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(_) => {
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     if let Some(mut wr) = writer.lock().await.take() {
                         let _ = wr.shutdown().await;
                     }
@@ -657,7 +657,7 @@ impl Session {
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
         let session = self.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut buf = [0u8; 16 * 1024];
             loop {
                 match app_rd.read(&mut buf).await {
@@ -686,7 +686,7 @@ impl Session {
                 session.client.release(session.clone());
             }
         });
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Some(Some(data)) = rx.recv().await {
                 if app_wr.write_all(&data).await.is_err() {
                     break;
@@ -1064,7 +1064,7 @@ mod tests {
         session.heart_deadline_ms.store(500, Ordering::SeqCst);
         session.ever_received.store(true, Ordering::SeqCst);
         // Peer answers heartbeats (and drains probe bytes).
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut buf = [0u8; 4096];
             loop {
                 tokio::select! {
@@ -1145,7 +1145,7 @@ mod tests {
         session.ever_received.store(true, Ordering::SeqCst);
         client.release(session.clone());
         client.idle.lock().unwrap()[0].0 = Instant::now() - Duration::from_secs(10);
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             // Drain SYN/PSH, then SYNACK stream 1.
             let mut buf = [0u8; 4096];
             let _ = server_side.read(&mut buf).await;

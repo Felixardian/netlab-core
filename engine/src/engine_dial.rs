@@ -8,6 +8,10 @@ impl Engine {
     /// Dial `target` through the routed outbound. `via` forces a leaf tag
     /// (used for detour chains).
     pub async fn dial(self: &Arc<Self>, target: &Target) -> Result<BoxStream, CoreError> {
+        self.scoped(Box::pin(self.dial_entry(target))).await
+    }
+
+    async fn dial_entry(self: &Arc<Self>, target: &Target) -> Result<BoxStream, CoreError> {
         // Routed inbound connection: external for interrupt
         // purposes (route/route.go). Nested dials inside an
         // existing scope keep that scope's classification.
@@ -26,6 +30,15 @@ impl Engine {
     /// bypassing route rules (cmd_tools.go createDialer: the
     /// outbound's own DialContext). Empty tag = default outbound.
     pub async fn dial_via(
+        self: &Arc<Self>,
+        tag: &str,
+        target: &Target,
+    ) -> Result<BoxStream, CoreError> {
+        self.scoped(Box::pin(self.dial_via_entry(tag, target)))
+            .await
+    }
+
+    async fn dial_via_entry(
         self: &Arc<Self>,
         tag: &str,
         target: &Target,
@@ -49,6 +62,15 @@ impl Engine {
         tag: &str,
         target: &Target,
     ) -> Result<PacketConn, CoreError> {
+        self.scoped(Box::pin(self.listen_packet_via_entry(tag, target)))
+            .await
+    }
+
+    async fn listen_packet_via_entry(
+        self: &Arc<Self>,
+        tag: &str,
+        target: &Target,
+    ) -> Result<PacketConn, CoreError> {
         let tag = if tag.is_empty() {
             self.default_outbound_tag()
         } else {
@@ -67,6 +89,10 @@ impl Engine {
     /// providers, rule-sets and endpoints up, no services or
     /// inbounds bound.
     pub async fn pre_start(self: &Arc<Self>) -> Result<(), CoreError> {
+        self.scoped(Box::pin(self.pre_start_entry())).await
+    }
+
+    async fn pre_start_entry(self: &Arc<Self>) -> Result<(), CoreError> {
         common::set_auto_detect_interface(self.options.route.auto_detect_interface);
         common::set_bind_interface(self.options.route.default_interface.clone());
         common::set_default_mark(self.options.route.default_mark);
@@ -132,7 +158,7 @@ impl Engine {
                 .map_err(|error| {
                     self.log_tagged(
                         common::LogLevel::Warn,
-                        "router",
+                        &self.outbound_log_tag(&leaf),
                         format!(
                             "dial {}:{} via {leaf} failed: {error}",
                             target.host, target.port
@@ -188,7 +214,7 @@ impl Engine {
         .map_err(|error| {
             self.log_tagged(
                 common::LogLevel::Warn,
-                "router",
+                &self.outbound_log_tag(leaf),
                 format!(
                     "dial {}:{} via {leaf} failed: {error}",
                     target.host, target.port
@@ -224,7 +250,7 @@ impl Engine {
         .map_err(|error| {
             self.log_tagged(
                 common::LogLevel::Warn,
-                "router",
+                &self.outbound_log_tag(leaf),
                 format!(
                     "udp listen {}:{} via {leaf} failed: {error}",
                     target.host, target.port

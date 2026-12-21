@@ -1,59 +1,255 @@
-//! NTP-corrected clock (official: sing `common/ntp`
-//! TimeService, injected per box via `box.go`
-//! TimeServiceWrapper and read by consumers through
-//! `ntp.TimeFuncFromContext`: std/uTLS/REALITY TLS configs,
-//! urltest, vmess, shadowsocks-2022, IKEv2, MASQUE, naive
-//! QUIC, ccm/ocm).
+//! Per-engine scope: NTP-corrected clock + certificate root
+//! store (official: sing `common/ntp` TimeService and
+//! `adapter.CertificateStore`, both registered per box in
+//! `box.go` and read by consumers through the box context —
+//! `ntp.TimeFuncFromContext`, `adapter.RootPoolFromContext`).
 //!
-//! Deviation: upstream scopes the offset to one box context;
-//! here it is process-global (last sync wins, cleared when a
-//! box starts without NTP enabled), matching the existing
-//! process-global cert-store / dialer-option seams. Hosts
-//! running several boxes with different NTP settings in one
-//! process share the most recent offset.
+//! The Rust analog of the Go box context is [`EngineScope`]:
+//! one instance per engine, carried in a task-local while
+//! engine work runs and captured explicitly into long-lived
+//! objects that outlive the dial task (TLS verifiers). Tasks
+//! spawned from engine work must go through [`spawn_scoped`]
+//! so the scope propagates like a Go context; a plain
+//! `tokio::spawn` drops it and consumers fall back to the
+//! system clock / system roots, which is exactly the
+//! official nil-context behavior (no TimeService registered,
+//! nil RootCAs = system pool) — never another engine's
+//! offset or store. There is no process-global slot: two
+//! engines in one process keep separate offsets and stores,
+//! and the last engine to start no longer wins.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use crate::error::CoreError;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-static OFFSET_NANOS: AtomicI64 = AtomicI64::new(0);
-static HAS_OFFSET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Root-pool provider installed into an [`EngineScope`] by
+/// the engine (transport::cert_store::CertificateStore).
+/// Defined here so `common` does not depend on `transport`.
+pub trait CertRootsProvider: Send + Sync {
+    /// Current root DER list (`adapter.CertificateStore.Pool`).
+    fn roots(&self) -> Result<Arc<Vec<Vec<u8>>>, CoreError>;
+    /// True for a plain system store with no custom roots
+    /// (the only store a platform TLS engine that reads the
+    /// OS bundle itself may substitute for).
+    fn is_plain_system(&self) -> bool;
+}
 
-/// Install (or clear, with `None`) the NTP clock offset.
-pub fn set_time_offset_nanos(offset: Option<i64>) {
-    match offset {
-        Some(nanos) => {
-            OFFSET_NANOS.store(nanos, Ordering::SeqCst);
-            HAS_OFFSET.store(true, Ordering::SeqCst);
+/// One engine's NTP clock offset state (sing `common/ntp`
+/// Service offset). Written by that engine's NTP sync only.
+#[derive(Debug, Default)]
+pub struct TimeOffsetState {
+    offset_nanos: AtomicI64,
+    has_offset: AtomicBool,
+}
+
+impl TimeOffsetState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Install (or clear, with `None`) the NTP clock offset.
+    pub fn set_offset_nanos(&self, offset: Option<i64>) {
+        match offset {
+            Some(nanos) => {
+                self.offset_nanos.store(nanos, Ordering::SeqCst);
+                self.has_offset.store(true, Ordering::SeqCst);
+            }
+            None => {
+                self.offset_nanos.store(0, Ordering::SeqCst);
+                self.has_offset.store(false, Ordering::SeqCst);
+            }
         }
-        None => {
-            OFFSET_NANOS.store(0, Ordering::SeqCst);
-            HAS_OFFSET.store(false, Ordering::SeqCst);
+    }
+
+    /// Last synced offset in nanoseconds, if any sync happened.
+    pub fn offset_nanos(&self) -> Option<i64> {
+        if self.has_offset.load(Ordering::SeqCst) {
+            Some(self.offset_nanos.load(Ordering::SeqCst))
+        } else {
+            None
         }
+    }
+
+    /// Upstream `TimeService.TimeFunc`: system time plus the
+    /// NTP offset; plain system time before the first sync.
+    pub fn time_now(&self) -> SystemTime {
+        apply_offset(SystemTime::now(), self.offset_nanos.load(Ordering::SeqCst))
+    }
+
+    /// Corrected Unix seconds (0 before epoch, saturating).
+    pub fn unix_now_secs(&self) -> u64 {
+        self.time_now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// Corrected Unix nanoseconds since epoch (0 before epoch).
+    pub fn unix_now_nanos(&self) -> u128 {
+        self.time_now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
     }
 }
 
-/// Last synced offset in nanoseconds, if any sync happened.
-pub fn time_offset_nanos() -> Option<i64> {
-    if HAS_OFFSET.load(Ordering::SeqCst) {
-        Some(OFFSET_NANOS.load(Ordering::SeqCst))
-    } else {
-        None
+struct EngineScopeInner {
+    time: TimeOffsetState,
+    cert_store: RwLock<Option<Arc<dyn CertRootsProvider>>>,
+}
+
+/// Per-engine context scope (see module docs). Cheap to
+/// clone; all clones share the same offset/store state, so
+/// an NTP sync or store hot-reload is visible to every
+/// consumer that captured the scope earlier.
+#[derive(Clone)]
+pub struct EngineScope {
+    inner: Arc<EngineScopeInner>,
+}
+
+impl std::fmt::Debug for EngineScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineScope")
+            .field("offset_nanos", &self.inner.time.offset_nanos())
+            .field(
+                "cert_store_installed",
+                &self.inner.cert_store.read().unwrap().is_some(),
+            )
+            .finish()
     }
 }
 
-/// Upstream `TimeService.TimeFunc`: system time plus the NTP
-/// offset; plain system time before the first sync.
-pub fn time_now() -> SystemTime {
-    let offset = OFFSET_NANOS.load(Ordering::SeqCst);
-    apply_offset(SystemTime::now(), offset)
+impl Default for EngineScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineScope {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(EngineScopeInner {
+                time: TimeOffsetState::new(),
+                cert_store: RwLock::new(None),
+            }),
+        }
+    }
+
+    /// Install this engine's certificate store (box.go
+    /// `service.MustRegister[adapter.CertificateStore]`).
+    /// Replaces only this engine's store.
+    pub fn set_cert_store(&self, store: Option<Arc<dyn CertRootsProvider>>) {
+        *self.inner.cert_store.write().unwrap() = store;
+    }
+
+    pub fn cert_store(&self) -> Option<Arc<dyn CertRootsProvider>> {
+        self.inner.cert_store.read().unwrap().clone()
+    }
+
+    pub fn set_time_offset_nanos(&self, offset: Option<i64>) {
+        self.inner.time.set_offset_nanos(offset);
+    }
+
+    pub fn time_offset_nanos(&self) -> Option<i64> {
+        self.inner.time.offset_nanos()
+    }
+
+    pub fn time_now(&self) -> SystemTime {
+        self.inner.time.time_now()
+    }
+
+    pub fn unix_now_secs(&self) -> u64 {
+        self.inner.time.unix_now_secs()
+    }
+
+    pub fn unix_now_nanos(&self) -> u128 {
+        self.inner.time.unix_now_nanos()
+    }
+
+    /// Run a synchronous closure with this scope installed
+    /// (verifier callbacks that run on a foreign task, e.g.
+    /// the QUIC driver, where no task-local is present).
+    pub fn sync_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        CURRENT_SCOPE.sync_scope(Some(self.clone()), f)
+    }
+}
+
+tokio::task_local! {
+    static CURRENT_SCOPE: Option<EngineScope>;
+}
+
+/// The scope of the engine whose work is running on this
+/// task, if any. `None` is the official nil-context case:
+/// system clock, system roots.
+pub fn current_engine_scope() -> Option<EngineScope> {
+    CURRENT_SCOPE.try_with(|scope| scope.clone()).ok().flatten()
+}
+
+/// Run `future` with `scope` as the current engine scope.
+/// The future is type-erased: a generic wrapper here breaks
+/// Send inference in the engine's dial graph (same reason
+/// as transport::tls::with_ech_config_query).
+pub async fn with_engine_scope<'a, T>(
+    scope: EngineScope,
+    future: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
+) -> T {
+    CURRENT_SCOPE.scope(Some(scope), future).await
+}
+
+/// Like [`with_engine_scope`] for a captured optional scope
+/// (dedicated-thread runtimes: endpoint stack, xhttp
+/// packet-up, WireGuard transport).
+pub async fn with_engine_scope_opt<'a, T>(
+    scope: Option<EngineScope>,
+    future: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
+) -> T {
+    CURRENT_SCOPE.scope(scope, future).await
+}
+
+/// Non-`Send` form of [`with_engine_scope_opt`] for
+/// LocalSet runtimes (xhttp packet-up dial recursion).
+pub async fn with_engine_scope_opt_local<F: Future>(
+    scope: Option<EngineScope>,
+    future: F,
+) -> F::Output {
+    CURRENT_SCOPE.scope(scope, future).await
+}
+
+/// `tokio::task::spawn_local` that propagates the current
+/// engine scope (LocalSet analog of [`spawn_scoped`]).
+pub fn spawn_local_scoped<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + 'static,
+    F::Output: 'static,
+{
+    let scope = current_engine_scope();
+    tokio::task::spawn_local(CURRENT_SCOPE.scope(scope, future))
+}
+
+/// `tokio::spawn` that propagates the current engine scope
+/// into the spawned task (Go context propagation analog).
+/// All engine/proto/endpoint/transport spawns go through
+/// here; see module docs.
+pub fn spawn_scoped<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let scope = current_engine_scope();
+    tokio::spawn(CURRENT_SCOPE.scope(scope, future))
 }
 
 pub fn apply_offset(now: SystemTime, offset_nanos: i64) -> SystemTime {
+    // Checked: a bogus NTP server can report an offset near
+    // the i64-nanosecond range; upstream time.Add saturates
+    // instead of panicking.
     if offset_nanos >= 0 {
-        now + Duration::from_nanos(offset_nanos as u64)
+        now.checked_add(Duration::from_nanos(offset_nanos as u64))
+            .unwrap_or(now)
     } else {
-        // SystemTime subtraction succeeds before the epoch on
-        // Unix; clamp explicitly.
         let sub = Duration::from_nanos(offset_nanos.unsigned_abs());
         match now.duration_since(UNIX_EPOCH) {
             Ok(since) if since >= sub => now - sub,
@@ -62,7 +258,22 @@ pub fn apply_offset(now: SystemTime, offset_nanos: i64) -> SystemTime {
     }
 }
 
-/// Corrected Unix seconds (0 before epoch, saturating).
+/// Corrected time for the current task's engine scope;
+/// plain system time with no scope (official: no
+/// TimeService in context).
+pub fn time_now() -> SystemTime {
+    match current_engine_scope() {
+        Some(scope) => scope.time_now(),
+        None => SystemTime::now(),
+    }
+}
+
+/// Last synced offset of the current task's engine scope.
+pub fn time_offset_nanos() -> Option<i64> {
+    current_engine_scope().and_then(|scope| scope.time_offset_nanos())
+}
+
+/// Corrected Unix seconds for the current scope.
 pub fn unix_now_secs() -> u64 {
     time_now()
         .duration_since(UNIX_EPOCH)
@@ -70,7 +281,7 @@ pub fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Corrected Unix nanoseconds since epoch (0 before epoch).
+/// Corrected Unix nanoseconds for the current scope.
 pub fn unix_now_nanos() -> u128 {
     time_now()
         .duration_since(UNIX_EPOCH)
@@ -81,26 +292,81 @@ pub fn unix_now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    // The offset is process-global; serialize the tests that
-    // mutate it so parallel test threads do not race.
-    static LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn offset_applies_and_clears() {
-        let _guard = LOCK.lock().unwrap();
-        set_time_offset_nanos(None);
-        assert_eq!(time_offset_nanos(), None);
-        let plain = unix_now_secs() as i64;
-        set_time_offset_nanos(Some(3600 * 1_000_000_000));
-        assert_eq!(time_offset_nanos(), Some(3_600_000_000_000));
-        let shifted = unix_now_secs() as i64;
+    fn offset_applies_and_clears_per_scope() {
+        let scope = EngineScope::new();
+        assert_eq!(scope.time_offset_nanos(), None);
+        let plain = scope.unix_now_secs() as i64;
+        scope.set_time_offset_nanos(Some(3600 * 1_000_000_000));
+        assert_eq!(scope.time_offset_nanos(), Some(3_600_000_000_000));
+        let shifted = scope.unix_now_secs() as i64;
         assert!((shifted - plain - 3600).abs() <= 1, "{plain} -> {shifted}");
-        set_time_offset_nanos(Some(-3600 * 1_000_000_000));
-        let back = unix_now_secs() as i64;
+        scope.set_time_offset_nanos(Some(-3600 * 1_000_000_000));
+        let back = scope.unix_now_secs() as i64;
         assert!((plain - back - 3600).abs() <= 1, "{plain} -> {back}");
-        set_time_offset_nanos(None);
+        scope.set_time_offset_nanos(None);
+        assert_eq!(scope.time_offset_nanos(), None);
+    }
+
+    #[test]
+    fn scopes_are_isolated() {
+        // Two engines in one process: neither offset nor
+        // store leaks into the other (the old process-global
+        // slots made the last engine to start/sync win).
+        let a = EngineScope::new();
+        let b = EngineScope::new();
+        a.set_time_offset_nanos(Some(3600 * 1_000_000_000));
+        b.set_time_offset_nanos(Some(-3600 * 1_000_000_000));
+        assert_eq!(a.time_offset_nanos(), Some(3_600_000_000_000));
+        assert_eq!(b.time_offset_nanos(), Some(-3_600_000_000_000));
+        assert!((a.unix_now_secs() as i64 - b.unix_now_secs() as i64 - 7200).abs() <= 1);
+
+        struct Roots(Vec<Vec<u8>>);
+        impl CertRootsProvider for Roots {
+            fn roots(&self) -> Result<Arc<Vec<Vec<u8>>>, CoreError> {
+                Ok(Arc::new(self.0.clone()))
+            }
+            fn is_plain_system(&self) -> bool {
+                false
+            }
+        }
+        a.set_cert_store(Some(Arc::new(Roots(vec![vec![1, 2, 3]]))));
+        assert_eq!(
+            a.cert_store().unwrap().roots().unwrap().as_slice(),
+            &[vec![1, 2, 3]]
+        );
+        assert!(b.cert_store().is_none());
+        // Clearing one engine's store leaves the other's.
+        b.set_cert_store(Some(Arc::new(Roots(vec![vec![9]]))));
+        a.set_cert_store(None);
+        assert!(a.cert_store().is_none());
+        assert_eq!(
+            b.cert_store().unwrap().roots().unwrap().as_slice(),
+            &[vec![9]]
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_propagates_through_spawn_scoped_only() {
+        let scope = EngineScope::new();
+        scope.set_time_offset_nanos(Some(3600 * 1_000_000_000));
+        let plain = unix_now_secs() as i64;
+        with_engine_scope(
+            scope.clone(),
+            Box::pin(async move {
+                assert_eq!(time_offset_nanos(), Some(3_600_000_000_000));
+                let shifted = unix_now_secs() as i64;
+                assert!((shifted - plain - 3600).abs() <= 1);
+                // Scoped spawn inherits; plain spawn does not
+                // (nil-context fallback, never another engine).
+                let inherited = spawn_scoped(async { time_offset_nanos() }).await.unwrap();
+                assert_eq!(inherited, Some(3_600_000_000_000));
+                let dropped = tokio::spawn(async { time_offset_nanos() }).await.unwrap();
+                assert_eq!(dropped, None);
+            }),
+        )
+        .await;
         assert_eq!(time_offset_nanos(), None);
     }
 

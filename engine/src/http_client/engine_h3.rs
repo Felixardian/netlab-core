@@ -358,7 +358,7 @@ impl Engine {
         let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
             .await
             .map_err(|e| msg(format!("http3: {e}")))?;
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
         Ok(H3Session {

@@ -30,7 +30,7 @@ impl Engine {
                 Ok(Ok(Err(e))) => {
                     self.log_tagged(
                         common::LogLevel::Warn,
-                        "dns",
+                        ctx.server_log_tag(),
                         format!("local transport exchange failed: {e}"),
                     );
                     return Err(msg(format!("local dns: {e}")));
@@ -39,7 +39,7 @@ impl Engine {
                 Err(_) => {
                     self.log_tagged(
                         common::LogLevel::Warn,
-                        "dns",
+                        ctx.server_log_tag(),
                         "local transport exchange timeout",
                     );
                     return Err(msg("local dns: exchange timeout"));
@@ -76,7 +76,7 @@ impl Engine {
             Ok(Ok(Err(e))) => {
                 self.log_tagged(
                     common::LogLevel::Warn,
-                    "dns",
+                    ctx.server_log_tag(),
                     format!("local transport lookup failed: {e}"),
                 );
                 return Err(msg(format!("local dns: {e}")));
@@ -85,7 +85,7 @@ impl Engine {
             Err(_) => {
                 self.log_tagged(
                     common::LogLevel::Warn,
-                    "dns",
+                    ctx.server_log_tag(),
                     "local transport lookup timeout",
                 );
                 return Err(msg("local dns: lookup timeout"));
@@ -124,7 +124,7 @@ impl Engine {
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             let error = "dns local server: host did not register a LocalDNSTransport callback (libbox PlatformInterface.LocalDNSTransport); refusing system resolver to avoid TUN self-loop";
-            self.log_tagged(common::LogLevel::Error, "dns", error);
+            self.log_tagged(common::LogLevel::Error, ctx.server_log_tag(), error);
             return Err(msg(error));
         }
         let question = &query.questions[0];

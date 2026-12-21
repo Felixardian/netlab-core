@@ -34,7 +34,7 @@ pub(crate) async fn handle_http_h2_bridge<F, Fut>(
         };
         let engine = engine.clone();
         let handler = handler.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             handle_http_h2_request(engine, request, respond, handler, source).await;
         });
     }
@@ -79,7 +79,7 @@ pub(crate) async fn handle_http_h2_tunnel<F, Fut>(
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-    let handler_task = tokio::spawn(handler(engine, Box::pin(server_side), source));
+    let handler_task = common::spawn_scoped(handler(engine, Box::pin(server_side), source));
     let (mut read_half, mut write_half) = tokio::io::split(client_side);
     let mut head = format!("{method} {path} HTTP/1.1\r\n");
     if let Some(authority) = &authority {
@@ -279,7 +279,7 @@ pub(crate) async fn handle_http_h2_request<F, Fut>(
         }
     }
     let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
-    let handler_task = tokio::spawn(handler(engine, Box::pin(server_side), source));
+    let handler_task = common::spawn_scoped(handler(engine, Box::pin(server_side), source));
     let mut head = format!("{method} {path} HTTP/1.1\r\n");
     if let Some(authority) = &authority {
         head.push_str(&format!("Host: {authority}\r\n"));

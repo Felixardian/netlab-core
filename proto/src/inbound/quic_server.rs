@@ -81,6 +81,7 @@ fn server_transport(quic: &option::QuicOptions, congestion: &str) -> quinn::Tran
                     bps: bytes_per_sec.saturating_mul(8),
                     debug: false,
                     logger: None,
+                    log_tag: String::new(),
                 }));
             }
         }
@@ -192,11 +193,11 @@ pub async fn serve_hysteria2(
         let engine = engine.clone();
         let tag = tag.clone();
         let params = params.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             if let Err(e) = hy2_connection(engine.clone(), incoming, &tag, &params).await {
                 engine.log_tagged(
                     common::LogLevel::Warn,
-                    "inbound",
+                    &common::instance_log_tag("inbound", "hysteria2", &tag),
                     format!("hysteria2 inbound[{tag}] connection error: {e}"),
                 );
             }
@@ -245,7 +246,7 @@ async fn hy2_connection_raw(
         let tag = tag.to_string();
         let auth = auth.clone();
         let udp_timeout = params.udp_timeout;
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok(datagram) = conn.read_datagram().await {
                 if auth.lock().await.is_none() {
                     continue;
@@ -264,7 +265,7 @@ async fn hy2_connection_raw(
                 let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(16);
                 {
                     let conn = conn.clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         while let Some((src, data)) = reply_rx.recv().await {
                             let packet = crate::outbound::quic::hy2_udp_pack(
                                 session_id,
@@ -299,7 +300,7 @@ async fn hy2_connection_raw(
     {
         let control_conn = conn.clone();
         let qpack = qpack.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             if let Ok(mut send) = control_conn.open_uni().await {
                 let mut settings = Vec::new();
                 transport::quic::varint_encode(0x01, &mut settings);
@@ -322,7 +323,7 @@ async fn hy2_connection_raw(
             }
         });
         let conn = conn.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             if let Ok(mut send) = conn.open_uni().await {
                 // QPACK decoder stream type 0x03.
                 if send.write_all(&[0x03]).await.is_ok() {
@@ -337,10 +338,10 @@ async fn hy2_connection_raw(
     {
         let conn = conn.clone();
         let qpack = qpack.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok(mut recv) = conn.accept_uni().await {
                 let qpack = qpack.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let mut buf = [0u8; 4096];
                     let mut stream_type: Option<u64> = None;
                     let mut pending: Vec<u8> = Vec::new();
@@ -390,7 +391,7 @@ async fn hy2_connection_raw(
         let masquerade = params.masquerade.clone();
         let qpack = qpack.clone();
         let stream_id = send.id().index() * 4;
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             if first[0] == 0x44 {
                 // 0x401 varint starts 0x44 0x01.
                 let mut second = [0u8; 1];
@@ -402,7 +403,7 @@ async fn hy2_connection_raw(
                 {
                     engine.log_tagged(
                         common::LogLevel::Warn,
-                        "inbound",
+                        &common::instance_log_tag("inbound", "hysteria2", &tag),
                         format!("hysteria2 inbound[{tag}] tcp stream error: {e}"),
                     );
                 }
@@ -421,7 +422,7 @@ async fn hy2_connection_raw(
                 {
                     engine.log_tagged(
                         common::LogLevel::Warn,
-                        "inbound",
+                        &common::instance_log_tag("inbound", "hysteria2", &tag),
                         format!("hysteria2 inbound[{tag}] h3 request error: {e}"),
                     );
                 }
@@ -903,11 +904,11 @@ pub async fn serve_hysteria1(
         let engine = engine.clone();
         let tag = tag.clone();
         let params = params.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             if let Err(e) = hy1_connection(engine.clone(), incoming, &tag, &params).await {
                 engine.log_tagged(
                     common::LogLevel::Warn,
-                    "inbound",
+                    &common::instance_log_tag("inbound", "hysteria", &tag),
                     format!("hysteria inbound[{tag}] connection error: {e}"),
                 );
             }
@@ -988,7 +989,7 @@ async fn hy1_connection(
     };
     let auth_user = (!user.name.is_empty()).then(|| user.name.clone());
     // Hold control stream open for the connection.
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut buf = [0u8; 1024];
         while let Ok(Some(_)) = ctl_recv.read(&mut buf).await {}
         drop(ctl_send);
@@ -1004,7 +1005,7 @@ async fn hy1_connection(
         let tag = tag.to_string();
         let sessions = sessions.clone();
         let udp_timeout = params.udp_timeout;
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok(datagram) = conn.read_datagram().await {
                 let Ok((session_id, message)) = crate::outbound::quic::hy1_udp_unpack(&datagram)
                 else {
@@ -1019,7 +1020,7 @@ async fn hy1_connection(
                 let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(16);
                 {
                     let conn = conn.clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         while let Some((src, data)) = reply_rx.recv().await {
                             let packet = crate::outbound::quic::hy1_udp_pack(
                                 session_id,
@@ -1056,7 +1057,7 @@ async fn hy1_connection(
         let auth_user = auth_user.clone();
         let sessions = sessions.clone();
         let next_session = next_session.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             if let Err(e) = hy1_stream(
                 engine.clone(),
                 send,
@@ -1071,7 +1072,7 @@ async fn hy1_connection(
             {
                 engine.log_tagged(
                     common::LogLevel::Warn,
-                    "inbound",
+                    &common::instance_log_tag("inbound", "hysteria", &tag),
                     format!("hysteria inbound[{tag}] stream error: {e}"),
                 );
             }
@@ -1169,7 +1170,7 @@ pub async fn serve_tuic(
         let engine = engine.clone();
         let tag = tag.clone();
         let params = params.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let _ = tuic_connection(engine, incoming, &tag, &params).await;
         });
     }
@@ -1193,7 +1194,7 @@ async fn tuic_connection(
         let tag = tag.to_string();
         let auth = auth.clone();
         let udp_timeout = params.udp_timeout;
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok(datagram) = conn.read_datagram().await {
                 if datagram.len() >= 2 && datagram[0] == 5 && datagram[1] == 4 {
                     continue; // heartbeat
@@ -1211,7 +1212,7 @@ async fn tuic_connection(
                 let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(16);
                 {
                     let conn = conn.clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         while let Some((src, data)) = reply_rx.recv().await {
                             let packet = crate::outbound::quic::tuic_udp_pack(
                                 session_id,
@@ -1247,14 +1248,14 @@ async fn tuic_connection(
         let auth = auth.clone();
         let users = params.users.clone();
         let udp_timeout = params.udp_timeout;
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok(mut recv) = conn.accept_uni().await {
                 let engine = engine.clone();
                 let conn = conn.clone();
                 let tag = tag.clone();
                 let auth = auth.clone();
                 let users = users.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
                     while let Ok(Some(n)) = recv.read(&mut chunk).await {
@@ -1314,7 +1315,7 @@ async fn tuic_connection(
                                     tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(16);
                                 {
                                     let conn = conn.clone();
-                                    tokio::spawn(async move {
+                                    common::spawn_scoped(async move {
                                         while let Some((src, data)) = reply_rx.recv().await {
                                             if let Ok(mut send) = conn.open_uni().await {
                                                 let packet = crate::outbound::quic::tuic_udp_pack(
@@ -1358,7 +1359,7 @@ async fn tuic_connection(
         let engine = engine.clone();
         let tag = tag.to_string();
         let auth = auth.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut header = [0u8; 2];
             if recv.read_exact(&mut header).await.is_err() {
                 return;
@@ -1466,7 +1467,7 @@ async fn serve_connect_h3(
         let engine = engine.clone();
         let tag = tag.clone();
         let users = users.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let source = incoming.remote_address();
             let Ok(conn) = incoming.await else { return };
             let Ok(mut h3_conn) =
@@ -1479,7 +1480,7 @@ async fn serve_connect_h3(
                 let engine = engine.clone();
                 let tag = tag.clone();
                 let users = users.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let _ = naive_h3_request(engine, resolver, &tag, source, &users, padding).await;
                 });
             }
@@ -1564,7 +1565,7 @@ async fn naive_h3_request(
         .map_err(|e| msg(format!("naive h3 response: {e}")))?;
     let (mut up_rd, mut up_wr) = tokio::io::split(upstream);
     let (data_tx, mut data_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut writer = crate::outbound::naive::PaddingWriter::new();
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -1632,14 +1633,14 @@ pub type QuicStreamHandler = Arc<
 pub async fn serve_v2ray_quic(endpoint: quinn::Endpoint, handler: QuicStreamHandler) {
     while let Some(incoming) = endpoint.accept().await {
         let handler = handler.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let Ok(connection) = incoming.await else {
                 return;
             };
             let source = connection.remote_address();
             while let Ok((send, recv)) = connection.accept_bi().await {
                 let handler = handler.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     handler(quic_stream(send, recv), source).await;
                 });
             }
@@ -1659,7 +1660,7 @@ pub async fn serve_xhttp_h3(
     while let Some(incoming) = endpoint.accept().await {
         let options = options.clone();
         let handler = handler.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let source = incoming.remote_address();
             let Ok(conn) = incoming.await else { return };
             let handler: transport::stream::H2StreamHandler = Arc::new(move |stream| {

@@ -71,7 +71,20 @@
 //!   wins (wireguard-go semantics); domain peers re-resolve every
 //!   30s in the background (official re-resolves on bind update)
 //!   and an initial resolution failure no longer fails start.
-//! - `workers` is accepted and ignored (parallelism hint only).
+//! - `workers` sizes the encryption/decryption worker pools
+//!   (wireguard-go `device.NewDevice` workers: 0 = GOMAXPROCS,
+//!   here available parallelism; negative is an explicit
+//!   start error instead of upstream's WaitGroup panic, and
+//!   the count is capped at 256 as a resource bound). Each
+//!   peer is pinned to one encryption and one decryption
+//!   worker shard, so per-peer packet order is preserved
+//!   while different peers encrypt/decrypt in parallel on a
+//!   `workers`-thread runtime; encapsulation and
+//!   decapsulation of the same peer serialize on the peer
+//!   lock because gotatun's `Tunn` is `&mut` (its own device
+//!   layer likewise serializes per peer behind a Mutex).
+//!   Queue-full packets drop (TCP retransmits), as with the
+//!   inner stack's packet_out channel.
 
 use crate::on_demand::{OnDemandController, OnDemandLease};
 use crate::stack::{nat_behavior, start_stack, Forwarder, StackHandle, StackOptions};
@@ -86,7 +99,7 @@ use gotatun::packet::{Packet, WgKind};
 use gotatun::x25519::{PublicKey, StaticSecret};
 use option::WireGuardOptions;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -304,6 +317,8 @@ pub async fn start_endpoint(
             "wireguard endpoint {tag}: unimplemented fields: system"
         )));
     }
+    let workers = resolve_workers(options.workers)
+        .map_err(|error| msg(format!("wireguard endpoint {tag}: {error}")))?;
     // on_demand controller (protocol/wireguard/endpoint.go):
     // suspend = device Down (timers/encapsulation stop),
     // resume = device Up.
@@ -459,7 +474,7 @@ pub async fn start_endpoint(
             let cmd_tx = cmd_tx.clone();
             let tag = tag.clone();
             let resolver = options.domain_resolver.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     let ips = engine
@@ -493,7 +508,7 @@ pub async fn start_endpoint(
         if let Some(conn) = &peer.detour_conn {
             let conn = conn.clone();
             let cmd_tx = cmd_tx.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 while let Ok((src, data)) = conn.recv_from().await {
                     let src = src
                         .host
@@ -553,23 +568,36 @@ pub async fn start_endpoint(
             udp_filtering: options.udp_filtering.clone(),
         },
     );
-    // gotatun transport loop on a dedicated thread.
+    // gotatun transport loop on a dedicated thread with a
+    // `workers`-thread runtime (wireguard-go encryption /
+    // decryption / handshake worker pools).
     let on_demand_transport = on_demand.clone();
+    let transport_engine = engine.clone();
+    let transport_log_tag = common::instance_log_tag("endpoint", "wireguard", &tag);
+    let scope = engine.engine_scope().or_else(common::current_engine_scope);
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .thread_name("wireguard-worker")
             .enable_all()
             .build()
             .expect("wireguard runtime");
-        runtime.block_on(run_transport(
-            peers,
-            rate_limiter,
-            socket,
-            mtu,
-            cmd_rx,
-            packet_out_rx,
-            inner_tx,
-            suspended,
-            on_demand_transport,
+        runtime.block_on(common::with_engine_scope_opt(
+            scope,
+            Box::pin(run_transport(
+                transport_engine,
+                transport_log_tag,
+                peers,
+                rate_limiter,
+                socket,
+                mtu,
+                workers,
+                cmd_rx,
+                packet_out_rx,
+                inner_tx,
+                suspended,
+                on_demand_transport,
+            )),
         ));
     });
     Ok(Arc::new(WgEndpoint {
@@ -581,18 +609,101 @@ pub async fn start_endpoint(
     }))
 }
 
-struct Stack {
-    peers: Vec<Peer>,
+/// Upper bound for `workers` (resource bound; upstream
+/// spawns 3 goroutines per worker with no cap).
+const MAX_WORKERS: usize = 256;
+/// Per-shard job queue capacity; queue-full packets drop.
+const WORKER_QUEUE: usize = 256;
+
+/// wireguard-go `device.NewDevice` workers semantics:
+/// 0 = GOMAXPROCS (here available parallelism), N = N
+/// encryption + N decryption workers. Negative panics
+/// upstream (WaitGroup.Add); here it is an explicit error.
+fn resolve_workers(workers: i64) -> Result<usize, CoreError> {
+    match workers {
+        0 => Ok(std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(MAX_WORKERS)),
+        1.. => Ok((workers as usize).min(MAX_WORKERS)),
+        _ => Err(msg("workers must not be negative")),
+    }
+}
+
+/// Snapshot of a peer's send path, taken under the peer
+/// lock so datagram sends run outside it (parallel sends
+/// from encryption/decryption workers).
+struct SendTarget {
+    reserved: [u8; 3],
+    endpoint: Option<SocketAddr>,
+    detour_conn: Option<Arc<PacketConn>>,
+    endpoint_addr: Option<UdpAddr>,
+}
+
+impl Peer {
+    fn send_target(&self) -> SendTarget {
+        SendTarget {
+            reserved: self.reserved,
+            endpoint: self.endpoint,
+            detour_conn: self.detour_conn.clone(),
+            endpoint_addr: self.endpoint_addr.clone(),
+        }
+    }
+
+    /// Roaming: the last authenticated source wins
+    /// (wireguard-go); detour peers keep their configured path.
+    fn roam(&mut self, src: Option<SocketAddr>) {
+        if let Some(src) = src {
+            if self.detour_conn.is_none() {
+                self.endpoint = Some(src);
+            }
+        }
+    }
+}
+
+/// (inner packets, outer sends with destination override,
+/// handled) from one decapsulation.
+type DecapOutcome = (Vec<Vec<u8>>, Vec<(Vec<u8>, Option<SocketAddr>)>, bool);
+
+enum EncJob {
+    Packet { peer: usize, packet: Vec<u8> },
+    Timer { peer: usize },
+}
+
+enum DecJob {
+    Datagram {
+        candidates: Vec<usize>,
+        src: Option<SocketAddr>,
+        data: Vec<u8>,
+    },
+    UpdateEndpoint {
+        peer: usize,
+        endpoint: SocketAddr,
+    },
+}
+
+/// Shared transport state. Peers sit behind per-peer locks:
+/// gotatun `Tunn` is `&mut`, so one peer's crypto
+/// serializes (as in gotatun's own device layer), while
+/// different peers — and socket/stack IO around the crypto —
+/// run in parallel across the worker pools.
+struct Shared {
+    engine: Arc<dyn DialContext>,
+    log_tag: String,
+    peers: Vec<Arc<Mutex<Peer>>>,
+    /// Immutable allowed_ips per peer for cryptokey routing
+    /// in the dispatch loop (no lock needed).
+    peer_allowed: Vec<Vec<(u128, u32, bool)>>,
     rate_limiter: Arc<RateLimiter>,
     socket: Option<Arc<UdpSocket>>,
     mtu: usize,
 }
 
-impl Stack {
+impl Shared {
     fn peer_for(&self, dst: IpAddr) -> Option<usize> {
         let mut best: Option<(u32, usize)> = None;
-        for (index, peer) in self.peers.iter().enumerate() {
-            for prefix in &peer.allowed_ips {
+        for (index, allowed) in self.peer_allowed.iter().enumerate() {
+            for prefix in allowed {
                 if prefix_match(prefix, dst) && best.is_none_or(|(bits, _)| prefix.1 >= bits) {
                     best = Some((prefix.1, index));
                 }
@@ -601,95 +712,79 @@ impl Stack {
         best.map(|(_, index)| index)
     }
 
-    async fn send_datagram(&self, peer_index: usize, data: Vec<u8>) {
-        self.send_datagram_to(peer_index, data, None).await;
+    fn mtu_u16(&self) -> u16 {
+        u16::try_from(self.mtu).unwrap_or(u16::MAX)
     }
 
-    /// Send one outer datagram; `dst_override` addresses a source
-    /// that is not (yet) the peer endpoint (cookie replies).
-    async fn send_datagram_to(
+    /// Send one outer datagram; `dst_override` addresses a
+    /// source that is not (yet) the peer endpoint (cookie
+    /// replies).
+    async fn send_with_target(
         &self,
-        peer_index: usize,
+        target: &SendTarget,
         mut data: Vec<u8>,
         dst_override: Option<SocketAddr>,
     ) {
-        let peer = &self.peers[peer_index];
         // client_bind.go: reserved bytes patched at the bind layer.
-        if peer.reserved != [0; 3] && data.len() > 3 {
-            data[1..4].copy_from_slice(&peer.reserved);
+        if target.reserved != [0; 3] && data.len() > 3 {
+            data[1..4].copy_from_slice(&target.reserved);
         }
-        if let Some(conn) = &peer.detour_conn {
-            if let Some(addr) = &peer.endpoint_addr {
+        if let Some(conn) = &target.detour_conn {
+            if let Some(addr) = &target.endpoint_addr {
                 let _ = conn.send_to(&data, addr).await;
             }
         } else if let (Some(socket), Some(endpoint)) =
-            (&self.socket, dst_override.or(peer.endpoint))
+            (&self.socket, dst_override.or(target.endpoint))
         {
             let _ = socket.send_to(&data, endpoint).await;
         }
     }
 
-    fn mtu_u16(&self) -> u16 {
-        u16::try_from(self.mtu).unwrap_or(u16::MAX)
+    async fn send_datagram(
+        &self,
+        peer_index: usize,
+        data: Vec<u8>,
+        dst_override: Option<SocketAddr>,
+    ) {
+        let target = self.peers[peer_index].lock().unwrap().send_target();
+        self.send_with_target(&target, data, dst_override).await;
     }
 
-    /// Encapsulate one inner IP packet towards its peer
-    /// (cryptokey routing by allowed_ips longest prefix).
-    async fn encapsulate(&mut self, packet: &[u8]) {
-        let Some(dst) = dst_address(packet) else {
-            return;
-        };
-        let Some(index) = self.peer_for(dst) else {
-            return; // no peer: dropped, as in wireguard-go routing
-        };
-        if packet.len() > self.mtu {
-            return;
-        }
-        // No session yet: gotatun queues the packet and returns a
-        // handshake initiation (or None if one is in flight); the
-        // queue is drained when the session is established.
+    /// Encapsulate one inner packet under the peer lock;
+    /// returns outer datagrams to send (handshake initiation
+    /// or data; empty while a handshake is in flight and the
+    /// packet queued inside gotatun).
+    fn encapsulate_sync(&self, peer_index: usize, packet: &[u8]) -> Vec<Vec<u8>> {
         let mtu = self.mtu_u16();
-        let out = self.peers[index]
+        let mut peer = self.peers[peer_index].lock().unwrap();
+        match peer
             .tunn
-            .handle_outgoing_packet(Packet::from_bytes(BytesMut::from(packet)), || mtu);
-        if let Some(kind) = out {
-            self.send_datagram(index, wg_bytes(kind)).await;
+            .handle_outgoing_packet(Packet::from_bytes(BytesMut::from(packet)), || mtu)
+        {
+            Some(kind) => vec![wg_bytes(kind)],
+            None => Vec::new(),
         }
     }
 
-    /// Send packets queued while no session existed.
-    async fn drain_queued(&mut self, peer_index: usize) {
-        let mtu = self.mtu_u16();
-        let queued: Vec<Vec<u8>> = self.peers[peer_index]
-            .tunn
-            .get_queued_packets(|| mtu)
-            .map(wg_bytes)
-            .collect();
-        for data in queued {
-            self.send_datagram(peer_index, data).await;
-        }
+    fn drain_queued_sync(peer: &mut Peer, mtu: u16) -> Vec<Vec<u8>> {
+        peer.tunn.get_queued_packets(|| mtu).map(wg_bytes).collect()
     }
 
-    fn roam(&mut self, peer_index: usize, src: Option<SocketAddr>) {
-        // Roaming: the last authenticated source wins
-        // (wireguard-go); detour peers keep their configured path.
-        if let Some(src) = src {
-            if self.peers[peer_index].detour_conn.is_none() {
-                self.peers[peer_index].endpoint = Some(src);
-            }
-        }
-    }
-
-    /// Decapsulate one outer datagram; returns inner packets and
-    /// whether this peer consumed the datagram (false lets the
-    /// caller try the next candidate peer).
-    async fn decapsulate(
-        &mut self,
+    /// Decapsulate one outer datagram under the peer lock.
+    /// Returns (inner packets, outer sends with optional
+    /// destination override, handled): `handled` false lets
+    /// the caller try the next candidate peer. Sends are
+    /// executed by the caller outside the lock, in order
+    /// (handshake response before queued data).
+    fn decapsulate_sync(
+        &self,
         peer_index: usize,
         src: Option<SocketAddr>,
         mut data: Vec<u8>,
-    ) -> (Vec<Vec<u8>>, bool) {
-        if self.peers[peer_index].reserved != [0; 3] && data.len() > 3 {
+    ) -> DecapOutcome {
+        let mtu = self.mtu_u16();
+        let mut peer = self.peers[peer_index].lock().unwrap();
+        if peer.reserved != [0; 3] && data.len() > 3 {
             data[1..4].copy_from_slice(&[0, 0, 0]);
         }
         // Step 1: verify handshake MACs and apply rate limiting.
@@ -700,7 +795,7 @@ impl Stack {
         // so unknown-source handshakes to a multi-peer endpoint
         // hit the cookie threshold sooner, never later.
         let verify_src = src
-            .or(self.peers[peer_index].endpoint)
+            .or(peer.endpoint)
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
         let kind = match self
             .rate_limiter
@@ -711,34 +806,44 @@ impl Stack {
                 // Under load and no valid cookie: reply to the
                 // source. MAC1 alone does not authenticate the
                 // peer, so this must not roam the endpoint.
-                self.send_datagram_to(peer_index, wg_bytes(cookie_reply), src)
-                    .await;
-                return (Vec::new(), true);
+                return (Vec::new(), vec![(wg_bytes(cookie_reply), src)], true);
             }
             Err(TunnResult::Err(e)) => {
-                eprintln!("wireguard verify error from {src:?}: {e:?}");
-                return (Vec::new(), false);
+                self.engine.log_tagged(
+                    common::LogLevel::Debug,
+                    &self.log_tag,
+                    format!("wireguard verify error from {src:?}: {e:?}"),
+                );
+                return (Vec::new(), Vec::new(), false);
             }
-            Err(_) => return (Vec::new(), false),
+            Err(_) => return (Vec::new(), Vec::new(), false),
         };
         // Step 2: dispatch by packet type.
-        match self.peers[peer_index].tunn.handle_incoming_packet(kind) {
+        match peer.tunn.handle_incoming_packet(kind) {
             TunnResult::WriteToNetwork(out) => {
                 let out = wg_bytes(out);
                 if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
-                    eprintln!("wg write-to-network {} bytes", out.len());
+                    self.engine.log_tagged(
+                        common::LogLevel::Debug,
+                        &self.log_tag,
+                        format!("wg write-to-network {} bytes", out.len()),
+                    );
                 }
-                self.roam(peer_index, src);
-                self.send_datagram(peer_index, out).await;
+                peer.roam(src);
                 // Step 3: a session may now exist; flush the queue.
-                self.drain_queued(peer_index).await;
-                (Vec::new(), true)
+                let mut sends = vec![(out, None)];
+                sends.extend(
+                    Self::drain_queued_sync(&mut peer, mtu)
+                        .into_iter()
+                        .map(|data| (data, None)),
+                );
+                (Vec::new(), sends, true)
             }
             TunnResult::WriteToTunnel(packet) => {
                 if packet.as_ref().is_empty() {
                     // Authenticated keepalive: roam, nothing inner.
-                    self.roam(peer_index, src);
-                    return (Vec::new(), true);
+                    peer.roam(src);
+                    return (Vec::new(), Vec::new(), true);
                 }
                 // Step 4: validate the inner IP packet (version,
                 // header and total length; padding trimmed), then
@@ -756,45 +861,166 @@ impl Stack {
                 });
                 let Some((src_ip, inner)) = validated else {
                     if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
-                        eprintln!("wg dropping invalid inner packet from {src:?}");
+                        self.engine.log_tagged(
+                            common::LogLevel::Debug,
+                            &self.log_tag,
+                            format!("wg dropping invalid inner packet from {src:?}"),
+                        );
                     }
-                    return (Vec::new(), true);
+                    return (Vec::new(), Vec::new(), true);
                 };
                 if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
-                    eprintln!("wg inner {} bytes from {src_ip}", inner.len());
+                    self.engine.log_tagged(
+                        common::LogLevel::Debug,
+                        &self.log_tag,
+                        format!("wg inner {} bytes from {src_ip}", inner.len()),
+                    );
                 }
-                if !self.peers[peer_index]
-                    .allowed_ips
-                    .iter()
-                    .any(|p| prefix_match(p, src_ip))
-                {
-                    return (Vec::new(), true);
+                if !peer.allowed_ips.iter().any(|p| prefix_match(p, src_ip)) {
+                    return (Vec::new(), Vec::new(), true);
                 }
-                self.roam(peer_index, src);
+                peer.roam(src);
                 // Receiving data can promote a rekeyed session to
                 // current; flush anything queued meanwhile.
-                self.drain_queued(peer_index).await;
-                (vec![inner], true)
+                let sends = Self::drain_queued_sync(&mut peer, mtu)
+                    .into_iter()
+                    .map(|data| (data, None))
+                    .collect();
+                (vec![inner], sends, true)
             }
             // Cookie reply consumed; no endpoint change.
-            TunnResult::Done => (Vec::new(), true),
+            TunnResult::Done => (Vec::new(), Vec::new(), true),
             TunnResult::Err(e) => {
-                eprintln!("wireguard decapsulate error from {src:?}: {e:?}");
-                (Vec::new(), false)
+                self.engine.log_tagged(
+                    common::LogLevel::Debug,
+                    &self.log_tag,
+                    format!("wireguard decapsulate error from {src:?}: {e:?}"),
+                );
+                (Vec::new(), Vec::new(), false)
+            }
+        }
+    }
+
+    async fn run_enc_job(&self, job: EncJob, suspended: &std::sync::atomic::AtomicBool) {
+        // Suspended (device Down): queued inner packets and
+        // timer work drop until a lease/packet wake resumes.
+        if suspended.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        match job {
+            EncJob::Packet { peer, packet } => {
+                for data in self.encapsulate_sync(peer, &packet) {
+                    self.send_datagram(peer, data, None).await;
+                }
+            }
+            EncJob::Timer { peer } => {
+                // gotatun timers: handshake retransmit,
+                // keepalive, rekey (wireguard-go device timers).
+                let out = {
+                    let mut peer_state = self.peers[peer].lock().unwrap();
+                    match peer_state.tunn.update_timers() {
+                        Ok(Some(kind)) => Some(wg_bytes(kind)),
+                        _ => None,
+                    }
+                };
+                if let Some(data) = out {
+                    self.send_datagram(peer, data, None).await;
+                }
+            }
+        }
+    }
+
+    /// Returns false when the inner stack is gone (transport
+    /// should stop).
+    async fn run_dec_job(&self, job: DecJob, inner_tx: &mpsc::Sender<Vec<u8>>) -> bool {
+        match job {
+            DecJob::UpdateEndpoint { peer, endpoint } => {
+                if let Some(peer) = self.peers.get(peer) {
+                    peer.lock().unwrap().endpoint = Some(endpoint);
+                }
+                true
+            }
+            DecJob::Datagram {
+                candidates,
+                src,
+                data,
+            } => {
+                for index in candidates {
+                    let (inner, sends, handled) = self.decapsulate_sync(index, src, data.clone());
+                    // Snapshot after any roam so handshake
+                    // responses and queued data go to the
+                    // authenticated source.
+                    let target = self.peers[index].lock().unwrap().send_target();
+                    for (data, dst_override) in sends {
+                        self.send_with_target(&target, data, dst_override).await;
+                    }
+                    for packet in inner {
+                        if inner_tx.send(packet).await.is_err() {
+                            return false;
+                        }
+                    }
+                    if handled {
+                        break;
+                    }
+                }
+                true
             }
         }
     }
 }
 
-/// gotatun transport loop: encapsulate inner packets from
-/// the generic stack, decapsulate outer datagrams back into
-/// it, drive peer timers.
+/// Spawn the encryption/decryption worker pools: `workers`
+/// shards each (wireguard-go RoutineEncryption /
+/// RoutineDecryption), peers pinned by index so per-peer
+/// order is FIFO while peers run in parallel.
+fn spawn_workers(
+    shared: &Arc<Shared>,
+    workers: usize,
+    inner_tx: mpsc::Sender<Vec<u8>>,
+    suspended: Arc<std::sync::atomic::AtomicBool>,
+    dead: Arc<std::sync::atomic::AtomicBool>,
+) -> (Vec<mpsc::Sender<EncJob>>, Vec<mpsc::Sender<DecJob>>) {
+    let mut enc_txs = Vec::with_capacity(workers);
+    let mut dec_txs = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let (enc_tx, mut enc_rx) = mpsc::channel::<EncJob>(WORKER_QUEUE);
+        enc_txs.push(enc_tx);
+        let enc_shared = shared.clone();
+        let suspended = suspended.clone();
+        common::spawn_scoped(async move {
+            while let Some(job) = enc_rx.recv().await {
+                enc_shared.run_enc_job(job, &suspended).await;
+            }
+        });
+        let (dec_tx, mut dec_rx) = mpsc::channel::<DecJob>(WORKER_QUEUE);
+        dec_txs.push(dec_tx);
+        let dec_shared = shared.clone();
+        let inner_tx = inner_tx.clone();
+        let dead = dead.clone();
+        common::spawn_scoped(async move {
+            while let Some(job) = dec_rx.recv().await {
+                if !dec_shared.run_dec_job(job, &inner_tx).await {
+                    dead.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+    }
+    (enc_txs, dec_txs)
+}
+
+/// gotatun transport loop: dispatch inner packets to the
+/// encryption workers, outer datagrams to the decryption
+/// workers, drive peer timers through the encryption pool.
 #[allow(clippy::too_many_arguments)]
 async fn run_transport(
+    engine: Arc<dyn DialContext>,
+    log_tag: String,
     peers: Vec<Peer>,
     rate_limiter: Arc<RateLimiter>,
     socket: Option<Arc<UdpSocket>>,
     mtu: usize,
+    workers: usize,
     mut cmd_rx: mpsc::Receiver<Cmd>,
     mut packet_out_rx: mpsc::Receiver<Vec<u8>>,
     inner_tx: mpsc::Sender<Vec<u8>>,
@@ -802,12 +1028,23 @@ async fn run_transport(
     on_demand: Arc<OnDemandController>,
 ) {
     let is_suspended = || suspended.load(std::sync::atomic::Ordering::SeqCst);
-    let mut stack = Stack {
-        peers,
+    let peer_allowed = peers.iter().map(|peer| peer.allowed_ips.clone()).collect();
+    let shared = Arc::new(Shared {
+        engine,
+        log_tag,
+        peers: peers
+            .into_iter()
+            .map(|peer| Arc::new(Mutex::new(peer)))
+            .collect(),
+        peer_allowed,
         rate_limiter,
         socket: socket.clone(),
         mtu,
-    };
+    });
+    let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (enc_txs, dec_txs) =
+        spawn_workers(&shared, workers, inner_tx, suspended.clone(), dead.clone());
+    let shard = |peer: usize| peer % workers;
     let mut recv_buf = vec![0u8; 65536];
     let mut timer = tokio::time::interval(Duration::from_millis(200));
     // The command senders (domain re-resolution / detour
@@ -815,6 +1052,9 @@ async fn run_transport(
     // that must not stop the transport loop.
     let mut cmd_open = true;
     loop {
+        if dead.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
         tokio::select! {
             cmd = cmd_rx.recv(), if cmd_open => {
                 let Some(cmd) = cmd else {
@@ -823,20 +1063,23 @@ async fn run_transport(
                 };
                 match cmd {
                     Cmd::UpdatePeerEndpoint { peer, endpoint } => {
-                        if let Some(peer) = stack.peers.get_mut(peer) {
-                            peer.endpoint = Some(endpoint);
-                        }
+                        // Through the peer's decryption shard
+                        // so it orders against decapsulations
+                        // (roaming) for that peer.
+                        let _ = dec_txs[shard(peer)].try_send(DecJob::UpdateEndpoint {
+                            peer,
+                            endpoint,
+                        });
                     }
                     Cmd::Datagram { peer, src, data } => {
                         // Inbound packet wakes a suspended device
                         // (WakeForPacket) and arms the grace window.
                         on_demand.touch_packet(is_suspended());
-                        let (inner, _handled) = stack.decapsulate(peer, src, data).await;
-                        for packet in inner {
-                            if inner_tx.send(packet).await.is_err() {
-                                return;
-                            }
-                        }
+                        let _ = dec_txs[shard(peer)].try_send(DecJob::Datagram {
+                            candidates: vec![peer],
+                            src,
+                            data,
+                        });
                     }
                 }
             }
@@ -844,9 +1087,20 @@ async fn run_transport(
                 let Some(packet) = packet else { break };
                 // Suspended (device Down): inner packets drop
                 // until a lease/packet wake resumes.
-                if !is_suspended() {
-                    stack.encapsulate(&packet).await;
+                if is_suspended() || packet.len() > mtu {
+                    continue;
                 }
+                // Cryptokey routing by allowed_ips longest
+                // prefix; no peer = dropped, as in
+                // wireguard-go routing.
+                let Some(peer) = dst_address(&packet)
+                    .and_then(|dst| shared.peer_for(dst))
+                else {
+                    continue;
+                };
+                // Queue-full drops (TCP retransmits) rather
+                // than stalling the dispatch loop.
+                let _ = enc_txs[shard(peer)].try_send(EncJob::Packet { peer, packet });
             }
             recv = async {
                 match &socket {
@@ -857,35 +1111,41 @@ async fn run_transport(
                 if let Ok((n, src)) = recv {
                     on_demand.touch_packet(is_suspended());
                     if std::env::var_os("SINGBOX_WG_DEBUG").is_some() {
-                        eprintln!("wg recv {n} bytes type={} from {src}", recv_buf.first().copied().unwrap_or(0));
+                        shared.engine.log_tagged(common::LogLevel::Debug, &shared.log_tag, format!("wg recv {n} bytes type={} from {src}", recv_buf.first().copied().unwrap_or(0)));
                     }
                     let data = recv_buf[..n].to_vec();
                     // Demux: configured/roamed endpoint match first;
                     // unknown sources try inbound-only peers, then
                     // every peer (handshake identifies the static
                     // key; failures are dropped by gotatun).
-                    let mut candidates: Vec<usize> = stack.peers.iter().enumerate()
-                        .filter(|(_, p)| p.endpoint == Some(src))
-                        .map(|(i, _)| i).collect();
+                    let endpoints: Vec<Option<SocketAddr>> = shared
+                        .peers
+                        .iter()
+                        .map(|peer| peer.lock().unwrap().endpoint)
+                        .collect();
+                    let mut candidates: Vec<usize> = endpoints
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, endpoint)| **endpoint == Some(src))
+                        .map(|(i, _)| i)
+                        .collect();
                     if candidates.is_empty() {
-                        candidates = stack.peers.iter().enumerate()
-                            .filter(|(_, p)| p.endpoint.is_none())
-                            .map(|(i, _)| i).collect();
+                        candidates = endpoints
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, endpoint)| endpoint.is_none())
+                            .map(|(i, _)| i)
+                            .collect();
                     }
                     if candidates.is_empty() {
-                        candidates = (0..stack.peers.len()).collect();
+                        candidates = (0..shared.peers.len()).collect();
                     }
-                    for index in candidates {
-                        let (inner, handled) =
-                            stack.decapsulate(index, Some(src), data.clone()).await;
-                        for packet in inner {
-                            if inner_tx.send(packet).await.is_err() {
-                                return;
-                            }
-                        }
-                        if handled {
-                            break;
-                        }
+                    if let Some(first) = candidates.first() {
+                        let _ = dec_txs[shard(*first)].try_send(DecJob::Datagram {
+                            candidates,
+                            src: Some(src),
+                            data,
+                        });
                     }
                 }
             }
@@ -893,18 +1153,389 @@ async fn run_transport(
                 if is_suspended() {
                     continue;
                 }
-                // gotatun timers: handshake retransmit, keepalive,
-                // rekey (wireguard-go device timers).
-                for index in 0..stack.peers.len() {
-                    let out = match stack.peers[index].tunn.update_timers() {
-                        Ok(Some(kind)) => Some(wg_bytes(kind)),
-                        _ => None,
-                    };
-                    if let Some(data) = out {
-                        stack.send_datagram(index, data).await;
-                    }
+                for peer in 0..shared.peers.len() {
+                    let _ = enc_txs[shard(peer)].try_send(EncJob::Timer { peer });
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workers_resolution_matches_wireguard_go() {
+        // 0 = GOMAXPROCS analog (available parallelism, >= 1).
+        let default = resolve_workers(0).unwrap();
+        assert!((1..=MAX_WORKERS).contains(&default));
+        assert_eq!(resolve_workers(1).unwrap(), 1);
+        assert_eq!(resolve_workers(4).unwrap(), 4);
+        // Resource bound cap.
+        assert_eq!(resolve_workers(100_000).unwrap(), MAX_WORKERS);
+        // Negative: explicit error, not upstream's panic.
+        assert!(resolve_workers(-1).is_err());
+    }
+
+    struct NullContext;
+    impl DialContext for NullContext {
+        fn options(&self) -> &option::Options {
+            // Leaked once for the test; never read.
+            static OPTIONS: std::sync::OnceLock<option::Options> = std::sync::OnceLock::new();
+            OPTIONS.get_or_init(option::Options::default)
+        }
+        fn resolve_domain<'a>(
+            &'a self,
+            _host: &'a str,
+            _server: Option<&'a str>,
+            _strategy: Option<&'a str>,
+            _inbound: &'a str,
+            _tcp: bool,
+        ) -> adapter::BoxFuture<'a, Result<Vec<IpAddr>, CoreError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn dial<'a>(
+            &'a self,
+            _target: &'a common::Target,
+        ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
+            Box::pin(async { Err(msg("null context")) })
+        }
+        fn route(&self, _target: &common::Target) -> Result<adapter::RouteDecision, CoreError> {
+            Err(msg("null context"))
+        }
+        fn resolve_group_network(
+            &self,
+            _tag: &str,
+            _depth: usize,
+            _network: &str,
+        ) -> Result<String, CoreError> {
+            Err(msg("null context"))
+        }
+        fn listen_packet_leaf<'a>(
+            &'a self,
+            _tag: &'a str,
+            _dst: &'a UdpAddr,
+            _inbound: &'a str,
+            _depth: usize,
+        ) -> adapter::BoxFuture<'a, Result<PacketConn, CoreError>> {
+            Box::pin(async { Err(msg("null context")) })
+        }
+        fn udp_forward<'a>(
+            &'a self,
+            _inbound: &'a str,
+            _src: (IpAddr, u16),
+            _dst: &'a UdpAddr,
+            _payload: &'a [u8],
+            _timeout: Duration,
+            _mapping: adapter::NatBehavior,
+            _filtering: adapter::NatBehavior,
+            _nat_max: u32,
+            _reply: adapter::ReplySink,
+        ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async { Err(msg("null context")) })
+        }
+        fn dns_exchange_raw<'a>(
+            &'a self,
+            _query: &'a [u8],
+            _inbound: &'a str,
+        ) -> adapter::BoxFuture<'a, Result<Vec<u8>, CoreError>> {
+            Box::pin(async { Err(msg("null context")) })
+        }
+        fn handle_hijack_dns<'a>(
+            &'a self,
+            _stream: BoxStream,
+            _inbound: &'a str,
+        ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async { Err(msg("null context")) })
+        }
+    }
+
+    fn inner_packet(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = 20 + payload.len();
+        let mut packet = vec![
+            0x45,
+            0,
+            (total >> 8) as u8,
+            total as u8,
+            0,
+            0,
+            0,
+            0,
+            64,
+            17,
+            0,
+            0,
+        ];
+        packet.extend_from_slice(&src);
+        packet.extend_from_slice(&dst);
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    fn make_peer(
+        own_private: [u8; 32],
+        peer_public: [u8; 32],
+        allowed: &str,
+        endpoint: Option<SocketAddr>,
+        index_table: IndexTable,
+        rate_limiter: Arc<RateLimiter>,
+    ) -> Peer {
+        Peer {
+            tunn: Tunn::new(
+                StaticSecret::from(own_private),
+                PublicKey::from(peer_public),
+                None,
+                None,
+                index_table,
+                rate_limiter,
+            ),
+            allowed_ips: option::parse_cidr(allowed).into_iter().collect(),
+            reserved: [0; 3],
+            endpoint,
+            detour_conn: None,
+            endpoint_addr: None,
+        }
+    }
+
+    fn public_of(private: [u8; 32]) -> [u8; 32] {
+        *PublicKey::from(&StaticSecret::from(private)).as_bytes()
+    }
+
+    /// In-memory outer transport for the workers test: the
+    /// detour packet-conn path captures datagrams into a
+    /// channel (real UDP loopback is EPERM in some sandboxes).
+    struct CaptureConn {
+        tx: mpsc::Sender<Vec<u8>>,
+    }
+    impl adapter::PacketConnection for CaptureConn {
+        fn send_to<'a>(
+            &'a self,
+            payload: &'a [u8],
+            _dst: &'a UdpAddr,
+        ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+            let tx = self.tx.clone();
+            let payload = payload.to_vec();
+            Box::pin(async move { tx.send(payload).await.map_err(|_| msg("capture closed")) })
+        }
+        fn recv_from<'a>(
+            &'a self,
+        ) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+            Box::pin(async { Err(msg("capture is send-only")) })
+        }
+    }
+
+    fn capture_conn(tx: mpsc::Sender<Vec<u8>>) -> Arc<PacketConn> {
+        let conn: PacketConn = Arc::new(CaptureConn { tx });
+        Arc::new(conn)
+    }
+
+    /// Two peers on two encryption shards encrypt
+    /// concurrently; every packet arrives, per-peer order
+    /// preserved, and the receiving side decapsulates all of
+    /// them through its decryption workers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn workers_encrypt_decrypt_two_peers_concurrently() {
+        // Side A (client, 2 peers) <-> side B (server, 2 peer
+        // slots for one identity, demux by session index),
+        // outer datagrams carried by in-memory capture conns.
+        let a_addr: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let b_addr: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+        let (a_inbox_tx, mut a_inbox_rx) = mpsc::channel::<Vec<u8>>(1024);
+        let (b_inbox_tx, mut b_inbox_rx) = mpsc::channel::<Vec<u8>>(1024);
+        let a_priv = [11u8; 32];
+        let b_priv = [22u8; 32];
+
+        let a_index = IndexTable::from_os_rng();
+        let a_rate = Arc::new(RateLimiter::new(
+            &PublicKey::from(&StaticSecret::from(a_priv)),
+            HANDSHAKE_RATE_LIMIT,
+        ));
+        let mut a_peers = vec![
+            make_peer(
+                a_priv,
+                public_of(b_priv),
+                "10.0.1.0/24",
+                Some(b_addr),
+                a_index.clone(),
+                a_rate.clone(),
+            ),
+            make_peer(
+                a_priv,
+                public_of(b_priv),
+                "10.0.2.0/24",
+                Some(b_addr),
+                a_index,
+                a_rate.clone(),
+            ),
+        ];
+        for peer in &mut a_peers {
+            peer.detour_conn = Some(capture_conn(b_inbox_tx.clone()));
+            peer.endpoint_addr = Some(UdpAddr::new("127.0.0.1", 40002));
+        }
+        let a_shared = Arc::new(Shared {
+            engine: Arc::new(NullContext),
+            log_tag: "test".into(),
+            peer_allowed: a_peers.iter().map(|p| p.allowed_ips.clone()).collect(),
+            peers: a_peers
+                .into_iter()
+                .map(|p| Arc::new(Mutex::new(p)))
+                .collect(),
+            rate_limiter: a_rate,
+            socket: None,
+            mtu: 1408,
+        });
+
+        let b_index = IndexTable::from_os_rng();
+        let b_rate = Arc::new(RateLimiter::new(
+            &PublicKey::from(&StaticSecret::from(b_priv)),
+            HANDSHAKE_RATE_LIMIT,
+        ));
+        // One device identity on B, two peer slots for A
+        // (demux by session receiver index), mirroring a
+        // multi-peer endpoint.
+        let mut b_peers = vec![
+            make_peer(
+                b_priv,
+                public_of(a_priv),
+                "10.0.0.0/24",
+                None,
+                b_index.clone(),
+                b_rate.clone(),
+            ),
+            make_peer(
+                b_priv,
+                public_of(a_priv),
+                "10.0.0.0/24",
+                None,
+                b_index,
+                b_rate.clone(),
+            ),
+        ];
+        for peer in &mut b_peers {
+            peer.detour_conn = Some(capture_conn(a_inbox_tx.clone()));
+            peer.endpoint_addr = Some(UdpAddr::new("127.0.0.1", 40001));
+        }
+        let b_shared = Arc::new(Shared {
+            engine: Arc::new(NullContext),
+            log_tag: "test".into(),
+            peer_allowed: b_peers.iter().map(|p| p.allowed_ips.clone()).collect(),
+            peers: b_peers
+                .into_iter()
+                .map(|p| Arc::new(Mutex::new(p)))
+                .collect(),
+            rate_limiter: b_rate,
+            socket: None,
+            mtu: 1408,
+        });
+
+        // Handshake both peers through the sync paths over
+        // real sockets: A initiates (packet queued inside
+        // gotatun), B responds, A completes and flushes.
+        for peer in 0..2 {
+            let dst = if peer == 0 {
+                [10, 0, 1, 1]
+            } else {
+                [10, 0, 2, 1]
+            };
+            let init_sends =
+                a_shared.encapsulate_sync(peer, &inner_packet([10, 0, 0, 2], dst, b"hi"));
+            assert!(
+                !init_sends.is_empty(),
+                "encapsulate returned no handshake init for peer {peer}"
+            );
+            for data in init_sends {
+                a_shared.send_datagram(peer, data, None).await;
+            }
+            let data = tokio::time::timeout(Duration::from_secs(10), b_inbox_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("handshake init timeout peer {peer}"))
+                .unwrap();
+            let (inner, sends, handled) = b_shared.decapsulate_sync(peer, Some(a_addr), data);
+            assert!(handled, "handshake init peer {peer} not handled");
+            assert!(inner.is_empty());
+            let target = b_shared.peers[peer].lock().unwrap().send_target();
+            for (data, dst_override) in sends {
+                b_shared.send_with_target(&target, data, dst_override).await;
+            }
+            let data = tokio::time::timeout(Duration::from_secs(10), a_inbox_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("handshake resp timeout peer {peer}"))
+                .unwrap();
+            let (_inner, sends, handled) = a_shared.decapsulate_sync(peer, Some(b_addr), data);
+            assert!(handled, "handshake resp peer {peer} not handled");
+            let target = a_shared.peers[peer].lock().unwrap().send_target();
+            for (data, dst_override) in sends {
+                a_shared.send_with_target(&target, data, dst_override).await;
+            }
+            // The queued "hi" packet arrives at B (a keepalive
+            // may precede it).
+            let mut queued = false;
+            for _ in 0..4 {
+                let data = tokio::time::timeout(Duration::from_secs(10), b_inbox_rx.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("queued packet timeout peer {peer}"))
+                    .unwrap();
+                let (inner, _sends, handled) = b_shared.decapsulate_sync(peer, Some(a_addr), data);
+                assert!(handled, "queued packet peer {peer} not handled");
+                if inner.len() == 1 {
+                    queued = true;
+                    break;
+                }
+            }
+            assert!(queued, "queued packet peer {peer} never arrived");
+        }
+
+        // Concurrent phase: 100 packets per peer through the
+        // encryption workers (workers=2, one shard per peer).
+        let suspended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (inner_tx, _inner_rx) = mpsc::channel::<Vec<u8>>(1024);
+        let (enc_txs, _dec_txs) =
+            spawn_workers(&a_shared, 2, inner_tx, suspended.clone(), dead.clone());
+        const PER_PEER: u32 = 100;
+        for seq in 0..PER_PEER {
+            for peer in 0..2usize {
+                let dst = if peer == 0 {
+                    [10, 0, 1, 1]
+                } else {
+                    [10, 0, 2, 1]
+                };
+                let mut payload = vec![peer as u8];
+                payload.extend_from_slice(&seq.to_be_bytes());
+                enc_txs[peer % 2]
+                    .send(EncJob::Packet {
+                        peer,
+                        packet: inner_packet([10, 0, 0, 2], dst, &payload),
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        // Receive + decapsulate all; per-peer sequence order
+        // must be FIFO (shard pinning), no loss/duplication.
+        let mut next_seq = [0u32; 2];
+        for _ in 0..PER_PEER * 2 {
+            let data = tokio::time::timeout(Duration::from_secs(10), b_inbox_rx.recv())
+                .await
+                .expect("datagram timeout")
+                .unwrap();
+            let mut delivered = None;
+            for peer in 0..2 {
+                let (inner, _sends, handled) =
+                    b_shared.decapsulate_sync(peer, Some(a_addr), data.clone());
+                if handled && !inner.is_empty() {
+                    delivered = Some(inner.into_iter().next().unwrap());
+                    break;
+                }
+            }
+            let inner = delivered.expect("datagram not decapsulated by either peer");
+            let payload = &inner[20..];
+            let peer = payload[0] as usize;
+            let seq = u32::from_be_bytes(payload[1..5].try_into().unwrap());
+            assert_eq!(seq, next_seq[peer], "peer {peer} order/loss");
+            next_seq[peer] += 1;
+        }
+        assert_eq!(next_seq, [PER_PEER, PER_PEER]);
     }
 }

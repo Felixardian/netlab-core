@@ -8,6 +8,10 @@ impl Engine {
     /// Start log/cache_file/clash_api/ntp (official box.go service
     /// stages, simplified). Idempotent.
     pub async fn start_services(self: &Arc<Self>) -> Result<(), CoreError> {
+        self.scoped(Box::pin(self.start_services_entry())).await
+    }
+
+    async fn start_services_entry(self: &Arc<Self>) -> Result<(), CoreError> {
         {
             let mut started = self.services_started.lock().unwrap();
             if *started {
@@ -39,17 +43,12 @@ impl Engine {
         // namespaces before anything dials or listens
         // (box.go startInternalServices(StartStateInitialize)).
         self.start_network_namespaces()?;
-        // box.go: certificate store construction (eager load
-        // for non-system/custom/Android) fails startup on a
-        // bad pool; installed for every TLS client dial.
-        let logger = self.logger.clone();
-        let cert_store = transport::cert_store::CertificateStore::new(
-            self.options.certificate.clone(),
-            Some(std::sync::Arc::new(move |message: String| {
-                logger.log_tagged(common::LogLevel::Error, "certificate", message);
-            })),
-        )?;
-        transport::cert_store::install_certificate_store(Some(cert_store));
+        // box.go: the certificate store was constructed and
+        // registered in this engine's scope at Engine::new
+        // (box.New); an eager-load failure fails startup here.
+        if let Some(error) = self.cert_store_error.lock().unwrap().clone() {
+            return Err(msg(error));
+        }
         let bad = self.unimplemented_services();
         if !bad.is_empty() {
             return Err(msg(format!(
@@ -74,10 +73,12 @@ impl Engine {
         }
         self.start_v2ray_api().await?;
         if !self.options.ntp.enabled {
-            // A fresh box without NTP reads the system clock
-            // (upstream: no TimeService registered); clear any
-            // offset a previous box in this process published.
-            common::set_time_offset_nanos(None);
+            // A box without NTP reads the system clock
+            // (upstream: no TimeService registered). The
+            // offset is per-engine scope state, so there is
+            // nothing another box published to clear; reset
+            // only this engine's (restart without NTP).
+            self.scope.set_time_offset_nanos(None);
         }
         if self.options.ntp.enabled {
             // box.go start(): ntpService.Start() blocks on the
@@ -194,14 +195,14 @@ impl Engine {
     pub(crate) fn start_cache_file(self: &Arc<Self>) -> Result<(), CoreError> {
         let mut fakeip_range4 = None;
         let mut fakeip_range6 = None;
-        let mut has_fakeip = false;
+        let mut fakeip_tags: Vec<String> = Vec::new();
         for server in &self.options.dns.servers {
             if let option::DnsServerKind::FakeIp {
                 inet4_range,
                 inet6_range,
             } = &server.kind
             {
-                has_fakeip = true;
+                fakeip_tags.push(server.tag.clone());
                 if fakeip_range4.is_none() {
                     fakeip_range4 = inet4_range
                         .as_deref()
@@ -219,28 +220,37 @@ impl Engine {
             }
         }
         let Some(options) = &self.options.experimental.cache_file else {
-            if has_fakeip {
-                self.log_tagged(
-                    LogLevel::Warn, "dns",
-                    "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
-                );
+            if !fakeip_tags.is_empty() {
+                for tag in &fakeip_tags {
+                    self.log_tagged(
+                        LogLevel::Warn,
+                        &common::instance_log_tag("dns", "fakeip", tag),
+                        "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
+                    );
+                }
             }
             return Ok(());
         };
         if !options.enabled {
-            if has_fakeip {
-                self.log_tagged(
-                    LogLevel::Warn, "dns",
-                    "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
-                );
+            if !fakeip_tags.is_empty() {
+                for tag in &fakeip_tags {
+                    self.log_tagged(
+                        LogLevel::Warn,
+                        &common::instance_log_tag("dns", "fakeip", tag),
+                        "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
+                    );
+                }
             }
             return Ok(());
         }
-        if has_fakeip && !options.store_fakeip {
-            self.log_tagged(
-                LogLevel::Warn, "dns",
-                "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
-            );
+        if !options.store_fakeip {
+            for tag in &fakeip_tags {
+                self.log_tagged(
+                    LogLevel::Warn,
+                    &common::instance_log_tag("dns", "fakeip", tag),
+                    "fakeip: cache_file store_fakeip not enabled; mappings will be lost on restart (in-flight fake addresses will have no domain mapping)",
+                );
+            }
         }
         // experimental/cachefile/cache.go New: default path
         // cache.db, buffer_size 0 -> 1MiB, store_rdrc
@@ -340,6 +350,8 @@ impl Engine {
             }
         }
         if !restored.is_empty() {
+            // Aggregate over selector groups; no single
+            // instance owns this line.
             self.log_tagged(
                 LogLevel::Info,
                 "outbound/selector",

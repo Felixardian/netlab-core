@@ -81,7 +81,7 @@ pub(crate) async fn usbip_vhci_attach(
         let _ = (engine, service);
         engine.log_tagged(
             LogLevel::Warn,
-            "service/usbip-client",
+            &common::instance_log_tag("service", "usbip-client", &service.tag),
             format!(
                 "usbip-client: VHCI attach for {} is only supported on Linux",
                 device.bus_id
@@ -93,7 +93,7 @@ pub(crate) async fn usbip_vhci_attach(
         use std::os::unix::io::AsRawFd;
         if service.detour.is_some() || !service.dialer.is_empty() {
             engine.log_tagged(
-                LogLevel::Warn, "service/usbip-client",
+                LogLevel::Warn, &common::instance_log_tag("service", "usbip-client", &service.tag),
                 format!(
                     "usbip-client: cannot VHCI-attach {} through detour/dialer options (no raw socket fd)",
                     device.bus_id
@@ -107,7 +107,7 @@ pub(crate) async fn usbip_vhci_attach(
             Err(e) => {
                 engine.log_tagged(
                     LogLevel::Warn,
-                    "service/usbip-client",
+                    &common::instance_log_tag("service", "usbip-client", &service.tag),
                     format!(
                         "usbip-client: vhci_hcd not available for {}: {e}",
                         device.bus_id
@@ -119,7 +119,7 @@ pub(crate) async fn usbip_vhci_attach(
         let Some(vhci_port) = vhci_free_port(&status) else {
             engine.log_tagged(
                 LogLevel::Warn,
-                "service/usbip-client",
+                &common::instance_log_tag("service", "usbip-client", &service.tag),
                 format!("usbip-client: no free vhci port for {}", device.bus_id),
             );
             return;
@@ -145,7 +145,7 @@ pub(crate) async fn usbip_vhci_attach(
             Err(e) => {
                 engine.log_tagged(
                     LogLevel::Warn,
-                    "service/usbip-client",
+                    &common::instance_log_tag("service", "usbip-client", &service.tag),
                     format!("usbip-client: resolve for VHCI attach failed: {e}"),
                 );
                 return;
@@ -163,7 +163,7 @@ pub(crate) async fn usbip_vhci_attach(
         let Some(mut stream) = stream else {
             engine.log_tagged(
                 LogLevel::Warn,
-                "service/usbip-client",
+                &common::instance_log_tag("service", "usbip-client", &service.tag),
                 format!(
                     "usbip-client: connect for VHCI attach of {} failed",
                     device.bus_id
@@ -187,7 +187,7 @@ pub(crate) async fn usbip_vhci_attach(
         if status_code != 0 {
             engine.log_tagged(
                 LogLevel::Warn,
-                "service/usbip-client",
+                &common::instance_log_tag("service", "usbip-client", &service.tag),
                 format!(
                     "usbip-client: import {} failed with status {status_code}",
                     device.bus_id
@@ -211,7 +211,7 @@ pub(crate) async fn usbip_vhci_attach(
             Ok(()) => {
                 engine.log_tagged(
                     LogLevel::Info,
-                    "service/usbip-client",
+                    &common::instance_log_tag("service", "usbip-client", &service.tag),
                     format!(
                         "usbip-client: attached {} to vhci port {vhci_port}",
                         device.bus_id
@@ -219,7 +219,7 @@ pub(crate) async fn usbip_vhci_attach(
                 );
                 // The kernel owns the socket now; keep the fd
                 // open until the port leaves the used state.
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let _stream = stream;
                     loop {
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -241,7 +241,7 @@ pub(crate) async fn usbip_vhci_attach(
             Err(e) => {
                 engine.log_tagged(
                     LogLevel::Warn,
-                    "service/usbip-client",
+                    &common::instance_log_tag("service", "usbip-client", &service.tag),
                     format!("usbip-client: vhci attach {} failed: {e}", device.bus_id),
                 );
             }
@@ -261,7 +261,7 @@ pub(crate) async fn start_usbip_client(
     let matches = service.usbip_devices.clone();
     let client_service = service.clone();
     let engine = engine.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         // The client lists devices and VHCI-attaches matches
         // on Linux (direct connections only). The server
         // domain resolves through domain_resolver/domain_strategy
@@ -306,7 +306,7 @@ pub(crate) async fn start_usbip_client(
                         });
                     engine.log_tagged(
                         LogLevel::Info,
-                        "service/usbip-client",
+                        &common::instance_log_tag("service", "usbip-client", &client_service.tag),
                         format!(
                             "usbip-client: device {} {:04x}:{:04x} {}",
                             device.bus_id,
@@ -323,7 +323,7 @@ pub(crate) async fn start_usbip_client(
             Err(e) => {
                 engine.log_tagged(
                     LogLevel::Warn,
-                    "service/usbip-client",
+                    &common::instance_log_tag("service", "usbip-client", &client_service.tag),
                     format!("usbip-client: connect {server}:{port} failed: {e}"),
                 );
             }

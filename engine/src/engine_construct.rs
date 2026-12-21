@@ -67,6 +67,28 @@ impl Engine {
         // box.New: netns manager construction validates declared
         // namespaces and publishes the ResolvePath table.
         let netns_error = netns::construct_network_namespaces(&options);
+        // box.New: certificate store construction (eager load
+        // for non-system/custom/Android) and registration in
+        // the box context, so pre-start dials (tools
+        // createPreStartedClient) already verify against this
+        // engine's store. A construction error is deferred to
+        // start_services (new is infallible, like logger_error).
+        let scope = common::EngineScope::new();
+        let cert_store_error = {
+            let logger = logger.clone();
+            match transport::cert_store::CertificateStore::new(
+                options.certificate.clone(),
+                Some(std::sync::Arc::new(move |message: String| {
+                    logger.log_tagged(common::LogLevel::Error, "certificate", message);
+                })),
+            ) {
+                Ok(cert_store) => {
+                    scope.set_cert_store(Some(cert_store));
+                    None
+                }
+                Err(error) => Some(error.to_string()),
+            }
+        };
         let engine = Arc::new(Self {
             weak: Mutex::new(std::sync::Weak::new()),
             geo_db: Mutex::new(geo::GeoDb::load(
@@ -167,6 +189,8 @@ impl Engine {
             recent_connections: Mutex::new(std::collections::VecDeque::new()),
             bridge_ports: Mutex::new(HashMap::new()),
             bridge_started: Mutex::new(false),
+            scope,
+            cert_store_error: Mutex::new(cert_store_error),
         });
         *engine.weak.lock().unwrap() = Arc::downgrade(&engine);
         // Inline providers hold their nodes from construction
@@ -174,6 +198,39 @@ impl Engine {
         engine.load_inline_providers();
         engine.load_inline_rule_sets();
         engine
+    }
+
+    /// This engine's per-box scope (certificate store + NTP
+    /// clock). Hosts/tests may read the offset/store state;
+    /// consumers inside the engine resolve it through the
+    /// task-local installed by `scoped`.
+    pub fn scope(&self) -> common::EngineScope {
+        self.scope.clone()
+    }
+
+    /// Run `future` with this engine's scope current.
+    /// Every engine entry point that can dial, verify a
+    /// certificate, or read the corrected clock goes
+    /// through here (or is spawned from scoped work via
+    /// `common::spawn_scoped`), so consumers always see
+    /// this engine's store/offset — never another engine's.
+    pub(crate) async fn scoped<T>(
+        &self,
+        future: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + '_>>,
+    ) -> T {
+        common::with_engine_scope(self.scope.clone(), future).await
+    }
+
+    /// Boxed-future form of `scoped` for the DialContext
+    /// trait boundary: proto/endpoint callers may run on
+    /// tasks that lost the scope (foreign spawns), so every
+    /// callback into the engine re-installs it.
+    pub(crate) fn scoped_box<'a, T: 'a>(
+        &self,
+        future: impl std::future::Future<Output = T> + Send + 'a,
+    ) -> adapter::BoxFuture<'a, T> {
+        let scope = self.scope.clone();
+        Box::pin(common::with_engine_scope(scope, Box::pin(future)))
     }
 
     /// Install the host LocalDNSTransport (libbox
@@ -315,7 +372,7 @@ impl Engine {
                 }
                 self.log_tagged(
                     common::LogLevel::Info,
-                    "outbound/selector",
+                    &common::instance_log_tag("outbound", "selector", group),
                     format!("selector {group} selected {member}"),
                 );
                 self.fire_select_hook(group, member);
@@ -480,15 +537,21 @@ impl Engine {
         for set in &self.options.route.rule_sets {
             if let option::RuleSetKind::Inline { rules } = &set.kind {
                 for tag in &set.tags {
-                    self.rule_sets_state.lock().unwrap().insert(
-                        tag.clone(),
+                    if let Err(error) = self.install_rule_set(
+                        tag,
                         ruleset::RuleSetState {
                             rules: rules.clone(),
                             loaded: true,
                             last_updated: Some(std::time::SystemTime::now()),
                             ..Default::default()
                         },
-                    );
+                    ) {
+                        self.log_tagged(
+                            common::LogLevel::Warn,
+                            "router",
+                            format!("rule-set {tag} load failed: {error}"),
+                        );
+                    }
                 }
             }
         }

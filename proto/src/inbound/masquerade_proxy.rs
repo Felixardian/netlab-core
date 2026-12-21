@@ -883,7 +883,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut received = Vec::new();
             let mut chunk = [0u8; 4096];

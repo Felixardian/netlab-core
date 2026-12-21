@@ -235,9 +235,14 @@ impl Engine {
                     }
                 }
                 Err(e) => {
+                    let log_tag = used
+                        .as_deref()
+                        .or(server)
+                        .map(|tag| self.dns_server_log_tag(tag))
+                        .unwrap_or_else(|| "dns".to_string());
                     self.log_tagged(
                         common::LogLevel::Warn,
-                        "dns",
+                        &log_tag,
                         format!(
                             "lookup {domain} type {} via {} failed: {e}",
                             if qtype == TYPE_A { "A" } else { "AAAA" },

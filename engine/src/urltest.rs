@@ -303,7 +303,7 @@ impl Engine {
             return;
         }
         let engine = self.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let _loop_guard = LoopGuard(&state.loop_started);
             // PostStart: initial check, then ticker every interval;
             // stop when idle beyond idle_timeout (loopCheck).
@@ -321,6 +321,13 @@ impl Engine {
     /// Manual trigger (official URLTest(ctx) / CheckOutbounds force).
     /// Returns member -> delay ms for reachable members.
     pub async fn urltest_check(
+        self: &Arc<Self>,
+        group: &str,
+    ) -> Result<HashMap<String, u16>, CoreError> {
+        self.scoped(Box::pin(self.urltest_check_entry(group))).await
+    }
+
+    async fn urltest_check_entry(
         self: &Arc<Self>,
         group: &str,
     ) -> Result<HashMap<String, u16>, CoreError> {
@@ -712,7 +719,7 @@ impl Engine {
                         let summary = probe_error_summary(&error.to_string());
                         engine.log_tagged(
                             common::LogLevel::Warn,
-                            "outbound/urltest",
+                            &engine.outbound_log_tag(&member),
                             format!("urltest probe failed {descriptor} {summary}"),
                         );
                         (None, Some(summary))
@@ -738,6 +745,10 @@ impl Engine {
         }
         // Batch summary so success rate and failure classes are
         // visible without counting lines (desensitized).
+        // Aggregate over members (manual/clash probing has no
+        // single urltest group instance), so this one line
+        // keeps the subsystem tag; member lines above carry
+        // the member's per-instance tag.
         let ok = results.values().filter(|delay| delay.is_some()).count();
         let mut classes: Vec<String> = failures
             .iter()
@@ -770,6 +781,16 @@ impl Engine {
     /// `{"delay": n}` (the single-proxy shape) made panel group
     /// speed tests record nothing for any member.
     pub async fn group_delay_check(
+        self: &Arc<Self>,
+        group: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<HashMap<String, u16>, CoreError> {
+        self.scoped(Box::pin(self.group_delay_check_entry(group, url, timeout)))
+            .await
+    }
+
+    async fn group_delay_check_entry(
         self: &Arc<Self>,
         group: &str,
         url: &str,
@@ -855,7 +876,7 @@ impl Engine {
             return;
         }
         let engine = self.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let _loop_guard = LoopGuard(&state.loop_started);
             // PostStart initial check, Touch ticker every interval,
             // stop when idle beyond idle_timeout.
@@ -873,6 +894,14 @@ impl Engine {
     /// Manual health-check trigger; returns member -> delay ms for
     /// reachable (alive) members.
     pub async fn loadbalance_check(
+        self: &Arc<Self>,
+        group: &str,
+    ) -> Result<HashMap<String, u16>, CoreError> {
+        self.scoped(Box::pin(self.loadbalance_check_entry(group)))
+            .await
+    }
+
+    async fn loadbalance_check_entry(
         self: &Arc<Self>,
         group: &str,
     ) -> Result<HashMap<String, u16>, CoreError> {
@@ -1262,7 +1291,7 @@ impl Engine {
                             .unwrap_or_default();
                         self.log_tagged(
                             common::LogLevel::Warn,
-                            "outbound/urltest",
+                            &self.outbound_log_tag(member),
                             format!(
                                 "urltest probe retry {} {} elapsed_ms={} {vision}",
                                 member_descriptor(self, member),
@@ -1280,7 +1309,7 @@ impl Engine {
         let total_ms = start.elapsed().as_millis();
         if total_ms >= 1000 {
             self.log_tagged(
-                common::LogLevel::Info, "outbound/urltest",
+                common::LogLevel::Info, &self.outbound_log_tag(member),
                 format!(
                     "urltest probe slow {} delay {total_ms}ms (dial {dial_ms}ms, tls {tls_ms}ms, head {}ms)",
                     member_descriptor(self, member),

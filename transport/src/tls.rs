@@ -408,8 +408,7 @@ fn boring_eligible(tls: &TlsOptions) -> bool {
     // BoringSSL verifies against its own system paths; an
     // installed non-system store (mozilla/chrome/none or
     // custom roots) must stay on the hand-written path.
-    crate::cert_store::current_certificate_store()
-        .is_none_or(|store| store.store_kind() == "system" && !store.has_custom_roots())
+    crate::cert_store::current_certificate_store().is_none_or(|store| store.is_plain_system())
         && tls.certificate.is_empty()
         && tls.certificate_path.is_empty()
         && tls.certificate_sha256.is_empty()
@@ -725,6 +724,11 @@ enum VerifierMode {
 #[derive(Debug)]
 struct TlsVerifier {
     mode: VerifierMode,
+    /// Dialing engine's scope captured at config creation;
+    /// roots are already captured in the mode, this carries
+    /// the NTP-corrected clock into verify callbacks that
+    /// run on foreign tasks (QUIC driver).
+    scope: Option<common::EngineScope>,
 }
 
 impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
@@ -738,7 +742,7 @@ impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         let mut certs = vec![ee.as_ref().to_vec()];
         certs.extend(intermediates.iter().map(|c| c.as_ref().to_vec()));
-        let result = match &self.mode {
+        let verify = || match &self.mode {
             VerifierMode::Insecure => Ok(()),
             VerifierMode::Pinning {
                 cert_pins,
@@ -757,6 +761,10 @@ impl rustls::client::danger::ServerCertVerifier for TlsVerifier {
                 };
                 crate::tls13::verify_chain(&fake, verify_name, &certs, roots_der)
             }
+        };
+        let result = match &self.scope {
+            Some(scope) => scope.sync_scope(verify),
+            None => verify(),
         };
         result
             .map(|_| rustls::client::danger::ServerCertVerified::assertion())
@@ -1073,7 +1081,10 @@ pub fn tls_client_config(
     };
     let builder = builder
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(TlsVerifier { mode }));
+        .with_custom_certificate_verifier(Arc::new(TlsVerifier {
+            mode,
+            scope: common::current_engine_scope(),
+        }));
     let mut config = match client_cert(tls)? {
         Some((chain, key_der)) => {
             let certs = chain

@@ -79,7 +79,7 @@ impl Engine {
         if let Some(interval) = interval {
             let engine = self.clone();
             let api = api.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 // loopUpdate: overdue at start updates once
                 // immediately, then on the ticker.
                 let last_updated = engine.external_ui_state.lock().unwrap().last_updated_unix;
@@ -281,7 +281,7 @@ impl Engine {
         {
             let engine = self.clone();
             let api_bg = api.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 engine.start_external_ui(&api_bg).await;
             });
         }
@@ -296,11 +296,11 @@ impl Engine {
             format!("restful api listening at {addr}"),
         );
         let engine = self.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let engine = engine.clone();
                 let api = api.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     engine.handle_clash_api(stream, &api).await;
                 });
             }

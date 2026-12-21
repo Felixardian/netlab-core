@@ -78,7 +78,7 @@ impl PacketConnSocket {
             tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>();
         let (recv_tx, recv_rx) = tokio::sync::mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
         let send_packet = packet.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Some((data, dst)) = send_rx.recv().await {
                 let addr = common::UdpAddr::new(dst.ip().to_string(), dst.port());
                 if send_packet.send_to(&data, &addr).await.is_err() {
@@ -86,7 +86,7 @@ impl PacketConnSocket {
                 }
             }
         });
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok((src, data)) = packet.recv_from().await {
                 let Ok(ip) = src.host.parse::<std::net::IpAddr>() else {
                     continue;

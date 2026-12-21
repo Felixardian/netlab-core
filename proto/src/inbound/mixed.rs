@@ -315,7 +315,7 @@ async fn handle_socks5_udp_associate(
         let engine = engine.clone();
         let socket = socket.clone();
         let inbound_tag = inbound_tag.to_string();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut buf = vec![0u8; 65_536];
             let mut client: Option<std::net::SocketAddr> = None;
             loop {

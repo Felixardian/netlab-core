@@ -113,6 +113,7 @@ impl DnsState {
             ech: Mutex::new(HashMap::new()),
             doh_pool: Mutex::new(HashMap::new()),
             network_env: Mutex::new(None),
+            legacy_mode: Mutex::new(None),
         }
     }
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {

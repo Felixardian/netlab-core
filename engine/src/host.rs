@@ -98,31 +98,7 @@ pub struct ConnectionSnapshot {
 }
 
 fn outbound_type_name(kind: &OutboundKind) -> &'static str {
-    match kind {
-        OutboundKind::Direct { .. } => "direct",
-        OutboundKind::Block => "block",
-        OutboundKind::Pass => "pass",
-        OutboundKind::Socks { .. } => "socks",
-        OutboundKind::Selector { .. } => "selector",
-        OutboundKind::UrlTest { .. } => "urltest",
-        OutboundKind::LoadBalance { .. } => "loadbalance",
-        OutboundKind::Shadowsocks { .. } => "shadowsocks",
-        OutboundKind::Vless { .. } => "vless",
-        OutboundKind::Vmess { .. } => "vmess",
-        OutboundKind::Trojan { .. } => "trojan",
-        OutboundKind::AnyTls { .. } => "anytls",
-        OutboundKind::ShadowTls { .. } => "shadowtls",
-        OutboundKind::Hysteria2 { .. } => "hysteria2",
-        OutboundKind::Tuic { .. } => "tuic",
-        OutboundKind::Ssh { .. } => "ssh",
-        OutboundKind::Http { .. } => "http",
-        OutboundKind::Naive { .. } => "naive",
-        OutboundKind::Snell { .. } => "snell",
-        OutboundKind::Hysteria { .. } => "hysteria",
-        OutboundKind::Cns { .. } => "cns",
-        OutboundKind::Tor { .. } => "tor",
-        OutboundKind::Bridge { .. } => "bridge",
-    }
+    kind.type_name()
 }
 
 impl Engine {

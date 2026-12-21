@@ -86,6 +86,7 @@ impl Engine {
                 continue;
             };
             match linux::start_bridge(
+                self.logger.clone(),
                 &tag,
                 &interface,
                 &bridge_name,
@@ -148,6 +149,7 @@ mod linux {
     use super::*;
 
     pub fn start_bridge(
+        logger: std::sync::Arc<common::Logger>,
         tag: &str,
         _interface: &str,
         _bridge_name: &str,
@@ -270,6 +272,8 @@ mod linux {
     }
 
     pub struct BridgePort {
+        logger: std::sync::Arc<common::Logger>,
+        log_tag: String,
         index: usize,
         tun_name: String,
         table_name: String,
@@ -293,6 +297,7 @@ mod linux {
     }
 
     pub fn start_bridge(
+        logger: std::sync::Arc<common::Logger>,
         tag: &str,
         interface: &str,
         bridge_name: &str,
@@ -300,8 +305,15 @@ mod linux {
         rule_index: i64,
     ) -> Result<Arc<dyn FlowPort>, CoreError> {
         let index = allocate_index()?;
-        let result =
-            start_bridge_inner(tag, interface, bridge_name, table_index, rule_index, index);
+        let result = start_bridge_inner(
+            logger,
+            tag,
+            interface,
+            bridge_name,
+            table_index,
+            rule_index,
+            index,
+        );
         if result.is_err() {
             release_index(index);
         }
@@ -309,6 +321,7 @@ mod linux {
     }
 
     fn start_bridge_inner(
+        logger: std::sync::Arc<common::Logger>,
         tag: &str,
         interface: &str,
         bridge_name: &str,
@@ -371,6 +384,8 @@ mod linux {
             .map_err(|e| msg(format!("bridge outbound {tag}: dup fd: {e}")))?;
 
         let port = Arc::new(BridgePort {
+            logger,
+            log_tag: common::instance_log_tag("outbound", "bridge", tag),
             index,
             tun_name: tun_name.clone(),
             table_name: table_name.clone(),
@@ -760,9 +775,13 @@ mod linux {
                     *self.v6.lock().unwrap() = None;
                     return Ok(());
                 }
-                eprintln!(
-                    "bridge {}: nftables unavailable, falling back to iptables",
-                    self.tun_name
+                self.logger.log_tagged(
+                    common::LogLevel::Warn,
+                    &self.log_tag,
+                    format!(
+                        "bridge {}: nftables unavailable, falling back to iptables",
+                        self.tun_name
+                    ),
                 );
             }
             *self.iptables_backend.lock().unwrap() = true;
@@ -1080,7 +1099,11 @@ mod linux {
                 args.extend(["table", table.as_str()]);
                 let refs: Vec<&str> = args.to_vec();
                 if let Err(error) = ip(&refs) {
-                    eprintln!("bridge: egress route {} failed: {error}", spec.join(" "));
+                    self.logger.log_tagged(
+                        common::LogLevel::Warn,
+                        &self.log_tag,
+                        format!("bridge: egress route {} failed: {error}", spec.join(" ")),
+                    );
                     // Default route failed: install fallback.
                     let fallback = if self.bound_interface.is_empty() {
                         "unreachable"

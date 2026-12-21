@@ -30,6 +30,14 @@ impl Engine {
         self: &Arc<Self>,
         platform: Arc<dyn adapter::TunPlatform>,
     ) -> Result<HashMap<String, proto::inbound::tun::TunHandle>, CoreError> {
+        self.scoped(Box::pin(self.start_tun_with_platform_entry(platform)))
+            .await
+    }
+
+    async fn start_tun_with_platform_entry(
+        self: &Arc<Self>,
+        platform: Arc<dyn adapter::TunPlatform>,
+    ) -> Result<HashMap<String, proto::inbound::tun::TunHandle>, CoreError> {
         let mut handles: HashMap<String, proto::inbound::tun::TunHandle> = HashMap::new();
         // Official RegisterAutoRedirectOutputMark: only one
         // auto-redirect may be configured.
@@ -68,6 +76,7 @@ impl Engine {
                         route_include: route_include.clone(),
                         route_exclude: route_exclude.clone(),
                         bridge_interfaces: self.bridge_interface_names(),
+                        logger: Some(self.logger.clone()),
                         ..Default::default()
                     };
                     if options.auto_redirect {
@@ -132,7 +141,7 @@ impl Engine {
                         let include_tags = options.route_address_set.clone();
                         let exclude_tags = options.route_exclude_address_set.clone();
                         let mut last = (route_include, route_exclude);
-                        tokio::spawn(async move {
+                        common::spawn_scoped(async move {
                             loop {
                                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                                 let Some(engine) = weak.upgrade() else {
@@ -195,6 +204,15 @@ impl Engine {
 
     /// Start one tun inbound on a host-provided packet channel.
     pub async fn start_tun(
+        self: &Arc<Self>,
+        tag: &str,
+        channel: adapter::PacketChannel,
+    ) -> Result<proto::inbound::tun::TunHandle, CoreError> {
+        self.scoped(Box::pin(self.start_tun_entry(tag, channel)))
+            .await
+    }
+
+    async fn start_tun_entry(
         self: &Arc<Self>,
         tag: &str,
         mut channel: adapter::PacketChannel,
@@ -427,6 +445,10 @@ impl Engine {
 
     /// Start every endpoint (official Start stages).
     pub async fn start_endpoints(self: &Arc<Self>) -> Result<(), CoreError> {
+        self.scoped(Box::pin(self.start_endpoints_entry())).await
+    }
+
+    async fn start_endpoints_entry(self: &Arc<Self>) -> Result<(), CoreError> {
         let mut tags: Vec<String> = self
             .options
             .endpoints

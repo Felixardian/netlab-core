@@ -29,10 +29,10 @@ impl Engine {
             .unwrap()
             .insert("v2ray_api".to_string(), listener.local_addr().unwrap());
         let engine = self.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let engine = engine.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let _ = engine.serve_v2ray_api_conn(tcp).await;
                 });
             }

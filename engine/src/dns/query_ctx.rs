@@ -57,9 +57,17 @@ pub struct QueryCtx<'a> {
     /// Legacy responseChecker for this exchange, if the
     /// matched rule has an address limit.
     pub response_checker: Option<ResponseChecker>,
+    /// Per-instance logger tag of the DNS server this exchange
+    /// reached (dns/<type>[<tag>], box.go), set by
+    /// exchange_via_upstream; transport-owned log lines use
+    /// it, router-owned lines keep "dns".
+    pub server_log_tag: Option<String>,
 }
 
 impl<'a> QueryCtx<'a> {
+    pub(crate) fn server_log_tag(&self) -> &str {
+        self.server_log_tag.as_deref().unwrap_or("dns")
+    }
     pub(crate) fn basic(inbound: &'a str) -> Self {
         Self {
             inbound,
@@ -77,6 +85,7 @@ impl<'a> QueryCtx<'a> {
             used_strategy: None,
             strategy: None,
             response_checker: None,
+            server_log_tag: None,
         }
     }
     pub(crate) fn with_deadline(&self, deadline: tokio::time::Instant) -> Self {
@@ -96,6 +105,7 @@ impl<'a> QueryCtx<'a> {
             used_strategy: self.used_strategy.clone(),
             strategy: self.strategy.clone(),
             response_checker: self.response_checker.clone(),
+            server_log_tag: self.server_log_tag.clone(),
         }
     }
 }
@@ -128,6 +138,7 @@ pub(crate) struct OwnedQueryCtx {
     /// (dns/router.go finalizeExchangeOptions).
     pub(crate) strategy: Option<String>,
     pub(crate) response_checker: Option<ResponseChecker>,
+    pub(crate) server_log_tag: Option<String>,
 }
 
 impl OwnedQueryCtx {
@@ -148,6 +159,7 @@ impl OwnedQueryCtx {
             used_strategy: ctx.used_strategy.clone(),
             strategy: ctx.strategy.clone(),
             response_checker: ctx.response_checker.clone(),
+            server_log_tag: ctx.server_log_tag.clone(),
         }
     }
     pub(crate) fn with_options(&self, options: &option::DnsActionOptions) -> Self {
@@ -191,6 +203,7 @@ impl OwnedQueryCtx {
             // matchDNS only assigning a non-AsIS strategy.
             strategy: options.strategy.clone().or_else(|| self.strategy.clone()),
             response_checker: self.response_checker.clone(),
+            server_log_tag: self.server_log_tag.clone(),
         }
     }
     pub(crate) fn query_ctx(&self) -> QueryCtx<'_> {
@@ -210,6 +223,7 @@ impl OwnedQueryCtx {
             used_strategy: self.used_strategy.clone(),
             strategy: self.strategy.clone(),
             response_checker: self.response_checker.clone(),
+            server_log_tag: self.server_log_tag.clone(),
         }
     }
 }

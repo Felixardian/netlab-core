@@ -378,6 +378,11 @@ impl Engine {
 
     /// `QueryUIDNS`.
     pub async fn ui_query_dns(self: &Arc<Self>, request_json: &str) -> Result<String, CoreError> {
+        self.scoped(Box::pin(self.ui_query_dns_entry(request_json)))
+            .await
+    }
+
+    async fn ui_query_dns_entry(self: &Arc<Self>, request_json: &str) -> Result<String, CoreError> {
         let request = request_object(request_json, "DNS query")?;
         let (qtype, record_type) = dns_record_type(&req_str(&request, "recordType"))?;
         let domain = normalize_dns_domain(&req_str(&request, "domain"), qtype)?;
@@ -406,6 +411,7 @@ impl Engine {
             used_strategy: None,
             strategy: None,
             response_checker: None,
+            server_log_tag: None,
         };
         let start = Instant::now();
         let response =
@@ -1037,6 +1043,14 @@ fn cert_json(der: &[u8], chain_length: usize) -> Option<Value> {
 impl Engine {
     /// `ProbeUIEndpoint`.
     pub async fn ui_probe_endpoint(
+        self: &Arc<Self>,
+        request_json: &str,
+    ) -> Result<String, CoreError> {
+        self.scoped(Box::pin(self.ui_probe_endpoint_entry(request_json)))
+            .await
+    }
+
+    async fn ui_probe_endpoint_entry(
         self: &Arc<Self>,
         request_json: &str,
     ) -> Result<String, CoreError> {

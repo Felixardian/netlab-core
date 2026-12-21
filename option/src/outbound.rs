@@ -12,6 +12,43 @@ pub struct Outbound {
     pub dialer: common::DialerOptions,
 }
 
+impl Outbound {
+    /// Official type name (`constant/proxy.go`).
+    pub fn type_name(&self) -> &'static str {
+        self.kind.type_name()
+    }
+}
+
+impl OutboundKind {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            OutboundKind::Direct { .. } => "direct",
+            OutboundKind::Block => "block",
+            OutboundKind::Pass => "pass",
+            OutboundKind::Socks { .. } => "socks",
+            OutboundKind::Selector { .. } => "selector",
+            OutboundKind::UrlTest { .. } => "urltest",
+            OutboundKind::LoadBalance { .. } => "loadbalance",
+            OutboundKind::Shadowsocks { .. } => "shadowsocks",
+            OutboundKind::Vless { .. } => "vless",
+            OutboundKind::Vmess { .. } => "vmess",
+            OutboundKind::Trojan { .. } => "trojan",
+            OutboundKind::AnyTls { .. } => "anytls",
+            OutboundKind::ShadowTls { .. } => "shadowtls",
+            OutboundKind::Hysteria2 { .. } => "hysteria2",
+            OutboundKind::Tuic { .. } => "tuic",
+            OutboundKind::Ssh { .. } => "ssh",
+            OutboundKind::Http { .. } => "http",
+            OutboundKind::Naive { .. } => "naive",
+            OutboundKind::Snell { .. } => "snell",
+            OutboundKind::Hysteria { .. } => "hysteria",
+            OutboundKind::Cns { .. } => "cns",
+            OutboundKind::Tor { .. } => "tor",
+            OutboundKind::Bridge { .. } => "bridge",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum OutboundKind {

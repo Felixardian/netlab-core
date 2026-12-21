@@ -559,7 +559,10 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                     ..
                 } => {
                     if !response.is_enabled()
-                        && (!conditions.ip_cidr.is_empty() || conditions.ip_is_private)
+                        && (!conditions.ip_cidr.is_empty()
+                            || conditions.ip_is_private
+                            || response.ip_accept_any
+                            || response.has_response_fields())
                     {
                         problems.push(format!(
                             "dns rule[{index}]: Response Match Fields (ip_cidr, ip_is_private, ip_accept_any, response_rcode, response_answer, response_ns, response_extra) require match_response to be enabled"

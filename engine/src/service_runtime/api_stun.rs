@@ -290,13 +290,27 @@ impl Engine {
         outbound_tag: &str,
         on_progress: &mut (dyn FnMut(i32, &str, i32) + Send),
     ) -> Result<StunTestResult, String> {
+        self.scoped(Box::pin(self.stun_test_entry(
+            server,
+            outbound_tag,
+            on_progress,
+        )))
+        .await
+    }
+
+    async fn stun_test_entry(
+        self: &Arc<Self>,
+        server: &str,
+        outbound_tag: &str,
+        on_progress: &mut (dyn FnMut(i32, &str, i32) + Send),
+    ) -> Result<StunTestResult, String> {
         use proto_wire as pw;
         let mut request = Vec::new();
         pw::string(&mut request, 1, server);
         pw::string(&mut request, 2, outbound_tag);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let engine = self.clone();
-        let task = tokio::spawn(async move { api_stun_test(&engine, &request, &tx).await });
+        let task = common::spawn_scoped(async move { api_stun_test(&engine, &request, &tx).await });
         let mut result = StunTestResult {
             external_addr: String::new(),
             latency_ms: 0,
@@ -349,6 +363,26 @@ impl Engine {
         http3: bool,
         on_progress: &mut (dyn FnMut(i32, i64, i64, i32, i32, i32) + Send),
     ) -> Result<NetworkQualityResult, String> {
+        self.scoped(Box::pin(self.network_quality_test_entry(
+            config_url,
+            outbound_tag,
+            serial,
+            max_runtime_seconds,
+            http3,
+            on_progress,
+        )))
+        .await
+    }
+
+    async fn network_quality_test_entry(
+        self: &Arc<Self>,
+        config_url: &str,
+        outbound_tag: &str,
+        serial: bool,
+        max_runtime_seconds: i32,
+        http3: bool,
+        on_progress: &mut (dyn FnMut(i32, i64, i64, i32, i32, i32) + Send),
+    ) -> Result<NetworkQualityResult, String> {
         use proto_wire as pw;
         let mut request = Vec::new();
         pw::string(&mut request, 1, config_url);
@@ -359,7 +393,9 @@ impl Engine {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
         let engine = self.clone();
         let task =
-            tokio::spawn(async move { api_network_quality_test(&engine, &request, &tx).await });
+            common::spawn_scoped(
+                async move { api_network_quality_test(&engine, &request, &tx).await },
+            );
         let mut result = NetworkQualityResult {
             idle_latency_ms: 0,
             download_capacity: 0,

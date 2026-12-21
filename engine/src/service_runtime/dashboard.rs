@@ -77,7 +77,7 @@ pub(crate) async fn dashboard_fetch(
         .unwrap_or_else(|| DEFAULT_DASHBOARD_URL.to_string());
     engine.log_tagged(
         LogLevel::Info,
-        "service/api",
+        &common::instance_log_tag("service", "api", &service.tag),
         format!("dashboard: updating dashboard from URL: {url}"),
     );
     let client = engine
@@ -97,7 +97,7 @@ pub(crate) async fn dashboard_fetch(
             let _ = std::fs::write(std::path::Path::new(dir).join(".etag"), etag);
             engine.log_tagged(
                 LogLevel::Info,
-                "service/api",
+                &common::instance_log_tag("service", "api", &service.tag),
                 "dashboard: not modified".to_string(),
             );
             return Ok(etag.to_string());
@@ -107,7 +107,7 @@ pub(crate) async fn dashboard_fetch(
     extract_zip_dir(dir, &response.body, &response.etag, "dashboard")?;
     engine.log_tagged(
         LogLevel::Info,
-        "service/api",
+        &common::instance_log_tag("service", "api", &service.tag),
         "dashboard: updated".to_string(),
     );
     Ok(response.etag)
@@ -276,7 +276,7 @@ pub(crate) fn start_dashboard(engine: &Arc<Engine>, service: &option::Service) {
     if status == 2 {
         engine.log_tagged(
             LogLevel::Info,
-            "service/api",
+            &common::instance_log_tag("service", "api", &service.tag),
             format!("dashboard: serving user-provided files at {dir}, auto-update disabled"),
         );
         return;
@@ -289,7 +289,7 @@ pub(crate) fn start_dashboard(engine: &Arc<Engine>, service: &option::Service) {
         .unwrap_or_else(|| Duration::from_secs(24 * 3600));
     let engine = engine.clone();
     let service = service.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut etag = etag;
         let mut next_update = if status == 1 {
             modified
@@ -308,7 +308,7 @@ pub(crate) fn start_dashboard(engine: &Arc<Engine>, service: &option::Service) {
                 Ok(new_etag) => etag = new_etag,
                 Err(e) => engine.log_tagged(
                     LogLevel::Error,
-                    "service/api",
+                    &common::instance_log_tag("service", "api", &service.tag),
                     format!("update dashboard: {e}"),
                 ),
             }

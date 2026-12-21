@@ -91,7 +91,7 @@ async fn close_hook_stops_ticker_loop() {
     let port = server.local_addr().unwrap().port();
     let requests = Arc::new(AtomicU64::new(0));
     let counter = requests.clone();
-    let server_task = tokio::spawn(async move {
+    let server_task = common::spawn_scoped(async move {
         let mut buf = [0u8; 512];
         while let Ok((_, peer)) = server.recv_from(&mut buf).await {
             counter.fetch_add(1, Ordering::SeqCst);

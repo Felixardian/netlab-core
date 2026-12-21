@@ -101,6 +101,9 @@ pub struct AutoRedirectContext {
     /// Bridge outbound TUN names (ingress must not be
     /// re-judged / re-marked, sing-tun BridgeInterface).
     pub bridge_interfaces: Vec<String>,
+    /// Instance logger for auto_redirect install diagnostics
+    /// (inbound/tun[<tag>]).
+    pub logger: Option<Arc<common::Logger>>,
 }
 
 /// Platform interface abstraction (official: `adapter.PlatformInterface`

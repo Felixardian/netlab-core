@@ -250,9 +250,9 @@ pub(crate) async fn handle_api_websocket(
                 let _ = client_tx.try_send(payload.clone());
             }
             usb_client_tx = Some(client_tx);
-            tokio::spawn(api_provide_usb_devices(engine.clone(), client_rx, tx))
+            common::spawn_scoped(api_provide_usb_devices(engine.clone(), client_rx, tx))
         } else {
-            tokio::spawn(api_stream_produce(
+            common::spawn_scoped(api_stream_produce(
                 engine.clone(),
                 method.clone(),
                 payload.clone(),

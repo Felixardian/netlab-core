@@ -664,6 +664,123 @@ async fn ntp_detour_and_unvalidated_response_real_udp() {
     assert!(ahead.as_millis() > 1000, "{ahead:?}");
 }
 
+/// C2 + N4: two engines in one process keep separate
+/// certificate stores and NTP offsets (box.go registers
+/// both per box context). The old process-global slots made
+/// the last engine to start/sync win for every consumer.
+#[tokio::test]
+#[ignore]
+async fn ntp_sync_real_udp_two_engines_keep_separate_cert_store_and_offset() {
+    assert_eq!(
+        std::env::var("SINGBOX_RUST_UDP_TESTS").as_deref(),
+        Ok("1"),
+        "SINGBOX_RUST_UDP_TESTS=1 required for real UDP test"
+    );
+    async fn fake_ntp(offset_secs: i64) -> u16 {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = server.recv_from(&mut buf).await {
+                assert!(n >= 48);
+                let mut resp = [0u8; 48];
+                resp[0] = 0b00_100_100;
+                resp[1] = 1;
+                let unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap();
+                let secs = (unix.as_secs() as i64 + offset_secs + 2_208_988_800) as u32;
+                resp[32..36].copy_from_slice(&secs.to_be_bytes());
+                resp[40..44].copy_from_slice(&secs.to_be_bytes());
+                let _ = server.send_to(&resp, peer).await;
+            }
+        });
+        port
+    }
+    let ahead_port = fake_ntp(2).await;
+    let behind_port = fake_ntp(-2).await;
+    let config = |store: &str, port: u16| {
+        format!(
+            r#"{{
+              "log": {{"disabled": true}},
+              "certificate": {{"store": "{store}"}},
+              "ntp": {{"enabled": true, "server": "127.0.0.1",
+                       "server_port": {port}, "interval": "1h"}},
+              "outbounds": [{{"type": "direct", "tag": "direct"}}]
+            }}"#
+        )
+    };
+    // Start A first, then B: B must not replace A's store
+    // or offset.
+    let engine_a: Arc<Engine> = Engine::new(option::parse(&config("none", ahead_port)).unwrap());
+    engine_a.start_services().await.unwrap();
+    let engine_b: Arc<Engine> =
+        Engine::new(option::parse(&config("mozilla", behind_port)).unwrap());
+    engine_b.start_services().await.unwrap();
+
+    let roots_a = engine_a
+        .scope()
+        .cert_store()
+        .expect("engine A store")
+        .roots()
+        .unwrap();
+    assert!(
+        roots_a.is_empty(),
+        "store none stays empty: {}",
+        roots_a.len()
+    );
+    let roots_b = engine_b
+        .scope()
+        .cert_store()
+        .expect("engine B store")
+        .roots()
+        .unwrap();
+    assert_eq!(roots_b.len(), 173, "mozilla snapshot");
+
+    let offset_a = engine_a.time_offset_nanos().expect("A synced");
+    let offset_b = engine_b.time_offset_nanos().expect("B synced");
+    assert!(
+        (1_000_000_000..3_000_000_000).contains(&offset_a),
+        "{offset_a}"
+    );
+    assert!(
+        (-3_000_000_000..-1_000_000_000).contains(&offset_b),
+        "{offset_b}"
+    );
+    let diff = engine_a
+        .time_now()
+        .duration_since(engine_b.time_now())
+        .unwrap();
+    assert!((3000..5000).contains(&diff.as_millis()), "{diff:?}");
+
+    // A third engine without NTP reads the system clock and
+    // does not inherit either offset; its plain system store
+    // is its own.
+    let engine_c: Arc<Engine> = Engine::new(
+        option::parse(
+            r#"{"log": {"disabled": true},
+                "outbounds": [{"type": "direct", "tag": "direct"}]}"#,
+        )
+        .unwrap(),
+    );
+    engine_c.start_services().await.unwrap();
+    assert_eq!(engine_c.time_offset_nanos(), None);
+    assert!(engine_c
+        .scope()
+        .cert_store()
+        .expect("engine C store")
+        .is_plain_system());
+    // A and B are untouched by C starting.
+    assert_eq!(engine_a.time_offset_nanos(), Some(offset_a));
+    assert!(engine_a
+        .scope()
+        .cert_store()
+        .unwrap()
+        .roots()
+        .unwrap()
+        .is_empty());
+}
+
 #[tokio::test]
 #[ignore]
 async fn udp_counting_and_protocol_dns_rule() {

@@ -175,7 +175,7 @@ impl adapter::FlowTracker for EngineFlowTracker {
         let interrupt = self.interrupt.lock().unwrap().clone();
         let closed_flag = self.info.closed.clone();
         let tracker_closed = self.closed.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             loop {
                 if tracker_closed.load(Ordering::Relaxed) {
                     return;

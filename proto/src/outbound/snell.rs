@@ -1126,7 +1126,7 @@ impl SnellClient {
     fn bridge(self: &Arc<Self>, session: Session) -> BoxStream {
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
         let client = self.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let Session {
                 mut read,
                 mut write,
@@ -2223,7 +2223,7 @@ pub async fn handle_snell_server(
                 }
                 let shared_writer = Arc::new(tokio::sync::Mutex::new((writer, write)));
                 let up_writer = shared_writer.clone();
-                let upload = tokio::spawn(async move {
+                let upload = common::spawn_scoped(async move {
                     let mut buf = vec![0u8; 32 * 1024];
                     loop {
                         match duplex_read.read(&mut buf).await {
@@ -2292,7 +2292,7 @@ pub async fn handle_snell_server(
                 let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
                 let shared_writer = Arc::new(tokio::sync::Mutex::new((writer, write)));
                 let reply_writer = shared_writer.clone();
-                let replies = tokio::spawn(async move {
+                let replies = common::spawn_scoped(async move {
                     while let Some((src, payload)) = reply_rx.recv().await {
                         let Some(record) = udp_response_record(&src, &payload) else {
                             continue;
@@ -2488,7 +2488,7 @@ mod tls_obfs_tests {
         let mut server = TlsObfsServerStream::new(Box::pin(server_side));
         let payload = pattern(0x500, 3);
         let hello = tls_obfs_client_hello(&payload, "a.longer.obfs-host.example");
-        let feed = tokio::spawn(async move {
+        let feed = common::spawn_scoped(async move {
             for byte in hello.chunks(1) {
                 raw_client.write_all(byte).await.unwrap();
             }

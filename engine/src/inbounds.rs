@@ -26,6 +26,12 @@ impl Engine {
     pub async fn start_all_inbounds(
         self: &Arc<Self>,
     ) -> Result<HashMap<String, SocketAddr>, CoreError> {
+        self.scoped(Box::pin(self.start_all_inbounds_entry())).await
+    }
+
+    async fn start_all_inbounds_entry(
+        self: &Arc<Self>,
+    ) -> Result<HashMap<String, SocketAddr>, CoreError> {
         let unimplemented: Vec<String> = self
             .options
             .inbounds
@@ -92,7 +98,7 @@ impl Engine {
         // itself reconnects in the background.
         if let InboundKind::Cloudflared(options) = &inbound.kind {
             cloudflared::validate(options)?;
-            tokio::spawn(cloudflared::serve(
+            common::spawn_scoped(cloudflared::serve(
                 self.clone() as Arc<dyn DialContext>,
                 inbound.tag.clone(),
                 (**options).clone(),
@@ -138,7 +144,7 @@ impl Engine {
                 )
                 .await?;
                 let addr = endpoint.local_addr().ok();
-                tokio::spawn(quic_server::serve_hysteria1(
+                common::spawn_scoped(quic_server::serve_hysteria1(
                     self.clone() as Arc<dyn DialContext>,
                     endpoint,
                     inbound.tag.clone(),
@@ -256,7 +262,7 @@ impl Engine {
                     }
                 };
                 let addr = endpoint.local_addr().ok();
-                tokio::spawn(quic_server::serve_hysteria2(
+                common::spawn_scoped(quic_server::serve_hysteria2(
                     self.clone() as Arc<dyn DialContext>,
                     endpoint,
                     inbound.tag.clone(),
@@ -295,7 +301,7 @@ impl Engine {
                 )
                 .await?;
                 let addr = endpoint.local_addr().ok();
-                tokio::spawn(quic_server::serve_tuic(
+                common::spawn_scoped(quic_server::serve_tuic(
                     self.clone() as Arc<dyn DialContext>,
                     endpoint,
                     inbound.tag.clone(),
@@ -335,7 +341,7 @@ impl Engine {
                     )
                     .await?;
                     addr = endpoint.local_addr().ok();
-                    tokio::spawn(quic_server::serve_naive_h3(
+                    common::spawn_scoped(quic_server::serve_naive_h3(
                         self.clone() as Arc<dyn DialContext>,
                         endpoint,
                         inbound.tag.clone(),
@@ -375,7 +381,7 @@ impl Engine {
                 )
                 .await?;
                 let mut addr = endpoint.local_addr().ok();
-                tokio::spawn(quic_server::serve_http_h3(
+                common::spawn_scoped(quic_server::serve_http_h3(
                     self.clone() as Arc<dyn DialContext>,
                     endpoint,
                     inbound.tag.clone(),
@@ -420,7 +426,7 @@ impl Engine {
                                 Some(state) => state.current_users(),
                                 None => initial.clone(),
                             });
-                        tokio::spawn(server::serve_shadowsocks_udp_dynamic(
+                        common::spawn_scoped(server::serve_shadowsocks_udp_dynamic(
                             self.clone() as Arc<dyn DialContext>,
                             socket,
                             inbound.tag.clone(),
@@ -430,7 +436,7 @@ impl Engine {
                             udp_timeout,
                         ));
                     } else if !destinations.is_empty() {
-                        tokio::spawn(server::serve_shadowsocks_udp_destinations(
+                        common::spawn_scoped(server::serve_shadowsocks_udp_destinations(
                             self.clone() as Arc<dyn DialContext>,
                             socket,
                             inbound.tag.clone(),
@@ -439,7 +445,7 @@ impl Engine {
                             udp_timeout,
                         ));
                     } else {
-                        tokio::spawn(server::serve_shadowsocks_udp(
+                        common::spawn_scoped(server::serve_shadowsocks_udp(
                             self.clone() as Arc<dyn DialContext>,
                             socket,
                             inbound.tag.clone(),
@@ -551,6 +557,7 @@ impl Engine {
                 let handler: quic_server::QuicStreamHandler = Arc::new(move |stream, source| {
                     let engine = engine.clone();
                     let synthetic = synthetic.clone();
+                    let log_tag = engine.inbound_log_tag(&synthetic.tag);
                     Box::pin(async move {
                         if let Err(e) = engine
                             .dispatch_conn(synthetic, stream, source, local, Vec::new())
@@ -558,13 +565,13 @@ impl Engine {
                         {
                             engine.log_tagged(
                                 common::LogLevel::Warn,
-                                "inbound",
+                                &log_tag,
                                 format!("xhttp h3 inbound dispatch error: {e}"),
                             );
                         }
                     })
                 });
-                tokio::spawn(quic_server::serve_xhttp_h3(
+                common::spawn_scoped(quic_server::serve_xhttp_h3(
                     endpoint,
                     (**xhttp_options).clone(),
                     handler,
@@ -643,6 +650,7 @@ impl Engine {
                 let handler: quic_server::QuicStreamHandler = Arc::new(move |stream, source| {
                     let engine = engine.clone();
                     let synthetic = synthetic.clone();
+                    let log_tag = engine.inbound_log_tag(&synthetic.tag);
                     Box::pin(async move {
                         if let Err(e) = engine
                             .dispatch_conn(synthetic, stream, source, local, Vec::new())
@@ -650,13 +658,13 @@ impl Engine {
                         {
                             engine.log_tagged(
                                 common::LogLevel::Warn,
-                                "inbound",
+                                &log_tag,
                                 format!("quic transport inbound dispatch error: {e}"),
                             );
                         }
                     })
                 });
-                tokio::spawn(quic_server::serve_v2ray_quic(endpoint, handler));
+                common::spawn_scoped(quic_server::serve_v2ray_quic(endpoint, handler));
                 Ok(addr)
             }
             _ => Ok(Some(self.start_tcp_inbound(inbound).await?)),
@@ -725,7 +733,7 @@ impl Engine {
         for listener in tcp_listeners {
             let engine = self.clone();
             let tag = tag.to_string();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 while let Ok((stream, source)) = listener.accept().await {
                     let local = stream.local_addr().unwrap_or(source);
                     // REDIRECT rewrites dst to the listener;
@@ -733,7 +741,7 @@ impl Engine {
                     let target = common::original_destination(&stream).unwrap_or(local);
                     let engine = engine.clone();
                     let tag = tag.clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         let ctx: Arc<dyn DialContext> = engine.clone();
                         if let Err(error) = server::handle_direct_at(
                             ctx,
@@ -748,7 +756,7 @@ impl Engine {
                         {
                             engine.log_tagged(
                                 common::LogLevel::Debug,
-                                "inbound",
+                                &engine.inbound_log_tag(&tag),
                                 format!("auto_redirect[{tag}] tcp {target} ended: {error}"),
                             );
                         }
@@ -771,7 +779,7 @@ impl Engine {
         let tag = inbound.tag.clone();
         let udp_timeout = listen.udp_timeout_duration();
         let listen_dialer = listen.dialer.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut buf = vec![0u8; 65536];
             loop {
                 let (n, source, original) = match common::recv_tproxy_udp(&socket, &mut buf).await {
@@ -779,7 +787,7 @@ impl Engine {
                     Err(e) => {
                         engine.log_tagged(
                             common::LogLevel::Warn,
-                            "inbound",
+                            &engine.inbound_log_tag(&tag),
                             format!("tproxy udp recv error: {e}"),
                         );
                         continue;
@@ -789,7 +797,7 @@ impl Engine {
                 let engine = engine.clone();
                 let tag = tag.clone();
                 let listen_dialer = listen_dialer.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let (reply_tx, mut reply_rx) =
                         tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(64);
                     // Write-back from each reply's actual source:
@@ -799,14 +807,15 @@ impl Engine {
                     // destination would spoof every later reply
                     // with the first target's address.
                     let engine_log = engine.clone();
-                    tokio::spawn(async move {
+                    let log_tag = engine_log.inbound_log_tag(&tag);
+                    common::spawn_scoped(async move {
                         let mut writebacks: HashMap<SocketAddr, Arc<tokio::net::UdpSocket>> =
                             HashMap::new();
                         while let Some((src, data)) = reply_rx.recv().await {
                             let Some(src_ip) = src.ip() else {
                                 engine_log.log_tagged(
                                     common::LogLevel::Warn,
-                                    "inbound",
+                                    &log_tag,
                                     "tproxy udp reply without IP source dropped".to_string(),
                                 );
                                 continue;
@@ -822,7 +831,7 @@ impl Engine {
                                     Err(e) => {
                                         engine_log.log_tagged(
                                             common::LogLevel::Warn,
-                                            "inbound",
+                                            &log_tag,
                                             format!("tproxy udp writeback bind error: {e}"),
                                         );
                                         continue;
@@ -865,7 +874,7 @@ impl Engine {
         let addr = listener.local_addr()?;
         let engine = self.clone();
         let inbound = inbound.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok((stream, source)) = listener.accept().await {
                 // redirect: SO_ORIGINAL_DST; tproxy: local addr
                 // is the original destination (protocol/redirect).
@@ -875,7 +884,7 @@ impl Engine {
                         Err(e) => {
                             engine.log_tagged(
                                 common::LogLevel::Warn,
-                                "inbound",
+                                &engine.inbound_log_tag(&inbound.tag),
                                 format!("redirect get original destination: {e}"),
                             );
                             continue;
@@ -886,7 +895,7 @@ impl Engine {
                 };
                 let engine = engine.clone();
                 let inbound = inbound.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let tag = inbound.tag.clone();
                     if let Err(e) = engine
                         .dispatch_conn(inbound, Box::pin(stream), source, local, Vec::new())
@@ -894,7 +903,7 @@ impl Engine {
                     {
                         engine.log_tagged(
                             common::LogLevel::Warn,
-                            "inbound",
+                            &engine.inbound_log_tag(&tag),
                             format!("inbound[{tag}] dispatch error: {e}"),
                         );
                     }
@@ -927,7 +936,7 @@ impl Engine {
         let override_address = override_address.clone();
         let override_port = *override_port;
         let udp_timeout = listen.udp_timeout_duration();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut buf = vec![0u8; 65536];
             loop {
                 let Ok((n, source)) = socket.recv_from(&mut buf).await else {
@@ -948,7 +957,7 @@ impl Engine {
                     tokio::sync::mpsc::channel::<(common::UdpAddr, Vec<u8>)>(16);
                 {
                     let socket = socket.clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         while let Some((_src, data)) = reply_rx.recv().await {
                             let _ = socket.send_to(&data, source).await;
                         }
@@ -1217,7 +1226,7 @@ impl Engine {
                                         Err(e) => {
                                             engine.log_tagged(
                                                 common::LogLevel::Warn,
-                                                "inbound",
+                                                &common::instance_log_tag("inbound", "vless", &tag),
                                                 format!("vless decryption handshake: {e}"),
                                             );
                                             return;
@@ -1476,6 +1485,9 @@ impl DialContext for DetourContext {
     fn options(&self) -> &option::Options {
         DialContext::options(&*self.engine)
     }
+    fn engine_scope(&self) -> Option<common::EngineScope> {
+        DialContext::engine_scope(&*self.engine)
+    }
     fn resolve_domain<'a>(
         &'a self,
         host: &'a str,
@@ -1497,7 +1509,7 @@ impl DialContext for DetourContext {
         let visited = self.visited.clone();
         Box::pin(async move {
             let (app, bridge) = tokio::io::duplex(64 * 1024);
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let _ = engine
                     .dispatch_conn(detour, Box::pin(bridge), source, local, visited)
                     .await;

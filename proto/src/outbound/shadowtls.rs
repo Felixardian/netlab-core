@@ -118,7 +118,7 @@ fn record_bridge(stream: BoxStream, first_prefix: Option<Vec<u8>>) -> BoxStream 
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut prefix = first_prefix;
         let mut buf = [0u8; TLS_MAX_PLAINTEXT];
         loop {
@@ -147,7 +147,7 @@ fn record_bridge(stream: BoxStream, first_prefix: Option<Vec<u8>>) -> BoxStream 
         }
         let _ = wr.shutdown().await;
     });
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         loop {
             let mut header = [0u8; TLS_HEADER];
             if rd.read_exact(&mut header).await.is_err() {
@@ -271,7 +271,7 @@ pub async fn shadowtls_accept(
         .map(|(name, pw)| (name.clone(), HmacSha1::new(pw.as_bytes())))
         .collect();
     let (server_tx, mut server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Ok(record) = read_record(&mut server_rd).await {
             if server_tx.send(record).await.is_err() {
                 break;
@@ -279,7 +279,7 @@ pub async fn shadowtls_accept(
         }
     });
     let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Ok(record) = read_record(&mut client_rd).await {
             if client_tx.send(record).await.is_err() {
                 break;
@@ -362,7 +362,7 @@ fn shadowtls_server_stream(
 ) -> BoxStream {
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         if !inner_first.is_empty() && app_wr.write_all(&inner_first).await.is_err() {
             return;
         }
@@ -376,7 +376,7 @@ fn shadowtls_server_stream(
         }
         let _ = app_wr.shutdown().await;
     });
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut buf = [0u8; TLS_MAX_PLAINTEXT];
         loop {
             match app_rd.read(&mut buf).await {
@@ -430,7 +430,7 @@ async fn accept_v1(
     let (mut server_rd, mut server_wr) = tokio::io::split(hs);
     server_wr.write_all(&first).await?;
     let (server_tx, mut server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Ok(record) = read_record(&mut server_rd).await {
             if server_tx.send(record).await.is_err() {
                 break;
@@ -482,11 +482,11 @@ async fn accept_v1(
                     drop(server_wr);
                     let (app, bridge) = tokio::io::duplex(64 * 1024);
                     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         let _ = tokio::io::copy(&mut client_rd, &mut app_wr).await;
                         let _ = app_wr.shutdown().await;
                     });
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         let _ = tokio::io::copy(&mut app_rd, &mut client_wr).await;
                         let _ = client_wr.shutdown().await;
                     });
@@ -506,7 +506,7 @@ fn relay_fallback(
     mut server_rd: tokio::io::ReadHalf<tokio::net::TcpStream>,
     mut server_wr: tokio::io::WriteHalf<tokio::net::TcpStream>,
 ) {
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let c2s = async {
             let _ = tokio::io::copy(&mut client_rd, &mut server_wr).await;
             let _ = server_wr.shutdown().await;
@@ -603,7 +603,7 @@ async fn accept_v3(
         hasher.finalize().to_vec()
     };
     let (server_tx, mut server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-    let server_task = tokio::spawn(async move {
+    let server_task = common::spawn_scoped(async move {
         while let Ok(record) = read_record(&mut server_rd).await {
             if server_tx.send(record).await.is_err() {
                 break;
@@ -615,7 +615,7 @@ async fn accept_v3(
     // (a partially read record would be lost when the server
     // branch wins).
     let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
-    let client_task = tokio::spawn(async move {
+    let client_task = common::spawn_scoped(async move {
         while let Ok(record) = read_record(&mut client_rd).await {
             if client_tx.send(record).await.is_err() {
                 break;
@@ -670,7 +670,7 @@ async fn accept_v3(
                         // verifiedConn frames, forwarded raw).
                         let (app, bridge) = tokio::io::duplex(64 * 1024);
                         let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-                        tokio::spawn(async move {
+                        common::spawn_scoped(async move {
                             while let Some(record) = client_rx.recv().await {
                                 if app_wr.write_all(&record).await.is_err() {
                                     break;
@@ -678,7 +678,7 @@ async fn accept_v3(
                             }
                             let _ = app_wr.shutdown().await;
                         });
-                        tokio::spawn(async move {
+                        common::spawn_scoped(async move {
                             let _ = tokio::io::copy(&mut app_rd, &mut client_wr).await;
                             let _ = client_wr.shutdown().await;
                         });

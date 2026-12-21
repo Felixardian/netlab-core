@@ -385,7 +385,8 @@ impl Engine {
         } else {
             query
         };
-        let sub_ctx = ctx.with_deadline(deadline);
+        let mut sub_ctx = ctx.with_deadline(deadline);
+        sub_ctx.server_log_tag = Some(self.dns_server_log_tag(tag));
         let mut resp = tokio::time::timeout_at(
             deadline,
             self.transport_exchange(query, &server.kind, &sub_ctx),

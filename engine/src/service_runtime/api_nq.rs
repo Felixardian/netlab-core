@@ -322,7 +322,7 @@ pub(crate) async fn nq_parallel_phase(
         let outbound = outbound.to_string();
         let probe_url = probe_url.to_string();
         let stop = stop.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut latencies: Vec<i32> = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 match nq_http_transfer(
@@ -349,7 +349,7 @@ pub(crate) async fn nq_parallel_phase(
         let engine = engine.clone();
         let outbound = outbound.to_string();
         let url = url.to_string();
-        tasks.push(tokio::spawn(async move {
+        tasks.push(common::spawn_scoped(async move {
             nq_http_transfer(&engine, &outbound, &url, upload_bytes, byte_cap, time_cap).await
         }));
     }

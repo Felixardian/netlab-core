@@ -185,7 +185,7 @@ async fn open_control_streams(conn: &quinn::Connection) -> Result<QpackPeer, Cor
             *peer.decoder_send.lock().await = Some(send);
         } else {
             // Keep streams open for the connection lifetime.
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let _ = send.stopped().await;
             });
         }
@@ -194,10 +194,10 @@ async fn open_control_streams(conn: &quinn::Connection) -> Result<QpackPeer, Cor
     // decoder, drain control/decoder streams.
     let conn_uni = conn.clone();
     let peer_uni = peer.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Ok(mut recv) = conn_uni.accept_uni().await {
             let peer = peer_uni.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let mut buf = vec![0u8; 4096];
                 let mut stream_type: Option<u64> = None;
                 let mut pending: Vec<u8> = Vec::new();
@@ -583,7 +583,7 @@ impl Session {
             payload.extend_from_slice(packet);
             let frame = h3_frame(FRAME_DATA, &capsule(CAPSULE_DATAGRAM, &payload));
             let send = self.send.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let _ = send.lock().await.write_all(&frame).await;
             });
         }
@@ -599,7 +599,7 @@ fn spawn_session_pumps(
 ) {
     // Outbound inner packets -> datagrams.
     let session_out = session.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = packet_out.recv().await {
             session_out.send_packet(&packet);
         }
@@ -609,7 +609,7 @@ fn spawn_session_pumps(
     let session_capsule = session.clone();
     let session = session.clone();
     let inner_datagram = inner_in.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Ok(datagram) = conn.read_datagram().await {
             let Some((_, used)) = get_varint(&datagram) else {
                 continue;
@@ -629,7 +629,7 @@ fn spawn_session_pumps(
         }
     });
     // Capsule stream.
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut pending: Vec<u8> = Vec::new();
         loop {
             let frame = match reader.read_frame().await {
@@ -704,7 +704,7 @@ pub async fn start_client(
             Err(e) => {
                 if version > 1 && !disable_fallback {
                     engine.log_tagged(
-                        common::LogLevel::Warn, "endpoint/masque",
+                        common::LogLevel::Warn, &common::instance_log_tag("endpoint", "masque-client", &tag),
                         format!(
                             "masque-client endpoint {tag}: HTTP/{version} failed ({e}), falling back"
                         ),
@@ -993,7 +993,7 @@ async fn start_client_attempt(
         packet_out_tx,
         StackOptions::from_common(&options.common),
     );
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = inner_buffer_rx.recv().await {
             if inner_tx.send(packet).await.is_err() {
                 break;
@@ -1001,9 +1001,9 @@ async fn start_client_attempt(
         }
     });
     // Drain later capsules (route advertisements etc.).
-    tokio::spawn(async move { while capsule_rx.recv().await.is_some() {} });
+    common::spawn_scoped(async move { while capsule_rx.recv().await.is_some() {} });
     // Keep endpoint alive with the connection.
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let _ = conn.closed().await;
         drop(endpoint);
     });
@@ -1113,7 +1113,7 @@ pub async fn start_server(
     // Client session registry for return traffic.
     let sessions: SessionRegistry = Arc::new(Mutex::new(Vec::new()));
     let sessions_out = sessions.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
             let Some(parsed) = transport::stack::parse_ip(&packet) else {
                 continue;
@@ -1146,7 +1146,7 @@ pub async fn start_server(
         let inner_tcp = inner_tx.clone();
         let sessions_tcp = sessions.clone();
         let assigned_tcp = assigned.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let tag = tag_tcp.clone();
                 let options = options_tcp.clone();
@@ -1155,7 +1155,7 @@ pub async fn start_server(
                 let inner_tx = inner_tcp.clone();
                 let sessions = sessions_tcp.clone();
                 let assigned = assigned_tcp.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let _ = serve_tcp_connection(
                         tag, options, addresses, tls_config, tcp, inner_tx, sessions, assigned,
                     )
@@ -1165,7 +1165,7 @@ pub async fn start_server(
         });
     }
     if let Some(endpoint) = quic_endpoint {
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Some(incoming) = endpoint.accept().await {
                 let engine = engine.clone();
                 let tag = tag.clone();
@@ -1174,7 +1174,7 @@ pub async fn start_server(
                 let inner_tx = inner_tx.clone();
                 let sessions = sessions.clone();
                 let assigned = assigned.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     if let Err(e) = serve_connection(
                         engine, &tag, &options, &addresses, incoming, inner_tx, sessions, assigned,
                     )
@@ -1307,7 +1307,7 @@ async fn serve_connection(
     spawn_session_pumps(session.clone(), reader, inner_tx, packet_out_rx, capsule_tx);
     // Answer ADDRESS_REQUEST with the assigned addresses.
     let session_capsule = session.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some((capsule_type, payload)) = capsule_rx.recv().await {
             if capsule_type == CAPSULE_ADDRESS_REQUEST {
                 if let Ok(requested) = parse_address_capsule(&payload) {
@@ -1436,7 +1436,7 @@ async fn start_client_http2(
         .handshake(tls_stream)
         .await
         .map_err(|e| msg(format!("masque-client h2: {e}")))?;
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let _ = connection.await;
     });
     let plain = options.http2_connect_mode == "plain"
@@ -1515,7 +1515,7 @@ async fn start_client_http2(
     let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (inner_buffer_tx, mut inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
     // Outbound packets as DATAGRAM capsules.
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
             let mut payload = Vec::new();
             if include_context_id {
@@ -1535,7 +1535,7 @@ async fn start_client_http2(
     });
     // Inbound capsules; ADDRESS_ASSIGN fills addresses when needed.
     let (assign_tx, mut assign_rx) = mpsc::channel::<Vec<(IpAddr, u8)>>(4);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut pending: Vec<u8> = Vec::new();
         while let Some(chunk) = recv_stream.data().await {
             let Ok(chunk) = chunk else { break };
@@ -1607,7 +1607,7 @@ async fn start_client_http2(
         packet_out_tx,
         StackOptions::from_common(&options.common),
     );
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = inner_buffer_rx.recv().await {
             if inner_tx.send(packet).await.is_err() {
                 break;
@@ -1870,7 +1870,7 @@ async fn serve_tcp_connection(
                 .map_err(|e| msg(format!("masque-server h2 response: {e}")))?;
             let mut body = request.into_body();
             let (capsule_out_tx, mut capsule_out_rx) = mpsc::channel::<Vec<u8>>(1024);
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 while let Some(data) = capsule_out_rx.recv().await {
                     if send_stream
                         .send_data(bytes::Bytes::from(data), false)
@@ -1881,7 +1881,7 @@ async fn serve_tcp_connection(
                 }
             });
             let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(1024);
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 while let Some(chunk) = body.data().await {
                     let Ok(chunk) = chunk else { break };
                     let _ = body.flow_control().release_capacity(chunk.len());
@@ -1898,7 +1898,7 @@ async fn serve_tcp_connection(
             let inner_tx = inner_tx.clone();
             let sessions = sessions.clone();
             let assigned = assigned.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 serve_tcp_session(
                     &options,
                     &username,
@@ -1975,7 +1975,7 @@ async fn serve_tcp_connection(
     let leftover = head[head_end..].to_vec();
     let (mut read_half, mut write_half) = tokio::io::split(tls_stream);
     let (capsule_out_tx, mut capsule_out_rx) = mpsc::channel::<Vec<u8>>(1024);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(data) = capsule_out_rx.recv().await {
             if write_half.write_all(&data).await.is_err() {
                 break;
@@ -1983,7 +1983,7 @@ async fn serve_tcp_connection(
         }
     });
     let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(1024);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         if !leftover.is_empty() && inbound_tx.send(leftover).await.is_err() {
             return;
         }
@@ -2111,7 +2111,7 @@ async fn start_client_http1(
             .map_err(|e| msg(format!("masque-client capsule: {e}")))?;
     }
     let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
             if write_half
                 .write_all(&capsule_datagram(&packet, include_context_id))
@@ -2124,7 +2124,7 @@ async fn start_client_http1(
     });
     let (inner_buffer_tx, mut inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (assign_tx, mut assign_rx) = mpsc::channel::<Vec<(IpAddr, u8)>>(4);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut pending = leftover;
         let mut buf = vec![0u8; 16384];
         loop {
@@ -2189,7 +2189,7 @@ async fn start_client_http1(
         packet_out_tx,
         StackOptions::from_common(&options.common),
     );
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = inner_buffer_rx.recv().await {
             if inner_tx.send(packet).await.is_err() {
                 break;

@@ -1873,7 +1873,7 @@ pub(crate) fn app_bridge(
         splice.set_bridge_armed();
     }
     let splice_write = splice.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut seq: u64 = 0;
         let mut buf = [0u8; MAX_PLAINTEXT];
         loop {
@@ -1928,7 +1928,7 @@ pub(crate) fn app_bridge(
         }
     });
     let (server_key, server_iv) = server;
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut seq: u64 = 0;
         let mut pending = leftover_handshake;
         // Leftover bytes are handshake messages (e.g. NST) already

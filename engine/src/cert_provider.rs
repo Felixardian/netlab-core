@@ -1138,13 +1138,18 @@ impl ProviderState {
             };
             let tokens = self.http_tokens.clone();
             let engine = engine.clone();
-            tokio::spawn(async move {
+            let log_tag = common::instance_log_tag(
+                "certificate-provider",
+                &self.options.provider_type,
+                &self.options.tag,
+            );
+            common::spawn_scoped(async move {
                 let listener = match bind_dual_stack(port).await {
                     Ok(listener) => listener,
                     Err(error) => {
                         engine.log_tagged(
                             common::LogLevel::Warn,
-                            "certificate-provider",
+                            &log_tag,
                             format!("acme: http-01 challenge listener on port {port}: {error}"),
                         );
                         return;
@@ -1155,7 +1160,7 @@ impl ProviderState {
                         break;
                     };
                     let tokens = tokens.clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
                         let mut buf = vec![0u8; 8192];
                         let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -1185,13 +1190,18 @@ impl ProviderState {
             let port = self.options.alternative_tls_port;
             let state = self.clone();
             let engine = engine.clone();
-            tokio::spawn(async move {
+            let log_tag = common::instance_log_tag(
+                "certificate-provider",
+                &self.options.provider_type,
+                &self.options.tag,
+            );
+            common::spawn_scoped(async move {
                 let listener = match bind_dual_stack(port).await {
                     Ok(listener) => listener,
                     Err(error) => {
                         engine.log_tagged(
                             common::LogLevel::Warn,
-                            "certificate-provider",
+                            &log_tag,
                             format!("acme: tls-alpn-01 challenge listener on port {port}: {error}"),
                         );
                         return;
@@ -1202,7 +1212,7 @@ impl ProviderState {
                         break;
                     };
                     let state = state.clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         let resolver = ChallengeResolver(state);
                         let mut config = rustls::ServerConfig::builder()
                             .with_no_client_auth()
@@ -1645,7 +1655,7 @@ async fn cloudflare_dns_present(
         let engine = engine.clone();
         let transport = state.transport.clone();
         return Ok(Box::new(move || {
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let _ = engine
                     .http_request_raw(
                         "DELETE",
@@ -1815,7 +1825,7 @@ async fn alidns_present(
                 let engine = engine.clone();
                 let state = state.clone();
                 return Ok(Box::new(move || {
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         let _ = alidns_rpc(
                             &engine,
                             &state,
@@ -2708,7 +2718,11 @@ async fn obtain_and_store(
     let leaf = state.set_current(&cert_pem, &key_pem)?;
     engine.log_tagged(
         common::LogLevel::Info,
-        "certificate-provider",
+        &common::instance_log_tag(
+            "certificate-provider",
+            &state.options.provider_type,
+            &state.options.tag,
+        ),
         format!(
             "certificate-provider/{}[{}]: updated certificate for {}, expires at {}",
             state.options.provider_type,
@@ -2732,7 +2746,7 @@ async fn obtain_and_store(
 /// sleep until the renewal window, retry failures with
 /// 1m..1h backoff, re-check at least every 6h (ARI).
 fn spawn_renewal(engine: Arc<Engine>, state: Arc<ProviderState>) {
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut retry_delay: Option<Duration> = None;
         loop {
             let wait = match retry_delay {
@@ -2780,7 +2794,11 @@ fn spawn_renewal(engine: Arc<Engine>, state: Arc<ProviderState>) {
                 Err(error) => {
                     engine.log_tagged(
                         common::LogLevel::Error,
-                        "certificate-provider",
+                        &common::instance_log_tag(
+                            "certificate-provider",
+                            &state.options.provider_type,
+                            &state.options.tag,
+                        ),
                         format!(
                             "certificate-provider/{}[{}]: renew certificate: {error}",
                             state.options.provider_type, state.options.tag
@@ -2846,7 +2864,7 @@ fn spawn_tailscale_cert_fetch(
     tag: String,
 ) {
     let weak = Arc::downgrade(engine);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         loop {
             let Some(engine) = weak.upgrade() else {
                 return;
@@ -2878,7 +2896,7 @@ fn spawn_tailscale_cert_fetch(
                 Ok(count) => {
                     engine.log_tagged(
                         common::LogLevel::Info,
-                        "certificate-provider",
+                        &common::instance_log_tag("certificate-provider", "tailscale", &tag),
                         format!(
                             "certificate-provider/tailscale[{tag}]: updated {count} certificate(s) from endpoint {}",
                             provider.endpoint_tag
@@ -2889,7 +2907,7 @@ fn spawn_tailscale_cert_fetch(
                 Err(error) => {
                     engine.log_tagged(
                         common::LogLevel::Warn,
-                        "certificate-provider",
+                        &common::instance_log_tag("certificate-provider", "tailscale", &tag),
                         format!("certificate-provider/tailscale[{tag}]: {error} (retrying)"),
                     );
                     tokio::time::sleep(Duration::from_secs(30)).await;
@@ -3001,7 +3019,11 @@ impl Engine {
                     if let Err(error) = obtain_and_store(self, &state).await {
                         self.log_tagged(
                             common::LogLevel::Warn,
-                            "certificate-provider",
+                            &common::instance_log_tag(
+                                "certificate-provider",
+                                &state.options.provider_type,
+                                &state.options.tag,
+                            ),
                             format!("renew cached Cloudflare Origin CA certificate: {error}"),
                         );
                     }
@@ -3015,11 +3037,15 @@ impl Engine {
                 // service/acme Start: ManageAsync.
                 let engine = self.clone();
                 let state = state.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     if let Err(error) = obtain_and_store(&engine, &state).await {
                         engine.log_tagged(
                             common::LogLevel::Error,
-                            "certificate-provider",
+                            &common::instance_log_tag(
+                                "certificate-provider",
+                                &state.options.provider_type,
+                                &state.options.tag,
+                            ),
                             format!(
                                 "certificate-provider/acme[{}]: obtain certificate: {error}",
                                 state.options.tag
@@ -3150,7 +3176,7 @@ mod tests {
         {
             let seen_auth = seen_auth.clone();
             let ca_key_pem = ca_key.serialize_pem();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = acceptor.accept(stream).await.unwrap();
                 let mut buf = Vec::new();

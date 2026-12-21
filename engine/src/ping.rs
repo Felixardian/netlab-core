@@ -202,7 +202,7 @@ pub async fn icmp_echo(
             let socket = tokio::net::UdpSocket::from_std(std_socket)
                 .map_err(|error| msg(format!("icmp ping socket register: {error}")))?;
             let socket = std::sync::Arc::new(socket);
-            tokio::spawn(receive_loop(v6, socket.clone()));
+            common::spawn_scoped(receive_loop(v6, socket.clone()));
             family.socket = Some(socket);
         }
         family.pending.insert(
@@ -316,7 +316,7 @@ impl adapter::FlowPort for PingPort {
                 if let Some((src, dst, message)) = parse_icmp_message(packet) {
                     ensure_ping_socket(dst.is_ipv6())?;
                     let returns = self.returns.lock().unwrap().clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         if let Ok(Some(reply)) = icmp_forward_message(src, dst, &message).await {
                             for return_path in &returns {
                                 if return_path.return_packet(&reply) {
@@ -336,7 +336,7 @@ impl adapter::FlowPort for PingPort {
             // instead of silently losing the echo.
             ensure_ping_socket(dst.is_ipv6())?;
             let returns = self.returns.lock().unwrap().clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 if let Ok(Some(reply)) = icmp_echo(src, dst, identifier, sequence, &payload).await {
                     for return_path in &returns {
                         if return_path.return_packet(&reply) {
@@ -479,7 +479,7 @@ fn ensure_ping_socket(v6: bool) -> Result<(), CoreError> {
         let socket = tokio::net::UdpSocket::from_std(std_socket)
             .map_err(|error| msg(format!("icmp ping socket register: {error}")))?;
         let socket = std::sync::Arc::new(socket);
-        tokio::spawn(receive_loop(v6, socket.clone()));
+        common::spawn_scoped(receive_loop(v6, socket.clone()));
         family.socket = Some(socket);
     }
     Ok(())

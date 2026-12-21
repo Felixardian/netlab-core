@@ -178,12 +178,12 @@ impl Engine {
         common::update_network_namespace_path(tag, format!("/proc/{pid}/ns/net"));
         self.log_tagged(
             LogLevel::Info,
-            "network-namespace",
+            "netns",
             format!("created network namespace[{tag}], holder pid: {pid}"),
         );
         if owns_user_namespace() {
             self.log_tagged(
-                LogLevel::Info, "network-namespace",
+                LogLevel::Info, "netns",
                 format!(
                     "enter network namespace[{tag}] with: nsenter -U --preserve-credentials -n -t {pid}"
                 ),
@@ -191,7 +191,7 @@ impl Engine {
         } else {
             self.log_tagged(
                 LogLevel::Info,
-                "network-namespace",
+                "netns",
                 format!("enter network namespace[{tag}] with: nsenter -n -t {pid}"),
             );
         }

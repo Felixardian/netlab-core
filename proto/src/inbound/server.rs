@@ -937,7 +937,7 @@ async fn handle_mux_stream_inner(
     let sink = ReplySink::Channel(reply_tx);
     let packet_addr = request.packet_addr;
     let (mut rd, mut wr) = tokio::io::split(stream);
-    let writer = tokio::spawn(async move {
+    let writer = common::spawn_scoped(async move {
         let mut status_written = false;
         while let Some((src, payload)) = reply_rx.recv().await {
             let mut frame = Vec::new();
@@ -1040,7 +1040,7 @@ pub async fn handle_uot_server(
     let bound = is_connect || version == 1;
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some((src, data)) = reply_rx.recv().await {
             if data.len() > u16::MAX as usize {
                 continue;
@@ -1062,7 +1062,7 @@ pub async fn handle_uot_server(
     });
     // ReadHalf is not a BoxStream; bridge for addr parsing.
     let (mut app, bridge) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let _ = tokio::io::copy(&mut rd, &mut app).await;
         let _ = app.shutdown().await;
     });
@@ -1455,7 +1455,7 @@ pub async fn accept_websocket(
     // drop peers that never pong).
     let wr = Arc::new(tokio::sync::Mutex::new(wr));
     let pong_wr = wr.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         if !early.is_empty() && app_wr.write_all(&early).await.is_err() {
             return;
         }
@@ -1502,7 +1502,7 @@ pub async fn accept_websocket(
         }
         let _ = app_wr.shutdown().await;
     });
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -1852,7 +1852,7 @@ pub async fn serve_shadowsocks_udp_destinations(
         let socket = socket.clone();
         let codecs = codecs.clone();
         let sessions = sessions.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let relay = {
                 let mut guard = sessions.lock().await;
                 guard.retain(|_, (_, seen)| seen.elapsed() < timeout);
@@ -1875,7 +1875,7 @@ pub async fn serve_shadowsocks_udp_destinations(
                     let relay_rx = relay.clone();
                     let socket = socket.clone();
                     let codecs = codecs.clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         let mut buf = vec![0u8; 65_536];
                         loop {
                             let Ok((n, _peer)) =
@@ -1966,7 +1966,7 @@ pub async fn serve_shadowsocks_udp(
         {
             let socket = socket.clone();
             let codecs = codecs.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 while let Some((src, data)) = reply_rx.recv().await {
                     if let Ok(encoded) = codecs[index].encode_server(session, &src, &data) {
                         let _ = socket.send_to(&encoded, source).await;
@@ -1976,7 +1976,7 @@ pub async fn serve_shadowsocks_udp(
         }
         let engine = engine.clone();
         let tag = tag.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let _ = forward_udp(
                 &engine,
                 &tag,
@@ -2045,7 +2045,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
             let codec = crate::outbound::udp::SsUdpCodec::new(&method, &users[index].password).ok();
             let tracker = tracker.clone();
             let user_name = user_name.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let Some(codec) = codec else { return };
                 while let Some((src, data)) = reply_rx.recv().await {
                     if let Some(tracker) = &tracker {
@@ -2059,7 +2059,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
         }
         let engine = engine.clone();
         let tag = tag.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let _ = forward_udp(
                 &engine,
                 &tag,
@@ -2164,7 +2164,7 @@ async fn handle_vless_udp(
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
     let bound = dst.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some((src, data)) = reply_rx.recv().await {
             let frame = if xudp {
                 match xudp_encode(false, &src, &data) {
@@ -2313,7 +2313,7 @@ pub async fn handle_trojan(
             // CommandUDP: socksaddr + len + CRLF + payload frames.
             let (rd, mut wr) = tokio::io::split(stream);
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 while let Some((src, data)) = reply_rx.recv().await {
                     let mut frame = common::socksaddr(&src.host, src.port);
                     frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
@@ -2330,11 +2330,11 @@ pub async fn handle_trojan(
             let (app, bridge) = tokio::io::duplex(64 * 1024);
             let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
             let mut rd = rd;
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let _ = tokio::io::copy(&mut rd, &mut app_wr).await;
                 let _ = app_wr.shutdown().await;
             });
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let mut buf = [0u8; 4096];
                 loop {
                     match app_rd.read(&mut buf).await {
@@ -2419,7 +2419,7 @@ pub async fn handle_vmess(
                 dst.host == "sp.v2.udp-over-tcp.arpa" || dst.host.ends_with(".udp-over-tcp.arpa");
             let xudp = dst.host == "v1.mux.cool";
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 while let Some((src, data)) = reply_rx.recv().await {
                     let frame = if xudp {
                         xudp_encode(false, &src, &data)
@@ -2585,7 +2585,7 @@ pub async fn handle_anytls(
                 let writer = writer.clone();
                 let tag = tag.to_string();
                 let auth_user = auth_user.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let _ = anytls_stream(
                         engine,
                         writer,
@@ -2674,7 +2674,7 @@ async fn anytls_stream(
     // Bridge: rx -> app, app -> PSH frames.
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         if !leftover.is_empty() && app_wr.write_all(&leftover).await.is_err() {
             return;
         }
@@ -2686,7 +2686,7 @@ async fn anytls_stream(
         let _ = app_wr.shutdown().await;
     });
     let writer2 = writer.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -2750,7 +2750,7 @@ async fn anytls_uot(
     {
         let writer = writer.clone();
         let connect_dst = connect_dst.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Some((src, data)) = reply_rx.recv().await {
                 // UoT frame (common/uot conn.go encodePacket):
                 // non-connect [AddrParser address][u16 length]
@@ -2956,7 +2956,7 @@ async fn handle_connect_h2(
         let engine = engine.clone();
         let tag = tag.to_string();
         let users = users.to_vec();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let _ = naive_h2_request(engine, request, &mut respond, &tag, source, &users, padding)
                 .await;
         });
@@ -3036,7 +3036,7 @@ async fn naive_h2_request(
     // Bridge h2 body <-> upstream, stripping naive padding frames
     // on the first frames like the client does.
     let (mut up_rd, mut up_wr) = tokio::io::split(upstream);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut writer = crate::outbound::naive::PaddingWriter::new();
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -3136,7 +3136,7 @@ pub async fn handle_cns(
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
         {
             let packet = packet.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 use adapter::PacketConnection;
                 while let Some((src, data)) = reply_rx.recv().await {
                     if packet.send_to(&data, &src).await.is_err() {
@@ -3151,7 +3151,7 @@ pub async fn handle_cns(
             let engine = engine.clone();
             let tag = tag.to_string();
             let reply_tx = reply_tx.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let _ = forward_udp(
                     &engine,
                     &tag,

@@ -58,11 +58,53 @@ pub fn match_headless(rules: &[HeadlessRule], target: &str) -> bool {
         .any(|rule| engine.headless_matches(rule, &target, false))
 }
 
+/// adapter.RuleSetMetadata (route/rule/rule_set.go
+/// buildRuleSetMetadata over headless rules, recursing
+/// into logical rules).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RuleSetMetadata {
+    pub contains_ip_cidr: bool,
+    pub contains_dns_query_type: bool,
+    pub contains_non_ip_cidr: bool,
+}
+
+impl RuleSetMetadata {
+    pub(crate) fn of_rules(rules: &[HeadlessRule]) -> Self {
+        let mut metadata = Self::default();
+        fn walk(rules: &[HeadlessRule], metadata: &mut RuleSetMetadata) {
+            for rule in rules {
+                match rule {
+                    HeadlessRule::Default(conditions) => {
+                        // IPSet != nil counts even when the
+                        // SRS set expands to zero ranges.
+                        if !conditions.ip_cidr.is_empty() || conditions.ip_set_present {
+                            metadata.contains_ip_cidr = true;
+                        }
+                        if !conditions.query_type.is_empty() {
+                            metadata.contains_dns_query_type = true;
+                        }
+                        if conditions.has_non_ip_cidr_fields() {
+                            metadata.contains_non_ip_cidr = true;
+                        }
+                    }
+                    HeadlessRule::Logical { rules, .. } => walk(rules, metadata),
+                }
+            }
+        }
+        walk(rules, &mut metadata);
+        metadata
+    }
+}
+
 impl Engine {
     /// Load inline/local rule-sets and fetch remote ones
     /// (rule_set_remote.go Start; initial remote fetch failure
     /// is non-fatal here, see module deviation note).
     pub async fn start_rule_sets(self: &Arc<Self>) -> Result<(), CoreError> {
+        self.scoped(Box::pin(self.start_rule_sets_entry())).await
+    }
+
+    async fn start_rule_sets_entry(self: &Arc<Self>) -> Result<(), CoreError> {
         {
             let mut started = self.rule_sets_started.lock().unwrap();
             if *started {
@@ -91,15 +133,15 @@ impl Engine {
             match &set.kind {
                 RuleSetKind::Inline { rules } => {
                     for tag in &set.tags {
-                        self.rule_sets_state.lock().unwrap().insert(
-                            tag.clone(),
+                        self.install_rule_set(
+                            tag,
                             RuleSetState {
                                 rules: rules.clone(),
                                 loaded: true,
                                 last_updated: Some(std::time::SystemTime::now()),
                                 ..Default::default()
                             },
-                        );
+                        )?;
                     }
                 }
                 RuleSetKind::Local { .. } => {
@@ -113,7 +155,7 @@ impl Engine {
                         self.spawn_remote_rule_set_updater(tag.clone());
                         let engine = self.clone();
                         let tag = tag.clone();
-                        joins.push(tokio::spawn(async move {
+                        joins.push(common::spawn_scoped(async move {
                             engine.load_remote_rule_set_initial(&tag).await
                         }));
                     }
@@ -159,22 +201,20 @@ impl Engine {
             .map_err(|e| msg(format!("load rule-set {tag} from {path}: {e}")))?;
         let rules = Self::parse_rule_set_content(&format, &content)?;
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        self.rule_sets_state.lock().unwrap().insert(
-            tag.to_string(),
+        self.install_rule_set(
+            tag,
             RuleSetState {
                 rules,
                 loaded: true,
                 last_updated: mtime,
                 ..Default::default()
             },
-        );
-        self.update_rule_set_find_process_level();
-        Ok(())
+        )
     }
 
     fn spawn_local_rule_set_watcher(self: &Arc<Self>, tag: String) {
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut last: Option<std::time::SystemTime> = None;
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -190,7 +230,13 @@ impl Engine {
                     if last.is_some() {
                         // Reload failure keeps previous rules
                         // (rule_set_local.go reloadFile error log).
-                        let _ = engine.load_local_rule_set(&tag);
+                        if let Err(error) = engine.load_local_rule_set(&tag) {
+                            engine.log_tagged(
+                                common::LogLevel::Warn,
+                                "router",
+                                format!("rule-set {tag} reload failed: {error}"),
+                            );
+                        }
                     }
                     last = mtime;
                 }
@@ -229,7 +275,7 @@ impl Engine {
                 if !saved.url_hash.is_empty() && saved.url_hash != url_hash {
                     self.log_tagged(
                         common::LogLevel::Info,
-                        "rule-set",
+                        "router",
                         "cached rule-set was downloaded from another URL, will refetch",
                     );
                     false
@@ -246,7 +292,7 @@ impl Engine {
                 if !valid {
                     self.log_tagged(
                         common::LogLevel::Warn,
-                        "rule-set",
+                        "router",
                         "load rule-set cache file failed: validation failed",
                     );
                 } else if let Ok(rules) = Self::parse_rule_set_content(format, &content) {
@@ -265,23 +311,23 @@ impl Engine {
                             std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix as u64)
                         })
                         .or_else(|| std::fs::metadata(&path).and_then(|m| m.modified()).ok());
-                    self.rule_sets_state.lock().unwrap().insert(
-                        tag.to_string(),
+                    self.install_rule_set(
+                        tag,
                         RuleSetState {
                             rules,
                             etag,
                             loaded: true,
                             last_updated,
                         },
-                    );
+                    )?;
                     seeded = true;
                 }
             }
         } else if let Some(saved) = &saved {
             if !saved.content.is_empty() {
                 if let Ok(rules) = Self::parse_rule_set_content(format, &saved.content) {
-                    self.rule_sets_state.lock().unwrap().insert(
-                        tag.to_string(),
+                    self.install_rule_set(
+                        tag,
                         RuleSetState {
                             rules,
                             etag: saved.last_etag.clone(),
@@ -291,7 +337,7 @@ impl Engine {
                                     + std::time::Duration::from_secs(saved.last_updated_unix as u64)
                             }),
                         },
-                    );
+                    )?;
                     seeded = true;
                 }
             }
@@ -304,8 +350,8 @@ impl Engine {
                         Self::parse_rule_set_content(format, &content).map_err(|e| e.to_string())
                     }) {
                     Ok(rules) => {
-                        self.rule_sets_state.lock().unwrap().insert(
-                            tag.to_string(),
+                        self.install_rule_set(
+                            tag,
                             RuleSetState {
                                 rules,
                                 etag: String::new(),
@@ -314,13 +360,13 @@ impl Engine {
                                     .and_then(|m| m.modified())
                                     .ok(),
                             },
-                        );
+                        )?;
                         seeded = true;
                     }
                     Err(error) => {
                         self.log_tagged(
                             common::LogLevel::Warn,
-                            "rule-set",
+                            "router",
                             format!("load rule-set initial path failed: {error}"),
                         );
                     }
@@ -348,11 +394,11 @@ impl Engine {
             if age.is_none_or(|age| age >= interval) {
                 let engine = self.clone();
                 let tag = tag.to_string();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     if let Err(error) = engine.refresh_rule_set(&tag).await {
                         engine.log_tagged(
                             common::LogLevel::Warn,
-                            "rule-set",
+                            "router",
                             format!("rule-set {tag} background refresh failed: {error}"),
                         );
                     }
@@ -385,7 +431,7 @@ impl Engine {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.log_tagged(
-                    common::LogLevel::Warn, "rule-set",
+                    common::LogLevel::Warn, "router",
                     format!(
                         "initial rule-set {tag} fetch failed: {error}; starting with empty rules, retrying in background"
                     ),
@@ -397,7 +443,7 @@ impl Engine {
                     .or_default();
                 let weak = Arc::downgrade(self);
                 let tag = tag.to_string();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     for delay_secs in [5u64, 15, 30, 60, 300] {
                         tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
                         let Some(engine) = weak.upgrade() else {
@@ -410,7 +456,7 @@ impl Engine {
                             Ok(()) => {
                                 engine.log_tagged(
                                     common::LogLevel::Info,
-                                    "rule-set",
+                                    "router",
                                     format!("rule-set {tag} loaded after initial fetch retry"),
                                 );
                                 return;
@@ -418,7 +464,7 @@ impl Engine {
                             Err(error) => {
                                 engine.log_tagged(
                                     common::LogLevel::Warn,
-                                    "rule-set",
+                                    "router",
                                     format!("rule-set {tag} initial fetch retry failed: {error}"),
                                 );
                             }
@@ -445,7 +491,7 @@ impl Engine {
             .filter(|d| !d.is_zero())
             .unwrap_or(std::time::Duration::from_secs(24 * 3600));
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             loop {
                 tokio::time::sleep(interval).await;
                 let Some(engine) = weak.upgrade() else {
@@ -472,6 +518,11 @@ impl Engine {
     /// when called through the FFI (stated deviation, same
     /// shape as the provider fetch bound).
     pub async fn refresh_rule_set(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
+        self.scoped(Box::pin(self.refresh_rule_set_entry(tag)))
+            .await
+    }
+
+    async fn refresh_rule_set_entry(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
         let gate = self
             .rule_sets_fetch_locks
             .lock()
@@ -554,6 +605,10 @@ impl Engine {
             )));
         }
         let rules = Self::parse_rule_set_content(&format, &response.body)?;
+        // Reject metadata that would flip DNS legacy mode
+        // before persisting or installing it
+        // (ValidateRuleSetMetadataUpdate).
+        self.validate_rule_set_metadata_update(tag, RuleSetMetadata::of_rules(&rules))?;
         if let Some(cache) = &path {
             let cache = cache.replace("{tag}", tag);
             if let Some(parent) = std::path::Path::new(&cache).parent() {
@@ -588,15 +643,15 @@ impl Engine {
                 },
             );
         }
-        self.rule_sets_state.lock().unwrap().insert(
-            tag.to_string(),
+        self.install_rule_set(
+            tag,
             RuleSetState {
                 rules,
                 etag: response.etag,
                 loaded: true,
                 last_updated: Some(std::time::SystemTime::now()),
             },
-        );
+        )?;
         self.update_rule_set_find_process_level();
         Ok(())
     }
@@ -661,7 +716,7 @@ impl Engine {
                 if prefixes.is_empty() {
                     self.log_tagged(
                         common::LogLevel::Warn,
-                        "rule-set",
+                        "router",
                         format!("{field}: no destination IP CIDR rules found in rule-set: {tag}"),
                     );
                 }
@@ -676,26 +731,34 @@ impl Engine {
     }
 
     /// Rule-set metadata for legacy DNS mode resolution
-    /// (route/rule/rule_set.go buildRuleSetMetadata:
-    /// ContainsIPCIDRRule / ContainsDNSQueryTypeRule over
-    /// headless rules, recursing into logical rules).
-    pub(crate) fn rule_set_contains(&self, tag: &str, ip_cidr: bool) -> bool {
-        fn contains(rules: &[HeadlessRule], ip_cidr: bool) -> bool {
-            rules.iter().any(|rule| match rule {
-                HeadlessRule::Default(conditions) => {
-                    if ip_cidr {
-                        !conditions.ip_cidr.is_empty()
-                    } else {
-                        !conditions.query_type.is_empty()
-                    }
-                }
-                HeadlessRule::Logical { rules, .. } => contains(rules, ip_cidr),
-            })
-        }
+    /// (route/rule/rule_set.go buildRuleSetMetadata).
+    /// `None` = tag not defined; a defined but not yet
+    /// loaded set reports zero metadata (upstream Metadata()
+    /// before first load).
+    pub(crate) fn rule_set_metadata(&self, tag: &str) -> Option<RuleSetMetadata> {
+        self.rule_set_def(tag)?;
         let state = self.rule_sets_state.lock().unwrap();
-        state
-            .get(tag)
-            .is_some_and(|state| contains(&state.rules, ip_cidr))
+        Some(
+            state
+                .get(tag)
+                .map(|state| RuleSetMetadata::of_rules(&state.rules))
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Install loaded rules for a set after validating the
+    /// metadata update against DNS legacy mode
+    /// (dns/router.go ValidateRuleSetMetadataUpdate via
+    /// route/rule/rule_set.go updateRules). On error the
+    /// previous rules stay installed.
+    pub(crate) fn install_rule_set(&self, tag: &str, state: RuleSetState) -> Result<(), CoreError> {
+        self.validate_rule_set_metadata_update(tag, RuleSetMetadata::of_rules(&state.rules))?;
+        self.rule_sets_state
+            .lock()
+            .unwrap()
+            .insert(tag.to_string(), state);
+        self.update_rule_set_find_process_level();
+        Ok(())
     }
 
     pub fn rule_set_rule_count(&self, tag: &str) -> usize {
@@ -915,7 +978,7 @@ impl Engine {
         let defer_ip = meta.ignore_destination_ip_cidr && !match_source;
         let mut cidr_ok: Option<bool> = None;
         let mut private_ok: Option<bool> = None;
-        if !defer_ip && !c.ip_cidr.is_empty() {
+        if !defer_ip && (!c.ip_cidr.is_empty() || c.ip_set_present) {
             // rule_item_rule_set.go: rule_set_ip_cidr_match_source
             // matches ip_cidr against the source address.
             let ip = if match_source {
@@ -923,8 +986,18 @@ impl Engine {
             } else {
                 dest_ip
             };
+            // rule_item_cidr.go accept-empty: inside a
+            // rule-set referenced with
+            // rule_set_ip_cidr_accept_empty, the destination
+            // item matches when no address is available
+            // (never for source matching).
+            let accept_empty = meta.ip_cidr_accept_empty
+                && !match_source
+                && dest_ip.is_none()
+                && meta.response_ips.is_empty();
             cidr_ok = Some(
-                ip.is_some_and(|ip| cidr_match(&c.ip_cidr, ip))
+                accept_empty
+                    || ip.is_some_and(|ip| cidr_match(&c.ip_cidr, ip))
                     || meta
                         .response_ips
                         .iter()
@@ -1136,11 +1209,25 @@ impl Engine {
             check(meta.query_type.is_some_and(|q| c.query_type.contains(&q)));
         }
         if !c.rule_set.is_empty() {
-            check(
-                c.rule_set
-                    .iter()
-                    .any(|tag| self.rule_set_matches(tag, target, c.rule_set_ip_cidr_match_source)),
-            );
+            // The accept-empty flag applies only inside the
+            // referenced set (rule_item_rule_set.go sets it
+            // on the nested match context).
+            let nested;
+            let nested_target = if meta.ip_cidr_accept_empty != c.rule_set_ip_cidr_accept_empty {
+                nested = Target {
+                    meta: common::TargetMeta {
+                        ip_cidr_accept_empty: c.rule_set_ip_cidr_accept_empty,
+                        ..target.meta.clone()
+                    },
+                    ..target.clone()
+                };
+                &nested
+            } else {
+                target
+            };
+            check(c.rule_set.iter().any(|tag| {
+                self.rule_set_matches(tag, nested_target, c.rule_set_ip_cidr_match_source)
+            }));
         }
         matched ^ c.invert
     }

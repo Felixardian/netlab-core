@@ -7,7 +7,12 @@ use super::*;
 impl UsageTracker {
     /// AggregatedUsage.Load: missing file is fine, a corrupt
     /// file disables tracking (caller logs and drops it).
-    pub(crate) fn load(kind: &str, path: &str) -> Result<Arc<Self>, String> {
+    pub(crate) fn load(
+        kind: &str,
+        path: &str,
+        logger: Option<Arc<common::Logger>>,
+        log_tag: String,
+    ) -> Result<Arc<Self>, String> {
         let mut state = UsageState {
             last_updated_unix: None,
             combinations: Vec::new(),
@@ -88,6 +93,8 @@ impl UsageTracker {
         Ok(Arc::new(Self {
             kind: kind.to_string(),
             path: path.to_string(),
+            logger,
+            log_tag,
             state: Mutex::new(state),
             save_state: Mutex::new((None, false)),
         }))
@@ -333,13 +340,19 @@ impl UsageTracker {
         };
         let Some(delay) = delay else { return };
         let tracker = self.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
                 tracker.save_state.lock().unwrap().1 = false;
             }
             if let Err(e) = tracker.save() {
-                eprintln!("save usage statistics: {e}");
+                if let Some(logger) = &tracker.logger {
+                    logger.log_tagged(
+                        LogLevel::Error,
+                        &tracker.log_tag,
+                        format!("save usage statistics: {e}"),
+                    );
+                }
             }
         });
     }

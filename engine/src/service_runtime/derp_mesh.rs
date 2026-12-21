@@ -73,7 +73,7 @@ pub(crate) async fn derp_mesh_loop(
             Err(e) => {
                 engine.log_tagged(
                     LogLevel::Warn,
-                    "service/derp",
+                    &state.log_tag(),
                     format!("derp mesh({}): {e}", mesh.server),
                 );
             }
@@ -229,12 +229,12 @@ pub(crate) async fn derp_mesh_session(
     stream.flush().await?;
     engine.log_tagged(
         LogLevel::Info,
-        "service/derp",
+        &state.log_tag(),
         format!("derp mesh({}) connected", mesh.server),
     );
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let (mut read_half, mut write_half) = tokio::io::split(stream);
-    let writer = tokio::spawn(async move {
+    let writer = common::spawn_scoped(async move {
         while let Some(frame) = rx.recv().await {
             if write_half.write_all(&frame).await.is_err() {
                 break;
@@ -326,6 +326,7 @@ pub(crate) async fn start_derp(
         verify_urls.push((verify.url.clone(), client));
     }
     let state = Arc::new(DerpState {
+        tag: service.tag.clone(),
         private_key,
         public_key,
         clients: Mutex::new(HashMap::new()),
@@ -342,7 +343,7 @@ pub(crate) async fn start_derp(
         let socket = common::bind_udp_listener_host_with_options(&host, port, &listen.dialer)
             .await
             .map_err(|e| msg(format!("derp stun listen error: {e}")))?;
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut buf = vec![0u8; 2048];
             loop {
                 let Ok((n, source)) = socket.recv_from(&mut buf).await else {
@@ -370,7 +371,7 @@ pub(crate) async fn start_derp(
     // Mesh dial-out (service/derp/service.go startMeshWithHost,
     // PostStart): one reconnecting mesh client per mesh_with.
     for mesh in &service.mesh_with {
-        tokio::spawn(derp_mesh_loop(
+        common::spawn_scoped(derp_mesh_loop(
             engine.clone(),
             mesh_state.clone(),
             mesh.clone(),

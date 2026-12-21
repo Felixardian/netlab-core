@@ -17,6 +17,15 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait DialContext: Send + Sync {
     fn options(&self) -> &Options;
+    /// This engine's per-box scope (certificate store +
+    /// NTP TimeService, box.go context registrations).
+    /// Long-lived components started with this context
+    /// capture it so their dials/verifications keep using
+    /// their own engine's store and clock. `None` = no
+    /// engine (system roots / system clock).
+    fn engine_scope(&self) -> Option<common::EngineScope> {
+        None
+    }
     /// Inbound multiplex options for `tag`
     /// (common/mux/router.go): Some((padding, brutal
     /// (up_mbps, down_mbps))) when the inbound has multiplex

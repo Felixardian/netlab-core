@@ -222,7 +222,15 @@ pub fn install(
                 )));
             }
             if run_ok("iptables", &["-w", "-t", "nat", "-S"]) {
-                eprintln!("auto_redirect: nftables not available, fallback to iptables: {error}");
+                if let Some(logger) = &context.logger {
+                    logger.log_tagged(
+                        common::LogLevel::Warn,
+                        &common::instance_log_tag("inbound", "tun", tag),
+                        format!(
+                            "auto_redirect: nftables not available, fallback to iptables: {error}"
+                        ),
+                    );
+                }
                 backend = Backend::Iptables;
             } else {
                 return Err(error);
@@ -358,11 +366,17 @@ pub fn install(
             }
         });
     }
-    eprintln!(
-        "auto_redirect: backend={backend:?} mark_mode={} nfqueue={} port={port}",
-        !options.auto_redirect_disable_mark_mode,
-        effective_nfqueue(options)
-    );
+    if let Some(logger) = &context.logger {
+        logger.log_tagged(
+            common::LogLevel::Info,
+            &common::instance_log_tag("inbound", "tun", tag),
+            format!(
+                "auto_redirect: backend={backend:?} mark_mode={} nfqueue={} port={port}",
+                !options.auto_redirect_disable_mark_mode,
+                effective_nfqueue(options)
+            ),
+        );
+    }
     Ok(state)
 }
 

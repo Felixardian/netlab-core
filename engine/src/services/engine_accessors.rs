@@ -17,6 +17,64 @@ impl Engine {
         self.logger.log_tagged(level, tag, message);
     }
 
+    /// Per-instance logger tags (box.go logFactory.NewLogger):
+    /// instance-owned log lines carry
+    /// `<category>/<type>[<tag>]`, resolved from the configured
+    /// instance (dynamic provider nodes included for
+    /// outbounds/endpoints). Unknown tags fall back to the
+    /// category/type the caller already knows via
+    /// `common::instance_log_tag` at the call site; these
+    /// helpers cover call sites that only hold the tag.
+    pub(crate) fn inbound_log_tag(&self, tag: &str) -> String {
+        match self.options.inbounds.iter().find(|i| i.tag == tag) {
+            Some(inbound) => common::instance_log_tag("inbound", inbound.type_name(), tag),
+            None => format!("inbound[{tag}]"),
+        }
+    }
+
+    pub(crate) fn outbound_log_tag(&self, tag: &str) -> String {
+        if let Some(kind) = self.kind_clone(tag) {
+            return common::instance_log_tag("outbound", kind.type_name(), tag);
+        }
+        if self.options.endpoints.iter().any(|e| e.tag == tag)
+            || self.dynamic_endpoints.lock().unwrap().contains_key(tag)
+        {
+            return self.endpoint_log_tag(tag);
+        }
+        format!("outbound[{tag}]")
+    }
+
+    pub(crate) fn endpoint_log_tag(&self, tag: &str) -> String {
+        if let Some(endpoint) = self.options.endpoints.iter().find(|e| e.tag == tag) {
+            return common::instance_log_tag("endpoint", endpoint.type_name(), tag);
+        }
+        if let Some(endpoint) = self.dynamic_endpoints.lock().unwrap().get(tag) {
+            return common::instance_log_tag("endpoint", endpoint.type_name(), tag);
+        }
+        format!("endpoint[{tag}]")
+    }
+
+    pub(crate) fn service_log_tag(&self, tag: &str) -> String {
+        match self.options.services.iter().find(|s| s.tag == tag) {
+            Some(service) => common::instance_log_tag("service", &service.service_type, tag),
+            None => format!("service[{tag}]"),
+        }
+    }
+
+    pub(crate) fn dns_server_log_tag(&self, tag: &str) -> String {
+        match self.options.dns.servers.iter().find(|s| s.tag == tag) {
+            Some(server) => common::instance_log_tag("dns", server.kind.type_name(), tag),
+            None => format!("dns[{tag}]"),
+        }
+    }
+
+    pub(crate) fn provider_log_tag(&self, tag: &str) -> String {
+        match self.options.providers.iter().find(|p| p.tag == tag) {
+            Some(provider) => common::instance_log_tag("provider", provider.type_name(), tag),
+            None => format!("provider[{tag}]"),
+        }
+    }
+
     /// Current clash mode (experimental/clashmode Manager.Mode).
     pub fn clash_mode(&self) -> String {
         self.clash_mode.lock().unwrap().clone()
@@ -51,7 +109,7 @@ impl Engine {
         }
         self.log_tagged(
             LogLevel::Info,
-            "clash-api",
+            "clash-mode",
             format!("updated mode: {canonical}"),
         );
         self.fire_clash_mode_hook(&canonical);
@@ -88,20 +146,20 @@ impl Engine {
     /// Upstream TimeService.TimeFunc (sing `common/ntp`
     /// service.go): system time plus the last synced clock
     /// offset; plain system time before the first sync or when
-    /// NTP is disabled. The offset is also published to
-    /// `common::time` for the cross-crate consumers upstream
-    /// wires via `ntp.TimeFuncFromContext` (TLS/REALITY/uTLS
-    /// certificate validity + REALITY timestamps, vmess,
-    /// shadowsocks-2022, urltest; IKEv2/MASQUE cert checks go
-    /// through the same TLS verifier).
+    /// NTP is disabled. The offset lives in this engine's
+    /// `common::EngineScope` for the cross-crate consumers
+    /// upstream wires via `ntp.TimeFuncFromContext`
+    /// (TLS/REALITY/uTLS certificate validity + REALITY
+    /// timestamps, vmess, shadowsocks-2022, urltest;
+    /// IKEv2/MASQUE cert checks go through the same TLS
+    /// verifier).
     pub fn time_now(&self) -> SystemTime {
-        let offset_nanos = self.ntp_status.lock().unwrap().offset_nanos.unwrap_or(0);
-        apply_offset(SystemTime::now(), offset_nanos)
+        self.scope.time_now()
     }
 
     /// Last synced clock offset in nanoseconds, if any.
     pub fn time_offset_nanos(&self) -> Option<i64> {
-        self.ntp_status.lock().unwrap().offset_nanos
+        self.scope.time_offset_nanos()
     }
 
     /// Bound clash_api address once started (external_controller
@@ -134,8 +192,9 @@ impl Engine {
         // start_services (common/netns); nothing to reject here.
         // certificate store (system/mozilla/chrome/none +
         // custom roots/directories, hot reload) is
-        // implemented in transport::cert_store and installed
-        // in start_services; nothing to reject here.
+        // implemented in transport::cert_store, constructed
+        // and installed into this engine's scope at
+        // Engine::new; nothing to reject here.
         // ntp: enabled/detour/write_to_system/default server
         // are all implemented in start_ntp (sing common/ntp);
         // nothing to reject here.

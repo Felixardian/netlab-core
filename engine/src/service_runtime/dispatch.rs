@@ -100,7 +100,7 @@ impl Engine {
             }
             self.log_tagged(
                 LogLevel::Info,
-                "service",
+                &self.service_log_tag(&service.tag),
                 format!("service {}[{}] started", service.service_type, service.tag),
             );
         }

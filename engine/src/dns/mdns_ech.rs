@@ -11,9 +11,10 @@ impl Engine {
         self: &Arc<Self>,
         query: &Message,
         interface_names: &[String],
+        ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
         let targets = self
-            .mdns_targets(interface_names)
+            .mdns_targets(interface_names, ctx.server_log_tag())
             .map_err(|e| msg(format!("mdns: prepare interfaces: {e}")))?;
         self.mdns_exchange_targets(query, &targets).await
     }
@@ -21,6 +22,7 @@ impl Engine {
     pub(crate) fn mdns_targets(
         &self,
         interface_names: &[String],
+        log_tag: &str,
     ) -> Result<Vec<MdnsTarget>, CoreError> {
         let interfaces = list_interfaces();
         let mut chosen: Vec<NetInterface> = Vec::new();
@@ -30,7 +32,7 @@ impl Engine {
                     Some(iface) if mdns_usable(iface) => chosen.push(iface.clone()),
                     Some(_) => self.log_tagged(
                         common::LogLevel::Warn,
-                        "dns",
+                        log_tag,
                         format!("mdns: interface {name} is not usable"),
                     ),
                     None if interfaces.is_empty() => {
@@ -46,7 +48,7 @@ impl Engine {
                     }
                     None => self.log_tagged(
                         common::LogLevel::Warn,
-                        "dns",
+                        log_tag,
                         format!("mdns: interface {name} not found"),
                     ),
                 }

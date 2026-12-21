@@ -644,14 +644,14 @@ fn udp_io(socket: Arc<UdpSocket>, peer: Arc<Mutex<Option<SocketAddr>>>) -> Packe
     let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (rx_tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
     let socket_send = socket.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = tx_rx.recv().await {
             if let Some(peer) = *peer.lock().await {
                 let _ = socket_send.send_to(&packet, peer).await;
             }
         }
     });
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut buf = vec![0u8; 65536];
         while let Ok((n, addr)) = socket.recv_from(&mut buf).await {
             if rx_tx.send((addr, buf[..n].to_vec())).await.is_err() {
@@ -667,14 +667,14 @@ fn detour_io(conn: adapter::PacketConn, dst: common::UdpAddr) -> PacketIo {
     let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (rx_tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
     let conn_send = conn.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = tx_rx.recv().await {
             if conn_send.send_to(&packet, &dst).await.is_err() {
                 break;
             }
         }
     });
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Ok((src, data)) = conn.recv_from().await {
             let addr = src
                 .host
@@ -693,7 +693,7 @@ fn tcp_io(stream: tokio::net::TcpStream, peer: SocketAddr) -> PacketIo {
     let (mut read, mut write) = stream.into_split();
     let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (rx_tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = tx_rx.recv().await {
             let mut framed = (packet.len() as u16).to_be_bytes().to_vec();
             framed.extend_from_slice(&packet);
@@ -702,7 +702,7 @@ fn tcp_io(stream: tokio::net::TcpStream, peer: SocketAddr) -> PacketIo {
             }
         }
     });
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         loop {
             let mut len_buf = [0u8; 2];
             if read.read_exact(&mut len_buf).await.is_err() {
@@ -1612,7 +1612,7 @@ impl ControlPlane {
         let (tls_side, control_side) = tokio::io::duplex(256 * 1024);
         let (mut control_read, control_write) = tokio::io::split(control_side);
         let tls_out_tx = self.tls_out_tx.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut buf = vec![0u8; 8192];
             loop {
                 match control_read.read(&mut buf).await {
@@ -2131,7 +2131,7 @@ async fn establish_session(
         key_id,
     });
     // Drain control text (ping-restart notifications etc.).
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut buf = [0u8; 4096];
         loop {
             match tls_stream.read(&mut buf).await {
@@ -2199,7 +2199,7 @@ async fn tls_handshake(
         event_tx,
         tls_out_tx,
     };
-    tokio::spawn(plane.run(io_rx, cmd_rx, tls_out_rx, data_tx, peer));
+    common::spawn_scoped(plane.run(io_rx, cmd_rx, tls_out_rx, data_tx, peer));
 
     if !is_server {
         let hard_reset = match &wrap {
@@ -2253,7 +2253,7 @@ async fn tls_handshake(
 
     // Renegotiation manager: answer peer soft resets, initiate
     // local rekeys when due. One rekey at a time.
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut last_install = tokio::time::Instant::now();
         let mut rekey_pending = false;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -2268,7 +2268,7 @@ async fn tls_handshake(
                     let params = params.clone();
                     let channel = channel.clone();
                     let cmd_tx = cmd_tx.clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         match establish_session(
                             &params,
                             event.key_id,
@@ -2610,7 +2610,7 @@ pub async fn start_client(
             Err(e) => {
                 engine.log_tagged(
                     common::LogLevel::Warn,
-                    "endpoint/openvpn-client",
+                    &common::instance_log_tag("endpoint", "openvpn-client", &tag),
                     format!("openvpn-client endpoint {tag}: remote {server} failed: {e}"),
                 );
                 last_err = e;
@@ -2670,7 +2670,7 @@ async fn start_client_attempt(
         // dial_detour returns a boxed stream; downcast is not
         // available, so bridge through duplex framing manually.
         let (app, bridge) = tokio::io::duplex(256 * 1024);
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let (mut a_read, mut a_write) = tokio::io::split(app);
             let (mut b_read, mut b_write) = tokio::io::split(stream);
             let _ = tokio::join!(
@@ -2683,7 +2683,7 @@ async fn start_client_attempt(
         let (mut read, mut write) = tokio::io::split(bridge);
         let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(1024);
         let (rx_tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Some(packet) = tx_rx.recv().await {
                 let mut framed = (packet.len() as u16).to_be_bytes().to_vec();
                 framed.extend_from_slice(&packet);
@@ -2692,7 +2692,7 @@ async fn start_client_attempt(
                 }
             }
         });
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             loop {
                 let mut len_buf = [0u8; 2];
                 if read.read_exact(&mut len_buf).await.is_err() {
@@ -2791,7 +2791,7 @@ async fn start_client_attempt(
             packet_out_tx,
             StackOptions::from_common(&options.common),
         );
-        tokio::spawn(run_static_session(
+        common::spawn_scoped(run_static_session(
             io,
             channel,
             inner_tx,
@@ -2849,7 +2849,7 @@ async fn start_client_attempt(
         // has no surface yet (see module deviations).
         engine.log_tagged(
             common::LogLevel::Info,
-            "endpoint/openvpn-client",
+            &common::instance_log_tag("endpoint", "openvpn-client", &tag),
             format!(
                 "openvpn-client endpoint {tag}: pushed routes={:?} dns={:?} dns_servers={} search_domains={:?} (not installed)",
                 result.pushed.routes,
@@ -2880,7 +2880,7 @@ async fn start_client_attempt(
     );
     let channel = result.channel;
     let io_tx = io.tx.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut ping = tokio::time::interval(result.ping_interval);
         ping.tick().await;
         loop {
@@ -2971,7 +2971,7 @@ pub async fn start_server(
     type Sessions = Arc<Mutex<Vec<(Vec<IpAddr>, Arc<MultiKeyChannel>, mpsc::Sender<Vec<u8>>)>>>;
     let sessions: Sessions = Arc::new(Mutex::new(Vec::new()));
     let sessions_out = sessions.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
             let Some(parsed) = transport::stack::parse_ip(&packet) else {
                 continue;
@@ -3023,7 +3023,7 @@ pub async fn start_server(
                 .map_err(|e| msg(format!("openvpn-server listen: {e}")))?;
             let sessions = sessions.clone();
             let inner_tx = inner_tx.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 while let Ok((stream, peer_addr)) = listener.accept().await {
                     let io = tcp_io(stream, peer_addr);
                     sessions.lock().await.push((
@@ -3035,7 +3035,7 @@ pub async fn start_server(
                     let peer = Arc::new(Mutex::new(Some(peer_addr)));
                     let channel = channel.clone();
                     let inner_tx = inner_tx.clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         let _packet_out_tx = packet_out_tx;
                         run_static_session(
                             io,
@@ -3064,7 +3064,7 @@ pub async fn start_server(
                 io.tx.clone(),
             ));
             let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1);
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let _packet_out_tx = packet_out_tx;
                 run_static_session(
                     io,
@@ -3121,7 +3121,7 @@ pub async fn start_server(
                 options.renegotiate_bytes,
                 options.renegotiate_packets,
             );
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let wrap = match control_wrap(&tls, auth, true) {
                     Ok(wrap) => wrap,
                     Err(_) => return,
@@ -3211,7 +3211,7 @@ pub async fn start_server(
         let listener = common::bind_tcp_listener(bind_addr, &options.listen.dialer)
             .await
             .map_err(|e| msg(format!("openvpn-server listen: {e}")))?;
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok((stream, peer_addr)) = listener.accept().await {
                 spawn_session(tcp_io(stream, peer_addr), Some(peer_addr));
             }
@@ -3224,7 +3224,7 @@ pub async fn start_server(
                 .await
                 .map_err(|e| msg(format!("openvpn-server bind: {e}")))?,
         );
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut session_txs: HashMap<SocketAddr, mpsc::Sender<(SocketAddr, Vec<u8>)>> =
                 HashMap::new();
             let mut buf = vec![0u8; 65536];
@@ -3242,7 +3242,7 @@ pub async fn start_server(
                 let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(1024);
                 let (rx_tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
                 let socket_send = socket.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     while let Some(packet) = tx_rx.recv().await {
                         let _ = socket_send.send_to(&packet, peer_addr).await;
                     }

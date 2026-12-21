@@ -31,7 +31,7 @@ impl Engine {
         // NtpClose token (close_ntp / engine Drop) stops it
         // promptly like upstream Service.Close.
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let start = Instant::now();
             let mut tick: u128 = 1;
             loop {
@@ -112,6 +112,10 @@ impl Engine {
     /// startup sync goes through ntp_update directly so its
     /// failure logs as "initialize time".
     pub async fn ntp_sync_once(self: &Arc<Self>) -> Result<NtpStatus, CoreError> {
+        self.scoped(Box::pin(self.ntp_sync_once_entry())).await
+    }
+
+    async fn ntp_sync_once_entry(self: &Arc<Self>) -> Result<NtpStatus, CoreError> {
         match self.ntp_update().await {
             Ok(status) => {
                 self.log_tagged(
@@ -143,10 +147,12 @@ impl Engine {
             status.server = Some(format!("{server}:{port}"));
             match &result {
                 Ok(offset_nanos) => {
-                    // Publish to the cross-crate TimeFunc seam
-                    // (box.go TimeServiceWrapper) so TLS/REALITY/
-                    // vmess/ss2022/urltest see the correction.
-                    common::set_time_offset_nanos(Some(*offset_nanos));
+                    // Publish to this engine's scope
+                    // (box.go TimeServiceWrapper registered in
+                    // the box context) so this engine's
+                    // TLS/REALITY/vmess/ss2022/urltest see the
+                    // correction — and no other engine does.
+                    self.scope.set_time_offset_nanos(Some(*offset_nanos));
                     status.last_sync_unix = Some(unix_now());
                     status.offset_nanos = Some(*offset_nanos);
                     status.offset_ms = Some(offset_nanos / 1_000_000);

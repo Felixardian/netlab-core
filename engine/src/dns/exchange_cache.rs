@@ -132,25 +132,34 @@ impl Engine {
                     used_strategy: None,
                     strategy,
                     response_checker,
+                    server_log_tag: None,
                 };
                 let deadline = tokio::time::Instant::now() + timeout;
                 if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
-                    let result = runtime.block_on(engine.exchange_via_upstream(
-                        &query,
-                        &tag,
-                        server,
-                        &refresh_ctx,
-                        &refresh_key,
-                        true,
-                        deadline,
+                    // Dedicated thread: carry this engine's
+                    // scope so the refresh exchange verifies
+                    // DoT/DoH/DoQ against its certificate
+                    // store and NTP clock, not the system
+                    // defaults.
+                    let result = runtime.block_on(common::with_engine_scope_opt_local(
+                        Some(engine.scope.clone()),
+                        engine.exchange_via_upstream(
+                            &query,
+                            &tag,
+                            server,
+                            &refresh_ctx,
+                            &refresh_key,
+                            true,
+                            deadline,
+                        ),
                     ));
                     if let Err(error) = result {
                         engine.log_tagged(
                             common::LogLevel::Debug,
-                            "dns",
+                            &engine.dns_server_log_tag(&tag),
                             format!(
                                 "optimistic refresh failed for {}: {error}",
                                 refresh_key.name

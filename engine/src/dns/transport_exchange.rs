@@ -119,7 +119,7 @@ impl Engine {
                 // never builds one): detour/prefer_go/
                 // neighbor_domain are accepted and unused,
                 // multicast goes direct per interface.
-                Box::pin(self.exchange_mdns(query, interface)).await
+                Box::pin(self.exchange_mdns(query, interface, ctx)).await
             }
             DnsServerKind::Endpoint {
                 type_name,
@@ -312,7 +312,7 @@ impl Engine {
                 Err(error) => {
                     self.log_tagged(
                         common::LogLevel::Warn,
-                        "dns",
+                        ctx.server_log_tag(),
                         format!(
                             "detour dial failed network=tcp class={}",
                             error_class(&error.to_string())

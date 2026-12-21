@@ -1088,3 +1088,379 @@ async fn legacy_rdrc_intercepts_repeat_rejection() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn legacy_dns_mode_exact_resolution() {
+    // D12: dns/router.go resolveLegacyDNSMode +
+    // validateLegacyDNSModeDisabledRules, exact flags and
+    // error texts (reF1nd baseline).
+    let engine_with_rules = |rules: &str, _extra: &str| {
+        Engine::new(
+            option::parse(&format!(
+                r#"{{"dns":{{"servers":[{{"type":"udp","tag":"a","server":"1.1.1.1"}}],
+                    "final":"a","rules":{rules}}}}}"#
+            ))
+            .unwrap(),
+        )
+    };
+    // Strategy alone needs legacy; strategy + a disabling
+    // rule is the deprecated-strategy error.
+    let engine = engine_with_rules(
+        r#"[{"domain":["example.com"],"server":"a","strategy":"ipv4_only"}]"#,
+        "",
+    );
+    assert!(engine.legacy_dns_mode());
+    engine.validate_dns_startup().unwrap();
+    let engine = engine_with_rules(
+        r#"[{"domain":["example.com"],"server":"a","strategy":"ipv4_only"},
+            {"query_type":["A"],"server":"a"}]"#,
+        "",
+    );
+    assert_eq!(
+        engine.validate_dns_startup().unwrap_err().to_string(),
+        super::validate::LEGACY_DNS_STRATEGY_MESSAGE
+    );
+    // Address filter alone needs legacy (ip_accept_any
+    // included); + disabling rule -> unbound-fields error.
+    for rule in [
+        r#"{"ip_cidr":["10.0.0.0/8"],"server":"a"}"#,
+        r#"{"ip_is_private":true,"server":"a"}"#,
+        r#"{"ip_accept_any":true,"server":"a"}"#,
+    ] {
+        let engine = engine_with_rules(&format!("[{rule}]"), "");
+        assert!(engine.legacy_dns_mode(), "{rule}");
+        engine.validate_dns_startup().unwrap();
+        // option-level validation may reject first with the
+        // same message; either layer must name the fields.
+        let config = format!(
+            r#"{{"dns":{{"servers":[{{"type":"udp","tag":"a","server":"1.1.1.1"}}],
+                "final":"a","rules":[{rule},
+                  {{"action":"evaluate","server":"a","tag":"x"}}]}}}}"#
+        );
+        let error = match option::parse(&config) {
+            Err(e) => e.to_string(),
+            Ok(options) => Engine::new(options)
+                .validate_dns_startup()
+                .unwrap_err()
+                .to_string(),
+        };
+        assert!(error.contains("Response Match Fields"), "{rule}: {error}");
+    }
+    // ip_version 0 is unset and does not disable; 4 does.
+    let engine = engine_with_rules(
+        r#"[{"ip_cidr":["10.0.0.0/8"],"ip_version":0,"server":"a"}]"#,
+        "",
+    );
+    assert!(engine.legacy_dns_mode());
+    // ip_version 4 disables legacy, so the unbound
+    // ip_cidr is rejected (parse or startup layer).
+    let config = r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+        "final":"a","rules":[
+          {"ip_cidr":["10.0.0.0/8"],"ip_version":4,"server":"a"}]}}"#;
+    match option::parse(config) {
+        Err(_) => {}
+        Ok(options) => {
+            let engine = Engine::new(options);
+            assert!(!engine.legacy_dns_mode());
+            assert!(engine.validate_dns_startup().is_err());
+        }
+    }
+    // Unknown rule-set tag errors (option validation
+    // first; engine resolve carries the upstream text).
+    let config = r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+        "final":"a","rules":[{"rule_set":["nope"],"server":"a"}]}}"#;
+    match option::parse(config) {
+        Err(e) => assert!(e.to_string().contains("nope"), "{e}"),
+        Ok(options) => assert_eq!(
+            Engine::new(options)
+                .validate_dns_startup()
+                .unwrap_err()
+                .to_string(),
+            "dns rule[0]: rule-set not found: nope"
+        ),
+    }
+    // Action server validation: unknown + fakeip evaluate.
+    let config = r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+        "final":"a","rules":[{"domain":["x.com"],"server":"missing"}]}}"#;
+    match option::parse(config) {
+        Err(e) => assert!(e.to_string().contains("missing"), "{e}"),
+        Ok(options) => assert_eq!(
+            Engine::new(options)
+                .validate_dns_startup()
+                .unwrap_err()
+                .to_string(),
+            "dns rule[0]: server not found: missing"
+        ),
+    }
+    // Undefined / duplicate evaluate tags and anonymous
+    // response matching before evaluate (option validation
+    // may reject first with the same texts).
+    for (rules, want) in [
+        (
+            r#"[{"match_response":"x","action":"respond"}]"#,
+            "dns rule[0]: undefined evaluate tag: x",
+        ),
+        (
+            r#"[{"action":"evaluate","server":"a","tag":"x"},
+                {"action":"evaluate","server":"a","tag":"x"}]"#,
+            "dns rule[1]: duplicate evaluate tag: x",
+        ),
+        (
+            r#"[{"match_response":true,"action":"respond"}]"#,
+            "dns rule[0]: response-based matching requires a preceding evaluate action",
+        ),
+    ] {
+        let config = format!(
+            r#"{{"dns":{{"servers":[{{"type":"udp","tag":"a","server":"1.1.1.1"}}],
+                "final":"a","rules":{rules}}}}}"#
+        );
+        let error = match option::parse(&config) {
+            Err(e) => e.to_string(),
+            Ok(options) => Engine::new(options)
+                .validate_dns_startup()
+                .unwrap_err()
+                .to_string(),
+        };
+        assert!(error.contains(want), "{want}: {error}");
+    }
+}
+
+#[test]
+fn legacy_dns_mode_rule_set_metadata() {
+    // D12: rule-set metadata decides needed/disabled and
+    // the pure-IP disabled-mode rejection.
+    let with_set = |set_rules: &str, dns_rule: &str| {
+        Engine::new(
+            option::parse(&format!(
+                r#"{{"dns":{{"servers":[{{"type":"udp","tag":"a","server":"1.1.1.1"}}],
+                    "final":"a","rules":[{dns_rule}]}},
+                   "route":{{"rule_set":[{{"type":"inline","tag":"s","rules":{set_rules}}}]}}}}"#
+            ))
+            .unwrap(),
+        )
+    };
+    // Pure-IP set: needed without match_source, not with.
+    let engine = with_set(
+        r#"[{"ip_cidr":["10.0.0.0/8"]}]"#,
+        r#"{"rule_set":["s"],"server":"a"}"#,
+    );
+    assert!(engine.legacy_dns_mode());
+    let engine = with_set(
+        r#"[{"ip_cidr":["10.0.0.0/8"]}]"#,
+        r#"{"rule_set":["s"],"rule_set_ip_cidr_match_source":true,"server":"a"}"#,
+    );
+    assert!(!engine.legacy_dns_mode());
+    // Legacy off (nothing needed, nothing disabled) still
+    // runs disabled-mode validation: a pure-IP set without
+    // match_response is rejected even with match_source.
+    assert_eq!(
+        engine.validate_dns_startup().unwrap_err().to_string(),
+        format!(
+            "validate dns rule[0]: {}",
+            super::validate::LEGACY_DNS_ADDRESS_FILTER_MESSAGE
+        )
+    );
+    // Pure-IP set + disabling rule: deprecated address
+    // filter error (match_source does not exempt it).
+    let engine = Engine::new(
+        option::parse(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "final":"a","rules":[
+                  {"rule_set":["s"],"rule_set_ip_cidr_match_source":true,"server":"a"},
+                  {"query_type":["A"],"server":"a"}]},
+               "route":{"rule_set":[{"type":"inline","tag":"s",
+                 "rules":[{"ip_cidr":["10.0.0.0/8"]}]}]}}"#,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        engine.validate_dns_startup().unwrap_err().to_string(),
+        format!(
+            "validate dns rule[0]: {}",
+            super::validate::LEGACY_DNS_ADDRESS_FILTER_MESSAGE
+        )
+    );
+    // Mixed set: non-IP branch keeps it matchable.
+    let engine = Engine::new(
+        option::parse(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "final":"a","rules":[
+                  {"rule_set":["s"],"server":"a"},
+                  {"query_type":["A"],"server":"a"}]},
+               "route":{"rule_set":[{"type":"inline","tag":"s",
+                 "rules":[{"ip_cidr":["10.0.0.0/8"]},{"domain":["x.com"]}]}]}}"#,
+        )
+        .unwrap(),
+    );
+    engine.validate_dns_startup().unwrap();
+    // Query-type set disables; with strategy it errors.
+    let engine = with_set(
+        r#"[{"query_type":["A"]}]"#,
+        r#"{"rule_set":["s"],"server":"a","strategy":"ipv4_only"}"#,
+    );
+    assert_eq!(
+        engine.validate_dns_startup().unwrap_err().to_string(),
+        super::validate::LEGACY_DNS_STRATEGY_MESSAGE
+    );
+    // Empty SRS IP set still counts as ContainsIPCIDR.
+    let conditions = option::Conditions {
+        ip_set_present: true,
+        ..Default::default()
+    };
+    let metadata = crate::ruleset::RuleSetMetadata::of_rules(&[option::HeadlessRule::Default(
+        Box::new(conditions),
+    )]);
+    assert!(metadata.contains_ip_cidr);
+    assert!(!metadata.contains_non_ip_cidr);
+}
+
+#[test]
+fn rule_set_ip_cidr_accept_empty_semantics() {
+    // D12: accept-empty parses on DNS rules, forces
+    // legacy, errors when another rule disables it, and
+    // matches inside the referenced set with no address.
+    let config = |rules: &str| {
+        format!(
+            r#"{{"dns":{{"servers":[{{"type":"udp","tag":"a","server":"1.1.1.1"}}],
+                "final":"a","rules":{rules}}},
+               "route":{{"rule_set":[{{"type":"inline","tag":"s",
+                 "rules":[{{"ip_cidr":["10.0.0.0/8"]}}]}}]}}}}"#
+        )
+    };
+    let engine = Engine::new(
+        option::parse(&config(
+            r#"[{"rule_set":["s"],"rule_set_ip_cidr_accept_empty":true,"server":"a"}]"#,
+        ))
+        .unwrap(),
+    );
+    assert!(engine.legacy_dns_mode());
+    engine.validate_dns_startup().unwrap();
+    // Matching: domain target, no response IPs -> accept.
+    let target = common::Target {
+        host: "example.com".into(),
+        port: 53,
+        network: "udp".into(),
+        inbound: String::new(),
+        meta: Default::default(),
+    };
+    let rule = &engine.options.dns.rules[0];
+    let option::DnsRule::Default { conditions, .. } = rule else {
+        panic!("default rule");
+    };
+    assert!(engine.conditions_match(conditions, &target, false));
+    // Without the flag the same target does not match.
+    let engine =
+        Engine::new(option::parse(&config(r#"[{"rule_set":["s"],"server":"a"}]"#)).unwrap());
+    let option::DnsRule::Default { conditions, .. } = &engine.options.dns.rules[0] else {
+        panic!("default rule");
+    };
+    assert!(!engine.conditions_match(conditions, &target, false));
+    // Accept-empty + disabling rule: deprecated error,
+    // even with match_response bound.
+    let engine = Engine::new(
+        option::parse(&config(
+            r#"[{"action":"evaluate","server":"a"},
+                {"rule_set":["s"],"rule_set_ip_cidr_accept_empty":true,
+                 "match_response":true,"server":"a"}]"#,
+        ))
+        .unwrap(),
+    );
+    assert_eq!(
+        engine.validate_dns_startup().unwrap_err().to_string(),
+        format!(
+            "validate dns rule[1]: {}",
+            super::validate::LEGACY_RULE_SET_ACCEPT_EMPTY_MESSAGE
+        )
+    );
+    // Route rules reject the DNS-only field explicitly.
+    assert!(option::parse(
+        r#"{"route":{"rules":[{"rule_set":["s"],
+            "rule_set_ip_cidr_accept_empty":true,"outbound":"direct"}],
+            "rule_set":[{"type":"inline","tag":"s","rules":[{"domain":["x.com"]}]}]},
+           "outbounds":[{"type":"direct","tag":"direct"}]}"#
+    )
+    .is_err());
+}
+
+#[test]
+fn legacy_mode_freeze_rejects_metadata_flip() {
+    // D12: after finalize, a rule-set update flipping the
+    // mode is rejected and previous rules stay; before
+    // finalize installs are not blocked.
+    let engine = Engine::new(
+        option::parse(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "final":"a","rules":[{"rule_set":["s"],"server":"a"}]},
+               "route":{"rule_set":[{"type":"inline","tag":"s",
+                 "rules":[{"domain":["x.com"]}]}]}}"#,
+        )
+        .unwrap(),
+    );
+    assert!(!engine.legacy_dns_mode());
+    engine.finalize_dns_legacy_mode().unwrap();
+    let ip_conditions = option::Conditions {
+        ip_cidr: vec!["10.0.0.0/8".into()],
+        ..Default::default()
+    };
+    let error = engine
+        .install_rule_set(
+            "s",
+            crate::ruleset::RuleSetState {
+                rules: vec![option::HeadlessRule::Default(Box::new(ip_conditions))],
+                loaded: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, super::validate::LEGACY_DNS_ADDRESS_FILTER_MESSAGE);
+    // Previous (domain) rules retained.
+    let metadata = engine.rule_set_metadata("s").unwrap();
+    assert!(!metadata.contains_ip_cidr);
+    assert!(metadata.contains_non_ip_cidr);
+}
+
+#[test]
+fn per_instance_log_tags_reach_entries() {
+    // L5: instance-owned lines carry
+    // <category>/<type>[<tag>] (box.go logFactory).
+    let engine = Engine::new(
+        option::parse(
+            r#"{"log":{"level":"info"},
+               "experimental":{"clash_api":{"external_controller":"127.0.0.1:0"}},
+               "inbounds":[{"type":"mixed","tag":"in","listen_port":0}],
+               "outbounds":[
+                 {"type":"direct","tag":"direct"},
+                 {"type":"selector","tag":"sel","outbounds":["direct"]}],
+               "dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}]},
+               "services":[{"type":"oom-killer","tag":"oom"}],
+               "providers":[{"type":"inline","tag":"p","outbounds":[]}]}"#,
+        )
+        .unwrap(),
+    );
+    assert_eq!(engine.inbound_log_tag("in"), "inbound/mixed[in]");
+    assert_eq!(engine.outbound_log_tag("sel"), "outbound/selector[sel]");
+    assert_eq!(engine.outbound_log_tag("direct"), "outbound/direct[direct]");
+    assert_eq!(engine.dns_server_log_tag("a"), "dns/udp[a]");
+    assert_eq!(engine.service_log_tag("oom"), "service/oom-killer[oom]");
+    assert_eq!(engine.provider_log_tag("p"), "provider/inline[p]");
+    engine.logger.start().unwrap();
+    engine.select("sel", "direct").unwrap();
+    // Selection to the already-selected member logs only
+    // on change; force a second member path via direct
+    // log_tagged through the resolved tag instead.
+    engine.log_tagged(
+        common::LogLevel::Info,
+        &engine.outbound_log_tag("sel"),
+        "probe".to_string(),
+    );
+    assert!(
+        engine
+            .logger
+            .entries()
+            .iter()
+            .any(|e| e.tag == "outbound/selector[sel]"),
+        "{:?}",
+        engine.logger.entries()
+    );
+}

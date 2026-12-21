@@ -245,16 +245,18 @@ where
         .unwrap()
         .insert(service.tag.clone(), addr);
     let tls = service.tls.clone();
+    let log_tag = common::instance_log_tag("service", &service.service_type, &service.tag);
     let alpn: Vec<String> = default_alpn.iter().map(|s| s.to_string()).collect();
     let handler = Arc::new(handler);
     let engine = engine.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Ok((stream, source)) = listener.accept().await {
             let engine = engine.clone();
             let handler = handler.clone();
             let tls = tls.clone();
             let alpn = alpn.clone();
-            tokio::spawn(async move {
+            let log_tag = log_tag.clone();
+            common::spawn_scoped(async move {
                 let alpn_refs: Vec<&str> = alpn.iter().map(String::as_str).collect();
                 let stream: BoxStream = Box::pin(stream);
                 match proto::inbound::server::accept_tls_optional(stream, &tls, &alpn_refs).await {
@@ -265,7 +267,11 @@ where
                             handler(engine, stream, source).await;
                         }
                     }
-                    Err(e) => eprintln!("service tls accept error: {e}"),
+                    Err(e) => engine.log_tagged(
+                        LogLevel::Warn,
+                        &log_tag,
+                        format!("service tls accept error: {e}"),
+                    ),
                 }
             });
         }

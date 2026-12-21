@@ -2432,7 +2432,7 @@ pub async fn start_client(
         .as_deref()
         .and_then(option::parse_duration)
         .unwrap_or(Duration::from_secs(120));
-    tokio::spawn(client_pump(
+    common::spawn_scoped(client_pump(
         socket,
         peer,
         esp,
@@ -2835,7 +2835,7 @@ pub async fn start_server(
     // Return traffic: route by destination IP to a session.
     let sessions_out = sessions.clone();
     let socket_out = socket.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
             let Some(parsed) = transport::stack::parse_ip(&packet) else {
                 continue;
@@ -2854,7 +2854,7 @@ pub async fn start_server(
         }
     });
     let assigned: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
-    tokio::spawn(server_loop(
+    common::spawn_scoped(server_loop(
         socket,
         tag,
         options,

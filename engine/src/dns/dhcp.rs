@@ -17,7 +17,7 @@ impl Engine {
         let question = &query.questions[0];
         validate_question_name(&question.name)?;
         let state = self
-            .dhcp_state(interface)
+            .dhcp_state(interface, ctx.server_log_tag())
             .await
             .map_err(|e| msg(format!("dhcp: fetch DNS servers: {e}")))?;
         if state.servers.is_empty() {
@@ -94,6 +94,7 @@ impl Engine {
     pub(crate) async fn dhcp_state(
         self: &Arc<Self>,
         interface: Option<&str>,
+        log_tag: &str,
     ) -> Result<DhcpState, CoreError> {
         let key = interface.unwrap_or_default().to_string();
         if let Some(state) = self.dns_state.dhcp.lock().unwrap().get(&key).cloned() {
@@ -104,7 +105,7 @@ impl Engine {
                 _ => {}
             }
         }
-        let result = self.dhcp_discover(interface).await;
+        let result = self.dhcp_discover(interface, log_tag).await;
         let state = match &result {
             Ok(state) => state.clone(),
             Err(e) => DhcpState {
@@ -127,6 +128,7 @@ impl Engine {
     pub(crate) async fn dhcp_discover(
         self: &Arc<Self>,
         interface: Option<&str>,
+        log_tag: &str,
     ) -> Result<DhcpState, CoreError> {
         let interfaces = list_interfaces();
         let iface = match interface {
@@ -181,7 +183,7 @@ impl Engine {
         })?;
         self.log_tagged(
             common::LogLevel::Info,
-            "dns",
+            log_tag,
             format!("dhcp: query DNS servers on {}", iface.name),
         );
         // Bind :68 bound to the interface, SO_REUSEADDR, retry
@@ -251,7 +253,7 @@ impl Engine {
                     }
                     self.log_tagged(
                         common::LogLevel::Info,
-                        "dns",
+                        log_tag,
                         format!(
                             "dhcp: updated DNS servers from {}: [{}], search: [{}]",
                             iface.name,

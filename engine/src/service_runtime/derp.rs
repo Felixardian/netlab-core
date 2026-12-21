@@ -46,6 +46,7 @@ pub(crate) struct DerpClient {
 }
 
 pub(crate) struct DerpState {
+    pub(crate) tag: String,
     pub(crate) private_key: [u8; 32],
     pub(crate) public_key: [u8; 32],
     pub(crate) clients: Mutex<HashMap<[u8; 32], Arc<DerpClient>>>,
@@ -61,6 +62,9 @@ pub(crate) struct DerpState {
 }
 
 impl DerpState {
+    pub(crate) fn log_tag(&self) -> String {
+        common::instance_log_tag("service", "derp", &self.tag)
+    }
     pub(crate) fn broadcast_peer_present(&self, client: &DerpClient) {
         let mut payload = client.public_key.to_vec();
         // flags byte after optional IP/port: derpserver sends
@@ -243,7 +247,7 @@ pub(crate) async fn derp_serve_client(
     if !mesh && !state.verify_keys.is_empty() && !state.verify_keys.contains(&client_public) {
         engine.log_tagged(
             LogLevel::Warn,
-            "service/derp",
+            &state.log_tag(),
             "derp: client key not in verify_client_key",
         );
         return;
@@ -273,7 +277,7 @@ pub(crate) async fn derp_serve_client(
                 Ok(Ok(response)) => {
                     engine.log_tagged(
                         LogLevel::Warn,
-                        "service/derp",
+                        &state.log_tag(),
                         format!("derp: admission controller: {}", response.status),
                     );
                     false
@@ -281,7 +285,7 @@ pub(crate) async fn derp_serve_client(
                 Ok(Err(e)) => {
                     engine.log_tagged(
                         LogLevel::Warn,
-                        "service/derp",
+                        &state.log_tag(),
                         format!("derp: admission controller unreachable: {e}"),
                     );
                     false
@@ -289,7 +293,7 @@ pub(crate) async fn derp_serve_client(
                 Err(_) => {
                     engine.log_tagged(
                         LogLevel::Warn,
-                        "service/derp",
+                        &state.log_tag(),
                         "derp: admission controller timeout".to_string(),
                     );
                     false
@@ -336,7 +340,7 @@ pub(crate) async fn derp_serve_client(
     state.broadcast_peer_present(&client);
 
     let (mut read_half, mut write_half) = tokio::io::split(stream);
-    let writer = tokio::spawn(async move {
+    let writer = common::spawn_scoped(async move {
         while let Some(frame) = rx.recv().await {
             if write_half.write_all(&frame).await.is_err() {
                 break;
@@ -347,7 +351,7 @@ pub(crate) async fn derp_serve_client(
     // KeepAlive every 60s (derp.KeepAlive).
     let keepalive = {
         let tx = tx.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             tick.tick().await;
             loop {

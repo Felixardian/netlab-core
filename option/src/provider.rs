@@ -7,6 +7,18 @@ pub struct Provider {
     pub kind: ProviderKind,
 }
 
+impl Provider {
+    /// Official type name (`constant/provider.go`):
+    /// provider/inline|local|remote[<tag>] logger (provider/*).
+    pub fn type_name(&self) -> &'static str {
+        match &self.kind {
+            ProviderKind::Inline { .. } => "inline",
+            ProviderKind::Local { .. } => "local",
+            ProviderKind::Remote { .. } => "remote",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ProviderKind {
     Local {

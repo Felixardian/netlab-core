@@ -386,7 +386,10 @@ fn read_default_rule(r: &mut Reader) -> Result<Conditions, CoreError> {
             ITEM_DOMAIN_KEYWORD => c.domain_keyword = r.string_list()?,
             ITEM_DOMAIN_REGEX => c.domain_regex = r.string_list()?,
             ITEM_SOURCE_IP_CIDR => c.source_ip_cidr = r.ip_set()?,
-            ITEM_IP_CIDR => c.ip_cidr = r.ip_set()?,
+            ITEM_IP_CIDR => {
+                c.ip_set_present = true;
+                c.ip_cidr = r.ip_set()?;
+            }
             ITEM_SOURCE_PORT => c.source_port = r.u16_list()?,
             ITEM_SOURCE_PORT_RANGE => c.source_port_range = r.string_list()?,
             ITEM_PORT => c.port = r.u16_list()?,

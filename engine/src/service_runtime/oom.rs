@@ -380,13 +380,14 @@ pub(crate) fn start_oom_killer(
     }
     let state = engine.oom_state.clone();
     let engine = engine.clone();
+    let log_tag = common::instance_log_tag("service", "oom-killer", &service.tag);
     let mut timer = OomTimer::new(
         memory_limit,
         service.safety_margin,
         min_interval,
         max_interval,
     );
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         // First poll after min_interval (timer.go startLocked).
         let mut interval = min_interval;
         let mut previous_state = 0u8;
@@ -423,14 +424,14 @@ pub(crate) fn start_oom_killer(
                 state.triggers.fetch_add(1, Ordering::Relaxed);
                 if decision.rate_triggered {
                     engine.log_tagged(
-                        LogLevel::Error, "service/oom-killer",
+                        LogLevel::Error, &log_tag,
                         format!(
                             "memory growth rate critical, usage: {usage}, limit: {memory_limit}, resetting network"
                         ),
                     );
                 } else if memory_limit > 0 {
                     engine.log_tagged(
-                        LogLevel::Error, "service/oom-killer",
+                        LogLevel::Error, &log_tag,
                         format!(
                             "memory threshold reached, usage: {usage}, limit: {memory_limit}, headroom: {}, resetting network",
                             memory_limit.saturating_sub(usage)
@@ -438,7 +439,7 @@ pub(crate) fn start_oom_killer(
                     );
                 } else {
                     engine.log_tagged(
-                        LogLevel::Error, "service/oom-killer",
+                        LogLevel::Error, &log_tag,
                         format!(
                             "memory threshold reached, usage: {usage}, available: {}, resetting network",
                             available.unwrap_or(0)

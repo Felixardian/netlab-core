@@ -20,6 +20,10 @@ pub struct BrutalConfig {
     /// (sing-quic hysteria/congestion brutal.go debugPrint).
     pub debug: bool,
     pub logger: Option<Arc<common::Logger>>,
+    /// Per-instance logger tag of the owning outbound/inbound
+    /// (brutal_debug prints through the instance logger
+    /// upstream, sing-quic hysteria/congestion).
+    pub log_tag: String,
 }
 
 #[derive(Clone)]
@@ -30,6 +34,7 @@ struct Brutal {
     ack_rate: f64,
     debug: bool,
     logger: Option<Arc<common::Logger>>,
+    log_tag: String,
     acked_total: u64,
     lost_total: u64,
     last_debug: Option<std::time::Instant>,
@@ -50,7 +55,7 @@ impl Brutal {
         if let Some(logger) = &self.logger {
             logger.log_tagged(
                 common::LogLevel::Debug,
-                "multiplex",
+                &self.log_tag,
                 format!(
                     "[brutal] ACK rate: {:.2} (total={}, ack={}, loss={}, rtt={})",
                     self.ack_rate,
@@ -87,6 +92,7 @@ impl quinn::congestion::ControllerFactory for BrutalConfig {
             ack_rate: 1.0,
             debug: self.debug,
             logger: self.logger.clone(),
+            log_tag: self.log_tag.clone(),
             acked_total: 0,
             lost_total: 0,
             last_debug: None,
@@ -170,6 +176,7 @@ mod tests {
             ack_rate: 1.0,
             debug: false,
             logger: None,
+            log_tag: String::new(),
             acked_total: 0,
             lost_total: 0,
             last_debug: None,

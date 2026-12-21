@@ -96,9 +96,11 @@
 //!   synced offset is exposed via `ntp_status()` and
 //!   `time_now()` (upstream TimeService.TimeFunc) and fed
 //!   into the consumers upstream wires via
-//!   `ntp.TimeFuncFromContext` through the process-global
-//!   `common::time` seam (deviation: upstream scopes it to
-//!   one box context; last sync wins here): TLS certificate
+//!   `ntp.TimeFuncFromContext` through this engine's
+//!   `common::EngineScope` (per-box, as upstream; consumers
+//!   resolve the scope of the engine whose work is running,
+//!   spawned tasks inherit it via `common::spawn_scoped`):
+//!   TLS certificate
 //!   validity (rustls verifier + hand-written tls13 +
 //!   BoringSSL verify param), REALITY client/server
 //!   timestamps, vmess auth timestamps, shadowsocks-2022

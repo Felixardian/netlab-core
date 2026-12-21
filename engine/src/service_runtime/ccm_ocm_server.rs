@@ -80,7 +80,7 @@ pub(crate) async fn handle_credential_proxy(
         Err(e) => {
             engine.log_tagged(
                 LogLevel::Error,
-                "service/ccm",
+                &proxy.log_tag(),
                 format!("get access token: {e}"),
             );
             write_proxy_error(
@@ -242,12 +242,17 @@ pub(crate) async fn start_credential_proxy(
     // usageTracker Load at Start; a corrupt usages file logs
     // and disables tracking (service.go Start).
     let usage = service.usages_path.as_ref().and_then(|path| {
-        match UsageTracker::load(&service.service_type, path) {
+        match UsageTracker::load(
+            &service.service_type,
+            path,
+            Some(engine.logger().clone()),
+            common::instance_log_tag("service", &service.service_type, &service.tag),
+        ) {
             Ok(tracker) => Some(tracker),
             Err(e) => {
                 engine.log_tagged(
                     LogLevel::Error,
-                    "service/ccm",
+                    &common::instance_log_tag("service", &service.service_type, &service.tag),
                     format!("load usage statistics: {e}, usage tracking and saving disabled"),
                 );
                 None
@@ -256,6 +261,7 @@ pub(crate) async fn start_credential_proxy(
     });
     let proxy = Arc::new(CredentialProxy {
         kind: service.service_type.clone(),
+        tag: service.tag.clone(),
         credential_path: service.credential_path.clone().unwrap_or_default(),
         users: service.users.clone(),
         headers: service.headers.clone(),

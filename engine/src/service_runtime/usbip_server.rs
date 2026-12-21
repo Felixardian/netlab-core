@@ -15,7 +15,7 @@ pub(crate) async fn usbip_forward_urbs(
     device.attached.store(true, Ordering::Relaxed);
     let (mut read_half, mut write_half) = tokio::io::split(stream);
     let (ret_tx, mut ret_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-    let writer = tokio::spawn(async move {
+    let writer = common::spawn_scoped(async move {
         while let Some(frame) = ret_rx.recv().await {
             if write_half.write_all(&frame).await.is_err() {
                 break;
@@ -66,7 +66,7 @@ pub(crate) async fn usbip_forward_urbs(
                 let device = device.clone();
                 let ret_tx = ret_tx.clone();
                 let inflight = inflight.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let result = device
                         .submit(
                             endpoint,
@@ -299,7 +299,7 @@ pub(crate) async fn handle_usbip_server(
             // Default provider: URB forwarding to a real sysfs
             // device (usbfs) is not ported.
             engine.log_tagged(
-                LogLevel::Warn, "service/usbip-server",
+                LogLevel::Warn, &common::instance_log_tag("service", "usbip-server", &tag),
                 format!(
                     "usbip-server: import {bus_id} rejected, default-provider URB forwarding unimplemented"
                 ),

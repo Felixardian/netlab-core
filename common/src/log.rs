@@ -15,9 +15,12 @@
 //!
 //! The observable subscription is a push channel (capacity 128,
 //! observable.go) plus a bounded ring for saved-lines readers.
-//! Internal call sites carry tags/connection ids where wired
-//! (dns, cache-file, inbound connections); not every subsystem
-//! is tagged yet. Full timestamps use local time on unix; other
+//! Internal call sites carry the upstream logger tag: a
+//! per-instance tag (`inbound/<type>[<tag>]` and friends, see
+//! `instance_log_tag`) for instance-owned loggers, the
+//! subsystem tag (`router`, `dns`, `cache-file`, ...) for
+//! manager-owned ones, plus connection ids on connection
+//! logs. Full timestamps use local time on unix; other
 //! platforms fall back to UTC.
 
 use std::collections::VecDeque;
@@ -63,6 +66,15 @@ impl Level {
             Level::Trace => "trace",
         }
     }
+}
+
+/// Per-instance logger tag (box.go logFactory.NewLogger):
+/// `inbound/<type>[<tag>]`, `outbound/<type>[<tag>]`,
+/// `endpoint/<type>[<tag>]`, `service/<type>[<tag>]`,
+/// `dns/<type>[<tag>]`, `provider/<type>[<tag>]`,
+/// `certificate-provider/<type>[<tag>]`.
+pub fn instance_log_tag(category: &str, type_name: &str, tag: &str) -> String {
+    format!("{category}/{type_name}[{tag}]")
 }
 
 /// Host log callback (libbox `CommandClientHandler.WriteLogs`).
@@ -654,6 +666,15 @@ mod tests {
             "1.0s"
         );
         assert_eq!(format_duration(std::time::Duration::from_secs(125)), "2m5s");
+    }
+
+    #[test]
+    fn instance_log_tag_shape() {
+        assert_eq!(
+            instance_log_tag("inbound", "socks", "in"),
+            "inbound/socks[in]"
+        );
+        assert_eq!(instance_log_tag("dns", "https", "doh"), "dns/https[doh]");
     }
 
     #[test]

@@ -173,7 +173,7 @@ async fn usage_tracker_save_load_roundtrip() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("usages.json");
-    let tracker = UsageTracker::load("ccm", path.to_str().unwrap()).unwrap();
+    let tracker = UsageTracker::load("ccm", path.to_str().unwrap(), None, String::new()).unwrap();
     tracker.add_usage(
         "claude-sonnet-4-5",
         "",
@@ -215,7 +215,7 @@ async fn usage_tracker_save_load_roundtrip() {
     assert!(value["costs"]["by_week"].is_object());
     assert!(value["costs"]["by_user_and_week"]["alice"].is_object());
     // Reload and add again: same combination accumulates.
-    let tracker = UsageTracker::load("ccm", path.to_str().unwrap()).unwrap();
+    let tracker = UsageTracker::load("ccm", path.to_str().unwrap(), None, String::new()).unwrap();
     tracker.add_usage(
         "claude-sonnet-4-5",
         "",

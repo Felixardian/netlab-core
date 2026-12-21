@@ -665,14 +665,14 @@ async fn finish_with_response(
             Ok(Some(channel)) => {
                 engine.log_tagged(
                     common::LogLevel::Info,
-                    "endpoint/openconnect",
+                    &common::instance_log_tag("endpoint", "openconnect", tag),
                     format!("openconnect endpoint {tag}: DTLS data channel established"),
                 );
                 dtls_channel = Some(channel);
             }
             Ok(None) => {
                 engine.log_tagged(
-                    common::LogLevel::Warn, "endpoint/openconnect",
+                    common::LogLevel::Warn, &common::instance_log_tag("endpoint", "openconnect", tag),
                     format!(
                         "openconnect endpoint {tag}: server did not offer DTLS-PSK, running CSTP-only"
                     ),
@@ -681,7 +681,7 @@ async fn finish_with_response(
             Err(e) => {
                 engine.log_tagged(
                     common::LogLevel::Warn,
-                    "endpoint/openconnect",
+                    &common::instance_log_tag("endpoint", "openconnect", tag),
                     format!("openconnect endpoint {tag}: DTLS failed ({e}), running CSTP-only"),
                 );
             }
@@ -701,8 +701,12 @@ async fn finish_with_response(
     let HttpConn { stream, buffer, .. } = http;
     let mut initial = response.rest;
     initial.extend_from_slice(&buffer);
-    tokio::spawn(async move {
+    let pump_engine = engine.clone();
+    let pump_log_tag = common::instance_log_tag("endpoint", "openconnect", tag);
+    common::spawn_scoped(async move {
         if let Err(e) = tunnel_pump(
+            pump_engine.clone(),
+            &pump_log_tag,
             stream,
             initial,
             inner_tx,
@@ -715,7 +719,11 @@ async fn finish_with_response(
         )
         .await
         {
-            eprintln!("openconnect tunnel pump error: {e}");
+            pump_engine.log_tagged(
+                common::LogLevel::Warn,
+                &pump_log_tag,
+                format!("openconnect tunnel pump error: {e}"),
+            );
         }
     });
     Ok(handle)
@@ -832,6 +840,8 @@ async fn establish_dtls(
 /// both channels; DTLS DPD failure drops to CSTP-only.
 #[allow(clippy::too_many_arguments)]
 async fn tunnel_pump(
+    engine: Arc<dyn DialContext>,
+    log_tag: &str,
     mut stream: BoxStream,
     initial: Vec<u8>,
     inner_tx: mpsc::Sender<Vec<u8>>,
@@ -941,7 +951,7 @@ async fn tunnel_pump(
                                     dtls_last_outbound = tokio::time::Instant::now();
                                 }
                                 Err(e) => {
-                                    eprintln!("openconnect DTLS send failed ({e}), falling back to CSTP");
+                                    engine.log_tagged(common::LogLevel::Warn, log_tag, format!("openconnect DTLS send failed ({e}), falling back to CSTP"));
                                     dtls = None;
                                 }
                             }
@@ -1003,7 +1013,7 @@ async fn tunnel_pump(
                         for (content_type, payload) in records {
                             if content_type == 21 {
                                 // Alert: drop DTLS, keep CSTP.
-                                eprintln!("openconnect DTLS alert received, falling back to CSTP");
+                                engine.log_tagged(common::LogLevel::Warn, log_tag, "openconnect DTLS alert received, falling back to CSTP".to_string());
                                 dtls = None;
                                 break;
                             }
@@ -1039,7 +1049,7 @@ async fn tunnel_pump(
                         }
                     }
                     Err(e) => {
-                        eprintln!("openconnect DTLS receive failed ({e}), falling back to CSTP");
+                        engine.log_tagged(common::LogLevel::Warn, log_tag, format!("openconnect DTLS receive failed ({e}), falling back to CSTP"));
                         dtls = None;
                     }
                 }
@@ -1056,7 +1066,7 @@ async fn tunnel_pump(
                 }
             } => {
                 if dtls_dpd_sent_at.is_some() {
-                    eprintln!("openconnect DTLS DPD timeout, falling back to CSTP");
+                    engine.log_tagged(common::LogLevel::Warn, log_tag, "openconnect DTLS DPD timeout, falling back to CSTP".to_string());
                     dtls = None;
                     dtls_dpd_sent_at = None;
                 } else if let Some(channel) = &mut dtls {

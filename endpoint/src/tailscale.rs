@@ -857,14 +857,14 @@ impl TailscaleEndpoint {
         let engine = self.engine.clone();
         let tag = self.tag.clone();
         let udp_timeout = self.udp_timeout.unwrap_or(Duration::from_secs(5 * 60));
-        let task = tokio::spawn(async move {
+        let task = common::spawn_scoped(async move {
             while let Ok((src, payload)) = conn.recv_from().await {
                 let Some(src_ip) = src.ip() else { continue };
                 let (reply_tx, mut reply_rx) =
                     tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(1024);
                 let reply_conn = conn.clone();
                 let reply_src = src.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     while let Some((_source, payload)) = reply_rx.recv().await {
                         if reply_conn.send_to(&payload, &reply_src).await.is_err() {
                             return;
@@ -876,7 +876,7 @@ impl TailscaleEndpoint {
                     return;
                 };
                 let tag = tag.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let _ = engine
                         .udp_forward(
                             &tag,
@@ -1089,7 +1089,7 @@ pub async fn start_endpoint(
         let resolver = options.domain_resolver.clone();
         let inbound = tag.clone();
         let expected = token.clone();
-        let task = tokio::spawn(async move {
+        let task = common::spawn_scoped(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
@@ -1101,7 +1101,7 @@ pub async fn start_endpoint(
                 let resolver = resolver.clone();
                 let inbound = inbound.clone();
                 let expected = expected.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let header = match read_header_line(&mut stream).await {
                         Ok(header) => header,
                         Err(_) => return,
@@ -1120,7 +1120,7 @@ pub async fn start_endpoint(
                     if network != "tcp" {
                         engine.log_tagged(
                             LogLevel::Warn,
-                            "tailscale",
+                            &common::instance_log_tag("endpoint", "tailscale", &inbound),
                             format!(
                                 "system dial {network} {address}: only tcp control dials are forwarded through detour"
                             ),
@@ -1165,7 +1165,7 @@ pub async fn start_endpoint(
                         Err(error) => {
                             engine.log_tagged(
                                 LogLevel::Warn,
-                                "tailscale",
+                                &common::instance_log_tag("endpoint", "tailscale", &inbound),
                                 format!("system dial {address}: {error}"),
                             );
                         }
@@ -1209,14 +1209,14 @@ pub async fn start_endpoint(
     if !status.auth_url.is_empty() {
         engine.log_tagged(
             LogLevel::Info,
-            &format!("endpoint/tailscale[{tag}]"),
+            &common::instance_log_tag("endpoint", "tailscale", &tag),
             format!("waiting for authentication: {}", status.auth_url),
         );
     }
     if !status.prefs_error.is_empty() {
         engine.log_tagged(
             LogLevel::Warn,
-            &format!("endpoint/tailscale[{tag}]"),
+            &common::instance_log_tag("endpoint", "tailscale", &tag),
             format!("apply prefs: {}", status.prefs_error),
         );
     }
@@ -1277,7 +1277,7 @@ pub async fn start_endpoint(
         .await?;
     let forward_engine = Arc::downgrade(&engine);
     let forward_tag = tag.clone();
-    let task = tokio::spawn(async move {
+    let task = common::spawn_scoped(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
@@ -1287,7 +1287,7 @@ pub async fn start_endpoint(
             };
             let tag = forward_tag.clone();
             let token = token.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let header = match read_header_line(&mut stream).await {
                     Ok(header) => header,
                     Err(_) => return,
@@ -1320,7 +1320,7 @@ pub async fn start_endpoint(
                     Err(error) => {
                         engine.log_tagged(
                             LogLevel::Warn,
-                            &format!("endpoint/tailscale[{tag}]"),
+                            &common::instance_log_tag("endpoint", "tailscale", &tag),
                             format!("inbound {}:{}: {error}", target.host, target.port),
                         );
                     }
@@ -1335,7 +1335,7 @@ pub async fn start_endpoint(
         let weak = Arc::downgrade(&endpoint);
         let engine = engine.clone();
         let tag = tag.clone();
-        let task = tokio::spawn(async move {
+        let task = common::spawn_scoped(async move {
             let mut last_auth_url = weak
                 .upgrade()
                 .map(|endpoint| endpoint.cached_status().auth_url)
@@ -1350,7 +1350,7 @@ pub async fn start_endpoint(
                         if !status.auth_url.is_empty() && status.auth_url != last_auth_url {
                             engine.log_tagged(
                                 LogLevel::Info,
-                                &format!("endpoint/tailscale[{tag}]"),
+                                &common::instance_log_tag("endpoint", "tailscale", &tag),
                                 format!("waiting for authentication: {}", status.auth_url),
                             );
                             last_auth_url = status.auth_url;
@@ -1364,7 +1364,7 @@ pub async fn start_endpoint(
     }
     engine.log_tagged(
         LogLevel::Info,
-        &format!("endpoint/tailscale[{tag}]"),
+        &common::instance_log_tag("endpoint", "tailscale", &tag),
         format!(
             "tsnet sidecar {} started (state: {})",
             sidecar.path.display(),
@@ -1604,9 +1604,9 @@ mod tests {
         // TCP + UDP echo servers.
         let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp_port = tcp_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok((mut stream, _)) = tcp_listener.accept().await {
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let mut buf = [0u8; 4096];
                     while let Ok(n) = stream.read(&mut buf).await {
                         if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
@@ -1618,7 +1618,7 @@ mod tests {
         });
         let udp_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let udp_port = udp_socket.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut buf = [0u8; 4096];
             while let Ok((n, peer)) = udp_socket.recv_from(&mut buf).await {
                 let _ = udp_socket.send_to(&buf[..n], peer).await;

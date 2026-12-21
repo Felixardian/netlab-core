@@ -77,6 +77,15 @@ pub struct Conditions {
     pub source_hostname: Vec<String>,
     pub rule_set: Vec<String>,
     pub rule_set_ip_cidr_match_source: bool,
+    /// DNS-rule-only (option/rule_dns.go
+    /// RuleSetIPCIDRAcceptEmpty): destination ip_cidr items
+    /// inside the referenced rule-set match when no address
+    /// is available. Forces legacy DNS mode.
+    pub rule_set_ip_cidr_accept_empty: bool,
+    /// SRS binary carried an ip_cidr item (IPSet != nil)
+    /// even when it expands to zero ranges; metadata
+    /// ContainsIPCIDRRule counts it. Not a JSON field.
+    pub ip_set_present: bool,
     pub query_type: Vec<u16>,
     pub invert: bool,
     /// AdGuard domain rules recovered from SRS binary rule-sets
@@ -98,6 +107,18 @@ pub struct Conditions {
 }
 
 impl Conditions {
+    /// route/rule/rule_set.go ContainsNonIPCIDRRule: a
+    /// headless rule is IP-only when only ip_cidr / IPSet /
+    /// invert are set; any other condition makes it non-IP.
+    pub fn has_non_ip_cidr_fields(&self) -> bool {
+        let mut probe = self.clone();
+        probe.ip_cidr.clear();
+        probe.ip_set_present = false;
+        probe.invert = false;
+        // DNS-rule-only flag, never set on headless rules.
+        probe.rule_set_ip_cidr_accept_empty = false;
+        format!("{probe:?}") != format!("{:?}", Conditions::default())
+    }
     pub fn is_empty(&self) -> bool {
         let mut empty = self.clone();
         empty.invert = false;
@@ -258,7 +279,6 @@ const UNMATCHABLE_KEYS: &[&str] = &[
     "response_answer",
     "response_ns",
     "response_extra",
-    "rule_set_ip_cidr_accept_empty",
 ];
 
 fn get_u16_list(obj: &Map<String, Value>, key: &str) -> Result<Vec<u16>, ConfigError> {
@@ -360,6 +380,9 @@ pub(crate) fn parse_conditions(
     // DNS-only `outbound` condition (option/rule_dns.go) is not
     // wired; route rules use `outbound` as the action field.
     let mut unmatchable = unmatchable;
+    if what != "dns rule" && get_bool(obj, "rule_set_ip_cidr_accept_empty") {
+        unmatchable.push("rule_set_ip_cidr_accept_empty");
+    }
     if what == "dns rule" && obj.contains_key("outbound") {
         unmatchable.push("outbound");
     }
@@ -419,10 +442,14 @@ pub(crate) fn parse_conditions(
             let n = v
                 .as_u64()
                 .ok_or_else(|| invalid(format!("{what}: ip_version must be 4 or 6")))?;
-            if n != 4 && n != 6 {
-                return Err(invalid(format!("{what}: ip_version must be 4 or 6")));
+            // ip_version 0 is the unset zero value
+            // (option/rule.go IPVersion); only >0 disables
+            // legacy DNS mode.
+            match n {
+                0 => None,
+                4 | 6 => Some(n as u8),
+                _ => return Err(invalid(format!("{what}: ip_version must be 4 or 6"))),
             }
-            Some(n as u8)
         }
         None => None,
     };
@@ -502,6 +529,9 @@ pub(crate) fn parse_conditions(
         rule_set: get_str_list(obj, "rule_set"),
         rule_set_ip_cidr_match_source: get_bool(obj, "rule_set_ip_cidr_match_source")
             || get_bool(obj, "rule_set_ipcidr_match_source"),
+        rule_set_ip_cidr_accept_empty: what == "dns rule"
+            && get_bool(obj, "rule_set_ip_cidr_accept_empty"),
+        ip_set_present: false,
         query_type,
         invert: get_bool(obj, "invert"),
         adguard_domain: Vec::new(),

@@ -304,7 +304,7 @@ impl Engine {
             if tag != base {
                 self.log_tagged(
                     common::LogLevel::Warn,
-                    "provider",
+                    &self.provider_log_tag(provider_tag),
                     format!(
                         "duplicate {} tag {base} in provider, renamed to {tag}",
                         if endpoint { "endpoint" } else { "outbound" }
@@ -663,7 +663,7 @@ impl Engine {
         for note in parsed.notes {
             self.log_tagged(
                 common::LogLevel::Warn,
-                "provider",
+                &self.provider_log_tag(provider_tag),
                 format!("provider[{provider_tag}]: {note}"),
             );
         }
@@ -794,6 +794,10 @@ impl Engine {
     /// initial load and remote initial fetch fail start on error
     /// (unless a cache file loaded), then background loops run.
     pub async fn start_providers(self: &Arc<Self>) -> Result<(), CoreError> {
+        self.scoped(Box::pin(self.start_providers_entry())).await
+    }
+
+    async fn start_providers_entry(self: &Arc<Self>) -> Result<(), CoreError> {
         if self.providers_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -864,7 +868,7 @@ impl Engine {
                     });
                     if url_mismatch {
                         self.log_tagged(
-                            common::LogLevel::Info, "provider",
+                            common::LogLevel::Info, &self.provider_log_tag(&provider.tag),
                             "cached outbound provider was downloaded from another URL, will refetch",
                         );
                     }
@@ -887,7 +891,7 @@ impl Engine {
                             if !valid {
                                 self.log_tagged(
                                     common::LogLevel::Warn,
-                                    "provider",
+                                    &self.provider_log_tag(&provider.tag),
                                     "load outbound provider cache file failed: validation failed",
                                 );
                             } else {
@@ -897,7 +901,7 @@ impl Engine {
                                         cache_is_raw = is_raw;
                                     }
                                     Err(error) => self.log_tagged(
-                                        common::LogLevel::Warn, "provider",
+                                        common::LogLevel::Warn, &self.provider_log_tag(&provider.tag),
                                         format!("restore cached outbound provider, will refetch: {error}"),
                                     ),
                                 }
@@ -913,7 +917,7 @@ impl Engine {
                                 }
                                 Err(error) => self.log_tagged(
                                     common::LogLevel::Warn,
-                                    "provider",
+                                    &self.provider_log_tag(&provider.tag),
                                     format!(
                                         "restore cached outbound provider, will refetch: {error}"
                                     ),
@@ -966,7 +970,7 @@ impl Engine {
                             Err(error) => {
                                 self.log_tagged(
                                     common::LogLevel::Warn,
-                                    "provider",
+                                    &self.provider_log_tag(&provider.tag),
                                     format!("load outbound provider initial path failed: {error}"),
                                 );
                             }
@@ -1035,7 +1039,7 @@ impl Engine {
         let weak = Arc::downgrade(self);
         let cancel = self.providers_cancel_token();
         let reset = self.provider_ticker_reset(&tag);
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             // remote.go loopUpdate: wait only the remaining
             // interval since lastUpdated; overdue (or never
             // updated) fetches immediately, then ticks.
@@ -1067,7 +1071,7 @@ impl Engine {
                 if let Err(error) = engine.fetch_remote(&tag, false).await {
                     engine.log_tagged(
                         common::LogLevel::Error,
-                        "provider",
+                        &engine.provider_log_tag(&tag),
                         format!("update outbound provider: {error}"),
                     );
                 }
@@ -1086,7 +1090,7 @@ impl Engine {
         }
         let weak = Arc::downgrade(self);
         let cancel = self.providers_cancel_token();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => return,
@@ -1111,7 +1115,7 @@ impl Engine {
         let interval = health_interval(&health_check);
         let weak = Arc::downgrade(self);
         let cancel = self.providers_cancel_token();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             loop {
                 let Some(engine) = weak.upgrade() else {
                     return;
@@ -1132,6 +1136,11 @@ impl Engine {
     /// Manual refresh (remote.go Update / local ReloadFile).
     /// Failure keeps the previous nodes.
     pub async fn refresh_provider(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
+        self.scoped(Box::pin(self.refresh_provider_entry(tag)))
+            .await
+    }
+
+    async fn refresh_provider_entry(self: &Arc<Self>, tag: &str) -> Result<(), CoreError> {
         match self.provider_kind(tag) {
             Some(ProviderKind::Remote { .. }) => {
                 // remote.go Update: ticker.Reset first (even
@@ -1154,6 +1163,14 @@ impl Engine {
     /// adapter/provider/adapter.go healthcheck: probe every node,
     /// concurrency 10, failures drop their recorded delay.
     pub async fn provider_health_check(
+        self: &Arc<Self>,
+        tag: &str,
+    ) -> Result<HashMap<String, u16>, CoreError> {
+        self.scoped(Box::pin(self.provider_health_check_entry(tag)))
+            .await
+    }
+
+    async fn provider_health_check_entry(
         self: &Arc<Self>,
         tag: &str,
     ) -> Result<HashMap<String, u16>, CoreError> {
@@ -1331,7 +1348,7 @@ impl Engine {
         let client = self.resolve_http_client(http_client, download_detour)?;
         self.log_tagged(
             common::LogLevel::Info,
-            "provider",
+            &self.provider_log_tag(tag),
             format!(
                 "provider {tag} fetch start: download_detour={} http_client={}",
                 download_detour.unwrap_or("<default>"),
@@ -1575,13 +1592,13 @@ mod tests {
         let mode = Arc::new(std::sync::Mutex::new(Mode::Serve));
         let body = Arc::new(std::sync::Mutex::new(body));
         let (req, md, bd) = (requests.clone(), mode.clone(), body.clone());
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
                 let (req, md, bd) = (req.clone(), md.clone(), bd.clone());
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let mut buf = [0u8; 4096];
                     let _ = stream.read(&mut buf).await;
                     req.fetch_add(1, AtomicOrdering::SeqCst);
@@ -1669,7 +1686,7 @@ mod tests {
         let before = server.requests.load(AtomicOrdering::SeqCst);
         let refreshing = {
             let engine = engine.clone();
-            tokio::spawn(async move { engine.refresh_provider("p").await })
+            common::spawn_scoped(async move { engine.refresh_provider("p").await })
         };
         wait_requests(&server, before + 1).await;
         engine.close_providers();
@@ -1719,6 +1736,7 @@ mod tests {
                 Some("direct"),
                 &None,
                 &cancel,
+                false,
             )
             .await
             .unwrap_err()

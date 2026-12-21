@@ -109,6 +109,10 @@ pub struct DnsState {
     /// once a second (official updates on interface events
     /// with a 1s debounce timer).
     pub(crate) network_env: Mutex<Option<(Instant, u64)>>,
+    /// Frozen legacy DNS mode (dns/router.go
+    /// legacyDNSMode/started): None until
+    /// finalize_dns_legacy_mode after rule-sets start.
+    pub(crate) legacy_mode: Mutex<Option<bool>>,
 }
 
 /// Error class for desensitized diagnostics: never log raw

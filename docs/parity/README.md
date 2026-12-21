@@ -332,3 +332,7 @@ Cloudflared inbound pure Rust QUIC+HTTP/2, token,
 edge discovery, ingress; mock edge evidence, real
 edge unverified (no token). Residual 63 -> 59
 (28/15/16/0) pending CI. NOT zero.
+Addendum 2026-12-21 (reF1nd batch 6): L5 per-instance
+log tags, D12 legacy DNS exact, C2 cert store
+per-engine, N4 NTP offset per-engine, EP5 WG workers.
+Residual 59 -> 54 (23/15/16/0) pending CI. NOT zero.

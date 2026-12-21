@@ -21,7 +21,7 @@ pub use egress::{
 };
 pub use error::{msg, CoreError};
 pub use local_dns::{LocalDnsExchangeFn, LocalDnsLookupFn, LocalDnsTransport};
-pub use log::{Level as LogLevel, LogEntry, LogSink, Logger};
+pub use log::{instance_log_tag, Level as LogLevel, LogEntry, LogSink, Logger};
 pub use platform::{
     auto_detect_interface, bind_interface, bind_tcp_listener, bind_tcp_listener_str,
     bind_tcp_listener_str_with_options, bind_tproxy_tcp, bind_tproxy_udp, bind_tproxy_writeback,
@@ -69,4 +69,8 @@ pub fn base64_encode(data: &[u8]) -> String {
     }
     out
 }
-pub use time::{set_time_offset_nanos, time_now, time_offset_nanos, unix_now_nanos, unix_now_secs};
+pub use time::{
+    current_engine_scope, spawn_local_scoped, spawn_scoped, time_now, time_offset_nanos,
+    unix_now_nanos, unix_now_secs, with_engine_scope, with_engine_scope_opt,
+    with_engine_scope_opt_local, CertRootsProvider, EngineScope, TimeOffsetState,
+};

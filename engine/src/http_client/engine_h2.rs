@@ -58,7 +58,7 @@ impl Engine {
                 if fallback && spec.method == "GET" {
                     self.log_tagged(
                         common::LogLevel::Warn,
-                        "http-client",
+                        "httpclient",
                         format!("http2 fetch failed ({e}); retrying over http/1.1"),
                     );
                     return self
@@ -145,7 +145,7 @@ impl Engine {
                         .and_then(option::parse_duration)
                         .filter(|d| !d.is_zero());
                     let ping_pong = keep_alive_period.and_then(|_| connection.ping_pong());
-                    let connection_task = tokio::spawn(async move {
+                    let connection_task = common::spawn_scoped(async move {
                         let _ = connection.await;
                     });
                     let abort_handle = connection_task.abort_handle();
@@ -160,7 +160,7 @@ impl Engine {
                         let shared = transport.shared.clone();
                         let pool_key = key.clone();
                         let pool_index = Self::pool_index(resource_download);
-                        tokio::spawn(async move {
+                        common::spawn_scoped(async move {
                             loop {
                                 tokio::time::sleep(period).await;
                                 let ping = ping_pong.ping(h2::Ping::opaque());

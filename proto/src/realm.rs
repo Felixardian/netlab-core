@@ -267,6 +267,7 @@ struct Family {
 pub async fn realm_dial(
     engine: &Arc<dyn DialContext>,
     realm: &Hy2Realm,
+    log_tag: &str,
 ) -> Result<RealmDial, CoreError> {
     // realmOpenFamilies.
     let mut specs: Vec<(&'static str, bool, SocketAddr)> = vec![
@@ -304,7 +305,7 @@ pub async fn realm_dial(
                 }
                 Err(e) => engine.log_tagged(
                     LogLevel::Warn,
-                    "inbound/hysteria2",
+                    log_tag,
                     format!("port mapping unavailable; continuing without it: {e}"),
                 ),
             }
@@ -440,7 +441,7 @@ pub fn start_realm_server(
         Arc::new(Mutex::new(HashMap::new()));
     if let Some(mut punch_rx) = demux.punch_rx.lock().unwrap().take() {
         let attempts = attempts.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Some(event) = punch_rx.recv().await {
                 let sender = attempts.lock().unwrap().get(&event.attempt_id).cloned();
                 if let Some(sender) = sender {
@@ -449,7 +450,7 @@ pub fn start_realm_server(
             }
         });
     }
-    let handle = tokio::spawn(async move {
+    let handle = common::spawn_scoped(async move {
         // Port mapping before first STUN discovery.
         if let Some(options) = port_mapping_options(&realm) {
             let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -457,10 +458,10 @@ pub fn start_realm_server(
                 Ok(mapper) => {
                     let mapper = Arc::new(mapper);
                     *state.port_mapper.lock().unwrap() = Some(mapper.clone());
-                    spawn_port_mapper_keepalive(mapper, options.lifetime);
+                    spawn_port_mapper_keepalive(engine.clone(), tag.clone(), mapper, options.lifetime);
                 }
                 Err(e) => engine.log_tagged(
-                    LogLevel::Warn, "inbound/hysteria2",
+                    LogLevel::Warn, &common::instance_log_tag("inbound", "hysteria2", &tag),
                     format!(
                         "hysteria2 inbound[{tag}] port mapping unavailable; continuing without it: {e}"
                     ),
@@ -468,7 +469,7 @@ pub fn start_realm_server(
             }
         }
         // Event stream loop runs beside heartbeat/reset.
-        let _events_task = tokio::spawn(event_stream_loop(
+        let _events_task = common::spawn_scoped(event_stream_loop(
             engine.clone(),
             realm.clone(),
             control.clone(),
@@ -494,13 +495,18 @@ pub fn start_realm_server(
     Ok(handle)
 }
 
-fn spawn_port_mapper_keepalive(mapper: Arc<PortMapper>, lifetime: Duration) {
+fn spawn_port_mapper_keepalive(
+    engine: Arc<dyn DialContext>,
+    tag: String,
+    mapper: Arc<PortMapper>,
+    lifetime: Duration,
+) {
     let lifetime = if lifetime.is_zero() {
         Duration::from_secs(600)
     } else {
         lifetime
     };
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut failing = false;
         loop {
             tokio::time::sleep(lifetime / 2).await;
@@ -509,7 +515,11 @@ fn spawn_port_mapper_keepalive(mapper: Arc<PortMapper>, lifetime: Duration) {
                 Err(e) => {
                     if !failing {
                         failing = true;
-                        eprintln!("renew port mapping: {e}");
+                        engine.log_tagged(
+                            LogLevel::Warn,
+                            &common::instance_log_tag("inbound", "hysteria2", &tag),
+                            format!("renew port mapping: {e}"),
+                        );
                     }
                 }
             }
@@ -598,7 +608,7 @@ async fn re_register(
             *state.last_published.lock().unwrap() = addresses;
             engine.log_tagged(
                 LogLevel::Info,
-                "inbound/hysteria2",
+                &common::instance_log_tag("inbound", "hysteria2", tag),
                 format!(
                     "hysteria2 inbound[{tag}] re-registered with control, session: {}",
                     registration.session_id
@@ -607,7 +617,7 @@ async fn re_register(
         }
         Err(e) => engine.log_tagged(
             LogLevel::Warn,
-            "inbound/hysteria2",
+            &common::instance_log_tag("inbound", "hysteria2", tag),
             format!("hysteria2 inbound[{tag}] re-register: {e}"),
         ),
     }
@@ -663,20 +673,20 @@ async fn handle_heartbeat(
             if text.contains("control 401/") || text.contains("control 404/") {
                 engine.log_tagged(
                     LogLevel::Warn,
-                    "inbound/hysteria2",
+                    &common::instance_log_tag("inbound", "hysteria2", tag),
                     format!("hysteria2 inbound[{tag}] session invalid, re-registering"),
                 );
                 re_register(engine, realm, control, state, tag).await;
             } else if text.contains("control 400/") {
                 engine.log_tagged(
                     LogLevel::Error,
-                    "inbound/hysteria2",
+                    &common::instance_log_tag("inbound", "hysteria2", tag),
                     format!("hysteria2 inbound[{tag}] heartbeat fatal error: {e}"),
                 );
             } else {
                 engine.log_tagged(
                     LogLevel::Error,
-                    "inbound/hysteria2",
+                    &common::instance_log_tag("inbound", "hysteria2", tag),
                     format!("hysteria2 inbound[{tag}] heartbeat: {e}"),
                 );
             }
@@ -695,7 +705,7 @@ async fn handle_reset(
 ) {
     engine.log_tagged(
         LogLevel::Info,
-        "inbound/hysteria2",
+        &common::instance_log_tag("inbound", "hysteria2", tag),
         format!("hysteria2 inbound[{tag}] network reset, re-discovering"),
     );
     if let Some((_, at)) = state.addresses.lock().unwrap().as_mut() {
@@ -704,7 +714,7 @@ async fn handle_reset(
     if let Err(e) = connect_addresses(engine, realm, state, socket, demux).await {
         engine.log_tagged(
             LogLevel::Warn,
-            "inbound/hysteria2",
+            &common::instance_log_tag("inbound", "hysteria2", tag),
             format!("hysteria2 inbound[{tag}] STUN re-discovery on reset: {e}"),
         );
         return;
@@ -733,7 +743,7 @@ async fn event_stream_loop(
         if session_id.is_empty() {
             engine.log_tagged(
                 LogLevel::Debug,
-                "inbound/hysteria2",
+                &common::instance_log_tag("inbound", "hysteria2", &tag),
                 format!("hysteria2 inbound[{tag}] no session ID, deferring event stream"),
             );
         } else {
@@ -760,7 +770,7 @@ async fn event_stream_loop(
                             Err(e) => {
                                 engine.log_tagged(
                                     LogLevel::Error,
-                                    "inbound/hysteria2",
+                                    &common::instance_log_tag("inbound", "hysteria2", &tag),
                                     format!("hysteria2 inbound[{tag}] read event stream: {e}"),
                                 );
                                 break;
@@ -770,14 +780,14 @@ async fn event_stream_loop(
                 }
                 Err(e) => engine.log_tagged(
                     LogLevel::Error,
-                    "inbound/hysteria2",
+                    &common::instance_log_tag("inbound", "hysteria2", &tag),
                     format!("hysteria2 inbound[{tag}] open event stream: {e}"),
                 ),
             }
         }
         engine.log_tagged(
             LogLevel::Info,
-            "inbound/hysteria2",
+            &common::instance_log_tag("inbound", "hysteria2", &tag),
             format!(
                 "hysteria2 inbound[{tag}] event stream disconnected, reconnecting in {backoff:?}"
             ),
@@ -800,7 +810,7 @@ fn spawn_punch_respond(
     peer_addresses: Vec<SocketAddr>,
     metadata: transport::realm::PunchMetadata,
 ) {
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let peer_addresses: Vec<SocketAddr> = if realm.ip_version != 0 {
             peer_addresses
                 .into_iter()
@@ -814,7 +824,7 @@ fn spawn_punch_respond(
             Ok(addresses) => addresses,
             Err(e) => {
                 engine.log_tagged(
-                    LogLevel::Warn, "inbound/hysteria2",
+                    LogLevel::Warn, &common::instance_log_tag("inbound", "hysteria2", &tag),
                     format!(
                         "hysteria2 inbound[{tag}] connect STUN failed; using last-known addresses: {e}"
                     ),
@@ -829,12 +839,12 @@ fn spawn_punch_respond(
             match tokio::time::timeout(Duration::from_secs(4), post).await {
                 Ok(Err(e)) => engine.log_tagged(
                     LogLevel::Warn,
-                    "inbound/hysteria2",
+                    &common::instance_log_tag("inbound", "hysteria2", &tag),
                     format!("hysteria2 inbound[{tag}] connect response post: {e}"),
                 ),
                 Err(_) => engine.log_tagged(
                     LogLevel::Warn,
-                    "inbound/hysteria2",
+                    &common::instance_log_tag("inbound", "hysteria2", &tag),
                     format!("hysteria2 inbound[{tag}] connect response post: timeout"),
                 ),
                 Ok(Ok(())) => {}
@@ -843,7 +853,7 @@ fn spawn_punch_respond(
         if candidate_punch_addrs(&peer_addresses).is_empty() {
             engine.log_tagged(
                 LogLevel::Error,
-                "inbound/hysteria2",
+                &common::instance_log_tag("inbound", "hysteria2", &tag),
                 format!("hysteria2 inbound[{tag}] punch respond: no compatible peer addresses"),
             );
             return;
@@ -871,7 +881,7 @@ fn spawn_punch_respond(
         match result {
             Ok(result) => engine.log_tagged(
                 LogLevel::Info,
-                "inbound/hysteria2",
+                &common::instance_log_tag("inbound", "hysteria2", &tag),
                 format!(
                     "hysteria2 inbound[{tag}] punch successful, peer: {}",
                     result.peer_addr
@@ -879,7 +889,7 @@ fn spawn_punch_respond(
             ),
             Err(e) => engine.log_tagged(
                 LogLevel::Error,
-                "inbound/hysteria2",
+                &common::instance_log_tag("inbound", "hysteria2", &tag),
                 format!("hysteria2 inbound[{tag}] punch respond: {e}"),
             ),
         }

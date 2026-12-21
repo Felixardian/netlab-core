@@ -40,10 +40,12 @@
 //!   On Windows there is no file bundle: system load errors
 //!   explicitly (set `store: mozilla|chrome|none` or
 //!   SSL_CERT_FILE) instead of reading the Windows store.
-//! - The installed store is a process-global slot (same
-//!   pattern as the socket protector in common::platform):
-//!   the last engine to start wins; there is no per-engine
-//!   isolation for concurrent engines in one process.
+//! - The store is per-engine: the engine installs it into
+//!   its own `common::EngineScope` (box.go registers
+//!   `adapter.CertificateStore` in the box context), and
+//!   consumers read the scope of the engine whose work is
+//!   running. No scope = official nil RootCAs = plain
+//!   system store; concurrent engines never share a store.
 //! - Roots are DER lists; trust anchors derived from them
 //!   are cached by pool content in
 //!   tls13::anchors_for_roots (single-entry cache).
@@ -271,6 +273,16 @@ impl Drop for CertificateStore {
     }
 }
 
+impl common::CertRootsProvider for CertificateStore {
+    fn roots(&self) -> Result<Arc<Vec<Vec<u8>>>, CoreError> {
+        CertificateStore::roots(self)
+    }
+
+    fn is_plain_system(&self) -> bool {
+        self.store_kind() == "system" && !self.has_custom_roots()
+    }
+}
+
 /// PEM certificate blocks, `None` when none parse (Go
 /// `AppendCertsFromPEM` returning false).
 fn parse_pem_roots(pem: &str) -> Option<Vec<Vec<u8>>> {
@@ -411,28 +423,23 @@ pub fn load_system_roots() -> Result<Vec<Vec<u8>>, CoreError> {
     }
 }
 
-// ---- process-global installed store ----
+// ---- per-engine installed store (common::EngineScope) ----
 
-fn installed_slot() -> &'static RwLock<Option<Arc<CertificateStore>>> {
-    static SLOT: OnceLock<RwLock<Option<Arc<CertificateStore>>>> = OnceLock::new();
-    SLOT.get_or_init(|| RwLock::new(None))
+/// The certificate store of the engine whose work is
+/// running on this task (`adapter.RootPoolFromContext`
+/// analog), if that engine installed one.
+pub fn current_certificate_store() -> Option<Arc<dyn common::CertRootsProvider>> {
+    common::current_engine_scope().and_then(|scope| scope.cert_store())
 }
 
-/// Install (or clear) the engine's certificate store; the
-/// last engine to start wins (see module deviations).
-pub fn install_certificate_store(store: Option<Arc<CertificateStore>>) {
-    *installed_slot().write().unwrap() = store;
-}
-
-pub fn current_certificate_store() -> Option<Arc<CertificateStore>> {
-    installed_slot().read().unwrap().clone()
-}
-
-/// Roots for a TLS client with no per-outbound custom roots:
-/// the installed store, else a lazy plain-system default
-/// (dials made without an engine, e.g. direct proto tests).
-pub fn default_roots() -> Result<Arc<Vec<Vec<u8>>>, CoreError> {
-    if let Some(store) = current_certificate_store() {
+/// Roots for a TLS client with no per-outbound custom roots
+/// in an explicit engine scope: that engine's installed
+/// store, else a lazy plain-system default (official nil
+/// RootCAs resolving the system pool at verify time).
+pub fn roots_for_scope(
+    scope: Option<&common::EngineScope>,
+) -> Result<Arc<Vec<Vec<u8>>>, CoreError> {
+    if let Some(store) = scope.and_then(|scope| scope.cert_store()) {
         return store.roots();
     }
     static DEFAULT_STORE: OnceLock<Arc<CertificateStore>> = OnceLock::new();
@@ -441,6 +448,14 @@ pub fn default_roots() -> Result<Arc<Vec<Vec<u8>>>, CoreError> {
             .expect("plain system store construction cannot fail")
     });
     store.roots()
+}
+
+/// Roots for a TLS client with no per-outbound custom roots:
+/// the current task's engine store, else the plain system
+/// store (dials made without an engine, e.g. direct proto
+/// tests).
+pub fn default_roots() -> Result<Arc<Vec<Vec<u8>>>, CoreError> {
+    roots_for_scope(common::current_engine_scope().as_ref())
 }
 
 /// rustls root store built from DER roots (DNS/processing
@@ -552,6 +567,35 @@ mod tests {
         store.reload().unwrap();
         assert_eq!(store.roots().unwrap().len(), 2);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn roots_are_per_engine_scope() {
+        // C2: two engines in one process keep separate
+        // stores; installing the second must not replace
+        // the first (old process-global slot: last wins).
+        let scope_a = common::EngineScope::new();
+        let scope_b = common::EngineScope::new();
+        scope_a.set_cert_store(Some(CertificateStore::new(options("none"), None).unwrap()));
+        scope_b.set_cert_store(Some(
+            CertificateStore::new(options("mozilla"), None).unwrap(),
+        ));
+        assert!(roots_for_scope(Some(&scope_a)).unwrap().is_empty());
+        assert_eq!(roots_for_scope(Some(&scope_b)).unwrap().len(), 173);
+        // Task-local resolution follows the running engine.
+        assert!(scope_a.sync_scope(|| default_roots().unwrap().is_empty()));
+        assert_eq!(scope_b.sync_scope(|| default_roots().unwrap().len()), 173);
+        // No scope: plain system default, never engine B's
+        // Mozilla pool by virtue of starting last. (System
+        // bundle may be absent on some hosts; then it errors
+        // explicitly instead of borrowing a store.)
+        if let Ok(roots) = default_roots() {
+            assert_ne!(roots.len(), 173);
+        }
+        assert!(current_certificate_store().is_none());
+        assert!(scope_a
+            .sync_scope(current_certificate_store)
+            .is_some_and(|store| !store.is_plain_system()));
     }
 
     #[test]

@@ -10,6 +10,14 @@ impl Engine {
     /// ListenPacket). Reject/hijack-dns route actions error here;
     /// inbounds handle hijack-dns themselves.
     pub async fn listen_packet(self: &Arc<Self>, target: &Target) -> Result<PacketConn, CoreError> {
+        self.scoped(Box::pin(self.listen_packet_entry(target)))
+            .await
+    }
+
+    async fn listen_packet_entry(
+        self: &Arc<Self>,
+        target: &Target,
+    ) -> Result<PacketConn, CoreError> {
         if GROUP_CHAIN.try_with(|_| ()).is_ok() {
             return self.listen_packet_routed(target).await;
         }
@@ -69,7 +77,7 @@ impl Engine {
                 .map_err(|error| {
                     self.log_tagged(
                         common::LogLevel::Warn,
-                        "router",
+                        &self.outbound_log_tag(&leaf),
                         format!(
                             "udp listen {}:{} via {leaf} failed: {error}",
                             udp_target.host, udp_target.port

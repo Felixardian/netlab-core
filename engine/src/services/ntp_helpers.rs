@@ -32,19 +32,6 @@ pub(crate) fn ntp_next_tick(tick: u128, elapsed: Duration, interval: Duration) -
     }
 }
 
-pub(crate) fn apply_offset(now: SystemTime, offset_nanos: i64) -> SystemTime {
-    // Checked: a bogus server can report an offset near the
-    // i64-nanosecond range; upstream time.Add saturates
-    // instead of panicking.
-    if offset_nanos >= 0 {
-        now.checked_add(Duration::from_nanos(offset_nanos as u64))
-            .unwrap_or(now)
-    } else {
-        now.checked_sub(Duration::from_nanos(offset_nanos.unsigned_abs()))
-            .unwrap_or(now)
-    }
-}
-
 /// sing `common/ntp` TimeLayout in local time:
 /// "2006-01-02 15:04:05 -0700".
 pub(crate) fn format_ntp_time(now: SystemTime) -> String {

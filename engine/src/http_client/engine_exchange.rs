@@ -166,7 +166,7 @@ impl Engine {
         };
         self.log_tagged(
             common::LogLevel::Info,
-            "http-client",
+            "httpclient",
             format!(
                 "fetch dial {host}:{port} via {detour_desc} tcp {}ms",
                 dial_start.elapsed().as_millis()

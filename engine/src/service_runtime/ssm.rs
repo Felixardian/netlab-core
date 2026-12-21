@@ -481,14 +481,19 @@ pub(crate) fn ssm_save_cache(routes: &[(String, Arc<SsmState>)], path: &str) {
     let _ = std::fs::write(path, encoded);
 }
 
-pub(crate) fn ssm_load_cache(engine: &Engine, routes: &[(String, Arc<SsmState>)], path: &str) {
+pub(crate) fn ssm_load_cache(
+    engine: &Engine,
+    service_tag: &str,
+    routes: &[(String, Arc<SsmState>)],
+    path: &str,
+) {
     let raw = match std::fs::read(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
             engine.log_tagged(
                 LogLevel::Error,
-                "service/ssm-api",
+                &common::instance_log_tag("service", "ssm-api", service_tag),
                 format!("load cache: {e}, saving disabled"),
             );
             return;
@@ -504,7 +509,7 @@ pub(crate) fn ssm_load_cache(engine: &Engine, routes: &[(String, Arc<SsmState>)]
             let _ = std::fs::remove_file(path);
             engine.log_tagged(
                 LogLevel::Error,
-                "service/ssm-api",
+                &common::instance_log_tag("service", "ssm-api", service_tag),
                 format!("load cache: {e}, saving disabled"),
             );
             return;
@@ -615,11 +620,11 @@ pub(crate) async fn start_ssm_api(
     }
     let routes = Arc::new(routes);
     if let Some(path) = &service.cache_path {
-        ssm_load_cache(engine, &routes, path);
+        ssm_load_cache(engine, &service.tag, &routes, path);
         // service/ssmapi/server.go saves every minute.
         let routes = routes.clone();
         let path = path.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             loop {
                 tick.tick().await;

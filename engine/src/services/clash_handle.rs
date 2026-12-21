@@ -449,7 +449,7 @@ impl Engine {
                         .await;
                     let _ = stream.flush().await;
                     self.log_tagged(LogLevel::Info, "clash-api", "sing-box restarting");
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         restart_process();
                     });

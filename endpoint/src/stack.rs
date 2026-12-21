@@ -238,7 +238,7 @@ impl StackHandle {
         let (conn, inject_tx, mut out_rx) = channel_pair();
         let cmd_tx = self.cmd_tx.clone();
         let local_port = registration.local_port;
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Some((dst, payload)) = out_rx.recv().await {
                 if cmd_tx
                     .send(Cmd::SendUdp {
@@ -254,7 +254,7 @@ impl StackHandle {
             }
         });
         let mut reg_rx = registration.rx;
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Some((src, payload)) = reg_rx.recv().await {
                 if inject_tx.send((src, payload)).await.is_err() {
                     break;
@@ -323,22 +323,29 @@ pub fn start_stack(
         mtu,
         flow_port: flow_port.clone(),
     });
+    // Dedicated stack thread: carry the starting engine's
+    // scope across so forwarder dials and inner-stack work
+    // resolve that engine's store/clock.
+    let scope = common::current_engine_scope();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("endpoint stack runtime");
-        runtime.block_on(run_stack(
-            tag,
-            addresses,
-            mtu,
-            udp_timeout,
-            forwarder,
-            packet_out,
-            cmd_rx,
-            inner_rx,
-            stack_options,
-            flow_port,
+        runtime.block_on(common::with_engine_scope_opt(
+            scope,
+            Box::pin(run_stack(
+                tag,
+                addresses,
+                mtu,
+                udp_timeout,
+                forwarder,
+                packet_out,
+                cmd_rx,
+                inner_rx,
+                stack_options,
+                flow_port,
+            )),
         ));
     });
     (handle, inner_tx)
@@ -512,7 +519,7 @@ async fn run_stack(
                 engine.forget(id);
                 if let Some(flow) = flows.remove(&id) {
                     let to_bridge = flow.to_bridge;
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         let _ = to_bridge.send(Vec::new()).await;
                     });
                 }
@@ -762,7 +769,7 @@ fn handle_inner(
             let reply_tx = udp_nat.entry(client).or_insert_with(|| {
                 let (tx, mut rx) = mpsc::channel::<(UdpAddr, Vec<u8>)>(1024);
                 let udp_reply_tx = udp_reply_tx.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     while let Some((source, payload)) = rx.recv().await {
                         if udp_reply_tx
                             .send((client, orig_dst, source, payload))
@@ -784,7 +791,7 @@ fn handle_inner(
             let dst = UdpAddr::new(host_flow_dst(local_ips, parsed.dst), dst_port);
             let payload = payload[8..].to_vec();
             let sink = ReplySink::Channel(reply_tx.clone());
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 let _ = engine
                     .udp_forward(
                         &inbound, client, &dst, &payload, timeout, mapping, filtering, nat_max,
@@ -832,7 +839,7 @@ fn handle_inner(
                             },
                         };
                         let tag = tag.to_string();
-                        tokio::spawn(async move {
+                        common::spawn_scoped(async move {
                             match engine.dial(&target).await {
                                 Ok(upstream) => {
                                     let (mut a_read, mut a_write) = tokio::io::split(stream);
@@ -885,7 +892,7 @@ fn handle_inner(
                 let inbound = forwarder.inbound.clone();
                 let packet_out = packet_out.clone();
                 let (src, dst) = (parsed.src, parsed.dst);
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     if let Ok(Some(reply)) = engine
                         .icmp_echo(&inbound, src, dst, identifier, sequence, &data)
                         .await
@@ -909,7 +916,7 @@ fn bridge_stream(
     to_stack: mpsc::Sender<FlowMsg>,
 ) -> BoxStream {
     let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut buf = vec![0u8; 16 * 1024];
         let mut stack_eof = false;
         loop {

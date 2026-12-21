@@ -287,7 +287,7 @@ impl Engine {
                 Some(OutboundKind::Bridge { .. }) => {
                     if self.is_local_destination(dst_ip) {
                         self.log_tagged(
-                            common::LogLevel::Warn, "router",
+                            common::LogLevel::Warn, &common::instance_log_tag("outbound", "bridge", &leaf),
                             format!(
                                 "rejected connection to local destination {dst_ip}: traffic to local addresses is not supported by bridge, exclude them in route rules"
                             ),
@@ -336,7 +336,7 @@ impl Engine {
             Ok(destination) => destination,
             Err(error) => {
                 self.log_tagged(
-                    common::LogLevel::Debug, "router",
+                    common::LogLevel::Debug, &self.outbound_log_tag(&leaf),
                     format!(
                         "pre-match flow destination {}:{} via {leaf} unresolved ({error}), accepting to L4",
                         target.host, target.port

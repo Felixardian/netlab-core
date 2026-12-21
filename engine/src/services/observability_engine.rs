@@ -78,10 +78,10 @@ impl Engine {
             format!("debug HTTP server listening at {addr}"),
         );
         let engine = self.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let engine = engine.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     engine.handle_debug_http(stream).await;
                 });
             }

@@ -50,6 +50,8 @@ pub(crate) struct UsageState {
 pub(crate) struct UsageTracker {
     pub(crate) kind: String,
     pub(crate) path: String,
+    pub(crate) logger: Option<Arc<common::Logger>>,
+    pub(crate) log_tag: String,
     pub(crate) state: Mutex<UsageState>,
     /// (last save time, a delayed save is pending)
     pub(crate) save_state: Mutex<(Option<Instant>, bool)>,

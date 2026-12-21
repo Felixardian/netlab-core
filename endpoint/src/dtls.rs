@@ -1251,7 +1251,7 @@ mod tests {
             let (client_transport, server_transport, psk) = channel_pair();
             let app_id = vec![0xaau8; 16];
             let server_psk = psk.clone();
-            let server = tokio::spawn(async move {
+            let server = common::spawn_scoped(async move {
                 server_handshake(
                     &server_transport,
                     &server_psk,

@@ -8,6 +8,7 @@ use super::*;
 
 pub(crate) struct CredentialProxy {
     pub(crate) kind: String,
+    pub(crate) tag: String,
     pub(crate) credential_path: String,
     pub(crate) users: Vec<(String, String)>,
     pub(crate) headers: Vec<(String, String)>,
@@ -25,6 +26,9 @@ pub(crate) struct CredentialProxy {
 }
 
 impl CredentialProxy {
+    pub(crate) fn log_tag(&self) -> String {
+        common::instance_log_tag("service", &self.kind, &self.tag)
+    }
     pub(crate) fn default_credential_path(&self) -> String {
         if let Some(path) = &self.credential_path_opt() {
             return path.clone();
@@ -163,7 +167,7 @@ impl CredentialProxy {
         if let Err(e) = std::fs::write(&path, encoded) {
             engine.log_tagged(
                 LogLevel::Warn,
-                "service/ccm",
+                &self.log_tag(),
                 format!("persist refreshed token: {e}"),
             );
         } else {

@@ -162,6 +162,36 @@ async fn wireguard_system_unimplemented_at_start() {
 }
 
 #[tokio::test]
+async fn wireguard_negative_workers_errors_at_start() {
+    // wireguard-go NewDevice panics on negative workers
+    // (WaitGroup.Add); here it is an explicit start error.
+    // workers: 0 = available parallelism, N = N encryption +
+    // N decryption workers (endpoint unit tests cover the
+    // concurrent pools).
+    let (_, client_priv, _) = keypair(7);
+    let (_, _, peer_pub) = keypair(8);
+    let json = format!(
+        r#"{{
+          "endpoints": [{{
+            "type": "wireguard", "tag": "wg", "workers": -1,
+            "address": ["10.0.0.2/24"],
+            "private_key": "{client_priv}",
+            "peers": [{{
+              "address": "127.0.0.1", "port": 51820,
+              "public_key": "{peer_pub}",
+              "allowed_ips": ["0.0.0.0/0"]
+            }}]
+          }}],
+          "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "route": {{"final": "wg"}}
+        }}"#
+    );
+    let engine = Engine::new(option::parse(&json).unwrap());
+    let err = engine.start_endpoints().await.err().unwrap().to_string();
+    assert!(err.contains("workers must not be negative"), "{err}");
+}
+
+#[tokio::test]
 async fn wireguard_on_demand_and_gso_start_userspace() {
     // on_demand runs the controller (keep-idle default true);
     // gso is system-device-only upstream, userspace no-op.

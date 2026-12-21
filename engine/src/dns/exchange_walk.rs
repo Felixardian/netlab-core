@@ -488,6 +488,10 @@ impl Engine {
             if strategy_rejects(strategy.as_deref(), qtype) {
                 return Ok(query.response_to(0));
             }
+            if server.is_none() {
+                // Implicit local transport (box.go dns/local).
+                owned.server_log_tag = Some("dns/local".to_string());
+            }
             let ctx = owned.query_ctx();
             let mut response = match &server {
                 Some(tag) => engine.exchange_via(&query, tag, &ctx).await?,

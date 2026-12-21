@@ -545,6 +545,7 @@ impl Engine {
                         realm: realm.as_ref(),
                         bbr_profile: &bbr_profile,
                         brutal_debug,
+                        log_tag: common::instance_log_tag("outbound", "hysteria2", tag),
                     },
                     target,
                 )

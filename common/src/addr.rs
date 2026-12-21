@@ -91,6 +91,11 @@ pub struct TargetMeta {
     /// `ip_accept_any` as a destination-address group item
     /// (only set together with `destination_ip_or_domain`).
     pub ip_accept_any: bool,
+    /// rule_set_ip_cidr_accept_empty while matching inside
+    /// the referenced rule-set (route/rule/
+    /// rule_item_cidr.go): destination ip_cidr items match
+    /// when no destination/response address is available.
+    pub ip_cidr_accept_empty: bool,
     pub udp_timeout: Option<std::time::Duration>,
     pub tls_fragment: bool,
     pub tls_fragment_fallback_delay: Option<std::time::Duration>,

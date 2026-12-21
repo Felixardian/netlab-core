@@ -62,6 +62,23 @@ impl Engine {
         ),
         CoreError,
     > {
+        // Whole startup (services/providers/endpoints/
+        // inbounds and everything they spawn via
+        // spawn_scoped) runs in this engine's scope.
+        self.scoped(Box::pin(self.start_with_platform_entry(platform)))
+            .await
+    }
+
+    async fn start_with_platform_entry(
+        self: &Arc<Self>,
+        platform: Option<Arc<dyn adapter::TunPlatform>>,
+    ) -> Result<
+        (
+            HashMap<String, SocketAddr>,
+            HashMap<String, proto::inbound::tun::TunHandle>,
+        ),
+        CoreError,
+    > {
         // route.auto_detect_interface: egress control through the
         // host platform (protect callback / default-interface
         // binding, common::platform). Set before any service or
@@ -125,6 +142,10 @@ impl Engine {
         let result = self.start_rule_sets().await;
         self.log_startup_stage("rule-sets", stage, &result);
         result?;
+        // DNS legacy mode resolves with rule-set metadata
+        // loaded and freezes here (dns/router.go Start);
+        // later metadata updates are validated against it.
+        self.finalize_dns_legacy_mode()?;
         let stage = std::time::Instant::now();
         self.log_tagged(
             common::LogLevel::Info,

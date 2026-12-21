@@ -2047,7 +2047,7 @@ pub(super) fn verified_bridge(
     let wr = std::sync::Arc::new(tokio::sync::Mutex::new(wr));
     let (mut app_rd, mut app_wr) = tokio::io::split(bridge);
     let wr_write = wr.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut buf = [0u8; MAX_PLAINTEXT];
         loop {
             match app_rd.read(&mut buf).await {
@@ -2072,7 +2072,7 @@ pub(super) fn verified_bridge(
         }
         let _ = wr_write.lock().await.shutdown().await;
     });
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         // First inner payload already consumed by the server-side
         // switch (copyByFrameUntilHMACMatches clientFirstFrame).
         if !initial.is_empty() && app_wr.write_all(&initial).await.is_err() {

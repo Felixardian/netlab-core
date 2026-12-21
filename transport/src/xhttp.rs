@@ -221,6 +221,7 @@ pub async fn xhttp_h3_dial(
                     bps: options.quic_up.saturating_mul(8),
                     debug: false,
                     logger: None,
+                    log_tag: String::new(),
                 },
             ));
         }
@@ -268,7 +269,7 @@ pub async fn xhttp_h3_dial(
     let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
         .await
         .map_err(|e| msg(format!("xhttp h3 handshake: {e}")))?;
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
     Ok(H3Client {
@@ -320,7 +321,7 @@ fn spawn_upload_h3(
     // upload's lifetime; dropping H3Client closes it.
     guard: Option<H3Client>,
 ) {
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let _guard = guard;
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -343,7 +344,7 @@ fn spawn_upload_h3(
 
 /// Drain an h3 response we do not read (stream-up upload leg).
 fn spawn_drain_h3(mut recv: H3RecvHalf, guard: Option<H3Client>) {
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let _guard = guard;
         if recv.recv_response().await.is_ok() {
             while let Ok(Some(_)) = recv.recv_data().await {}
@@ -1107,7 +1108,7 @@ fn spawn_upload_h2(
     mut app_rd: tokio::io::ReadHalf<tokio::io::DuplexStream>,
     mut send_stream: h2::SendStream<bytes::Bytes>,
 ) {
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -1129,7 +1130,7 @@ fn spawn_upload_h2(
 /// Drain an h2 response we do not read (stream-up upload leg:
 /// the 200 head, then padding/empty body until upload ends).
 fn spawn_drain_h2(response: h2::client::ResponseFuture) {
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         if let Ok(response) = response.await {
             let mut body = response.into_body();
             while let Some(Ok(data)) = body.data().await {
@@ -1183,7 +1184,7 @@ pub async fn xhttp_wrap(
         // Response head read in the download pump so upload can
         // proceed concurrently (client.go openStream returns at
         // GotConn, before the response).
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             match response.await {
                 Ok(response) if response.status().is_success() => {
                     pump_download_h2(response.into_body(), app_wr).await;
@@ -1204,7 +1205,7 @@ pub async fn xhttp_wrap(
     // peeking with a short timeout is racy, so just bridge.
     let mut app_rd = app_rd;
     let (mut rd, mut wr) = tokio::io::split(stream);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match app_rd.read(&mut buf).await {
@@ -1219,7 +1220,7 @@ pub async fn xhttp_wrap(
         let _ = wr.write_all(b"0\r\n\r\n").await;
         let _ = wr.shutdown().await;
     });
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         match read_response_head(&mut rd).await {
             Ok((status, headers, leftover)) if (200..300).contains(&status) => {
                 pump_download(rd, &headers, leftover, app_wr).await;
@@ -1259,7 +1260,7 @@ pub async fn xhttp_wrap_h3(
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (app_rd, app_wr) = tokio::io::split(bridge);
     spawn_upload_h3(app_rd, send, Some(client));
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         match recv.recv_response().await {
             Ok(response) if response.status().is_success() => {
                 pump_download_h3(recv, app_wr).await;
@@ -1482,7 +1483,7 @@ where
                 response.status()
             )));
         }
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let _client = client;
             pump_download_h3(recv, app_wr).await;
         });
@@ -1498,7 +1499,7 @@ where
                 response.status()
             )));
         }
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             pump_download_h2(response.into_body(), app_wr).await;
         });
     } else if let XHttpDialed::Tcp(mut download_stream, _) = download_dialed {
@@ -1511,7 +1512,7 @@ where
                 "xhttp transport: download unexpected status {status}"
             )));
         }
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             pump_download(download_stream, &headers, leftover, app_wr).await;
         });
     }
@@ -1551,7 +1552,7 @@ where
             return Ok(Box::pin(app));
         }
         upload.write_all(req.to_h1(true, None).as_bytes()).await?;
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut buf = [0u8; 16 * 1024];
             loop {
                 match app_rd.read(&mut buf).await {
@@ -1588,310 +1589,326 @@ where
             options.uplink_data_key.clone()
         };
         let limits = xmux_limits(&options);
+        // The packet-up dials run on a dedicated thread;
+        // carry this engine's scope across (cert store /
+        // NTP clock for the TLS legs it dials).
+        let scope = common::current_engine_scope();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("xhttp packet-up runtime");
             let local = tokio::task::LocalSet::new();
-            local.block_on(&runtime, async move {
-                let dial = std::rc::Rc::new(std::cell::RefCell::new(dial));
-                let pool: std::rc::Rc<std::cell::RefCell<Vec<PooledConn>>> =
-                    std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.parallel));
-                let failed = std::rc::Rc::new(std::cell::Cell::new(false));
-                let mut seq: u64 = 0;
-                let mut buf = vec![0u8; max_post.min(64 * 1024)];
-                let mut last_post: Option<std::time::Instant> = None;
-                'read: loop {
-                    let n = match app_rd.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    let mut offset = 0;
-                    while offset < n {
-                        if failed.get() {
-                            break 'read;
-                        }
-                        let take = if chunk_size > 0 {
-                            (chunk_size as usize).min(n - offset)
-                        } else {
-                            n - offset
+            local.block_on(
+                &runtime,
+                common::with_engine_scope_opt_local(scope, async move {
+                    let dial = std::rc::Rc::new(std::cell::RefCell::new(dial));
+                    let pool: std::rc::Rc<std::cell::RefCell<Vec<PooledConn>>> =
+                        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                    let semaphore =
+                        std::sync::Arc::new(tokio::sync::Semaphore::new(limits.parallel));
+                    let failed = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let mut seq: u64 = 0;
+                    let mut buf = vec![0u8; max_post.min(64 * 1024)];
+                    let mut last_post: Option<std::time::Instant> = None;
+                    'read: loop {
+                        let n = match app_rd.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
                         };
-                        let payload = buf[offset..offset + take].to_vec();
-                        offset += take;
-                        // sc_min_posts_interval_ms pacing between
-                        // POST starts (xhttp.go runPacketUp).
-                        if min_interval_ms > 0 {
-                            if let Some(last) = last_post {
-                                let wait = std::time::Duration::from_millis(min_interval_ms)
-                                    .saturating_sub(last.elapsed());
-                                if !wait.is_zero() {
-                                    tokio::time::sleep(wait).await;
+                        let mut offset = 0;
+                        while offset < n {
+                            if failed.get() {
+                                break 'read;
+                            }
+                            let take = if chunk_size > 0 {
+                                (chunk_size as usize).min(n - offset)
+                            } else {
+                                n - offset
+                            };
+                            let payload = buf[offset..offset + take].to_vec();
+                            offset += take;
+                            // sc_min_posts_interval_ms pacing between
+                            // POST starts (xhttp.go runPacketUp).
+                            if min_interval_ms > 0 {
+                                if let Some(last) = last_post {
+                                    let wait = std::time::Duration::from_millis(min_interval_ms)
+                                        .saturating_sub(last.elapsed());
+                                    if !wait.is_zero() {
+                                        tokio::time::sleep(wait).await;
+                                    }
                                 }
                             }
-                        }
-                        last_post = Some(std::time::Instant::now());
-                        let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                            break 'read;
-                        };
-                        let this_seq = seq;
-                        seq += 1;
-                        let dial = dial.clone();
-                        let pool = pool.clone();
-                        let failed = failed.clone();
-                        let options = options.clone();
-                        let host = host.clone();
-                        let session = session.clone();
-                        let method = method.clone();
-                        let data_placement = data_placement.clone();
-                        let data_key = data_key.clone();
-                        let h_max_request_times = limits.h_max_request_times;
-                        let h_max_reusable_secs = limits.h_max_reusable_secs;
-                        let idle_timeout = limits.idle_timeout;
-                        tokio::task::spawn_local(async move {
-                            let _permit = permit;
-                            // Checkout a reusable pooled
-                            // connection (mux.go getXmuxClient
-                            // pruning), else dial fresh.
-                            let pooled = {
-                                let mut pool = pool.borrow_mut();
-                                pool.retain(|conn| conn.reusable(idle_timeout));
-                                pool.pop()
+                            last_post = Some(std::time::Instant::now());
+                            let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                                break 'read;
                             };
-                            let mut conn = match pooled {
-                                Some(conn) => conn,
-                                None => {
-                                    let dial_future = {
-                                        let mut dial = dial.borrow_mut();
-                                        dial()
-                                    };
-                                    let Ok(dialed) = dial_future.await else {
-                                        failed.set(true);
-                                        return;
-                                    };
-                                    let transport = match dialed {
-                                        XHttpDialed::H3(client) => PooledTransport::H3(client),
-                                        XHttpDialed::Tcp(stream, XHttpVersion::H2) => {
-                                            match crate::stream::h2_client(stream, "", "").await {
-                                                Ok(send_request) => {
-                                                    PooledTransport::H2(send_request)
-                                                }
-                                                Err(_) => {
-                                                    failed.set(true);
-                                                    return;
+                            let this_seq = seq;
+                            seq += 1;
+                            let dial = dial.clone();
+                            let pool = pool.clone();
+                            let failed = failed.clone();
+                            let options = options.clone();
+                            let host = host.clone();
+                            let session = session.clone();
+                            let method = method.clone();
+                            let data_placement = data_placement.clone();
+                            let data_key = data_key.clone();
+                            let h_max_request_times = limits.h_max_request_times;
+                            let h_max_reusable_secs = limits.h_max_reusable_secs;
+                            let idle_timeout = limits.idle_timeout;
+                            common::spawn_local_scoped(async move {
+                                let _permit = permit;
+                                // Checkout a reusable pooled
+                                // connection (mux.go getXmuxClient
+                                // pruning), else dial fresh.
+                                let pooled = {
+                                    let mut pool = pool.borrow_mut();
+                                    pool.retain(|conn| conn.reusable(idle_timeout));
+                                    pool.pop()
+                                };
+                                let mut conn = match pooled {
+                                    Some(conn) => conn,
+                                    None => {
+                                        let dial_future = {
+                                            let mut dial = dial.borrow_mut();
+                                            dial()
+                                        };
+                                        let Ok(dialed) = dial_future.await else {
+                                            failed.set(true);
+                                            return;
+                                        };
+                                        let transport = match dialed {
+                                            XHttpDialed::H3(client) => PooledTransport::H3(client),
+                                            XHttpDialed::Tcp(stream, XHttpVersion::H2) => {
+                                                match crate::stream::h2_client(stream, "", "").await
+                                                {
+                                                    Ok(send_request) => {
+                                                        PooledTransport::H2(send_request)
+                                                    }
+                                                    Err(_) => {
+                                                        failed.set(true);
+                                                        return;
+                                                    }
                                                 }
                                             }
+                                            XHttpDialed::Tcp(stream, _) => {
+                                                PooledTransport::H1(stream)
+                                            }
+                                        };
+                                        let left_requests = rand_range(h_max_request_times, (0, 0));
+                                        let reusable_secs = rand_range(h_max_reusable_secs, (0, 0));
+                                        PooledConn {
+                                            transport,
+                                            left_requests: if left_requests > 0 {
+                                                left_requests
+                                            } else {
+                                                i64::MAX
+                                            },
+                                            unreusable_at: (reusable_secs > 0).then(|| {
+                                                std::time::Instant::now()
+                                                    + std::time::Duration::from_secs(
+                                                        reusable_secs as u64,
+                                                    )
+                                            }),
+                                            last_used: std::time::Instant::now(),
                                         }
-                                        XHttpDialed::Tcp(stream, _) => PooledTransport::H1(stream),
-                                    };
-                                    let left_requests = rand_range(h_max_request_times, (0, 0));
-                                    let reusable_secs = rand_range(h_max_reusable_secs, (0, 0));
-                                    PooledConn {
-                                        transport,
-                                        left_requests: if left_requests > 0 {
-                                            left_requests
-                                        } else {
-                                            i64::MAX
-                                        },
-                                        unreusable_at: (reusable_secs > 0).then(|| {
-                                            std::time::Instant::now()
-                                                + std::time::Duration::from_secs(
-                                                    reusable_secs as u64,
-                                                )
-                                        }),
-                                        last_used: std::time::Instant::now(),
-                                    }
-                                }
-                            };
-                            let (extra, body): (Vec<(String, String)>, Vec<u8>) =
-                                match data_placement.as_str() {
-                                    "" | "body" | "auto" => (Vec::new(), payload),
-                                    "header" => (
-                                        vec![(
-                                            data_key.clone(),
-                                            crate::stream::base64_url_encode(&payload),
-                                        )],
-                                        Vec::new(),
-                                    ),
-                                    "cookie" => (
-                                        vec![(
-                                            "Cookie".to_string(),
-                                            format!(
-                                                "{data_key}={}",
-                                                crate::stream::base64_url_encode(&payload)
-                                            ),
-                                        )],
-                                        Vec::new(),
-                                    ),
-                                    _ => {
-                                        failed.set(true);
-                                        return;
                                     }
                                 };
-                            let Ok(req) = build_request(
-                                &options,
-                                &method,
-                                &host,
-                                Some(&session),
-                                Some(this_seq),
-                                upload_content_type(&options),
-                                &extra,
-                            ) else {
-                                failed.set(true);
-                                return;
-                            };
-                            conn.left_requests -= 1;
-                            // One packet-up POST: an h2 stream
-                            // on the pooled connection, or an
-                            // HTTP/1.1 request on the keep-alive
-                            // stream. Keep the connection for
-                            // reuse after a drained 200 unless
-                            // the server asked to close it.
-                            let reusable = match &mut conn.transport {
-                                PooledTransport::H2(send_request) => {
-                                    let sent = h2_send_request(
-                                        send_request,
-                                        &req,
-                                        Some(body.len()),
-                                        body.is_empty(),
-                                    )
-                                    .await;
-                                    let Ok((response, mut send_stream)) = sent else {
-                                        failed.set(true);
-                                        return;
-                                    };
-                                    if !body.is_empty()
-                                        && send_stream
-                                            .send_data(bytes::Bytes::from(body), true)
-                                            .is_err()
-                                    {
-                                        failed.set(true);
-                                        return;
-                                    }
-                                    match response.await {
-                                        Ok(response) if response.status().is_success() => {
-                                            let mut resp_body = response.into_body();
-                                            let mut drained = true;
-                                            while let Some(data) = resp_body.data().await {
-                                                match data {
-                                                    Ok(data) => {
-                                                        let _ = resp_body
-                                                            .flow_control()
-                                                            .release_capacity(data.len());
-                                                    }
-                                                    Err(_) => {
-                                                        drained = false;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            drained
-                                        }
+                                let (extra, body): (Vec<(String, String)>, Vec<u8>) =
+                                    match data_placement.as_str() {
+                                        "" | "body" | "auto" => (Vec::new(), payload),
+                                        "header" => (
+                                            vec![(
+                                                data_key.clone(),
+                                                crate::stream::base64_url_encode(&payload),
+                                            )],
+                                            Vec::new(),
+                                        ),
+                                        "cookie" => (
+                                            vec![(
+                                                "Cookie".to_string(),
+                                                format!(
+                                                    "{data_key}={}",
+                                                    crate::stream::base64_url_encode(&payload)
+                                                ),
+                                            )],
+                                            Vec::new(),
+                                        ),
                                         _ => {
                                             failed.set(true);
                                             return;
                                         }
-                                    }
-                                }
-                                PooledTransport::H3(client) => {
-                                    let sent =
-                                        h3_send_request(client, &req, Some(body.len())).await;
-                                    let Ok((mut send, mut recv)) = sent else {
-                                        failed.set(true);
-                                        return;
                                     };
-                                    if !body.is_empty()
-                                        && send.send_data(bytes::Bytes::from(body)).await.is_err()
-                                    {
-                                        failed.set(true);
-                                        return;
-                                    }
-                                    if send.finish().await.is_err() {
-                                        failed.set(true);
-                                        return;
-                                    }
-                                    match recv.recv_response().await {
-                                        Ok(response) if response.status().is_success() => {
-                                            let mut drained = true;
-                                            loop {
-                                                match recv.recv_data().await {
-                                                    Ok(Some(_)) => {}
-                                                    Ok(None) => break,
-                                                    Err(_) => {
-                                                        drained = false;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            drained
-                                        }
-                                        _ => {
+                                let Ok(req) = build_request(
+                                    &options,
+                                    &method,
+                                    &host,
+                                    Some(&session),
+                                    Some(this_seq),
+                                    upload_content_type(&options),
+                                    &extra,
+                                ) else {
+                                    failed.set(true);
+                                    return;
+                                };
+                                conn.left_requests -= 1;
+                                // One packet-up POST: an h2 stream
+                                // on the pooled connection, or an
+                                // HTTP/1.1 request on the keep-alive
+                                // stream. Keep the connection for
+                                // reuse after a drained 200 unless
+                                // the server asked to close it.
+                                let reusable = match &mut conn.transport {
+                                    PooledTransport::H2(send_request) => {
+                                        let sent = h2_send_request(
+                                            send_request,
+                                            &req,
+                                            Some(body.len()),
+                                            body.is_empty(),
+                                        )
+                                        .await;
+                                        let Ok((response, mut send_stream)) = sent else {
+                                            failed.set(true);
+                                            return;
+                                        };
+                                        if !body.is_empty()
+                                            && send_stream
+                                                .send_data(bytes::Bytes::from(body), true)
+                                                .is_err()
+                                        {
                                             failed.set(true);
                                             return;
                                         }
-                                    }
-                                }
-                                PooledTransport::H1(stream) => {
-                                    if stream
-                                        .write_all(req.to_h1(false, Some(body.len())).as_bytes())
-                                        .await
-                                        .is_err()
-                                        || stream.write_all(&body).await.is_err()
-                                    {
-                                        failed.set(true);
-                                        return;
-                                    }
-                                    match read_response_head(stream).await {
-                                        Ok((status, headers, leftover)) => {
-                                            if !(200..300).contains(&status) {
+                                        match response.await {
+                                            Ok(response) if response.status().is_success() => {
+                                                let mut resp_body = response.into_body();
+                                                let mut drained = true;
+                                                while let Some(data) = resp_body.data().await {
+                                                    match data {
+                                                        Ok(data) => {
+                                                            let _ = resp_body
+                                                                .flow_control()
+                                                                .release_capacity(data.len());
+                                                        }
+                                                        Err(_) => {
+                                                            drained = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                drained
+                                            }
+                                            _ => {
                                                 failed.set(true);
                                                 return;
                                             }
-                                            let close = headers.iter().any(|(k, v)| {
-                                                k == "connection"
-                                                    && v.to_ascii_lowercase().contains("close")
-                                            });
-                                            // Drain a content-length
-                                            // body before reuse.
-                                            let mut remaining = headers
-                                                .iter()
-                                                .find(|(k, _)| k == "content-length")
-                                                .and_then(|(_, v)| v.parse::<usize>().ok())
-                                                .unwrap_or(0)
-                                                .saturating_sub(leftover.len());
-                                            let mut drain = [0u8; 4096];
-                                            while remaining > 0 {
-                                                match stream.read(&mut drain).await {
-                                                    Ok(0) | Err(_) => {
-                                                        remaining = usize::MAX;
-                                                        break;
-                                                    }
-                                                    Ok(n) => {
-                                                        remaining = remaining.saturating_sub(n);
-                                                    }
-                                                }
-                                            }
-                                            !close && remaining == 0
                                         }
-                                        Err(_) => {
+                                    }
+                                    PooledTransport::H3(client) => {
+                                        let sent =
+                                            h3_send_request(client, &req, Some(body.len())).await;
+                                        let Ok((mut send, mut recv)) = sent else {
+                                            failed.set(true);
+                                            return;
+                                        };
+                                        if !body.is_empty()
+                                            && send
+                                                .send_data(bytes::Bytes::from(body))
+                                                .await
+                                                .is_err()
+                                        {
                                             failed.set(true);
                                             return;
                                         }
+                                        if send.finish().await.is_err() {
+                                            failed.set(true);
+                                            return;
+                                        }
+                                        match recv.recv_response().await {
+                                            Ok(response) if response.status().is_success() => {
+                                                let mut drained = true;
+                                                loop {
+                                                    match recv.recv_data().await {
+                                                        Ok(Some(_)) => {}
+                                                        Ok(None) => break,
+                                                        Err(_) => {
+                                                            drained = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                drained
+                                            }
+                                            _ => {
+                                                failed.set(true);
+                                                return;
+                                            }
+                                        }
                                     }
+                                    PooledTransport::H1(stream) => {
+                                        if stream
+                                            .write_all(
+                                                req.to_h1(false, Some(body.len())).as_bytes(),
+                                            )
+                                            .await
+                                            .is_err()
+                                            || stream.write_all(&body).await.is_err()
+                                        {
+                                            failed.set(true);
+                                            return;
+                                        }
+                                        match read_response_head(stream).await {
+                                            Ok((status, headers, leftover)) => {
+                                                if !(200..300).contains(&status) {
+                                                    failed.set(true);
+                                                    return;
+                                                }
+                                                let close = headers.iter().any(|(k, v)| {
+                                                    k == "connection"
+                                                        && v.to_ascii_lowercase().contains("close")
+                                                });
+                                                // Drain a content-length
+                                                // body before reuse.
+                                                let mut remaining = headers
+                                                    .iter()
+                                                    .find(|(k, _)| k == "content-length")
+                                                    .and_then(|(_, v)| v.parse::<usize>().ok())
+                                                    .unwrap_or(0)
+                                                    .saturating_sub(leftover.len());
+                                                let mut drain = [0u8; 4096];
+                                                while remaining > 0 {
+                                                    match stream.read(&mut drain).await {
+                                                        Ok(0) | Err(_) => {
+                                                            remaining = usize::MAX;
+                                                            break;
+                                                        }
+                                                        Ok(n) => {
+                                                            remaining = remaining.saturating_sub(n);
+                                                        }
+                                                    }
+                                                }
+                                                !close && remaining == 0
+                                            }
+                                            Err(_) => {
+                                                failed.set(true);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                };
+                                if reusable && conn.reusable(idle_timeout) {
+                                    conn.last_used = std::time::Instant::now();
+                                    pool.borrow_mut().push(conn);
                                 }
-                            };
-                            if reusable && conn.reusable(idle_timeout) {
-                                conn.last_used = std::time::Instant::now();
-                                pool.borrow_mut().push(conn);
-                            }
-                        });
+                            });
+                        }
                     }
-                }
-                // Let in-flight POSTs finish before dropping the
-                // pool (their data is already sequenced).
-                let _ = semaphore.acquire_many(limits.parallel as u32).await;
-            });
+                    // Let in-flight POSTs finish before dropping the
+                    // pool (their data is already sequenced).
+                    let _ = semaphore.acquire_many(limits.parallel as u32).await;
+                }),
+            );
         });
     }
     Ok(Box::pin(app))
@@ -2172,7 +2189,7 @@ fn register_session(
     let (app, bridge) = tokio::io::duplex(64 * 1024);
     let (bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
     let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         while let Some(data) = upload_rx.recv().await {
             if bridge_wr.write_all(&data).await.is_err() {
                 break;
@@ -2193,7 +2210,7 @@ fn register_session(
         }),
     );
     let handler = handler.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         handler(Box::pin(app)).await;
     });
     bridge_rd
@@ -2305,13 +2322,13 @@ pub async fn xhttp_serve(
                 let (app, bridge) = tokio::io::duplex(64 * 1024);
                 let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
                 let (mut rd, mut wr) = tokio::io::split(stream);
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     if bridge_wr.write_all(&prefix).await.is_ok() {
                         let _ = tokio::io::copy(&mut rd, &mut bridge_wr).await;
                     }
                     let _ = bridge_wr.shutdown().await;
                 });
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let _ = tokio::io::copy(&mut bridge_rd, &mut wr).await;
                     let _ = wr.shutdown().await;
                 });
@@ -2399,13 +2416,13 @@ async fn xhttp_serve_h1(
             let (app, bridge) = tokio::io::duplex(64 * 1024);
             let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
             let handler = handler.clone();
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 handler(Box::pin(app)).await;
             });
             stream.write_all(download_head(options).as_bytes()).await?;
             let (mut rd, mut wr) = tokio::io::split(stream);
             let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-            tokio::spawn(async move {
+            common::spawn_scoped(async move {
                 while let Some(data) = upload_rx.recv().await {
                     if bridge_wr.write_all(&data).await.is_err() {
                         break;
@@ -2493,7 +2510,7 @@ async fn xhttp_serve_h1(
                 let (mut rd, wr) = tokio::io::split(stream);
                 let wr = std::sync::Arc::new(tokio::sync::Mutex::new(wr));
                 let padding_wr = wr.clone();
-                let padding_task = tokio::spawn(async move {
+                let padding_task = common::spawn_scoped(async move {
                     loop {
                         let chunk = vec![b'X'; padding_len];
                         if write_chunk(&mut *padding_wr.lock().await, &chunk)
@@ -2552,7 +2569,7 @@ async fn xhttp_serve_h2(
             accepted.map_err(|e| msg(format!("xhttp server h2 accept: {e}")))?;
         let options = options.clone();
         let handler = handler.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             xhttp_handle_h2_request(request, respond, &options, &handler).await;
         });
     }
@@ -2674,14 +2691,14 @@ async fn xhttp_handle_h2_request(
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
         let handler = handler.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             handler(Box::pin(app)).await;
         });
         let Some(mut send_stream) = h2_respond_download(&mut respond, options) else {
             return;
         };
         let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Some(data) = upload_rx.recv().await {
                 if bridge_wr.write_all(&data).await.is_err() {
                     break;
@@ -2765,7 +2782,7 @@ async fn xhttp_handle_h2_request(
     let send_stream = std::sync::Arc::new(std::sync::Mutex::new(send_stream));
     let padding_task = stream_up_padding(options, &headers).map(|(range, padding_len)| {
         let send_stream = send_stream.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             loop {
                 let chunk = bytes::Bytes::from(vec![b'X'; padding_len]);
                 if send_stream.lock().unwrap().send_data(chunk, false).is_err() {
@@ -2811,7 +2828,7 @@ pub async fn xhttp_serve_h3(
             Ok(Some(resolver)) => {
                 let options = options.clone();
                 let handler = handler.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     xhttp_handle_h3_request(resolver, &options, &handler).await;
                 });
             }
@@ -2937,14 +2954,14 @@ async fn xhttp_handle_h3_request(
         let (app, bridge) = tokio::io::duplex(64 * 1024);
         let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge);
         let handler = handler.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             handler(Box::pin(app)).await;
         });
         if !h3_respond_download(&mut send, options).await {
             return;
         }
         let (upload_tx, mut upload_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             while let Some(data) = upload_rx.recv().await {
                 if bridge_wr.write_all(&data).await.is_err() {
                     break;
@@ -3026,7 +3043,7 @@ async fn xhttp_handle_h3_request(
     let send = std::sync::Arc::new(tokio::sync::Mutex::new(send));
     let padding_task = stream_up_padding(options, &headers).map(|(range, padding_len)| {
         let send = send.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             loop {
                 let chunk = bytes::Bytes::from(vec![b'X'; padding_len]);
                 if send.lock().await.send_data(chunk).await.is_err() {

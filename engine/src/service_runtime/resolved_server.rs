@@ -178,10 +178,10 @@ pub(crate) async fn start_resolved_dbus(
     }
     // Serve method calls.
     let engine = engine.clone();
-    tokio::spawn(async move {
+    common::spawn_scoped(async move {
         let links = engine.resolved_links.clone();
         let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        let writer = tokio::spawn(async move {
+        let writer = common::spawn_scoped(async move {
             while let Some(frame) = send_rx.recv().await {
                 if write_half.write_all(&frame).await.is_err() {
                     break;
@@ -203,7 +203,7 @@ pub(crate) async fn start_resolved_dbus(
                     let send_tx = send_tx.clone();
                     let serial = serial.clone();
                     let links = links.clone();
-                    tokio::spawn(async move {
+                    common::spawn_scoped(async move {
                         let reply = resolve1_dispatch(&engine, &tag, &links, &message).await;
                         let frame = match reply {
                             Ok((signature, values)) => dbus_encode_message(
@@ -234,7 +234,7 @@ pub(crate) async fn start_resolved_dbus(
                 Some(Err(error)) => {
                     engine.log_tagged(
                         LogLevel::Warn,
-                        "service/resolved",
+                        &common::instance_log_tag("service", "resolved", &tag),
                         format!("resolved dbus: {error}"),
                     );
                     break;

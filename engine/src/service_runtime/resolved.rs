@@ -39,7 +39,7 @@ pub(crate) async fn start_resolved_inner(
     #[cfg(target_os = "android")]
     engine.log_tagged(
         LogLevel::Warn,
-        "service/resolved",
+        &common::instance_log_tag("service", "resolved", &service.tag),
         "resolved service: no system D-Bus on Android, DNS listener only",
     );
     let listen = service.listen.clone().unwrap_or_default();
@@ -60,7 +60,7 @@ pub(crate) async fn start_resolved_inner(
         let engine = engine.clone();
         let socket = socket.clone();
         let tag = service.tag.clone();
-        tokio::spawn(async move {
+        common::spawn_scoped(async move {
             let mut buf = vec![0u8; 65_536];
             loop {
                 let Ok((n, source)) = socket.recv_from(&mut buf).await else {
@@ -70,7 +70,7 @@ pub(crate) async fn start_resolved_inner(
                 let engine = engine.clone();
                 let socket = socket.clone();
                 let tag = tag.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     let Ok(query) = crate::dns::Message::decode(&packet) else {
                         return;
                     };

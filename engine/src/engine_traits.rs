@@ -14,6 +14,9 @@ impl DialContext for Engine {
     fn options(&self) -> &Options {
         &self.options
     }
+    fn engine_scope(&self) -> Option<common::EngineScope> {
+        Some(self.scope.clone())
+    }
     fn mux_inbound_options(&self, tag: &str) -> Option<(bool, Option<(i64, i64)>)> {
         self.options
             .inbounds
@@ -51,7 +54,7 @@ impl DialContext for Engine {
         inbound: &'a str,
         tcp: bool,
     ) -> adapter::BoxFuture<'a, Result<Vec<std::net::IpAddr>, CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             let engine = self.arc_self()?;
             engine
                 .resolve_domain(host, server, strategy, inbound, tcp)
@@ -62,7 +65,7 @@ impl DialContext for Engine {
         &'a self,
         target: &'a Target,
     ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             let engine = self.arc_self()?;
             engine.dial(target).await
         })
@@ -72,7 +75,7 @@ impl DialContext for Engine {
         detour: Option<&'a str>,
         target: &'a Target,
     ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             let engine = self.arc_self()?;
             match detour {
                 Some(detour) => {
@@ -134,7 +137,7 @@ impl DialContext for Engine {
         sequence: u16,
         payload: &'a [u8],
     ) -> adapter::BoxFuture<'a, Result<Option<Vec<u8>>, CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             let target = Target {
                 host: dst.to_string(),
                 port: 0,
@@ -160,7 +163,7 @@ impl DialContext for Engine {
                 }
                 _ => {
                     self.log_tagged(
-                        common::LogLevel::Debug, "router",
+                        common::LogLevel::Debug, &self.outbound_log_tag(&leaf),
                         format!(
                             "icmp echo {dst} via outbound {leaf}: not carried (direct only), dropped"
                         ),
@@ -174,7 +177,7 @@ impl DialContext for Engine {
         &'a self,
         request: &'a adapter::FlowJudgeRequest,
     ) -> adapter::BoxFuture<'a, Result<adapter::FlowVerdict, CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             let engine = self.arc_self()?;
             engine.judge_flow(request).await
         })
@@ -186,7 +189,7 @@ impl DialContext for Engine {
         matched_rule: Option<usize>,
         groups: &'a [String],
     ) -> adapter::BoxFuture<'a, Result<BoxStream, CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             let engine = self.arc_self()?;
             engine
                 .dial_accepted(target, leaf, matched_rule, groups)
@@ -211,7 +214,7 @@ impl DialContext for Engine {
         groups: &'a [String],
         target: Option<&'a Target>,
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             let engine = self.arc_self()?;
             engine
                 .udp_forward_accepted(
@@ -259,7 +262,7 @@ impl DialContext for Engine {
         inbound: &'a str,
         depth: usize,
     ) -> adapter::BoxFuture<'a, Result<PacketConn, CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             let engine = self.arc_self()?;
             engine.listen_packet_leaf(tag, dst, inbound, depth).await
         })
@@ -277,7 +280,7 @@ impl DialContext for Engine {
         nat_max: u32,
         reply: ReplySink,
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             let engine = self.arc_self()?;
             engine
                 .udp_forward(
@@ -298,7 +301,7 @@ impl DialContext for Engine {
         nat_max: u32,
         reply: ReplySink,
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             let engine = self.arc_self()?;
             engine
                 .udp_forward_batch(
@@ -312,7 +315,7 @@ impl DialContext for Engine {
         query: &'a [u8],
         inbound: &'a str,
     ) -> adapter::BoxFuture<'a, Result<Vec<u8>, CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             let engine = self.arc_self()?;
             let query = dns::Message::decode(query)?;
             let resp = engine.dns_exchange(&query, inbound).await?;
@@ -336,7 +339,7 @@ impl DialContext for Engine {
         mut stream: BoxStream,
         inbound: &'a str,
     ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
-        Box::pin(async move {
+        self.scoped_box(async move {
             // hijack-dns over TCP: length-framed DNS queries into
             // the DNS router (route/route.go HijackDNS).
             let engine = self.arc_self()?;

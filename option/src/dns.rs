@@ -313,9 +313,11 @@ impl DnsResponseMatch {
     pub fn tag(&self) -> Option<&str> {
         self.match_response.as_ref().and_then(|tag| tag.as_deref())
     }
+    /// dns/router.go hasResponseMatchFields: response
+    /// records only; ip_accept_any is an address-filter
+    /// field (legacy-needed without match_response).
     pub fn has_response_fields(&self) -> bool {
-        self.ip_accept_any
-            || self.response_rcode.is_some()
+        self.response_rcode.is_some()
             || !self.response_answer.is_empty()
             || !self.response_ns.is_empty()
             || !self.response_extra.is_empty()
@@ -1212,8 +1214,29 @@ pub(crate) fn parse_dns_action(
     nested: bool,
 ) -> Result<DnsAction, ConfigError> {
     let action = get_str(obj, "action");
-    if nested && (action.is_some() || get_bool(obj, "race")) {
-        return Err(invalid("nested dns rule must not carry an action"));
+    // option/rule_nested.go rejectNestedDNSRuleAction:
+    // key-presence based over _DNSRuleAction +
+    // DNSRouteActionOptions + DNSEvaluateActionOptions
+    // fields (reject/predefined-only keys excluded).
+    if nested
+        && [
+            "action",
+            "race",
+            "server",
+            "tag",
+            "speculative",
+            "timeout",
+            "strategy",
+            "disable_cache",
+            "disable_optimistic_cache",
+            "rewrite_ttl",
+            "client_subnet",
+            "remove_client_subnet",
+        ]
+        .iter()
+        .any(|key| obj.contains_key(*key))
+    {
+        return Err(invalid("DNS rule action is not supported in nested rules"));
     }
     // Fields that only exist on route/evaluate(/route-options)
     // actions must not be silently dropped on the others
@@ -1320,17 +1343,11 @@ fn parse_dns_response_match(obj: &Map<String, Value>) -> Result<DnsResponseMatch
         response_ns: get_str_list(obj, "response_ns"),
         response_extra: get_str_list(obj, "response_extra"),
     };
-    // dns/router.go validateLegacyDNSModeDisabledDefaultRule:
-    // response fields are meaningless without a bound
-    // response. (ip_cidr/ip_is_private keep the legacy
-    // address-filter path while legacy mode is on, so they
-    // are gated in validate.rs only once a rule disables
-    // legacy mode.)
-    if response.has_response_fields() && !response.is_enabled() {
-        return Err(invalid(
-            "Response Match Fields (ip_cidr, ip_is_private, ip_accept_any, response_rcode, response_answer, response_ns, response_extra) require match_response to be enabled",
-        ));
-    }
+    // Unbound response/address fields are rejected by
+    // dns/router.go validateLegacyDNSModeDisabledDefaultRule
+    // at engine startup (validate.rs), not parse: while
+    // legacy mode is on, ip_cidr/ip_is_private/ip_accept_any
+    // keep their legacy address-filter meaning.
     Ok(response)
 }
 
@@ -2152,5 +2169,56 @@ mod tests {
                 "rules":[{"action":"evaluate","server":"fake"}]}}"#
         )
         .is_err());
+    }
+    #[test]
+    fn nested_dns_action_keys_and_ip_version_zero() {
+        // D12: option/rule_nested.go key-presence rejection
+        // with the exact upstream message; ip_version 0 is
+        // the unset zero value.
+        for key in [
+            r#""action":"route""#,
+            r#""race":false"#,
+            r#""server":"a""#,
+            r#""tag":"x""#,
+            r#""speculative":false"#,
+            r#""timeout":"1s""#,
+            r#""strategy":"ipv4_only""#,
+            r#""disable_cache":false"#,
+            r#""disable_optimistic_cache":false"#,
+            r#""rewrite_ttl":60"#,
+            r#""client_subnet":"1.2.3.0/24""#,
+            r#""remove_client_subnet":false"#,
+        ] {
+            let config = format!(
+                r#"{{"dns":{{"servers":[{{"type":"udp","tag":"a","server":"1.1.1.1"}}],
+                    "final":"a","rules":[{{"type":"logical","mode":"and",
+                      "rules":[{{"domain":["x.com"],{key}}}]}}]}}}}"#
+            );
+            let error = parse(&config).unwrap_err().to_string();
+            assert!(
+                error.contains("DNS rule action is not supported in nested rules"),
+                "{key}: {error}"
+            );
+        }
+        let dns = dns_of(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "final":"a",
+                "rules":[{"ip_cidr":["10.0.0.0/8"],"ip_version":0,"server":"a"}]}}"#,
+        );
+        let DnsRule::Default { conditions, .. } = &dns.rules[0] else {
+            panic!("default rule");
+        };
+        assert_eq!(conditions.ip_version, None);
+        assert!(parse(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "rules":[{"domain":["x.com"],"ip_version":5,"server":"a"}]}}"#
+        )
+        .is_err());
+        // ip_accept_any alone is a legacy address filter,
+        // not a parse error.
+        dns_of(
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "final":"a","rules":[{"ip_accept_any":true,"server":"a"}]}}"#,
+        );
     }
 }

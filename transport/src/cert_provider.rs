@@ -5,7 +5,7 @@
 //! The provider runtimes live in the engine crate (they need
 //! the HTTP client manager); the inbound TLS accept path lives
 //! here and in proto, below the engine. Like the certificate
-//! store (`cert_store::install_certificate_store`), the engine
+//! store (installed into the engine's `common::EngineScope`), the engine
 //! installs started providers into this process-global
 //! registry at startup: top-level providers by tag, inline
 //! `tls.certificate_provider` / legacy `tls.acme` providers by

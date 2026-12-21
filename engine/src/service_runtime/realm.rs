@@ -272,7 +272,7 @@ pub(crate) async fn handle_realm(
             {
                 let state = state.clone();
                 let session = session.clone();
-                tokio::spawn(async move {
+                common::spawn_scoped(async move {
                     loop {
                         let expires = *session.expires.lock().unwrap();
                         let wait = expires.saturating_duration_since(Instant::now());
