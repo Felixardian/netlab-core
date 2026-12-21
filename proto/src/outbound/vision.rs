@@ -303,6 +303,24 @@ fn wrap_vless(
                         pending_prefix = data.to_vec();
                         continue;
                     }
+                    // Inner rustls flushes the fake CCS alone
+                    // (after ServerHello, before the server
+                    // flight completes), so Finished arrives
+                    // as its own chunk and would become the
+                    // direct block, leaving HEAD raw behind
+                    // it. Hold a lone CCS and merge it with
+                    // the next chunk: CCS+Finished stays a
+                    // continue block and direct lands on HEAD,
+                    // deterministically, like Go TLS write
+                    // batching. CCS alone carries no data the
+                    // peer waits on.
+                    if is_padding
+                        && data == [20u8, 3, 3, 0, 1, 1]
+                        && write_filter.lock().unwrap().is_tls
+                    {
+                        pending_prefix = data;
+                        continue;
+                    }
                     if !is_padding {
                         if wr.write_all(&data).await.is_err() {
                             break;
@@ -967,6 +985,86 @@ mod tests {
         server.read_exact(&mut rest).await.unwrap();
         assert_eq!(&rest[..finished.len()], &finished);
         assert_eq!(&rest[finished.len()..content], &head);
+    }
+
+    #[tokio::test]
+    async fn uplink_lone_ccs_merges_with_finished() {
+        // Inner rustls flushes fake CCS alone, then
+        // Finished, then HEAD, each its own chunk. Lone
+        // CCS is held and merged with Finished (continue),
+        // so direct lands on HEAD instead of Finished.
+        let uuid = [17u8; 16];
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let splice = common::VisionSplice::new();
+        splice.set_bridge_armed();
+        let mut stream = common::with_vision_splice(splice.clone(), async move {
+            wrap_vless_response(Box::pin(client), Some(uuid), 0)
+        })
+        .await;
+        let mut hello = vec![22u8, 3, 3, 0, 0, 2, 0, 0, 0, 3, 3];
+        hello.resize(43, 0);
+        hello.push(32);
+        hello.resize(43 + 1 + 32, 0);
+        hello.extend_from_slice(&[0x13, 0x01]);
+        hello.push(0);
+        hello.extend_from_slice(&6u16.to_be_bytes());
+        hello.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        let record_len = (hello.len() - 5) as u16;
+        hello[3..5].copy_from_slice(&record_len.to_be_bytes());
+        let hs_len = (hello.len() - 9) as u32;
+        hello[6..9].copy_from_slice(&hs_len.to_be_bytes()[1..]);
+        let mut wire = vec![0u8, 0];
+        wire.extend_from_slice(&uuid);
+        wire.push(COMMAND_CONTINUE);
+        wire.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&hello);
+        server.write_all(&wire).await.unwrap();
+        let mut got = vec![0u8; hello.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        let mut client_hello = vec![22u8, 3, 1, 0, 4, 1, 0, 0, 0];
+        client_hello.resize(64, 0);
+        stream.write_all(&client_hello).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        stream.write_all(&[20u8, 3, 3, 0, 1, 1]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let finished = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
+        let head = [23u8, 3, 3, 0, 4, 5, 6, 7, 8];
+        stream.write_all(&finished).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        stream.write_all(&head).await.unwrap();
+        // Block 1: ClientHello continue (uuid-prefixed).
+        let mut block_head = [0u8; 21];
+        server.read_exact(&mut block_head).await.unwrap();
+        assert_eq!(block_head[16], COMMAND_CONTINUE);
+        let content = u16::from_be_bytes([block_head[17], block_head[18]]) as usize;
+        let padding = u16::from_be_bytes([block_head[19], block_head[20]]) as usize;
+        let mut rest = vec![0u8; content + padding];
+        server.read_exact(&mut rest).await.unwrap();
+        // Block 2: CCS+Finished merged continue.
+        let mut head2 = [0u8; 5];
+        server.read_exact(&mut head2).await.unwrap();
+        assert_eq!(
+            head2[0], COMMAND_CONTINUE,
+            "CCS+Finished must stay continue"
+        );
+        let content = u16::from_be_bytes([head2[1], head2[2]]) as usize;
+        let padding = u16::from_be_bytes([head2[3], head2[4]]) as usize;
+        assert_eq!(content, 6 + finished.len());
+        let mut rest = vec![0u8; content + padding];
+        server.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest[..6], &[20u8, 3, 3, 0, 1, 1]);
+        assert_eq!(&rest[6..content], &finished);
+        // Block 3: direct carrying HEAD.
+        let mut head3 = [0u8; 5];
+        server.read_exact(&mut head3).await.unwrap();
+        assert_eq!(head3[0], COMMAND_DIRECT);
+        let content = u16::from_be_bytes([head3[1], head3[2]]) as usize;
+        let padding = u16::from_be_bytes([head3[3], head3[4]]) as usize;
+        assert_eq!(content, head.len());
+        let mut rest = vec![0u8; content + padding];
+        server.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest[..content], &head);
     }
 
     #[test]
