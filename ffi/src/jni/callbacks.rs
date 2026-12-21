@@ -116,10 +116,34 @@ pub(crate) fn write_buffer(text: &str, buf: *mut c_char, cap: i32) -> i32 {
     needed
 }
 
-pub(crate) unsafe extern "C" fn jni_protect(user_data: *mut c_void, fd: i32) -> i32 {
-    match callbacks_from(user_data)
-        .and_then(|cb| cb.call_bool("protectSocket", "(I)Z", &[JValue::Int(fd)]))
-    {
+pub(crate) unsafe extern "C" fn jni_protect(
+    user_data: *mut c_void,
+    fd: i32,
+    destination: *const c_char,
+) -> i32 {
+    let Some(cb) = callbacks_from(user_data) else {
+        return 1;
+    };
+    let destination = if destination.is_null() {
+        None
+    } else {
+        Some(cstr(destination))
+    };
+    let result = cb.with_env(|env, obj| {
+        let destination = match &destination {
+            Some(text) => env.new_string(text).ok()?.into(),
+            None => JObject::null(),
+        };
+        env.call_method(
+            obj,
+            "protectSocket",
+            "(ILjava/lang/String;)Z",
+            &[JValue::Int(fd), JValue::Object(&destination)],
+        )
+        .ok()
+        .and_then(|value| value.z().ok())
+    });
+    match result {
         Some(true) => 0,
         _ => 1,
     }

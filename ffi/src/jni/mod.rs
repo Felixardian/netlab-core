@@ -8,7 +8,7 @@
 //! package com.sbr.box.core
 //!
 //! interface PlatformCallbacks {
-//!     fun protectSocket(fd: Int): Boolean
+//!     fun protectSocket(fd: Int, destination: String?): Boolean
 //!     fun openTun(tag: String, optionsJson: String): Int // fd or -1
 //!     fun getInterfacesJson(): String?
 //!     fun readWifiState(): Array<String>? // [ssid, bssid]

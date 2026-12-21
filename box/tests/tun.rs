@@ -723,6 +723,57 @@ async fn tun_tcp_flow_via_memory_channel_to_direct_echo() {
     handle.shutdown().await;
 }
 
+/// LAN private destination through TUN -> direct (device
+/// report 2026-12-22: iperf3 to a same-subnet Mac fails in
+/// direct mode while bare and FlClash work). The destination
+/// is this host's own non-loopback private address, so the
+/// direct dial leaves through a real interface address
+/// instead of loopback; loopback-only coverage cannot prove
+/// the private-destination chain.
+#[tokio::test]
+async fn tun_tcp_flow_to_private_lan_destination_via_direct() {
+    // Primary interface address via a connected UDP socket
+    // (no traffic sent). CI runners and dev hosts sit on a
+    // private LAN; without one there is nothing to prove.
+    let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    if probe.connect("8.8.8.8:80").await.is_err() {
+        return;
+    }
+    let host_ip = probe.local_addr().unwrap().ip();
+    let IpAddr::V4(host_v4) = host_ip else {
+        return;
+    };
+    if !host_v4.is_private() {
+        return;
+    }
+    let echo = echo_server_on("0.0.0.0:0").await;
+    let json = r#"{
+      "inbounds": [{
+        "type": "tun", "tag": "tun-in",
+        "address": ["172.19.0.1/24"], "mtu": 1500, "stack": "go"
+      }],
+      "outbounds": [{"type": "direct", "tag": "direct"}],
+      "route": {"final": "direct"}
+    }"#;
+    let engine = Engine::new(option::parse(json).unwrap());
+    let (mut host, kernel) = PacketChannel::pair();
+    let handle = engine.start_tun("tun-in", kernel).await.unwrap();
+
+    run_tcp_echo_flow(
+        &mut host,
+        Ipv4Addr::new(172, 19, 0, 3).into(),
+        12346,
+        host_ip,
+        echo.port(),
+        b"hello lan",
+    )
+    .await;
+
+    let stats = handle.stats();
+    assert_eq!(stats.tcp_flows, 1);
+    handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn tun_multi_queue_engines_and_memory_pressure() {
     // Batch 4: three device queues (one engine each, flow

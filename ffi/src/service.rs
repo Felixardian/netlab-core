@@ -190,9 +190,15 @@ impl ServiceInner {
         self.clear_own_protector();
         if let Some(protect) = self.callbacks.protect_socket {
             let user_data = self.callbacks.user_data as usize;
-            let protector: common::SocketProtector = Arc::new(move |fd| {
-                // SAFETY: host callback contract.
-                let code = unsafe { protect(user_data as *mut c_void, fd) };
+            let protector: common::SocketProtector = Arc::new(move |fd, destination| {
+                let destination = destination
+                    .map(|ip| std::ffi::CString::new(ip.to_string()).unwrap_or_default());
+                let destination_ptr = destination
+                    .as_ref()
+                    .map_or(std::ptr::null(), |text| text.as_ptr());
+                // SAFETY: host callback contract; the CString
+                // lives for the call.
+                let code = unsafe { protect(user_data as *mut c_void, fd, destination_ptr) };
                 if code == 0 {
                     Ok(())
                 } else {

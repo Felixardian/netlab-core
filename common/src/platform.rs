@@ -79,7 +79,14 @@ use std::time::Duration;
 
 /// Host callback: protect one egress socket fd. `Err` aborts the dial
 /// (official: `AutoDetectInterfaceControl` error fails the dial).
-pub type SocketProtector = Arc<dyn Fn(i32) -> io::Result<()> + Send + Sync>;
+/// The destination (when the dial site knows it) lets the host
+/// explicitly select the network that can reach it before
+/// protecting: Android `VpnService.protect` alone binds the
+/// socket to the *default* network, so a LAN destination is
+/// unreachable whenever the default network is cellular even
+/// though Wi-Fi has the connected route (device report
+/// 2026-12-22, iperf3 to a same-subnet host in direct mode).
+pub type SocketProtector = Arc<dyn Fn(i32, Option<IpAddr>) -> io::Result<()> + Send + Sync>;
 
 fn protector_slot() -> &'static Mutex<Option<SocketProtector>> {
     static SLOT: OnceLock<Mutex<Option<SocketProtector>>> = OnceLock::new();
@@ -1050,14 +1057,21 @@ fn with_netns<T: Send>(
 /// fail-closed per socket, before connect/send: see module
 /// docs. The protector verdict is never cached across sockets.
 pub fn protect_fd(fd: i32) -> io::Result<()> {
+    protect_fd_for(fd, None)
+}
+
+/// [`protect_fd`] with the dial destination, forwarded to the
+/// host protector for explicit network selection (see
+/// [`SocketProtector`]).
+pub fn protect_fd_for(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
     set_socket_mark(fd, default_mark())?;
     if let Some(name) = bind_interface() {
         bind_to_interface(fd, &name)?;
     }
     let state = vpn_lifecycle();
     match state.lifecycle {
-        VpnLifecycle::Unmanaged => protect_fd_legacy(fd),
-        VpnLifecycle::Running => protect_fd_required(fd),
+        VpnLifecycle::Unmanaged => protect_fd_legacy(fd, destination),
+        VpnLifecycle::Running => protect_fd_required(fd, destination),
         VpnLifecycle::Starting if state.routes_withdrawn => {
             // No VPN routes capture egress yet (first start:
             // providers/rule-sets download before the TUN stage
@@ -1066,7 +1080,7 @@ pub fn protect_fd(fd: i32) -> io::Result<()> {
             // establish and must not block startup downloads.
             Ok(())
         }
-        VpnLifecycle::Starting => protect_fd_starting(fd),
+        VpnLifecycle::Starting => protect_fd_starting(fd, destination),
         VpnLifecycle::Stopping => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "egress blocked: VPN is stopping (no new dials)",
@@ -1086,9 +1100,9 @@ pub fn protect_fd(fd: i32) -> io::Result<()> {
 
 /// Legacy gate (no lifecycle reported): registered protector
 /// always applies; otherwise auto-detect interface binding.
-fn protect_fd_legacy(fd: i32) -> io::Result<()> {
+fn protect_fd_legacy(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
     if let Some(protector) = socket_protector() {
-        return protector(fd);
+        return protector(fd, destination);
     }
     if !auto_detect_interface() || bind_interface().is_some() {
         return Ok(());
@@ -1112,9 +1126,9 @@ fn protect_fd_legacy(fd: i32) -> io::Result<()> {
 /// must exist and succeed for this socket. `false`/error or a
 /// missing protector aborts the dial; there is no direct
 /// fallback while VPN routes capture egress.
-fn protect_fd_required(fd: i32) -> io::Result<()> {
+fn protect_fd_required(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
     match socket_protector() {
-        Some(protector) => protector(fd).map_err(|error| {
+        Some(protector) => protector(fd, destination).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("egress blocked: host protect failed for fd {fd}: {error}"),
@@ -1134,10 +1148,10 @@ fn protect_fd_required(fd: i32) -> io::Result<()> {
 /// socket's protect; on timeout the dial errors instead of
 /// leaking unprotected. State changes to `Stopping` /
 /// unconfirmed `Stopped`/`Revoked` abort immediately.
-fn protect_fd_starting(fd: i32) -> io::Result<()> {
+fn protect_fd_starting(fd: i32, destination: Option<IpAddr>) -> io::Result<()> {
     let deadline = std::time::Instant::now() + vpn_starting_wait_timeout();
     loop {
-        match protect_fd_required(fd) {
+        match protect_fd_required(fd, destination) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1157,14 +1171,14 @@ fn protect_fd_starting(fd: i32) -> io::Result<()> {
                 let current = *guard;
                 if current.lifecycle != VpnLifecycle::Starting || current.routes_withdrawn {
                     drop(guard);
-                    return protect_fd(fd);
+                    return protect_fd_for(fd, destination);
                 }
                 let poll = remaining.min(Duration::from_millis(100));
                 let (guard, _) = wake.wait_timeout(guard, poll).unwrap();
                 let current = *guard;
                 drop(guard);
                 if current.lifecycle != VpnLifecycle::Starting || current.routes_withdrawn {
-                    return protect_fd(fd);
+                    return protect_fd_for(fd, destination);
                 }
                 // Still Starting: loop and retry protect until
                 // the deadline (host may have established the
@@ -1306,7 +1320,7 @@ pub fn connect_tcp_std(addr: SocketAddr, timeout: Duration) -> io::Result<std::n
     }
     apply_dialer_options(stream.as_raw_fd(), &options, true)?;
     stream.set_nodelay(true)?;
-    protect_fd(stream.as_raw_fd())?;
+    protect_fd_for(stream.as_raw_fd(), Some(addr.ip()))?;
     stream.set_nonblocking(true)?;
     let (storage, len) = sockaddr_storage(addr);
     // SAFETY: storage holds a valid sockaddr of length len.
@@ -1460,7 +1474,7 @@ async fn connect_tcp_with(
         // at every stage, adding 40-200ms per round trip to
         // dials and urltest probes.
         socket.set_nodelay(true)?;
-        protect_fd(raw_fd(&socket))?;
+        protect_fd_for(raw_fd(&socket), Some(addr.ip()))?;
         socket.connect(addr).await
     };
     match tokio::time::timeout(timeout, connect).await {
@@ -1555,7 +1569,7 @@ async fn connect_mptcp(
     use std::os::fd::AsRawFd;
     apply_dialer_options(stream.as_raw_fd(), options, true)?;
     stream.set_nodelay(true)?;
-    protect_fd(stream.as_raw_fd())?;
+    protect_fd_for(stream.as_raw_fd(), Some(addr.ip()))?;
     stream.set_nonblocking(true)?;
     let connect_result = {
         let (storage, len) = match addr {
@@ -1735,7 +1749,7 @@ pub fn bind_udp_std(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
         }
     }
     apply_dialer_options(raw_fd(&socket), &effective, false)?;
-    protect_fd(raw_fd(&socket))?;
+    protect_fd_for(raw_fd(&socket), Some(addr.ip()))?;
     Ok(socket)
 }
 
@@ -2241,7 +2255,7 @@ mod tests {
     fn auto_detect_gate_controls_protect_and_binding() {
         let calls = Arc::new(AtomicI32::new(0));
         let seen = calls.clone();
-        set_socket_protector(Some(Arc::new(move |_fd| {
+        set_socket_protector(Some(Arc::new(move |_fd, _dst| {
             seen.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })));

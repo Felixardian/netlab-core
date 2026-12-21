@@ -23,7 +23,7 @@ fn set(lifecycle: common::VpnLifecycle, routes_withdrawn: bool) {
 }
 
 fn protector(calls: Arc<AtomicI32>, ok: Arc<AtomicBool>) -> common::SocketProtector {
-    Arc::new(move |fd| {
+    Arc::new(move |fd, _dst| {
         assert!(fd >= 0, "protect called with invalid fd");
         calls.fetch_add(1, Ordering::SeqCst);
         if ok.load(Ordering::SeqCst) {
@@ -55,8 +55,13 @@ async fn r5_protect_lifecycle_fail_closed_table() {
         let probe = listener.try_clone().unwrap();
         let seen = accepted_at_protect.clone();
         let calls1 = calls.clone();
-        common::set_socket_protector(Some(Arc::new(move |fd| {
+        let want_dst = addr.ip();
+        common::set_socket_protector(Some(Arc::new(move |fd, dst| {
             assert!(fd >= 0);
+            // Destination is forwarded so the host can select
+            // the LAN network explicitly (protect alone binds
+            // the default network; LAN dst dies on cellular).
+            assert_eq!(dst, Some(want_dst));
             calls1.fetch_add(1, Ordering::SeqCst);
             seen.store(probe.accept().is_ok(), Ordering::SeqCst);
             Ok(())
@@ -165,7 +170,7 @@ async fn r5_protect_lifecycle_fail_closed_table() {
     let gate_calls = Arc::new(AtomicI32::new(0));
     {
         let gate_calls = gate_calls.clone();
-        common::set_socket_protector(Some(Arc::new(move |_fd| {
+        common::set_socket_protector(Some(Arc::new(move |_fd, _dst| {
             let n = gate_calls.fetch_add(1, Ordering::SeqCst);
             if n % 2 == 0 {
                 Ok(())

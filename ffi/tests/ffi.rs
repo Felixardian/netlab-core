@@ -108,7 +108,11 @@ unsafe fn mock_from(user_data: *mut c_void) -> &'static MockHost {
     &*(user_data as *const MockHost)
 }
 
-unsafe extern "C" fn mock_protect(user_data: *mut c_void, fd: i32) -> i32 {
+unsafe extern "C" fn mock_protect(
+    user_data: *mut c_void,
+    fd: i32,
+    _destination: *const c_char,
+) -> i32 {
     assert!(fd >= 0, "protect called with invalid fd");
     mock_from(user_data)
         .protect_calls

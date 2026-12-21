@@ -9,9 +9,15 @@ pub const SBFFI_ERROR: i32 = 1;
 pub const SBFFI_INVALID: i32 = 2;
 
 /// ABI version of the `sbffi_*` surface; bump on breaking change.
-pub const SBFFI_ABI_VERSION: u32 = 2;
+pub const SBFFI_ABI_VERSION: u32 = 3;
 
-pub(crate) type ProtectFn = unsafe extern "C" fn(user_data: *mut c_void, fd: i32) -> i32;
+/// ABI 3: `destination` is the dial destination IP as text
+/// (NULL when the dial site does not know it), so the host can
+/// explicitly select the network that reaches it before
+/// protecting (Android protect alone binds the default
+/// network; LAN destinations die when that is cellular).
+pub(crate) type ProtectFn =
+    unsafe extern "C" fn(user_data: *mut c_void, fd: i32, destination: *const c_char) -> i32;
 pub(crate) type OpenTunFn = unsafe extern "C" fn(
     user_data: *mut c_void,
     tag: *const c_char,
