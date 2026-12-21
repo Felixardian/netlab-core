@@ -175,6 +175,7 @@ impl Engine {
                     timeout,
                     strategy,
                     match_only,
+                    route_only,
                     ..
                 } => {
                     // route/rule/rule_action.go RouteActionResolve:
@@ -195,6 +196,7 @@ impl Engine {
                                 .unwrap_or_else(|| self.dns_timeout()),
                             strategy: strategy.clone(),
                             match_only: *match_only,
+                            route_only: *route_only,
                         });
                         return Ok(plan);
                     }
@@ -294,7 +296,7 @@ impl Engine {
         .await
         .map_err(|_| msg(format!("resolve {}: timeout", target.host)))??;
         target.meta.response_ips = ips.clone();
-        if !req.match_only {
+        if !req.match_only && !req.route_only {
             target.meta.destination_ips = ips;
         }
         target.meta.resolved_rules.push(req.rule_index);

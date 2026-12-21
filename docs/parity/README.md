@@ -681,3 +681,53 @@ spawn dropped it, so probe inner TLS missed the configured
 certificate pool). Evidence: unit regression + CI/Interop;
 real-device detour batch retest still pending, not claimed
 closed on device.
+
+Addendum 2026-12-22 (option review 121-129): all confirmed
+against official option/rule_action.go, common/sniff/
+{wireguard,tailscale}.go (v1.15.0-beta.4) and Go JSON
+decode semantics; none refuted.
+- 121 rewrite_ttl is strict u32 at all three sites (route
+  resolve, DNS action, domain_resolver); overflow/wrong
+  type errors instead of truncating/silently dropping.
+  Same-class: dns cache_capacity/min/max_cache_ttl.
+- 122 official resolve.route_only implemented distinct
+  from SBR match_only: both keep the domain as dial
+  destination while resolved IPs fill response_ips for
+  routing/matching; destination_ips only when neither.
+- 123 sniff wireguard (148/1348 initiation, 92/1196
+  response with hybrid retry-bit mask, 64 cookie;
+  transport only relay-wrapped, standalone type 4
+  unclassified) and tailscale-disco (magic + key/nonce,
+  plain or Geneve relay 0x7A11/0x7A12, client=tailscale),
+  checked before bittorrent/uTP; protocol condition
+  whitelist extended. STUN client identification not in
+  scope of this item.
+- 124 wrong-typed int/bool fields error instead of
+  silent defaults: experimental.debug, http_client
+  version, realm max_realms, QUIC numerics, xhttp
+  quic_up/xmux, dialer tcp_keep_alive_count/udp_gso/
+  udp_fragment, MASQUE version/capsule, openvpn
+  renegotiate_bytes/packets + push priority, tailscale
+  system_interface_mtu/gso/ssh_server, provider
+  override_tls/utls/reality/ech/anytls/endpoint booleans.
+- 125 wrong-typed `rules` errors in inline/plain/
+  headless-logical rule-sets and logical route/DNS
+  rules; null stays empty.
+- 126 JSON null is the unset pointer/slice value at top
+  level, dns/route nested arrays, tls/ech/utls/reality,
+  domain_resolver, http_client, client_subnet,
+  optimistic, headers, provider overrides/health_check,
+  experimental sub-objects, endpoint nested objects.
+- 127 https/h3 DNS headers reuse strict parse_headers;
+  non-string array elements error.
+- 128/129 endpoint nested wrong types error per
+  protocol: openconnect token/mobile/csd/hip/tncc/
+  certificates/fortinet_host_check/form_entries (+entry
+  and counter/base_mtu), masque warp, vpn users
+  (openvpn/masque/sstp), sstp authentication, ikev2
+  eap_tls, wireguard peers.
+Evidence: negative/positive unit tests
+option_review_121_129_strict_types_and_nulls and
+sniff_wireguard_and_tailscale_disco, local fmt/clippy;
+CI + Interop on the pushed HEAD (see report). No
+real-device claim.

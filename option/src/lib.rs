@@ -785,25 +785,25 @@ fn parse_inner(input: &str) -> Result<Options, ConfigError> {
     // service.rs; runtimes not yet ported fail at engine startup
     // listing all of them, never silently.
     let mut options = Options::default();
-    if let Some(log) = obj.get("log") {
+    if let Some(log) = obj.get("log").filter(|v| !v.is_null()) {
         match parse_log(log) {
             Ok(v) => options.log = v,
             Err(e) => problems.push(e.to_string()),
         }
     }
-    if let Some(ntp) = obj.get("ntp") {
+    if let Some(ntp) = obj.get("ntp").filter(|v| !v.is_null()) {
         match parse_ntp(ntp) {
             Ok(v) => options.ntp = v,
             Err(e) => problems.push(e.to_string()),
         }
     }
-    if let Some(certificate) = obj.get("certificate") {
+    if let Some(certificate) = obj.get("certificate").filter(|v| !v.is_null()) {
         match parse_certificate(certificate) {
             Ok(v) => options.certificate = v,
             Err(e) => problems.push(e.to_string()),
         }
     }
-    if let Some(providers) = obj.get("certificate_providers") {
+    if let Some(providers) = obj.get("certificate_providers").filter(|v| !v.is_null()) {
         for (i, item) in as_array(providers, "certificate_providers", &mut problems)
             .into_iter()
             .enumerate()
@@ -820,7 +820,7 @@ fn parse_inner(input: &str) -> Result<Options, ConfigError> {
             }
         }
     }
-    if let Some(clients) = obj.get("http_clients") {
+    if let Some(clients) = obj.get("http_clients").filter(|v| !v.is_null()) {
         for item in as_array(clients, "http_clients", &mut problems) {
             match parse_http_client(item) {
                 Ok(v) => {
@@ -834,7 +834,7 @@ fn parse_inner(input: &str) -> Result<Options, ConfigError> {
             }
         }
     }
-    if let Some(namespaces) = obj.get("network_namespaces") {
+    if let Some(namespaces) = obj.get("network_namespaces").filter(|v| !v.is_null()) {
         for item in as_array(namespaces, "network_namespaces", &mut problems) {
             match parse_network_namespace(item) {
                 Ok(v) => options.network_namespaces.push(v),
@@ -842,7 +842,7 @@ fn parse_inner(input: &str) -> Result<Options, ConfigError> {
             }
         }
     }
-    if let Some(services) = obj.get("services") {
+    if let Some(services) = obj.get("services").filter(|v| !v.is_null()) {
         for (i, item) in as_array(services, "services", &mut problems)
             .into_iter()
             .enumerate()
@@ -853,13 +853,13 @@ fn parse_inner(input: &str) -> Result<Options, ConfigError> {
             }
         }
     }
-    if let Some(experimental) = obj.get("experimental") {
+    if let Some(experimental) = obj.get("experimental").filter(|v| !v.is_null()) {
         match parse_experimental(experimental) {
             Ok(v) => options.experimental = v,
             Err(e) => problems.push(e.to_string()),
         }
     }
-    if let Some(inbounds) = obj.get("inbounds") {
+    if let Some(inbounds) = obj.get("inbounds").filter(|v| !v.is_null()) {
         for (i, item) in as_array(inbounds, "inbounds", &mut problems)
             .into_iter()
             .enumerate()
@@ -870,7 +870,7 @@ fn parse_inner(input: &str) -> Result<Options, ConfigError> {
             }
         }
     }
-    if let Some(outbounds) = obj.get("outbounds") {
+    if let Some(outbounds) = obj.get("outbounds").filter(|v| !v.is_null()) {
         for (i, item) in as_array(outbounds, "outbounds", &mut problems)
             .into_iter()
             .enumerate()
@@ -881,7 +881,7 @@ fn parse_inner(input: &str) -> Result<Options, ConfigError> {
             }
         }
     }
-    if let Some(endpoints) = obj.get("endpoints") {
+    if let Some(endpoints) = obj.get("endpoints").filter(|v| !v.is_null()) {
         for (i, item) in as_array(endpoints, "endpoints", &mut problems)
             .into_iter()
             .enumerate()
@@ -892,7 +892,7 @@ fn parse_inner(input: &str) -> Result<Options, ConfigError> {
             }
         }
     }
-    if let Some(providers) = obj.get("providers") {
+    if let Some(providers) = obj.get("providers").filter(|v| !v.is_null()) {
         for (i, item) in as_array(providers, "providers", &mut problems)
             .into_iter()
             .enumerate()
@@ -903,13 +903,13 @@ fn parse_inner(input: &str) -> Result<Options, ConfigError> {
             }
         }
     }
-    if let Some(dns) = obj.get("dns") {
+    if let Some(dns) = obj.get("dns").filter(|v| !v.is_null()) {
         match parse_dns(dns) {
             Ok(v) => options.dns = v,
             Err(e) => problems.push(e.to_string()),
         }
     }
-    if let Some(route) = obj.get("route") {
+    if let Some(route) = obj.get("route").filter(|v| !v.is_null()) {
         options.route = parse_route(route, &mut problems);
     }
     // Legacy domain_strategy synthesizes a strategy-only
@@ -999,6 +999,10 @@ fn parse_inner(input: &str) -> Result<Options, ConfigError> {
 }
 
 fn as_array<'a>(v: &'a Value, name: &str, problems: &mut Vec<String>) -> Vec<&'a Value> {
+    // 126: JSON null is a legal empty slice (Go decode).
+    if v.is_null() {
+        return Vec::new();
+    }
     match v.as_array() {
         Some(a) => a.iter().collect(),
         None => {
@@ -1142,6 +1146,65 @@ pub(crate) fn get_bool(obj: &Map<String, Value>, key: &str) -> bool {
     }
 }
 
+/// Strict optional integer/bool fields (124): a present field
+/// of the wrong JSON type (or out of range) is a decode error
+/// like official typed-struct unmarshal, never a silent
+/// default. Missing and JSON null are the unset zero value.
+pub(crate) fn get_u32_opt(
+    obj: &Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<u32>, ConfigError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| invalid(format!("{what}: {key} must be an unsigned 32-bit integer"))),
+    }
+}
+
+pub(crate) fn get_u64_opt(
+    obj: &Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<u64>, ConfigError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| invalid(format!("{what}: {key} must be an unsigned integer"))),
+    }
+}
+
+pub(crate) fn get_i64_opt(
+    obj: &Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<i64>, ConfigError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| invalid(format!("{what}: {key} must be an integer"))),
+    }
+}
+
+pub(crate) fn get_bool_opt(
+    obj: &Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<bool>, ConfigError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(invalid(format!("{what}: {key} must be a boolean"))),
+    }
+}
+
 pub(crate) fn get_str_list(obj: &Map<String, Value>, key: &str) -> Vec<String> {
     match obj.get(key) {
         None | Some(Value::Null) => Vec::new(),
@@ -1177,10 +1240,11 @@ pub(crate) fn parse_headers(
     what: &str,
 ) -> Result<Vec<(String, String)>, ConfigError> {
     let mut out = Vec::new();
-    if let Some(headers) = obj.get("headers") {
+    if let Some(headers) = obj.get("headers").filter(|v| !v.is_null()) {
         let headers = obj_of(headers, "headers")?;
         for (name, value) in headers {
             match value {
+                Value::Null => {}
                 Value::String(v) => out.push((name.clone(), v.clone())),
                 Value::Array(values) => {
                     for v in values {
@@ -1346,14 +1410,8 @@ pub(crate) fn parse_quic(obj: &Map<String, Value>, what: &str) -> Result<QuicOpt
         keep_alive_period: get_str(obj, "keep_alive_period"),
         stream_receive_window: window("stream_receive_window")?,
         connection_receive_window: window("connection_receive_window")?,
-        max_concurrent_streams: obj
-            .get("max_concurrent_streams")
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
-        initial_packet_size: obj
-            .get("initial_packet_size")
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
+        max_concurrent_streams: get_i64_opt(obj, "max_concurrent_streams", what)?.unwrap_or(0),
+        initial_packet_size: get_i64_opt(obj, "initial_packet_size", what)?.unwrap_or(0),
         disable_path_mtu_discovery: get_bool(obj, "disable_path_mtu_discovery"),
     })
 }
@@ -1487,11 +1545,14 @@ pub fn parse_dialer_options(
     out.tcp_fast_open = get_bool(obj, "tcp_fast_open");
     out.tcp_multi_path = get_bool(obj, "tcp_multi_path");
     out.disable_tcp_keep_alive = get_bool(obj, "disable_tcp_keep_alive");
-    if let Some(count) = obj.get("tcp_keep_alive_count").and_then(Value::as_i64) {
-        out.tcp_keep_alive_count = Some(count as i32);
+    if let Some(count) = get_i64_opt(obj, "tcp_keep_alive_count", what)? {
+        out.tcp_keep_alive_count = Some(
+            i32::try_from(count)
+                .map_err(|_| invalid(format!("{what}: tcp_keep_alive_count out of range")))?,
+        );
     }
-    out.udp_gso = obj.get("udp_gso").and_then(Value::as_bool);
-    out.udp_fragment = obj.get("udp_fragment").and_then(Value::as_bool);
+    out.udp_gso = get_bool_opt(obj, "udp_gso", what)?;
+    out.udp_fragment = get_bool_opt(obj, "udp_fragment", what)?;
     if let Some(strategy) = get_str(obj, "network_strategy").filter(|v| !v.is_empty()) {
         match strategy.as_str() {
             "default" | "fallback" | "hybrid" => out.network_strategy = Some(strategy),
@@ -1568,7 +1629,8 @@ pub(crate) fn parse_tls(
     obj: &Map<String, Value>,
     what: &str,
 ) -> Result<Option<TlsOptions>, ConfigError> {
-    let Some(tls) = obj.get("tls") else {
+    // 126: `tls: null` is the unset pointer value.
+    let Some(tls) = obj.get("tls").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     let tls = obj_of(tls, "tls")?;
@@ -1770,7 +1832,7 @@ pub(crate) fn parse_tls(
             "{what} tls: client certificate and client key must be provided together"
         )));
     }
-    if let Some(ech) = tls.get("ech") {
+    if let Some(ech) = tls.get("ech").filter(|v| !v.is_null()) {
         let ech = obj_of(ech, "tls.ech")?;
         check_keys(
             ech,
@@ -1793,7 +1855,7 @@ pub(crate) fn parse_tls(
             dynamic_record_sizing_disabled: get_bool(ech, "dynamic_record_sizing_disabled"),
         });
     }
-    if let Some(utls) = tls.get("utls") {
+    if let Some(utls) = tls.get("utls").filter(|v| !v.is_null()) {
         let utls = obj_of(utls, "tls.utls")?;
         check_keys(utls, &["enabled", "fingerprint"], "tls.utls")?;
         let fingerprint = get_str(utls, "fingerprint").unwrap_or_default();
@@ -1825,7 +1887,7 @@ pub(crate) fn parse_tls(
             fingerprint,
         });
     }
-    if let Some(reality) = tls.get("reality") {
+    if let Some(reality) = tls.get("reality").filter(|v| !v.is_null()) {
         let reality = obj_of(reality, "tls.reality")?;
         check_keys(
             reality,
@@ -2188,9 +2250,7 @@ fn parse_xhttp_fields(
                 c_max_reuse_times: parse_xhttp_range(xmux, "c_max_reuse_times")?,
                 h_max_request_times: parse_xhttp_range(xmux, "h_max_request_times")?,
                 h_max_reusable_secs: parse_xhttp_range(xmux, "h_max_reusable_secs")?,
-                h_keep_alive_period: xmux
-                    .get("h_keep_alive_period")
-                    .and_then(Value::as_i64)
+                h_keep_alive_period: get_i64_opt(xmux, "h_keep_alive_period", "xhttp xmux")?
                     .unwrap_or(0),
             };
             if parsed.max_connections.1 > 0 && parsed.max_concurrency.1 > 0 {
@@ -2204,7 +2264,7 @@ fn parse_xhttp_fields(
     };
     // quic_congestion/quic_up (config.go).
     let quic_congestion = get_str(tr, "quic_congestion").unwrap_or_default();
-    let quic_up = tr.get("quic_up").and_then(Value::as_u64).unwrap_or(0);
+    let quic_up = get_u64_opt(tr, "quic_up", "xhttp transport")?.unwrap_or(0);
     match quic_congestion.as_str() {
         "" | "bbr" | "reno" => {}
         "force-brutal" => {
@@ -3388,5 +3448,269 @@ mod tests {
         let mut acme = options.all_inbound_tls()[0].acme.clone().unwrap();
         let err = acme.validate_construction(true).unwrap_err().to_string();
         assert!(err.contains("unsupported acme provider: bogus"), "{err}");
+    }
+
+    #[test]
+    fn option_review_121_129_strict_types_and_nulls() {
+        // 121: rewrite_ttl overflow / wrong type, all three sites.
+        for config in [
+            r#"{"route":{"rules":[{"action":"resolve","rewrite_ttl":4294967297}]}}"#,
+            r#"{"route":{"rules":[{"action":"resolve","rewrite_ttl":"60"}]}}"#,
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}],
+                "rules":[{"domain":["x.example"],"server":"a","rewrite_ttl":-1}]}}"#,
+            r#"{"dns":{"servers":[{"type":"udp","tag":"a","server":"1.1.1.1"}]},
+                "route":{"default_domain_resolver":{"server":"a","rewrite_ttl":1.5}}}"#,
+        ] {
+            let err = parse(config).unwrap_err().to_string();
+            assert!(err.contains("rewrite_ttl"), "{config}: {err}");
+        }
+        // 122 + 123: route_only parses distinctly; sniff and
+        // protocol condition accept wireguard/tailscale-disco.
+        let options = parse(
+            r#"{"route":{"rules":[
+                {"action":"sniff","sniffer":["wireguard","tailscale-disco"]},
+                {"protocol":["wireguard","tailscale-disco"],"outbound":"direct"},
+                {"action":"resolve","route_only":true,"match_only":false}]},
+               "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        match options.route.rules[2].action() {
+            RuleAction::Resolve {
+                route_only,
+                match_only,
+                ..
+            } => assert!(*route_only && !*match_only),
+            other => panic!("unexpected action {other:?}"),
+        }
+        // 124: wrong-typed int/bool fields error, never default.
+        for (config, want) in [
+            (
+                r#"{"experimental":{"debug":{"gc_percent":"x"}}}"#,
+                "gc_percent",
+            ),
+            (
+                r#"{"experimental":{"debug":{"panic_on_fault":"x"}}}"#,
+                "panic_on_fault",
+            ),
+            (
+                r#"{"experimental":{"debug":{"max_threads":1.5}}}"#,
+                "max_threads",
+            ),
+            (r#"{"http_clients":[{"tag":"h","version":"2"}]}"#, "version"),
+            (
+                r#"{"services":[{"type":"hysteria-realm","tag":"r","listen_port":8443,
+                    "users":[{"name":"u","token":"t","max_realms":"1"}]}]}"#,
+                "max_realms",
+            ),
+            (r#"{"dns":{"cache_capacity":"x"}}"#, "cache_capacity"),
+            (r#"{"dns":{"min_cache_ttl":4294967297}}"#, "min_cache_ttl"),
+            (r#"{"dns":{"max_cache_ttl":-1}}"#, "max_cache_ttl"),
+            (
+                r#"{"providers":[{"type":"remote","tag":"p","url":"https://example.com/s",
+                    "override_tls":{"insecure":"yes"}}]}"#,
+                "insecure",
+            ),
+            (
+                r#"{"providers":[{"type":"remote","tag":"p","url":"https://example.com/s",
+                    "override_tls":{"utls":{"enabled":1}}}]}"#,
+                "enabled",
+            ),
+            (
+                r#"{"providers":[{"type":"remote","tag":"p","url":"https://example.com/s",
+                    "override_tls":{"ech":{"pq_signature_schemes_enabled":"x"}}}]}"#,
+                "pq_signature_schemes_enabled",
+            ),
+            (
+                r#"{"providers":[{"type":"remote","tag":"p","url":"https://example.com/s",
+                    "override_tls":{"record_fragment":"x"}}]}"#,
+                "record_fragment",
+            ),
+            (
+                r#"{"providers":[{"type":"remote","tag":"p","url":"https://example.com/s",
+                    "override_anytls":{"disable_reuse":"x"}}]}"#,
+                "disable_reuse",
+            ),
+            (
+                r#"{"providers":[{"type":"remote","tag":"p","url":"https://example.com/s",
+                    "override_endpoint":{"on_demand":1}}]}"#,
+                "on_demand",
+            ),
+            (
+                r#"{"endpoints":[{"type":"masque-client","tag":"m","server":"example.com",
+                    "server_port":443,"version":"3"}]}"#,
+                "version",
+            ),
+            (
+                r#"{"endpoints":[{"type":"masque-client","tag":"m","server":"example.com",
+                    "server_port":443,"capsule_include_context_id":"yes"}]}"#,
+                "capsule_include_context_id",
+            ),
+            (
+                r#"{"endpoints":[{"type":"masque-server","tag":"m","listen_port":443,
+                    "address":["10.0.0.1/32"],"version":[3,"2"]}]}"#,
+                "version",
+            ),
+            (
+                r#"{"endpoints":[{"type":"openvpn-client","tag":"o","server":"example.com",
+                    "renegotiate_bytes":"1"}]}"#,
+                "renegotiate_bytes",
+            ),
+            (
+                r#"{"endpoints":[{"type":"openvpn-server","tag":"o","listen_port":1194,
+                    "address":["10.8.0.1/24"],"renegotiate_packets":-1}]}"#,
+                "renegotiate_packets",
+            ),
+            (
+                r#"{"endpoints":[{"type":"tailscale","tag":"t",
+                    "system_interface_mtu":"1280"}]}"#,
+                "system_interface_mtu",
+            ),
+            (
+                r#"{"endpoints":[{"type":"tailscale","tag":"t",
+                    "system_interface_gso":"yes"}]}"#,
+                "system_interface_gso",
+            ),
+            (
+                r#"{"endpoints":[{"type":"tailscale","tag":"t","ssh_server":"yes"}]}"#,
+                "ssh_server",
+            ),
+        ] {
+            let err = parse(config).unwrap_err().to_string();
+            assert!(err.contains(want), "{config}: {err}, want {want}");
+        }
+        // 125: wrong-typed rules arrays (inline/plain/logical).
+        for config in [
+            r#"{"route":{"rule_set":[{"type":"inline","tag":"s","rules":{}}]}}"#,
+            r#"{"route":{"rules":[{"type":"logical","mode":"and","rules":{}}]}}"#,
+            r#"{"dns":{"rules":[{"type":"logical","mode":"and","rules":1}]}}"#,
+            r#"{"route":{"rule_set":[{"type":"inline","tag":"s",
+                "rules":[{"type":"logical","mode":"and","rules":"x"}]}]}}"#,
+        ] {
+            let err = parse(config).unwrap_err().to_string();
+            assert!(err.contains("rules must be an array"), "{config}: {err}");
+        }
+        let err = parse_plain_rule_set(br#"{"version":1,"rules":{}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rules must be an array"), "{err}");
+        assert!(parse_plain_rule_set(br#"{"version":1,"rules":null}"#)
+            .unwrap()
+            .is_empty());
+        // 126: JSON null is the unset pointer/slice value.
+        parse(
+            r#"{"log":null,"ntp":null,"certificate":null,"dns":null,"route":null,
+                "experimental":null,"inbounds":null,"outbounds":null,
+                "endpoints":null,"providers":null,"services":null,
+                "http_clients":null,"certificate_providers":null}"#,
+        )
+        .unwrap();
+        parse(
+            r#"{"dns":{"servers":null,"rules":null,"optimistic":null,
+                    "client_subnet":null},
+                "route":{"rules":null,"rule_set":null,
+                    "default_domain_resolver":null},
+                "outbounds":[{"type":"direct","tag":"d","domain_resolver":null}],
+                "providers":[{"type":"remote","tag":"p",
+                    "url":"https://example.com/s","http_client":null,
+                    "override_tls":null,"health_check":null}]}"#,
+        )
+        .unwrap();
+        // 127: headers array elements must be strings.
+        for ty in ["https", "h3"] {
+            let config = format!(
+                r#"{{"dns":{{"servers":[{{"type":"{ty}","tag":"a",
+                    "server":"1.1.1.1","headers":{{"X":[1]}}}}]}}}}"#
+            );
+            let err = parse(&config).unwrap_err().to_string();
+            assert!(err.contains("headers"), "{config}: {err}");
+            let config = format!(
+                r#"{{"dns":{{"servers":[{{"type":"{ty}","tag":"a",
+                    "server":"1.1.1.1","headers":null}}]}}}}"#
+            );
+            parse(&config).unwrap();
+        }
+        // 128/129: endpoint nested wrong types, per protocol.
+        let oc = |extra: &str| {
+            format!(
+                r#"{{"endpoints":[{{"type":"openconnect","tag":"o",
+                    "server":"vpn.example.com"{extra}}}]}}"#
+            )
+        };
+        for (config, want) in [
+            (oc(r#","token":"x""#), "token"),
+            (oc(r#","token":{"counter":"1"}"#), "counter"),
+            (oc(r#","mobile":1"#), "mobile"),
+            (oc(r#","csd":[]"#), "csd"),
+            (oc(r#","hip":"x""#), "hip"),
+            (oc(r#","tncc":"x""#), "tncc"),
+            (oc(r#","tncc":{"certificates":{}}"#), "certificates"),
+            (oc(r#","tncc":{"certificates":[1]}"#), "certificates[0]"),
+            (oc(r#","fortinet_host_check":"x""#), "fortinet_host_check"),
+            (oc(r#","form_entries":{}"#), "form_entries"),
+            (oc(r#","form_entries":[1]"#), "form_entries[0]"),
+            (oc(r#","base_mtu":"1400""#), "base_mtu"),
+            (
+                r#"{"endpoints":[{"type":"masque-client","tag":"m",
+                    "server":"example.com","server_port":443,"warp":"x"}]}"#
+                    .to_string(),
+                "warp",
+            ),
+            (
+                r#"{"endpoints":[{"type":"openvpn-server","tag":"o",
+                    "listen_port":1194,"address":["10.8.0.1/24"],
+                    "users":{}}]}"#
+                    .to_string(),
+                "users",
+            ),
+            (
+                r#"{"endpoints":[{"type":"openvpn-server","tag":"o",
+                    "listen_port":1194,"address":["10.8.0.1/24"],
+                    "users":[1]}]}"#
+                    .to_string(),
+                "users[0]",
+            ),
+            (
+                r#"{"endpoints":[{"type":"masque-server","tag":"m",
+                    "listen_port":443,"address":["10.0.0.1/32"],
+                    "users":"x"}]}"#
+                    .to_string(),
+                "users",
+            ),
+            (
+                r#"{"endpoints":[{"type":"sstp-server","tag":"s",
+                    "listen_port":443,"address":["10.9.0.1/24"],
+                    "users":[[]]}]}"#
+                    .to_string(),
+                "users[0]",
+            ),
+            (
+                r#"{"endpoints":[{"type":"sstp-client","tag":"s",
+                    "server":"example.com","authentication":1}]}"#
+                    .to_string(),
+                "authentication",
+            ),
+            (
+                r#"{"endpoints":[{"type":"ikev2-client","tag":"i",
+                    "server":"example.com","eap_tls":"x"}]}"#
+                    .to_string(),
+                "eap_tls",
+            ),
+            (
+                r#"{"endpoints":[{"type":"wireguard","tag":"w",
+                    "address":["10.0.0.2/32"],
+                    "private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "peers":{}}]}"#
+                    .to_string(),
+                "peers",
+            ),
+        ] {
+            let err = parse(&config).unwrap_err().to_string();
+            assert!(err.contains(want), "{config}: {err}, want {want}");
+        }
+        // Endpoint nested nulls are unset, not errors.
+        parse(&oc(
+            r#","token":null,"mobile":null,"tncc":null,"form_entries":null"#,
+        ))
+        .unwrap();
     }
 }

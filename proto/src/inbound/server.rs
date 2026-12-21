@@ -390,6 +390,55 @@ fn sniff_bittorrent_packet(buf: &[u8]) -> bool {
     false
 }
 
+/// Tailscale peer-relay Geneve unwrap (common/sniff/
+/// tailscale.go): protocol 0x7A11 = disco, 0x7A12 = wireguard.
+/// Returns the payload when the wrapper shape matches.
+fn unwrap_peer_relay(buf: &[u8], protocol: u16, allow_flag80: bool) -> Option<&[u8]> {
+    if buf.len() < 8
+        || buf[0] != 0
+        || !(buf[1] == 0 || (allow_flag80 && buf[1] == 0x80))
+        || u16::from_be_bytes([buf[2], buf[3]]) != protocol
+        || buf[7] != 0
+    {
+        return None;
+    }
+    Some(&buf[8..])
+}
+
+/// common/sniff/tailscale.go: disco magic "TS💬" followed by
+/// sender key (32) + nonce (24), plain or relay-wrapped.
+fn sniff_tailscale_disco(buf: &[u8]) -> bool {
+    const MAGIC: &[u8] = "TS\u{1f4ac}".as_bytes();
+    let payload = unwrap_peer_relay(buf, 0x7A11, true).unwrap_or(buf);
+    payload.len() >= MAGIC.len() + 32 + 24 && payload.starts_with(MAGIC)
+}
+
+/// common/sniff/wireguard.go: handshake initiation/response
+/// (standard and hybrid sizes, retry bit 31 masked on hybrid)
+/// and cookie reply by exact size/type; transport data only
+/// when relay-wrapped (standalone type 4 stays unclassified).
+fn sniff_wireguard(buf: &[u8]) -> bool {
+    let (payload, relayed) = match unwrap_peer_relay(buf, 0x7A12, false) {
+        Some(payload) => (payload, true),
+        None => (buf, false),
+    };
+    if payload.len() < 4 {
+        return false;
+    }
+    let ty = u32::from_le_bytes(payload[..4].try_into().unwrap());
+    if relayed && ty == 4 {
+        return payload.len() >= 32;
+    }
+    match payload.len() {
+        148 => ty == 1,
+        1348 => ty & !(1 << 31) == 1,
+        92 => ty == 2,
+        1196 => ty & !(1 << 31) == 2,
+        64 => ty == 3,
+        _ => false,
+    }
+}
+
 /// Packet sniffers (common/sniff/{quic,stun,dtls,ntp,dns}.go
 /// subset): returns protocol/domain tags for one datagram.
 pub fn sniff_packet(buf: &[u8], sniffers: &[String]) -> SniffResult {
@@ -432,6 +481,21 @@ pub fn sniff_packet(buf: &[u8], sniffers: &[String]) -> SniffResult {
     {
         return SniffResult {
             protocol: Some("dtls".into()),
+            ..Default::default()
+        };
+    }
+    // 123: wireguard/tailscale-disco before bittorrent (a WG
+    // initiation starts 01 00.., which uTP would claim).
+    if want("tailscale-disco") && sniff_tailscale_disco(buf) {
+        return SniffResult {
+            protocol: Some("tailscale-disco".into()),
+            client: Some("tailscale".into()),
+            ..Default::default()
+        };
+    }
+    if want("wireguard") && sniff_wireguard(buf) {
+        return SniffResult {
+            protocol: Some("wireguard".into()),
             ..Default::default()
         };
     }
@@ -840,7 +904,7 @@ where
             .await
             .map_err(|_| msg(format!("resolve {}: timeout", target.host)))??;
             target.meta.response_ips = ips.clone();
-            if !req.match_only {
+            if !req.match_only && !req.route_only {
                 target.meta.destination_ips = ips;
             }
             target.meta.resolved_rules.push(req.rule_index);
@@ -3736,5 +3800,61 @@ mod tests {
         let (dst, used) = parse_uot_addr(&[2, 1, b'a', 0, 53]).unwrap().unwrap();
         assert_eq!(dst, UdpAddr::new("a", 53));
         assert_eq!(used, 5);
+    }
+
+    #[test]
+    fn sniff_wireguard_and_tailscale_disco() {
+        let pkt = |len: usize, ty: u32| {
+            let mut buf = vec![0u8; len];
+            buf[..4].copy_from_slice(&ty.to_le_bytes());
+            buf
+        };
+        let relay = |protocol: u16, flag: u8, payload: &[u8]| {
+            let mut buf = vec![0u8; 8];
+            buf[1] = flag;
+            buf[2..4].copy_from_slice(&protocol.to_be_bytes());
+            buf.extend_from_slice(payload);
+            buf
+        };
+        for (buf, want) in [
+            (pkt(148, 1), Some("wireguard")),
+            (pkt(1348, 1 | (1 << 31)), Some("wireguard")),
+            (pkt(92, 2), Some("wireguard")),
+            (pkt(1196, 2 | (1 << 31)), Some("wireguard")),
+            (pkt(64, 3), Some("wireguard")),
+            // Standalone transport stays unclassified.
+            (pkt(64, 4), None),
+            (pkt(148, 2), None),
+            (relay(0x7A12, 0, &pkt(48, 4)), Some("wireguard")),
+            (relay(0x7A12, 0, &pkt(148, 1)), Some("wireguard")),
+        ] {
+            assert_eq!(
+                sniff_packet(&buf, &[]).protocol.as_deref(),
+                want,
+                "len {}",
+                buf.len()
+            );
+        }
+        // Explicit sniffer list filters wireguard out.
+        assert_eq!(
+            sniff_packet(&pkt(148, 1), &["dns".to_string()]).protocol,
+            None
+        );
+        let mut disco = "TS\u{1f4ac}".as_bytes().to_vec();
+        disco.extend_from_slice(&[0u8; 56]);
+        let result = sniff_packet(&disco, &[]);
+        assert_eq!(result.protocol.as_deref(), Some("tailscale-disco"));
+        assert_eq!(result.client.as_deref(), Some("tailscale"));
+        assert_eq!(
+            sniff_packet(&relay(0x7A11, 0x80, &disco), &[])
+                .protocol
+                .as_deref(),
+            Some("tailscale-disco")
+        );
+        // Wrong magic / short packet do not classify.
+        let mut bad = disco.clone();
+        bad[0] = b'X';
+        assert_eq!(sniff_packet(&bad, &[]).protocol, None);
+        assert_eq!(sniff_packet(&disco[..40], &[]).protocol, None);
     }
 }

@@ -212,10 +212,13 @@ pub enum RuleAction {
     },
     HijackDns,
     /// Non-terminal: resolve destination domain, keep matching
-    /// (option/rule_action.go RouteActionResolve; SBR match_only
-    /// fills CacheIPs for ip matching without replacing the
-    /// dial destination).
+    /// (option/rule_action.go RouteActionResolve; official
+    /// route_only routes by the resolved IPs while forwarding
+    /// the destination domain to proxies that support it;
+    /// SBR match_only fills CacheIPs for ip matching without
+    /// replacing the dial destination).
     Resolve {
+        route_only: bool,
         server: Option<String>,
         timeout: Option<String>,
         strategy: Option<String>,
@@ -439,12 +442,12 @@ fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
         geosite,
         override_android_vpn: get_bool(obj, "override_android_vpn"),
         default_domain_resolver: match obj.get("default_domain_resolver") {
-            Some(v) => Some(parse_domain_resolver(v)?),
-            None => None,
+            Some(v) if !v.is_null() => Some(parse_domain_resolver(v)?),
+            _ => None,
         },
         ..Default::default()
     };
-    if let Some(rules) = obj.get("rules") {
+    if let Some(rules) = obj.get("rules").filter(|v| !v.is_null()) {
         let rules = rules
             .as_array()
             .ok_or_else(|| invalid("route.rules must be an array"))?;
@@ -452,7 +455,7 @@ fn parse_route_inner(v: &Value) -> Result<Route, ConfigError> {
             route.rules.push(parse_rule(item, false)?);
         }
     }
-    if let Some(sets) = obj.get("rule_set") {
+    if let Some(sets) = obj.get("rule_set").filter(|v| !v.is_null()) {
         let sets = sets
             .as_array()
             .ok_or_else(|| invalid("route.rule_set must be an array"))?;
@@ -489,6 +492,7 @@ pub(crate) const ROUTE_ACTION_KEYS: &[&str] = &[
     "rewrite_ttl",
     "client_subnet",
     "match_only",
+    "route_only",
 ];
 
 fn parse_action(
@@ -598,6 +602,8 @@ fn parse_action(
                         | "quic"
                         | "dns"
                         | "stun"
+                        | "wireguard"
+                        | "tailscale-disco"
                         | "bittorrent"
                         | "dtls"
                         | "ssh"
@@ -649,15 +655,13 @@ fn parse_action(
                 }
             }
             Ok(RuleAction::Resolve {
+                route_only: get_bool(obj, "route_only"),
                 server: get_str(obj, "server").filter(|s| !s.is_empty()),
                 timeout,
                 strategy,
                 disable_cache: get_bool(obj, "disable_cache"),
                 disable_optimistic_cache: get_bool(obj, "disable_optimistic_cache"),
-                rewrite_ttl: obj
-                    .get("rewrite_ttl")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32),
+                rewrite_ttl: get_u32_opt(obj, "rewrite_ttl", "resolve action")?,
                 client_subnet: get_str(obj, "client_subnet").filter(|s| !s.is_empty()),
                 match_only: get_bool(obj, "match_only"),
             })
@@ -704,6 +708,7 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
                     "rewrite_ttl",
                     "client_subnet",
                     "match_only",
+                    "route_only",
                 ],
                 "logical route rule",
             )?;
@@ -712,10 +717,14 @@ pub(crate) fn parse_rule(v: &Value, nested: bool) -> Result<Rule, ConfigError> {
                 return Err(invalid(format!("unknown logical mode: {mode}")));
             }
             let mut rules = Vec::new();
-            if let Some(items) = obj.get("rules").and_then(Value::as_array) {
-                for item in items {
-                    rules.push(parse_rule(item, true)?);
+            match obj.get("rules") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        rules.push(parse_rule(item, true)?);
+                    }
                 }
+                Some(_) => return Err(invalid("logical route rule: rules must be an array")),
             }
             if rules.is_empty() {
                 return Err(invalid("logical rule has no rules"));

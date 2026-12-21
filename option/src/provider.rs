@@ -185,7 +185,7 @@ pub(crate) fn parse_health_check(
     obj: &Map<String, Value>,
     what: &str,
 ) -> Result<HealthCheck, ConfigError> {
-    let Some(hc) = obj.get("health_check") else {
+    let Some(hc) = obj.get("health_check").filter(|v| !v.is_null()) else {
         return Ok(HealthCheck::default());
     };
     let hc = obj_of(hc, "health_check")?;
@@ -220,7 +220,7 @@ pub(crate) fn parse_provider_overrides(
     let mut overrides = ProviderOverrides::default();
     let mut bad: Vec<String> = Vec::new();
     let nonempty = |v: &Value| !v.is_null() && v != &Value::Bool(false);
-    if let Some(d) = obj.get("override_dialer") {
+    if let Some(d) = obj.get("override_dialer").filter(|v| !v.is_null()) {
         let d = obj_of(d, "override_dialer")?;
         check_keys(
             d,
@@ -253,7 +253,7 @@ pub(crate) fn parse_provider_overrides(
             "override_dialer",
         )?;
         overrides.dialer_detour = get_str(d, "detour");
-        if let Some(r) = d.get("domain_resolver") {
+        if let Some(r) = d.get("domain_resolver").filter(|v| !v.is_null()) {
             overrides.dialer_domain_resolver = Some(parse_domain_resolver(r)?);
         }
         overrides.dialer_domain_strategy = legacy_domain_strategy(d)?;
@@ -261,7 +261,7 @@ pub(crate) fn parse_provider_overrides(
         overrides.dialer_keys = d.keys().cloned().collect();
         let _ = nonempty;
     }
-    if let Some(t) = obj.get("override_tls") {
+    if let Some(t) = obj.get("override_tls").filter(|v| !v.is_null()) {
         let t = obj_of(t, "override_tls")?;
         check_keys(
             t,
@@ -295,11 +295,11 @@ pub(crate) fn parse_provider_overrides(
             ],
             "override_tls",
         )?;
-        overrides.tls_enabled = t.get("enabled").and_then(Value::as_bool);
-        overrides.tls_disable_sni = t.get("disable_sni").and_then(Value::as_bool);
+        overrides.tls_enabled = get_bool_opt(t, "enabled", "override_tls")?;
+        overrides.tls_disable_sni = get_bool_opt(t, "disable_sni", "override_tls")?;
         overrides.tls_server_name = get_str(t, "server_name");
         overrides.tls_certificate_server_name = get_str(t, "certificate_server_name");
-        overrides.tls_insecure = t.get("insecure").and_then(Value::as_bool);
+        overrides.tls_insecure = get_bool_opt(t, "insecure", "override_tls")?;
         // Listable fields: presence (even empty) overrides.
         let list = |key: &str| t.get(key).map(|_| get_str_list(t, key));
         overrides.tls_alpn = list("alpn");
@@ -374,14 +374,14 @@ pub(crate) fn parse_provider_overrides(
                     )))
                 }
             },
+            Some(Value::Null) | None => {}
             Some(_) => {
                 return Err(invalid(
                     "override_tls: fragment must be a boolean or method string",
                 ))
             }
-            None => {}
         }
-        if let Some(record_fragment) = t.get("record_fragment").and_then(Value::as_bool) {
+        if let Some(record_fragment) = get_bool_opt(t, "record_fragment", "override_tls")? {
             if record_fragment {
                 match overrides.tls_fragment {
                     None | Some(TlsFragmentOverride::Disabled) => {
@@ -405,9 +405,9 @@ pub(crate) fn parse_provider_overrides(
                 )));
             }
         }
-        overrides.tls_kernel_tx = t.get("kernel_tx").and_then(Value::as_bool);
-        overrides.tls_kernel_rx = t.get("kernel_rx").and_then(Value::as_bool);
-        if let Some(u) = t.get("utls") {
+        overrides.tls_kernel_tx = get_bool_opt(t, "kernel_tx", "override_tls")?;
+        overrides.tls_kernel_rx = get_bool_opt(t, "kernel_rx", "override_tls")?;
+        if let Some(u) = t.get("utls").filter(|v| !v.is_null()) {
             let u = obj_of(u, "override_tls.utls")?;
             check_keys(u, &["enabled", "fingerprint"], "override_tls.utls")?;
             let fingerprint = get_str(u, "fingerprint");
@@ -439,11 +439,11 @@ pub(crate) fn parse_provider_overrides(
                 }
             }
             overrides.tls_utls = Some(UtlsOverride {
-                enabled: u.get("enabled").and_then(Value::as_bool),
+                enabled: get_bool_opt(u, "enabled", "override_tls.utls")?,
                 fingerprint,
             });
         }
-        if let Some(r) = t.get("reality") {
+        if let Some(r) = t.get("reality").filter(|v| !v.is_null()) {
             let r = obj_of(r, "override_tls.reality")?;
             check_keys(
                 r,
@@ -451,12 +451,12 @@ pub(crate) fn parse_provider_overrides(
                 "override_tls.reality",
             )?;
             overrides.tls_reality = Some(RealityOverride {
-                enabled: r.get("enabled").and_then(Value::as_bool),
+                enabled: get_bool_opt(r, "enabled", "override_tls.reality")?,
                 public_key: get_str(r, "public_key"),
                 short_id: get_str(r, "short_id"),
             });
         }
-        if let Some(e) = t.get("ech") {
+        if let Some(e) = t.get("ech").filter(|v| !v.is_null()) {
             let e = obj_of(e, "override_tls.ech")?;
             check_keys(
                 e,
@@ -470,28 +470,32 @@ pub(crate) fn parse_provider_overrides(
                 "override_tls.ech",
             )?;
             overrides.tls_ech = Some(EchOverride {
-                enabled: e.get("enabled").and_then(Value::as_bool),
+                enabled: get_bool_opt(e, "enabled", "override_tls.ech")?,
                 config: e.get("config").map(|_| get_str_list(e, "config")),
                 config_path: get_str(e, "config_path"),
-                pq_signature_schemes_enabled: e
-                    .get("pq_signature_schemes_enabled")
-                    .and_then(Value::as_bool),
-                dynamic_record_sizing_disabled: e
-                    .get("dynamic_record_sizing_disabled")
-                    .and_then(Value::as_bool),
+                pq_signature_schemes_enabled: get_bool_opt(
+                    e,
+                    "pq_signature_schemes_enabled",
+                    "override_tls.ech",
+                )?,
+                dynamic_record_sizing_disabled: get_bool_opt(
+                    e,
+                    "dynamic_record_sizing_disabled",
+                    "override_tls.ech",
+                )?,
             });
         }
     }
-    if let Some(a) = obj.get("override_anytls") {
+    if let Some(a) = obj.get("override_anytls").filter(|v| !v.is_null()) {
         let a = obj_of(a, "override_anytls")?;
         check_keys(a, &["client_metadata", "disable_reuse"], "override_anytls")?;
         overrides.anytls_client_metadata = get_str(a, "client_metadata");
-        overrides.anytls_disable_reuse = a.get("disable_reuse").and_then(Value::as_bool);
+        overrides.anytls_disable_reuse = get_bool_opt(a, "disable_reuse", "override_anytls")?;
     }
-    if let Some(e) = obj.get("override_endpoint") {
+    if let Some(e) = obj.get("override_endpoint").filter(|v| !v.is_null()) {
         let e = obj_of(e, "override_endpoint")?;
         check_keys(e, &["on_demand"], "override_endpoint")?;
-        overrides.endpoint_on_demand = e.get("on_demand").and_then(Value::as_bool);
+        overrides.endpoint_on_demand = get_bool_opt(e, "on_demand", "override_endpoint")?;
     }
     if bad.is_empty() {
         Ok(overrides)
@@ -624,7 +628,7 @@ pub(crate) fn parse_provider(v: &Value, index: usize) -> Result<Provider, Config
                 "inline provider",
             )?;
             let mut outbounds = Vec::new();
-            if let Some(items) = obj.get("outbounds") {
+            if let Some(items) = obj.get("outbounds").filter(|v| !v.is_null()) {
                 let items = items
                     .as_array()
                     .ok_or_else(|| invalid("inline provider outbounds must be an array"))?;
@@ -634,7 +638,7 @@ pub(crate) fn parse_provider(v: &Value, index: usize) -> Result<Provider, Config
             }
             // ProviderInlineOptions.Endpoints (option/provider.go).
             let mut endpoints = Vec::new();
-            if let Some(items) = obj.get("endpoints") {
+            if let Some(items) = obj.get("endpoints").filter(|v| !v.is_null()) {
                 let items = items
                     .as_array()
                     .ok_or_else(|| invalid("inline provider endpoints must be an array"))?;
@@ -2718,7 +2722,7 @@ pub(crate) fn parse_box_subscription(content: &str) -> Result<BoxNodes, ConfigEr
     let obj = obj_of(&value, "sing-box subscription")?;
     let mut endpoints = Vec::new();
     let mut failed = Vec::new();
-    if let Some(items) = obj.get("endpoints") {
+    if let Some(items) = obj.get("endpoints").filter(|v| !v.is_null()) {
         let items = items
             .as_array()
             .ok_or_else(|| invalid("sing-box subscription: endpoints must be an array"))?;
@@ -2737,7 +2741,7 @@ pub(crate) fn parse_box_subscription(content: &str) -> Result<BoxNodes, ConfigEr
         }
     }
     let mut nodes = Vec::new();
-    if let Some(items) = obj.get("outbounds") {
+    if let Some(items) = obj.get("outbounds").filter(|v| !v.is_null()) {
         let items = items
             .as_array()
             .ok_or_else(|| invalid("sing-box subscription: outbounds must be an array"))?;

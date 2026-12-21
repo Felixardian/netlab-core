@@ -251,7 +251,7 @@ pub(crate) fn parse_inbound_tls(
     obj: &Map<String, Value>,
     what: &str,
 ) -> Result<Option<InboundTlsOptions>, ConfigError> {
-    let Some(tls) = obj.get("tls") else {
+    let Some(tls) = obj.get("tls").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     let tls = obj_of(tls, &format!("{what}.tls"))?;

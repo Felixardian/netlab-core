@@ -326,7 +326,7 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
         &mut wg.inner_domain_resolver,
     );
     wg.mtu = match obj.get("mtu") {
-        None => 0,
+        None | Some(Value::Null) => 0,
         Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
             Some(n) => n,
             None => {
@@ -336,7 +336,7 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
         },
     };
     wg.listen_port = match obj.get("listen_port") {
-        None => 0,
+        None | Some(Value::Null) => 0,
         Some(_) => match get_u16(obj, "listen_port") {
             Some(n) => n,
             None => {
@@ -346,7 +346,7 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
         },
     };
     wg.udp_nat_max = match obj.get("udp_nat_max") {
-        None => 0,
+        None | Some(Value::Null) => 0,
         Some(v) => v
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -356,7 +356,7 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
             }),
     };
     wg.workers = match obj.get("workers") {
-        None => 0,
+        None | Some(Value::Null) => 0,
         Some(v) => v.as_i64().unwrap_or_else(|| {
             problems.push("wireguard endpoint: workers must be an integer".into());
             0
@@ -400,7 +400,7 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
         }
     }
     wg.udp_timeout = match obj.get("udp_timeout") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(Value::String(s)) if parse_duration(s).is_some() => Some(s.clone()),
         Some(_) => {
             problems.push("wireguard endpoint: invalid udp_timeout".into());
@@ -414,7 +414,7 @@ pub(crate) fn parse_wireguard(obj: &Map<String, Value>) -> Result<WireGuardOptio
             None
         }
     };
-    if let Some(peers) = obj.get("peers") {
+    if let Some(peers) = obj.get("peers").filter(|v| !v.is_null()) {
         match peers.as_array() {
             None => problems.push("wireguard endpoint: peers must be an array".into()),
             Some(peers) => {
@@ -508,7 +508,7 @@ pub(crate) fn parse_wireguard_peer(v: &Value, index: usize) -> Result<WireGuardP
             ));
         }
     }
-    if let Some(reserved) = obj.get("reserved") {
+    if let Some(reserved) = obj.get("reserved").filter(|v| !v.is_null()) {
         match reserved.as_array() {
             Some(values) => {
                 for value in values {
@@ -1037,7 +1037,7 @@ fn vpn_duration(
     key: &str,
 ) -> Option<String> {
     match obj.get(key) {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(Value::String(s)) if parse_duration(s).is_some() => Some(s.clone()),
         Some(Value::Number(n)) if n.as_i64().is_some_and(|s| s >= 0) => {
             Some(format!("{}s", n.as_i64().unwrap()))
@@ -1082,7 +1082,7 @@ fn parse_device_common(
     gso: &mut Option<bool>,
     inner_domain_resolver: &mut Option<DomainResolver>,
 ) {
-    if let Some(value) = obj.get("tcp_congestion_control") {
+    if let Some(value) = obj.get("tcp_congestion_control").filter(|v| !v.is_null()) {
         match value.as_str() {
             Some("") => {
                 problems.push("tcp_congestion_control must be a nonempty algorithm name".into())
@@ -1096,7 +1096,7 @@ fn parse_device_common(
             )),
         }
     }
-    if let Some(value) = obj.get("gso") {
+    if let Some(value) = obj.get("gso").filter(|v| !v.is_null()) {
         match value.as_bool() {
             Some(v) => *gso = Some(v),
             None => problems.push(format!("{what} endpoint: gso must be a bool")),
@@ -1123,7 +1123,7 @@ fn validate_h3_congestion(
     versions: &[i64],
     problems: &mut Vec<String>,
 ) -> String {
-    let Some(value) = obj.get("h3_congestion_control") else {
+    let Some(value) = obj.get("h3_congestion_control").filter(|v| !v.is_null()) else {
         return String::new();
     };
     match value.as_str() {
@@ -1182,7 +1182,7 @@ fn parse_vpn_common(
         &mut common.inner_domain_resolver,
     );
     common.mtu = match obj.get("mtu") {
-        None => 0,
+        None | Some(Value::Null) => 0,
         Some(v) => v
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -1192,7 +1192,7 @@ fn parse_vpn_common(
             }),
     };
     common.udp_nat_max = match obj.get("udp_nat_max") {
-        None => 0,
+        None | Some(Value::Null) => 0,
         Some(v) => v
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -1242,7 +1242,7 @@ fn parse_vpn_users(
     allow_address: bool,
 ) -> Vec<VpnUser> {
     let mut users = Vec::new();
-    if let Some(values) = obj.get("users") {
+    if let Some(values) = obj.get("users").filter(|v| !v.is_null()) {
         match values.as_array() {
             None => problems.push(format!("{what} endpoint: users must be an array")),
             Some(values) => {
@@ -1287,6 +1287,61 @@ fn parse_vpn_users(
         }
     }
     users
+}
+
+/// 128: nested endpoint objects/arrays of the wrong JSON type
+/// are decode errors, never silently skipped. JSON null is
+/// the unset pointer/slice value (126).
+fn nested_obj<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Option<&'a Map<String, Value>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            problems.push(format!("{what} endpoint: {key} must be an object"));
+            None
+        }
+    }
+}
+
+fn nested_arr<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Option<&'a Vec<Value>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(items),
+        Some(_) => {
+            problems.push(format!("{what} endpoint: {key} must be an array"));
+            None
+        }
+    }
+}
+
+fn strict_u64(obj: &Map<String, Value>, key: &str, what: &str, problems: &mut Vec<String>) -> u64 {
+    match get_u64_opt(obj, key, what) {
+        Ok(v) => v.unwrap_or(0),
+        Err(e) => {
+            problems.push(e.to_string());
+            0
+        }
+    }
+}
+
+fn strict_u32(obj: &Map<String, Value>, key: &str, what: &str, problems: &mut Vec<String>) -> u32 {
+    match get_u32_opt(obj, key, what) {
+        Ok(v) => v.unwrap_or(0),
+        Err(e) => {
+            problems.push(e.to_string());
+            0
+        }
+    }
 }
 
 fn finish<T>(problems: Vec<String>, value: T) -> Result<T, ConfigError> {
@@ -1347,7 +1402,13 @@ pub(crate) fn parse_masque_client(
     if out.server_port == 0 {
         problems.push(format!("{what} endpoint: missing server_port"));
     }
-    out.version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+    out.version = match get_i64_opt(obj, "version", what) {
+        Ok(v) => v.unwrap_or(0),
+        Err(e) => {
+            problems.push(e.to_string());
+            0
+        }
+    };
     if ![0, 1, 2, 3].contains(&out.version) {
         problems.push(format!(
             "{what} endpoint: version: unknown value: {}",
@@ -1369,9 +1430,13 @@ pub(crate) fn parse_masque_client(
             out.http2_connect_mode
         ));
     }
-    out.capsule_include_context_id = obj
-        .get("capsule_include_context_id")
-        .and_then(Value::as_bool);
+    out.capsule_include_context_id = match get_bool_opt(obj, "capsule_include_context_id", what) {
+        Ok(v) => v,
+        Err(e) => {
+            problems.push(e.to_string());
+            None
+        }
+    };
     out.address_mode = get_str(obj, "address_mode").unwrap_or_default();
     if !matches!(out.address_mode.as_str(), "" | "static" | "request") {
         problems.push(format!("unknown address_mode: {}", out.address_mode));
@@ -1398,7 +1463,7 @@ pub(crate) fn parse_masque_client(
     }
     out.h3_congestion_control =
         validate_h3_congestion(obj, what, &[resolved_version], &mut problems);
-    if let Some(warp) = obj.get("warp").and_then(Value::as_object) {
+    if let Some(warp) = nested_obj(obj, "warp", what, &mut problems) {
         check_keys(
             warp,
             &["enabled", "private_key", "peer_public_key"],
@@ -1489,9 +1554,24 @@ pub(crate) fn parse_masque_server(
         Err(e) => problems.push(e.to_string()),
     }
     out.versions = match obj.get("version") {
-        None => Vec::new(),
-        Some(Value::Number(n)) => n.as_i64().map(|v| vec![v]).unwrap_or_default(),
-        Some(Value::Array(values)) => values.iter().filter_map(Value::as_i64).collect(),
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(v) => vec![v],
+            None => {
+                problems.push(format!("{what} endpoint: version must be an integer"));
+                Vec::new()
+            }
+        },
+        Some(Value::Array(values)) => {
+            let mut versions = Vec::new();
+            for value in values {
+                match value.as_i64() {
+                    Some(v) => versions.push(v),
+                    None => problems.push(format!("{what} endpoint: version must be integers")),
+                }
+            }
+            versions
+        }
         Some(_) => {
             problems.push(format!(
                 "{what} endpoint: version must be a number or array"
@@ -1585,7 +1665,7 @@ fn parse_openvpn_tls(
     server: bool,
     problems: &mut Vec<String>,
 ) -> Option<OpenVpnTlsOptions> {
-    let tls = obj.get("tls")?;
+    let tls = obj.get("tls").filter(|v| !v.is_null())?;
     let Some(tls) = tls.as_object() else {
         problems.push(format!("{what} endpoint: tls must be an object"));
         return None;
@@ -1678,7 +1758,7 @@ fn parse_openvpn_tls(
         peer_fingerprint: get_str_list(tls, "peer_fingerprint"),
         ..Default::default()
     };
-    if let Some(wrap) = tls.get("control_wrap") {
+    if let Some(wrap) = tls.get("control_wrap").filter(|v| !v.is_null()) {
         match wrap.as_object() {
             None => problems.push(format!(
                 "{what} endpoint: tls.control_wrap must be an object"
@@ -1842,19 +1922,13 @@ pub(crate) fn parse_openvpn_client(
     out.ping_interval = vpn_duration(obj, &mut problems, what, "ping_interval");
     out.renegotiate_interval = vpn_duration(obj, &mut problems, what, "renegotiate_interval");
     out.renegotiate_disabled = get_bool(obj, "renegotiate_disabled");
-    out.renegotiate_bytes = obj
-        .get("renegotiate_bytes")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    out.renegotiate_packets = obj
-        .get("renegotiate_packets")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    out.renegotiate_bytes = strict_u64(obj, "renegotiate_bytes", what, &mut problems);
+    out.renegotiate_packets = strict_u64(obj, "renegotiate_packets", what, &mut problems);
     out.tls = parse_openvpn_tls(obj, what, false, &mut problems);
     // servers[] remotes (option/openvpn.go OpenVPNRemoteOptions:
     // ServerOptions + network). The top-level server/server_port
     // is the first remote when set.
-    if let Some(servers) = obj.get("servers") {
+    if let Some(servers) = obj.get("servers").filter(|v| !v.is_null()) {
         match servers.as_array() {
             None => problems.push(format!("{what} endpoint: servers must be an array")),
             Some(servers) => {
@@ -2017,16 +2091,10 @@ pub(crate) fn parse_openvpn_server(
     }
     out.renegotiate_interval = vpn_duration(obj, &mut problems, what, "renegotiate_interval");
     out.renegotiate_disabled = get_bool(obj, "renegotiate_disabled");
-    out.renegotiate_bytes = obj
-        .get("renegotiate_bytes")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    out.renegotiate_packets = obj
-        .get("renegotiate_packets")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    out.renegotiate_bytes = strict_u64(obj, "renegotiate_bytes", what, &mut problems);
+    out.renegotiate_packets = strict_u64(obj, "renegotiate_packets", what, &mut problems);
     out.tls = parse_openvpn_tls(obj, what, true, &mut problems);
-    if let Some(push) = obj.get("push") {
+    if let Some(push) = obj.get("push").filter(|v| !v.is_null()) {
         match push.as_object() {
             None => problems.push(format!("{what} endpoint: push must be an object")),
             Some(push) => {
@@ -2060,7 +2128,7 @@ pub(crate) fn parse_openvpn_server(
                 out.push_routes = get_str_list(push, "routes");
                 out.push_dns = get_str_list(push, "dns");
                 out.push_search_domains = get_str_list(push, "search_domains");
-                if let Some(servers) = push.get("dns_servers") {
+                if let Some(servers) = push.get("dns_servers").filter(|v| !v.is_null()) {
                     match servers.as_array() {
                         None => problems.push(format!(
                             "{what} endpoint: push.dns_servers must be an array"
@@ -2086,10 +2154,17 @@ pub(crate) fn parse_openvpn_server(
                                     "openvpn-server.push.dns_servers",
                                 )?;
                                 let entry = OpenVpnPushDnsServer {
-                                    priority: server
-                                        .get("priority")
-                                        .and_then(Value::as_i64)
-                                        .unwrap_or(0),
+                                    priority: match get_i64_opt(
+                                        server,
+                                        "priority",
+                                        "openvpn-server.push.dns_servers",
+                                    ) {
+                                        Ok(v) => v.unwrap_or(0),
+                                        Err(e) => {
+                                            problems.push(e.to_string());
+                                            0
+                                        }
+                                    },
                                     addresses: get_str_list(server, "addresses"),
                                     resolve_domains: get_str_list(server, "resolve_domains"),
                                     dnssec: get_str(server, "dnssec").unwrap_or_default(),
@@ -2261,11 +2336,7 @@ pub(crate) fn parse_openconnect(
         ipv6_disabled: get_bool(obj, "ipv6_disabled"),
         ..Default::default()
     };
-    out.base_mtu = obj
-        .get("base_mtu")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(0);
+    out.base_mtu = strict_u32(obj, "base_mtu", what, &mut problems);
     out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");
     vpn_enum(
         &mut problems,
@@ -2291,7 +2362,7 @@ pub(crate) fn parse_openconnect(
         &get_str(obj, "compression_mode").unwrap_or_default(),
         &["", "stateless", "all"],
     );
-    if let Some(tls) = obj.get("tls") {
+    if let Some(tls) = obj.get("tls").filter(|v| !v.is_null()) {
         match tls.as_object() {
             None => problems.push(format!("{what} endpoint: tls must be an object")),
             Some(tls) => {
@@ -2353,7 +2424,7 @@ pub(crate) fn parse_openconnect(
     }
     // Nested token/mobile/csd/hip/tncc/fortinet/form_entries
     // (option/openconnect.go).
-    if let Some(token) = obj.get("token").and_then(Value::as_object) {
+    if let Some(token) = nested_obj(obj, "token", what, &mut problems) {
         check_keys(
             token,
             &[
@@ -2382,9 +2453,9 @@ pub(crate) fn parse_openconnect(
         out.token_pin = get_str(token, "pin").unwrap_or_default();
         out.token_password = get_str(token, "password").unwrap_or_default();
         out.token_device_id = get_str(token, "device_id").unwrap_or_default();
-        out.token_counter = token.get("counter").and_then(Value::as_u64).unwrap_or(0);
+        out.token_counter = strict_u64(token, "counter", "openconnect.token", &mut problems);
     }
-    if let Some(mobile) = obj.get("mobile").and_then(Value::as_object) {
+    if let Some(mobile) = nested_obj(obj, "mobile", what, &mut problems) {
         check_keys(
             mobile,
             &["platform_version", "device_type", "device_unique_id"],
@@ -2394,15 +2465,15 @@ pub(crate) fn parse_openconnect(
         out.mobile_device_type = get_str(mobile, "device_type").unwrap_or_default();
         out.mobile_device_unique_id = get_str(mobile, "device_unique_id").unwrap_or_default();
     }
-    if let Some(csd) = obj.get("csd").and_then(Value::as_object) {
+    if let Some(csd) = nested_obj(obj, "csd", what, &mut problems) {
         check_keys(csd, &["wrapper_path"], "openconnect.csd")?;
         out.csd_wrapper_path = get_str(csd, "wrapper_path").unwrap_or_default();
     }
-    if let Some(hip) = obj.get("hip").and_then(Value::as_object) {
+    if let Some(hip) = nested_obj(obj, "hip", what, &mut problems) {
         check_keys(hip, &["wrapper_path"], "openconnect.hip")?;
         out.hip_wrapper_path = get_str(hip, "wrapper_path").unwrap_or_default();
     }
-    if let Some(tncc) = obj.get("tncc").and_then(Value::as_object) {
+    if let Some(tncc) = nested_obj(obj, "tncc", what, &mut problems) {
         check_keys(
             tncc,
             &[
@@ -2429,19 +2500,23 @@ pub(crate) fn parse_openconnect(
         out.tncc_device_id = get_str(tncc, "device_id").unwrap_or_default();
         out.tncc_user_agent = get_str(tncc, "user_agent").unwrap_or_default();
         out.tncc_machine_identification_enabled = get_bool(tncc, "machine_identification_enabled");
-        if let Some(certs) = tncc.get("certificates").and_then(Value::as_array) {
-            for cert in certs {
-                if let Some(cert) = cert.as_object() {
-                    out.tncc_certificates.push(
+        if let Some(certs) = nested_arr(tncc, "certificates", "openconnect.tncc", &mut problems) {
+            for (i, cert) in certs.iter().enumerate() {
+                match cert.as_object() {
+                    Some(cert) => out.tncc_certificates.push(
                         get_str(cert, "certificate_path")
                             .or_else(|| get_str(cert, "certificate"))
                             .unwrap_or_default(),
-                    );
+                    ),
+                    None if cert.is_null() => out.tncc_certificates.push(String::new()),
+                    None => problems.push(format!(
+                        "openconnect endpoint: tncc.certificates[{i}] must be an object"
+                    )),
                 }
             }
         }
     }
-    if let Some(host_check) = obj.get("fortinet_host_check").and_then(Value::as_object) {
+    if let Some(host_check) = nested_obj(obj, "fortinet_host_check", what, &mut problems) {
         check_keys(
             host_check,
             &["hostcheck", "check_virtual_desktop"],
@@ -2451,21 +2526,33 @@ pub(crate) fn parse_openconnect(
         out.fortinet_check_virtual_desktop =
             get_str(host_check, "check_virtual_desktop").unwrap_or_default();
     }
-    if let Some(entries) = obj.get("form_entries").and_then(Value::as_array) {
-        for entry in entries {
-            if let Some(entry) = entry.as_object() {
-                check_keys(
-                    entry,
-                    &["form_id", "submission_key", "name", "value", "promote"],
-                    "openconnect.form_entries",
-                )?;
-                out.form_entries.push(OpenConnectFormEntry {
-                    form_id: get_str(entry, "form_id").unwrap_or_default(),
-                    submission_key: get_str(entry, "submission_key").unwrap_or_default(),
-                    name: get_str(entry, "name").unwrap_or_default(),
-                    value: get_str(entry, "value").unwrap_or_default(),
-                    promote: get_bool(entry, "promote"),
-                });
+    if let Some(entries) = nested_arr(obj, "form_entries", what, &mut problems) {
+        for (i, entry) in entries.iter().enumerate() {
+            match entry.as_object() {
+                Some(entry) => {
+                    check_keys(
+                        entry,
+                        &["form_id", "submission_key", "name", "value", "promote"],
+                        "openconnect.form_entries",
+                    )?;
+                    out.form_entries.push(OpenConnectFormEntry {
+                        form_id: get_str(entry, "form_id").unwrap_or_default(),
+                        submission_key: get_str(entry, "submission_key").unwrap_or_default(),
+                        name: get_str(entry, "name").unwrap_or_default(),
+                        value: get_str(entry, "value").unwrap_or_default(),
+                        promote: get_bool(entry, "promote"),
+                    });
+                }
+                None if entry.is_null() => out.form_entries.push(OpenConnectFormEntry {
+                    form_id: String::new(),
+                    submission_key: String::new(),
+                    name: String::new(),
+                    value: String::new(),
+                    promote: false,
+                }),
+                None => problems.push(format!(
+                    "openconnect endpoint: form_entries[{i}] must be an object"
+                )),
             }
         }
     }
@@ -2488,7 +2575,7 @@ fn parse_ikev2_client_eap_tls(
     what: &str,
     problems: &mut Vec<String>,
 ) -> Option<IkeV2ClientEapTlsOptions> {
-    let eap = obj.get("eap_tls")?;
+    let eap = obj.get("eap_tls").filter(|v| !v.is_null())?;
     let Some(eap) = eap.as_object() else {
         problems.push(format!("{what} endpoint: eap_tls must be an object"));
         return None;
@@ -2526,7 +2613,7 @@ fn parse_ikev2_server_eap_tls(
     what: &str,
     problems: &mut Vec<String>,
 ) -> Option<IkeV2ServerEapTlsOptions> {
-    let eap = obj.get("eap_tls")?;
+    let eap = obj.get("eap_tls").filter(|v| !v.is_null())?;
     let Some(eap) = eap.as_object() else {
         problems.push(format!("{what} endpoint: eap_tls must be an object"));
         return None;
@@ -2726,9 +2813,15 @@ fn parse_sstp_authentication(
 ) -> Vec<String> {
     // Accept a single string or a list (badoption.Listable).
     let values = match obj.get("authentication") {
-        None => Vec::new(),
+        None | Some(Value::Null) => Vec::new(),
         Some(Value::String(value)) => vec![value.clone()],
-        Some(_) => get_str_list(obj, "authentication"),
+        Some(Value::Array(_)) => get_str_list(obj, "authentication"),
+        Some(_) => {
+            problems.push(format!(
+                "{what} endpoint: authentication must be a string or array of strings"
+            ));
+            Vec::new()
+        }
     };
     for value in &values {
         vpn_enum(
@@ -2892,7 +2985,7 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         advertise_tags: get_str_list(obj, "advertise_tags"),
         listen_port: get_u16(obj, "listen_port").unwrap_or(0),
         relay_server_port: match obj.get("relay_server_port") {
-            None => None,
+            None | Some(Value::Null) => None,
             Some(_) => match get_u16(obj, "relay_server_port") {
                 Some(port) => Some(port),
                 None => {
@@ -2908,14 +3001,17 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         on_demand: get_bool(obj, "on_demand"),
         ..Default::default()
     };
-    out.system_interface_mtu = obj
-        .get("system_interface_mtu")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(0);
+    out.system_interface_mtu = strict_u32(obj, "system_interface_mtu", what, &mut problems);
     out.udp_timeout = vpn_duration(obj, &mut problems, what, "udp_timeout");
-    out.system_interface_gso = obj.get("system_interface_gso").and_then(Value::as_bool);
+    out.system_interface_gso = match get_bool_opt(obj, "system_interface_gso", what) {
+        Ok(v) => v,
+        Err(e) => {
+            problems.push(e.to_string());
+            None
+        }
+    };
     match obj.get("ssh_server") {
+        None | Some(Value::Null) => {}
         Some(Value::Bool(enabled)) => out.ssh_server_enabled = *enabled,
         Some(Value::Object(ssh)) => {
             check_keys(
@@ -2933,7 +3029,9 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
             out.ssh_disable_sftp = get_bool(ssh, "disable_sftp");
             out.ssh_disable_forwarding = get_bool(ssh, "disable_forwarding");
         }
-        _ => {}
+        Some(_) => problems.push(format!(
+            "{what} endpoint: ssh_server must be a boolean or object"
+        )),
     }
     out.domain_resolver = match opt_resolver(obj) {
         Ok(r) => r,

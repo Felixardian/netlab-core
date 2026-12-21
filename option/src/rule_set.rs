@@ -420,6 +420,8 @@ pub(crate) fn parse_conditions(
             "quic",
             "dns",
             "stun",
+            "wireguard",
+            "tailscale-disco",
             "bittorrent",
             "dtls",
             "ssh",
@@ -586,10 +588,16 @@ pub fn parse_headless_rule(v: &Value) -> Result<HeadlessRule, ConfigError> {
                 return Err(invalid(format!("unknown logical mode: {mode}")));
             }
             let mut rules = Vec::new();
-            if let Some(items) = obj.get("rules").and_then(Value::as_array) {
-                for item in items {
-                    rules.push(parse_headless_rule(item)?);
+            match obj.get("rules") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        rules.push(parse_headless_rule(item)?);
+                    }
                 }
+                // 125: wrong-typed `rules` is a decode error,
+                // never an empty rule-set.
+                Some(_) => return Err(invalid("logical headless rule: rules must be an array")),
             }
             Ok(HeadlessRule::Logical {
                 mode,
@@ -624,10 +632,14 @@ pub fn parse_plain_rule_set(bytes: &[u8]) -> Result<Vec<HeadlessRule>, ConfigErr
         return Err(invalid(format!("unknown rule-set version: {version}")));
     }
     let mut rules = Vec::new();
-    if let Some(items) = obj.get("rules").and_then(Value::as_array) {
-        for item in items {
-            rules.push(parse_headless_rule(item)?);
+    match obj.get("rules") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                rules.push(parse_headless_rule(item)?);
+            }
         }
+        Some(_) => return Err(invalid("rule-set: rules must be an array")),
     }
     Ok(rules)
 }
@@ -692,10 +704,14 @@ pub(crate) fn parse_rule_set(v: &Value) -> Result<RuleSet, ConfigError> {
                 return Err(invalid("inline rule-set does not support multiple tags"));
             }
             let mut rules = Vec::new();
-            if let Some(items) = obj.get("rules").and_then(Value::as_array) {
-                for item in items {
-                    rules.push(parse_headless_rule(item)?);
+            match obj.get("rules") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        rules.push(parse_headless_rule(item)?);
+                    }
                 }
+                Some(_) => return Err(invalid("inline rule_set: rules must be an array")),
             }
             RuleSetKind::Inline { rules }
         }

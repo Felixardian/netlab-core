@@ -420,10 +420,7 @@ pub(crate) fn parse_domain_resolver(v: &Value) -> Result<DomainResolver, ConfigE
         ),
         strategy: check_strategy(get_str(obj, "strategy"))?,
         disable_cache: get_bool(obj, "disable_cache"),
-        rewrite_ttl: obj
-            .get("rewrite_ttl")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok()),
+        rewrite_ttl: get_u32_opt(obj, "rewrite_ttl", "domain_resolver")?,
         timeout,
         disable_optimistic_cache: get_bool(obj, "disable_optimistic_cache"),
         client_subnet,
@@ -461,8 +458,9 @@ pub(crate) fn opt_resolver(
     // the legacy field.
     let legacy = legacy_domain_strategy(obj)?;
     let mut resolver = match obj.get("domain_resolver") {
-        Some(v) => Some(parse_domain_resolver(v)?),
-        None => None,
+        // 126: `domain_resolver: null` is unset.
+        Some(v) if !v.is_null() => Some(parse_domain_resolver(v)?),
+        _ => None,
     };
     if let Some(strategy) = legacy {
         match &mut resolver {
@@ -500,7 +498,7 @@ pub(crate) fn parse_client_subnet(
     what: &str,
 ) -> Result<Option<String>, ConfigError> {
     match obj.get("client_subnet") {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if !s.is_empty() => {
             let valid = if s.contains('/') {
                 parse_cidr(s).is_some()
@@ -544,14 +542,14 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
         "dns",
     )?;
     // option/dns.go: legacy fakeip section removed in 1.14.0.
-    if obj.contains_key("fakeip") {
+    if obj.get("fakeip").is_some_and(|v| !v.is_null()) {
         return Err(invalid(
             "legacy DNS fakeip options are deprecated in sing-box 1.12.0 and removed in sing-box 1.14.0",
         ));
     }
     // OptimisticDNSOptions: bool or {enabled, timeout}.
     let (optimistic, optimistic_timeout) = match obj.get("optimistic") {
-        None => (false, None),
+        None | Some(Value::Null) => (false, None),
         Some(Value::Bool(enabled)) => (*enabled, None),
         Some(v) => {
             let optimistic = obj_of(v, "dns.optimistic")?;
@@ -592,10 +590,7 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
         timeout,
         disable_cache: get_bool(obj, "disable_cache"),
         independent_cache: get_bool(obj, "independent_cache"),
-        cache_capacity: obj
-            .get("cache_capacity")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok()),
+        cache_capacity: get_u32_opt(obj, "cache_capacity", "dns")?,
         reverse_mapping: get_bool(obj, "reverse_mapping"),
         disable_expire: get_bool(obj, "disable_expire"),
         optimistic,
@@ -607,17 +602,11 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
         },
         allow_resolver_discovery: get_bool(obj, "allow_resolver_discovery"),
         round_robin_cache: get_bool(obj, "round_robin_cache"),
-        min_cache_ttl: obj
-            .get("min_cache_ttl")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32,
-        max_cache_ttl: obj
-            .get("max_cache_ttl")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32,
+        min_cache_ttl: get_u32_opt(obj, "min_cache_ttl", "dns")?.unwrap_or(0),
+        max_cache_ttl: get_u32_opt(obj, "max_cache_ttl", "dns")?.unwrap_or(0),
         ..Default::default()
     };
-    if let Some(servers) = obj.get("servers") {
+    if let Some(servers) = obj.get("servers").filter(|v| !v.is_null()) {
         let servers = servers
             .as_array()
             .ok_or_else(|| invalid("dns.servers must be an array"))?;
@@ -625,7 +614,7 @@ pub(crate) fn parse_dns(v: &Value) -> Result<DnsOptions, ConfigError> {
             dns.servers.push(parse_dns_server(item, i)?);
         }
     }
-    if let Some(rules) = obj.get("rules") {
+    if let Some(rules) = obj.get("rules").filter(|v| !v.is_null()) {
         let rules = rules
             .as_array()
             .ok_or_else(|| invalid("dns.rules must be an array"))?;
@@ -814,23 +803,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
                     return Err(invalid(format!("https dns server method {m} unimplemented")));
                 }
             }
-            let mut headers = Vec::new();
-            if let Some(h) = obj.get("headers") {
-                let h = obj_of(h, "https dns server headers")?;
-                for (k, val) in h {
-                    match val {
-                        Value::String(s) => headers.push((k.clone(), s.clone())),
-                        Value::Array(a) => {
-                            for item in a {
-                                if let Some(s) = item.as_str() {
-                                    headers.push((k.clone(), s.to_string()));
-                                }
-                            }
-                        }
-                        _ => return Err(invalid("https dns server headers must be strings")),
-                    }
-                }
-            }
+            let headers = parse_headers(obj, "https dns server")?;
             DnsServerKind::Https {
                 remote: parse_remote_dns(obj, "https dns server")?,
                 path: get_str(obj, "path").filter(|p| !p.is_empty()),
@@ -854,23 +827,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
                     return Err(invalid(format!("h3 dns server method {m} unimplemented")));
                 }
             }
-            let mut headers = Vec::new();
-            if let Some(h) = obj.get("headers") {
-                let h = obj_of(h, "h3 dns server headers")?;
-                for (k, val) in h {
-                    match val {
-                        Value::String(v) => headers.push((k.clone(), v.clone())),
-                        Value::Array(a) => {
-                            for item in a {
-                                if let Some(v) = item.as_str() {
-                                    headers.push((k.clone(), v.to_string()));
-                                }
-                            }
-                        }
-                        _ => return Err(invalid("h3 dns server headers must be strings")),
-                    }
-                }
-            }
+            let headers = parse_headers(obj, "h3 dns server")?;
             DnsServerKind::H3 {
                 remote: parse_remote_dns(obj, "h3 dns server")?,
                 path: get_str(obj, "path").filter(|p| !p.is_empty()),
@@ -1179,10 +1136,7 @@ fn parse_dns_action_options(obj: &Map<String, Value>) -> Result<DnsActionOptions
         timeout,
         disable_cache: get_bool(obj, "disable_cache"),
         disable_optimistic_cache: get_bool(obj, "disable_optimistic_cache"),
-        rewrite_ttl: obj
-            .get("rewrite_ttl")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok()),
+        rewrite_ttl: get_u32_opt(obj, "rewrite_ttl", "dns rule action")?,
         client_subnet,
         remove_client_subnet,
     })
@@ -1423,10 +1377,14 @@ pub(crate) fn parse_dns_rule(v: &Value, nested: bool) -> Result<DnsRule, ConfigE
                 return Err(invalid(format!("unknown logical mode: {mode}")));
             }
             let mut rules = Vec::new();
-            if let Some(items) = obj.get("rules").and_then(Value::as_array) {
-                for item in items {
-                    rules.push(parse_dns_rule(item, true)?);
+            match obj.get("rules") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        rules.push(parse_dns_rule(item, true)?);
+                    }
                 }
+                Some(_) => return Err(invalid("logical dns rule: rules must be an array")),
             }
             if rules.is_empty() {
                 return Err(invalid("logical dns rule has no rules"));

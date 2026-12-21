@@ -48,9 +48,10 @@
 
 use crate::inbound::{parse_inbound_tls, parse_listen};
 use crate::{
-    check_keys, get_bool, get_str, get_str_list, get_u16, invalid, obj_of, opt_resolver,
-    parse_dialer_options, parse_duration, parse_headers, parse_memory_bytes, parse_quic, parse_tls,
-    ConfigError, DomainResolver, InboundTlsOptions, ListenOptions, QuicOptions, TlsOptions,
+    check_keys, get_bool, get_bool_opt, get_i64_opt, get_str, get_str_list, get_u16, invalid,
+    obj_of, opt_resolver, parse_dialer_options, parse_duration, parse_headers, parse_memory_bytes,
+    parse_quic, parse_tls, ConfigError, DomainResolver, InboundTlsOptions, ListenOptions,
+    QuicOptions, TlsOptions,
 };
 use serde_json::{Map, Value};
 
@@ -1012,7 +1013,7 @@ fn parse_http_client_object(
     // Start for the default), not at decode: keep the raw
     // value so an unreferenced client stays inert (H5 lazy).
     let engine = get_str(obj, "engine").filter(|s| !s.is_empty());
-    let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+    let version = get_i64_opt(obj, "version", what)?.unwrap_or(0);
     if !(0..=3).contains(&version) {
         // option/http.go unmarshalHTTPVersionOptions.
         return Err(invalid(format!("unknown HTTP version: {version}")));
@@ -1069,6 +1070,8 @@ pub(crate) fn parse_http_client_ref(
     what: &str,
 ) -> Result<Option<HttpClientRef>, ConfigError> {
     match v {
+        // 126: `http_client: null` is the unset value.
+        Value::Null => Ok(None),
         Value::String(tag) if tag.is_empty() => Ok(None),
         Value::String(tag) => Ok(Some(HttpClientRef::Tag(tag.clone()))),
         Value::Object(obj) if obj.is_empty() => Ok(None),
@@ -1536,7 +1539,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
             }
             service.mesh_psk = get_str(obj, "mesh_psk").filter(|s| !s.is_empty());
             service.mesh_psk_file = get_str(obj, "mesh_psk_file").filter(|s| !s.is_empty());
-            if let Some(stun) = obj.get("stun") {
+            if let Some(stun) = obj.get("stun").filter(|v| !v.is_null()) {
                 let stun = obj_of(stun, "services[derp].stun")?;
                 let mut keys: Vec<&str> = vec!["enabled"];
                 keys.extend_from_slice(LISTEN_KEYS);
@@ -1575,7 +1578,7 @@ pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigEr
                 service.realm_users.push((
                     name,
                     token,
-                    user.get("max_realms").and_then(Value::as_i64).unwrap_or(0),
+                    get_i64_opt(user, "max_realms", "services[hysteria-realm] user")?.unwrap_or(0),
                 ));
             }
         }
@@ -1901,13 +1904,13 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
         urltest_unified_delay: get_bool(obj, "urltest_unified_delay"),
         ..Default::default()
     };
-    if let Some(v) = obj.get("cache_file") {
+    if let Some(v) = obj.get("cache_file").filter(|v| !v.is_null()) {
         out.cache_file = Some(parse_cache_file(v)?);
     }
-    if let Some(v) = obj.get("clash_api") {
+    if let Some(v) = obj.get("clash_api").filter(|v| !v.is_null()) {
         out.clash_api = Some(parse_clash_api(v)?);
     }
-    if let Some(v) = obj.get("v2ray_api") {
+    if let Some(v) = obj.get("v2ray_api").filter(|v| !v.is_null()) {
         let v2ray = obj_of(v, "experimental.v2ray_api")?;
         check_keys(v2ray, &["listen", "stats"], "experimental.v2ray_api")?;
         let mut stats_enabled = false;
@@ -1934,7 +1937,7 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
             stats_users,
         });
     }
-    if let Some(v) = obj.get("debug") {
+    if let Some(v) = obj.get("debug").filter(|v| !v.is_null()) {
         let debug = obj_of(v, "experimental.debug")?;
         check_keys(
             debug,
@@ -1960,14 +1963,14 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
         out.debug =
             Some(DebugOptions {
                 listen: get_str(debug, "listen").filter(|s| !s.is_empty()),
-                gc_percent: debug.get("gc_percent").and_then(Value::as_i64),
-                max_stack: debug.get("max_stack").and_then(Value::as_i64),
-                max_threads: debug.get("max_threads").and_then(Value::as_i64),
-                panic_on_fault: debug.get("panic_on_fault").and_then(Value::as_bool),
+                gc_percent: get_i64_opt(debug, "gc_percent", "experimental.debug")?,
+                max_stack: get_i64_opt(debug, "max_stack", "experimental.debug")?,
+                max_threads: get_i64_opt(debug, "max_threads", "experimental.debug")?,
+                panic_on_fault: get_bool_opt(debug, "panic_on_fault", "experimental.debug")?,
                 trace_back: get_str(debug, "trace_back").filter(|s| !s.is_empty()),
                 memory_limit,
                 oom_killer: match debug.get("oom_killer") {
-                    None => None,
+                    None | Some(Value::Null) => None,
                     // option/debug.go: *bool; a non-bool is a parse
                     // error upstream, never silently dropped (the
                     // presence check in checkDebugOptions must see it).
@@ -1977,7 +1980,7 @@ pub(crate) fn parse_experimental(v: &Value) -> Result<ExperimentalOptions, Confi
                 },
             });
     }
-    if let Some(v) = obj.get("observability") {
+    if let Some(v) = obj.get("observability").filter(|v| !v.is_null()) {
         let obs = obj_of(v, "experimental.observability")?;
         check_keys(
             obs,

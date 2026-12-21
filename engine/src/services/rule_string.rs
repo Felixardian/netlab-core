@@ -309,6 +309,7 @@ pub(crate) fn route_action_string(action: &option::RuleAction) -> String {
             rewrite_ttl,
             client_subnet,
             match_only,
+            route_only,
         } => {
             let mut options = Vec::new();
             if let Some(server) = server {
@@ -338,6 +339,9 @@ pub(crate) fn route_action_string(action: &option::RuleAction) -> String {
             }
             if *match_only {
                 options.push("match_only".into());
+            }
+            if *route_only {
+                options.push("route_only".into());
             }
             format!("resolve({})", options.join(","))
         }
