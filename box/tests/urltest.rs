@@ -617,3 +617,108 @@ async fn nested_groups_recurse() {
     assert!(!inner.contains_key("dead"), "{inner:?}");
     assert!(engine.urltest_selected("outer").is_some());
 }
+
+/// Front HTTP CONNECT proxy that EOFs when more than 2 CONNECTs
+/// are in flight at once (a domestic front proxy with a small
+/// concurrent-connection budget): each accepted CONNECT is held
+/// briefly before the 200 reply so concurrency is observable.
+async fn limited_front_proxy() -> SocketAddr {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let in_flight = in_flight.clone();
+            tokio::spawn(async move {
+                // Read CONNECT head.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).into_owned();
+                let target = head
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if now > 2 {
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    return; // EOF, like an overloaded front proxy
+                }
+                let Ok(mut upstream) = TcpStream::connect(&target).await else {
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                };
+                if stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                // Release the CONNECT slot once established: the
+                // budget being modelled is concurrent handshakes.
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn detour_probes_do_not_flood_front_proxy() {
+    // Device report: detour nodes (VLESS+Vision via a domestic
+    // HTTP front, cellular only) have working traffic but
+    // urltest fails en masse (Vision tls-decrypt + front CONNECT
+    // EOF), while AnyTLS (pooled session) and non-detour Wi-Fi
+    // probes are fine. Every probe is a fresh CONNECT + REALITY
+    // handshake through the one front proxy, so probe concurrency
+    // must be gated per detour instead of the flat batch of 10.
+    let probe = probe_server().await;
+    let socks = slow_socks_server(Duration::ZERO).await;
+    let front = limited_front_proxy().await;
+    let members: Vec<String> = (0..12).map(|i| format!("n{i}")).collect();
+    let member_json: Vec<String> = members
+        .iter()
+        .map(|m| {
+            format!(
+                r#"{{"type":"socks","tag":"{m}","server":"127.0.0.1","server_port":{},"detour":"front"}}"#,
+                socks.port()
+            )
+        })
+        .collect();
+    let json = format!(
+        r#"{{"outbounds":[
+            {{"type":"urltest","tag":"auto","outbounds":{:?},
+              "url":"http://127.0.0.1:{}/generate_204","interval":"1h","idle_timeout":"2h"}},
+            {},
+            {{"type":"http","tag":"front","server":"127.0.0.1","server_port":{}}}],
+           "route":{{"final":"auto"}}}}"#,
+        members,
+        probe.port(),
+        member_json.join(","),
+        front.port()
+    );
+    let engine = engine(&json);
+    let latencies = engine.urltest_check("auto").await.unwrap();
+    assert_eq!(
+        latencies.len(),
+        members.len(),
+        "all detour members must probe ok: {latencies:?}"
+    );
+}
