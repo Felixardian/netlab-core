@@ -939,7 +939,7 @@ impl Engine {
         }
         // Inside the destination-address group the IP items
         // are alternatives; outside it each must hold.
-        let ip_ok = match (cidr_ok, private_ok) {
+        let mut ip_ok = match (cidr_ok, private_ok) {
             (Some(cidr), Some(private)) => Some(cidr || private),
             (Some(cidr), None) => Some(cidr),
             (None, Some(private)) => Some(private),

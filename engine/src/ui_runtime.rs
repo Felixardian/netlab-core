@@ -405,6 +405,7 @@ impl Engine {
             lookup: false,
             used_strategy: None,
             strategy: None,
+            response_checker: None,
         };
         let start = Instant::now();
         let response =
