@@ -19,9 +19,11 @@ sudo ./vm-verify.sh --bin ./sing-box   # + TUN matrix
 Send back `vm-report.txt`. Sandbox pre-check 2026-12-21
 (Linux x86_64, no CAP_NET_ADMIN, **not** the Parallels VM):
 `--mixed-only` against a local HTTP target PASS 4/4
-(version, mixed check, socks5h 200, http 200). TUN sections
-cannot run in the sandbox; VM evidence is still pending the
-user run above.
+(version, mixed check, socks5h 200, http 200).
+
+**User VM run done 2026-12-21** (Parallels Ubuntu 24.04
+arm64): PASS=52 FAIL=0 SKIP=0; see `docs/vm-results.md`.
+Linux VM item closed; Android matrix still open.
 
 ## Parallels Ubuntu 24.04 arm64 VM
 
@@ -53,14 +55,13 @@ cellular. Profiles enabling MitM/modules/scripts/http_rewrite
 or an ebpf inbound now fail parse explicitly (removed from
 this kernel); inert remnants load.
 
-## Stage-4 tail: pending user VM verification (not yet run)
+## Stage-4 tail: user VM verification (run 2026-12-21)
 
-Status as of 2026-12-21 (stage-4/5/6 close-out pass,
-re-checked against main): still not run in the VM. The
-sandbox cannot
-reach the user's Parallels VM, so none of the checks below have
-been run there. CI netns matrix + sandbox bench are not a
-substitute. Run these in the VM and report pass/fail per item.
+Status: run in the user's Parallels Ubuntu 24.04 arm64 VM
+via `scripts/vm-verify.sh`, PASS=52 FAIL=0 SKIP=0;
+results and limits in `docs/vm-results.md` (IPv6 exit,
+perf bench, bridge, GSO/GRO, nfqueue not covered).
+Sections below remain the manual reference.
 
 ### 0. Binary + synthetic config (no real nodes needed)
 

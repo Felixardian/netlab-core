@@ -220,8 +220,10 @@ R5 macOS/Windows interface self-listen; R7 Android
 override_android_vpn effect; R8 Android default owner
 find-process level; N3 macOS/Windows `write_to_system`;
 H15 OS interface-change self-listen (host callback
-wired); TUN real-device matrix (GSO/GRO, multi_queue,
-nfqueue, system stack, bridge — `docs/vm-verification.md`);
+wired); TUN real-device matrix (Linux VM portion closed
+2026-12-21, PASS=52 FAIL=0, `docs/vm-results.md`;
+remaining: Android device, GSO/GRO, nfqueue, bridge,
+IPv6 exit, perf bench);
 OUT-12 bridge Linux backend under root on a real
 gateway; E1 cache_file lock behaviour off-unix.
 
@@ -256,3 +258,10 @@ over QUIC explicit error, not a separate counted sub-item.
 Evidence for the D fixes: local fmt+clippy clean;
 CI + Interop run ids recorded in the commit/PR thread
 for this change (not claimed here until green).
+Addendum 2026-12-21 (VM): Linux VM verification closed
+(Parallels Ubuntu 24.04 arm64, PASS=52 FAIL=0 SKIP=0,
+`docs/vm-results.md`). The C-class TUN matrix sub-item
+stays counted: Android real-device matrix (gate G2),
+bridge, GSO/GRO, nfqueue, IPv6 exit and perf bench are
+not covered by the VM run. Residual total unchanged
+**90** (40/34/16/0).
