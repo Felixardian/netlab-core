@@ -16,8 +16,12 @@ stack, ECDHE+AEAD suites only) and checks:
      negotiated down to TLSv1.2 by the camouflage site;
   4. wrong-password ShadowTLS client gets no proxy service
      (treated as fallback traffic);
-  5. strict_mode=true: legitimate client still works, plain
-     TLS client is rejected instead of falling back.
+  5. strict_mode=true with a TLS 1.2 camouflage site:
+     official sing-shadowtls strict mode requires a TLS 1.3
+     handshake server, so even the legitimate client is
+     relayed to the camouflage site and gets no proxy
+     service; unauthorized plain TLS also falls back
+     (strict_mode does not change that).
 
 Reference: official sing-box option/shadowtls.go +
 protocol/shadowtls/{inbound,outbound}.go, sagernet/
@@ -173,22 +177,47 @@ def run_server_case(rust_bin, work, echo, handshake_port,
         # as fallback traffic; wait for the started log line.
         server.wait_log("sing-box started", timeout=30,
                         what="shadowtls server")
-        legit_client_check(rust_bin, work, echo, server_port,
-                           name)
         if strict:
+            # Strict mode + TLS 1.2 camo: the authorized
+            # client is relayed to the handshake server
+            # (strict requires TLS 1.3 camo), so no proxy
+            # service; plain TLS falls back to the camo
+            # site as usual.
+            mixed_port = free_port()
+            cfg = write_json(
+                Path(work) / "shadowtls-client-strict.json",
+                client_config(mixed_port, server_port))
+            client = Proc(
+                "shadowtls-client-strict",
+                [rust_bin, "run", "-c", str(cfg)],
+                Path(work) / "shadowtls-client-strict.log")
             try:
-                version, body = plain_tls_get(
-                    server_port, ssl.TLSVersion.TLSv1_2)
-            except Exception as error:  # noqa: BLE001
-                log(f"strict: plain TLS rejected: {error}")
-            else:
-                require(b"SSL-Session" not in body
-                        and b"s_server" not in body,
-                        "strict_mode plain TLS reached the "
-                        f"camouflage site ({version}, "
-                        f"{body[:200]!r})")
-                log("strict: plain TLS got no camo response")
+                wait_tcp(mixed_port, timeout=30, proc=client,
+                         what="shadowtls strict client")
+                try:
+                    socks5_tcp_echo(
+                        mixed_port, "127.0.0.1", echo.port,
+                        b"must-not-pass", timeout=20)
+                except Exception as error:  # noqa: BLE001
+                    log("strict+tls12: legit client got no "
+                        f"proxy service: {error}")
+                else:
+                    raise Failure(
+                        "strict_mode with TLS1.2 camo "
+                        "unexpectedly proxied")
+            finally:
+                client.stop()
+            version, body = plain_tls_get(
+                server_port, ssl.TLSVersion.TLSv1_2)
+            require(version == "TLSv1.2"
+                    and (b"SSL-Session" in body
+                         or b"s_server" in body),
+                    "strict plain TLS did not fall back to "
+                    f"the camo site ({version})")
+            log("strict: plain TLS fell back to camo site")
         else:
+            legit_client_check(rust_bin, work, echo,
+                               server_port, name)
             version, body = plain_tls_get(
                 server_port, ssl.TLSVersion.TLSv1_2)
             log(f"fallback tls12 client: version={version} "

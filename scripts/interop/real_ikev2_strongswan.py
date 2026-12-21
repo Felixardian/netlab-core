@@ -353,7 +353,7 @@ def main():
     logging_conf.write_text(f"""
 charon {{
     filelog {{
-        {work}/charon.log {{
+        "{work}/charon.log" {{
             time_format = %b %e %T
             append = no
             default = 2

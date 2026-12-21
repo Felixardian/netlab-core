@@ -209,7 +209,9 @@ def main():
     ocpasswd = require_tool("ocpasswd", "apt install ocserv")
     version = run([ocserv, "--version"], check=False)
     require_version(ocserv, version.stdout + version.stderr,
-                    ["ocserv 1.2", "ocserv 1.3"], "ocserv")
+                    ["ocserv 1.2", "ocserv 1.3",
+                     "OpenConnect VPN Server 1.2",
+                     "OpenConnect VPN Server 1.3"], "ocserv")
     sudo(["true"])
     require(Path("/dev/net/tun").exists(),
             "/dev/net/tun missing; ocserv cannot create its "

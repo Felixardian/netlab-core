@@ -45,10 +45,15 @@ def vlessenc_pair(xray):
     encryption = [s for s in strings
                   if re.search(r"\.(native|xorpub|random)\."
                                r"[01]rtt\.", s)]
-    require(len(decryption) == 1 and len(encryption) == 1,
-            "could not parse exactly one decryption + one "
-            f"encryption string from `xray vlessenc` output:\n"
-            f"{text[:2000]}")
+    # Xray 25.9.11 prints two authentication options (X25519
+    # first, then ML-KEM-768), each a decryption+encryption
+    # pair; use the first (X25519) pair, never mix them.
+    require(len(decryption) >= 1
+            and len(decryption) == len(encryption),
+            "could not parse decryption + encryption pairs "
+            f"from `xray vlessenc` output:\n{text[:2000]}")
+    log(f"vlessenc offered {len(decryption)} auth pair(s); "
+        "using the first (X25519)")
     log(f"vlessenc pair: decryption blocks="
         f"{len(decryption[0].split('.'))} encryption blocks="
         f"{len(encryption[0].split('.'))}")
