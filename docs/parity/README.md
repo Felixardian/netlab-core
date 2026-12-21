@@ -419,3 +419,5 @@ Android real-device protect-false/revoke/establish-race
 items remain device-pending (C-class evidence, not a
 counted deviation). R5 closed decision-retained; OUT-03 /
 GEN-03 already closed at ae4ecb8, not re-counted here.
+
+Addendum 2026-12-22 (OUT-09): anytls `client_metadata` default fixed to empty string (official plain-string zero value since sing-box 1.13.16 / 1.14.0-beta.5; the earlier `sing-anytls sing-box/<version>` default fingerprint is removed from outbound parse and provider link parse). Absent/null/explicit-empty -> empty, custom verbatim, wrong type GEN-02 error; parse + Settings-frame `client=` empty tests added, AnyTLS bidirectional Interop covers the wire path.

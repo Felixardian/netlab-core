@@ -139,14 +139,14 @@
 ### OUT-09 anytls client_metadata 默认空指纹
 |字段|内容|
 |---|---|
-|官方源码位置|`option/anytls.go:19` `AnyTLSOutboundOptions`（`ClientMetadata *string`）；`protocol/anytls/outbound.go:80` `NewOutbound`、`:109` `clientMetadataOrDefault`（nil 时 `sing-anytls/0.0.13` + ` sing-box/<版本>`，显式空串保留空）|
-|Rust源码位置|`option/src/outbound.rs:646` anytls 分支（`client_metadata` 缺省 `unwrap_or_default()`）；`proto/src/outbound/anytls.rs:161` `AnyTlsParams`、`:266` settings 帧拼接|
-|官方实际行为|未设 client_metadata 时发默认指纹；显式 `""` 才发空。|
+|官方源码位置|`option/anytls.go` `AnyTLSOutboundOptions`（`ClientMetadata string` 普通字符串；1.13.16 / 1.14.0-beta.5 起默认即零值空串，旧版 `*string` + `clientMetadataOrDefault` 默认指纹已取消）|
+|Rust源码位置|`option/src/outbound.rs` anytls 分支（`client_metadata` 缺省/null/显式空 → 空）；`option/src/provider.rs` anytls 链接解析默认空；`proto/src/outbound/anytls.rs` `AnyTlsParams`、settings 帧拼接|
+|官方实际行为|未设、null、显式 `""` 都发空 `client=`；自定义值原样发送；错类型解码报错（GEN-02）。|
 |Rust实际行为（基线07bf3de）|未设与显式空串都变空字符串，settings 帧 `client=` 为空。|
 |差异及影响|服务端看到的客户端指纹与官方不同，可能影响按指纹放行/统计的服务端。|
 |测试/复现方法|anytls 出站不设 client_metadata，连测试服务端抓 settings 帧 `client=` 值，官方为默认指纹、Rust 基线为空。|
 |是否确认偏差|已源码验证|
-|修复优先级/处理决定|P2；已销项（`c1c7c28`：缺省与显式空区分；`9d39a20`+`155a7ef` 收尾，CI/Interop 双绿）；默认 metadata 精确字符串仍待与官方原值核对（报告残留项）。|
+|修复优先级/处理决定|P2；已修复（2026-12-22：默认值改空字符串，撤销 `c1c7c28` 的 `sing-anytls sing-box/<版本>` 默认指纹——官方 1.13.16 / 1.14.0-beta.5 起默认空；缺省/null/显式空→空、自定义原样、错类型 GEN-02 报错；解析测试 `anytls_metadata_and_http_h3_congestion` + Settings 帧 `client=` 为空测试 `settings_frame_empty_client_metadata`；AnyTLS 双向 Interop 验证）。|
 
 ### OUT-10 anytls disable_reuse/tcp_fast_open 报错
 |字段|内容|
