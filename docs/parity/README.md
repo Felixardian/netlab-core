@@ -537,3 +537,34 @@ audit: mptcp poll owns a dup fd, local-DNS platform
 exchanges capped in-flight, free_os_memory single-flight;
 tailscale sidecar blocking calls hold Arc<Sidecar> and are
 awaited, concurrent close-vs-call thread-safety unverified.
+
+Addendum 2026-12-22 (external review, UDP NAT): session
+close wakeup can no longer be missed (waiter enabled before
+closed-flag re-check; reply loop exits on close_all instead
+of waiting out the UDP timeout), acquire->send expiry race
+retries once on a fresh session (batch only when closed
+before send, never replayed), Shadowsocks UDP codecs bind
+their user/destination index (static, dynamic and EIH
+destinations; a failed codec no longer shifts later users),
+ReplySink TUN full/closed drops and SOCKS send/batch
+failures counted (adapter reply_sink_stats), Trojan UDP
+client validates the packet CRLF terminator. Delayed-reply
+sink replacement verified by test (DNS+QUIC sources kept).
+Error propagation: DNS hijack exchange failure is logged,
+counted (dns_hijack_failed) and answered SERVFAIL on TUN,
+mixed, server forward_udp and TCP hijack paths; never falls
+back to forwarding past the hijack rule. SS UDP forward
+failures counted by class (reject/io/other), VMess/VLESS UDP
+reply encode failures logged/counted, and a single-packet
+forward failure inside a VLESS/VMess/Trojan stream UDP
+session drops that packet instead of closing the session
+(per-destination reject is not a session error; stream
+framing errors still close). Resources: SS UDP static and
+dynamic per-packet reply pumps capped by semaphore (1024,
+excess dropped+counted), dynamic stats session table swept
+for expiry, create_locks released by RAII guard (cancellation
+safe), NAT cap eviction batched to 15/16 (expired first,
+over-fair-share inbound next, then LRU) with eviction
+counters (UdpSessions::stats). XUDP unknown option bits and
+End/KeepAlive metadata rejected on client parse, stream read
+and VLESS server loop; error bit without data closes.

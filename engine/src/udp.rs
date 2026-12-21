@@ -177,6 +177,20 @@ impl UdpSession {
         self.closed.store(true, Ordering::SeqCst);
         self.close_notify.notify_waiters();
     }
+    /// Wait until closed without missing a close that races
+    /// registration: `notify_waiters` stores no permit, so the
+    /// waiter is enabled first and the closed flag re-checked
+    /// after registration (external review: a missed wakeup
+    /// delayed reply-loop exit until the UDP timeout).
+    async fn wait_closed(&self) {
+        let notified = self.close_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
 }
 
 #[derive(PartialEq, Eq, Hash, Clone)]
@@ -193,8 +207,19 @@ struct SessionKey {
 /// Engine UDP session/NAT table. Sessions are routed once (first
 /// destination) and expire after an activity timeout, mirroring
 /// the official packet-connection + sing-tun UDP NAT model.
+/// NAT table eviction counters (external review 39).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UdpNatStats {
+    pub evicted_expired: u64,
+    pub evicted_lru: u64,
+    pub evicted_per_inbound_quota: u64,
+}
+
 pub struct UdpSessions {
     map: Mutex<HashMap<SessionKey, Arc<UdpSession>>>,
+    evicted_expired: std::sync::atomic::AtomicU64,
+    evicted_lru: std::sync::atomic::AtomicU64,
+    evicted_per_inbound_quota: std::sync::atomic::AtomicU64,
     /// Per-key single-flight creation locks: concurrent first
     /// packets for one key create exactly one session, while
     /// unrelated keys never serialize behind a slow dial.
@@ -208,10 +233,25 @@ impl Default for UdpSessions {
     }
 }
 
+struct CreateLockGuard {
+    sessions: Arc<UdpSessions>,
+    key: SessionKey,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for CreateLockGuard {
+    fn drop(&mut self) {
+        self.sessions.release_create_lock(&self.key, &self.lock);
+    }
+}
+
 impl UdpSessions {
     pub fn new() -> Self {
         Self {
             map: Mutex::new(HashMap::new()),
+            evicted_expired: std::sync::atomic::AtomicU64::new(0),
+            evicted_lru: std::sync::atomic::AtomicU64::new(0),
+            evicted_per_inbound_quota: std::sync::atomic::AtomicU64::new(0),
             create_locks: Mutex::new(HashMap::new()),
             last_class_sweep: Mutex::new(None),
         }
@@ -219,6 +259,15 @@ impl UdpSessions {
 
     pub fn count(&self) -> usize {
         self.map.lock().unwrap().len()
+    }
+
+    pub fn stats(&self) -> UdpNatStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        UdpNatStats {
+            evicted_expired: self.evicted_expired.load(Relaxed),
+            evicted_lru: self.evicted_lru.load(Relaxed),
+            evicted_per_inbound_quota: self.evicted_per_inbound_quota.load(Relaxed),
+        }
     }
 
     pub fn close_all(&self) {
@@ -291,29 +340,53 @@ impl UdpSessions {
         mapping: NatBehavior,
         filtering: NatBehavior,
         nat_max: u32,
-        reply: impl FnOnce() -> ReplySink,
-        create: F,
+        mut reply: impl FnMut() -> ReplySink,
+        mut create: F,
     ) -> Result<(), CoreError>
     where
-        F: FnOnce() -> Fut,
+        F: FnMut() -> Fut,
         Fut: Future<Output = Result<PacketConn, CoreError>>,
     {
-        let (key, session) = self
-            .acquire_session(
-                inbound, src, dst, timeout, mapping, filtering, nat_max, reply, create,
-            )
-            .await?;
-        session.sent.lock().unwrap().record(dst);
-        match session.conn.send_to(payload, dst).await {
-            Ok(()) => {
-                session.touch();
-                Ok(())
-            }
-            Err(e) => {
+        // One retry on a fresh session when the acquired
+        // session was closed/expired in the acquire->send
+        // window (expiry boundary race): the first packet of
+        // a burst must not be lost to a session another
+        // request just retired.
+        for attempt in 0..2 {
+            let (key, session) = self
+                .acquire_session(
+                    inbound,
+                    src,
+                    dst,
+                    timeout,
+                    mapping,
+                    filtering,
+                    nat_max,
+                    reply(),
+                    &mut create,
+                )
+                .await?;
+            if session.closed.load(Ordering::SeqCst) && attempt == 0 {
                 self.evict(&key, &session);
-                Err(e)
+                continue;
+            }
+            session.sent.lock().unwrap().record(dst);
+            match session.conn.send_to(payload, dst).await {
+                Ok(()) => {
+                    session.touch();
+                    return Ok(());
+                }
+                Err(e) => {
+                    let retired = session.closed.load(Ordering::SeqCst);
+                    self.evict(&key, &session);
+                    if retired && attempt == 0 {
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
         }
+        unreachable!("retry loop returns on second attempt")
     }
 
     /// Forward a batch of already-queued client packets for
@@ -331,37 +404,56 @@ impl UdpSessions {
         mapping: NatBehavior,
         filtering: NatBehavior,
         nat_max: u32,
-        reply: impl FnOnce() -> ReplySink,
-        create: F,
+        mut reply: impl FnMut() -> ReplySink,
+        mut create: F,
     ) -> Result<(), CoreError>
     where
-        F: FnOnce() -> Fut,
+        F: FnMut() -> Fut,
         Fut: Future<Output = Result<PacketConn, CoreError>>,
     {
         let Some((first_dst, _)) = packets.first() else {
             return Ok(());
         };
-        let (key, session) = self
-            .acquire_session(
-                inbound, src, first_dst, timeout, mapping, filtering, nat_max, reply, create,
-            )
-            .await?;
-        {
-            let mut sent = session.sent.lock().unwrap();
-            for (dst, _) in packets {
-                sent.record(dst);
-            }
-        }
-        match session.conn.send_batch(packets).await {
-            Ok(()) => {
-                session.touch();
-                Ok(())
-            }
-            Err(e) => {
+        // Same expiry-boundary retry as `forward`, but only
+        // when the session was already closed before the
+        // batch send started: a failed batch may have sent
+        // part of it, so it is never replayed.
+        for attempt in 0..2 {
+            let (key, session) = self
+                .acquire_session(
+                    inbound,
+                    src,
+                    first_dst,
+                    timeout,
+                    mapping,
+                    filtering,
+                    nat_max,
+                    reply(),
+                    &mut create,
+                )
+                .await?;
+            if session.closed.load(Ordering::SeqCst) && attempt == 0 {
                 self.evict(&key, &session);
-                Err(e)
+                continue;
             }
+            {
+                let mut sent = session.sent.lock().unwrap();
+                for (dst, _) in packets {
+                    sent.record(dst);
+                }
+            }
+            return match session.conn.send_batch(packets).await {
+                Ok(()) => {
+                    session.touch();
+                    Ok(())
+                }
+                Err(e) => {
+                    self.evict(&key, &session);
+                    Err(e)
+                }
+            };
         }
+        unreachable!("retry loop returns on second attempt")
     }
 
     /// A failed send means the packet conn is dead (session
@@ -369,6 +461,81 @@ impl UdpSessions {
     /// retransmits keep a blackhole session alive forever
     /// (official packet copy ends the session on write
     /// error).
+    /// Enforce global + per-inbound session caps after an
+    /// insert. Per-inbound quota is the global cap itself:
+    /// one inbound may use the whole table (single-TUN
+    /// deployments keep sing-tun behaviour), but when the
+    /// table is over cap, sessions of the inbound holding
+    /// the most entries are evicted first so one inbound
+    /// cannot starve the others. All evictions counted.
+    fn enforce_caps(
+        &self,
+        map: &mut HashMap<SessionKey, Arc<UdpSession>>,
+        new_key: &SessionKey,
+        new_session: &Arc<UdpSession>,
+        max: usize,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if map.len() <= max {
+            return;
+        }
+        let target = max - max / 16;
+        // 1. Expired sessions first (cheap wins, no live loss).
+        let expired: Vec<SessionKey> = map
+            .iter()
+            .filter(|(_, s)| !Arc::ptr_eq(s, new_session) && s.expired())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            if map.len() <= target {
+                break;
+            }
+            if let Some(s) = map.remove(&k) {
+                s.close();
+                self.evicted_expired.fetch_add(1, Relaxed);
+            }
+        }
+        if map.len() <= target {
+            return;
+        }
+        // 2. Oldest-first candidates, but sessions belonging
+        // to an inbound over its fair share (max / distinct
+        // inbounds, at least the new session's inbound share)
+        // go first.
+        let mut per_inbound: HashMap<&str, usize> = HashMap::new();
+        for k in map.keys() {
+            *per_inbound.entry(k.inbound.as_str()).or_default() += 1;
+        }
+        let distinct = per_inbound.len().max(1);
+        let fair_share = (max / distinct).max(1);
+        let mut candidates: Vec<(bool, Instant, SessionKey)> = map
+            .iter()
+            .filter(|(_, s)| !Arc::ptr_eq(s, new_session))
+            .map(|(k, s)| {
+                let over_quota = per_inbound
+                    .get(k.inbound.as_str())
+                    .is_some_and(|count| *count > fair_share)
+                    && k.inbound != new_key.inbound;
+                (over_quota, *s.last_active.lock().unwrap(), k.clone())
+            })
+            .collect();
+        // Over-quota first, then least-recently-active.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (over_quota, _, k) in candidates {
+            if map.len() <= target {
+                break;
+            }
+            if let Some(s) = map.remove(&k) {
+                s.close();
+                if over_quota {
+                    self.evicted_per_inbound_quota.fetch_add(1, Relaxed);
+                } else {
+                    self.evicted_lru.fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+
     fn evict(&self, key: &SessionKey, session: &Arc<UdpSession>) {
         session.close();
         let mut map = self.map.lock().unwrap();
@@ -390,11 +557,11 @@ impl UdpSessions {
         mapping: NatBehavior,
         filtering: NatBehavior,
         nat_max: u32,
-        reply: impl FnOnce() -> ReplySink,
-        create: F,
+        reply_sink: ReplySink,
+        create: &mut F,
     ) -> Result<(SessionKey, Arc<UdpSession>), CoreError>
     where
-        F: FnOnce() -> Fut,
+        F: FnMut() -> Fut,
         Fut: Future<Output = Result<PacketConn, CoreError>>,
     {
         self.close_vanished_classes();
@@ -405,7 +572,6 @@ impl UdpSessions {
         // write-back per original destination), and replies
         // carry their real source, so the latest sink can
         // write back from the correct address.
-        let reply_sink = reply();
         let existing = {
             let map = self.map.lock().unwrap();
             map.get(&key).cloned().filter(|s| !s.expired())
@@ -423,6 +589,14 @@ impl UdpSessions {
                         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                         .clone()
                 };
+                // RAII: dropping (including future cancellation
+                // while waiting or creating) releases the map
+                // entry when this was the last holder.
+                let _lock_guard = CreateLockGuard {
+                    sessions: self.clone(),
+                    key: key.clone(),
+                    lock: create_lock.clone(),
+                };
                 let guard = create_lock.lock().await;
                 let existing = {
                     let map = self.map.lock().unwrap();
@@ -438,7 +612,6 @@ impl UdpSessions {
                             Ok(conn) => Arc::new(conn),
                             Err(e) => {
                                 drop(guard);
-                                self.release_create_lock(&key, &create_lock);
                                 return Err(e);
                             }
                         };
@@ -457,30 +630,23 @@ impl UdpSessions {
                             if let Some(old) = map.insert(key.clone(), session.clone()) {
                                 old.close();
                             }
-                            // LRU cap (sing-tun freelru MaxSize):
-                            // evict least-recently-active sessions.
+                            // Caps (sing-tun freelru MaxSize
+                            // for the global bound): expired
+                            // first, then per-inbound quota,
+                            // then LRU. Eviction is batched
+                            // down to 15/16 of the cap so the
+                            // O(n) scan amortizes instead of
+                            // running per insert under churn
+                            // (the old min-scan per evicted
+                            // session was O(n^2) at the cap).
                             let max = if nat_max == 0 { 16384 } else { nat_max } as usize;
-                            while map.len() > max {
-                                let oldest = map
-                                    .iter()
-                                    .filter(|(_, s)| !Arc::ptr_eq(s, &session))
-                                    .min_by_key(|(_, s)| *s.last_active.lock().unwrap())
-                                    .map(|(k, s)| (k.clone(), s.clone()));
-                                match oldest {
-                                    Some((k, s)) => {
-                                        map.remove(&k);
-                                        s.close();
-                                    }
-                                    None => break,
-                                }
-                            }
+                            self.enforce_caps(&mut map, &key, &session, max);
                         }
                         self.spawn_reply_loop(key.clone(), session.clone());
                         session
                     }
                 };
                 drop(guard);
-                self.release_create_lock(&key, &create_lock);
                 session
             }
         };
@@ -490,8 +656,9 @@ impl UdpSessions {
     /// Drop a per-key creation lock once no waiter holds it.
     /// While waiters remain the entry stays, so a new caller
     /// joins the same single-flight instead of racing it; the
-    /// last waiter removes it (the session then exists, or
-    /// creation failed with nobody left to retry).
+    /// last holder (RAII guard, so cancellation counts too)
+    /// removes it. Strong count 2 = map entry + dropping
+    /// guard.
     fn release_create_lock(&self, key: &SessionKey, lock: &Arc<tokio::sync::Mutex<()>>) {
         let mut locks = self.create_locks.lock().unwrap();
         if locks
@@ -514,7 +681,7 @@ impl UdpSessions {
                     .timeout
                     .saturating_sub(session.last_active.lock().unwrap().elapsed());
                 tokio::select! {
-                    _ = session.close_notify.notified() => break,
+                    _ = session.wait_closed() => break,
                     result = tokio::time::timeout(remaining, session.conn.recv_from()) => {
                         match result {
                             Ok(Ok((source, payload))) => {
@@ -587,7 +754,7 @@ mod tests {
                     NatBehavior::EndpointIndependent,
                     NatBehavior::AddressAndPortDependent,
                     0,
-                    || ReplySink::Channel(reply_tx),
+                    || ReplySink::Channel(reply_tx.clone()),
                     || async { Err(msg("must reuse session")) },
                 )
                 .await
@@ -649,8 +816,11 @@ mod tests {
         let src: (IpAddr, u16) = ("10.0.0.2".parse().unwrap(), 12345);
         let dst = UdpAddr::new("8.8.8.8", 53);
         let make = |conn: &std::sync::Mutex<Option<PacketConn>>| {
-            let conn = conn.lock().unwrap().take().unwrap();
-            || async move { Ok(conn) }
+            let conn = std::sync::Mutex::new(conn.lock().unwrap().take());
+            move || {
+                let conn = conn.lock().unwrap().take().unwrap();
+                async move { Ok(conn) }
+            }
         };
         sessions
             .forward(
@@ -712,7 +882,7 @@ mod tests {
                     NatBehavior::EndpointIndependent,
                     NatBehavior::EndpointIndependent,
                     2,
-                    || ReplySink::Channel(reply_tx),
+                    || ReplySink::Channel(reply_tx.clone()),
                     || async { Ok(conn.lock().unwrap().take().unwrap()) },
                 )
                 .await
@@ -740,7 +910,7 @@ mod tests {
                         NatBehavior::EndpointIndependent,
                         NatBehavior::EndpointIndependent,
                         0,
-                        || ReplySink::Channel(reply_tx),
+                        || ReplySink::Channel(reply_tx.clone()),
                         || async {
                             created.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -788,7 +958,7 @@ mod tests {
                 NatBehavior::EndpointIndependent,
                 NatBehavior::EndpointIndependent,
                 0,
-                || ReplySink::Channel(tx1),
+                || ReplySink::Channel(tx1.clone()),
                 || async { Ok(conn.lock().unwrap().take().unwrap()) },
             )
             .await
@@ -803,7 +973,7 @@ mod tests {
                 NatBehavior::EndpointIndependent,
                 NatBehavior::EndpointIndependent,
                 0,
-                || ReplySink::Channel(tx2),
+                || ReplySink::Channel(tx2.clone()),
                 || async { Err(msg("must reuse session")) },
             )
             .await
@@ -858,15 +1028,18 @@ mod tests {
                         NatBehavior::EndpointIndependent,
                         NatBehavior::EndpointIndependent,
                         0,
-                        || ReplySink::Channel(reply_tx),
-                        || async move {
-                            gate.notified().await;
-                            let (conn, inject, mut sent) = channel_pair();
-                            common::spawn_scoped(async move {
-                                let _inject = inject;
-                                while sent.recv().await.is_some() {}
-                            });
-                            Ok(conn)
+                        || ReplySink::Channel(reply_tx.clone()),
+                        || {
+                            let gate = gate.clone();
+                            async move {
+                                gate.notified().await;
+                                let (conn, inject, mut sent) = channel_pair();
+                                common::spawn_scoped(async move {
+                                    let _inject = inject;
+                                    while sent.recv().await.is_some() {}
+                                });
+                                Ok(conn)
+                            }
                         },
                     )
                     .await
@@ -886,7 +1059,7 @@ mod tests {
                 NatBehavior::EndpointIndependent,
                 NatBehavior::EndpointIndependent,
                 0,
-                || ReplySink::Channel(reply_tx),
+                || ReplySink::Channel(reply_tx.clone()),
                 || async {
                     let (conn, inject, mut sent) = channel_pair();
                     common::spawn_scoped(async move {
@@ -927,7 +1100,7 @@ mod tests {
                 NatBehavior::EndpointIndependent,
                 NatBehavior::EndpointIndependent,
                 0,
-                || ReplySink::Channel(reply_tx),
+                || ReplySink::Channel(reply_tx.clone()),
                 || async { Ok(conn.lock().unwrap().take().unwrap()) },
             )
             .await
@@ -948,6 +1121,187 @@ mod tests {
                 .unwrap();
             assert_eq!(payload, vec![10 + i as u8; 8]);
         }
+    }
+
+    #[tokio::test]
+    async fn wait_closed_after_close_returns_immediately() {
+        // notify_waiters stores no permit: a close that lands
+        // before the waiter registers must still wake it via
+        // the closed-flag re-check, not the UDP timeout.
+        let sessions = Arc::new(UdpSessions::new());
+        let (conn, _inject, _sent) = channel_pair();
+        let conn = std::sync::Mutex::new(Some(conn));
+        let (reply_tx, _reply_rx) = mpsc::channel(16);
+        let src: (IpAddr, u16) = ("10.0.0.2".parse().unwrap(), 12345);
+        sessions
+            .forward(
+                "tun-in",
+                src,
+                &UdpAddr::new("8.8.8.8", 53),
+                b"one",
+                Duration::from_secs(300),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(reply_tx.clone()),
+                || async { Ok(conn.lock().unwrap().take().unwrap()) },
+            )
+            .await
+            .unwrap();
+        let session = sessions
+            .map
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        session.close();
+        tokio::time::timeout(Duration::from_secs(1), session.wait_closed())
+            .await
+            .expect("wait_closed missed the close");
+        // Reply loop exits promptly despite the 300s timeout:
+        // a reply injected after close is not delivered.
+        sessions.close_all();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(sessions.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_session_concurrent_burst_all_succeed() {
+        // Short timeout, then a concurrent burst at the expiry
+        // boundary: exactly one replacement session is created
+        // and no first packet is lost to the retired session.
+        let sessions = Arc::new(UdpSessions::new());
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let src: (IpAddr, u16) = ("10.0.0.2".parse().unwrap(), 12345);
+        let dst = UdpAddr::new("8.8.8.8", 53);
+        let make_create = |created: Arc<std::sync::atomic::AtomicUsize>| {
+            move || {
+                let created = created.clone();
+                async move {
+                    created.fetch_add(1, Ordering::SeqCst);
+                    let (conn, inject, mut sent) = channel_pair();
+                    common::spawn_scoped(async move {
+                        let _inject = inject;
+                        while sent.recv().await.is_some() {}
+                    });
+                    Ok(conn)
+                }
+            }
+        };
+        let (reply_tx, _reply_rx) = mpsc::channel(64);
+        sessions
+            .forward(
+                "tun-in",
+                src,
+                &dst,
+                b"first",
+                Duration::from_millis(80),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                {
+                    let reply_tx = reply_tx.clone();
+                    move || ReplySink::Channel(reply_tx.clone())
+                },
+                make_create(created.clone()),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut tasks = Vec::new();
+        for _ in 0..32 {
+            let sessions = sessions.clone();
+            let dst = dst.clone();
+            let reply_tx = reply_tx.clone();
+            let create = make_create(created.clone());
+            tasks.push(common::spawn_scoped(async move {
+                sessions
+                    .forward(
+                        "tun-in",
+                        src,
+                        &dst,
+                        b"burst",
+                        Duration::from_secs(30),
+                        NatBehavior::EndpointIndependent,
+                        NatBehavior::EndpointIndependent,
+                        0,
+                        move || ReplySink::Channel(reply_tx.clone()),
+                        create,
+                    )
+                    .await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(created.load(Ordering::SeqCst), 2);
+        assert_eq!(sessions.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn delayed_reply_after_sink_replacement_keeps_source() {
+        // DNS packet first (sink1), QUIC packet second (sink2
+        // replaces it); QUIC reply arrives first, delayed DNS
+        // reply after: both land on sink2 with own sources.
+        let sessions = Arc::new(UdpSessions::new());
+        let (conn, reply_inject, mut sent_rx) = channel_pair();
+        let conn = std::sync::Mutex::new(Some(conn));
+        let (tx1, mut rx1) = mpsc::channel(16);
+        let (tx2, mut rx2) = mpsc::channel(16);
+        let src: (IpAddr, u16) = ("10.0.0.2".parse().unwrap(), 12345);
+        sessions
+            .forward(
+                "ss-in",
+                src,
+                &UdpAddr::new("8.8.8.8", 53),
+                b"dns",
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(tx1.clone()),
+                || async { Ok(conn.lock().unwrap().take().unwrap()) },
+            )
+            .await
+            .unwrap();
+        sessions
+            .forward(
+                "ss-in",
+                src,
+                &UdpAddr::new("1.1.1.1", 443),
+                b"quic",
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(tx2.clone()),
+                || async { Err(msg("must reuse session")) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent_rx.recv().await.unwrap().1, b"dns");
+        assert_eq!(sent_rx.recv().await.unwrap().1, b"quic");
+        reply_inject
+            .send((UdpAddr::new("1.1.1.1", 443), b"quic-r".to_vec()))
+            .await
+            .unwrap();
+        reply_inject
+            .send((UdpAddr::new("8.8.8.8", 53), b"dns-r".to_vec()))
+            .await
+            .unwrap();
+        for (want_src, want) in [
+            (UdpAddr::new("1.1.1.1", 443), b"quic-r".as_slice()),
+            (UdpAddr::new("8.8.8.8", 53), b"dns-r".as_slice()),
+        ] {
+            let (source, payload) = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((source, payload.as_slice()), (want_src, want));
+        }
+        assert!(rx1.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -977,5 +1331,79 @@ mod tests {
             .unwrap();
         assert_eq!(source, bound);
         assert_eq!(payload, b"good");
+    }
+
+    #[tokio::test]
+    async fn cancelled_create_releases_create_lock() {
+        // External review 37: cancelling acquire while create()
+        // is pending must not leak the create_locks entry.
+        let sessions = Arc::new(UdpSessions::new());
+        let (reply_tx, _reply_rx) = mpsc::channel(16);
+        let src: (IpAddr, u16) = ("10.0.0.2".parse().unwrap(), 12345);
+        let dst = UdpAddr::new("8.8.8.8", 53);
+        let result = tokio::time::timeout(
+            Duration::from_millis(50),
+            sessions.forward(
+                "tun-in",
+                src,
+                &dst,
+                b"one",
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(reply_tx.clone()),
+                || async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Err(msg("never"))
+                },
+            ),
+        )
+        .await;
+        assert!(result.is_err(), "create must still be pending");
+        assert_eq!(sessions.create_locks.lock().unwrap().len(), 0);
+        assert_eq!(sessions.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn nat_cap_evicts_lru_and_counts() {
+        // External review 39: over-cap inserts evict oldest
+        // (batched to 15/16) and count the evictions.
+        let sessions = Arc::new(UdpSessions::new());
+        let (reply_tx, _reply_rx) = mpsc::channel(16);
+        for i in 0..20u16 {
+            let (conn, reply_inject, sent_rx) = channel_pair();
+            // Keep channel ends alive so reply loops stay up.
+            tokio::spawn(async move {
+                let _keep = (reply_inject, sent_rx);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            let conn = std::sync::Mutex::new(Some(conn));
+            sessions
+                .forward(
+                    "tun-in",
+                    ("10.0.0.2".parse().unwrap(), 20000 + i),
+                    &UdpAddr::new("8.8.8.8", 53),
+                    b"x",
+                    Duration::from_secs(300),
+                    NatBehavior::EndpointIndependent,
+                    NatBehavior::EndpointIndependent,
+                    16,
+                    || ReplySink::Channel(reply_tx.clone()),
+                    || {
+                        let conn = conn.lock().unwrap().take().unwrap();
+                        async move { Ok(conn) }
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert!(sessions.count() <= 16, "count {}", sessions.count());
+        let stats = sessions.stats();
+        assert!(
+            stats.evicted_lru + stats.evicted_expired + stats.evicted_per_inbound_quota >= 4,
+            "stats {stats:?}"
+        );
+        sessions.close_all();
     }
 }

@@ -292,32 +292,43 @@ impl Engine {
                 mapping,
                 filtering,
                 nat_max,
-                move || reply,
-                || async move {
-                    let target = match accepted.as_ref().and_then(|accepted| accepted.3.clone()) {
-                        Some(target) => target,
-                        None => Target {
-                            host: dst_owned.host.clone(),
-                            port: dst_owned.port,
-                            network: "udp".into(),
-                            inbound: inbound_owned,
-                            meta: common::TargetMeta {
-                                source_ip: Some(src.0),
-                                source_port: Some(src.1),
-                                user: user.clone(),
-                                auth_user: user.clone(),
-                                protocol: (dst_owned.port == 53).then(|| "dns".to_string()),
-                                ..Default::default()
+                {
+                    let reply = reply.clone();
+                    move || reply.clone()
+                },
+                move || {
+                    let engine = engine.clone();
+                    let inbound_owned = inbound_owned.clone();
+                    let dst_owned = dst_owned.clone();
+                    let accepted = accepted.clone();
+                    let user = user.clone();
+                    async move {
+                        let target = match accepted.as_ref().and_then(|accepted| accepted.3.clone())
+                        {
+                            Some(target) => target,
+                            None => Target {
+                                host: dst_owned.host.clone(),
+                                port: dst_owned.port,
+                                network: "udp".into(),
+                                inbound: inbound_owned,
+                                meta: common::TargetMeta {
+                                    source_ip: Some(src.0),
+                                    source_port: Some(src.1),
+                                    user: user.clone(),
+                                    auth_user: user.clone(),
+                                    protocol: (dst_owned.port == 53).then(|| "dns".to_string()),
+                                    ..Default::default()
+                                },
                             },
-                        },
-                    };
-                    match accepted {
-                        Some((leaf, matched_rule, groups, _)) => {
-                            engine
-                                .listen_packet_accepted(&target, &leaf, matched_rule, &groups)
-                                .await
+                        };
+                        match accepted {
+                            Some((leaf, matched_rule, groups, _)) => {
+                                engine
+                                    .listen_packet_accepted(&target, &leaf, matched_rule, &groups)
+                                    .await
+                            }
+                            None => engine.listen_packet(&target).await,
                         }
-                        None => engine.listen_packet(&target).await,
                     }
                 },
             )
@@ -411,23 +422,32 @@ impl Engine {
                 mapping,
                 filtering,
                 nat_max,
-                move || reply,
-                || async move {
-                    let target = Target {
-                        host: dst_owned.host.clone(),
-                        port: dst_owned.port,
-                        network: "udp".into(),
-                        inbound: inbound_owned,
-                        meta: common::TargetMeta {
-                            source_ip: Some(src.0),
-                            source_port: Some(src.1),
-                            user: user.clone(),
-                            auth_user: user.clone(),
-                            protocol: (dst_owned.port == 53).then(|| "dns".to_string()),
-                            ..Default::default()
-                        },
-                    };
-                    engine.listen_packet(&target).await
+                {
+                    let reply = reply.clone();
+                    move || reply.clone()
+                },
+                move || {
+                    let engine = engine.clone();
+                    let inbound_owned = inbound_owned.clone();
+                    let dst_owned = dst_owned.clone();
+                    let user = user.clone();
+                    async move {
+                        let target = Target {
+                            host: dst_owned.host.clone(),
+                            port: dst_owned.port,
+                            network: "udp".into(),
+                            inbound: inbound_owned,
+                            meta: common::TargetMeta {
+                                source_ip: Some(src.0),
+                                source_port: Some(src.1),
+                                user: user.clone(),
+                                auth_user: user.clone(),
+                                protocol: (dst_owned.port == 53).then(|| "dns".to_string()),
+                                ..Default::default()
+                            },
+                        };
+                        engine.listen_packet(&target).await
+                    }
                 },
             )
             .await

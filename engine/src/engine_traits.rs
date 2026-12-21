@@ -396,8 +396,24 @@ impl DialContext for Engine {
                 let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
                 stream.read_exact(&mut buf).await?;
                 let query = dns::Message::decode(&buf)?;
-                let resp = engine.dns_exchange(&query, inbound).await?;
-                let payload = resp.encode();
+                let payload = match engine.dns_exchange(&query, inbound).await {
+                    Ok(resp) => resp.encode(),
+                    Err(error) => {
+                        adapter::record_dns_hijack_failed();
+                        engine.log(
+                            common::LogLevel::Warn,
+                            format!("dns hijack exchange failed in {inbound}: {error}"),
+                        );
+                        // SERVFAIL reply, keep the TCP session:
+                        // one failed query must not kill it.
+                        let mut servfail = query.clone();
+                        servfail.flags = (servfail.flags | 0x8080) & !0x000f | 2;
+                        servfail.answers.clear();
+                        servfail.authority.clear();
+                        servfail.additional.clear();
+                        servfail.encode()
+                    }
+                };
                 stream
                     .write_all(&(payload.len() as u16).to_be_bytes())
                     .await?;

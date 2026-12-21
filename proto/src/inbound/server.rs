@@ -1224,8 +1224,22 @@ pub async fn forward_udp(
         user.map(str::to_string),
     );
     if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
-        if let Ok(response) = engine.dns_exchange_raw(payload, inbound).await {
-            sink.deliver(dst, &response).await;
+        // Hijack semantics: answer from the DNS layer or
+        // SERVFAIL; never fall back to forwarding the query
+        // upstream (that would leak past the hijack rule).
+        match engine.dns_exchange_raw(payload, inbound).await {
+            Ok(response) => sink.deliver(dst, &response).await,
+            Err(error) => {
+                adapter::record_dns_hijack_failed();
+                engine.log(
+                    common::LogLevel::Warn,
+                    format!("dns hijack exchange failed in {inbound}: {error}"),
+                );
+                let servfail = crate::inbound::tun::dns_servfail(payload);
+                if !servfail.is_empty() {
+                    sink.deliver(dst, &servfail).await;
+                }
+            }
         }
         return Ok(());
     }
@@ -2119,6 +2133,11 @@ pub async fn serve_shadowsocks_udp_destinations(
     }
 }
 
+/// Cap on concurrent per-packet SS UDP reply pumps per
+/// inbound (external review 40: two tasks per packet with no
+/// concurrency bound). Excess packets are dropped and counted.
+const SS_UDP_MAX_PUMPS: usize = 1024;
+
 /// Shadowsocks UDP server socket loop (shadowaead packet conn):
 /// decode with any user password, forward, encode replies with
 /// the matched password.
@@ -2150,6 +2169,10 @@ pub async fn serve_shadowsocks_udp(
         return;
     }
     let codecs = Arc::new(codecs);
+    // Bound per-packet reply pumps: each decoded packet spawns
+    // a pump that lives until the session sink is replaced or
+    // expires, so without a cap a flood mints tasks unbounded.
+    let pump_permits = Arc::new(tokio::sync::Semaphore::new(SS_UDP_MAX_PUMPS));
     let mut buf = vec![0u8; 65_536];
     loop {
         let Ok((n, source)) = socket.recv_from(&mut buf).await else {
@@ -2166,13 +2189,23 @@ pub async fn serve_shadowsocks_udp(
         let Some((index, codec, session, dst, payload)) = decoded else {
             continue;
         };
+        let Ok(permit) = pump_permits.clone().try_acquire_owned() else {
+            adapter::record_ss_udp_concurrency_dropped();
+            continue;
+        };
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
         {
             let socket = socket.clone();
             common::spawn_scoped(async move {
+                let _permit = permit;
                 while let Some((src, data)) = reply_rx.recv().await {
-                    if let Ok(encoded) = codec.encode_server(session, &src, &data) {
-                        let _ = socket.send_to(&encoded, source).await;
+                    match codec.encode_server(session, &src, &data) {
+                        Ok(encoded) => {
+                            let _ = socket.send_to(&encoded, source).await;
+                        }
+                        Err(_) => adapter::record_ss_udp_forward_failed(&msg(
+                            "shadowsocks udp reply encode failed",
+                        )),
                     }
                 }
             });
@@ -2181,7 +2214,7 @@ pub async fn serve_shadowsocks_udp(
         let tag = tag.clone();
         let user = names.get(index).cloned().flatten();
         common::spawn_scoped(async move {
-            let _ = forward_udp(
+            if let Err(error) = forward_udp(
                 &engine,
                 &tag,
                 source,
@@ -2191,7 +2224,10 @@ pub async fn serve_shadowsocks_udp(
                 ReplySink::Channel(reply_tx),
                 user.as_deref(),
             )
-            .await;
+            .await
+            {
+                adapter::record_ss_udp_forward_failed(&error);
+            }
         });
     }
 }
@@ -2216,6 +2252,8 @@ pub async fn serve_shadowsocks_udp_dynamic(
     let gate = Arc::new(common::UdpGate::new(256));
     let mut sessions: std::collections::HashMap<SocketAddr, std::time::Instant> =
         std::collections::HashMap::new();
+    let mut packets_since_sweep: u32 = 0;
+    let pump_permits = Arc::new(tokio::sync::Semaphore::new(SS_UDP_MAX_PUMPS));
     loop {
         let Ok((n, source)) = socket.recv_from(&mut buf).await else {
             return;
@@ -2234,6 +2272,16 @@ pub async fn serve_shadowsocks_udp_dynamic(
             continue;
         };
         let user_name = users.get(index).map(|u| u.name.clone()).unwrap_or_default();
+        // Expire the stats session table: entries were only
+        // ever inserted, so distinct sources accumulated
+        // forever. Sweep periodically (amortized), not per
+        // packet.
+        packets_since_sweep += 1;
+        if packets_since_sweep >= 1024 || sessions.len() > 16384 {
+            packets_since_sweep = 0;
+            let now = std::time::Instant::now();
+            sessions.retain(|_, seen| now.duration_since(*seen) <= timeout);
+        }
         if let Some(tracker) = &tracker {
             let now = std::time::Instant::now();
             let fresh = sessions
@@ -2248,18 +2296,28 @@ pub async fn serve_shadowsocks_udp_dynamic(
         let Some(permit) = common::udp_dispatch_permit(&gate) else {
             continue;
         };
+        let Ok(pump_permit) = pump_permits.clone().try_acquire_owned() else {
+            adapter::record_ss_udp_concurrency_dropped();
+            continue;
+        };
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
         {
             let socket = socket.clone();
             let tracker = tracker.clone();
             let user_name = user_name.clone();
             common::spawn_scoped(async move {
+                let _pump_permit = pump_permit;
                 while let Some((src, data)) = reply_rx.recv().await {
                     if let Some(tracker) = &tracker {
                         tracker.count_udp(&user_name, false, data.len());
                     }
-                    if let Ok(encoded) = codec.encode_server(session, &src, &data) {
-                        let _ = socket.send_to(&encoded, source).await;
+                    match codec.encode_server(session, &src, &data) {
+                        Ok(encoded) => {
+                            let _ = socket.send_to(&encoded, source).await;
+                        }
+                        Err(_) => adapter::record_ss_udp_forward_failed(&msg(
+                            "shadowsocks udp reply encode failed",
+                        )),
                     }
                 }
             });
@@ -2269,7 +2327,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
         let user = (!user_name.is_empty()).then(|| user_name.clone());
         common::spawn_scoped(async move {
             let _permit = permit;
-            let _ = forward_udp(
+            if let Err(error) = forward_udp(
                 &engine,
                 &tag,
                 source,
@@ -2279,7 +2337,10 @@ pub async fn serve_shadowsocks_udp_dynamic(
                 ReplySink::Channel(reply_tx),
                 user.as_deref(),
             )
-            .await;
+            .await
+            {
+                adapter::record_ss_udp_forward_failed(&error);
+            }
         });
     }
 }
@@ -2420,12 +2481,18 @@ async fn handle_vless_udp(
             let frame = if xudp {
                 match xudp_encode(false, &src, &data) {
                     Ok(f) => f,
-                    Err(_) => continue,
+                    Err(_) => {
+                        adapter::record_vless_udp_reply_encode_failed();
+                        continue;
+                    }
                 }
             } else if magic {
                 match packetaddr_encode(&src, &data) {
                     Ok(f) => f,
-                    Err(_) => continue,
+                    Err(_) => {
+                        adapter::record_vless_udp_reply_encode_failed();
+                        continue;
+                    }
                 }
             } else {
                 let mut f = (data.len() as u16).to_be_bytes().to_vec();
@@ -2520,7 +2587,7 @@ async fn vless_udp_read_loop(
                 packet = data;
             }
         }
-        forward_udp(
+        if let Err(error) = forward_udp(
             &engine,
             tag,
             source,
@@ -2530,7 +2597,14 @@ async fn vless_udp_read_loop(
             ReplySink::Channel(reply_tx.clone()),
             auth_user.as_deref(),
         )
-        .await?;
+        .await
+        {
+            adapter::record_stream_udp_packet_failed();
+            engine.log(
+                common::LogLevel::Warn,
+                format!("vless udp packet forward failed in {tag}: {error}"),
+            );
+        }
     }
 }
 
@@ -2662,7 +2736,7 @@ async fn trojan_udp_loop(
         let data_len = u16::from_be_bytes(len) as usize;
         let mut data = vec![0u8; data_len];
         stream.read_exact(&mut data).await?;
-        forward_udp(
+        if let Err(error) = forward_udp(
             &engine,
             tag,
             source,
@@ -2672,7 +2746,14 @@ async fn trojan_udp_loop(
             ReplySink::Channel(reply_tx.clone()),
             auth_user.as_deref(),
         )
-        .await?;
+        .await
+        {
+            adapter::record_stream_udp_packet_failed();
+            engine.log(
+                common::LogLevel::Warn,
+                format!("trojan udp packet forward failed in {tag}: {error}"),
+            );
+        }
         dst = read_socksaddr(&mut stream).await?;
     }
 }
@@ -2707,6 +2788,8 @@ pub async fn handle_vmess(
                 dst.host == "sp.v2.udp-over-tcp.arpa" || dst.host.ends_with(".udp-over-tcp.arpa");
             let xudp = dst.host == "v1.mux.cool";
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(UdpAddr, Vec<u8>)>(64);
+            let pump_engine = engine.clone();
+            let pump_tag = tag.to_string();
             common::spawn_scoped(async move {
                 while let Some((src, data)) = reply_rx.recv().await {
                     let frame = if xudp {
@@ -2716,9 +2799,18 @@ pub async fn handle_vmess(
                     } else {
                         Ok(data)
                     };
-                    if let Ok(frame) = frame {
-                        if tx.send(frame).await.is_err() {
-                            break;
+                    match frame {
+                        Ok(frame) => {
+                            if tx.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            adapter::record_vmess_udp_reply_encode_failed();
+                            pump_engine.log(
+                                common::LogLevel::Warn,
+                                format!("vmess udp reply encode failed in {pump_tag}: {error}"),
+                            );
                         }
                     }
                 }
@@ -2740,7 +2832,7 @@ pub async fn handle_vmess(
                 } else {
                     (dst.clone(), packet)
                 };
-                forward_udp(
+                if let Err(error) = forward_udp(
                     &engine,
                     tag,
                     source,
@@ -2750,7 +2842,14 @@ pub async fn handle_vmess(
                     ReplySink::Channel(reply_tx.clone()),
                     auth_user.as_deref(),
                 )
-                .await?;
+                .await
+                {
+                    adapter::record_stream_udp_packet_failed();
+                    engine.log(
+                        common::LogLevel::Warn,
+                        format!("vmess udp packet forward failed in {tag}: {error}"),
+                    );
+                }
             }
             Ok(())
         }

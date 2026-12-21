@@ -2652,6 +2652,7 @@ fn execute_outputs(
                     {
                         Ok(Ok(resp)) => resp,
                         Ok(Err(error)) => {
+                            adapter::record_dns_hijack_failed();
                             engine.log_tagged(
                                 common::LogLevel::Warn,
                                 &common::instance_log_tag("inbound", "tun", &tag),
@@ -2662,6 +2663,7 @@ fn execute_outputs(
                             dns_servfail(&query)
                         }
                         Err(_) => {
+                            adapter::record_dns_hijack_failed();
                             engine.log_tagged(
                                 common::LogLevel::Warn, &common::instance_log_tag("inbound", "tun", &tag),
                                 format!(

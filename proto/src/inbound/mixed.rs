@@ -379,10 +379,23 @@ async fn handle_socks5_udp_associate(
                     };
                     // hijack-dns over UDP: answer from the DNS layer.
                     if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
-                        if let Ok(response) = engine.dns_exchange_raw(&payload, &inbound_tag).await
-                        {
-                            let packet = socks_udp_encode(&dst, &response);
-                            let _ = socket.send_to(&packet, src).await;
+                        match engine.dns_exchange_raw(&payload, &inbound_tag).await {
+                            Ok(response) => {
+                                let packet = socks_udp_encode(&dst, &response);
+                                let _ = socket.send_to(&packet, src).await;
+                            }
+                            Err(error) => {
+                                adapter::record_dns_hijack_failed();
+                                engine.log(
+                                    common::LogLevel::Warn,
+                                    format!("dns hijack exchange failed in {inbound_tag}: {error}"),
+                                );
+                                let servfail = crate::inbound::tun::dns_servfail(&payload);
+                                if !servfail.is_empty() {
+                                    let packet = socks_udp_encode(&dst, &servfail);
+                                    let _ = socket.send_to(&packet, src).await;
+                                }
+                            }
                         }
                     } else {
                         batch.push((dst, payload));

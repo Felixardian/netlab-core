@@ -1640,6 +1640,30 @@ mod tests {
         assert_eq!(keep[4], 2);
     }
 
+    #[tokio::test]
+    async fn trojan_udp_rejects_bad_crlf() {
+        use tokio::io::AsyncWriteExt;
+        for (terminator, ok) in [(&b"\r\n"[..], true), (&b"\n\r"[..], false)] {
+            let (mut peer, stream) = tokio::io::duplex(4096);
+            let (read, write) = tokio::io::split(Box::pin(stream) as common::BoxStream);
+            let conn = PacketConnKind::Trojan(Box::new(TrojanPacket {
+                write: tokio::sync::Mutex::new(write),
+                read: tokio::sync::Mutex::new(read),
+                pending_header: tokio::sync::Mutex::new(None),
+            }));
+            let mut frame = socksaddr("8.8.8.8", 53);
+            frame.extend_from_slice(&2u16.to_be_bytes());
+            frame.extend_from_slice(terminator);
+            frame.extend_from_slice(b"hi");
+            peer.write_all(&frame).await.unwrap();
+            let result = conn.recv_from().await;
+            assert_eq!(result.is_ok(), ok, "terminator {terminator:?}");
+            if ok {
+                assert_eq!(result.unwrap().1, b"hi");
+            }
+        }
+    }
+
     #[test]
     fn ss_classic_udp_round_trip() {
         let codec = SsUdpCodec::new("aes-256-gcm", "password").unwrap();

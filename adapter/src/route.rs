@@ -1,5 +1,6 @@
 use common::{socks_udp_encode, UdpAddr};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -155,6 +156,98 @@ impl NatBehavior {
     }
 }
 
+/// Process-wide ReplySink drop/failure counters (external
+/// review: TUN try_send and SOCKS batch failures were silent).
+/// Full vs Closed are distinguished: Full is backpressure
+/// loss, Closed means the host queue owner is gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplySinkStats {
+    pub tun_full_dropped: u64,
+    pub tun_closed_dropped: u64,
+    pub socks_send_failed: u64,
+    pub socks_batch_failed: u64,
+    pub socks_batch_failed_packets: u64,
+    /// DNS hijack exchange failures (answered SERVFAIL, never
+    /// silently dropped or fallen back to forwarding).
+    pub dns_hijack_failed: u64,
+    /// Shadowsocks UDP forward_udp failures by class.
+    pub ss_udp_forward_rejected: u64,
+    pub ss_udp_forward_io_failed: u64,
+    pub ss_udp_forward_other_failed: u64,
+    /// SS UDP packets dropped by the per-inbound concurrency cap.
+    pub ss_udp_concurrency_dropped: u64,
+    /// VMess/VLESS UDP reply frame encode failures.
+    pub vmess_udp_reply_encode_failed: u64,
+    pub vless_udp_reply_encode_failed: u64,
+    /// Single-packet forward failures inside a stream UDP
+    /// session (session kept, packet dropped).
+    pub stream_udp_packet_failed: u64,
+}
+
+static TUN_FULL_DROPPED: AtomicU64 = AtomicU64::new(0);
+static TUN_CLOSED_DROPPED: AtomicU64 = AtomicU64::new(0);
+static SOCKS_SEND_FAILED: AtomicU64 = AtomicU64::new(0);
+static SOCKS_BATCH_FAILED: AtomicU64 = AtomicU64::new(0);
+static SOCKS_BATCH_FAILED_PACKETS: AtomicU64 = AtomicU64::new(0);
+static DNS_HIJACK_FAILED: AtomicU64 = AtomicU64::new(0);
+static SS_UDP_FORWARD_REJECTED: AtomicU64 = AtomicU64::new(0);
+static SS_UDP_FORWARD_IO_FAILED: AtomicU64 = AtomicU64::new(0);
+static SS_UDP_FORWARD_OTHER_FAILED: AtomicU64 = AtomicU64::new(0);
+static SS_UDP_CONCURRENCY_DROPPED: AtomicU64 = AtomicU64::new(0);
+static VMESS_UDP_REPLY_ENCODE_FAILED: AtomicU64 = AtomicU64::new(0);
+static VLESS_UDP_REPLY_ENCODE_FAILED: AtomicU64 = AtomicU64::new(0);
+static STREAM_UDP_PACKET_FAILED: AtomicU64 = AtomicU64::new(0);
+
+pub fn record_dns_hijack_failed() {
+    DNS_HIJACK_FAILED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Classify a Shadowsocks UDP forward failure: route reject
+/// vs io (dial/send) vs other, so silent `let _ =` drops are
+/// at least counted by cause.
+pub fn record_ss_udp_forward_failed(error: &common::CoreError) {
+    let counter = match error {
+        common::CoreError::Io(_) => &SS_UDP_FORWARD_IO_FAILED,
+        common::CoreError::Msg(text) if text.contains("reject") => &SS_UDP_FORWARD_REJECTED,
+        common::CoreError::Msg(_) => &SS_UDP_FORWARD_OTHER_FAILED,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn record_ss_udp_concurrency_dropped() {
+    SS_UDP_CONCURRENCY_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn record_vmess_udp_reply_encode_failed() {
+    VMESS_UDP_REPLY_ENCODE_FAILED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn record_vless_udp_reply_encode_failed() {
+    VLESS_UDP_REPLY_ENCODE_FAILED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn record_stream_udp_packet_failed() {
+    STREAM_UDP_PACKET_FAILED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn reply_sink_stats() -> ReplySinkStats {
+    ReplySinkStats {
+        tun_full_dropped: TUN_FULL_DROPPED.load(Ordering::Relaxed),
+        tun_closed_dropped: TUN_CLOSED_DROPPED.load(Ordering::Relaxed),
+        socks_send_failed: SOCKS_SEND_FAILED.load(Ordering::Relaxed),
+        socks_batch_failed: SOCKS_BATCH_FAILED.load(Ordering::Relaxed),
+        socks_batch_failed_packets: SOCKS_BATCH_FAILED_PACKETS.load(Ordering::Relaxed),
+        dns_hijack_failed: DNS_HIJACK_FAILED.load(Ordering::Relaxed),
+        ss_udp_forward_rejected: SS_UDP_FORWARD_REJECTED.load(Ordering::Relaxed),
+        ss_udp_forward_io_failed: SS_UDP_FORWARD_IO_FAILED.load(Ordering::Relaxed),
+        ss_udp_forward_other_failed: SS_UDP_FORWARD_OTHER_FAILED.load(Ordering::Relaxed),
+        ss_udp_concurrency_dropped: SS_UDP_CONCURRENCY_DROPPED.load(Ordering::Relaxed),
+        vmess_udp_reply_encode_failed: VMESS_UDP_REPLY_ENCODE_FAILED.load(Ordering::Relaxed),
+        vless_udp_reply_encode_failed: VLESS_UDP_REPLY_ENCODE_FAILED.load(Ordering::Relaxed),
+        stream_udp_packet_failed: STREAM_UDP_PACKET_FAILED.load(Ordering::Relaxed),
+    }
+}
+
 /// Where session replies go back to the client.
 #[derive(Clone)]
 pub enum ReplySink {
@@ -182,16 +275,28 @@ impl ReplySink {
     pub async fn deliver(&self, source: &UdpAddr, payload: &[u8]) {
         match self {
             ReplySink::Socks { socket, client, .. } => {
-                let _ = socket
+                if socket
                     .send_to(&socks_udp_encode(source, payload), client)
-                    .await;
+                    .await
+                    .is_err()
+                {
+                    SOCKS_SEND_FAILED.fetch_add(1, Ordering::Relaxed);
+                }
             }
             ReplySink::Tun { host_tx, client } => {
                 if let Some(src_ip) = source.ip() {
                     let packet =
                         common::build_udp_packet(src_ip, source.port, client.0, client.1, payload);
                     if !packet.is_empty() {
-                        let _ = host_tx.try_send(packet);
+                        match host_tx.try_send(packet) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                TUN_FULL_DROPPED.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                TUN_CLOSED_DROPPED.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
             }
@@ -223,7 +328,13 @@ impl ReplySink {
                     .iter()
                     .map(|packet| (*client, packet.as_slice()))
                     .collect();
-                let _ = common::send_udp_batch(socket, &batch, *disable_gso).await;
+                if common::send_udp_batch(socket, &batch, *disable_gso)
+                    .await
+                    .is_err()
+                {
+                    SOCKS_BATCH_FAILED.fetch_add(1, Ordering::Relaxed);
+                    SOCKS_BATCH_FAILED_PACKETS.fetch_add(packets.len() as u64, Ordering::Relaxed);
+                }
             }
             _ => {
                 for (source, payload) in packets {
@@ -231,5 +342,29 @@ impl ReplySink {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tun_sink_counts_full_and_closed_drops() {
+        let before = reply_sink_stats();
+        let (tx, mut rx) = mpsc::channel(1);
+        let sink = ReplySink::Tun {
+            host_tx: tx,
+            client: ("10.0.0.2".parse().unwrap(), 12345),
+        };
+        let source = UdpAddr::new("8.8.8.8", 53);
+        sink.deliver(&source, b"one").await;
+        sink.deliver(&source, b"two").await; // queue full
+        rx.recv().await.unwrap();
+        drop(rx);
+        sink.deliver(&source, b"three").await; // closed
+        let after = reply_sink_stats();
+        assert_eq!(after.tun_full_dropped - before.tun_full_dropped, 1);
+        assert_eq!(after.tun_closed_dropped - before.tun_closed_dropped, 1);
     }
 }
