@@ -482,9 +482,11 @@ async fn acme_obtain_http01_and_cache_reuse() {
 
 #[tokio::test]
 async fn provider_startup_validation_listed() {
-    // Unknown tag, mutual exclusion, insecure+provider and
-    // tailscale all list at startup (manager.Resolve /
-    // std_server.go), never silently accepted.
+    // Unknown tag, mutual exclusion, insecure+provider and a
+    // tailscale provider pointing at a missing endpoint all
+    // list at startup (manager.Resolve / std_server.go /
+    // protocol/tailscale/certificate_provider.go), never
+    // silently accepted.
     let config = r#"{
       "log": {"disabled": true},
       "certificate_providers": [
@@ -503,7 +505,7 @@ async fn provider_startup_validation_listed() {
     let engine = Engine::new(option::parse(config).unwrap());
     let err = engine.start_services().await.unwrap_err().to_string();
     for want in [
-        "certificate_provider tailscale[ts]",
+        "endpoint not found: ep",
         "certificate provider not found: missing",
         "certificate_provider and acme are mutually exclusive",
         "insecure is unused with certificate_provider",

@@ -493,12 +493,13 @@ async fn unimplemented_services_listed_at_startup() {
     // api dashboard, derp mesh_with, ccm usages_path,
     // http_clients, network_namespaces, v2ray_api StatsService,
     // debug listen server and observability are
-    // all implemented now; acme/cloudflare-origin-ca providers
-    // too (box/tests/cert_provider.rs); tailscale remains
-    // listed (user decision: tailscale not for now).
+    // all implemented now; acme/cloudflare-origin-ca/tailscale
+    // providers too (box/tests/cert_provider.rs) — the
+    // tailscale provider here points at a missing endpoint,
+    // which lists at startup.
     assert!(
-        err.contains("certificate_provider tailscale[ts]"),
-        "missing tailscale provider in: {err}"
+        err.contains("endpoint not found: ts-ep"),
+        "missing tailscale provider problem in: {err}"
     );
     // unknown fields/types still fail at parse time
     assert!(option::parse(r#"{"services": [{"type": "nope"}]}"#).is_err());

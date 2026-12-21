@@ -173,7 +173,7 @@ pub(crate) async fn api_dispatch(
                     GRPC_UNIMPLEMENTED,
                     format!(
                         "method {method} unimplemented in sing-box-rust api service: \
-                         tailscale endpoint runtime is not ported (tsnet)"
+                         the tailscale endpoint runs via the tsnet sidecar, but this api surface is not wired to it"
                     ),
                     Vec::new(),
                 ),

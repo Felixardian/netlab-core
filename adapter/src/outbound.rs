@@ -55,7 +55,7 @@ pub struct ConnectedPacket {
 }
 
 impl ConnectedPacket {
-    pub fn new(inner: PacketConn, destination: UdpAddr) -> PacketConn {
+    pub fn wrap(inner: PacketConn, destination: UdpAddr) -> PacketConn {
         std::sync::Arc::new(Self { inner, destination })
     }
 }

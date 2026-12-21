@@ -1798,7 +1798,7 @@ fn parse_outbound_kind(
         }
         "tailcat" => {
             return Err(invalid(
-                "tailcat outbound requires the tailscale DERP/mesh endpoint, unimplemented",
+                "tailcat outbound is unimplemented: tailcat is a control-plane-free DERP/disco/WireGuard mesh node (protocol/tailscale/tailcat_*.go), which the tsnet sidecar cannot provide (tsnet requires a control server); use a tailscale endpoint instead",
             ));
         }
         other => return Err(invalid(format!("unknown outbound type: {other}"))),

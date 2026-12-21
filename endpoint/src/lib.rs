@@ -6,9 +6,10 @@
 //!
 //! WireGuard, MASQUE (CONNECT-IP), OpenVPN, OpenConnect and IKEv2
 //! run on the generic userspace inner stack in `stack` (official:
-//! `transport/device` + sing-tun stack). Tailscale is tsnet (Go)
-//! upstream; it is modeled/validated in `option` and errors
-//! explicitly at start — no fake implementation.
+//! `transport/device` + sing-tun stack). Tailscale runs the Go
+//! tsnet stack in a self-written sidecar shared library loaded
+//! on demand (`tailscale` + `endpoint/tsnet-go/`); a missing
+//! library is an explicit start error, never a fake node.
 
 pub mod dtls;
 pub mod ikev2;
@@ -18,4 +19,5 @@ pub mod on_demand;
 pub mod openconnect;
 pub mod openvpn;
 pub mod stack;
+pub mod tailscale;
 pub mod wireguard;

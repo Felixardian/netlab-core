@@ -321,3 +321,14 @@ OUT-22 udp_gso. Residual 69 -> 63 (28/19/16/0)
 pending CI. User overturned tailscale/cloudflared
 decision 2026-12-21: implement Concord-style (principle
 reference, sing-box/reF1nd semantics); tailcat with it.
+Addendum 2026-12-21 (tailscale/cloudflared): user
+overturned decision. Tailscale endpoint via own Go
+tsnet sidecar (c-shared, dynamic load, Concord-style
+principle) + Rust host: dial/listen/MagicDNS/cert
+provider; mock evidence only, real tailnet unverified
+(no auth key); system_interface/ssh/taildrop explicit
+error; tailcat cannot ride tsnet, stays explicit error.
+Cloudflared inbound pure Rust QUIC+HTTP/2, token,
+edge discovery, ingress; mock edge evidence, real
+edge unverified (no token). Residual 63 -> 59
+(28/15/16/0) pending CI. NOT zero.

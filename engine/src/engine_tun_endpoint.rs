@@ -239,6 +239,7 @@ impl Engine {
         let mut clients = self.wg_clients.lock().await;
         if self.stale_endpoints.lock().unwrap().remove(tag) {
             clients.remove(tag);
+            self.tailscale_nodes.lock().unwrap().remove(tag);
         }
         if let Some(endpoint) = clients.get(tag) {
             return Ok(endpoint.clone());
@@ -366,9 +367,34 @@ impl Engine {
                             (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
                         })
                 }
-                option::EndpointKind::Tailscale(_) => Err(msg(format!(
-                    "tailscale endpoint {tag}: unimplemented (official embeds tsnet, the Go Tailscale stack; no Rust equivalent is bundled)"
-                ))),
+                option::EndpointKind::Tailscale(options) => {
+                    // protocol/tailscale/endpoint.go: the Go
+                    // tsnet stack runs in the on-demand sidecar
+                    // library (endpoint/tsnet-go); start does
+                    // not block on authentication.
+                    endpoint::tailscale::start_endpoint(
+                        ctx,
+                        tag.to_string(),
+                        (**options).clone(),
+                        endpoint.dialer.clone(),
+                    )
+                    .await
+                    .map(|node| {
+                        let addresses = node
+                            .cached_status()
+                            .ips
+                            .iter()
+                            .map(|ip| format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }))
+                            .collect();
+                        self.tailscale_nodes
+                            .lock()
+                            .unwrap()
+                            .insert(tag.to_string(), node.clone());
+                        // tsnet netstack MTU (tailscale
+                        // DefaultMTU 1280).
+                        (node as Arc<dyn adapter::Endpoint>, addresses, 1280)
+                    })
+                }
             };
         let (node, addresses, mtu) = match started {
             Ok(started) => started,
@@ -425,6 +451,32 @@ impl Engine {
             self.endpoint_node(&tag).await?;
         }
         Ok(())
+    }
+
+    /// Concrete tailscale endpoint by tag for the DNS
+    /// transport and certificate provider (official
+    /// endpointManager.Get + *Endpoint assertion in
+    /// protocol/tailscale/{dns_transport,certificate_provider}.go).
+    pub(crate) async fn tailscale_node(
+        self: &Arc<Self>,
+        tag: &str,
+    ) -> Result<Arc<endpoint::tailscale::TailscaleEndpoint>, CoreError> {
+        if tag.is_empty() {
+            return Err(msg("missing tailscale endpoint tag"));
+        }
+        let endpoint = self
+            .endpoint_clone(tag)
+            .ok_or_else(|| msg(format!("endpoint not found: {tag}")))?;
+        if !matches!(endpoint.kind, option::EndpointKind::Tailscale(_)) {
+            return Err(msg(format!("endpoint is not Tailscale: {tag}")));
+        }
+        self.endpoint_node(tag).await?;
+        self.tailscale_nodes
+            .lock()
+            .unwrap()
+            .get(tag)
+            .cloned()
+            .ok_or_else(|| msg(format!("endpoint is not Tailscale: {tag}")))
     }
 
     pub(crate) async fn dial_endpoint(

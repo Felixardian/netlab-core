@@ -846,9 +846,9 @@ pub struct IkeV2ServerOptions {
     pub dns: Vec<String>,
 }
 
-/// `option/tailscale.go` TailscaleEndpointOptions. Modeled and
-/// validated; runtime is tsnet (Go) upstream and errors
-/// explicitly at start (see endpoint crate docs).
+/// `option/tailscale.go` TailscaleEndpointOptions. Runtime:
+/// the Go tsnet sidecar loaded on demand by the endpoint crate
+/// (`endpoint/src/tailscale.rs`, `endpoint/tsnet-go/`).
 #[derive(Debug, Clone, Default)]
 pub struct TailscaleOptions {
     pub detour: Option<String>,
@@ -865,6 +865,10 @@ pub struct TailscaleOptions {
     pub advertise_exit_node: bool,
     pub advertise_tags: Vec<String>,
     pub listen_port: u16,
+    /// Peer relay server UDP port (`relay_server_port`); None =
+    /// relay server disabled, Some(0) = random port upstream.
+    pub relay_server_port: Option<u16>,
+    pub relay_server_static_endpoints: Vec<String>,
     pub system_interface: bool,
     pub system_interface_name: String,
     pub system_interface_mtu: u32,
@@ -2678,6 +2682,17 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         advertise_exit_node: get_bool(obj, "advertise_exit_node"),
         advertise_tags: get_str_list(obj, "advertise_tags"),
         listen_port: get_u16(obj, "listen_port").unwrap_or(0),
+        relay_server_port: match obj.get("relay_server_port") {
+            None => None,
+            Some(_) => match get_u16(obj, "relay_server_port") {
+                Some(port) => Some(port),
+                None => {
+                    problems.push("tailscale endpoint: relay_server_port must be 0-65535".into());
+                    None
+                }
+            },
+        },
+        relay_server_static_endpoints: get_str_list(obj, "relay_server_static_endpoints"),
         system_interface: get_bool(obj, "system_interface"),
         system_interface_name: get_str(obj, "system_interface_name").unwrap_or_default(),
         taildrop_directory: get_str(obj, "taildrop_directory").unwrap_or_default(),
@@ -2724,5 +2739,12 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         "advertise_routes",
         &out.advertise_routes,
     );
+    for endpoint in &out.relay_server_static_endpoints {
+        if endpoint.parse::<std::net::SocketAddr>().is_err() {
+            problems.push(format!(
+                "tailscale endpoint: invalid relay_server_static_endpoints address: {endpoint}"
+            ));
+        }
+    }
     finish(problems, out)
 }

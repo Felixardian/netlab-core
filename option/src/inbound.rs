@@ -765,12 +765,13 @@ pub enum InboundKind {
         udp_nat_max: u32,
     },
     Tun(Box<TunOptions>),
+    /// option/cloudflared.go CloudflaredInboundOptions.
+    Cloudflared(Box<CloudflaredOptions>),
     /// Modeled/validated types whose runtime is platform- or
     /// endpoint-bound and not ported; startup errors explicitly
     /// listing every such inbound (redirect/tproxy need original
-    /// destination syscalls, cloudflared/tailcat need their
-    /// control planes, hysteria v1 and snell servers are not
-    /// ported yet).
+    /// destination syscalls, tailcat needs its control plane,
+    /// hysteria v1 and snell servers are not ported yet).
     Unimplemented {
         type_name: String,
         reason: String,
@@ -799,6 +800,7 @@ impl InboundKind {
             InboundKind::Redirect { .. } => "redirect",
             InboundKind::TProxy { .. } => "tproxy",
             InboundKind::Tun(_) => "tun",
+            InboundKind::Cloudflared(_) => "cloudflared",
             InboundKind::Unimplemented { .. } => "unimplemented",
         }
     }
@@ -822,7 +824,9 @@ impl InboundKind {
             | InboundKind::Cns { listen, .. }
             | InboundKind::Redirect { listen }
             | InboundKind::TProxy { listen, .. } => Some(listen),
-            InboundKind::Tun(_) | InboundKind::Unimplemented { .. } => None,
+            InboundKind::Tun(_)
+            | InboundKind::Cloudflared(_)
+            | InboundKind::Unimplemented { .. } => None,
         }
     }
     /// Inbound TLS options where the protocol has them
@@ -842,6 +846,45 @@ impl InboundKind {
             _ => None,
         }
     }
+}
+
+/// One `option/outbound.go` DialerOptions object as embedded by
+/// option/cloudflared.go (`control_dialer` / `tunnel_dialer`):
+/// `detour` names an outbound, the rest are socket options.
+/// `domain_resolver` / `domain_strategy` inside these objects
+/// are rejected at parse time (explicit error, not modeled).
+#[derive(Debug, Clone, Default)]
+pub struct CloudflaredDialer {
+    pub detour: Option<String>,
+    pub dialer: common::DialerOptions,
+}
+
+/// `option/cloudflared.go` CloudflaredInboundOptions. Token-only
+/// remotely-managed tunnel: ingress rules are pushed by
+/// Cloudflare (updateConfiguration), origin services are dialed
+/// through `tunnel_dialer`, edge connections through
+/// `control_dialer`. Defaults follow the cloudflared library
+/// (ha_connections 4, protocol auto = QUIC with HTTP/2
+/// fallback, grace_period 30s capped at 3m, datagram_version
+/// v3); empty/zero fields mean "library default".
+#[derive(Debug, Clone, Default)]
+pub struct CloudflaredOptions {
+    pub token: String,
+    /// 0 = default (4). connIndex on the wire is UInt8.
+    pub ha_connections: u32,
+    /// "", "auto", "quic", "http2" or legacy "h2mux"
+    /// (upgraded to http2 with a warning, as upstream does).
+    pub protocol: String,
+    pub post_quantum: bool,
+    /// 0 = auto, 4 or 6.
+    pub edge_ip_version: i64,
+    /// "", "v2" or "v3".
+    pub datagram_version: String,
+    pub grace_period: Option<std::time::Duration>,
+    /// Edge region prefix ("us", "fed", ...); empty = global.
+    pub region: String,
+    pub control_dialer: CloudflaredDialer,
+    pub tunnel_dialer: CloudflaredDialer,
 }
 
 /// `option/tun.go` TunInboundOptions (all fields; SBR branch adds
@@ -1978,10 +2021,74 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
                     "cloudflared inbound: unknown datagram_version: {datagram_version}"
                 )));
             }
-            InboundKind::Unimplemented {
-                type_name: ty.clone(),
-                reason: "cloudflared inbound requires the Cloudflare tunnel control plane, unimplemented".into(),
+            let token = get_str(obj, "token").unwrap_or_default();
+            if token.trim().is_empty() {
+                return Err(invalid("cloudflared inbound: token is required"));
             }
+            let ha_connections = obj
+                .get("ha_connections")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if !(0..=255).contains(&ha_connections) {
+                return Err(invalid(format!(
+                    "cloudflared inbound: ha_connections out of range (0-255): {ha_connections}"
+                )));
+            }
+            let grace_period = match get_str(obj, "grace_period").filter(|v| !v.is_empty()) {
+                Some(text) => Some(parse_duration(&text).ok_or_else(|| {
+                    invalid(format!("cloudflared inbound: invalid grace_period: {text}"))
+                })?),
+                None => None,
+            };
+            let region = get_str(obj, "region").unwrap_or_default();
+            if !region.is_empty()
+                && !region
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return Err(invalid(format!(
+                    "cloudflared inbound: invalid region: {region}"
+                )));
+            }
+            let parse_dialer = |key: &str| -> Result<CloudflaredDialer, ConfigError> {
+                let Some(value) = obj.get(key).filter(|v| !v.is_null()) else {
+                    return Ok(CloudflaredDialer::default());
+                };
+                let dialer_obj = value.as_object().ok_or_else(|| {
+                    invalid(format!("cloudflared inbound: {key} must be an object"))
+                })?;
+                check_keys(
+                    dialer_obj,
+                    DIALER_KEYS,
+                    &format!("cloudflared inbound {key}"),
+                )?;
+                for unsupported in ["domain_resolver", "domain_strategy"] {
+                    if dialer_obj.get(unsupported).is_some_and(|v| !v.is_null()) {
+                        return Err(invalid(format!(
+                            "cloudflared inbound: {key}.{unsupported} is unimplemented"
+                        )));
+                    }
+                }
+                Ok(CloudflaredDialer {
+                    detour: get_str(dialer_obj, "detour").filter(|v| !v.is_empty()),
+                    dialer: parse_dialer_options(
+                        dialer_obj,
+                        &format!("cloudflared inbound {key}"),
+                    )?,
+                })
+            };
+            InboundKind::Cloudflared(Box::new(CloudflaredOptions {
+                token,
+                ha_connections: ha_connections as u32,
+                protocol,
+                post_quantum: get_bool(obj, "post_quantum"),
+                edge_ip_version,
+                datagram_version,
+                grace_period,
+                region,
+                control_dialer: parse_dialer("control_dialer")?,
+                tunnel_dialer: parse_dialer("tunnel_dialer")?,
+            }))
         }
         "tailcat" => {
             let mut allowed: Vec<&str> = vec![
@@ -1999,7 +2106,7 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             check_keys(obj, &allowed, "tailcat inbound")?;
             InboundKind::Unimplemented {
                 type_name: ty.clone(),
-                reason: "tailcat inbound requires the tailscale DERP/mesh endpoint, unimplemented"
+                reason: "tailcat inbound is unimplemented: tailcat is a control-plane-free DERP/disco/WireGuard mesh node (protocol/tailscale/tailcat_*.go), which the tsnet sidecar cannot provide (tsnet requires a control server); use a tailscale endpoint instead"
                     .into(),
             }
         }

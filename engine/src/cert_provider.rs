@@ -45,7 +45,11 @@
 //!   served by dedicated listeners; on the inbound port the
 //!   challenge certificate is selected by pure acme-tls/1
 //!   ALPN offer (std_server.go), as upstream.
-//! - tailscale providers stay explicit-error (user decision).
+//! - tailscale providers fetch pairs from the endpoint's
+//!   tsnet node ahead of handshakes (official GetCertificate
+//!   fetches per SNI; the synchronous resolve hook here
+//!   cannot wait, so a handshake before the first fetch
+//!   fails explicitly and new cert domains land on refresh).
 
 use crate::http_client::HttpTransport;
 use crate::Engine;
@@ -2605,9 +2609,10 @@ async fn origin_ca_obtain_at(
 // ----------------------------------------------------------------
 
 /// Validation problems that fail startup listing all of them
-/// (manager.Resolve / std_server.go construction errors,
-/// tailscale explicit-error). Called from
-/// Engine::unimplemented_services.
+/// (manager.Resolve / std_server.go construction errors;
+/// tailscale endpoint reference checks from
+/// protocol/tailscale/certificate_provider.go Start). Called
+/// from Engine::unimplemented_services.
 pub(crate) fn provider_problems(options: &option::Options) -> Vec<String> {
     let mut problems = Vec::new();
     let tags: Vec<&str> = options
@@ -2625,11 +2630,28 @@ pub(crate) fn provider_problems(options: &option::Options) -> Vec<String> {
             .err()
             .map(|error| error.to_string())
     }
+    fn tailscale_endpoint_problem(
+        options: &option::Options,
+        provider: &CertificateProvider,
+    ) -> Option<String> {
+        if provider.provider_type != "tailscale" || provider.endpoint.is_empty() {
+            return None;
+        }
+        match options
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.tag == provider.endpoint)
+        {
+            None => Some(format!("endpoint not found: {}", provider.endpoint)),
+            Some(endpoint) if !matches!(endpoint.kind, option::EndpointKind::Tailscale(_)) => {
+                Some(format!("endpoint is not Tailscale: {}", provider.endpoint))
+            }
+            Some(_) => None,
+        }
+    }
     for provider in &options.certificate_providers {
         problems.extend(construction(provider, false));
-        if provider.provider_type == "tailscale" {
-            problems.push(provider.summary());
-        }
+        problems.extend(tailscale_endpoint_problem(options, provider));
     }
     for tls in options.all_inbound_tls() {
         if tls.certificate_provider.is_some() && tls.acme.is_some() {
@@ -2646,9 +2668,7 @@ pub(crate) fn provider_problems(options: &option::Options) -> Vec<String> {
             }
             Some(CertificateProviderRef::Inline(provider)) => {
                 problems.extend(construction(provider, false));
-                if provider.provider_type == "tailscale" {
-                    problems.push(provider.summary());
-                }
+                problems.extend(tailscale_endpoint_problem(options, provider));
             }
             _ => {}
         }
@@ -2785,6 +2805,100 @@ fn spawn_renewal(engine: Arc<Engine>, state: Arc<ProviderState>) {
     });
 }
 
+/// Tailscale certificate provider runtime
+/// (protocol/tailscale/certificate_provider.go): certificates
+/// come from the endpoint's tsnet node (LocalClient CertPair
+/// for the node's cert domains). Official GetCertificate
+/// fetches on demand per SNI with a one-minute budget; the
+/// transport resolve hook here is synchronous, so pairs are
+/// fetched ahead for every cert domain and refreshed
+/// periodically (deviation: a domain that appears after
+/// start is picked up on the next refresh, and a handshake
+/// before the first fetch fails explicitly instead of
+/// waiting).
+struct TailscaleCertProvider {
+    endpoint_tag: String,
+    certs: RwLock<HashMap<String, Arc<rustls::sign::CertifiedKey>>>,
+}
+
+impl transport::cert_provider::CertProvider for TailscaleCertProvider {
+    fn resolve(
+        &self,
+        server_name: Option<&str>,
+        _alpn: &[Vec<u8>],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        // Official: missing SNI is an error.
+        let name = server_name.filter(|name| !name.is_empty())?;
+        let certs = self.certs.read().unwrap();
+        if let Some(cert) = certs.get(&name.to_ascii_lowercase()) {
+            return Some(cert.clone());
+        }
+        certs
+            .iter()
+            .find(|(domain, _)| name_matches(domain, name))
+            .map(|(_, cert)| cert.clone())
+    }
+}
+
+fn spawn_tailscale_cert_fetch(
+    engine: &Arc<Engine>,
+    provider: Arc<TailscaleCertProvider>,
+    tag: String,
+) {
+    let weak = Arc::downgrade(engine);
+    tokio::spawn(async move {
+        loop {
+            let Some(engine) = weak.upgrade() else {
+                return;
+            };
+            let fetched = async {
+                let node = engine.tailscale_node(&provider.endpoint_tag).await?;
+                let status = node.status().await?;
+                if status.cert_domains.is_empty() {
+                    return Err(msg(format!(
+                        "tailscale endpoint {} has no cert domains yet (state: {})",
+                        provider.endpoint_tag, status.state
+                    )));
+                }
+                let mut count = 0;
+                for domain in &status.cert_domains {
+                    let (cert_pem, key_pem) = node.cert_pair(domain).await?;
+                    let certified = certified_key(&cert_pem, &key_pem)?;
+                    provider
+                        .certs
+                        .write()
+                        .unwrap()
+                        .insert(domain.to_ascii_lowercase(), certified);
+                    count += 1;
+                }
+                Ok::<usize, CoreError>(count)
+            }
+            .await;
+            match fetched {
+                Ok(count) => {
+                    engine.log_tagged(
+                        common::LogLevel::Info,
+                        "certificate-provider",
+                        format!(
+                            "certificate-provider/tailscale[{tag}]: updated {count} certificate(s) from endpoint {}",
+                            provider.endpoint_tag
+                        ),
+                    );
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                }
+                Err(error) => {
+                    engine.log_tagged(
+                        common::LogLevel::Warn,
+                        "certificate-provider",
+                        format!("certificate-provider/tailscale[{tag}]: {error} (retrying)"),
+                    );
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            }
+        }
+    });
+}
+
 impl Engine {
     /// Create + start all certificate providers: top-level
     /// (box.go Create, manager Start), inline
@@ -2802,9 +2916,6 @@ impl Engine {
         }
         let mut jobs: Vec<Job> = Vec::new();
         for provider in &self.options.certificate_providers {
-            if provider.provider_type == "tailscale" {
-                continue; // listed by provider_problems
-            }
             jobs.push(Job {
                 options: provider.clone(),
                 registry_key: provider.tag.clone(),
@@ -2813,9 +2924,6 @@ impl Engine {
         }
         for tls in self.options.all_inbound_tls() {
             if let Some(CertificateProviderRef::Inline(provider)) = &tls.certificate_provider {
-                if provider.provider_type == "tailscale" {
-                    continue;
-                }
                 let key = transport::cert_provider::inline_key(provider);
                 if !jobs.iter().any(|job| job.registry_key == key) {
                     jobs.push(Job {
@@ -2842,6 +2950,20 @@ impl Engine {
             job.options
                 .validate_construction(job.legacy_acme)
                 .map_err(|error| msg(error.to_string()))?;
+            if job.options.provider_type == "tailscale" {
+                // protocol/tailscale/certificate_provider.go:
+                // no storage/http client; pairs are fetched
+                // from the endpoint node in the background
+                // (the endpoint itself starts lazily, and
+                // authentication may still be pending).
+                let provider = Arc::new(TailscaleCertProvider {
+                    endpoint_tag: job.options.endpoint.clone(),
+                    certs: RwLock::new(HashMap::new()),
+                });
+                transport::cert_provider::register(&job.registry_key, provider.clone());
+                spawn_tailscale_cert_fetch(self, provider, job.options.tag.clone());
+                continue;
+            }
             // service/acme + origin_ca constructors resolve the
             // http_client at creation; empty means a fresh
             // direct transport (manager.ResolveTransport).

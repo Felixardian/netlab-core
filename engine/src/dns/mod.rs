@@ -36,7 +36,11 @@
 //! mdns (`dns/transport/mdns/`: per-interface multicast query,
 //! merged answers) servers, and query-only ECH config fetch
 //! (`common/tls/ech.go`: HTTPS record `ech` SvcParam through the
-//! DNS router). Endpoint-bound servers still error explicitly
+//! DNS router). The tailscale endpoint-bound server exchanges
+//! through the tsnet sidecar endpoint
+//! (`protocol/tailscale/dns_transport.go`: MagicDNS, split-DNS
+//! routes, accept_default_resolvers / accept_search_domain);
+//! ikev2/openconnect/openvpn servers still error explicitly
 //! naming the endpoint dependency.
 //!
 //! Deviations (explicit): local transport with
@@ -54,10 +58,12 @@
 //! dhcp/mdns `prefer_go` is a no-op (official only uses it
 //! for the local transport) and mdns ignores `detour`
 //! exactly like official (multicast dials directly);
-//! endpoint-bound servers (tailscale/ikev2/openconnect/
-//! openvpn) remain an explicit residual: exchange errors
-//! naming the endpoint dependency unless
-//! `accept_default_resolvers` selects the local transport.
+//! endpoint-bound ikev2/openconnect/openvpn servers remain
+//! an explicit residual: exchange errors naming the endpoint
+//! dependency unless `accept_default_resolvers` selects the
+//! local transport; tailscale DoH resolvers in the netmap
+//! DNS config are an explicit error (plain UDP resolvers and
+//! MagicDNS are queried through the endpoint).
 //! UDP server
 //! detour rides the detour outbound's packet connection, QUIC/H3
 //! detour only supports direct leaves; concurrent identical
@@ -116,6 +122,7 @@ mod quic;
 mod rule_match;
 mod state;
 mod state_impl;
+mod tailscale;
 mod transport_exchange;
 mod validate;
 

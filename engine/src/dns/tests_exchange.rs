@@ -985,3 +985,106 @@ async fn https_hints_stripped_before_cache_store() {
         "cache hit returned as stored, not re-stripped"
     );
 }
+
+#[tokio::test]
+async fn legacy_address_limit_rejection_continues_walk() {
+    // E3: a legacy ip_cidr DNS rule pre-matches, exchanges
+    // via its server under addressLimitResponseCheck, and
+    // a response outside the CIDR is rejected so the walk
+    // continues to final (dns/router.go exchangeLegacy).
+    let x = fake_dns(0, 0, 0, Some("192.0.2.1"), false).await;
+    let fin = fake_dns(0, 0, 0, Some("192.0.2.9"), false).await;
+    let servers = [udp_server("x", x.port), udp_server("final", fin.port)];
+    let engine = dns_engine(
+        &servers,
+        "final",
+        r#"[{"ip_cidr":["10.0.0.0/8"],"server":"x"}]"#,
+        "",
+    );
+    assert!(engine.legacy_dns_mode());
+    let resp = engine
+        .dns_exchange(&Message::query(1, "legacy.example.org", TYPE_A), "test")
+        .await
+        .unwrap();
+    assert_eq!(answer_ip(&resp), Some("192.0.2.9".parse().unwrap()));
+    assert_eq!(x.count(), 1, "address-limit server was exchanged");
+    // Non-address queries skip address-limit rules
+    // (matchDNS WithAddressLimit && !isAddressQuery).
+    let resp = engine
+        .dns_exchange(&Message::query(2, "legacy.example.org", 16), "test")
+        .await
+        .unwrap();
+    assert_eq!(resp.rcode(), 0);
+    assert_eq!(x.count(), 1, "TXT query must not hit the ip_cidr rule");
+
+    // A response inside the CIDR commits the rule.
+    let engine = dns_engine(
+        &servers,
+        "final",
+        r#"[{"ip_cidr":["192.0.2.0/24"],"server":"x"}]"#,
+        "",
+    );
+    let resp = engine
+        .dns_exchange(&Message::query(3, "legacy.example.org", TYPE_A), "test")
+        .await
+        .unwrap();
+    assert_eq!(answer_ip(&resp), Some("192.0.2.1".parse().unwrap()));
+
+    // Domain + ip_cidr is one OR destination-address group
+    // (rule_abstract.go evaluateGroups): the domain match
+    // alone satisfies the response check.
+    let engine = dns_engine(
+        &servers,
+        "final",
+        r#"[{"domain_suffix":["example.org"],"ip_cidr":["10.0.0.0/8"],"server":"x"}]"#,
+        "",
+    );
+    let resp = engine
+        .dns_exchange(&Message::query(4, "legacy.example.org", TYPE_A), "test")
+        .await
+        .unwrap();
+    assert_eq!(answer_ip(&resp), Some("192.0.2.1".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn legacy_rdrc_intercepts_repeat_rejection() {
+    // E3: with store_rdrc, the first rejection is recorded
+    // and the repeat query is rejected from RDRC without
+    // exchanging via the address-limit server again
+    // (dns/client.go LoadRDRC/SaveRDRCAsync).
+    let x = fake_dns(0, 0, 0, Some("192.0.2.1"), false).await;
+    let fin = fake_dns(0, 0, 0, Some("192.0.2.9"), false).await;
+    let dir = std::env::temp_dir().join(format!(
+        "netlab-rdrc-test-{}-{}",
+        std::process::id(),
+        x.port
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let cache_path = dir.join("cache.db");
+    let config = format!(
+        r#"{{"log":{{"disabled":true}},
+            "dns":{{"servers":[{},{}],"final":"final",
+                    "rules":[{{"ip_cidr":["10.0.0.0/8"],"server":"x"}}]}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "experimental":{{"cache_file":{{"enabled":true,"path":"{}",
+                            "store_rdrc":true,"rdrc_timeout":"1h"}}}}}}"#,
+        udp_server("x", x.port),
+        udp_server("final", fin.port),
+        cache_path.display()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    for id in [1u16, 2] {
+        let resp = engine
+            .dns_exchange(&Message::query(id, "rdrc.example.org", TYPE_A), "test")
+            .await
+            .unwrap();
+        assert_eq!(answer_ip(&resp), Some("192.0.2.9".parse().unwrap()));
+    }
+    assert_eq!(
+        x.count(),
+        1,
+        "second rejection came from RDRC, not upstream"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

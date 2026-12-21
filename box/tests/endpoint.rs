@@ -196,12 +196,30 @@ fn endpoint_config_validation_collects_problems() {
     .to_string();
     assert!(err.contains("eap_tls"), "{err}");
 
-    // tailscale parses (runtime errors explicitly, see below).
-    option::parse(
+    // tailscale parses (runtime is the tsnet sidecar, see
+    // box/tests/tailscale.rs); relay fields are modeled, not
+    // silently dropped.
+    let options = option::parse(
         r#"{"endpoints": [{"type": "tailscale", "tag": "ts",
-             "auth_key": "tskey-1", "hostname": "node"}]}"#,
+             "auth_key": "tskey-1", "hostname": "node",
+             "relay_server_port": 41641,
+             "relay_server_static_endpoints": ["203.0.113.7:41641"]}]}"#,
     )
     .unwrap();
+    match &options.endpoints[0].kind {
+        option::EndpointKind::Tailscale(ts) => {
+            assert_eq!(ts.relay_server_port, Some(41641));
+            assert_eq!(ts.relay_server_static_endpoints, ["203.0.113.7:41641"]);
+        }
+        other => panic!("expected tailscale endpoint, got {other:?}"),
+    }
+    assert!(option::parse(
+        r#"{"endpoints": [{"type": "tailscale", "tag": "ts",
+             "relay_server_static_endpoints": ["not-an-addr"]}]}"#
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("relay_server_static_endpoints"));
 }
 
 #[test]
@@ -338,11 +356,34 @@ fn endpoint_device_fields_validation() {
 
 #[tokio::test]
 async fn tailscale_start_errors_explicitly() {
+    // Unsupported fields list all at once before the sidecar
+    // library is even looked for (system_interface / ssh /
+    // taildrop have no upstream tsnet equivalent).
     let engine = Engine::new(
-        option::parse(r#"{"endpoints": [{"type": "tailscale", "tag": "ts"}]}"#).unwrap(),
+        option::parse(
+            r#"{"endpoints": [{"type": "tailscale", "tag": "ts",
+                 "system_interface": true, "ssh_server": true,
+                 "taildrop_directory": "/tmp/drop"}]}"#,
+        )
+        .unwrap(),
     );
     let err = engine.start_endpoints().await.unwrap_err().to_string();
-    assert!(err.contains("tsnet"), "{err}");
+    for want in ["system_interface", "ssh_server", "taildrop_directory"] {
+        assert!(err.contains(want), "missing {want} in {err}");
+    }
+    // Without the sidecar library the start error names the
+    // env override and the paths tried (skipped when a real
+    // or mock library is configured for this test run).
+    if std::env::var_os("SING_BOX_TSNET_LIB").is_none() {
+        let engine = Engine::new(
+            option::parse(r#"{"endpoints": [{"type": "tailscale", "tag": "ts"}]}"#).unwrap(),
+        );
+        if let Err(err) = engine.start_endpoints().await {
+            let err = err.to_string();
+            assert!(err.contains("SING_BOX_TSNET_LIB"), "{err}");
+            assert!(err.contains("libsbtsnet"), "{err}");
+        }
+    }
 }
 
 #[tokio::test]

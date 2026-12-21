@@ -3357,8 +3357,9 @@ fn format_go_duration(seconds: i64) -> String {
 }
 
 fn api_tailscale_cli(client: &ApiClient, args: &[String]) -> Result<String, String> {
-    // Tailscale endpoint runtime is not ported server-side; these
-    // calls surface the server's NotFound/Unimplemented exactly.
+    // The tailscale api surface is not wired to the tsnet
+    // sidecar endpoint yet; these calls surface the server's
+    // NotFound/Unimplemented exactly.
     let sub = args.first().map(String::as_str).unwrap_or("");
     let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let endpoint_tag = flag_arg(args, "--endpoint", "-e").unwrap_or_default();

@@ -130,6 +130,7 @@ impl Engine {
                     lookup: false,
                     used_strategy: None,
                     strategy,
+                    response_checker: None,
                 };
                 let deadline = tokio::time::Instant::now() + timeout;
                 if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()

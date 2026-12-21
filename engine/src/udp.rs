@@ -904,4 +904,78 @@ mod tests {
         slow.await.unwrap().unwrap();
         assert_eq!(sessions.count(), 2);
     }
+
+    #[tokio::test]
+    async fn forward_batch_and_reply_batch_drain() {
+        // OUT-22 consumer: queued client packets go through
+        // one send_batch, queued replies drain into one
+        // deliver_batch.
+        let sessions = Arc::new(UdpSessions::new());
+        let (conn, reply_inject, mut sent_rx) = channel_pair();
+        let conn = std::sync::Mutex::new(Some(conn));
+        let (reply_tx, mut reply_rx) = mpsc::channel(16);
+        let src: (IpAddr, u16) = ("10.0.0.2".parse().unwrap(), 12345);
+        let dst = UdpAddr::new("8.8.8.8", 53);
+        let packets: Vec<(UdpAddr, Vec<u8>)> =
+            (0..3).map(|i| (dst.clone(), vec![i as u8; 8])).collect();
+        sessions
+            .forward_batch(
+                "socks-in",
+                src,
+                &packets,
+                Duration::from_secs(30),
+                NatBehavior::EndpointIndependent,
+                NatBehavior::EndpointIndependent,
+                0,
+                || ReplySink::Channel(reply_tx),
+                || async { Ok(conn.lock().unwrap().take().unwrap()) },
+            )
+            .await
+            .unwrap();
+        for i in 0..3 {
+            assert_eq!(sent_rx.recv().await.unwrap().1, vec![i as u8; 8]);
+        }
+        for i in 0..3 {
+            reply_inject
+                .send((dst.clone(), vec![10 + i as u8; 8]))
+                .await
+                .unwrap();
+        }
+        for i in 0..3 {
+            let (_, payload) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(payload, vec![10 + i as u8; 8]);
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_connect_pins_destination_and_filters_replies() {
+        // R2: ConnectedPacket writes ignore the per-packet
+        // destination and replies from other peers never
+        // surface (route/conn.go UDPConnect).
+        let (conn, reply_inject, mut sent_rx) = channel_pair();
+        let bound = UdpAddr::new("1.2.3.4", 53);
+        let conn = adapter::ConnectedPacket::wrap(conn, bound.clone());
+        conn.send_to(b"query", &UdpAddr::new("9.9.9.9", 9999))
+            .await
+            .unwrap();
+        let (sent_dst, _) = sent_rx.recv().await.unwrap();
+        assert_eq!(sent_dst, bound);
+        reply_inject
+            .send((UdpAddr::new("9.9.9.9", 53), b"bad".to_vec()))
+            .await
+            .unwrap();
+        reply_inject
+            .send((bound.clone(), b"good".to_vec()))
+            .await
+            .unwrap();
+        let (source, payload) = tokio::time::timeout(Duration::from_secs(2), conn.recv_from())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source, bound);
+        assert_eq!(payload, b"good");
+    }
 }

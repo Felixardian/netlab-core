@@ -194,6 +194,10 @@ pub struct Engine {
     pub(crate) provider_load_error: Mutex<Option<String>>,
     pub(crate) udp_sessions: Arc<udp::UdpSessions>,
     pub(crate) wg_clients: tokio::sync::Mutex<HashMap<String, Arc<dyn adapter::Endpoint>>>,
+    /// Concrete tailscale endpoints by tag (same allocations
+    /// as in wg_clients) for the DNS transport / certificate
+    /// provider downcast.
+    pub(crate) tailscale_nodes: Mutex<HashMap<String, Arc<endpoint::tailscale::TailscaleEndpoint>>>,
     pub(crate) logger: Arc<common::Logger>,
     pub(crate) logger_error: Mutex<Option<String>>,
     /// common/netns manager state: construction error

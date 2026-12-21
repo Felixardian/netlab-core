@@ -10,7 +10,7 @@ use crate::Engine;
 use adapter::DialContext;
 use common::{msg, BoxStream, CoreError};
 use option::{Inbound, InboundKind};
-use proto::inbound::{mixed, quic_server, server};
+use proto::inbound::{cloudflared, mixed, quic_server, server};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -86,6 +86,19 @@ impl Engine {
         self: &Arc<Self>,
         inbound: &Inbound,
     ) -> Result<Option<SocketAddr>, CoreError> {
+        // cloudflared has no listen socket: it dials out to
+        // the Cloudflare edge (protocol/cloudflared). Token
+        // validation fails startup explicitly; the tunnel
+        // itself reconnects in the background.
+        if let InboundKind::Cloudflared(options) = &inbound.kind {
+            cloudflared::validate(options)?;
+            tokio::spawn(cloudflared::serve(
+                self.clone() as Arc<dyn DialContext>,
+                inbound.tag.clone(),
+                (**options).clone(),
+            ));
+            return Ok(None);
+        }
         let listen = inbound
             .listen()
             .ok_or_else(|| msg(format!("inbound {} has no listen options", inbound.tag)))?;
@@ -1434,6 +1447,10 @@ impl Engine {
                 ))),
                 InboundKind::Tun(_) => Err(msg(format!(
                     "inbound {} is tun and cannot accept TCP detour injection",
+                    inbound.tag
+                ))),
+                InboundKind::Cloudflared(_) => Err(msg(format!(
+                    "inbound {} is cloudflared and cannot accept TCP detour injection",
                     inbound.tag
                 ))),
                 InboundKind::Unimplemented { type_name, reason } => Err(msg(format!(

@@ -125,6 +125,7 @@ impl Engine {
             provider_load_error: Mutex::new(None),
             udp_sessions: Arc::new(udp::UdpSessions::new()),
             wg_clients: tokio::sync::Mutex::new(HashMap::new()),
+            tailscale_nodes: Mutex::new(HashMap::new()),
             logger,
             logger_error: Mutex::new(logger_error),
             netns_error: Mutex::new(netns_error),

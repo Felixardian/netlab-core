@@ -125,15 +125,26 @@ impl Engine {
                 type_name,
                 endpoint,
                 accept_default_resolvers,
-                ..
+                accept_search_domain,
             } => {
-                if *accept_default_resolvers {
+                if type_name == "tailscale" {
+                    // protocol/tailscale/dns_transport.go via
+                    // the tsnet sidecar endpoint.
+                    Box::pin(self.exchange_tailscale(
+                        query,
+                        endpoint.as_deref(),
+                        *accept_default_resolvers,
+                        *accept_search_domain,
+                        ctx,
+                    ))
+                    .await
+                } else if *accept_default_resolvers {
                     // accept_default_resolvers: fall back to the
                     // host default resolvers (local transport).
                     // Residual: the endpoint's own resolvers
-                    // (tailscale/ikev2/openconnect/openvpn)
-                    // are not implemented; without this flag
-                    // the exchange errors explicitly below.
+                    // (ikev2/openconnect/openvpn) are not
+                    // implemented; without this flag the
+                    // exchange errors explicitly below.
                     self.exchange_local(query, &[], None, false, ctx).await
                 } else {
                     Err(msg(format!(

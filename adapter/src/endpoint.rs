@@ -22,4 +22,11 @@ pub trait Endpoint: Send + Sync {
     fn local_addresses(&self) -> Vec<IpAddr> {
         Vec::new()
     }
+    /// Downcast hook for endpoint-specific surfaces (tailscale
+    /// DNS transport / certificate provider resolve the
+    /// concrete endpoint by tag, official
+    /// `endpointManager.Get` + type assertion).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }

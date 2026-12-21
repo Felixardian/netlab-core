@@ -332,8 +332,8 @@ pub struct AcmeDns01Options {
 /// `service/acme/service.go` / `service/origin_ca/service.go`
 /// / `protocol/tailscale/certificate_provider.go`
 /// NewCertificateProvider (C4). Runtimes:
-/// engine::cert_provider (acme + cloudflare-origin-ca);
-/// tailscale stays explicit-error (user decision).
+/// engine::cert_provider (acme, cloudflare-origin-ca, and
+/// tailscale via the tsnet sidecar endpoint).
 #[derive(Debug, Clone, Default)]
 pub struct CertificateProvider {
     pub provider_type: String,

@@ -61,8 +61,9 @@ pub fn lookup(key: &str) -> Option<Arc<dyn CertProvider>> {
 /// deliberately not part of the key.
 pub fn inline_key(provider: &option::CertificateProvider) -> String {
     format!(
-        "\u{1}inline:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "\u{1}inline:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
         provider.provider_type,
+        provider.endpoint,
         provider.domain.join(","),
         provider.data_directory,
         provider.acme_provider,

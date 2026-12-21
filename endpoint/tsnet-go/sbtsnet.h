@@ -1,0 +1,42 @@
+/* sbtsnet: Go tsnet sidecar C ABI (see README.md).
+ *
+ * Every function returns a malloc'd JSON string the caller
+ * frees with SbTsnetFree. Failures are {"error": "..."}.
+ * Handles are int64 node ids from SbTsnetStart.
+ */
+#ifndef SBTSNET_H
+#define SBTSNET_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* {"abi":1,"sidecar":"..."} */
+char *SbTsnetVersion(void);
+/* config JSON -> status JSON including "handle" */
+char *SbTsnetStart(const char *config_json);
+char *SbTsnetStatus(int64_t handle);
+/* {"network":"tcp|udp","address":"host:port","timeout_ms":N}
+ * -> {"loopback":"127.0.0.1:port","token":"hex"} */
+char *SbTsnetDial(int64_t handle, const char *request_json);
+/* {"network":"tcp|udp|tcp-fallback","address":":port",
+ *  "callback":"127.0.0.1:port","token":"hex"}
+ * -> {"listener_id":N,"address":"..."} (+ "loopback" for udp) */
+char *SbTsnetListen(int64_t handle, const char *request_json);
+char *SbTsnetCloseListener(int64_t handle, int64_t listener_id);
+/* {"query_b64":"...","timeout_ms":N} -> {"response_b64":"..."} */
+char *SbTsnetDNS(int64_t handle, const char *request_json);
+/* {"domain":"node.ts.net"} -> {"cert_pem":"...","key_pem":"..."} */
+char *SbTsnetCert(int64_t handle, const char *request_json);
+/* {"suspended":true|false} -> {"ok":true} */
+char *SbTsnetSetSuspended(int64_t handle, const char *request_json);
+char *SbTsnetClose(int64_t handle);
+void SbTsnetFree(char *ptr);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SBTSNET_H */

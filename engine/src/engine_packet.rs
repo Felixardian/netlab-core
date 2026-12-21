@@ -81,7 +81,7 @@ impl Engine {
                 // destination (UnbindPacketConn); the direct
                 // leaf additionally connected its socket.
                 let conn = if udp_target.meta.udp_connect {
-                    adapter::ConnectedPacket::new(conn, dst)
+                    adapter::ConnectedPacket::wrap(conn, dst)
                 } else {
                     conn
                 };

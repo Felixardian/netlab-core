@@ -2615,8 +2615,10 @@ pub(crate) fn parse_clash_subscription(content: &str) -> Result<ClashNodes, Conf
         let name = y_str(proxy, "name").unwrap_or_else(|| i.to_string());
         let ty = y_str(proxy, "type").unwrap_or_default();
         // Endpoint proxies (clash.go BuildEndpoint): wireguard and
-        // masque become provider endpoints; tailscale needs the
-        // tsnet runtime, skipped with a counted note.
+        // masque become provider endpoints; clash tailscale
+        // proxy conversion is unimplemented (the endpoint
+        // runtime itself runs via the tsnet sidecar), skipped
+        // with a counted note.
         if ty == "wireguard" || ty == "masque" {
             let converted = if ty == "wireguard" {
                 clash_wireguard_to_json(proxy)
@@ -2669,7 +2671,7 @@ pub(crate) fn parse_clash_subscription(content: &str) -> Result<ClashNodes, Conf
     }
     if !skipped_endpoint.is_empty() {
         notes.push(format!(
-            "clash subscription: skipped {} tailscale proxies (tsnet endpoint runtime unimplemented): {}",
+            "clash subscription: skipped {} tailscale proxies (clash tailscale proxy conversion unimplemented; configure a tailscale endpoint instead): {}",
             skipped_endpoint.len(),
             skipped_endpoint.join(", ")
         ));

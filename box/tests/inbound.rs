@@ -566,15 +566,40 @@ async fn route_options_override_address() {
 async fn unimplemented_inbounds_listed_at_startup() {
     let options = option::parse(
         r#"{"inbounds":[
-              {"type":"cloudflared","tag":"cf","token":"x"},
               {"type":"tailcat","tag":"tailcat"}],
             "outbounds":[{"type":"direct","tag":"direct"}]}"#,
     )
     .unwrap();
     let engine = Engine::new(options);
     let err = engine.start_inbounds().await.unwrap_err().to_string();
-    assert!(err.contains("cf"), "{err}");
     assert!(err.contains("tailcat"), "{err}");
+    // cloudflared is implemented: a malformed token fails
+    // startup explicitly, a well-formed token starts (edge
+    // connection retries in the background; no real
+    // Cloudflare edge is contacted by this test beyond DNS
+    // / dial attempts that fail or hang in the sandbox).
+    let options = option::parse(
+        r#"{"inbounds":[
+              {"type":"cloudflared","tag":"cf","token":"x"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+    let engine = Engine::new(options);
+    let err = engine.start_inbounds().await.unwrap_err().to_string();
+    assert!(err.contains("cf"), "{err}");
+    assert!(err.contains("token"), "{err}");
+    let options = option::parse(
+        r#"{"inbounds":[
+              {"type":"cloudflared","tag":"cf","ha_connections":1,
+               "protocol":"http2",
+               "control_dialer":{"bind_interface":"nonexistent-iface-xyz"},
+               "token":"eyJhIjogImFjY291bnQxMjMiLCAidCI6ICIxMjNlNDU2Ny1lODliLTEyZDMtYTQ1Ni00MjY2MTQxNzQwMDAiLCAicyI6ICJCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjPSJ9"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .unwrap();
+    let engine = Engine::new(options);
+    let addrs = engine.start_inbounds().await.unwrap();
+    assert!(!addrs.contains_key("cf"), "{addrs:?}");
     // ebpf inbound was removed: explicit parse error, not a
     // startup-listed unimplemented inbound.
     let removed = option::parse(r#"{"inbounds":[{"type":"ebpf","tag":"ebpf"}]}"#)
