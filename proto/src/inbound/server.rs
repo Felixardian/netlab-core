@@ -1930,6 +1930,14 @@ pub async fn handle_shadowsocks_destinations(
 /// (e.g. wrong 2022 key length) must not shift the indices of
 /// the users after it, or replies get encoded with the wrong
 /// password and traffic is attributed to the wrong user.
+type SsUdpDecoded = (
+    usize,
+    Arc<crate::outbound::udp::SsUdpCodec>,
+    u64,
+    UdpAddr,
+    Vec<u8>,
+);
+
 fn ss_udp_codecs<'a>(
     method: &str,
     passwords: impl Iterator<Item = &'a str>,
@@ -1974,13 +1982,7 @@ pub async fn serve_shadowsocks_udp_destinations(
             return;
         };
         let packet = buf[..n].to_vec();
-        let mut decoded: Option<(
-            usize,
-            Arc<crate::outbound::udp::SsUdpCodec>,
-            u64,
-            UdpAddr,
-            Vec<u8>,
-        )> = None;
+        let mut decoded: Option<SsUdpDecoded> = None;
         for (index, codec) in codecs.iter() {
             if let Ok((session, dst, payload)) = codec.decode_client(&packet) {
                 decoded = Some((*index, codec.clone(), session, dst, payload));
@@ -2098,13 +2100,7 @@ pub async fn serve_shadowsocks_udp(
             return;
         };
         let packet = buf[..n].to_vec();
-        let mut decoded: Option<(
-            usize,
-            Arc<crate::outbound::udp::SsUdpCodec>,
-            u64,
-            UdpAddr,
-            Vec<u8>,
-        )> = None;
+        let mut decoded: Option<SsUdpDecoded> = None;
         for (index, codec) in codecs.iter() {
             if let Ok((session, dst, payload)) = codec.decode_client(&packet) {
                 decoded = Some((*index, codec.clone(), session, dst, payload));
@@ -2167,13 +2163,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
         let packet = buf[..n].to_vec();
         let users = users_fn();
         let codecs = ss_udp_codecs(&method, users.iter().map(|u| u.password.as_str()));
-        let mut decoded: Option<(
-            usize,
-            Arc<crate::outbound::udp::SsUdpCodec>,
-            u64,
-            UdpAddr,
-            Vec<u8>,
-        )> = None;
+        let mut decoded: Option<SsUdpDecoded> = None;
         for (index, codec) in codecs.iter() {
             if let Ok((session, dst, payload)) = codec.decode_client(&packet) {
                 decoded = Some((*index, codec.clone(), session, dst, payload));

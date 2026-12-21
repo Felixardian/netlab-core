@@ -895,19 +895,15 @@ fn validate_vmess_fields(sec: u8, command: u8, option: u8) -> Result<(), CoreErr
         return Err(msg(format!("vmess: unknown option bits {option:#04x}")));
     }
     match sec {
-        SEC_NONE => {
-            if option & !OPT_CHUNK_STREAM != 0 {
-                return Err(msg(format!(
-                    "vmess: unsupported option {option:#04x} for security none"
-                )));
-            }
+        SEC_NONE if option & !OPT_CHUNK_STREAM != 0 => {
+            return Err(msg(format!(
+                "vmess: unsupported option {option:#04x} for security none"
+            )));
         }
-        SEC_LEGACY => {
-            if option != OPT_CHUNK_STREAM {
-                return Err(msg(format!(
-                    "vmess: unsupported option {option:#04x} for security aes-128-cfb"
-                )));
-            }
+        SEC_LEGACY if option != OPT_CHUNK_STREAM => {
+            return Err(msg(format!(
+                "vmess: unsupported option {option:#04x} for security aes-128-cfb"
+            )));
         }
         _ => {}
     }
