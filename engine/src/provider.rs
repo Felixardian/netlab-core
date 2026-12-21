@@ -574,6 +574,20 @@ impl Engine {
                 }
             }
         }
+        // Node definitions may have changed (server/detour):
+        // drop tag-keyed session pools so AnyTLS/mux/http do
+        // not reuse sessions dialed via the old detour/server
+        // (false-positive ping after provider update).
+        {
+            let mut anytls = self.anytls_clients.lock().unwrap();
+            let mut mux = self.mux_clients.lock().unwrap();
+            let mut http = self.http_clients.lock().unwrap();
+            for t in old_nodes.iter().chain(tags.iter()) {
+                anytls.remove(t);
+                mux.remove(t);
+                http.remove(t);
+            }
+        }
         state.nodes = tags.clone();
         if errors.is_empty() {
             Ok(tags)
@@ -1422,6 +1436,19 @@ impl Engine {
             .map(|s| s.etag.clone())
             .unwrap_or_default();
         let client = self.resolve_http_client(http_client, download_detour)?;
+        self.log_tagged(
+            common::LogLevel::Info,
+            "provider",
+            format!(
+                "provider {tag} fetch start: download_detour={} http_client={}",
+                download_detour.unwrap_or("<default>"),
+                if http_client.as_ref().is_some_and(|r| !r.is_empty()) {
+                    "set"
+                } else {
+                    "<default>"
+                }
+            ),
+        );
         let response = self.http_get(url, user_agent, &etag, &client).await?;
         // Cancelled while the response was in flight (stop /
         // reload): apply nothing and write no cache, or this

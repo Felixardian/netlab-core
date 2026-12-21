@@ -82,18 +82,22 @@ impl Engine {
         let key = self.http_pool_key(client, spec);
         // Pooled session first; a dead pooled session is
         // retried once on a fresh connection.
+        // Unpooled concurrent session must stay alive for the
+        // exchange; dropping it aborts its connection task.
+        let mut unpooled: Option<H2Session> = None;
         for attempt in 0..2 {
             let pooled = if attempt == 0 {
                 transport.shared.state.lock().unwrap().pools[Self::pool_index(resource_download)]
                     .h2
                     .get(&key)
-                    .map(|session| session.send.clone())
+                    .map(|session| (session.send.clone(), session.task.id()))
             } else {
                 None
             };
             let reused = pooled.is_some();
+            let pooled_task = pooled.as_ref().map(|(_, id)| *id);
             let mut send_request = match pooled {
-                Some(send_request) => send_request,
+                Some((send_request, _)) => send_request,
                 None => {
                     let alpn: &[&str] = if client.disable_version_fallback {
                         &["h2"]
@@ -181,14 +185,26 @@ impl Engine {
                     // (prism.15 Provider3 never loaded). Keep
                     // the first session pooled; ours stays
                     // unpooled for this request only.
-                    transport.shared.state.lock().unwrap().pools
+                    // NOTE: entry().or_insert(session) would
+                    // construct the session even when occupied
+                    // and drop it, aborting OUR connection task
+                    // (broken pipe on concurrent same-URL fetch).
+                    let session = H2Session {
+                        send: send_request.clone(),
+                        task: abort_handle,
+                    };
+                    match transport.shared.state.lock().unwrap().pools
                         [Self::pool_index(resource_download)]
                     .h2
                     .entry(key.clone())
-                    .or_insert(H2Session {
-                        send: send_request.clone(),
-                        task: abort_handle,
-                    });
+                    {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(session);
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {
+                            unpooled = Some(session);
+                        }
+                    }
                     send_request
                 }
             };
@@ -208,10 +224,17 @@ impl Engine {
                 }
                 Err(e) => {
                     if reused && attempt == 0 {
-                        transport.shared.state.lock().unwrap().pools
-                            [Self::pool_index(resource_download)]
-                        .h2
-                        .remove(&key);
+                        // Remove only the session we reused, not a
+                        // concurrent newer one.
+                        let mut state = transport.shared.state.lock().unwrap();
+                        let pool = &mut state.pools[Self::pool_index(resource_download)].h2;
+                        if pool
+                            .get(&key)
+                            .is_some_and(|s| Some(s.task.id()) == pooled_task)
+                        {
+                            pool.remove(&key);
+                        }
+                        drop(state);
                         continue;
                     }
                     return Err(H2Error::Other(e));

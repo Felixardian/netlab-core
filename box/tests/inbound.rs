@@ -1342,3 +1342,35 @@ async fn hysteria2_bbr_profile_chains() {
     )
     .is_err());
 }
+
+#[tokio::test]
+async fn shadowsocks_detour_via_http_connect_front() {
+    // Regression: protocol node with detour to an http CONNECT
+    // front proxy (LAN pre-proxy shape). No such chain was
+    // covered before; Vision/AnyTLS share the same connect path.
+    let echo = echo_server().await;
+    let (_server, addrs) = start(
+        r#"{"inbounds":[
+              {"type":"mixed","tag":"front","listen":"127.0.0.1","listen_port":0},
+              {"type":"shadowsocks","tag":"ss-in","listen":"127.0.0.1","listen_port":0,
+                "network":["tcp"],"method":"aes-128-gcm","password":"ss-secret"}],
+            "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+    )
+    .await;
+    let front_port = addrs["front"].port();
+    let ss_port = addrs["ss-in"].port();
+    let json = format!(
+        r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+            "outbounds":[
+              {{"type":"shadowsocks","tag":"proxy","server":"127.0.0.1","server_port":{ss_port},
+                "method":"aes-128-gcm","password":"ss-secret","detour":"front"}},
+              {{"type":"http","tag":"front","server":"127.0.0.1","server_port":{front_port}}},
+              {{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"proxy"}}}}"#
+    );
+    let (_client, addrs) = start(&json).await;
+    assert_eq!(
+        socks5_echo(addrs["in"], echo, b"hello detour ss").await,
+        b"hello detour ss"
+    );
+}
