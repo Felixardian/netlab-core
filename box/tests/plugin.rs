@@ -365,3 +365,70 @@ async fn ss_plugin_v2ray_websocket_mux() {
     let payload = vec![9u8; 8192];
     assert_eq!(socks5_echo(mixed, echo, &payload).await, payload);
 }
+
+/// v2ray-plugin mode=quic server half: QUIC (ALPN h3) bidi
+/// stream relayed raw to the ss inbound — no mux frames, unlike
+/// websocket mode. The self-signed cert rides plugin_opts as
+/// certRaw (PEM body), host=localhost is the TLS server name.
+#[allow(deprecated)]
+#[tokio::test]
+#[ignore = "real UDP loopback; CI runs with SINGBOX_RUST_UDP_TESTS=1"]
+async fn ss_plugin_v2ray_quic() {
+    assert_eq!(std::env::var("SINGBOX_RUST_UDP_TESTS").unwrap(), "1");
+    let echo = echo_server().await;
+    let (_server, ss_port) = ss_server().await;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_raw: String = cert
+        .cert
+        .pem()
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key_der)
+        .unwrap();
+    tls_config.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_config = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls_config).unwrap(),
+    ));
+    let endpoint = quinn::Endpoint::server(quic_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let plugin_port = endpoint.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                if let Ok(conn) = incoming.await {
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        tokio::spawn(async move {
+                            let upstream =
+                                TcpStream::connect(("127.0.0.1", ss_port)).await.unwrap();
+                            let (mut ur, mut uw) = upstream.into_split();
+                            let a = tokio::spawn(async move {
+                                let _ = tokio::io::copy(&mut recv, &mut uw).await;
+                                let _ = uw.shutdown().await;
+                            });
+                            let b = tokio::spawn(async move {
+                                let _ = tokio::io::copy(&mut ur, &mut send).await;
+                                let _ = send.finish();
+                            });
+                            let _ = tokio::join!(a, b);
+                        });
+                    }
+                }
+            });
+        }
+    });
+    let (_client, mixed) = client(
+        "v2ray-plugin",
+        &format!("mode=quic;tls;host=localhost;certRaw={cert_raw}"),
+        plugin_port,
+    )
+    .await;
+    let payload = vec![11u8; 8192];
+    assert_eq!(socks5_echo(mixed, echo, &payload).await, payload);
+}

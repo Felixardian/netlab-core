@@ -270,3 +270,26 @@ Addendum 2026-12-21 (X3+X8): ShadowTLS v3 TLS 1.2 fallback
 50763917656 / Interop 50763917887 green) closes the rekey
 part of EP7; EP7 stays counted for MOBIKE/transport/AH/
 ESN/CBC/TCP/post_quantum and local rekey initiation.
+Addendum 2026-12-21 (reF1nd baseline): user directed
+reF1nd/sing-box reF1nd-testing @33ab127 as the zeroing
+baseline. Full A/B/C re-inventory against that tree:
+A 40 = 1 closable (S2 SubscribeServiceStatus attached
+face matches reF1nd daemon.NewAttachedService), 37 still
+deviations, 2 unverified (GEN-03 w/y durations, OUT-09
+anytls metadata string; both in external reF1nd deps).
+B: mitm/http_rewrite/scripts/modules do not exist in
+reF1nd either (zero hits) — closed, not deviations.
+IN-36 hy2 masquerade proxy and X9 v2ray-plugin mode=quic
+implemented this batch. Residual 88 -> 81 (39/26/16/0),
+pending CI + Interop evidence for this batch; NOT zero.
+Decision-blocked vs reF1nd (need user to overturn):
+tailscale, tailcat, cloudflared, ebpf, SSTP (pending),
+plus S2/S4/C3/D27 tailscale parts. SBR-only supersets
+kept, not deviations: cns, xhttp, del_host (OUT-03,
+user nodes), ccm/ocm (removed in reF1nd, kept here),
+R5 host protect mandatory. Go-runtime-only faces with
+no true Rust equivalent: S6 heap-dump, E13 pprof/knobs,
+E8 memory formula. C 16: 5 sandbox-closable, 6 partial,
+5 must real-device/privileged (Android ping, TCP Brutal
+module, usbip hardware, override_android_vpn,
+find-process).

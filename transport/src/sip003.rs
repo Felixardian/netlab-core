@@ -71,18 +71,76 @@ pub fn validate_plugin(plugin: &str, plugin_opts: &str) -> Result<(), CoreError>
             "http" | "tls" => Ok(()),
             mode => Err(msg(format!("unknown obfs mode {mode}"))),
         },
-        "v2ray-plugin" => match opt_get(&opts, "mode").unwrap_or("websocket") {
-            "websocket" => {
-                if let Some(mux) = opt_get(&opts, "mux") {
-                    mux.parse::<i64>()
-                        .map_err(|e| msg(format!("parse mux value: {e}")))?;
-                }
-                Ok(())
-            }
-            "quic" => Err(msg("v2ray-plugin: mode=quic unimplemented (explicit)")),
-            mode => Err(msg(format!("v2ray-plugin: unknown mode: {mode}"))),
-        },
+        "v2ray-plugin" => parse_v2ray_plugin(&opts).map(|_| ()),
         other => Err(msg(format!("plugin not found: {other}"))),
+    }
+}
+
+/// transport/sip003/v2ray.go newV2RayPlugin, resolved: the
+/// transport to dial, its TLS (None = plaintext websocket), and
+/// the sing-vmess mux count (websocket only; quic never wraps).
+#[derive(Debug, Clone)]
+pub struct V2RayPlugin {
+    pub transport: option::Transport,
+    pub tls: Option<option::TlsOptions>,
+    pub mux: i64,
+}
+
+pub fn parse_v2ray_plugin(opts: &[(String, String)]) -> Result<V2RayPlugin, CoreError> {
+    // Presence, not value: `tls`, `tls=1` and `tls=false` all
+    // enable TLS (pluginOpts.Get loaded check). cert/certRaw
+    // only fill the TLS options; without `tls` they are inert.
+    let mut tls = option::TlsOptions {
+        enabled: opt_get(opts, "tls").is_some(),
+        ..Default::default()
+    };
+    if let Some(cert) = opt_get(opts, "cert") {
+        tls.certificate_path = cert.to_string();
+    }
+    if let Some(raw) = opt_get(opts, "certRaw") {
+        tls.certificate = vec![format!(
+            "-----BEGIN CERTIFICATE-----\n{raw}\n-----END CERTIFICATE-----"
+        )];
+    }
+    let host = opt_get(opts, "host").unwrap_or("cloudfront.com");
+    if opt_get(opts, "host").is_some() {
+        // Only an explicit host becomes the TLS server name;
+        // otherwise it defaults to the server address.
+        tls.server_name = Some(host.to_string());
+    }
+    let path = opt_get(opts, "path").unwrap_or("/");
+    let tls = tls.enabled.then_some(tls);
+    match opt_get(opts, "mode").unwrap_or("websocket") {
+        "websocket" => {
+            let mux = match opt_get(opts, "mux") {
+                Some(mux) => mux
+                    .parse::<i64>()
+                    .map_err(|e| msg(format!("parse mux value: {e}")))?,
+                None => 1,
+            };
+            Ok(V2RayPlugin {
+                transport: option::Transport::WebSocket {
+                    path: Some(path.to_string()),
+                    headers: vec![("Host".to_string(), host.to_string())],
+                    max_early_data: 0,
+                    early_data_header_name: String::new(),
+                },
+                tls,
+                mux,
+            })
+        }
+        // transport/v2ray/transport.go NewClientTransport: QUIC
+        // without a TLS config is C.ErrTLSRequired. mux/path are
+        // not read in this branch, so no mux wrapper either.
+        "quic" => match tls {
+            Some(tls) => Ok(V2RayPlugin {
+                transport: option::Transport::Quic,
+                tls: Some(tls),
+                mux: 0,
+            }),
+            None => Err(msg("TLS required")),
+        },
+        mode => Err(msg(format!("v2ray-plugin: unknown mode: {mode}"))),
     }
 }
 
@@ -714,6 +772,65 @@ mod tests {
         assert_eq!(opt_get(&opts, "path"), Some("/a;b"));
         assert!(validate_plugin("obfs-local", "obfs=http").is_ok());
         assert!(validate_plugin("nope", "").is_err());
-        assert!(validate_plugin("v2ray-plugin", "mode=quic").is_err());
+    }
+
+    fn plan(opts: &str) -> Result<V2RayPlugin, CoreError> {
+        parse_v2ray_plugin(&parse_plugin_opts(opts).unwrap())
+    }
+
+    #[test]
+    fn v2ray_plugin_websocket_defaults_and_mux() {
+        let p = plan("").unwrap();
+        assert!(matches!(
+            &p.transport,
+            option::Transport::WebSocket { path, headers, .. }
+                if path.as_deref() == Some("/")
+                    && headers == &[("Host".to_string(), "cloudfront.com".to_string())]
+        ));
+        assert!(p.tls.is_none());
+        assert_eq!(p.mux, 1);
+        assert_eq!(plan("mux=0").unwrap().mux, 0);
+        assert_eq!(plan("mux=-2").unwrap().mux, -2);
+        let err = plan("mux=abc").unwrap_err().to_string();
+        assert!(err.contains("parse mux value"), "{err}");
+    }
+
+    #[test]
+    fn v2ray_plugin_quic() {
+        let p = plan("mode=quic;tls;host=example.com;certRaw=QUJD").unwrap();
+        assert!(matches!(p.transport, option::Transport::Quic));
+        assert_eq!(p.mux, 0);
+        let tls = p.tls.unwrap();
+        assert!(tls.enabled);
+        assert_eq!(tls.server_name.as_deref(), Some("example.com"));
+        assert_eq!(
+            tls.certificate,
+            ["-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----"]
+        );
+        // No explicit host: server name falls back to the server
+        // address, not the websocket Host default. mux/path are
+        // not read in quic mode, even when malformed.
+        let p = plan("mode=quic;tls=false;mux=abc;path=/ignored").unwrap();
+        assert_eq!(p.tls.unwrap().server_name, None);
+        assert_eq!(p.mux, 0);
+        // cert/certRaw alone do not enable TLS.
+        for opts in [
+            "mode=quic",
+            "mode=quic;cert=/tmp/ca.pem",
+            "mode=quic;certRaw=QUJD",
+        ] {
+            let err = plan(opts).unwrap_err().to_string();
+            assert!(err.contains("TLS required"), "{opts}: {err}");
+            assert!(validate_plugin("v2ray-plugin", opts).is_err());
+        }
+        assert!(validate_plugin("v2ray-plugin", "mode=quic;tls").is_ok());
+    }
+
+    #[test]
+    fn v2ray_plugin_unknown_mode() {
+        for opts in ["mode=grpc", "mode=", "mode=QUIC"] {
+            let err = plan(opts).unwrap_err().to_string();
+            assert!(err.contains("v2ray-plugin: unknown mode:"), "{opts}: {err}");
+        }
     }
 }

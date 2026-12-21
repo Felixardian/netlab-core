@@ -171,10 +171,12 @@ impl Engine {
                         1200
                     },
                 ));
-                if masquerade.as_ref().is_some_and(|m| m.kind == "proxy") {
-                    return Err(msg(
-                        "hysteria2 inbound: masquerade proxy form unimplemented",
-                    ));
+                // Masquerade proxy form (protocol/hysteria2/
+                // inbound.go): the URL is parsed at construction
+                // (parse error aborts start); unsupported schemes
+                // only fail per request with 502.
+                if let Some(masquerade) = masquerade.as_ref().filter(|m| m.kind == "proxy") {
+                    proto::inbound::masquerade_proxy::validate_url(&masquerade.url)?;
                 }
                 let congestion = if bbr_profile.is_empty() {
                     String::new()

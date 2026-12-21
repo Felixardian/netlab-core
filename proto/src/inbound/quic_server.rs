@@ -12,8 +12,9 @@
 //! applied per-connection after auth (quinn fixes the
 //! congestion controller at endpoint config time; BBR
 //! profile / quinn BBR applies instead); hy2
-//! masquerade string/file forms are served (proxy form errors
-//! explicitly at inbound start); tuic 0-RTT accepted by quinn when
+//! masquerade string/file/proxy forms are served (proxy:
+//! `masquerade_proxy`, HTTP/1.1 upstream, buffered bodies);
+//! tuic 0-RTT accepted by quinn when
 //! the client offers it.
 
 use super::server::{forward_udp, relay_routed, relay_routed_full, target_of};
@@ -450,6 +451,81 @@ async fn read_varint(recv: &mut quinn::RecvStream) -> Result<u64, CoreError> {
     Ok(value)
 }
 
+/// Read an h3 request body: DATA frames until stream FIN (or
+/// until the declared content-length is satisfied, for clients
+/// that keep the stream open). Trailers/unknown frames are
+/// skipped. Bodies over the masquerade proxy cap error out.
+async fn read_h3_body(
+    recv: &mut quinn::RecvStream,
+    expected: Option<usize>,
+) -> Result<Vec<u8>, CoreError> {
+    if expected == Some(0) {
+        return Ok(Vec::new());
+    }
+    let cap = super::masquerade_proxy::MAX_BODY;
+    if expected.is_some_and(|length| length > cap) {
+        return Err(msg("hysteria2 h3: request body too large"));
+    }
+    let mut body = Vec::new();
+    loop {
+        // Frame type varint; clean FIN at a frame boundary
+        // ends the body.
+        let mut first = [0u8; 1];
+        match recv.read(&mut first).await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => return Err(msg(format!("quic stream read: {e}"))),
+        }
+        let frame_type = read_varint_rest(recv, first[0]).await?;
+        let frame_len = read_varint(recv).await? as usize;
+        if frame_type == 0x00 {
+            if body.len() + frame_len > cap {
+                return Err(msg("hysteria2 h3: request body too large"));
+            }
+            let start = body.len();
+            body.resize(start + frame_len, 0);
+            recv.read_exact(&mut body[start..])
+                .await
+                .map_err(|e| msg(format!("quic stream read: {e}")))?;
+            if expected.is_some_and(|length| body.len() >= length) {
+                body.truncate(expected.unwrap());
+                break;
+            }
+        } else {
+            // Trailers (HEADERS 0x01) / unknown frames: discard.
+            if frame_len > 16 * 1024 * 1024 {
+                return Err(msg("hysteria2 h3: frame too large"));
+            }
+            let mut remaining = frame_len;
+            let mut scratch = [0u8; 8192];
+            while remaining > 0 {
+                let take = remaining.min(scratch.len());
+                recv.read_exact(&mut scratch[..take])
+                    .await
+                    .map_err(|e| msg(format!("quic stream read: {e}")))?;
+                remaining -= take;
+            }
+        }
+    }
+    if expected.is_some_and(|length| body.len() < length) {
+        return Err(msg("hysteria2 h3: truncated request body"));
+    }
+    Ok(body)
+}
+
+async fn read_varint_rest(recv: &mut quinn::RecvStream, first: u8) -> Result<u64, CoreError> {
+    let len = 1usize << (first >> 6);
+    let mut value = (first & 0x3f) as u64;
+    for _ in 1..len {
+        let mut byte = [0u8; 1];
+        recv.read_exact(&mut byte)
+            .await
+            .map_err(|e| msg(format!("quic stream read: {e}")))?;
+        value = (value << 8) | byte[0] as u64;
+    }
+    Ok(value)
+}
+
 async fn hy2_tcp_stream(
     engine: Arc<dyn DialContext>,
     mut send: quinn::SendStream,
@@ -641,49 +717,105 @@ async fn hy2_h3_request(
         }
     } else if let Some(masquerade) = masquerade {
         // option/hysteria2.go masquerade: string serves
-        // status_code/headers/content, file serves directory.
-        let (status, headers, body): (u16, Vec<(String, String)>, Vec<u8>) =
-            match masquerade.kind.as_str() {
-                "file" => {
-                    let rel = path.trim_start_matches('/');
-                    let safe = !rel.split('/').any(|part| part == "..");
-                    let file = std::path::Path::new(&masquerade.directory).join(rel);
-                    match if safe {
-                        std::fs::read(&file).ok()
-                    } else {
-                        None
-                    } {
-                        Some(content) => (
-                            200,
-                            vec![("content-type".into(), "application/octet-stream".into())],
-                            content,
-                        ),
-                        None => (404, Vec::new(), Vec::new()),
+        // status_code/headers/content, file serves directory,
+        // proxy reverse-proxies to masquerade.url
+        // (masquerade_proxy; upstream failure is a bare 502).
+        let (status, headers, body, declared_length) = match masquerade.kind.as_str() {
+            "proxy" => {
+                let authority = headers
+                    .iter()
+                    .find(|(n, _)| n == ":authority" || n == "host")
+                    .map(|(_, v)| v.clone());
+                let expected = headers
+                    .iter()
+                    .find(|(n, _)| n == "content-length")
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+                match read_h3_body(&mut recv, expected).await {
+                    Ok(request_body) => {
+                        let response = super::masquerade_proxy::proxy(
+                            masquerade,
+                            super::masquerade_proxy::ProxyRequest {
+                                method: method.clone(),
+                                path: path.clone(),
+                                authority,
+                                headers: headers
+                                    .iter()
+                                    .filter(|(n, _)| !n.starts_with(':'))
+                                    .cloned()
+                                    .collect(),
+                                body: request_body,
+                            },
+                        )
+                        .await;
+                        (
+                            response.status,
+                            response.headers,
+                            response.body,
+                            response.declared_content_length,
+                        )
                     }
+                    // Unreadable/oversized request body: same
+                    // bare 502 as an upstream failure.
+                    Err(_) => (502, Vec::new(), Vec::new(), None),
                 }
-                _ => {
-                    let status = if masquerade.status_code > 0 {
-                        masquerade.status_code as u16
-                    } else {
-                        200
-                    };
-                    let mut headers = masquerade.headers.clone();
-                    if !headers
-                        .iter()
-                        .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
-                    {
-                        headers.push(("content-type".into(), "text/html; charset=utf-8".into()));
-                    }
-                    (status, headers, masquerade.content.clone().into_bytes())
+            }
+            "file" => {
+                let rel = path.trim_start_matches('/');
+                let safe = !rel.split('/').any(|part| part == "..");
+                let file = std::path::Path::new(&masquerade.directory).join(rel);
+                match if safe {
+                    std::fs::read(&file).ok()
+                } else {
+                    None
+                } {
+                    Some(content) => (
+                        200,
+                        vec![("content-type".into(), "application/octet-stream".into())],
+                        content,
+                        None,
+                    ),
+                    None => (404, Vec::new(), Vec::new(), None),
                 }
-            };
+            }
+            _ => {
+                let status = if masquerade.status_code > 0 {
+                    masquerade.status_code as u16
+                } else {
+                    200
+                };
+                let mut headers = masquerade.headers.clone();
+                if !headers
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                {
+                    headers.push(("content-type".into(), "text/html; charset=utf-8".into()));
+                }
+                (
+                    status,
+                    headers,
+                    masquerade.content.clone().into_bytes(),
+                    None,
+                )
+            }
+        };
         let mut header_refs: Vec<(&str, &str)> = headers
             .iter()
+            .filter(|(n, _)| !n.eq_ignore_ascii_case("content-length"))
             .map(|(n, v)| (n.as_str(), v.as_str()))
             .collect();
-        let length = body.len().to_string();
+        // HEAD/304 carry the would-be length with no body
+        // (proxy: the upstream declared length); 204 is 0.
+        let (length, send_body): (u64, &[u8]) =
+            if method.eq_ignore_ascii_case("HEAD") || status == 304 {
+                (declared_length.unwrap_or(body.len() as u64), &[])
+            } else if status == 204 {
+                (0, &[])
+            } else {
+                (body.len() as u64, &body)
+            };
+        let length = length.to_string();
         header_refs.push(("content-length", &length));
-        let response = h3_response(status, &header_refs, &body);
+        let response = h3_response(status, &header_refs, send_body);
         send.write_all(&response)
             .await
             .map_err(|e| msg(format!("quic stream write: {e}")))?;
