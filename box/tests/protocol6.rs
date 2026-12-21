@@ -72,6 +72,46 @@ async fn socks5_echo(mixed_port: u16, target_port: u16, payload: &[u8]) -> Vec<u
     out
 }
 
+async fn udp_echo_server() -> u16 {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 65535];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            let _ = socket.send_to(&buf[..n], peer).await;
+        }
+    });
+    port
+}
+
+async fn socks5_udp_echo(mixed_port: u16, target_port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut s = TcpStream::connect(("127.0.0.1", mixed_port)).await.unwrap();
+    s.write_all(&[5, 1, 0]).await.unwrap();
+    let mut r = [0u8; 2];
+    s.read_exact(&mut r).await.unwrap();
+    assert_eq!(r, [5, 0]);
+    s.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+    let mut head = [0u8; 10];
+    s.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[1], 0, "socks udp associate failed");
+    let bind = std::net::SocketAddr::from((
+        [head[4], head[5], head[6], head[7]],
+        u16::from_be_bytes([head[8], head[9]]),
+    ));
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    packet.extend_from_slice(&target_port.to_be_bytes());
+    packet.extend_from_slice(payload);
+    udp.send_to(&packet, bind).await.unwrap();
+    let mut buf = [0u8; 65535];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(15), udp.recv(&mut buf))
+        .await
+        .expect("socks udp echo timeout")
+        .unwrap();
+    assert!(n > 10 && buf[3] == 1, "socks udp reply header {buf:?}");
+    buf[10..n].to_vec()
+}
+
 async fn run_config(outbound_json: String) -> u16 {
     let config = format!(
         r#"{{"log":{{"level":"debug"}},"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
@@ -2835,6 +2875,7 @@ async fn vless_encryption_modes_echo() {
 #[tokio::test]
 async fn vless_decryption_inbound_echo() {
     let echo = echo_server().await;
+    let udp_echo = udp_echo_server().await;
     let secret = x25519_dalek::StaticSecret::from([7u8; 32]);
     let private = b64url(&[7u8; 32]);
     let public = b64url(x25519_dalek::PublicKey::from(&secret).as_bytes());
@@ -2857,8 +2898,42 @@ async fn vless_decryption_inbound_echo() {
         for payload in [b"dec one".as_slice(), b"dec two".as_slice()] {
             assert_eq!(socks5_echo(mixed, echo, payload).await, payload, "{mode}");
         }
+        // UDP rides XUDP: the client (like Xray with cone NAT
+        // on, its default) sends CommandMux with no address in
+        // the VLESS header and per-packet destinations in XUDP
+        // frames, inside the decryption record layer.
+        for payload in [b"dec udp one".as_slice(), b"dec udp two".as_slice()] {
+            assert_eq!(
+                socks5_udp_echo(mixed, udp_echo, payload).await,
+                payload,
+                "{mode} udp"
+            );
+        }
         drop(server_engine);
     }
+    // Vision flow: UDP still arrives as CommandMux/XUDP,
+    // with vision padding wrapping the frames after the
+    // response header, inside the decryption record layer.
+    let server_config = format!(
+        r#"{{"inbounds":[{{"type":"vless","tag":"vin","listen":"127.0.0.1","listen_port":0,
+            "users":[{{"uuid":"{UUID}","flow":"xtls-rprx-vision"}}],
+            "decryption":"mlkem768x25519plus.native.600s.{private}"}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    );
+    let server_engine = Engine::new(option::parse(&server_config).unwrap());
+    let addrs = server_engine.start_inbounds().await.unwrap();
+    let server_port = addrs["vin"].port();
+    let mixed = run_config(format!(
+        r#"{{"type":"vless","tag":"proxy","server":"127.0.0.1","server_port":{server_port},"uuid":"{UUID}",
+            "flow":"xtls-rprx-vision",
+            "encryption":"mlkem768x25519plus.native.0rtt.{public}"}}"#
+    ))
+    .await;
+    assert_eq!(
+        socks5_udp_echo(mixed, udp_echo, b"vision dec udp").await,
+        b"vision dec udp"
+    );
+    drop(server_engine);
     // Invalid decryption fails when the inbound starts.
     let bad_config = format!(
         r#"{{"inbounds":[{{"type":"vless","tag":"vin","listen":"127.0.0.1","listen_port":0,
@@ -2869,6 +2944,138 @@ async fn vless_decryption_inbound_echo() {
     let engine = Engine::new(option::parse(&bad_config).unwrap());
     let err = engine.start_inbounds().await.unwrap_err().to_string();
     assert!(err.contains("invalid VLESS decryption"), "{err}");
+}
+
+/// Xray-shaped XUDP over CommandMux (cone NAT is Xray's
+/// default: UDP becomes Mux to v1.mux.cool, the VLESS header
+/// carries no address, the first XUDP frame is status New
+/// with an 8-byte GlobalID after the destination). The
+/// inbound must answer the response header and echo packets
+/// as status Keep frames; a general Mux.Cool sub-connection
+/// (non-zero ID) is an explicit error, not a silent hang.
+#[tokio::test]
+async fn vless_mux_xudp_inbound_echo() {
+    let udp_echo = udp_echo_server().await;
+    let server_config = format!(
+        r#"{{"inbounds":[{{"type":"vless","tag":"vin","listen":"127.0.0.1","listen_port":0,
+            "users":[{{"uuid":"{UUID}"}}]}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+    );
+    let server_engine = Engine::new(option::parse(&server_config).unwrap());
+    let addrs = server_engine.start_inbounds().await.unwrap();
+    let server_port = addrs["vin"].port();
+    // UUID 11111111-2222-3333-4444-555555555555 as raw bytes.
+    let uuid: [u8; 16] = [
+        0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55,
+    ];
+    fn xudp_frame(status: u8, dst_port: Option<u16>, payload: &[u8]) -> Vec<u8> {
+        let mut meta = vec![0, 0, status, 1];
+        if let Some(port) = dst_port {
+            meta.push(2); // network: UDP
+            meta.extend_from_slice(&port.to_be_bytes());
+            meta.extend_from_slice(&[1, 127, 0, 0, 1]);
+            if status == 1 {
+                meta.extend_from_slice(&[9; 8]); // GlobalID
+            }
+        }
+        let mut frame = (meta.len() as u16).to_be_bytes().to_vec();
+        frame.extend_from_slice(&meta);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+    async fn read_reply(s: &mut TcpStream, expect_port: u16) -> Vec<u8> {
+        let mut len = [0u8; 2];
+        tokio::time::timeout(std::time::Duration::from_secs(15), s.read_exact(&mut len))
+            .await
+            .expect("xudp reply timeout")
+            .unwrap();
+        let meta_len = u16::from_be_bytes(len) as usize;
+        let mut meta = vec![0u8; meta_len];
+        s.read_exact(&mut meta).await.unwrap();
+        // id 0, status Keep, option data, network UDP,
+        // addrport (port + family + ipv4) of the reply source.
+        assert_eq!(&meta[..5], &[0, 0, 2, 1, 2], "xudp reply meta {meta:?}");
+        assert_eq!(u16::from_be_bytes([meta[5], meta[6]]), expect_port);
+        assert_eq!(&meta[7..12], &[1, 127, 0, 0, 1]);
+        let mut len = [0u8; 2];
+        s.read_exact(&mut len).await.unwrap();
+        let mut payload = vec![0u8; u16::from_be_bytes(len) as usize];
+        s.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+
+    let mut s = TcpStream::connect(("127.0.0.1", server_port))
+        .await
+        .unwrap();
+    // Header + first packet coalesced, as Xray's buffered
+    // writer flushes them together.
+    let mut first = vec![0];
+    first.extend_from_slice(&uuid);
+    first.extend_from_slice(&[0, 3]); // addons len 0, CommandMux
+    first.extend_from_slice(&xudp_frame(1, Some(udp_echo), b"xudp new"));
+    s.write_all(&first).await.unwrap();
+    let mut response = [0u8; 2];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        s.read_exact(&mut response),
+    )
+    .await
+    .expect("vless mux response header timeout")
+    .unwrap();
+    assert_eq!(response, [0, 0]);
+    assert_eq!(read_reply(&mut s, udp_echo).await, b"xudp new");
+    // Keep frame carrying the destination again.
+    s.write_all(&xudp_frame(2, Some(udp_echo), b"xudp keep"))
+        .await
+        .unwrap();
+    assert_eq!(read_reply(&mut s, udp_echo).await, b"xudp keep");
+    // Keep frame without a destination reuses the last one.
+    s.write_all(&xudp_frame(2, None, b"xudp keep bare"))
+        .await
+        .unwrap();
+    assert_eq!(read_reply(&mut s, udp_echo).await, b"xudp keep bare");
+    // End frame closes the session.
+    s.write_all(&[0, 4, 0, 0, 3, 0]).await.unwrap();
+    let mut byte = [0u8; 1];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(15), s.read(&mut byte))
+        .await
+        .expect("xudp end close timeout")
+        .unwrap();
+    assert_eq!(n, 0, "server should close after XUDP End");
+
+    // General Mux.Cool sub-connection (ID 1, TCP): explicit
+    // rejection (connection closed, no reply), never a hang.
+    let mut s = TcpStream::connect(("127.0.0.1", server_port))
+        .await
+        .unwrap();
+    let mut bad = vec![0];
+    bad.extend_from_slice(&uuid);
+    bad.extend_from_slice(&[0, 3]);
+    let mut meta = vec![0, 1, 1, 1, 1]; // id 1, New, data, TCP
+    meta.extend_from_slice(&udp_echo.to_be_bytes());
+    meta.extend_from_slice(&[1, 127, 0, 0, 1]);
+    bad.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+    bad.extend_from_slice(&meta);
+    bad.extend_from_slice(&2u16.to_be_bytes());
+    bad.extend_from_slice(b"hi");
+    s.write_all(&bad).await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(15), s.read(&mut buf))
+        .await
+        .expect("mux tcp rejection timeout")
+        .unwrap();
+    // At most the 2-byte response header, then EOF.
+    assert!(n <= 2, "unexpected mux tcp reply {buf:?}");
+    if n > 0 {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(15), s.read(&mut buf))
+            .await
+            .expect("mux tcp rejection eof timeout")
+            .unwrap();
+        assert_eq!(n, 0, "server should close general mux session");
+    }
+    drop(server_engine);
 }
 
 // ---------- provider links + client certificate ----------
