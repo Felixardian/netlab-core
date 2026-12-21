@@ -173,12 +173,8 @@ impl EchQuicSession {
             })
         })?;
         // Classify ECH exactly like the TCP path.
-        let decrypted = decrypt_ech(&message, &outer, &self.config.keys).map_err(|e| {
-            transport_error(FlightError {
-                alert: Some(50),
-                error: e,
-            })
-        })?;
+        let decrypted =
+            decrypt_ech(&message, &outer, &self.config.keys).map_err(transport_error)?;
         let (hello_message, hello, mode) = match decrypted {
             Some((inner_message, inner)) => (inner_message, inner, ServerMode::EchAccepted),
             None => {

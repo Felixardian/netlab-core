@@ -75,6 +75,30 @@ pub(crate) fn read_pem_source(
     Ok(None)
 }
 
+fn validate_public_name(name: &[u8]) -> Result<(), CoreError> {
+    // RFC 9849 4.2: public_name is a DNS name; reject
+    // empty/oversized/non-ASCII and malformed labels.
+    let Ok(name) = std::str::from_utf8(name) else {
+        return Err(msg("tls ech: public_name not utf-8"));
+    };
+    if name.is_empty() || name.len() > 253 {
+        return Err(msg("tls ech: invalid public_name length"));
+    }
+    for label in name.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(msg(format!("tls ech: invalid public_name {name}")));
+        }
+    }
+    Ok(())
+}
+
 /// common/tls/ech.go parseECHKeys + UnmarshalECHKeys, with the
 /// ECHConfig contents parsed (ech_shared.go marshalECHConfig
 /// inverse).
@@ -107,6 +131,9 @@ pub(crate) fn parse_ech_keys(tls: &option::InboundTlsOptions) -> Result<Vec<EchK
             .vec16()
             .map_err(|_| msg("tls ech: parse config"))?
             .to_vec();
+        if cr.pos != config.len() {
+            return Err(msg("tls ech: trailing bytes in ECHConfig"));
+        }
         let mut cr = Reader::new(&contents);
         let config_id = cr.u8().map_err(|_| msg("tls ech: parse config"))?;
         let kem_id = cr.u16().map_err(|_| msg("tls ech: parse config"))?;
@@ -132,6 +159,45 @@ pub(crate) fn parse_ech_keys(tls: &option::InboundTlsOptions) -> Result<Vec<EchK
                 )
             })
             .collect();
+        // 118: full ECHConfigContents structure:
+        // maximum_name_length, public_name, extensions,
+        // completely consumed; duplicate extensions and
+        // unknown mandatory extensions (type high bit set,
+        // RFC 9849 4.2) reject at load.
+        let _maximum_name_length = cr.u8().map_err(|_| msg("tls ech: parse config"))?;
+        let public_name = cr
+            .vec8()
+            .map_err(|_| msg("tls ech: parse config"))?
+            .to_vec();
+        validate_public_name(&public_name)?;
+        let extensions = cr
+            .vec16()
+            .map_err(|_| msg("tls ech: parse config"))?
+            .to_vec();
+        if cr.pos != contents.len() {
+            return Err(msg("tls ech: trailing bytes in ECHConfigContents"));
+        }
+        let mut er = Reader::new(&extensions);
+        let mut seen_ext: Vec<u16> = Vec::new();
+        while er.pos < extensions.len() {
+            let ext_type = er
+                .u16()
+                .map_err(|_| msg("tls ech: parse config extensions"))?;
+            let _data = er
+                .vec16()
+                .map_err(|_| msg("tls ech: parse config extensions"))?;
+            if seen_ext.contains(&ext_type) {
+                return Err(msg(format!(
+                    "tls ech: duplicate ECHConfig extension {ext_type:#06x}"
+                )));
+            }
+            seen_ext.push(ext_type);
+            if ext_type & 0x8000 != 0 {
+                return Err(msg(format!(
+                    "tls ech: unknown mandatory ECHConfig extension {ext_type:#06x}"
+                )));
+            }
+        }
         // 115/116: unknown KEM errors at load, and the
         // config public key must match the private key;
         // a mismatch otherwise only surfaces as every
@@ -154,6 +220,18 @@ pub(crate) fn parse_ech_keys(tls: &option::InboundTlsOptions) -> Result<Vec<EchK
     }
     if keys.is_empty() {
         return Err(msg("tls ech: empty ECH keys"));
+    }
+    // 118/120: duplicate config_id is legal (key rotation
+    // overlap) and decrypt tries every candidate, but it
+    // is worth a diagnostic: offers become ambiguous.
+    for (i, key) in keys.iter().enumerate() {
+        if keys[..i].iter().any(|k| k.config_id == key.config_id) {
+            eprintln!(
+                "tls ech: duplicate config_id {} ({} candidate keys will be tried)",
+                key.config_id,
+                keys.iter().filter(|k| k.config_id == key.config_id).count()
+            );
+        }
     }
     Ok(keys)
 }
@@ -406,13 +484,23 @@ pub(crate) fn decrypt_ech(
     outer_message: &[u8],
     outer: &HelloParts,
     keys: &[EchKey],
-) -> Result<Option<(Vec<u8>, HelloParts)>, CoreError> {
+) -> Result<Option<(Vec<u8>, HelloParts)>, FlightError> {
     let Some(ech) = outer.extensions.iter().find(|e| e.ext_type == EXT_ECH) else {
         return Ok(None);
     };
     let mut r = Reader::new(&ech.data);
-    if r.u8().ok() != Some(0) {
-        return Ok(None); // inner variant sent in the clear: reject
+    // 119: only the outer variant (0) may appear in the
+    // clear; inner (1) or unknown types are
+    // illegal_parameter, not an ECH rejection.
+    match r.u8().ok() {
+        Some(0) => {}
+        Some(other) => {
+            return Err(FlightError::new(
+                47,
+                format!("tls ech: invalid ech type {other} in outer hello"),
+            ));
+        }
+        None => return Ok(None),
     }
     let Some(kdf_id) = r.u16().ok() else {
         return Ok(None);
@@ -430,12 +518,21 @@ pub(crate) fn decrypt_ech(
     let Some(payload) = r.vec16().ok().map(|v| v.to_vec()) else {
         return Ok(None);
     };
-    let Some(key) = keys
+    if r.pos != ech.data.len() {
+        return Err(FlightError::new(
+            50,
+            "tls ech: trailing bytes in ech extension",
+        ));
+    }
+    // 120: duplicate config_id (rotation overlap): try
+    // every candidate key, not just the first.
+    let candidates: Vec<&EchKey> = keys
         .iter()
-        .find(|k| k.config_id == config_id && k.suites.contains(&(kdf_id, aead_id)))
-    else {
+        .filter(|k| k.config_id == config_id && k.suites.contains(&(kdf_id, aead_id)))
+        .collect();
+    if candidates.is_empty() {
         return Ok(None);
-    };
+    }
     // AAD: ClientHelloOuterAAD (§5.2): the serialized
     // ClientHello structure with the payload zeroed, WITHOUT
     // the four-byte Handshake header (Go crypto/tls ech.go
@@ -451,22 +548,27 @@ pub(crate) fn decrypt_ech(
     let payload_pos = ext_pos + 4 + payload_offset_in_ext;
     let mut aad = outer_message[4..].to_vec();
     aad[payload_pos - 4..payload_pos - 4 + payload.len()].fill(0);
-    // HPKE info: "tls ech" || 0x00 || ECHConfig (§6.1).
-    let mut info = b"tls ech\0".to_vec();
-    info.extend_from_slice(&key.config);
-    let Ok(encoded) = crate::hpke::hpke_open(
-        key.kem_id,
-        kdf_id,
-        aead_id,
-        &enc,
-        &info,
-        &aad,
-        &payload,
-        &key.private_key,
-    ) else {
-        return Ok(None);
-    };
-    reconstruct_inner(&encoded, outer).map(Some)
+    for key in candidates {
+        // HPKE info: "tls ech" || 0x00 || ECHConfig (§6.1).
+        let mut info = b"tls ech\0".to_vec();
+        info.extend_from_slice(&key.config);
+        let Ok(encoded) = crate::hpke::hpke_open(
+            key.kem_id,
+            kdf_id,
+            aead_id,
+            &enc,
+            &info,
+            &aad,
+            &payload,
+            &key.private_key,
+        ) else {
+            continue;
+        };
+        return reconstruct_inner(&encoded, outer)
+            .map(Some)
+            .map_err(FlightError::plain);
+    }
+    Ok(None)
 }
 
 // 114: extension parsers are strict and return
@@ -1743,7 +1845,9 @@ async fn tls13_accept_outer(
             .await;
     };
     if tls.ech_enabled {
-        if let Some((inner_message, inner)) = decrypt_ech(&message, &outer, &keys)? {
+        if let Some((inner_message, inner)) =
+            decrypt_ech(&message, &outer, &keys).map_err(|e| e.error)?
+        {
             return tls13_server_accept(
                 stream,
                 tls,
@@ -2486,5 +2590,188 @@ mod tests {
         }
         // Unknown KEM: explicit load error (116).
         assert!(parse_ech_keys(&build(0x0012, &[7u8; 32], &[1u8; 32])).is_err());
+    }
+
+    #[test]
+    fn ech_config_structure_and_decrypt_candidates() {
+        // 118 negative config structure; 119 inner/unknown
+        // ech type illegal_parameter; 120 duplicate
+        // config_id tries every candidate key.
+        let make_key = |config_id: u8, secret_byte: u8| {
+            let private = vec![secret_byte; 32];
+            let public = crate::hpke::public_from_secret(0x0020, &private).unwrap();
+            let mut contents = vec![config_id];
+            contents.extend_from_slice(&0x0020u16.to_be_bytes());
+            contents.extend_from_slice(&32u16.to_be_bytes());
+            contents.extend_from_slice(&public);
+            contents.extend_from_slice(&4u16.to_be_bytes());
+            contents.extend_from_slice(&1u16.to_be_bytes());
+            contents.extend_from_slice(&1u16.to_be_bytes());
+            contents.push(0); // maximum_name_length
+            contents.push(11);
+            contents.extend_from_slice(b"example.com");
+            contents.extend_from_slice(&0u16.to_be_bytes());
+            let mut config = vec![0xfe, 0x0d];
+            config.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+            config.extend_from_slice(&contents);
+            (private, public, config, contents)
+        };
+        let pem_for = |private: &[u8], config: &[u8]| {
+            let mut key_bytes = (private.len() as u16).to_be_bytes().to_vec();
+            key_bytes.extend_from_slice(private);
+            key_bytes.extend_from_slice(&(config.len() as u16).to_be_bytes());
+            key_bytes.extend_from_slice(config);
+            option::InboundTlsOptions {
+                ech_enabled: true,
+                ech_key: vec![format!(
+                    "-----BEGIN ECH KEYS-----\n{}\n-----END ECH KEYS-----",
+                    b64_encode(&key_bytes)
+                )],
+                ..Default::default()
+            }
+        };
+        let (private, _public, config, contents) = make_key(0, 7);
+        assert!(parse_ech_keys(&pem_for(&private, &config)).is_ok());
+        // Trailing byte in ECHConfig.
+        let mut bad = config.clone();
+        bad.push(0);
+        assert!(parse_ech_keys(&pem_for(&private, &bad)).is_err());
+        // Truncated contents (missing extensions).
+        let trunc = &contents[..contents.len() - 2];
+        let mut bad = vec![0xfe, 0x0d];
+        bad.extend_from_slice(&(trunc.len() as u16).to_be_bytes());
+        bad.extend_from_slice(trunc);
+        assert!(parse_ech_keys(&pem_for(&private, &bad)).is_err());
+        // Bad public_name and duplicate/mandatory extensions:
+        // rebuild contents tail after cipher suites.
+        let head = &contents[..contents.len() - 1 - 1 - 11 - 2];
+        let with_tail = |tail: &[u8]| {
+            let mut c = head.to_vec();
+            c.extend_from_slice(tail);
+            let mut cfg = vec![0xfe, 0x0d];
+            cfg.extend_from_slice(&(c.len() as u16).to_be_bytes());
+            cfg.extend_from_slice(&c);
+            cfg
+        };
+        // empty public_name
+        assert!(parse_ech_keys(&pem_for(&private, &with_tail(&[0, 0, 0, 0]))).is_err());
+        // public_name with empty label
+        let mut tail = vec![0, 5];
+        tail.extend_from_slice(b"a..bc");
+        tail.extend_from_slice(&0u16.to_be_bytes());
+        assert!(parse_ech_keys(&pem_for(&private, &with_tail(&tail))).is_err());
+        // duplicate extension
+        let mut tail = vec![0, 11];
+        tail.extend_from_slice(b"example.com");
+        let exts = [0u8, 8, 0, 1, 0, 0, 0, 1, 0, 0];
+        tail.extend_from_slice(&exts);
+        assert!(parse_ech_keys(&pem_for(&private, &with_tail(&tail))).is_err());
+        // unknown mandatory extension (high bit)
+        let mut tail = vec![0, 11];
+        tail.extend_from_slice(b"example.com");
+        tail.extend_from_slice(&[0u8, 4, 0x80, 0x01, 0, 0]);
+        assert!(parse_ech_keys(&pem_for(&private, &with_tail(&tail))).is_err());
+        // unknown optional extension is fine
+        let mut tail = vec![0, 11];
+        tail.extend_from_slice(b"example.com");
+        tail.extend_from_slice(&[0u8, 4, 0x00, 0x01, 0, 0]);
+        assert!(parse_ech_keys(&pem_for(&private, &with_tail(&tail))).is_ok());
+
+        // 119/120: outer hello carrying an ech extension.
+        let (priv1, _pub1, config1, _) = make_key(5, 7);
+        let (priv2, pub2, config2, _) = make_key(5, 9);
+        let keys = vec![
+            EchKey {
+                private_key: priv1,
+                config: config1,
+                config_id: 5,
+                kem_id: 0x0020,
+                suites: vec![(1, 1)],
+            },
+            EchKey {
+                private_key: priv2,
+                config: config2.clone(),
+                config_id: 5,
+                kem_id: 0x0020,
+                suites: vec![(1, 1)],
+            },
+        ];
+        // Encoded inner: minimal hello + inner ech ext.
+        let inner_ext = [0xfeu8, 0x0d, 0, 1, 1];
+        let mut encoded = vec![0x03, 0x03];
+        encoded.extend_from_slice(&[2u8; 32]);
+        encoded.push(0);
+        encoded.extend_from_slice(&2u16.to_be_bytes());
+        encoded.extend_from_slice(&0x1301u16.to_be_bytes());
+        encoded.extend_from_slice(&[1, 0]);
+        encoded.extend_from_slice(&(inner_ext.len() as u16).to_be_bytes());
+        encoded.extend_from_slice(&inner_ext);
+        let outer_message = |ech_type: u8, enc: &[u8], payload: &[u8]| {
+            let mut ext_data = vec![ech_type];
+            ext_data.extend_from_slice(&1u16.to_be_bytes());
+            ext_data.extend_from_slice(&1u16.to_be_bytes());
+            ext_data.push(5);
+            ext_data.extend_from_slice(&(enc.len() as u16).to_be_bytes());
+            ext_data.extend_from_slice(enc);
+            ext_data.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            ext_data.extend_from_slice(payload);
+            let mut ext = EXT_ECH.to_be_bytes().to_vec();
+            ext.extend_from_slice(&(ext_data.len() as u16).to_be_bytes());
+            ext.extend_from_slice(&ext_data);
+            let mut body = vec![0x03, 0x03];
+            body.extend_from_slice(&[1u8; 32]);
+            body.push(0);
+            body.extend_from_slice(&2u16.to_be_bytes());
+            body.extend_from_slice(&0x1301u16.to_be_bytes());
+            body.extend_from_slice(&[1, 0]);
+            body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+            body.extend_from_slice(&ext);
+            let mut message = vec![1u8];
+            message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+            message.extend_from_slice(&body);
+            message
+        };
+        // Seal to the SECOND candidate key; AAD is the
+        // outer body with payload zeroed.
+        let placeholder = outer_message(0, &[0u8; 32], &[0u8; 64]);
+        let mut aad = placeholder[4..].to_vec();
+        let payload_pos = aad.len() - 64;
+        aad[payload_pos..].fill(0);
+        use rustls::crypto::hpke::{Hpke, HpkePublicKey};
+        let mut info = b"tls ech\0".to_vec();
+        info.extend_from_slice(&config2);
+        let (enc, payload) = crate::hpke::HPKE_AES128
+            .seal(&info, &aad, &encoded, &HpkePublicKey(pub2))
+            .unwrap();
+        assert_eq!(payload.len(), encoded.len() + 16);
+        // Rebuild with real enc; payload length differs
+        // from placeholder, so seal again against the
+        // exact AAD of the final message shape.
+        let message = outer_message(0, &enc.0, &vec![0u8; payload.len()]);
+        let mut aad = message[4..].to_vec();
+        let payload_pos = aad.len() - payload.len();
+        aad[payload_pos..].fill(0);
+        let (enc, payload) = crate::hpke::HPKE_AES128
+            .seal(
+                &info,
+                &aad,
+                &encoded,
+                &HpkePublicKey(crate::hpke::public_from_secret(0x0020, &[9u8; 32]).unwrap()),
+            )
+            .unwrap();
+        let message = outer_message(0, &enc.0, &payload);
+        let outer = parse_hello_body(&message[4..]).unwrap();
+        let decrypted = decrypt_ech(&message, &outer, &keys).unwrap();
+        assert!(decrypted.is_some(), "second candidate key must be tried");
+        // 119: inner/unknown type in outer hello.
+        for ech_type in [1u8, 2, 255] {
+            let message = outer_message(ech_type, &[0u8; 32], &[0u8; 16]);
+            let outer = parse_hello_body(&message[4..]).unwrap();
+            let err = match decrypt_ech(&message, &outer, &keys) {
+                Ok(_) => panic!("type {ech_type} accepted"),
+                Err(e) => e,
+            };
+            assert_eq!(err.alert, Some(47), "type {ech_type}");
+        }
     }
 }
