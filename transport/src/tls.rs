@@ -733,6 +733,45 @@ fn verify_signature_with_webpki(
     dss: &rustls::DigitallySignedStruct,
 ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
     use rustls::SignatureScheme as S;
+    // Some servers (observed: a DoH endpoint) select an ECDSA
+    // scheme whose curve does not match the leaf key curve
+    // (e.g. ecdsa_secp521r1_sha512 with a P-256 key, signing
+    // ECDSA-SHA512). Go crypto/tls verifies hash-from-scheme
+    // against key-from-cert independently and accepts; webpki
+    // algorithms bind curve+hash, so try same-hash ECDSA
+    // algorithms across curves before failing.
+    let ecdsa_algs: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] = match dss.scheme {
+        S::ECDSA_NISTP256_SHA256 => &[
+            webpki::aws_lc_rs::ECDSA_P256_SHA256,
+            webpki::aws_lc_rs::ECDSA_P384_SHA256,
+            webpki::aws_lc_rs::ECDSA_P521_SHA256,
+        ],
+        S::ECDSA_NISTP384_SHA384 => &[
+            webpki::aws_lc_rs::ECDSA_P384_SHA384,
+            webpki::aws_lc_rs::ECDSA_P256_SHA384,
+            webpki::aws_lc_rs::ECDSA_P521_SHA384,
+        ],
+        S::ECDSA_NISTP521_SHA512 => &[
+            webpki::aws_lc_rs::ECDSA_P521_SHA512,
+            webpki::aws_lc_rs::ECDSA_P256_SHA512,
+            webpki::aws_lc_rs::ECDSA_P384_SHA512,
+        ],
+        _ => &[],
+    };
+    if !ecdsa_algs.is_empty() {
+        let ee = webpki::EndEntityCert::try_from(cert)
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
+        let mut last_err = None;
+        for alg in ecdsa_algs {
+            match ee.verify_signature(*alg, message, dss.signature()) {
+                Ok(()) => return Ok(rustls::client::danger::HandshakeSignatureValid::assertion()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        return Err(rustls::Error::General(
+            last_err.map(|e| e.to_string()).unwrap_or_default(),
+        ));
+    }
     let alg: &dyn rustls::pki_types::SignatureVerificationAlgorithm = match dss.scheme {
         S::ECDSA_NISTP256_SHA256 => webpki::aws_lc_rs::ECDSA_P256_SHA256,
         S::ECDSA_NISTP384_SHA384 => webpki::aws_lc_rs::ECDSA_P384_SHA384,
@@ -2071,5 +2110,27 @@ mod dispatch_tests {
         );
         client_result.unwrap();
         server_result.unwrap();
+    }
+    #[test]
+    fn ecdsa_cross_curve_scheme_signature() {
+        // Regression: a DoH endpoint selects
+        // ecdsa_secp521r1_sha512 while its leaf key is P-256
+        // (signature is ECDSA-SHA512 under the P-256 key).
+        // Go accepts (hash from scheme, curve from key);
+        // webpki binds curve+hash, so verify must fall back
+        // to same-hash cross-curve algorithms. Fixture: P-256
+        // self-signed cert + SHA512 signature over the message.
+        let cert_der: Vec<u8> = (0.."3082017c30820123a00302010202144113cd8cc1fee54ac8934ff9c69c8274894eee16300a06082a8648ce3d04030230143112301006035504030c096c6f63616c686f7374301e170d3236313232313134313034385a170d3336313231383134313034385a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03010703420004f2788a3c5d4f64437dbb5620d8ff2bd011942016f2cc0da96c5b1ee71bf8a494529c947df4ce76cb204176186ee4840bfae08ea088c2160f739f2d8514f67bffa3533051301d0603551d0e04160414de2c0bfac890b239326c2598fc30f57f97fed1ed301f0603551d23041830168014de2c0bfac890b239326c2598fc30f57f97fed1ed300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020347003044022044e9d55679b41ce6e9f151c64aa312520050bf23f57dd5b7bfc7bfd8dbae6e3c02202ed50eee1e3378539358359aa81fe5f731e87156e690957fd5773698dd980212".len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&"3082017c30820123a00302010202144113cd8cc1fee54ac8934ff9c69c8274894eee16300a06082a8648ce3d04030230143112301006035504030c096c6f63616c686f7374301e170d3236313232313134313034385a170d3336313231383134313034385a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03010703420004f2788a3c5d4f64437dbb5620d8ff2bd011942016f2cc0da96c5b1ee71bf8a494529c947df4ce76cb204176186ee4840bfae08ea088c2160f739f2d8514f67bffa3533051301d0603551d0e04160414de2c0bfac890b239326c2598fc30f57f97fed1ed301f0603551d23041830168014de2c0bfac890b239326c2598fc30f57f97fed1ed300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020347003044022044e9d55679b41ce6e9f151c64aa312520050bf23f57dd5b7bfc7bfd8dbae6e3c02202ed50eee1e3378539358359aa81fe5f731e87156e690957fd5773698dd980212"[i..i + 2], 16).unwrap())
+            .collect();
+        let cert = rustls::pki_types::CertificateDer::from(cert_der);
+        let sig: Vec<u8> = (0.."304402201446994e0f1b54e06e04df2ca965e0481b9cc3836267458eefbb602a2d80fa8502200a8ce2b6fb5db63474d380714574ac668ed99a3001064ab1b4a4d03069251c8c".len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&"304402201446994e0f1b54e06e04df2ca965e0481b9cc3836267458eefbb602a2d80fa8502200a8ce2b6fb5db63474d380714574ac668ed99a3001064ab1b4a4d03069251c8c"[i..i + 2], 16).unwrap())
+            .collect();
+        let dss =
+            rustls::DigitallySignedStruct::new(rustls::SignatureScheme::ECDSA_NISTP521_SHA512, sig);
+        verify_signature_with_webpki(b"cross-curve-test-message", &cert, &dss).unwrap();
     }
 }
