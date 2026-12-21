@@ -2679,7 +2679,7 @@ mod tests {
 
         // 119/120: outer hello carrying an ech extension.
         let (priv1, _pub1, config1, _) = make_key(5, 7);
-        let (priv2, pub2, config2, _) = make_key(5, 9);
+        let (priv2, _pub2, config2, _) = make_key(5, 9);
         let keys = vec![
             EchKey {
                 private_key: priv1,
@@ -2731,35 +2731,32 @@ mod tests {
             message.extend_from_slice(&body);
             message
         };
-        // Seal to the SECOND candidate key; AAD is the
-        // outer body with payload zeroed.
-        let placeholder = outer_message(0, &[0u8; 32], &[0u8; 64]);
-        let mut aad = placeholder[4..].to_vec();
-        let payload_pos = aad.len() - 64;
-        aad[payload_pos..].fill(0);
-        use rustls::crypto::hpke::{Hpke, HpkePublicKey};
         let mut info = b"tls ech\0".to_vec();
         info.extend_from_slice(&config2);
-        let (enc, payload) = crate::hpke::HPKE_AES128
-            .seal(&info, &aad, &encoded, &HpkePublicKey(pub2))
-            .unwrap();
-        assert_eq!(payload.len(), encoded.len() + 16);
-        // Rebuild with real enc; payload length differs
-        // from placeholder, so seal again against the
-        // exact AAD of the final message shape.
-        let message = outer_message(0, &enc.0, &vec![0u8; payload.len()]);
+        // Seal to the SECOND candidate key; AAD is the
+        // outer body with payload zeroed. Deterministic
+        // enc so the AAD (which contains enc) is exact.
+        let ikm = [42u8; 32];
+        let (enc, _) = crate::hpke::hpke_seal_with_ikm(
+            &ikm,
+            &info,
+            &[],
+            &encoded,
+            &crate::hpke::public_from_secret(0x0020, &[9u8; 32]).unwrap(),
+        );
+        let payload_len = encoded.len() + 16;
+        let message = outer_message(0, &enc, &vec![0u8; payload_len]);
         let mut aad = message[4..].to_vec();
-        let payload_pos = aad.len() - payload.len();
+        let payload_pos = aad.len() - payload_len;
         aad[payload_pos..].fill(0);
-        let (enc, payload) = crate::hpke::HPKE_AES128
-            .seal(
-                &info,
-                &aad,
-                &encoded,
-                &HpkePublicKey(crate::hpke::public_from_secret(0x0020, &[9u8; 32]).unwrap()),
-            )
-            .unwrap();
-        let message = outer_message(0, &enc.0, &payload);
+        let (enc, payload) = crate::hpke::hpke_seal_with_ikm(
+            &ikm,
+            &info,
+            &aad,
+            &encoded,
+            &crate::hpke::public_from_secret(0x0020, &[9u8; 32]).unwrap(),
+        );
+        let message = outer_message(0, &enc, &payload);
         let outer = parse_hello_body(&message[4..]).unwrap();
         let decrypted = decrypt_ech(&message, &outer, &keys).unwrap();
         assert!(decrypted.is_some(), "second candidate key must be tried");

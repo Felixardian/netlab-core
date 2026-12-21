@@ -608,6 +608,24 @@ pub fn hpke_open(
         .map_err(|e| common::msg(format!("hpke open: {e}")))
 }
 
+/// Deterministic seal for tests that must know `enc`
+/// before computing AAD over a message containing it.
+#[cfg(test)]
+pub(crate) fn hpke_seal_with_ikm(
+    ikm: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    pub_key: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let (enc, shared) = HPKE_AES128
+        .encap(&HpkePublicKey(pub_key.to_vec()), Some(ikm))
+        .unwrap();
+    let mut sealer = key_schedule(KEM_X25519, KDF_SHA256, 0x0001, &shared, info).unwrap();
+    let ciphertext = sealer.seal(aad, plaintext).unwrap();
+    (enc, ciphertext)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
