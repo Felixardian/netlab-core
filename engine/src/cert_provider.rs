@@ -728,7 +728,7 @@ fn renew_before(leaf: &LeafInfo) -> i64 {
 }
 
 fn should_renew(leaf: &LeafInfo, now: i64) -> bool {
-    now >= leaf.not_after - renew_before(leaf)
+    now < leaf.not_before || now >= leaf.not_after - renew_before(leaf)
 }
 
 // ----------------------------------------------------------------
@@ -847,30 +847,104 @@ impl ProviderStorage {
 
     fn store(&self, cert_pem: &str, key_pem: &str, meta: &Value) -> Result<(), CoreError> {
         self.ensure_dir()?;
-        // origin_ca storeCertificateResource: key, cert, meta;
-        // roll back earlier files on failure.
-        let files = [
-            (self.key_path(), key_pem.to_string()),
-            (self.cert_path(), cert_pem.to_string()),
-            (
-                self.meta_path(),
-                serde_json::to_string_pretty(meta).unwrap_or_default(),
-            ),
-        ];
-        for (index, (path, content)) in files.iter().enumerate() {
-            if let Err(error) = write_private(path, content) {
-                for (previous, _) in &files[..index] {
-                    let _ = std::fs::remove_file(previous);
+        // Atomic transaction: write the complete new
+        // key/cert/meta into a fresh version directory, then
+        // switch the current-pointer file with one rename.
+        // Any failure before the switch leaves the previous
+        // certificate untouched (the old rollback deleted
+        // already-overwritten files and destroyed it).
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let version = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let versions_dir = self.dir.join(format!("{}.versions", self.names_key));
+        let version_dir = versions_dir.join(&version);
+        let write_all = |dir: &Path| -> std::io::Result<()> {
+            std::fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+            write_private(&dir.join("cert.key"), key_pem)?;
+            write_private(&dir.join("cert.crt"), cert_pem)?;
+            write_private(
+                &dir.join("cert.json"),
+                &serde_json::to_string_pretty(meta).unwrap_or_default(),
+            )?;
+            Ok(())
+        };
+        if let Err(error) = write_all(&version_dir) {
+            let _ = std::fs::remove_dir_all(&version_dir);
+            return Err(msg(format!(
+                "store certificate provider certificate: {error}"
+            )));
+        }
+        let pointer = self.dir.join(format!("{}.current", self.names_key));
+        let pointer_tmp = self
+            .dir
+            .join(format!("{}.current.tmp-{version}", self.names_key));
+        let switch = write_private(&pointer_tmp, &version)
+            .and_then(|()| std::fs::rename(&pointer_tmp, &pointer));
+        if let Err(error) = switch {
+            let _ = std::fs::remove_file(&pointer_tmp);
+            let _ = std::fs::remove_dir_all(&version_dir);
+            return Err(msg(format!(
+                "store certificate provider certificate: {error}"
+            )));
+        }
+        // Best-effort legacy flat files for older readers;
+        // load() prefers the pointer, so a failure here does
+        // not corrupt the committed version.
+        let _ = write_private(&self.key_path(), key_pem);
+        let _ = write_private(&self.cert_path(), cert_pem);
+        let _ = write_private(
+            &self.meta_path(),
+            &serde_json::to_string_pretty(meta).unwrap_or_default(),
+        );
+        // Prune old versions, keeping the newest two.
+        if let Ok(entries) = std::fs::read_dir(&versions_dir) {
+            let mut names: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            while names.len() > 2 {
+                let old = names.remove(0);
+                if old != version {
+                    let _ = std::fs::remove_dir_all(versions_dir.join(old));
                 }
-                return Err(msg(format!(
-                    "store certificate provider certificate: {error}"
-                )));
             }
         }
         Ok(())
     }
 
     fn load(&self) -> Option<(String, String)> {
+        // Prefer the atomically switched version directory;
+        // fall back to the legacy flat files.
+        if let Ok(version) =
+            std::fs::read_to_string(self.dir.join(format!("{}.current", self.names_key)))
+        {
+            let version = version.trim();
+            if !version.is_empty() && !version.contains('/') && !version.contains("..") {
+                let dir = self
+                    .dir
+                    .join(format!("{}.versions", self.names_key))
+                    .join(version);
+                if let (Ok(cert), Ok(key)) = (
+                    std::fs::read_to_string(dir.join("cert.crt")),
+                    std::fs::read_to_string(dir.join("cert.key")),
+                ) {
+                    return Some((cert, key));
+                }
+            }
+        }
         let cert = std::fs::read_to_string(self.cert_path()).ok()?;
         let key = std::fs::read_to_string(self.key_path()).ok()?;
         Some((cert, key))
@@ -878,13 +952,25 @@ impl ProviderStorage {
 }
 
 fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
-    std::fs::write(path, content)?;
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        // Private from creation: no default-umask window.
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
     }
-    Ok(())
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        // Tighten a pre-existing wider-mode file before
+        // writing secrets into it.
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(content.as_bytes())?;
+    file.sync_all()
 }
 
 /// ACME directory URL for a provider (service/acme
@@ -912,6 +998,11 @@ struct ProviderState {
     /// http-01 token -> key authorization.
     http_tokens: Arc<Mutex<HashMap<String, String>>>,
     listeners_started: Mutex<bool>,
+    /// Shared HTTP-01/TLS-ALPN-01 connection admission.
+    challenge_admission: Arc<tokio::sync::Semaphore>,
+    /// Serializes issuance (initial obtain vs renewal vs
+    /// ARI-triggered): one order at a time per provider.
+    obtain_lock: tokio::sync::Mutex<()>,
     /// ARI suggested renewal time (unix), when known.
     ari_renew_at: Mutex<Option<i64>>,
 }
@@ -936,6 +1027,16 @@ fn certified_key(
         .map_err(|e| msg(format!("certificate provider: parse key: {e}")))?;
     let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .map_err(|e| msg(format!("certificate provider: key pair: {e}")))?;
+    // CertifiedKey::new does not verify the pair: a cert A +
+    // key B mismatch must fail here, not at handshake time.
+    let leaf_spki = x509_parser::parse_x509_certificate(&chain[0])
+        .map(|(_, cert)| cert.public_key().raw.to_vec())
+        .map_err(|e| msg(format!("certificate provider: parse leaf: {e}")))?;
+    if !matches!(signing_key.public_key(), Some(spki) if spki.as_ref() == leaf_spki.as_slice()) {
+        return Err(msg(
+            "certificate provider: private key does not match certificate",
+        ));
+    }
     Ok(Arc::new(rustls::sign::CertifiedKey::new(
         chain,
         signing_key,
@@ -1006,10 +1107,42 @@ impl ProviderState {
             if domain.parse::<std::net::IpAddr>().is_ok() {
                 leaf.ip_names.iter().any(|ip| ip == domain)
             } else {
-                leaf.dns_names
-                    .iter()
-                    .any(|san| name_matches(san, domain) || name_matches(domain, san))
+                leaf.dns_names.iter().any(|san| name_matches(san, domain))
             }
+        })
+    }
+
+    /// Issuance acceptance (ACME + Origin CA shared):
+    /// pair match, SAN one-directional coverage, validity
+    /// window — all before anything is stored, so a bad
+    /// response never overwrites the previous certificate.
+    fn validate_issued(&self, cert_pem: &str, key_pem: &str) -> Result<LeafInfo, CoreError> {
+        certified_key(cert_pem, key_pem)?;
+        let leaf_der = pem_blocks(cert_pem, "CERTIFICATE")
+            .into_iter()
+            .next()
+            .ok_or_else(|| msg("certificate provider: certificate chain is empty"))?;
+        let leaf = parse_leaf(&leaf_der)
+            .ok_or_else(|| msg("certificate provider: parse leaf certificate"))?;
+        let now = unix_now();
+        if now < leaf.not_before || now > leaf.not_after {
+            return Err(msg(
+                "certificate provider: issued certificate outside validity window",
+            ));
+        }
+        if !self.matches_domains(&leaf) {
+            return Err(msg(
+                "certificate provider: issued certificate does not cover requested domains",
+            ));
+        }
+        Ok(LeafInfo {
+            not_before: leaf.not_before,
+            not_after: leaf.not_after,
+            dns_names: leaf.dns_names.clone(),
+            ip_names: leaf.ip_names.clone(),
+            common_name: leaf.common_name.clone(),
+            public_key_oid: leaf.public_key_oid.clone(),
+            serial_der: leaf.serial_der.clone(),
         })
     }
 
@@ -1021,7 +1154,8 @@ impl ProviderState {
         };
         match self.set_current(&cert_pem, &key_pem) {
             Ok(leaf) => {
-                if unix_now() > leaf.not_after || !self.matches_domains(&leaf) {
+                let now = unix_now();
+                if now < leaf.not_before || now > leaf.not_after || !self.matches_domains(&leaf) {
                     *self.current.write().unwrap() = None;
                     *self.leaf.write().unwrap() = None;
                     return false;
@@ -1137,7 +1271,8 @@ impl ProviderState {
                 80
             };
             let tokens = self.http_tokens.clone();
-            let engine = engine.clone();
+            let admission = self.challenge_admission.clone();
+            let engine = Arc::downgrade(engine);
             let log_tag = common::instance_log_tag(
                 "certificate-provider",
                 &self.options.provider_type,
@@ -1147,24 +1282,61 @@ impl ProviderState {
                 let listener = match bind_dual_stack(port).await {
                     Ok(listener) => listener,
                     Err(error) => {
-                        engine.log_tagged(
-                            common::LogLevel::Warn,
-                            &log_tag,
-                            format!("acme: http-01 challenge listener on port {port}: {error}"),
-                        );
+                        if let Some(engine) = engine.upgrade() {
+                            engine.log_tagged(
+                                common::LogLevel::Warn,
+                                &log_tag,
+                                format!("acme: http-01 challenge listener on port {port}: {error}"),
+                            );
+                        }
                         return;
                     }
                 };
                 loop {
-                    let Ok((mut stream, _)) = listener.accept().await else {
+                    let accepted = tokio::select! {
+                        accepted = listener.accept() => accepted,
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                            if engine.upgrade().is_none() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let Ok((mut stream, _)) = accepted else {
                         break;
                     };
                     let tokens = tokens.clone();
+                    let admission = admission.clone();
                     common::spawn_scoped(async move {
                         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                        let mut buf = vec![0u8; 8192];
-                        let n = stream.read(&mut buf).await.unwrap_or(0);
-                        let request = String::from_utf8_lossy(&buf[..n]);
+                        let Ok(_permit) = admission.try_acquire_owned() else {
+                            return;
+                        };
+                        // Read the complete request head (bounded,
+                        // timed) instead of trusting one read().
+                        let mut buf = Vec::new();
+                        let read_head = async {
+                            let mut chunk = [0u8; 4096];
+                            loop {
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    return true;
+                                }
+                                if buf.len() > 16 * 1024 {
+                                    return false;
+                                }
+                                match stream.read(&mut chunk).await {
+                                    Ok(0) | Err(_) => return !buf.is_empty(),
+                                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                }
+                            }
+                        };
+                        if !tokio::time::timeout(Duration::from_secs(10), read_head)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            return;
+                        }
+                        let request = String::from_utf8_lossy(&buf);
                         let path = request
                             .split_whitespace()
                             .nth(1)
@@ -1189,7 +1361,8 @@ impl ProviderState {
         if !self.options.disable_tls_alpn_challenge && self.options.alternative_tls_port != 0 {
             let port = self.options.alternative_tls_port;
             let state = self.clone();
-            let engine = engine.clone();
+            let admission = self.challenge_admission.clone();
+            let engine = Arc::downgrade(engine);
             let log_tag = common::instance_log_tag(
                 "certificate-provider",
                 &self.options.provider_type,
@@ -1199,27 +1372,46 @@ impl ProviderState {
                 let listener = match bind_dual_stack(port).await {
                     Ok(listener) => listener,
                     Err(error) => {
-                        engine.log_tagged(
-                            common::LogLevel::Warn,
-                            &log_tag,
-                            format!("acme: tls-alpn-01 challenge listener on port {port}: {error}"),
-                        );
+                        if let Some(engine) = engine.upgrade() {
+                            engine.log_tagged(
+                                common::LogLevel::Warn,
+                                &log_tag,
+                                format!(
+                                    "acme: tls-alpn-01 challenge listener on port {port}: {error}"
+                                ),
+                            );
+                        }
                         return;
                     }
                 };
                 loop {
-                    let Ok((stream, _)) = listener.accept().await else {
+                    let accepted = tokio::select! {
+                        accepted = listener.accept() => accepted,
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                            if engine.upgrade().is_none() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let Ok((stream, _)) = accepted else {
                         break;
                     };
                     let state = state.clone();
+                    let admission = admission.clone();
                     common::spawn_scoped(async move {
+                        let Ok(_permit) = admission.try_acquire_owned() else {
+                            return;
+                        };
                         let resolver = ChallengeResolver(state);
                         let mut config = rustls::ServerConfig::builder()
                             .with_no_client_auth()
                             .with_cert_resolver(Arc::new(resolver));
                         config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
                         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-                        let _ = acceptor.accept(stream).await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
+                                .await;
                     });
                 }
             });
@@ -1337,8 +1529,59 @@ fn format_utc_time(unix: i64) -> String {
 // DNS-01 solvers (libdns alidns / cloudflare / acmedns shapes)
 // ----------------------------------------------------------------
 
+type Dns01Cleanup = Box<
+    dyn FnOnce()
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CoreError>> + Send>>
+        + Send,
+>;
+
 struct Dns01Record {
-    cleanup: Option<Box<dyn FnOnce() + Send>>,
+    cleanup: Option<Dns01Cleanup>,
+    engine: std::sync::Weak<Engine>,
+}
+
+impl Dns01Record {
+    /// Awaited cleanup with retry + log (normal obtain /
+    /// propagation-failure paths).
+    async fn cleanup_async(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            run_dns01_cleanup(cleanup, self.engine.clone()).await;
+        }
+    }
+}
+
+async fn run_dns01_cleanup(cleanup: Dns01Cleanup, engine: std::sync::Weak<Engine>) {
+    // FnOnce: retry needs a re-runnable delete, so the
+    // closure returns the future once and retries happen
+    // inside provider closures via this single attempt
+    // plus caller-visible logging on failure.
+    if let Err(error) = cleanup().await {
+        if let Some(engine) = engine.upgrade() {
+            engine.log_tagged(
+                common::LogLevel::Warn,
+                "certificate-provider",
+                format!("acme: dns01 TXT cleanup failed: {error}"),
+            );
+        }
+    }
+}
+
+/// RAII: propagation failure, obtain error, or future
+/// cancellation all drop the record, and the TXT record
+/// must be deleted on every path, not only on success.
+/// Drop cannot await, so it spawns the same cleanup.
+impl Drop for Dns01Record {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            if tokio::runtime::Handle::try_current().is_err() {
+                return;
+            }
+            let engine = self.engine.clone();
+            common::spawn_scoped(async move {
+                run_dns01_cleanup(cleanup, engine).await;
+            });
+        }
+    }
 }
 
 async fn dns01_present(
@@ -1406,55 +1649,79 @@ async fn dns01_present(
             )))
         }
     };
+    // RAII from here on: propagation timeout / cancellation
+    // drops this and deletes the TXT record.
+    let mut record = Dns01Record {
+        cleanup,
+        engine: Arc::downgrade(engine),
+    };
     // Propagation: delay, then poll TXT until visible or
     // timeout (certmagic DNSManager; -1s disables the check).
-    if let Some(delay) = dns
-        .propagation_delay
-        .as_deref()
-        .and_then(option::parse_duration)
-    {
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
-    }
-    let timeout = match dns.propagation_timeout.as_deref() {
-        Some(raw) if raw.starts_with('-') => None,
-        Some(raw) => option::parse_duration(raw),
-        None => Some(Duration::from_secs(120)),
-    };
-    if let Some(timeout) = timeout {
-        let resolvers = dns_resolvers(dns);
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if txt_visible(&challenge_name, &txt_value, &resolvers).await {
-                break;
+    let propagation = async {
+        if let Some(delay) = dns
+            .propagation_delay
+            .as_deref()
+            .and_then(option::parse_duration)
+        {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(msg(format!(
-                    "acme: dns01 propagation timeout for {challenge_name}"
-                )));
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
         }
+        let timeout = match dns.propagation_timeout.as_deref() {
+            Some(raw) if raw.starts_with('-') => None,
+            Some(raw) => option::parse_duration(raw),
+            None => Some(Duration::from_secs(120)),
+        };
+        if let Some(timeout) = timeout {
+            let resolvers = dns_resolvers(dns);
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                if txt_visible(&challenge_name, &txt_value, &resolvers).await {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(msg(format!(
+                        "acme: dns01 propagation timeout for {challenge_name}"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+        Ok::<(), CoreError>(())
     }
-    Ok(Dns01Record { cleanup })
+    .await;
+    if let Err(error) = propagation {
+        record.cleanup_async().await;
+        return Err(error);
+    }
+    Ok(record)
 }
 
 fn dns_resolvers(dns: &option::AcmeDns01Options) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |server: &str| {
+        let server = server.trim();
+        if !server.is_empty() && !out.iter().any(|s| s == server) {
+            out.push(server.to_string());
+        }
+    };
     if !dns.resolvers.is_empty() {
-        return dns.resolvers.clone();
+        for resolver in &dns.resolvers {
+            push(resolver);
+        }
+        return out;
     }
     if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf") {
         for line in resolv.lines() {
             if let Some(server) = line.trim().strip_prefix("nameserver") {
-                let server = server.trim();
-                if !server.is_empty() {
-                    return vec![server.to_string()];
-                }
+                push(server);
             }
         }
     }
-    vec!["8.8.8.8".to_string()]
+    if out.is_empty() {
+        out.push("8.8.8.8".to_string());
+    }
+    out
 }
 
 /// Minimal DNS TXT query (UDP) for propagation checks.
@@ -1495,7 +1762,11 @@ async fn txt_query(server: &str, name: &str) -> Vec<String> {
     if socket.connect(server).await.is_err() {
         return Vec::new();
     }
-    let id = (unix_now() & 0xffff) as u16;
+    let id = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ u64::from(std::process::id())) as u16;
     let mut query = Vec::new();
     query.extend_from_slice(&id.to_be_bytes());
     query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
@@ -1513,37 +1784,104 @@ async fn txt_query(server: &str, name: &str) -> Vec<String> {
     else {
         return Vec::new();
     };
-    parse_txt_answers(&buf[..n])
+    // TC: truncated UDP answer — retry over TCP instead of
+    // trusting a partial answer set.
+    if n >= 4 && u16::from_be_bytes([buf[2], buf[3]]) & 0x0200 != 0 {
+        return txt_query_tcp(server, &query, id, name).await;
+    }
+    parse_txt_answers(&buf[..n], id, name)
 }
 
-fn parse_txt_answers(packet: &[u8]) -> Vec<String> {
+async fn txt_query_tcp(server: &str, query: &[u8], id: u16, name: &str) -> Vec<String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let exchange = async {
+        let mut stream = tokio::net::TcpStream::connect(server).await.ok()?;
+        stream
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .await
+            .ok()?;
+        stream.write_all(query).await.ok()?;
+        let mut len = [0u8; 2];
+        stream.read_exact(&mut len).await.ok()?;
+        let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+        stream.read_exact(&mut buf).await.ok()?;
+        Some(buf)
+    };
+    match tokio::time::timeout(Duration::from_secs(3), exchange).await {
+        Ok(Some(buf)) => parse_txt_answers(&buf, id, name),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_txt_answers(packet: &[u8], expected_id: u16, expected_name: &str) -> Vec<String> {
     let mut out = Vec::new();
     if packet.len() < 12 {
         return out;
     }
+    // Validate ID / QR / opcode / RCODE before trusting
+    // answers (spoofed or stale responses must not satisfy
+    // propagation).
+    if u16::from_be_bytes([packet[0], packet[1]]) != expected_id {
+        return out;
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if flags & 0x8000 == 0 || flags & 0x7800 != 0 || flags & 0x000f != 0 || flags & 0x0200 != 0 {
+        return out;
+    }
     let qd = u16::from_be_bytes([packet[4], packet[5]]) as usize;
     let an = u16::from_be_bytes([packet[6], packet[7]]) as usize;
-    let mut pos = 12usize;
-    let skip_name = |packet: &[u8], mut pos: usize| -> Option<usize> {
-        loop {
+    if qd == 0 {
+        return out;
+    }
+    fn read_name(packet: &[u8], mut pos: usize) -> Option<(String, usize)> {
+        let mut labels = Vec::new();
+        let mut next = None;
+        for _ in 0..32 {
             let len = *packet.get(pos)? as usize;
             if len == 0 {
-                return Some(pos + 1);
+                return Some((labels.join("."), next.unwrap_or(pos + 1)));
             }
             if len & 0xc0 == 0xc0 {
-                return Some(pos + 2);
+                let target = ((len & 0x3f) << 8) | *packet.get(pos + 1)? as usize;
+                if next.is_none() {
+                    next = Some(pos + 2);
+                }
+                pos = target;
+                continue;
             }
+            if len & 0xc0 != 0 {
+                return None;
+            }
+            let label = packet.get(pos + 1..pos + 1 + len)?;
+            labels.push(String::from_utf8_lossy(label).into_owned());
             pos += 1 + len;
         }
-    };
-    for _ in 0..qd {
-        let Some(next) = skip_name(packet, pos) else {
-            return out;
-        };
-        pos = next + 4;
+        None
     }
+    let expected = expected_name.trim_end_matches('.').to_ascii_lowercase();
+    let mut pos = 12usize;
+    for i in 0..qd {
+        let (name, next) = match read_name(packet, pos) {
+            Some(v) => v,
+            None => return out,
+        };
+        pos = next;
+        if pos + 4 > packet.len() {
+            return out;
+        }
+        let qtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+        let qclass = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
+        pos += 4;
+        if i == 0 && (name.to_ascii_lowercase() != expected || qtype != 16 || qclass != 1) {
+            return out;
+        }
+    }
+    // TXT owner must be the challenge name or a CNAME target
+    // of it (delegation), not an unrelated owner.
+    let mut allowed_owners = vec![expected.clone()];
+    let mut answers: Vec<(String, u16, usize, usize)> = Vec::new();
     for _ in 0..an {
-        let Some(next) = skip_name(packet, pos) else {
+        let Some((owner, next)) = read_name(packet, pos) else {
             break;
         };
         pos = next;
@@ -1556,21 +1894,36 @@ fn parse_txt_answers(packet: &[u8]) -> Vec<String> {
         if pos + rdlen > packet.len() {
             break;
         }
-        if rtype == 16 {
-            let mut value = String::new();
-            let mut inner = pos;
-            while inner < pos + rdlen {
-                let len = packet[inner] as usize;
-                inner += 1;
-                if inner + len > pos + rdlen {
-                    break;
+        if rtype == 5 {
+            if let Some((target, _)) = read_name(packet, pos) {
+                if allowed_owners.contains(&owner.to_ascii_lowercase()) {
+                    allowed_owners.push(target.to_ascii_lowercase());
                 }
-                value.push_str(&String::from_utf8_lossy(&packet[inner..inner + len]));
-                inner += len;
             }
+        }
+        answers.push((owner.to_ascii_lowercase(), rtype, pos, rdlen));
+        pos += rdlen;
+    }
+    for (owner, rtype, start, rdlen) in answers {
+        if rtype != 16 || !allowed_owners.contains(&owner) {
+            continue;
+        }
+        let mut value = String::new();
+        let mut inner = start;
+        let mut valid = true;
+        while inner < start + rdlen {
+            let len = packet[inner] as usize;
+            inner += 1;
+            if inner + len > start + rdlen {
+                valid = false;
+                break;
+            }
+            value.push_str(&String::from_utf8_lossy(&packet[inner..inner + len]));
+            inner += len;
+        }
+        if valid {
             out.push(value);
         }
-        pos += rdlen;
     }
     out
 }
@@ -1589,7 +1942,7 @@ async fn cloudflare_dns_present(
     challenge_name: &str,
     txt_value: &str,
     ttl: u32,
-) -> Result<Box<dyn FnOnce() + Send>, CoreError> {
+) -> Result<Dns01Cleanup, CoreError> {
     let dns = state.options.dns01.as_ref().unwrap();
     let api = "https://api.cloudflare.com/client/v4";
     let mut last_error = String::new();
@@ -1652,20 +2005,37 @@ async fn cloudflare_dns_present(
             .as_str()
             .unwrap_or_default()
             .to_string();
+        if record_id.is_empty() {
+            return Err(msg(
+                "acme: cloudflare dns01 create response missing record id",
+            ));
+        }
         let engine = engine.clone();
         let transport = state.transport.clone();
         return Ok(Box::new(move || {
-            common::spawn_scoped(async move {
-                let _ = engine
-                    .http_request_raw(
-                        "DELETE",
-                        &format!("{api}/zones/{zone_id}/dns_records/{record_id}"),
-                        &transport,
-                        &[("Authorization".into(), format!("Bearer {record_token}"))],
-                        None,
-                    )
-                    .await;
-            });
+            Box::pin(async move {
+                let mut last = String::new();
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_secs(attempt)).await;
+                    }
+                    match engine
+                        .http_request_raw(
+                            "DELETE",
+                            &format!("{api}/zones/{zone_id}/dns_records/{record_id}"),
+                            &transport,
+                            &[("Authorization".into(), format!("Bearer {record_token}"))],
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(response) if response.status < 300 => return Ok(()),
+                        Ok(response) => last = format!("HTTP {}", response.status),
+                        Err(error) => last = error.to_string(),
+                    }
+                }
+                Err(msg(format!("acme: cloudflare dns01 delete record: {last}")))
+            })
         }));
     }
     Err(msg(format!("acme: cloudflare dns01: {last_error}")))
@@ -1752,7 +2122,18 @@ async fn alidns_rpc(
         ("SignatureVersion".into(), "1.0".into()),
         (
             "SignatureNonce".into(),
-            format!("{}-{}", unix_now(), std::process::id()),
+            format!(
+                "{:x}-{}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+                std::process::id(),
+                {
+                    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                }
+            ),
         ),
         ("Timestamp".into(), format_rfc3339_utc(unix_now())),
         ("RegionId".into(), region),
@@ -1798,7 +2179,7 @@ async fn alidns_present(
     challenge_name: &str,
     txt_value: &str,
     ttl: u32,
-) -> Result<Box<dyn FnOnce() + Send>, CoreError> {
+) -> Result<Dns01Cleanup, CoreError> {
     let mut last_error = String::new();
     for zone in zone_candidates(challenge_name) {
         let rr = challenge_name
@@ -1822,24 +2203,91 @@ async fn alidns_present(
         {
             Ok(body) => {
                 let record_id = body["RecordId"].as_str().unwrap_or_default().to_string();
+                if record_id.is_empty() {
+                    // Created but unidentifiable: cannot clean
+                    // up, and trying the next zone would create
+                    // another record. Fail explicitly.
+                    return Err(msg(
+                        "acme: alidns AddDomainRecord response missing RecordId",
+                    ));
+                }
                 let engine = engine.clone();
                 let state = state.clone();
                 return Ok(Box::new(move || {
-                    common::spawn_scoped(async move {
-                        let _ = alidns_rpc(
-                            &engine,
-                            &state,
-                            "DeleteDomainRecord",
-                            &[("RecordId", record_id)],
-                        )
-                        .await;
-                    });
+                    Box::pin(async move {
+                        let mut last = String::new();
+                        for attempt in 0..3 {
+                            if attempt > 0 {
+                                tokio::time::sleep(Duration::from_secs(attempt)).await;
+                            }
+                            match alidns_rpc(
+                                &engine,
+                                &state,
+                                "DeleteDomainRecord",
+                                &[("RecordId", record_id.clone())],
+                            )
+                            .await
+                            {
+                                Ok(_) => return Ok(()),
+                                Err(error) => last = error.to_string(),
+                            }
+                        }
+                        Err(msg(format!("acme: alidns DeleteDomainRecord: {last}")))
+                    })
                 }));
             }
             Err(error) => last_error = error.to_string(),
         }
     }
     Err(msg(format!("acme: alidns dns01: {last_error}")))
+}
+
+/// Retry-After: delta-seconds or HTTP-date (IMF-fixdate).
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    // Wed, 21 Oct 2015 07:28:00 GMT
+    let mut parts = value.split_whitespace();
+    let _weekday = parts.next()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    if parts.next() != Some("GMT") {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let (h, m, s): (i64, i64, i64) = (
+        hms.next()?.parse().ok()?,
+        hms.next()?.parse().ok()?,
+        hms.next()?.parse().ok()?,
+    );
+    // days-from-civil (Howard Hinnant).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let at = days * 86400 + h * 3600 + m * 60 + s;
+    Some(Duration::from_secs((at - unix_now()).max(0) as u64))
 }
 
 fn format_rfc3339_utc(unix: i64) -> String {
@@ -1887,13 +2335,22 @@ impl AcmeClient {
         state.storage.ensure_dir()?;
         let account_key = if !state.options.account_key.is_empty() {
             SigningKey::from_pem(&state.options.account_key.0)?
-        } else if let Ok(pem) = std::fs::read_to_string(state.storage.account_key_path()) {
-            SigningKey::from_pem(&pem)?
         } else {
-            let key = SigningKey::generate(KeyKind::P256)?;
-            write_private(&state.storage.account_key_path(), &key.to_pem())
-                .map_err(|e| msg(format!("store ACME account key: {e}")))?;
-            key
+            match std::fs::read_to_string(state.storage.account_key_path()) {
+                Ok(pem) => SigningKey::from_pem(&pem)?,
+                // Only a missing key generates a new account
+                // identity; permission/IO errors must not
+                // silently rotate the account key.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let key = SigningKey::generate(KeyKind::P256)?;
+                    write_private(&state.storage.account_key_path(), &key.to_pem())
+                        .map_err(|e| msg(format!("store ACME account key: {e}")))?;
+                    key
+                }
+                Err(error) => {
+                    return Err(msg(format!("read ACME account key: {error}")));
+                }
+            }
         };
         let account_url = std::fs::read_to_string(state.storage.account_meta_path())
             .ok()
@@ -2014,10 +2471,7 @@ impl AcmeClient {
                 *self.nonce.lock().unwrap() = None;
                 continue;
             }
-            let retry_after = response
-                .header("retry-after")
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .map(Duration::from_secs);
+            let retry_after = response.header("retry-after").and_then(parse_retry_after);
             return Ok(AcmeResponse {
                 status: response.status,
                 location: response.location.clone(),
@@ -2121,6 +2575,12 @@ impl AcmeClient {
         let url = self.directory_field("newAccount")?;
         let response = self.post(&url, Some(&payload)).await?;
         self.check(&response, "new account")?;
+        if response.json["status"].as_str() != Some("valid") {
+            return Err(msg(format!(
+                "acme: new account status is not valid: {}",
+                response.json["status"].as_str().unwrap_or_default()
+            )));
+        }
         let account_url = response
             .location
             .clone()
@@ -2131,10 +2591,19 @@ impl AcmeClient {
             "account_url": account_url,
             "email": options.email,
         });
-        let _ = write_private(
+        if let Err(error) = write_private(
             &self.state.storage.account_meta_path(),
             &serde_json::to_string_pretty(&meta).unwrap_or_default(),
-        );
+        ) {
+            // Account exists server-side; failing to persist
+            // its URL only costs a re-registration next start,
+            // but it must be visible, not silent.
+            self.engine.log_tagged(
+                common::LogLevel::Warn,
+                "certificate-provider",
+                format!("acme: store account metadata: {error}"),
+            );
+        }
         Ok(account_url)
     }
 
@@ -2163,6 +2632,48 @@ impl AcmeClient {
     /// Obtain a certificate for the configured domains.
     /// Returns (certificate PEM chain, private key PEM).
     async fn obtain(&self) -> Result<(String, String), CoreError> {
+        // RAII: challenge material is single-use and must be
+        // cleared on success, error, and cancellation alike.
+        // Snapshot existing keys: drop removes only entries
+        // inserted by this obtain, never another flow's.
+        struct ChallengeGuard {
+            state: Arc<ProviderState>,
+            tokens: std::collections::HashSet<String>,
+            certs: std::collections::HashSet<String>,
+        }
+        impl Drop for ChallengeGuard {
+            fn drop(&mut self) {
+                self.state
+                    .http_tokens
+                    .lock()
+                    .unwrap()
+                    .retain(|key, _| self.tokens.contains(key));
+                self.state
+                    .challenge_certs
+                    .write()
+                    .unwrap()
+                    .retain(|key, _| self.certs.contains(key));
+            }
+        }
+        let _challenge_guard = ChallengeGuard {
+            tokens: self
+                .state
+                .http_tokens
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect(),
+            certs: self
+                .state
+                .challenge_certs
+                .read()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect(),
+            state: self.state.clone(),
+        };
         self.ensure_account().await?;
         let options = &self.state.options;
         let identifiers: Vec<Value> = options
@@ -2189,14 +2700,26 @@ impl AcmeClient {
             .ok_or_else(|| msg("acme: new order response missing Location"))?;
         let mut order = response.json;
         // Authorizations.
-        let authz_urls: Vec<String> = order["authorizations"]
-            .as_array()
-            .map(|urls| {
+        // Strict: authorizations must be an array of
+        // non-empty strings (empty array is legal: order
+        // already authorized). Silently dropping malformed
+        // entries would skip required challenges.
+        let authz_urls: Vec<String> = match order["authorizations"].as_array() {
+            Some(urls)
+                if urls
+                    .iter()
+                    .all(|u| u.as_str().is_some_and(|s| !s.trim().is_empty())) =>
+            {
                 urls.iter()
-                    .filter_map(|u| u.as_str().map(str::to_string))
+                    .map(|u| u.as_str().unwrap().to_string())
                     .collect()
-            })
-            .unwrap_or_default();
+            }
+            _ => {
+                return Err(msg(
+                    "acme: order authorizations must be an array of non-empty strings",
+                ));
+            }
+        };
         let mut cleanups: Vec<Dns01Record> = Vec::new();
         let result = async {
             for authz_url in &authz_urls {
@@ -2236,14 +2759,9 @@ impl AcmeClient {
             )))
         }
         .await;
-        for record in cleanups {
-            if let Some(cleanup) = record.cleanup {
-                cleanup();
-            }
+        for record in &mut cleanups {
+            record.cleanup_async().await;
         }
-        // Challenge material is single-use.
-        self.state.http_tokens.lock().unwrap().clear();
-        self.state.challenge_certs.write().unwrap().clear();
         result
     }
 
@@ -2271,7 +2789,9 @@ impl AcmeClient {
                 response
                     .retry_after
                     .unwrap_or(Duration::from_secs(2))
-                    .min(Duration::from_secs(10)),
+                    // Local cap 60s: never shorten a server
+                    // wait below this bound.
+                    .min(Duration::from_secs(60)),
             )
             .await;
         }
@@ -2287,6 +2807,16 @@ impl AcmeClient {
         let authz = response.json;
         if authz["status"].as_str() == Some("valid") {
             return Ok(());
+        }
+        if matches!(
+            authz["status"].as_str(),
+            Some("invalid" | "expired" | "deactivated" | "revoked")
+        ) {
+            return Err(msg(format!(
+                "acme: authorization {} for {}",
+                authz["status"].as_str().unwrap_or_default(),
+                authz["identifier"]["value"].as_str().unwrap_or_default()
+            )));
         }
         let domain = authz["identifier"]["value"]
             .as_str()
@@ -2378,7 +2908,7 @@ impl AcmeClient {
             self.check(&response, "poll authorization")?;
             match response.json["status"].as_str() {
                 Some("valid") => return Ok(()),
-                Some("invalid") => {
+                Some("invalid" | "expired" | "deactivated" | "revoked") => {
                     let detail = response.json["challenges"]
                         .as_array()
                         .and_then(|challenges| {
@@ -2389,7 +2919,8 @@ impl AcmeClient {
                         .unwrap_or_default()
                         .to_string();
                     return Err(msg(format!(
-                        "acme: authorization invalid for {domain}: {detail}"
+                        "acme: authorization {} for {domain}: {detail}",
+                        response.json["status"].as_str().unwrap_or_default()
                     )));
                 }
                 _ => {}
@@ -2403,7 +2934,9 @@ impl AcmeClient {
                 response
                     .retry_after
                     .unwrap_or(Duration::from_secs(2))
-                    .min(Duration::from_secs(10)),
+                    // Local cap 60s: never shorten a server
+                    // wait below this bound.
+                    .min(Duration::from_secs(60)),
             )
             .await;
         }
@@ -2693,9 +3226,11 @@ async fn obtain_and_store(
     engine: &Arc<Engine>,
     state: &Arc<ProviderState>,
 ) -> Result<(), CoreError> {
-    // Another process/instance may have renewed into the same
-    // storage meanwhile (origin_ca issueAndStoreCertificate
-    // re-checks the cache under lock).
+    // Serialize issuance per provider; re-check the cache
+    // inside the lock (another task/process may have
+    // renewed meanwhile: origin_ca issueAndStoreCertificate
+    // re-checks under lock).
+    let _obtain_guard = state.obtain_lock.lock().await;
     if state.load_cached() && !state.needs_obtain() {
         return Ok(());
     }
@@ -2714,6 +3249,7 @@ async fn obtain_and_store(
         "provider": state.options.acme_provider,
         "profile": state.options.profile,
     });
+    state.validate_issued(&cert_pem, &key_pem)?;
     state.storage.store(&cert_pem, &key_pem, &meta)?;
     let leaf = state.set_current(&cert_pem, &key_pem)?;
     engine.log_tagged(
@@ -2745,7 +3281,7 @@ async fn obtain_and_store(
 /// Renewal loop (certmagic maintain / origin_ca refreshLoop):
 /// sleep until the renewal window, retry failures with
 /// 1m..1h backoff, re-check at least every 6h (ARI).
-fn spawn_renewal(engine: Arc<Engine>, state: Arc<ProviderState>) {
+fn spawn_renewal(engine: std::sync::Weak<Engine>, state: Arc<ProviderState>) {
     common::spawn_scoped(async move {
         let mut retry_delay: Option<Duration> = None;
         loop {
@@ -2767,6 +3303,12 @@ fn spawn_renewal(engine: Arc<Engine>, state: Arc<ProviderState>) {
                 }
             };
             tokio::time::sleep(wait).await;
+            // Weak: the loop must not keep Engine alive past
+            // its last external reference (idle_timeout is
+            // not a lifetime bound).
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
             if !state.needs_obtain() && retry_delay.is_none() {
                 // ARI re-check on the periodic wake.
                 if state.options.provider_type == "acme" {
@@ -2878,17 +3420,18 @@ fn spawn_tailscale_cert_fetch(
                         provider.endpoint_tag, status.state
                     )));
                 }
-                let mut count = 0;
+                // Build the replacement table first: a
+                // partial fetch failure must not leave a
+                // mixed old/new table (or drop domains the
+                // endpoint no longer lists only on success).
+                let mut fresh = HashMap::new();
                 for domain in &status.cert_domains {
                     let (cert_pem, key_pem) = node.cert_pair(domain).await?;
                     let certified = certified_key(&cert_pem, &key_pem)?;
-                    provider
-                        .certs
-                        .write()
-                        .unwrap()
-                        .insert(domain.to_ascii_lowercase(), certified);
-                    count += 1;
+                    fresh.insert(domain.to_ascii_lowercase(), certified);
                 }
+                let count = fresh.len();
+                *provider.certs.write().unwrap() = fresh;
                 Ok::<usize, CoreError>(count)
             }
             .await;
@@ -2978,7 +3521,11 @@ impl Engine {
                     endpoint_tag: job.options.endpoint.clone(),
                     certs: RwLock::new(HashMap::new()),
                 });
-                transport::cert_provider::register(&job.registry_key, provider.clone());
+                transport::cert_provider::register_for_scope(
+                    self.scope.id(),
+                    &job.registry_key,
+                    provider.clone(),
+                );
                 spawn_tailscale_cert_fetch(self, provider, job.options.tag.clone());
                 continue;
             }
@@ -3002,6 +3549,8 @@ impl Engine {
                 challenge_certs: RwLock::new(HashMap::new()),
                 http_tokens: Arc::new(Mutex::new(HashMap::new())),
                 listeners_started: Mutex::new(false),
+                challenge_admission: Arc::new(tokio::sync::Semaphore::new(32)),
+                obtain_lock: tokio::sync::Mutex::new(()),
                 ari_renew_at: Mutex::new(None),
             });
             state.storage.ensure_dir().map_err(|e| {
@@ -3010,7 +3559,11 @@ impl Engine {
                     state.options.provider_type
                 ))
             })?;
-            transport::cert_provider::register(&job.registry_key, state.clone());
+            transport::cert_provider::register_for_scope(
+                self.scope.id(),
+                &job.registry_key,
+                state.clone(),
+            );
             let cached = state.load_cached();
             if state.options.provider_type == "cloudflare-origin-ca" {
                 if !cached {
@@ -3054,7 +3607,7 @@ impl Engine {
                     }
                 });
             }
-            spawn_renewal(self.clone(), state);
+            spawn_renewal(Arc::downgrade(self), state);
         }
         Ok(())
     }
@@ -3063,6 +3616,314 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_update_retains_previous_in_memory_certificate() {
+        // 84: retained semantics — a failed renewal/update
+        // must keep serving the previous in-memory cert.
+        let options = option::parse(
+            r#"{"certificate_providers":[{"type":"acme","tag":"a",
+                "domain":["example.com"]}],
+                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        let engine = Arc::new(Engine::new(options));
+        let provider = engine.options.certificate_providers[0].clone();
+        let transport = engine
+            .resolve_http_client_direct(&provider.http_client)
+            .unwrap();
+        let state = ProviderState {
+            storage: ProviderStorage::new(&provider),
+            options: provider,
+            transport,
+            current: RwLock::new(None),
+            leaf: RwLock::new(None),
+            challenge_certs: RwLock::new(HashMap::new()),
+            http_tokens: Arc::new(Mutex::new(HashMap::new())),
+            listeners_started: Mutex::new(false),
+            challenge_admission: Arc::new(tokio::sync::Semaphore::new(32)),
+            obtain_lock: tokio::sync::Mutex::new(()),
+            ari_renew_at: Mutex::new(None),
+        };
+        let key_a = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert_a = rcgen::CertificateParams::new(vec!["example.com".to_string()])
+            .unwrap()
+            .self_signed(&key_a)
+            .unwrap();
+        state
+            .set_current(&cert_a.pem(), &key_a.serialize_pem())
+            .unwrap();
+        let before = state.current.read().unwrap().clone().unwrap();
+        let key_b = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        assert!(state
+            .set_current(&cert_a.pem(), &key_b.serialize_pem())
+            .is_err());
+        let after = state.current.read().unwrap().clone().unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
+    }
+
+    #[test]
+    fn eab_jws_protocol_shape() {
+        // RFC 8555 7.3.4: HS256, protected kid+url, payload
+        // is the account public JWK, signature verifies.
+        let options = option::parse(
+            r#"{"certificate_providers":[{"type":"acme","tag":"a",
+                "domain":["example.com"]}],
+                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        let engine = Arc::new(Engine::new(options));
+        let provider = engine.options.certificate_providers[0].clone();
+        let transport = engine
+            .resolve_http_client_direct(&provider.http_client)
+            .unwrap();
+        let state = Arc::new(ProviderState {
+            storage: ProviderStorage::new(&provider),
+            options: provider,
+            transport,
+            current: RwLock::new(None),
+            leaf: RwLock::new(None),
+            challenge_certs: RwLock::new(HashMap::new()),
+            http_tokens: Arc::new(Mutex::new(HashMap::new())),
+            listeners_started: Mutex::new(false),
+            challenge_admission: Arc::new(tokio::sync::Semaphore::new(32)),
+            obtain_lock: tokio::sync::Mutex::new(()),
+            ari_renew_at: Mutex::new(None),
+        });
+        let client = AcmeClient {
+            engine: engine.as_ref().clone(),
+            state,
+            directory_url: "https://ca.example/directory".to_string(),
+            directory: json!({"newAccount": "https://ca.example/new-account"}),
+            nonce: Mutex::new(None),
+            account_key: SigningKey::generate(KeyKind::P256).unwrap(),
+            account_url: Mutex::new(None),
+        };
+        let mac_key = b"0123456789abcdef0123456789abcdef";
+        let jws = client.eab_jws("kid-1", &b64url(mac_key)).unwrap();
+        let protected: Value =
+            serde_json::from_slice(&b64_decode(jws["protected"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(protected["alg"], "HS256");
+        assert_eq!(protected["kid"], "kid-1");
+        assert_eq!(protected["url"], "https://ca.example/new-account");
+        let payload: Value =
+            serde_json::from_slice(&b64_decode(jws["payload"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(payload["kty"], "EC");
+        let signing_input = format!(
+            "{}.{}",
+            jws["protected"].as_str().unwrap(),
+            jws["payload"].as_str().unwrap()
+        );
+        assert_eq!(
+            b64_decode(jws["signature"].as_str().unwrap()).unwrap(),
+            hmac_sha256(mac_key, signing_input.as_bytes())
+        );
+        assert!(client.eab_jws("kid-1", "!!!not-base64!!!").is_err());
+    }
+
+    #[test]
+    fn validate_issued_rejects_bad_responses() {
+        // 85: acceptance before store — wrong SAN, expired,
+        // not-yet-valid, mismatched key all rejected.
+        let options = option::parse(
+            r#"{"certificate_providers":[{"type":"acme","tag":"a",
+                "domain":["example.com"]}],
+                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        let engine = Arc::new(Engine::new(options));
+        let provider = engine.options.certificate_providers[0].clone();
+        let transport = engine
+            .resolve_http_client_direct(&provider.http_client)
+            .unwrap();
+        let state = ProviderState {
+            storage: ProviderStorage::new(&provider),
+            options: provider,
+            transport,
+            current: RwLock::new(None),
+            leaf: RwLock::new(None),
+            challenge_certs: RwLock::new(HashMap::new()),
+            http_tokens: Arc::new(Mutex::new(HashMap::new())),
+            listeners_started: Mutex::new(false),
+            challenge_admission: Arc::new(tokio::sync::Semaphore::new(32)),
+            obtain_lock: tokio::sync::Mutex::new(()),
+            ari_renew_at: Mutex::new(None),
+        };
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let good = rcgen::CertificateParams::new(vec!["example.com".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        assert!(state
+            .validate_issued(&good.pem(), &key.serialize_pem())
+            .is_ok());
+        let wrong_san = rcgen::CertificateParams::new(vec!["other.example".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        assert!(state
+            .validate_issued(&wrong_san.pem(), &key.serialize_pem())
+            .is_err());
+        // Wildcard SAN covers one label; a single-name SAN
+        // must not satisfy a wildcard request (79).
+        let mut expired_params =
+            rcgen::CertificateParams::new(vec!["example.com".to_string()]).unwrap();
+        expired_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        expired_params.not_after = rcgen::date_time_ymd(2020, 1, 2);
+        let expired = expired_params.self_signed(&key).unwrap();
+        assert!(state
+            .validate_issued(&expired.pem(), &key.serialize_pem())
+            .is_err());
+        let mut future_params =
+            rcgen::CertificateParams::new(vec!["example.com".to_string()]).unwrap();
+        future_params.not_before = rcgen::date_time_ymd(2999, 1, 1);
+        future_params.not_after = rcgen::date_time_ymd(2999, 1, 2);
+        let future = future_params.self_signed(&key).unwrap();
+        assert!(state
+            .validate_issued(&future.pem(), &key.serialize_pem())
+            .is_err());
+        let other_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        assert!(state
+            .validate_issued(&good.pem(), &other_key.serialize_pem())
+            .is_err());
+    }
+
+    #[test]
+    fn certified_key_rejects_mismatched_pair() {
+        // 81: cert A + key B must error at load, not handshake.
+        let key_a = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert_a = rcgen::CertificateParams::new(vec!["example.com".to_string()])
+            .unwrap()
+            .self_signed(&key_a)
+            .unwrap();
+        let key_b = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        assert!(certified_key(&cert_a.pem(), &key_a.serialize_pem()).is_ok());
+        let err = certified_key(&cert_a.pem(), &key_b.serialize_pem())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not match"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn dns01_record_drop_cleans_up_and_txt_answers_validated() {
+        // RAII: dropping (propagation failure / cancel) runs
+        // cleanup exactly once.
+        let cleaned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let counter = cleaned.clone();
+            let _record = Dns01Record {
+                cleanup: Some(Box::new(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async { Ok(()) })
+                })),
+                engine: std::sync::Weak::new(),
+            };
+        }
+        // Drop spawns the cleanup; let it run.
+        for _ in 0..50 {
+            if cleaned.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(cleaned.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Build a TXT response for _acme-challenge.example.com.
+        fn name_wire(name: &str) -> Vec<u8> {
+            let mut out = Vec::new();
+            for label in name.split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+            out
+        }
+        let qname = "_acme-challenge.example.com";
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&0x1234u16.to_be_bytes());
+        packet.extend_from_slice(&0x8180u16.to_be_bytes());
+        packet.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0]);
+        packet.extend(name_wire(qname));
+        packet.extend_from_slice(&[0, 16, 0, 1]);
+        packet.extend_from_slice(&[0xc0, 0x0c]); // owner = question
+        packet.extend_from_slice(&[0, 16, 0, 1, 0, 0, 0, 60, 0, 4, 3]);
+        packet.extend_from_slice(b"abc");
+        assert_eq!(
+            parse_txt_answers(&packet, 0x1234, qname),
+            vec!["abc".to_string()]
+        );
+        // Wrong ID, QR clear, RCODE, wrong question: rejected.
+        assert!(parse_txt_answers(&packet, 0x9999, qname).is_empty());
+        let mut bad = packet.clone();
+        bad[2] = 0x01;
+        assert!(parse_txt_answers(&bad, 0x1234, qname).is_empty());
+        let mut bad = packet.clone();
+        bad[3] = 0x83;
+        assert!(parse_txt_answers(&bad, 0x1234, qname).is_empty());
+        assert!(parse_txt_answers(&packet, 0x1234, "other.example.com").is_empty());
+        let mut bad = packet.clone();
+        bad[2] |= 0x02; // TC
+        assert!(parse_txt_answers(&bad, 0x1234, qname).is_empty());
+        // Retry-After delta + HTTP-date (past date = 0).
+        assert_eq!(parse_retry_after("30"), Some(Duration::from_secs(30)));
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after("soon"), None);
+    }
+
+    #[test]
+    fn store_is_atomic_and_preserves_previous_on_failure() {
+        // 64: version-dir + pointer switch; a failed store
+        // must not destroy the previous certificate, and
+        // private keys are 0600 from creation.
+        let dir = std::env::temp_dir().join(format!(
+            "nc-cert-store-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let storage = ProviderStorage {
+            dir: dir.clone(),
+            names_key: "example_com".to_string(),
+        };
+        storage.store("CERT1", "KEY1", &json!({"v": 1})).unwrap();
+        assert_eq!(
+            storage.load(),
+            Some(("CERT1".to_string(), "KEY1".to_string()))
+        );
+        storage.store("CERT2", "KEY2", &json!({"v": 2})).unwrap();
+        assert_eq!(
+            storage.load(),
+            Some(("CERT2".to_string(), "KEY2".to_string()))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(storage.key_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Force the next store to fail before the switch:
+        // versions path becomes a regular file.
+        let versions = dir.join("example_com.versions");
+        std::fs::remove_dir_all(&versions).unwrap();
+        std::fs::write(&versions, b"blocked").unwrap();
+        assert!(storage.store("CERT3", "KEY3", &json!({"v": 3})).is_err());
+        assert_eq!(
+            storage.load(),
+            Some(("CERT2".to_string(), "KEY2".to_string())),
+            "failed store destroyed previous certificate"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn keys_jwk_thumbprint_and_pem_roundtrip() {
@@ -3135,6 +3996,25 @@ mod tests {
             parse_rfc3339("2026-12-20T17:00:00+08:00"),
             parse_rfc3339("2026-12-20T09:00:00Z")
         );
+        // 79: wildcard matching is one-directional (SAN
+        // pattern -> requested name), never the reverse.
+        assert!(!name_matches("a.example.test", "*.example.test"));
+        assert!(name_matches("*.example.test", "*.example.test"));
+        // 80: not-yet-valid leaf needs obtain/renewal.
+        let future = LeafInfo {
+            not_before: 100 * 86400,
+            not_after: 190 * 86400,
+            ..LeafInfo {
+                not_before: 0,
+                not_after: 0,
+                dns_names: vec![],
+                ip_names: vec![],
+                common_name: String::new(),
+                public_key_oid: vec![],
+                serial_der: vec![],
+            }
+        };
+        assert!(should_renew(&future, 50 * 86400));
         assert!(name_matches("*.example.test", "a.example.test"));
         assert!(!name_matches("*.example.test", "a.b.example.test"));
         assert!(!name_matches("*.example.test", "example.test"));
@@ -3257,6 +4137,8 @@ mod tests {
             challenge_certs: RwLock::new(HashMap::new()),
             http_tokens: Arc::new(Mutex::new(HashMap::new())),
             listeners_started: Mutex::new(false),
+            challenge_admission: Arc::new(tokio::sync::Semaphore::new(32)),
+            obtain_lock: tokio::sync::Mutex::new(()),
             ari_renew_at: Mutex::new(None),
         });
         let (cert_pem, key_pem) = origin_ca_obtain_at(

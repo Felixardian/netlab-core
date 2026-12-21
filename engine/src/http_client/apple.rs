@@ -245,7 +245,13 @@ mod darwin {
             }
             let chunk = std::slice::from_raw_parts(bytes, length);
             if let Some(state) = task_states().lock().unwrap().get_mut(&(task as usize)) {
-                state.body.extend_from_slice(chunk);
+                if state.body.len().saturating_add(chunk.len()) <= MAX_HTTP_RESPONSE_BODY + 1 {
+                    state.body.extend_from_slice(chunk);
+                } else if state.body.len() <= MAX_HTTP_RESPONSE_BODY {
+                    // Sentinel past the cap: finish_response
+                    // rejects instead of growing unbounded.
+                    state.body.resize(MAX_HTTP_RESPONSE_BODY + 1, 0);
+                }
             }
         }
     }

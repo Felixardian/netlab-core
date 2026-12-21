@@ -402,6 +402,15 @@ impl Engine {
             .recv_response()
             .await
             .map_err(|e| msg(format!("http3 response: {e}")))?;
+        if response
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|len| len > MAX_HTTP_RESPONSE_BODY)
+        {
+            return Err(msg("http client: response body too large"));
+        }
         let mut body = Vec::new();
         if spec.method != "HEAD" {
             while let Some(chunk) = stream
@@ -410,7 +419,7 @@ impl Engine {
                 .map_err(|e| msg(format!("http3 body: {e}")))?
             {
                 use bytes::Buf;
-                body.extend_from_slice(chunk.chunk());
+                extend_body_capped(&mut body, chunk.chunk())?;
             }
         }
         let mut response =

@@ -97,6 +97,7 @@ impl TimeOffsetState {
 }
 
 struct EngineScopeInner {
+    id: u64,
     time: TimeOffsetState,
     cert_store: RwLock<Option<Arc<dyn CertRootsProvider>>>,
     /// Task registry + cancellation for the current engine
@@ -137,12 +138,22 @@ impl EngineScope {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(EngineScopeInner {
+                id: {
+                    static NEXT: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                },
                 time: TimeOffsetState::new(),
                 cert_store: RwLock::new(None),
                 tasks: RwLock::new(Arc::new(crate::tasks::TaskTracker::new())),
                 udp_global: Arc::new(crate::tasks::UdpGate::new(1024)),
             }),
         }
+    }
+
+    /// Unique per-engine identity (registry isolation).
+    pub fn id(&self) -> u64 {
+        self.inner.id
     }
 
     /// Install this engine's certificate store (box.go

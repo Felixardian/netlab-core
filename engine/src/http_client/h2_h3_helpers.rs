@@ -153,12 +153,21 @@ pub(crate) async fn http2_exchange(
         .await
         .map_err(|e| msg(format!("http2 response: {e}")))?;
     let (parts, mut recv_stream) = response.into_parts();
+    if parts
+        .headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|len| len > MAX_HTTP_RESPONSE_BODY)
+    {
+        return Err(msg("http client: response body too large"));
+    }
     let mut body = Vec::new();
     if spec.method != "HEAD" {
         while let Some(chunk) = recv_stream.data().await {
             let chunk = chunk.map_err(|e| msg(format!("http2 body: {e}")))?;
             let _ = recv_stream.flow_control().release_capacity(chunk.len());
-            body.extend_from_slice(&chunk);
+            extend_body_capped(&mut body, &chunk)?;
         }
     }
     Ok(response_from_headers(

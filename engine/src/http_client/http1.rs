@@ -157,10 +157,16 @@ pub(crate) async fn read_http1_response(
         let chunked =
             get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
         let content_length: Option<usize> = get("content-length").and_then(|v| v.parse().ok());
+        if !no_body && content_length.is_some_and(|len| len > MAX_HTTP_RESPONSE_BODY) {
+            return Err(msg("http client: response body too large"));
+        }
         let (body, reusable) = if no_body {
             (Vec::new(), !connection_close)
         } else if chunked {
             loop {
+                if buf.len() > MAX_HTTP_RESPONSE_BODY + 64 * 1024 {
+                    return Err(msg("http client: response body too large"));
+                }
                 if let Some((decoded, consumed)) = decode_chunked(buf) {
                     buf.drain(..consumed);
                     break (decoded, !connection_close);
@@ -187,7 +193,7 @@ pub(crate) async fn read_http1_response(
                 let mut chunk = [0u8; 8192];
                 match stream.read(&mut chunk).await {
                     Ok(0) => break,
-                    Ok(n) => body.extend_from_slice(&chunk[..n]),
+                    Ok(n) => extend_body_capped(&mut body, &chunk[..n])?,
                     Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                     Err(e) => return Err(e.into()),
                 }
@@ -226,6 +232,13 @@ pub(crate) fn decode_chunked(body: &[u8]) -> Option<(Vec<u8>, usize)> {
             let trailer_end = rest.windows(4).position(|w| w == b"\r\n\r\n")?;
             return Some((out, body.len() - rest.len() + trailer_end + 4));
         }
+        if size > MAX_HTTP_RESPONSE_BODY || out.len().saturating_add(size) > MAX_HTTP_RESPONSE_BODY
+        {
+            // Oversized chunk: never completes; the caller's
+            // buffered-length cap errors out instead of
+            // allocating the decoded body.
+            return None;
+        }
         if rest.len() < size + 2 {
             return None;
         }
@@ -245,6 +258,9 @@ pub(crate) fn finish_response(
     if client_accept_encoding {
         return Ok(());
     }
+    if response.body.len() > MAX_HTTP_RESPONSE_BODY {
+        return Err(msg("http client: response body too large"));
+    }
     let body = std::mem::take(&mut response.body);
     response.body = match encoding.trim().to_ascii_lowercase().as_str() {
         "" | "identity" => body,
@@ -252,20 +268,30 @@ pub(crate) fn finish_response(
             use std::io::Read as _;
             let mut decoded = Vec::new();
             flate2::read::GzDecoder::new(&body[..])
+                .take(MAX_HTTP_RESPONSE_BODY as u64 + 1)
                 .read_to_end(&mut decoded)
                 .map_err(|e| msg(format!("http client: gzip decode: {e}")))?;
+            if decoded.len() > MAX_HTTP_RESPONSE_BODY {
+                return Err(msg("http client: response body too large"));
+            }
             decoded
         }
         "deflate" => {
             use std::io::Read as _;
             let mut decoded = Vec::new();
             flate2::read::ZlibDecoder::new(&body[..])
+                .take(MAX_HTTP_RESPONSE_BODY as u64 + 1)
                 .read_to_end(&mut decoded)
                 .or_else(|_| {
                     decoded.clear();
-                    flate2::read::DeflateDecoder::new(&body[..]).read_to_end(&mut decoded)
+                    flate2::read::DeflateDecoder::new(&body[..])
+                        .take(MAX_HTTP_RESPONSE_BODY as u64 + 1)
+                        .read_to_end(&mut decoded)
                 })
                 .map_err(|e| msg(format!("http client: deflate decode: {e}")))?;
+            if decoded.len() > MAX_HTTP_RESPONSE_BODY {
+                return Err(msg("http client: response body too large"));
+            }
             decoded
         }
         _ => body,

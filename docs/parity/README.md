@@ -568,3 +568,75 @@ over-fair-share inbound next, then LRU) with eviction
 counters (UdpSessions::stats). XUDP unknown option bits and
 End/KeepAlive metadata rejected on client parse, stream read
 and VLESS server loop; error bit without data closes.
+
+
+Addendum 2026-12-22 (external review 62-64 + ACME):
+HTTP client response bodies capped at 32MiB on every
+engine (H1 content-length pre-check/chunked/close, H2/H3
+content-length pre-check + cumulative, apple callback),
+transparent gzip/deflate output capped at the same bound
+(decompression-bomb guard). Certificate renewal loop and
+HTTP-01/TLS-ALPN-01 challenge listeners hold Weak<Engine>
+(liveness tick breaks accept loops) instead of pinning the
+Engine; challenge connections share a 32-permit admission
+semaphore with 10s read/handshake timeouts and a 16KiB
+complete-head read. Certificate storage is a version-dir
++ atomic pointer-rename transaction (failed store keeps
+the previous certificate; legacy flat files still written
+best-effort and load falls back to them); private files
+are created 0600 with no umask window. DNS-01 TXT cleanup
+is RAII (propagation failure / obtain cancel delete the
+record); propagation TXT responses validate ID/QR/opcode/
+RCODE/question and answer owner (CNAME delegation allowed).
+GeoIP/GeoSite (65/66) not changed by user decision:
+official sing-box removed them in 1.12 in favour of
+rule-sets; the legacy route.geoip/geosite entry remains a
+retained superset, unmodified in this batch.
+ACME follow-ups (71-81, classified before fixing):
+DNS-01 cleanup is awaited with provider-side retry and
+failure logging (RAII spawn only on cancellation);
+AliDNS nonce is nanos+pid+sequence and empty RecordId /
+Cloudflare record id errors explicitly; Tailscale cert
+table swaps whole only on full fetch success; certificate
+provider registry is keyed (engine_id, key) via
+EngineScope id and unregistered on Engine drop (multi-
+engine library use must not collide on tag); challenge
+material clears via RAII guard on cancel; issuance is
+serialized per provider with cache re-check inside the
+lock; inline provider key digests all non-secret fields
+(secrets excluded by explicit design — credential
+rotation reuses runtime identity); wildcard SAN matching
+is one-directional; not-yet-valid (NotBefore) leaves are
+rejected/renewed; cert/key pair mismatch fails at load
+(SPKI comparison), not handshake. 78 (hot update) had no
+defect and is retained unchanged.
+82 is the same storage-atomicity issue as 64 (fixed by
+version-dir switch); 83 multi-process shared directory is
+conditional — versioned storage bounds it (unique version
+dirs, pointer last-writer-wins, pair-validated load), no
+cross-process lock added; 84/88/89 are not defects
+(previous in-memory certificate retained on failure,
+test-confirmed); 85 issuance acceptance (pair, SAN
+one-directional coverage, validity window incl. NotBefore
+= 87) runs before store for ACME and Origin CA alike,
+with negative tests (90).
+
+- 94/95/97/98 + account: system nameservers all collected
+  deduplicated; DNS TC answers rejected and retried over
+  TCP; Retry-After accepts delta-seconds and HTTP-date,
+  poll wait capped only by explicit local 60s bound;
+  authorization expired/deactivated/revoked fail
+  immediately; newAccount status must be valid, account
+  metadata write failure logged, account key regenerated
+  only on NotFound; EAB JWS protocol test added. 96
+  revoked, unchanged. ToS unchanged (official same).
+  Order authorizations strictly validated (array of
+  non-empty strings, empty allowed); ChallengeGuard
+  removes only entries inserted by its own obtain.
+  Certificate renewal/challenge-listener/first-obtain
+  tasks all spawn via common::spawn_scoped, which
+  registers them in the engine TaskTracker (3865d51);
+  close_tasks aborts them and wait_tasks bounds shutdown,
+  on top of the Weak<Engine> references. Tailscale table
+  replacement is item 73, already done; EngineScope
+  registry isolation retained as implemented.

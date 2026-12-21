@@ -57,6 +57,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Unified response-body cap for every engine (H1/H2/H3/
+/// apple) and for transparent decompression output. Matches
+/// the provider fetch cap (engine/src/provider.rs 32MiB):
+/// subscriptions/rule-sets/cert downloads fit, unbounded
+/// remote bodies do not exhaust memory.
+pub(crate) const MAX_HTTP_RESPONSE_BODY: usize = 32 << 20;
+
+pub(crate) fn extend_body_capped(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), CoreError> {
+    if body.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BODY {
+        return Err(msg("http client: response body too large"));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
 // Split into submodules below (move-only refactor); the
 // glob re-exports keep every `crate::...` path unchanged.
 mod apple;

@@ -173,3 +173,36 @@ fn apple_engine_validation_matches_official() {
     assert_eq!(super::tls_version_code("1.3"), Some(0x0304));
     assert_eq!(super::tls_version_code("2.0"), None);
 }
+
+#[test]
+fn response_body_cap_enforced() {
+    // 62: unified 32MiB cap (provider fetch cap parity).
+    let mut body = vec![0u8; super::MAX_HTTP_RESPONSE_BODY];
+    assert!(super::extend_body_capped(&mut body, b"x").is_err());
+    assert_eq!(body.len(), super::MAX_HTTP_RESPONSE_BODY);
+    // Decompression output cap: gzip bomb of zeros.
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder
+        .write_all(&vec![0u8; super::MAX_HTTP_RESPONSE_BODY + 1])
+        .unwrap();
+    let compressed = encoder.finish().unwrap();
+    assert!(compressed.len() < super::MAX_HTTP_RESPONSE_BODY);
+    let mut response = super::HttpResponse {
+        status: 200,
+        reason: String::new(),
+        etag: String::new(),
+        location: None,
+        subscription: None,
+        body: compressed,
+        content_encoding: "gzip".to_string(),
+        headers: Vec::new(),
+    };
+    let err = super::finish_response(&mut response, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("response body too large"), "{err}");
+    // Chunked decoder refuses oversized chunk declarations.
+    let header = format!("{:x}\r\n", super::MAX_HTTP_RESPONSE_BODY + 1);
+    assert!(super::decode_chunked(header.as_bytes()).is_none());
+}
