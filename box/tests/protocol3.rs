@@ -440,7 +440,13 @@ async fn read_record(raw: &mut TcpStream) -> Option<Vec<u8>> {
 }
 
 async fn shadowtls_v3_server(password: &'static str) -> u16 {
-    let config = tls_server_config(false);
+    shadowtls_v3_server_tls(password, false).await
+}
+
+/// v3 server whose camouflage TLS stack is optionally TLS
+/// 1.2-only (official non-strict fallback path).
+async fn shadowtls_v3_server_tls(password: &'static str, tls12_only: bool) -> u16 {
+    let config = tls_server_config(tls12_only);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -486,15 +492,20 @@ async fn shadowtls_v3_server(password: &'static str) -> u16 {
                     let record = &out[pos..pos + 5 + len];
                     match record[0] {
                         22 => {
-                            server_random.copy_from_slice(&record[11..43]);
-                            let mut chain = HmacSha1Chain::new(password.as_bytes());
-                            chain.write(&server_random);
-                            read_chain = Some(chain);
-                            let mut hasher = sha2::Sha256::new();
-                            use sha2::Digest as _;
-                            hasher.update(password.as_bytes());
-                            hasher.update(server_random);
-                            xor_key = hasher.finalize().to_vec();
+                            // Only the first handshake record
+                            // starts with ServerHello (a TLS 1.2
+                            // flight may use several records).
+                            if read_chain.is_none() {
+                                server_random.copy_from_slice(&record[11..43]);
+                                let mut chain = HmacSha1Chain::new(password.as_bytes());
+                                chain.write(&server_random);
+                                read_chain = Some(chain);
+                                let mut hasher = sha2::Sha256::new();
+                                use sha2::Digest as _;
+                                hasher.update(password.as_bytes());
+                                hasher.update(server_random);
+                                xor_key = hasher.finalize().to_vec();
+                            }
                             if raw.write_all(record).await.is_err() {
                                 return;
                             }
@@ -525,11 +536,21 @@ async fn shadowtls_v3_server(password: &'static str) -> u16 {
                     pos += 5 + len;
                 }
 
-                // Client CCS + Finished, forwarded raw to TLS stack.
+                // Client flight forwarded raw to the TLS stack
+                // until the handshake completes. TLS 1.3: client
+                // Finished is application data. TLS 1.2: Finished
+                // is a handshake record, and the next application
+                // data frame is already verifiedConn data (the
+                // copyByFrameUntilHMACMatches switch frame).
+                let mut first_data: Option<Vec<u8>> = None;
                 loop {
                     let Some(frame) = read_record(&mut raw).await else {
                         return;
                     };
+                    if !conn.is_handshaking() && frame[0] == 23 {
+                        first_data = Some(frame);
+                        break;
+                    }
                     let is_app = frame[0] == 23;
                     let mut cursor = std::io::Cursor::new(frame);
                     if conn.read_tls(&mut cursor).is_err() || conn.process_new_packets().is_err() {
@@ -570,8 +591,14 @@ async fn shadowtls_v3_server(password: &'static str) -> u16 {
                 add.write(&server_random);
                 add.write(b"S");
                 loop {
-                    let Some(frame) = read_record(&mut raw).await else {
-                        return;
+                    let frame = match first_data.take() {
+                        Some(frame) => frame,
+                        None => {
+                            let Some(frame) = read_record(&mut raw).await else {
+                                return;
+                            };
+                            frame
+                        }
                     };
                     assert_eq!(frame[0], 23);
                     assert_eq!(&frame[1..3], &[3, 3]);
@@ -612,6 +639,32 @@ async fn shadowtls_v3_echo() {
     // second connection, larger payload spanning records
     let payload = vec![0xABu8; 40000];
     assert_eq!(socks5_echo(mixed, echo, &payload).await, payload);
+}
+
+#[tokio::test]
+async fn shadowtls_v3_tls12_camouflage_echo() {
+    // Official non-strict mode: TLS 1.2-only camouflage server.
+    // Each AEAD suite family (AES-128-GCM/SHA256,
+    // AES-256-GCM/SHA384, ChaCha20-Poly1305) via cipher_suites.
+    for suite in [
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+    ] {
+        let echo = echo_server().await;
+        let server = shadowtls_v3_server_tls("secret", true).await;
+        let mixed = run_config(format!(
+            r#"{{"type":"shadowtls","tag":"proxy","server":"127.0.0.1","server_port":{server},"version":3,"password":"secret","tls":{{"enabled":true,"server_name":"localhost","insecure":true,"cipher_suites":["{suite}"]}}}}"#
+        ))
+        .await;
+        assert_eq!(
+            socks5_echo(mixed, echo, b"hello shadowtls v3 tls12").await,
+            b"hello shadowtls v3 tls12",
+            "suite {suite}"
+        );
+        let payload = vec![0xCDu8; 40000];
+        assert_eq!(socks5_echo(mixed, echo, &payload).await, payload);
+    }
 }
 
 #[tokio::test]

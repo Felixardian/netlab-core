@@ -404,13 +404,22 @@ async fn naive_h2_server_chain_and_wrong_password() {
 /// TLS handshake server for shadowtls handshake forwarding.
 #[allow(deprecated)]
 async fn tls_handshake_server() -> u16 {
+    tls_handshake_server_tls(false).await
+}
+
+async fn tls_handshake_server_tls(tls12_only: bool) -> u16 {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_der = cert.cert.der().clone();
     let key_der =
         rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let versions: &[&'static rustls::SupportedProtocolVersion] = if tls12_only {
+        &[&rustls::version::TLS12]
+    } else {
+        rustls::DEFAULT_VERSIONS
+    };
     let config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
@@ -976,6 +985,54 @@ async fn shadowtls_v1_and_v3_detour_to_shadowsocks_chain() {
             b"hello shadowtls v1v3",
             "shadowtls version {version}"
         );
+    }
+}
+
+#[tokio::test]
+async fn shadowtls_v3_tls12_chain_and_strict_mode() {
+    // (camouflage TLS 1.2-only, strict_mode, chain works):
+    // non-strict tolerates TLS 1.2 camouflage; strict relays
+    // plainly to the camouflage server so the proxy chain must
+    // fail; strict with TLS 1.3 camouflage works.
+    for (tls12_only, strict, works) in [
+        (true, false, true),
+        (true, true, false),
+        (false, true, true),
+    ] {
+        let echo = echo_server().await;
+        let handshake_port = tls_handshake_server_tls(tls12_only).await;
+        let (_server, addrs) = start(&format!(
+            r#"{{"inbounds":[
+              {{"type":"shadowtls","tag":"stls-in","listen":"127.0.0.1","listen_port":0,
+                "version":3,"password":"secret","strict_mode":{strict},"detour":"ss-in",
+                "handshake":{{"server":"127.0.0.1","server_port":{handshake_port}}}}},
+              {{"type":"shadowsocks","tag":"ss-in","listen":"127.0.0.1","listen_port":0,
+                "network":["tcp"],"method":"aes-128-gcm","password":"ss-secret"}}],
+            "outbounds":[{{"type":"direct","tag":"direct"}}]}}"#
+        ))
+        .await;
+        let port = addrs["stls-in"].port();
+        let json = format!(
+            r#"{{"inbounds":[{{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":0}}],
+            "outbounds":[
+              {{"type":"shadowsocks","tag":"proxy","server":"127.0.0.1","server_port":{port},
+                "method":"aes-128-gcm","password":"ss-secret","detour":"stls-out"}},
+              {{"type":"shadowtls","tag":"stls-out","server":"127.0.0.1","server_port":{port},
+                "version":3,"password":"secret",
+                "tls":{{"enabled":true,"server_name":"localhost","insecure":true}}}},
+              {{"type":"direct","tag":"direct"}}],
+            "route":{{"final":"proxy"}}}}"#
+        );
+        let (_client, addrs) = start(&json).await;
+        if works {
+            assert_eq!(
+                socks5_echo(addrs["in"], echo, b"hello shadowtls v3 strict").await,
+                b"hello shadowtls v3 strict",
+                "tls12_only={tls12_only} strict={strict}"
+            );
+        } else {
+            socks5_must_fail(addrs["in"], echo).await;
+        }
     }
 }
 
