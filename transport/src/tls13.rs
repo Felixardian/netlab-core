@@ -1204,6 +1204,7 @@ fn verify_cert_signature(
     let alg: &dyn rustls::pki_types::SignatureVerificationAlgorithm = match scheme {
         0x0403 => webpki::aws_lc_rs::ECDSA_P256_SHA256,
         0x0503 => webpki::aws_lc_rs::ECDSA_P384_SHA384,
+        0x0603 => webpki::aws_lc_rs::ECDSA_P521_SHA512,
         0x0804 => webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
         0x0805 => webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
         0x0806 => webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,

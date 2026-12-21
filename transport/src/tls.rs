@@ -800,6 +800,11 @@ fn verify_signature_with_webpki(
     let alg: &dyn rustls::pki_types::SignatureVerificationAlgorithm = match dss.scheme {
         S::ECDSA_NISTP256_SHA256 => webpki::aws_lc_rs::ECDSA_P256_SHA256,
         S::ECDSA_NISTP384_SHA384 => webpki::aws_lc_rs::ECDSA_P384_SHA384,
+        // Advertised via supported_verify_schemes (aws-lc-rs
+        // provider); missing arm made every P-521-cert server
+        // (e.g. some DoH endpoints) fail the handshake with
+        // "unsupported signature scheme" after we offered it.
+        S::ECDSA_NISTP521_SHA512 => webpki::aws_lc_rs::ECDSA_P521_SHA512,
         S::RSA_PSS_SHA256 => webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
         S::RSA_PSS_SHA384 => webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
         S::RSA_PSS_SHA512 => webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
@@ -1874,5 +1879,40 @@ mod dispatch_tests {
                 "{curve} TLS {max_version}"
             );
         }
+    }
+    #[tokio::test]
+    async fn p521_certificate_verify_scheme_handshake() {
+        // Regression: supported_verify_schemes advertised
+        // ECDSA_NISTP521_SHA512 (aws-lc-rs provider) but
+        // verify_signature_with_webpki had no arm for it, so
+        // P-521-cert servers (some DoH endpoints) failed every
+        // handshake after we offered the scheme. Non-insecure
+        // client with the self-signed P-521 cert as root.
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P521_SHA512).unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let server_tls = option::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert.pem()],
+            key: vec![key.serialize_pem()],
+            ..Default::default()
+        };
+        let server_config = tls_server_config(&server_tls, &["h2"]).unwrap();
+        let client_tls = TlsOptions {
+            enabled: true,
+            certificate: vec![cert.pem()],
+            ..Default::default()
+        };
+        let client_config = tls_client_config(&client_tls, "localhost", None).unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let (client_result, server_result) = tokio::join!(
+            connector.connect(name, client_io),
+            acceptor.accept(server_io)
+        );
+        client_result.unwrap();
+        server_result.unwrap();
     }
 }
