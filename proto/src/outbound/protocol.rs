@@ -70,7 +70,13 @@ async fn vless_dial_inner(
     let mut header = vec![0u8]; // version
     header.extend_from_slice(&parse_uuid_pub(uuid));
     if let Some(flow) = flow {
-        // addons protobuf: field 1 (flow), wire type 2.
+        // addons protobuf: field 1 (flow), wire type 2. Both
+        // the protobuf field length and the outer addons
+        // length are single bytes: reject instead of letting
+        // `as u8` truncate and desync the peer's parser.
+        if flow.len() > 253 {
+            return Err(msg("vless: flow addons too long"));
+        }
         let mut addons = vec![(1 << 3) | 2, flow.len() as u8];
         addons.extend_from_slice(flow.as_bytes());
         header.push(addons.len() as u8);
@@ -81,7 +87,7 @@ async fn vless_dial_inner(
     header.push(0x01); // CommandTCP (sing-vmess protocol.go)
                        // vmess AddressSerializer: port first, then address.
     header.extend_from_slice(&target.port.to_be_bytes());
-    header.extend_from_slice(&vmess_addr_pub(&target.host));
+    header.extend_from_slice(&vmess_addr_pub(&target.host)?);
     let header_len = header.len() as u64;
     stream.write_all(&header).await?;
     let vision_uuid = if flow == Some("xtls-rprx-vision") {
@@ -96,7 +102,7 @@ async fn vless_dial_inner(
     ))
 }
 
-pub fn vmess_addr_pub(host: &str) -> Vec<u8> {
+pub fn vmess_addr_pub(host: &str) -> Result<Vec<u8>, CoreError> {
     // sing-vmess AddressSerializer types: 1=ipv4, 2=domain, 3=ipv6.
     let mut out = Vec::new();
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
@@ -106,11 +112,18 @@ pub fn vmess_addr_pub(host: &str) -> Vec<u8> {
         out.push(3);
         out.extend_from_slice(&ip.octets());
     } else {
+        // Domain length is a single byte (sing-vmess
+        // AddressSerializer): reject >255 instead of
+        // truncating the length while appending all bytes,
+        // which would desync every following field.
+        if host.len() > u8::MAX as usize {
+            return Err(msg("vmess/vless: domain too long"));
+        }
         out.push(2);
         out.push(host.len() as u8);
         out.extend_from_slice(host.as_bytes());
     }
-    out
+    Ok(out)
 }
 
 pub fn parse_uuid_pub(s: &str) -> [u8; 16] {
@@ -2030,6 +2043,12 @@ async fn ss_chunk_decrypt(
     let len_pt = cipher.decrypt(&nonce(*counter, 12), &len_ct)?;
     *counter += 1;
     let len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+    // SIP022/shadowaead chunk payload cap (same 0x3FFF the
+    // classic AEAD path enforces): reject before allocating
+    // or reading an oversized body.
+    if len > 0x3FFF {
+        return Err(msg("shadowsocks 2022: chunk too large"));
+    }
     let mut body_ct = vec![0u8; len + 16];
     rd.read_exact(&mut body_ct).await?;
     let body = cipher.decrypt(&nonce(*counter, 12), &body_ct)?;
@@ -2238,7 +2257,7 @@ pub async fn vless_packet_request(
     header.push(0); // addons length
     header.push(0x02); // CommandUDP
     header.extend_from_slice(&port.to_be_bytes());
-    header.extend_from_slice(&vmess_addr_pub(host));
+    header.extend_from_slice(&vmess_addr_pub(host)?);
     stream.write_all(&header).await?;
     Ok(())
 }
@@ -2386,9 +2405,24 @@ fn prepend(prefix: Vec<u8>, inner: BoxStream) -> BoxStream {
 }
 
 async fn shadowsocks2022_accept(
+    stream: BoxStream,
+    method: &str,
+    passwords: &[String],
+) -> Result<(BoxStream, common::UdpAddr, usize), CoreError> {
+    shadowsocks2022_accept_timeout(
+        stream,
+        method,
+        passwords,
+        std::time::Duration::from_secs(10),
+    )
+    .await
+}
+
+async fn shadowsocks2022_accept_timeout(
     mut stream: BoxStream,
     method: &str,
     passwords: &[String],
+    handshake_timeout: std::time::Duration,
 ) -> Result<(BoxStream, common::UdpAddr, usize), CoreError> {
     // Server PSK is the first (identity) key; user PSKs follow in
     // the client list. With a single configured password the
@@ -2400,8 +2434,15 @@ async fn shadowsocks2022_accept(
     } else {
         32
     };
+    // One deadline for the whole handshake (salt, fixed
+    // header, variable header): a peer that authenticates
+    // the fixed header then stalls the variable header must
+    // not hold the accept task forever.
+    let deadline = tokio::time::Instant::now() + handshake_timeout;
     let mut salt = vec![0u8; key_len];
-    stream.read_exact(&mut salt).await?;
+    tokio::time::timeout_at(deadline, stream.read_exact(&mut salt))
+        .await
+        .map_err(|_| msg("shadowsocks 2022: handshake timeout"))??;
     // Peek identity headers + fixed chunk: we must decide how
     // many identity headers precede the fixed chunk. Try 0..=8
     // headers against each password by buffering.
@@ -2411,7 +2452,6 @@ async fn shadowsocks2022_accept(
     // for the response, so parse as soon as enough bytes arrive
     // instead of buffering a fixed amount.
     let mut found: Option<(usize, Cipher, usize, Vec<u8>)> = None;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while found.is_none() {
         'outer: for (index, password) in passwords.iter().enumerate() {
             let Ok((_, psk_list, _)) = ss2022_psk_list(method, password) else {
@@ -2464,7 +2504,9 @@ async fn shadowsocks2022_accept(
     // Variable header: single AEAD (nonce 1).
     let need = consumed + var_len + 16;
     while buffered.len() < need {
-        let n = stream.read(&mut chunk).await?;
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| msg("shadowsocks 2022: handshake timeout"))??;
         if n == 0 {
             return Err(msg("shadowsocks 2022: truncated variable header"));
         }
@@ -2941,5 +2983,83 @@ mod ss_stream_tests {
                 .unwrap();
         assert_eq!(payload, b"pong");
         server.abort();
+    }
+
+    #[test]
+    fn vmess_addr_domain_length_checked() {
+        assert!(vmess_addr_pub(&"a".repeat(255)).is_ok());
+        assert!(vmess_addr_pub(&"a".repeat(256)).is_err());
+        assert_eq!(vmess_addr_pub("127.0.0.1").unwrap()[0], 1);
+    }
+
+    #[tokio::test]
+    async fn vless_addons_length_checked() {
+        let (client, _server) = tokio::io::duplex(1024);
+        let target = Target {
+            host: "example.com".into(),
+            port: 443,
+            network: "tcp".into(),
+            inbound: String::new(),
+            meta: Default::default(),
+        };
+        let flow = "x".repeat(254);
+        let err = vless_dial_inner(Box::pin(client), "uuid", Some(&flow), &target)
+            .await
+            .err()
+            .expect("oversized addons must error");
+        assert!(err.to_string().contains("addons too long"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ss2022_chunk_over_cap_rejected_before_body() {
+        // Length decrypts to 0x4000 (> 0x3FFF cap) and no
+        // body follows: must reject on length alone, not
+        // allocate/read the oversized body.
+        let cipher = ss2022_cipher("2022-blake3-aes-128-gcm", &[0u8; 16]);
+        let len_ct = cipher.encrypt(&nonce(0, 12), &0x4000u16.to_be_bytes());
+        let (mut client, server) = tokio::io::duplex(1024);
+        client.write_all(&len_ct).await.unwrap();
+        let (mut rd, _wr) = tokio::io::split(Box::pin(server) as BoxStream);
+        let mut counter = 0u64;
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ss_chunk_decrypt(&mut rd, &cipher, &mut counter),
+        )
+        .await
+        .expect("must not wait for oversized body")
+        .err()
+        .expect("oversized chunk must error");
+        assert!(err.to_string().contains("chunk too large"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ss2022_variable_header_stall_hits_handshake_deadline() {
+        // Valid salt + fixed header, then silence: the
+        // variable-header read shares the handshake
+        // deadline instead of waiting forever.
+        let password = "AAAAAAAAAAAAAAAAAAAAAA==".to_string(); // 16 zero bytes
+        let salt = [7u8; 16];
+        let key = ss2022_session_key(&[0u8; 16], &salt, 16);
+        let enc = ss2022_cipher("2022-blake3-aes-128-gcm", &key);
+        let mut fixed = vec![0u8];
+        fixed.extend_from_slice(&common::unix_now_secs().to_be_bytes());
+        fixed.extend_from_slice(&64u16.to_be_bytes()); // variable len
+        let (mut client, server) = tokio::io::duplex(4096);
+        client.write_all(&salt).await.unwrap();
+        client
+            .write_all(&enc.encrypt(&nonce(0, 12), &fixed))
+            .await
+            .unwrap();
+        let err = shadowsocks2022_accept_timeout(
+            Box::pin(server),
+            "2022-blake3-aes-128-gcm",
+            &[password],
+            std::time::Duration::from_millis(200),
+        )
+        .await
+        .err()
+        .expect("stalled variable header must time out");
+        assert!(err.to_string().contains("handshake timeout"), "{err}");
+        drop(client);
     }
 }

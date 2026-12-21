@@ -172,7 +172,7 @@ pub fn xudp_encode(first: bool, dst: &UdpAddr, payload: &[u8]) -> Result<Vec<u8>
         return Err(msg("xudp: packet too large"));
     }
     let mut addrport = dst.port.to_be_bytes().to_vec();
-    addrport.extend_from_slice(&crate::outbound::protocol::vmess_addr_pub(&dst.host));
+    addrport.extend_from_slice(&crate::outbound::protocol::vmess_addr_pub(&dst.host)?);
     let mut out = Vec::with_capacity(2 + 5 + addrport.len() + 2 + payload.len());
     out.extend_from_slice(&((5 + addrport.len()) as u16).to_be_bytes());
     out.extend_from_slice(&[0, 0, if first { 1 } else { 2 }, 1, 2]);

@@ -135,7 +135,19 @@ impl Filter {
         }
         self.is_tls = true;
         self.is_tls12_or_above = true;
-        self.server_hello_expected = (((buffer[3] as usize) << 8) | buffer[4] as usize) + 5;
+        let record_len = ((buffer[3] as usize) << 8) | buffer[4] as usize;
+        // TLSPlaintext fragment cap is 2^14 (RFC 8446
+        // §5.1); a larger claimed ServerHello record is
+        // not a legal handshake record. Stop detection
+        // instead of accumulating up to 64KiB on a
+        // peer-controlled length, and never enable XTLS
+        // from it.
+        if record_len > 16_384 {
+            self.server_hello_done = true;
+            self.read_packets_left = 0;
+            return;
+        }
+        self.server_hello_expected = record_len + 5;
         let take = self.server_hello_expected.min(buffer.len());
         self.server_hello.extend_from_slice(&buffer[..take]);
         self.parse_server_hello();
@@ -254,11 +266,44 @@ fn wrap_vless(
         // block tail could be sent raw.
         let mut written_bytes: u64 = request_header_len;
         let mut buf = [0u8; CHUNK];
+        // A TLS application-data record header split
+        // across app writes (e.g. [23, 3] then [3, ...])
+        // would never satisfy starts_app_data at chunk
+        // offset 0 and padding would never end/direct.
+        // Hold a short prefix of 17 03 03 and merge it
+        // with the next chunk before deciding.
+        let mut pending_prefix: Vec<u8> = Vec::new();
         loop {
             match app_rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => {
+                    if is_padding && !pending_prefix.is_empty() {
+                        let block = padding_block(
+                            write_uuid.as_ref(),
+                            COMMAND_CONTINUE,
+                            &pending_prefix,
+                            true,
+                        );
+                        let _ = wr.write_all(&block).await;
+                    }
+                    break;
+                }
                 Ok(n) => {
-                    let data = &buf[..n];
+                    let mut owned: Vec<u8>;
+                    let data: &[u8] = if pending_prefix.is_empty() {
+                        &buf[..n]
+                    } else {
+                        owned = std::mem::take(&mut pending_prefix);
+                        owned.extend_from_slice(&buf[..n]);
+                        &owned
+                    };
+                    if is_padding
+                        && data.len() <= 6
+                        && [23u8, 3, 3].starts_with(&data[..data.len().min(3)])
+                        && write_filter.lock().unwrap().is_tls
+                    {
+                        pending_prefix = data.to_vec();
+                        continue;
+                    }
                     if !is_padding {
                         if wr.write_all(data).await.is_err() {
                             break;
@@ -812,5 +857,86 @@ mod tests {
         let mut raw = [0u8; 10];
         server.read_exact(&mut raw).await.unwrap();
         assert_eq!(&raw, b"raw-uplink");
+    }
+
+    #[test]
+    fn oversized_server_hello_record_never_enables_xtls() {
+        // Claimed record length above the TLSPlaintext
+        // 2^14 cap: detection stops, nothing accumulates,
+        // XTLS stays off even with a TLS 1.3 cipher and
+        // supported_versions present in the fragment.
+        let mut hello = vec![22u8, 3, 3, 0xff, 0xff, 2, 0, 0, 0, 3, 3];
+        hello.resize(43, 0);
+        hello.push(0);
+        hello.extend_from_slice(&[0x13, 0x01]);
+        hello.push(0);
+        hello.extend_from_slice(&6u16.to_be_bytes());
+        hello.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        let mut filter = Filter::new();
+        filter.filter_read(&hello);
+        assert!(!filter.enable_xtls);
+        assert!(filter.server_hello_done);
+        assert!(filter.server_hello.is_empty());
+        assert_eq!(filter.server_hello_expected, 0);
+    }
+
+    #[tokio::test]
+    async fn uplink_split_app_data_header_and_merged_records() {
+        // Record header split across writes ([23,3] then
+        // the rest) must still end padding; two app-data
+        // records merged in one write travel in one
+        // end block. No XTLS: command is END.
+        for split in [true, false] {
+            let uuid = [5u8; 16];
+            let (client, mut server) = tokio::io::duplex(64 * 1024);
+            let mut stream = wrap_vless_response(Box::pin(client), Some(uuid), 0);
+            let mut hello = vec![22u8, 3, 1, 0, 4, 1, 0, 0, 0];
+            hello.resize(64, 0);
+            stream.write_all(&hello).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let record = [23u8, 3, 3, 0, 4, 1, 2, 3, 4];
+            let expected_content: Vec<u8> = if split {
+                stream.write_all(&record[..2]).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                stream.write_all(&record[2..]).await.unwrap();
+                record.to_vec()
+            } else {
+                let mut two = record.to_vec();
+                two.extend_from_slice(&record);
+                stream.write_all(&two).await.unwrap();
+                two
+            };
+            // Parse blocks until END.
+            let mut wire = vec![0u8; 8192];
+            let mut filled = 0;
+            let mut blocks: Vec<(u8, Vec<u8>)> = Vec::new();
+            while blocks.last().map(|(c, _)| *c) != Some(COMMAND_END) {
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    server.read(&mut wire[filled..]),
+                )
+                .await
+                .expect("padding must end")
+                .unwrap();
+                assert!(n > 0);
+                filled += n;
+                blocks.clear();
+                let mut pos = 16;
+                while pos + 5 <= filled {
+                    let command = wire[pos];
+                    let content = u16::from_be_bytes([wire[pos + 1], wire[pos + 2]]) as usize;
+                    let padding = u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
+                    if pos + 5 + content + padding > filled {
+                        break;
+                    }
+                    blocks.push((command, wire[pos + 5..pos + 5 + content].to_vec()));
+                    pos += 5 + content + padding;
+                }
+            }
+            assert_eq!(blocks.len(), 2, "split={split}");
+            assert_eq!(blocks[0].0, COMMAND_CONTINUE);
+            assert_eq!(blocks[1].0, COMMAND_END);
+            assert_eq!(blocks[1].1, expected_content, "split={split}");
+        }
     }
 }

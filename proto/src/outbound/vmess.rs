@@ -385,7 +385,7 @@ pub async fn vmess_open(
     header.push(0);
     header.push(command);
     header.extend_from_slice(&target.port.to_be_bytes());
-    header.extend_from_slice(&vmess_addr_pub(&target.host));
+    header.extend_from_slice(&vmess_addr_pub(&target.host)?);
     header.resize(header.len() + padding_len, 0);
     header.extend_from_slice(&fnv1a(&header).to_be_bytes());
 
