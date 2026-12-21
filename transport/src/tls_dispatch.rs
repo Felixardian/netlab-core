@@ -341,10 +341,20 @@ impl ResolvedTlsConfig {
                 )));
             }
         }
-        if let Some(cipher) = &negotiated.cipher {
-            if cipher.is_empty() {
-                return Err(msg("tls: negotiated cipher suite is empty"));
+        // Cipher is mandatory: every backend negotiates one,
+        // so None means the backend failed to report it.
+        // ALPN None stays legal (TLS allows no ALPN).
+        match &negotiated.cipher {
+            None => {
+                return Err(msg(format!(
+                    "tls: negotiated cipher suite missing on backend {}",
+                    self.backend.name()
+                )))
             }
+            Some(cipher) if cipher.is_empty() => {
+                return Err(msg("tls: negotiated cipher suite is empty"))
+            }
+            Some(_) => {}
         }
         if self.verify_policy != VerifyPolicy::Insecure
             && negotiated.verification == VerificationOutcome::InsecureSkipped
@@ -941,6 +951,29 @@ mod tests {
             .to_string();
         assert!(err.contains("outside configured range"), "{err}");
         assert!(err.contains("no downgrade/fallback"), "{err}");
+    }
+
+    #[test]
+    fn missing_cipher_rejected_alpn_none_allowed() {
+        let resolved = resolve_tcp(&tls("", "")).unwrap();
+        let base = NegotiatedTls {
+            version: TlsVersion::V13,
+            cipher: None,
+            alpn: None,
+            verification: VerificationOutcome::Verified,
+        };
+        let err = resolved
+            .validate_handshake_result(&base)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cipher suite missing"), "{err}");
+        // ALPN None is legal when a cipher is reported.
+        assert!(resolved
+            .validate_handshake_result(&NegotiatedTls {
+                cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                ..base
+            })
+            .is_ok());
     }
 
     #[test]

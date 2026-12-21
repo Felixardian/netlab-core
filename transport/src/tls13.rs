@@ -1748,6 +1748,7 @@ pub async fn dial_tls13(
     let mut seq: u64 = 0;
     let mut server_finished = false;
     let mut reality_verified = false;
+    let mut cv_verified = false;
     while !server_finished {
         let (content_type, payload) = read_record(&mut stream).await?;
         match content_type {
@@ -1857,11 +1858,17 @@ pub async fn dial_tls13(
                     if certs.is_empty() {
                         return Err(msg("tls13: CertificateVerify without Certificate"));
                     }
-                    if !tls.insecure && !reality_verified {
+                    // CertificateVerify proves private-key
+                    // possession; `insecure` only waives chain/
+                    // name trust, never this signature (pin or
+                    // not). REALITY's auth-key cert is the sole
+                    // exception, handled by reality_verified.
+                    if !reality_verified {
                         let mut r = Reader::new(body);
                         let scheme = r.u16()?;
                         let signature = r.vec16()?.to_vec();
                         verify_cv_signature(&certs, scheme, &signature, &transcript, suite, false)?;
+                        cv_verified = true;
                     }
                 }
                 20 => {
@@ -1881,6 +1888,9 @@ pub async fn dial_tls13(
                 break;
             }
         }
+    }
+    if !reality_verified && !cv_verified {
+        return Err(msg("tls13: server Finished without CertificateVerify"));
     }
     if reality_auth_key.is_some() && !reality_verified {
         // Official fires a fallback HTTPS request, then errors.
@@ -3099,6 +3109,76 @@ mod grease_tests {
         stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hello");
         server.await.unwrap();
+    }
+
+    fn b64(data: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in data.chunks(3) {
+            let n = c.iter().fold(0u32, |a, b| (a << 8) | *b as u32) << (8 * (3 - c.len()));
+            for i in 0..4 {
+                out.push(if i <= c.len() {
+                    T[(n >> (18 - 6 * i)) as usize & 63] as char
+                } else {
+                    '='
+                });
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn insecure_plus_pin_still_verifies_certificate_verify() {
+        // Correct pin + correct CV signature passes even with
+        // insecure (chain trust waived, key possession not).
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin = b64(&sha256_hex(cert.cert.der()));
+        let server_tls = option::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert.cert.pem()],
+            key: vec![cert.key_pair.serialize_pem()],
+            ..Default::default()
+        };
+        let server_config = crate::tls::tls_server_config(&server_tls, &["h2"]).unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let _ = crate::tls::tls_accept_alpn(Box::pin(server_io), server_config, None).await;
+        });
+        let client_tls = TlsOptions {
+            enabled: true,
+            insecure: true,
+            certificate_sha256: vec![pin],
+            utls: Some(option::UtlsOptions {
+                enabled: true,
+                fingerprint: "chrome".into(),
+            }),
+            ..Default::default()
+        };
+        crate::tls::tls_wrap(Box::pin(client_io), &client_tls, "localhost")
+            .await
+            .unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn wrong_or_missing_cv_signature_rejected() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let certs = vec![cert.cert.der().to_vec()];
+        // Wrong signature and empty (missing) signature both
+        // fail verify_cv_signature regardless of insecure/pin;
+        // the dial path now always calls it (non-REALITY) and
+        // errors on Finished without CertificateVerify.
+        for sig in [&[0u8; 64][..], &[][..]] {
+            assert!(verify_cv_signature(
+                &certs,
+                0x0403,
+                sig,
+                b"transcript",
+                Suite::Aes128Sha256,
+                false
+            )
+            .is_err());
+        }
     }
 
     #[tokio::test]

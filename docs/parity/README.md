@@ -448,3 +448,12 @@ unverified, user anchors/SPKI pin explicit error).
 Residual 24 -> 21 (5/0/16/0) pending CI. NOT zero:
 A-class retained supersets and C-class device/privilege
 evidence remain.
+Addendum 2026-12-22 (external source review): hand-written
+TLS1.3 CertificateVerify now always verified on ordinary
+paths (insecure waives chain/name only, pin or not;
+REALITY auth-key exception unchanged; Finished without
+CertificateVerify rejected). Handshake validator now
+rejects missing cipher (ALPN None remains legal). DNS/
+Route review points had no confirmed defect; recorded
+for deeper audit (concurrency cancel, timeout bounds,
+logical-rule accumulation, TUN pre-match vs async dial).
