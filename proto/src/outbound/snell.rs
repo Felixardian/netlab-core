@@ -2324,6 +2324,7 @@ pub async fn handle_snell_server(
                         &payload,
                         udp_timeout,
                         adapter::ReplySink::Channel(reply_tx.clone()),
+                        auth_user.as_deref(),
                     )
                     .await?;
                 }

@@ -9,10 +9,13 @@
 //! Suspend returning false defers until `notify_suspendable`.
 //! Disabled controllers are no-ops. This engine has no
 //! reference manager yet, so keep-idle stays true unless a
-//! caller drives `set_keep_idle_connections(false)` — the
-//! same state official is in before its manager unreferences
-//! an endpoint.
+//! caller drives `set_keep_idle_connections(false)` through
+//! `adapter::Endpoint::set_keep_idle_connections` — the same
+//! state official is in before its manager unreferences an
+//! endpoint, so `on_demand: true` starts normally.
 
+use adapter::PacketConn;
+use common::{BoxStream, CoreError, UdpAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -257,6 +260,65 @@ impl OnDemandController {
         state.closed = true;
         state.grace_active = false;
         state.grace_gen += 1;
+    }
+}
+
+/// Stream holding an activity lease for its lifetime
+/// (official WrapConn).
+pub struct LeaseStream {
+    pub inner: BoxStream,
+    pub _lease: OnDemandLease,
+}
+
+impl tokio::io::AsyncRead for LeaseStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for LeaseStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Packet conn holding an activity lease (official
+/// WrapPacketConn).
+pub struct LeasePacketConn {
+    pub inner: PacketConn,
+    pub _lease: OnDemandLease,
+}
+
+impl adapter::PacketConnection for LeasePacketConn {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        dst: &'a UdpAddr,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        self.inner.send_to(payload, dst)
+    }
+    fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        self.inner.recv_from()
     }
 }
 

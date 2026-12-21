@@ -139,6 +139,21 @@ pub(crate) fn clash_version() -> String {
     clash_version_string(env!("SING_BOX_BUILD_VERSION"))
 }
 
+/// Observability `singbox_build_info` go_version label
+/// (experimental/observability metrics: official reports
+/// runtime.Version(), e.g. "go1.24.0"). This kernel has no
+/// Go runtime, so the label states that explicitly and
+/// carries the rustc version that built the binary
+/// (engine/build.rs: $RUSTC --version) instead of a bare
+/// "rust" placeholder or a fabricated Go version.
+pub(crate) fn build_go_version_label() -> String {
+    go_version_label(env!("SING_BOX_BUILD_RUSTC"))
+}
+
+pub(crate) fn go_version_label(rustc: &str) -> String {
+    format!("none (Rust build, rustc {rustc})")
+}
+
 pub(crate) fn clash_version_string(injected: &str) -> String {
     let version = injected.trim();
     let version = match version.strip_prefix('v') {
@@ -359,5 +374,19 @@ mod tests {
         let version = clash_version();
         assert!(version.starts_with("sing-box "), "{version}");
         assert_ne!(version, "sing-box 1.15.0-beta.1");
+    }
+
+    #[test]
+    fn go_version_label_states_rust_build() {
+        // E14: never a fabricated Go version and never the
+        // bare "rust" placeholder; the build rustc is named.
+        assert_eq!(
+            go_version_label("1.85.0"),
+            "none (Rust build, rustc 1.85.0)"
+        );
+        let label = build_go_version_label();
+        assert!(label.starts_with("none (Rust build, rustc "), "{label}");
+        assert_ne!(label, "rust");
+        assert!(!label.starts_with("go1"), "{label}");
     }
 }

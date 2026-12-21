@@ -12,7 +12,7 @@ pub mod provider;
 pub mod route;
 
 pub use context::{BoxFuture, DialContext};
-pub use endpoint::Endpoint;
+pub use endpoint::{Endpoint, EndpointDnsConfig, EndpointDnsResolver};
 pub use flow::{
     FlowAction, FlowCloseReason, FlowHandle, FlowJudgeRequest, FlowPort, FlowReturn, FlowTracker,
     FlowVerdict,

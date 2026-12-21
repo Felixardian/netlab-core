@@ -527,6 +527,11 @@ pub(crate) fn api_endpoint_status_message(engine: &Engine, endpoint_type: &str) 
                     for address in &ipv6 {
                         pw::string(&mut tunnel, 5, address);
                     }
+                    // tunnelInfo.dns (field 6, between ipv6
+                    // and mtu in started_service.proto).
+                    for dns in &record.dns {
+                        pw::string(&mut tunnel, 6, dns);
+                    }
                     if record.mtu > 0 {
                         pw::uint32(&mut tunnel, 7, record.mtu);
                     }
@@ -560,6 +565,9 @@ pub(crate) fn api_endpoint_status_message(engine: &Engine, endpoint_type: &str) 
                     for address in &ipv6 {
                         pw::string(&mut tunnel, 5, address);
                     }
+                    for dns in &record.dns {
+                        pw::string(&mut tunnel, 6, dns);
+                    }
                     if record.mtu > 0 {
                         pw::uint32(&mut tunnel, 7, record.mtu);
                     }
@@ -586,6 +594,11 @@ pub(crate) fn api_endpoint_status_message(engine: &Engine, endpoint_type: &str) 
                     }
                     for address in &ipv6 {
                         pw::string(&mut tunnel, 6, address);
+                    }
+                    // IKEv2 tunnelInfo.dns is field 7 (ipv4/ipv6
+                    // sit at 5/6, mtu at 8).
+                    for dns in &record.dns {
+                        pw::string(&mut tunnel, 7, dns);
                     }
                     if record.mtu > 0 {
                         pw::uint32(&mut tunnel, 8, record.mtu);

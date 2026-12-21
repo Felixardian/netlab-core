@@ -16,7 +16,10 @@
 //! `webvpn` cookie direct mode with credential fallback; CSTP
 //! tunnel over TLS (CONNECT /CSCOSSLC/tunnel, STF frames,
 //! DPD/keepalive, DISCONNECT on close); assigned IPv4/IPv6
-//! address + MTU from response headers; detour dialing.
+//! address + MTU from response headers; pushed DNS
+//! (X-CSTP-DNS/-DNS-IP6, X-CSTP-Split-DNS,
+//! X-CSTP-Default-Domain, X-CSTP-Tunnel-All-DNS) retained
+//! for the openconnect DNS server; detour dialing.
 //!
 //! Deviations (explicit errors at parse/start, never silent):
 //! legacy AnyConnect DTLS (session resumption /
@@ -698,6 +701,7 @@ async fn finish_with_response(
         packet_out_tx,
         StackOptions::from_common(&options.common),
     );
+    handle.set_dns_config(openconnect_dns_config(&response));
     let HttpConn { stream, buffer, .. } = http;
     let mut initial = response.rest;
     initial.extend_from_slice(&buffer);
@@ -727,6 +731,55 @@ async fn finish_with_response(
         }
     });
     Ok(handle)
+}
+
+/// Pushed DNS from CONNECT response headers
+/// (draft-mavrogiannopoulos-openconnect §CSTP headers;
+/// protocol/openconnect/dns_transport.go semantics are
+/// applied by the engine exchange).
+fn openconnect_dns_config(response: &HttpResponse) -> adapter::EndpointDnsConfig {
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    for name in ["x-cstp-dns", "x-cstp-dns-ip6"] {
+        for value in response.headers_all(name) {
+            for part in value.split([',', ' ']) {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    if !addresses.contains(&ip) {
+                        addresses.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    let split_domains: Vec<String> = response
+        .headers_all("x-cstp-split-dns")
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(|domain| domain.trim().trim_end_matches('.').to_string())
+        .filter(|domain| !domain.is_empty())
+        .collect();
+    let search_domains: Vec<String> = response
+        .headers_all("x-cstp-default-domain")
+        .iter()
+        .flat_map(|value| value.split([',', ' ']))
+        .map(|domain| domain.trim().trim_end_matches('.').to_string())
+        .filter(|domain| !domain.is_empty())
+        .collect();
+    let tunnel_all_dns = response
+        .header("x-cstp-tunnel-all-dns")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
+    adapter::EndpointDnsConfig {
+        resolvers: vec![adapter::EndpointDnsResolver {
+            addresses: addresses
+                .into_iter()
+                .map(|ip| std::net::SocketAddr::new(ip, 53))
+                .collect(),
+            ..Default::default()
+        }],
+        split_domains,
+        search_domains,
+        tunnel_all_dns,
+        default_requires_no_split: true,
+    }
 }
 
 struct DtlsChannel {
@@ -1436,4 +1489,42 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
     outer.update(key_block.map(|b| b ^ 0x5c));
     outer.update(inner_digest);
     outer.finalize().into()
+}
+
+#[cfg(test)]
+mod dns_config_tests {
+    use super::*;
+
+    #[test]
+    fn pushed_dns_headers_parse() {
+        let response = HttpResponse {
+            status: 200,
+            headers: vec![
+                ("x-cstp-dns".into(), "10.0.0.53".into()),
+                ("x-cstp-dns".into(), "10.0.0.54, 10.0.0.53".into()),
+                ("x-cstp-dns-ip6".into(), "fd00::53".into()),
+                (
+                    "x-cstp-split-dns".into(),
+                    "corp.example, internal.example.".into(),
+                ),
+                ("x-cstp-default-domain".into(), "corp.example".into()),
+                ("x-cstp-tunnel-all-dns".into(), "true".into()),
+            ],
+            body: Vec::new(),
+            rest: Vec::new(),
+        };
+        let config = openconnect_dns_config(&response);
+        assert_eq!(
+            config.general_addresses(),
+            vec![
+                "10.0.0.53:53".parse::<std::net::SocketAddr>().unwrap(),
+                "10.0.0.54:53".parse().unwrap(),
+                "[fd00::53]:53".parse().unwrap(),
+            ]
+        );
+        assert_eq!(config.split_domains, ["corp.example", "internal.example"]);
+        assert_eq!(config.search_domains, ["corp.example"]);
+        assert!(config.tunnel_all_dns);
+        assert!(config.default_requires_no_split);
+    }
 }

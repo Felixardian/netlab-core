@@ -5,6 +5,60 @@ use common::{BoxStream, CoreError};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+/// One pushed resolver group of a VPN endpoint (official
+/// `protocol/{ikev2,openconnect,openvpn}/dns_transport.go`):
+/// `domains` empty = general/default resolvers, non-empty =
+/// split-DNS group answering only under those suffixes
+/// (OpenVPN `dns server … resolve-domains`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndpointDnsResolver {
+    /// Resolver sockets (port 53 unless pushed otherwise,
+    /// OpenVPN `dns server … address IP:port`).
+    pub addresses: Vec<SocketAddr>,
+    pub domains: Vec<String>,
+    /// OpenVPN modern group transport: "" (plain UDP/TCP),
+    /// "dot" or "doh".
+    pub transport: String,
+    pub sni: String,
+    /// OpenVPN `dnssec yes` group (unsupported upstream too).
+    pub dnssec_required: bool,
+}
+
+/// DNS configuration pushed by a VPN server to a client
+/// endpoint, consumed by the endpoint-bound DNS servers
+/// (ikev2/openconnect/openvpn; tailscale keeps its own
+/// netmap surface). Not installed into the OS.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndpointDnsConfig {
+    pub resolvers: Vec<EndpointDnsResolver>,
+    /// Suffixes routed to the general resolvers (IKEv2
+    /// RFC 8598 INTERNAL_DNS_DOMAIN, OpenConnect
+    /// X-CSTP-Split-DNS, OpenVPN DOMAIN-ROUTE and pushed
+    /// search-domain suffixes).
+    pub split_domains: Vec<String>,
+    /// Pushed search domains for single-label expansion
+    /// (`accept_search_domain`).
+    pub search_domains: Vec<String>,
+    /// OpenConnect X-CSTP-Tunnel-All-DNS: general resolvers
+    /// are the default even with split-DNS rules present.
+    pub tunnel_all_dns: bool,
+    /// IKEv2/OpenConnect semantics: general resolvers become
+    /// the default only when no split domains were pushed
+    /// (or tunnel_all_dns); OpenVPN accept_default_resolvers
+    /// applies to every unmatched query.
+    pub default_requires_no_split: bool,
+}
+
+impl EndpointDnsConfig {
+    pub fn general_addresses(&self) -> Vec<SocketAddr> {
+        self.resolvers
+            .iter()
+            .filter(|r| r.domains.is_empty())
+            .flat_map(|r| r.addresses.iter().copied())
+            .collect()
+    }
+}
+
 /// Endpoint node as seen by the outbound graph
 /// (official: `adapter.Endpoint`).
 pub trait Endpoint: Send + Sync {
@@ -29,4 +83,14 @@ pub trait Endpoint: Send + Sync {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
+    /// Pushed DNS configuration for endpoint-bound DNS
+    /// servers; `None` = endpoint type pushes none.
+    fn dns_config(&self) -> Option<EndpointDnsConfig> {
+        None
+    }
+    /// Reference-manager keep-idle policy for `on_demand`
+    /// endpoints (official SetKeepIdleConnections). Default
+    /// keep-idle is true, so an on_demand endpoint stays up
+    /// at start until a manager unreferences it.
+    fn set_keep_idle_connections(&self, _keep: bool) {}
 }

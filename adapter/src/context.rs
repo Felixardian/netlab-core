@@ -207,6 +207,62 @@ pub trait DialContext: Send + Sync {
             Ok(())
         })
     }
+    /// `udp_forward` carrying the authenticated inbound user
+    /// name (metadata.User/AuthUser on the session target, for
+    /// v2ray stats and user/auth_user route items). Default:
+    /// drop the name (mock contexts).
+    #[allow(clippy::too_many_arguments)]
+    fn udp_forward_with_user<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: (IpAddr, u16),
+        dst: &'a UdpAddr,
+        payload: &'a [u8],
+        timeout: Duration,
+        mapping: NatBehavior,
+        filtering: NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+        user: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        let _ = user;
+        self.udp_forward(
+            inbound, src, dst, payload, timeout, mapping, filtering, nat_max, reply,
+        )
+    }
+    /// Batch variant of `udp_forward_with_user`.
+    #[allow(clippy::too_many_arguments)]
+    fn udp_forward_batch_with_user<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: (IpAddr, u16),
+        packets: &'a [(UdpAddr, Vec<u8>)],
+        timeout: Duration,
+        mapping: NatBehavior,
+        filtering: NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+        user: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            for (dst, payload) in packets {
+                self.udp_forward_with_user(
+                    inbound,
+                    src,
+                    dst,
+                    payload,
+                    timeout,
+                    mapping,
+                    filtering,
+                    nat_max,
+                    reply.clone(),
+                    user,
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    }
     /// Forward one ICMP echo request towards `dst` through the
     /// routed outbound (official: sing-tun `ping/destination.go`
     /// via the direct outbound's ping socket; proxy outbounds

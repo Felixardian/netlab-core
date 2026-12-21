@@ -194,8 +194,9 @@ pub(crate) const GRPC_INVALID_ARGUMENT: i32 = 3;
 /// status shapes). The engine records connecting/connected/
 /// error transitions in endpoint_node; auth-pending never
 /// occurs because auth is config-credential driven here (no
-/// interactive challenge), and negotiated DNS is not retained
-/// by the endpoint stack, so tunnelInfo.dns is empty.
+/// interactive challenge). tunnelInfo.dns carries the
+/// negotiated (server-pushed) general resolvers retained in
+/// the endpoint's dns_config.
 #[derive(Debug, Clone, Default)]
 pub struct EndpointStatusRecord {
     pub state: String,
@@ -204,6 +205,8 @@ pub struct EndpointStatusRecord {
     pub connected_since: u64,
     /// Address prefixes in netip.Prefix.String form.
     pub addresses: Vec<String>,
+    /// Negotiated general DNS resolver IPs (tunnelInfo.dns).
+    pub dns: Vec<String>,
     pub mtu: u32,
 }
 

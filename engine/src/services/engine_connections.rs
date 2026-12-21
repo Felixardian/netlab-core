@@ -235,7 +235,9 @@ impl Engine {
         if !leaf.is_empty() && api.stats_outbounds.iter().any(|t| t == leaf) {
             names.push(format!("outbound>>>{leaf}"));
         }
-        if let Some(user) = &target.meta.auth_user {
+        // stats.go RoutedConnection counts metadata.User
+        // (the authenticated inbound user name), not AuthUser.
+        if let Some(user) = &target.meta.user {
             if !user.is_empty() && api.stats_users.contains(user) {
                 names.push(format!("user>>>{user}"));
             }

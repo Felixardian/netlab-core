@@ -4002,6 +4002,9 @@ pub async fn start_client(
             (10, vec![]),
             (13, vec![]),
             (15, vec![]),
+            // RFC 8598 INTERNAL_DNS_DOMAIN: empty value in
+            // CFG_REQUEST signals split-DNS support.
+            (25, vec![]),
         ],
     ));
     inner.push(sa_payload(&[Proposal {
@@ -4289,8 +4292,12 @@ pub async fn start_client(
         .and_then(|p| <[u8; 4]>::try_from(p.spi.as_slice()).ok())
         .map(u32::from_be_bytes)
         .ok_or_else(|| msg("ikev2-client: missing ESP SPI in SAr2"))?;
-    // Assigned addresses from CP.
+    // Assigned addresses + pushed DNS from CP (RFC 7296
+    // INTERNAL_IP4_DNS=3 / INTERNAL_IP6_DNS=10, RFC 8598
+    // INTERNAL_DNS_DOMAIN=25 split domains).
     let mut addresses: Vec<(IpAddr, u8)> = Vec::new();
+    let mut pushed_dns: Vec<IpAddr> = Vec::new();
+    let mut split_dns_domains: Vec<String> = Vec::new();
     if let Some(cp) = find(PL_CP) {
         let attrs = parse_cp(&cp.body);
         let mut v4: Option<IpAddr> = None;
@@ -4310,6 +4317,24 @@ pub async fn start_client(
                     let mut octets = [0u8; 16];
                     octets.copy_from_slice(&value[..16]);
                     addresses.push((IpAddr::V6(std::net::Ipv6Addr::from(octets)), value[16]));
+                }
+                3 if value.len() == 4 => {
+                    pushed_dns.push(IpAddr::V4(std::net::Ipv4Addr::new(
+                        value[0], value[1], value[2], value[3],
+                    )));
+                }
+                10 if value.len() == 16 => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(value);
+                    pushed_dns.push(IpAddr::V6(std::net::Ipv6Addr::from(octets)));
+                }
+                25 if !value.is_empty() => {
+                    if let Ok(domain) = std::str::from_utf8(value) {
+                        let domain = domain.trim().trim_end_matches('.').to_string();
+                        if !domain.is_empty() {
+                            split_dns_domains.push(domain);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -4361,6 +4386,21 @@ pub async fn start_client(
         packet_out_tx,
         StackOptions::from_common(&options.common),
     );
+    handle.set_dns_config(adapter::EndpointDnsConfig {
+        resolvers: vec![adapter::EndpointDnsResolver {
+            addresses: pushed_dns
+                .into_iter()
+                .map(|ip| std::net::SocketAddr::new(ip, 53))
+                .collect(),
+            ..Default::default()
+        }],
+        // Split domains double as search domains
+        // (accept_search_domain, protocol/ikev2/dns_transport.go).
+        search_domains: split_dns_domains.clone(),
+        split_domains: split_dns_domains,
+        tunnel_all_dns: false,
+        default_requires_no_split: true,
+    });
     let dpd_interval = options
         .dpd_interval
         .as_deref()
@@ -5608,6 +5648,12 @@ async fn final_auth_response(
                 IpAddr::V4(v4) => cp_attrs.push((3, v4.octets().to_vec())),
                 IpAddr::V6(v6) => cp_attrs.push((10, v6.octets().to_vec())),
             }
+        }
+    }
+    for domain in &options.split_dns_domains {
+        let domain = domain.trim().trim_end_matches('.');
+        if !domain.is_empty() {
+            cp_attrs.push((25, domain.as_bytes().to_vec()));
         }
     }
     let routes = parse_addresses(&options.advertise_routes);

@@ -128,6 +128,40 @@ impl Engine {
     ) -> Result<(), CoreError> {
         self.udp_forward_inner(
             inbound, src, dst, payload, None, timeout, mapping, filtering, nat_max, reply, None,
+            None,
+        )
+        .await
+    }
+
+    /// `udp_forward` with the authenticated inbound user name
+    /// recorded on the session target (metadata.User).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn udp_forward_with_user(
+        self: &Arc<Self>,
+        inbound: &str,
+        src: (IpAddr, u16),
+        dst: &UdpAddr,
+        payload: &[u8],
+        timeout: std::time::Duration,
+        mapping: adapter::NatBehavior,
+        filtering: adapter::NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+        user: Option<&str>,
+    ) -> Result<(), CoreError> {
+        self.udp_forward_inner(
+            inbound,
+            src,
+            dst,
+            payload,
+            None,
+            timeout,
+            mapping,
+            filtering,
+            nat_max,
+            reply,
+            None,
+            user.map(str::to_string),
         )
         .await
     }
@@ -171,6 +205,7 @@ impl Engine {
             nat_max,
             reply,
             accepted,
+            None,
         )
         .await
     }
@@ -189,6 +224,7 @@ impl Engine {
         nat_max: u32,
         reply: ReplySink,
         accepted: Option<AcceptedUdp>,
+        user: Option<String>,
     ) -> Result<(), CoreError> {
         self.urltest_touch();
         // route/splice.go packetTimeout: a route-action
@@ -202,6 +238,8 @@ impl Engine {
             meta: common::TargetMeta {
                 source_ip: Some(src.0),
                 source_port: Some(src.1),
+                user: user.clone(),
+                auth_user: user.clone(),
                 protocol: (dst.port == 53).then(|| "dns".to_string()),
                 ..Default::default()
             },
@@ -261,6 +299,8 @@ impl Engine {
                             meta: common::TargetMeta {
                                 source_ip: Some(src.0),
                                 source_port: Some(src.1),
+                                user: user.clone(),
+                                auth_user: user.clone(),
                                 protocol: (dst_owned.port == 53).then(|| "dns".to_string()),
                                 ..Default::default()
                             },
@@ -296,6 +336,26 @@ impl Engine {
         nat_max: u32,
         reply: ReplySink,
     ) -> Result<(), CoreError> {
+        self.udp_forward_batch_with_user(
+            inbound, src, packets, timeout, mapping, filtering, nat_max, reply, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn udp_forward_batch_with_user(
+        self: &Arc<Self>,
+        inbound: &str,
+        src: (IpAddr, u16),
+        packets: &[(UdpAddr, Vec<u8>)],
+        timeout: std::time::Duration,
+        mapping: adapter::NatBehavior,
+        filtering: adapter::NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+        user: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let user = user.map(str::to_string);
         let Some((dst, _)) = packets.first() else {
             return Ok(());
         };
@@ -313,7 +373,7 @@ impl Engine {
         });
         if any_udp_timeout {
             for (dst, payload) in packets {
-                self.udp_forward(
+                self.udp_forward_with_user(
                     inbound,
                     src,
                     dst,
@@ -323,6 +383,7 @@ impl Engine {
                     filtering,
                     nat_max,
                     reply.clone(),
+                    user.as_deref(),
                 )
                 .await?;
             }
@@ -355,6 +416,8 @@ impl Engine {
                         meta: common::TargetMeta {
                             source_ip: Some(src.0),
                             source_port: Some(src.1),
+                            user: user.clone(),
+                            auth_user: user.clone(),
                             protocol: (dst_owned.port == 53).then(|| "dns".to_string()),
                             ..Default::default()
                         },

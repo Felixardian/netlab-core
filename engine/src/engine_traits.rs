@@ -310,6 +310,51 @@ impl DialContext for Engine {
                 .await
         })
     }
+    #[allow(clippy::too_many_arguments)]
+    fn udp_forward_with_user<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: (std::net::IpAddr, u16),
+        dst: &'a UdpAddr,
+        payload: &'a [u8],
+        timeout: std::time::Duration,
+        mapping: adapter::NatBehavior,
+        filtering: adapter::NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+        user: Option<&'a str>,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        self.scoped_box(async move {
+            let engine = self.arc_self()?;
+            engine
+                .udp_forward_with_user(
+                    inbound, src, dst, payload, timeout, mapping, filtering, nat_max, reply, user,
+                )
+                .await
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn udp_forward_batch_with_user<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: (std::net::IpAddr, u16),
+        packets: &'a [(UdpAddr, Vec<u8>)],
+        timeout: std::time::Duration,
+        mapping: adapter::NatBehavior,
+        filtering: adapter::NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+        user: Option<&'a str>,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        self.scoped_box(async move {
+            let engine = self.arc_self()?;
+            engine
+                .udp_forward_batch_with_user(
+                    inbound, src, packets, timeout, mapping, filtering, nat_max, reply, user,
+                )
+                .await
+        })
+    }
     fn dns_exchange_raw<'a>(
         &'a self,
         query: &'a [u8],

@@ -364,3 +364,8 @@ strongSwan/official interop and CI pending integration.
 Limits: address-change detection is route-probe polling
 (no interface-change callback; detour does not initiate
 MOBIKE moves), no additional host addresses announced.
+Addendum 2026-12-21 (reF1nd batch 7): S2 tunnelInfo.dns,
+E10 v2ray stats metadata user, E14 go_version honest
+Rust label, D27 endpoint DNS (ikev2/openconnect/
+openvpn; sstp explicit pending), EP2 on_demand at start.
+Residual 54 -> 49 (20/13/16/0) pending CI. NOT zero.

@@ -429,12 +429,28 @@ impl Engine {
                 return Err(error);
             }
         };
+        // tunnelInfo.dns: negotiated general resolvers from
+        // the endpoint's pushed DNS config (openconnect
+        // X-CSTP-DNS, openvpn pushed dhcp-option/dns server,
+        // ikev2 CP INTERNAL_IP4/6_DNS), IP form, de-duplicated
+        // in pushed order. Split-DNS groups are not general
+        // resolvers and stay out.
+        let mut dns: Vec<String> = Vec::new();
+        if let Some(config) = node.dns_config() {
+            for address in config.general_addresses() {
+                let ip = address.ip().to_string();
+                if !dns.contains(&ip) {
+                    dns.push(ip);
+                }
+            }
+        }
         self.endpoint_status.lock().unwrap().insert(
             tag.to_string(),
             service_runtime::EndpointStatusRecord {
                 state: "connected".into(),
                 connected_since: service_runtime::unix_now(),
                 addresses,
+                dns,
                 mtu,
                 ..Default::default()
             },

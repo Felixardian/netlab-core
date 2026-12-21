@@ -970,6 +970,9 @@ impl adapter::Endpoint for TailscaleEndpoint {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn set_keep_idle_connections(&self, keep: bool) {
+        self.on_demand.set_keep_idle_connections(keep);
+    }
 }
 
 async fn connect_loopback(reply: &Value) -> Result<BoxStream, CoreError> {

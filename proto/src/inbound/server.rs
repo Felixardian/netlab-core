@@ -36,6 +36,10 @@ pub fn target_of(
         meta: common::TargetMeta {
             source_ip: source.map(|a| a.ip()),
             source_port: source.map(|a| a.port()),
+            // Official inbounds record the authenticated user
+            // name in metadata.User (v2ray stats, `user` rule
+            // item) and metadata.AuthUser (`auth_user` item).
+            user: auth_user.clone(),
             auth_user,
             ..Default::default()
         },
@@ -727,7 +731,15 @@ where
             (Some(ip), Some(port)) => SocketAddr::new(ip, port),
             _ => "127.0.0.1:0".parse().unwrap(),
         };
-        return handle_uot_server(engine, stream, &target.inbound, source, version).await;
+        return handle_uot_server(
+            engine,
+            stream,
+            &target.inbound,
+            source,
+            version,
+            target.meta.user.clone(),
+        )
+        .await;
     }
     // Multiplex inbound (common/mux/router.go): a connection to
     // the mux destination on a multiplex-enabled inbound becomes
@@ -1016,6 +1028,7 @@ async fn handle_mux_stream_inner(
             &payload,
             std::time::Duration::from_secs(300),
             sink.clone(),
+            auth_user.as_deref(),
         )
         .await;
     }
@@ -1034,6 +1047,7 @@ pub async fn handle_uot_server(
     tag: &str,
     source: SocketAddr,
     version: i64,
+    user: Option<String>,
 ) -> Result<(), CoreError> {
     let is_connect = read_exact_vec(&mut stream, 1).await?[0] != 0;
     let destination = read_socksaddr(&mut stream).await?;
@@ -1119,13 +1133,17 @@ pub async fn handle_uot_server(
             &payload,
             std::time::Duration::from_secs(300),
             ReplySink::Channel(reply_tx.clone()),
+            user.as_deref(),
         )
         .await?;
     }
 }
 
 /// UDP forward helper for server inbounds: one packet in,
-/// replies through `sink`.
+/// replies through `sink`. `user` is the authenticated
+/// inbound user name (metadata.User), when the inbound has
+/// one.
+#[allow(clippy::too_many_arguments)]
 pub async fn forward_udp(
     engine: &Arc<dyn DialContext>,
     inbound: &str,
@@ -1134,6 +1152,7 @@ pub async fn forward_udp(
     payload: &[u8],
     timeout: std::time::Duration,
     sink: ReplySink,
+    user: Option<&str>,
 ) -> Result<(), CoreError> {
     let target = target_of(
         inbound,
@@ -1141,7 +1160,7 @@ pub async fn forward_udp(
         dst.port,
         "udp",
         Some(source),
-        None,
+        user.map(str::to_string),
     );
     if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
         if let Ok(response) = engine.dns_exchange_raw(payload, inbound).await {
@@ -1150,7 +1169,7 @@ pub async fn forward_udp(
         return Ok(());
     }
     engine
-        .udp_forward(
+        .udp_forward_with_user(
             inbound,
             (source.ip(), source.port()),
             dst,
@@ -1160,6 +1179,7 @@ pub async fn forward_udp(
             NatBehavior::EndpointIndependent,
             0,
             sink,
+            user,
         )
         .await
 }
@@ -1937,11 +1957,19 @@ pub async fn serve_shadowsocks_udp(
     timeout: std::time::Duration,
 ) {
     let mut passwords: Vec<String> = Vec::new();
+    let mut names: Vec<Option<String>> = Vec::new();
     if !users.is_empty() {
         passwords.extend(users.iter().map(|u| u.password.clone()));
+        names.extend(
+            users
+                .iter()
+                .map(|u| (!u.name.is_empty()).then(|| u.name.clone())),
+        );
     } else {
         passwords.push(password);
+        names.push(None);
     }
+    let names = Arc::new(names);
     let codecs: Vec<crate::outbound::udp::SsUdpCodec> = passwords
         .iter()
         .filter_map(|pw| crate::outbound::udp::SsUdpCodec::new(&method, pw).ok())
@@ -1980,6 +2008,7 @@ pub async fn serve_shadowsocks_udp(
         }
         let engine = engine.clone();
         let tag = tag.clone();
+        let user = names.get(index).cloned().flatten();
         common::spawn_scoped(async move {
             let _ = forward_udp(
                 &engine,
@@ -1989,6 +2018,7 @@ pub async fn serve_shadowsocks_udp(
                 &payload,
                 timeout,
                 ReplySink::Channel(reply_tx),
+                user.as_deref(),
             )
             .await;
         });
@@ -2063,6 +2093,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
         }
         let engine = engine.clone();
         let tag = tag.clone();
+        let user = (!user_name.is_empty()).then(|| user_name.clone());
         common::spawn_scoped(async move {
             let _ = forward_udp(
                 &engine,
@@ -2072,6 +2103,7 @@ pub async fn serve_shadowsocks_udp_dynamic(
                 &payload,
                 timeout,
                 ReplySink::Channel(reply_tx),
+                user.as_deref(),
             )
             .await;
         });
@@ -2148,7 +2180,7 @@ pub async fn handle_vless(
             // CommandUDP: length-prefixed packets (plain), or
             // packetaddr/xudp magic destinations.
             stream.write_all(&[0, 0]).await?;
-            handle_vless_udp(engine, stream, tag, source, dst, udp_timeout).await
+            handle_vless_udp(engine, stream, tag, source, dst, udp_timeout, auth_user).await
         }
         other => Err(msg(format!("vless: unknown command {other}"))),
     }
@@ -2161,6 +2193,7 @@ async fn handle_vless_udp(
     source: SocketAddr,
     dst: UdpAddr,
     timeout: std::time::Duration,
+    auth_user: Option<String>,
 ) -> Result<(), CoreError> {
     use crate::outbound::udp::{packetaddr_decode, packetaddr_encode, xudp_encode};
     let magic = dst.host == "sp.v2.udp-over-tcp.arpa" || dst.host.ends_with(".udp-over-tcp.arpa");
@@ -2252,6 +2285,7 @@ async fn handle_vless_udp(
             &packet,
             timeout,
             ReplySink::Channel(reply_tx.clone()),
+            auth_user.as_deref(),
         )
         .await?;
     }
@@ -2355,6 +2389,7 @@ pub async fn handle_trojan(
                 dst,
                 udp_timeout,
                 reply_tx,
+                auth_user,
             )
             .await
         }
@@ -2362,6 +2397,7 @@ pub async fn handle_trojan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn trojan_udp_loop(
     engine: Arc<dyn DialContext>,
     mut stream: BoxStream,
@@ -2370,6 +2406,7 @@ async fn trojan_udp_loop(
     mut dst: UdpAddr,
     timeout: std::time::Duration,
     reply_tx: tokio::sync::mpsc::Sender<(UdpAddr, Vec<u8>)>,
+    auth_user: Option<String>,
 ) -> Result<(), CoreError> {
     loop {
         let mut len = [0u8; 2];
@@ -2387,6 +2424,7 @@ async fn trojan_udp_loop(
             &data,
             timeout,
             ReplySink::Channel(reply_tx.clone()),
+            auth_user.as_deref(),
         )
         .await?;
         dst = read_socksaddr(&mut stream).await?;
@@ -2417,7 +2455,7 @@ pub async fn handle_vmess(
             tx,
             mut rx,
             dst,
-            auth_user: _,
+            auth_user,
         } => {
             let magic =
                 dst.host == "sp.v2.udp-over-tcp.arpa" || dst.host.ends_with(".udp-over-tcp.arpa");
@@ -2481,6 +2519,7 @@ pub async fn handle_vmess(
                     &payload,
                     udp_timeout,
                     ReplySink::Channel(reply_tx.clone()),
+                    auth_user.as_deref(),
                 )
                 .await?;
             }
@@ -2671,6 +2710,7 @@ async fn anytls_stream(
             source,
             leftover,
             udp_timeout,
+            auth_user,
         )
         .await;
     }
@@ -2725,6 +2765,7 @@ async fn anytls_uot(
     source: SocketAddr,
     leftover: Vec<u8>,
     udp_timeout: std::time::Duration,
+    auth_user: Option<String>,
 ) -> Result<(), CoreError> {
     // UoT v2: request header [isConnect][destination
     // socksaddr] (destination always present), then frames
@@ -2819,6 +2860,7 @@ async fn anytls_uot(
             &payload,
             udp_timeout,
             ReplySink::Channel(reply_tx.clone()),
+            auth_user.as_deref(),
         )
         .await?;
     }
@@ -2988,6 +3030,7 @@ async fn naive_h2_request(
         .authority()
         .map(|a| a.to_string())
         .unwrap_or_default();
+    let mut auth_user: Option<String> = None;
     if !users.is_empty() {
         let ok = parts
             .headers
@@ -2996,9 +3039,17 @@ async fn naive_h2_request(
             .and_then(|v| v.strip_prefix("Basic "))
             .is_some_and(|b64| {
                 let decoded = base64_decode_loose(b64.trim());
-                users
+                match users
                     .iter()
-                    .any(|u| decoded == format!("{}:{}", u.username, u.password).as_bytes())
+                    .find(|u| decoded == format!("{}:{}", u.username, u.password).as_bytes())
+                {
+                    Some(matched) => {
+                        auth_user =
+                            (!matched.username.is_empty()).then(|| matched.username.clone());
+                        true
+                    }
+                    None => false,
+                }
             });
         if !ok {
             let response = http::Response::builder()
@@ -3011,7 +3062,7 @@ async fn naive_h2_request(
         }
     }
     let (host, port) = common::split_host_port(&authority, 443);
-    let target = target_of(tag, host, port, "tcp", Some(source), None);
+    let target = target_of(tag, host, port, "tcp", Some(source), auth_user);
     // Route first; only then 200 (dial failure -> 502).
     let plan = engine.route_plan(&target, 0, false)?;
     if plan.decision.as_ref().is_some_and(|d| d.is_reject()) {
@@ -3164,6 +3215,7 @@ pub async fn handle_cns(
                     &payload,
                     udp_timeout,
                     ReplySink::Channel(reply_tx),
+                    None,
                 )
                 .await;
             });

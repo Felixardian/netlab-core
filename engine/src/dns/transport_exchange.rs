@@ -138,19 +138,20 @@ impl Engine {
                         ctx,
                     ))
                     .await
-                } else if *accept_default_resolvers {
-                    // accept_default_resolvers: fall back to the
-                    // host default resolvers (local transport).
-                    // Residual: the endpoint's own resolvers
-                    // (ikev2/openconnect/openvpn) are not
-                    // implemented; without this flag the
-                    // exchange errors explicitly below.
-                    self.exchange_local(query, &[], None, false, ctx).await
                 } else {
-                    Err(msg(format!(
-                        "dns {type_name} server: unimplemented (depends on endpoint {}; set accept_default_resolvers for host resolvers)",
-                        endpoint.as_deref().unwrap_or("<unset>")
-                    )))
+                    // protocol/{ikev2,openconnect,openvpn,
+                    // sstp}/dns_transport.go: pushed resolvers
+                    // through the endpoint (sstp explicit
+                    // error, endpoint pending decision).
+                    Box::pin(self.exchange_endpoint_dns(
+                        query,
+                        type_name,
+                        endpoint.as_deref(),
+                        *accept_default_resolvers,
+                        *accept_search_domain,
+                        ctx,
+                    ))
+                    .await
                 }
             }
             DnsServerKind::Resolved {

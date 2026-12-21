@@ -98,8 +98,11 @@ impl Engine {
             "singbox_build_info",
             "gauge",
             vec![format!(
-                "singbox_build_info{{version=\"{}\",go_version=\"rust\",os=\"{}\",arch=\"{}\"}} 1",
+                "singbox_build_info{{version=\"{}\",go_version=\"{}\",os=\"{}\",arch=\"{}\"}} 1",
                 concat!("sing-box-rust ", env!("CARGO_PKG_VERSION")),
+                // Official: runtime.Version(). No Go runtime
+                // here; state the Rust build + build rustc.
+                prom_escape(&build_go_version_label()),
                 std::env::consts::OS,
                 std::env::consts::ARCH,
             )],

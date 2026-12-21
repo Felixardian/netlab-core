@@ -84,8 +84,10 @@ pub enum DnsServerKind {
         neighbor_domain: Vec<String>,
     },
     /// Endpoint-bound servers (tailscale/ikev2/openconnect/
-    /// openvpn): modeled, exchange errors explicitly naming the
-    /// endpoint dependency.
+    /// openvpn/sstp): queries go through the endpoint to the
+    /// resolvers pushed by the VPN server. SSTP endpoint is
+    /// pending a user decision, so its exchange errors
+    /// explicitly naming that dependency.
     Endpoint {
         type_name: String,
         endpoint: Option<String>,
@@ -919,7 +921,7 @@ pub(crate) fn parse_dns_server(v: &Value, index: usize) -> Result<DnsServer, Con
                 neighbor_domain: get_str_list(obj, "neighbor_domain"),
             }
         }
-        "tailscale" | "ikev2" | "openconnect" | "openvpn" => {
+        "tailscale" | "ikev2" | "openconnect" | "openvpn" | "sstp" => {
             check_keys(
                 obj,
                 &[
@@ -1519,6 +1521,79 @@ mod tests {
 
     fn dns_of(config: &str) -> crate::DnsOptions {
         parse(config).unwrap().dns
+    }
+
+    #[test]
+    fn endpoint_dns_servers_parse_and_validate_refs() {
+        // D27: ikev2/openconnect/openvpn/sstp endpoint-bound
+        // servers parse with endpoint/accept_* fields.
+        for ty in ["ikev2", "openconnect", "openvpn", "sstp"] {
+            let endpoint_ty = match ty {
+                "ikev2" => "ikev2-client",
+                "openvpn" => "openvpn-client",
+                other => other,
+            };
+            let extra = if ty == "ikev2" {
+                r#","pre_shared_key":"k""#
+            } else {
+                r#","username":"u","password":"p""#
+            };
+            let config = format!(
+                r#"{{"endpoints":[{{"type":"{endpoint_ty}","tag":"ep","server":"127.0.0.1"{extra},"on_demand":true}}],
+                   "dns":{{"servers":[{{"type":"{ty}","tag":"d","endpoint":"ep",
+                    "accept_default_resolvers":true,"accept_search_domain":true}}]}}}}"#
+            );
+            if ty == "sstp" {
+                // No sstp endpoint type yet (pending decision):
+                // explicit error, never silent.
+                assert!(parse(&config).is_err());
+                continue;
+            }
+            let dns = dns_of(&config);
+            match &dns.servers[0].kind {
+                DnsServerKind::Endpoint {
+                    type_name,
+                    endpoint,
+                    accept_default_resolvers,
+                    accept_search_domain,
+                } => {
+                    assert_eq!(type_name, ty);
+                    assert_eq!(endpoint.as_deref(), Some("ep"));
+                    assert!(*accept_default_resolvers && *accept_search_domain);
+                }
+                other => panic!("unexpected kind {other:?}"),
+            }
+        }
+        // Missing/wrong-type endpoint and duplicate IKEv2 DNS
+        // server per endpoint are explicit validation errors.
+        let err = parse(r#"{"dns":{"servers":[{"type":"openvpn","tag":"d"}]}}"#)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("missing endpoint"), "{err}");
+        let err = parse(
+            r#"{"endpoints":[{"type":"openvpn-client","tag":"ep","server":"127.0.0.1"}],
+                "dns":{"servers":[{"type":"ikev2","tag":"a","endpoint":"ep"},
+                                  {"type":"ikev2","tag":"b","endpoint":"ep"}]}}"#,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("not a ikev2 client endpoint"), "{err}");
+        assert!(err.contains("only one ikev2 dns server"), "{err}");
+        // EP2: on_demand is no longer a start problem.
+        let options = parse(
+            r#"{"endpoints":[{"type":"openvpn-client","tag":"ep","server":"127.0.0.1",
+                "on_demand":true}]}"#,
+        )
+        .unwrap();
+        match &options.endpoints[0].kind {
+            crate::EndpointKind::OpenVpnClient(client) => {
+                assert!(client.common.on_demand);
+                assert!(client.common.start_problems("openvpn-client").is_empty());
+            }
+            other => panic!("unexpected endpoint {other:?}"),
+        }
     }
 
     #[test]

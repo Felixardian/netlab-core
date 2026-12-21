@@ -248,9 +248,9 @@ async fn hy2_connection_raw(
         let udp_timeout = params.udp_timeout;
         common::spawn_scoped(async move {
             while let Ok(datagram) = conn.read_datagram().await {
-                if auth.lock().await.is_none() {
+                let Some(auth_user) = auth.lock().await.clone() else {
                     continue;
-                }
+                };
                 let Ok((session_id, message)) = crate::outbound::quic::hy2_udp_unpack(&datagram)
                 else {
                     continue;
@@ -287,6 +287,7 @@ async fn hy2_connection_raw(
                     &message.data,
                     udp_timeout,
                     ReplySink::Channel(reply_tx),
+                    auth_user.as_deref(),
                 )
                 .await;
             }
@@ -1004,6 +1005,7 @@ async fn hy1_connection(
         let conn = conn.clone();
         let tag = tag.to_string();
         let sessions = sessions.clone();
+        let auth_user = auth_user.clone();
         let udp_timeout = params.udp_timeout;
         common::spawn_scoped(async move {
             while let Ok(datagram) = conn.read_datagram().await {
@@ -1042,6 +1044,7 @@ async fn hy1_connection(
                     &message.data,
                     udp_timeout,
                     ReplySink::Channel(reply_tx),
+                    auth_user.as_deref(),
                 )
                 .await;
             }
@@ -1199,9 +1202,9 @@ async fn tuic_connection(
                 if datagram.len() >= 2 && datagram[0] == 5 && datagram[1] == 4 {
                     continue; // heartbeat
                 }
-                if auth.lock().await.is_none() {
+                let Some(auth_user) = auth.lock().await.clone() else {
                     continue;
-                }
+                };
                 let Ok((session_id, message)) = crate::outbound::quic::tuic_udp_unpack(&datagram)
                 else {
                     continue;
@@ -1234,6 +1237,7 @@ async fn tuic_connection(
                     &message.data,
                     udp_timeout,
                     ReplySink::Channel(reply_tx),
+                    auth_user.as_deref(),
                 )
                 .await;
             }
@@ -1302,9 +1306,9 @@ async fn tuic_connection(
                                 Some((!user.name.is_empty()).then(|| user.name.clone()));
                         }
                         2 => {
-                            if auth.lock().await.is_none() {
+                            let Some(auth_user) = auth.lock().await.clone() else {
                                 return;
-                            }
+                            };
                             if let Ok((session_id, message)) =
                                 crate::outbound::quic::tuic_udp_unpack(&buf)
                             {
@@ -1340,6 +1344,7 @@ async fn tuic_connection(
                                     &message.data,
                                     udp_timeout,
                                     ReplySink::Channel(reply_tx),
+                                    auth_user.as_deref(),
                                 )
                                 .await;
                             }

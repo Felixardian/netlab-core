@@ -46,6 +46,32 @@ fn v2ray_stats_allowlist_and_query_semantics() {
     let (up, _) = engine.stats_counters_for(&target, "block");
     assert!(up.is_empty());
 
+    // E10: the user counter keys on metadata.User, not
+    // AuthUser (stats.go RoutedConnection).
+    let options = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "experimental":{"v2ray_api":{"listen":"127.0.0.1:0",
+            "stats":{"enabled":true,"users":["alice"]}}}}"#,
+    )
+    .unwrap();
+    let engine = Engine::new(options);
+    let mut target = target;
+    target.meta.auth_user = Some("alice".into());
+    let (up, _) = engine.stats_counters_for(&target, "direct");
+    assert!(up.is_empty(), "auth_user alone must not count");
+    target.meta.user = Some("alice".into());
+    let (up, down) = engine.stats_counters_for(&target, "direct");
+    assert_eq!(up.len(), 1);
+    assert_eq!(down.len(), 1);
+    // The counter was created under the user>>> name.
+    let mut message = Vec::new();
+    proto_string(&mut message, 1, "user>>>alice>>>traffic>>>uplink");
+    let (status, _, _) = engine.v2ray_api_dispatch(
+        "/v2ray.core.app.stats.command.StatsService/GetStats",
+        &message,
+    );
+    assert_eq!(status, 0);
+
     // GetStats unknown name errors like upstream.
     let mut message = Vec::new();
     proto_string(&mut message, 1, "outbound>>>nope>>>traffic>>>uplink");

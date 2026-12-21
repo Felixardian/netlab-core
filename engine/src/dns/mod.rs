@@ -40,8 +40,13 @@
 //! through the tsnet sidecar endpoint
 //! (`protocol/tailscale/dns_transport.go`: MagicDNS, split-DNS
 //! routes, accept_default_resolvers / accept_search_domain);
-//! ikev2/openconnect/openvpn servers still error explicitly
-//! naming the endpoint dependency.
+//! ikev2/openconnect/openvpn servers exchange through the
+//! endpoint to the resolvers pushed by the VPN server
+//! (`protocol/{ikev2,openconnect,openvpn}/dns_transport.go`:
+//! split-DNS domains always, accept_default_resolvers for
+//! unmatched per type, accept_search_domain single-label
+//! expansion, unmatched otherwise NXDOMAIN); sstp errors
+//! explicitly (endpoint pending decision).
 //!
 //! Deviations (explicit): local transport with
 //! `prefer_go`/detour (or non-IP qtypes) exchanges raw
@@ -58,10 +63,11 @@
 //! dhcp/mdns `prefer_go` is a no-op (official only uses it
 //! for the local transport) and mdns ignores `detour`
 //! exactly like official (multicast dials directly);
-//! endpoint-bound ikev2/openconnect/openvpn servers remain
-//! an explicit residual: exchange errors naming the endpoint
-//! dependency unless `accept_default_resolvers` selects the
-//! local transport; tailscale DoH resolvers in the netmap
+//! endpoint-bound ikev2/openconnect/openvpn pushed DoT/DoH
+//! resolver groups and `dnssec yes` error explicitly
+//! (plain UDP/TCP groups only); sstp DNS server errors
+//! explicitly pending the sstp endpoint decision;
+//! tailscale DoH resolvers in the netmap
 //! DNS config are an explicit error (plain UDP resolvers and
 //! MagicDNS are queried through the endpoint).
 //! UDP server
@@ -106,6 +112,7 @@ mod cache;
 mod dhcp;
 mod dhcp_mdns_helpers;
 mod dhcp_mdns_types;
+mod endpoint_dns;
 mod exchange_cache;
 mod exchange_env;
 mod exchange_via;
@@ -134,6 +141,8 @@ pub use dhcp::*;
 pub use dhcp_mdns_helpers::*;
 #[allow(unused_imports)]
 pub use dhcp_mdns_types::*;
+#[allow(unused_imports)]
+pub use endpoint_dns::*;
 #[allow(unused_imports)]
 pub use exchange_cache::*;
 #[allow(unused_imports)]

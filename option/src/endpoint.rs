@@ -532,9 +532,10 @@ impl VpnCommon {
             .unwrap_or(std::time::Duration::from_secs(300))
     }
     /// Start-time unimplemented common fields (userspace stack).
-    /// `system` (OS interface) and `on_demand` (idle
-    /// suspend/resume controller, adapter/endpoint/on_demand.go)
-    /// are not implemented and error explicitly; `name` alone is
+    /// `system` (OS interface) is not implemented and errors
+    /// explicitly; `on_demand` runs the idle suspend/resume
+    /// controller (adapter/endpoint/on_demand.go, keep-idle
+    /// default true so start stays up); `name` alone is
     /// a no-op without `system` upstream, so it is accepted.
     /// `tcp_congestion_control` reno/cubic/bbr select the own
     /// TCP engine controller on inner sockets.
@@ -547,9 +548,6 @@ impl VpnCommon {
         let mut problems = Vec::new();
         if self.system {
             problems.push("system".into());
-        }
-        if self.on_demand {
-            problems.push("on_demand".into());
         }
         let _ = what;
         problems
@@ -848,6 +846,9 @@ pub struct IkeV2ServerOptions {
     pub address: Vec<String>,
     pub advertise_routes: Vec<String>,
     pub dns: Vec<String>,
+    /// RFC 8598 split DNS domains pushed to clients
+    /// (INTERNAL_DNS_DOMAIN).
+    pub split_dns_domains: Vec<String>,
 }
 
 /// `option/tailscale.go` TailscaleEndpointOptions. Runtime:
@@ -2580,7 +2581,6 @@ pub(crate) fn parse_ikev2_server(
             "tcp_encapsulation",
             "tcp_port",
             "certificate_provider",
-            "split_dns_domains",
         ],
     );
     let (ike_proposals, esp_proposals) = parse_ike_proposals(obj, what, &mut problems);
@@ -2602,6 +2602,7 @@ pub(crate) fn parse_ikev2_server(
         address: get_str_list(obj, "address"),
         advertise_routes: get_str_list(obj, "advertise_routes"),
         dns: get_str_list(obj, "dns"),
+        split_dns_domains: get_str_list(obj, "split_dns_domains"),
         ..Default::default()
     };
     out.dpd_interval = vpn_duration(obj, &mut problems, what, "dpd_interval");

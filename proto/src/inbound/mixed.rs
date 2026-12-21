@@ -175,6 +175,7 @@ async fn handle_socks5(
     }
     let mut methods = vec![0u8; head[1] as usize];
     stream.read_exact(&mut methods).await?;
+    let mut auth_user: Option<String> = None;
     if users.is_empty() {
         stream.write_all(&[0x05, 0x00]).await?;
     } else {
@@ -191,13 +192,16 @@ async fn handle_socks5(
         stream.read_exact(&mut plen).await?;
         let mut pass = vec![0u8; plen[0] as usize];
         stream.read_exact(&mut pass).await?;
-        let ok = users.iter().any(|u| {
+        let matched = users.iter().find(|u| {
             u.username.as_bytes() == user.as_slice() && u.password.as_bytes() == pass.as_slice()
         });
-        stream.write_all(&[0x01, if ok { 0 } else { 1 }]).await?;
-        if !ok {
+        stream
+            .write_all(&[0x01, if matched.is_some() { 0 } else { 1 }])
+            .await?;
+        let Some(matched) = matched else {
             return Err(msg("socks5 inbound: auth failed"));
-        }
+        };
+        auth_user = (!matched.username.is_empty()).then(|| matched.username.clone());
     }
     let mut req = [0u8; 4];
     stream.read_exact(&mut req).await?;
@@ -242,6 +246,7 @@ async fn handle_socks5(
             udp_timeout,
             local,
             listen_dialer,
+            auth_user,
         )
         .await;
     }
@@ -251,7 +256,7 @@ async fn handle_socks5(
         u16::from_be_bytes(port),
         "tcp",
         Some(source),
-        None,
+        auth_user,
     );
     set_domain_resolver(&mut target, domain_resolver);
     relay_routed_full(
@@ -280,6 +285,7 @@ async fn handle_socks5(
 /// ephemeral port; only the first client's source is accepted;
 /// the association ends when the TCP control connection closes,
 /// or when no first packet arrives within `udp_timeout`.
+#[allow(clippy::too_many_arguments)]
 async fn handle_socks5_udp_associate(
     engine: Arc<dyn DialContext>,
     mut stream: BoxStream,
@@ -287,6 +293,7 @@ async fn handle_socks5_udp_associate(
     udp_timeout: std::time::Duration,
     local: SocketAddr,
     listen_dialer: &common::DialerOptions,
+    auth_user: Option<String>,
 ) -> Result<(), CoreError> {
     // The relay socket is a listen socket: inbound listen
     // options (netns/bind/mark) apply, like the TCP listener.
@@ -364,7 +371,11 @@ async fn handle_socks5_udp_associate(
                         port: dst.port,
                         network: "udp".into(),
                         inbound: inbound_tag.clone(),
-                        meta: Default::default(),
+                        meta: common::TargetMeta {
+                            user: auth_user.clone(),
+                            auth_user: auth_user.clone(),
+                            ..Default::default()
+                        },
                     };
                     // hijack-dns over UDP: answer from the DNS layer.
                     if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
@@ -379,7 +390,7 @@ async fn handle_socks5_udp_associate(
                 }
                 if !batch.is_empty() {
                     let result = engine
-                        .udp_forward_batch(
+                        .udp_forward_batch_with_user(
                             &inbound_tag,
                             (src.ip(), src.port()),
                             &batch,
@@ -392,6 +403,7 @@ async fn handle_socks5_udp_associate(
                                 client: src,
                                 disable_gso,
                             },
+                            auth_user.as_deref(),
                         )
                         .await;
                     failed = result.is_err();
@@ -449,6 +461,7 @@ async fn handle_http(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let uri = parts.next().unwrap_or("");
+    let mut auth_user: Option<String> = None;
     if !users.is_empty() {
         let ok = lines.any(|line| {
             let Some((name, value)) = line.split_once(':') else {
@@ -461,9 +474,16 @@ async fn handle_http(
                 return false;
             };
             let decoded = base64_decode(b64.trim());
-            users
+            match users
                 .iter()
-                .any(|u| decoded == format!("{}:{}", u.username, u.password).as_bytes())
+                .find(|u| decoded == format!("{}:{}", u.username, u.password).as_bytes())
+            {
+                Some(matched) => {
+                    auth_user = (!matched.username.is_empty()).then(|| matched.username.clone());
+                    true
+                }
+                None => false,
+            }
         });
         if !ok {
             stream
@@ -496,7 +516,7 @@ async fn handle_http(
         rewritten.push_str("\r\n");
         (h, p, rewritten.into_bytes())
     };
-    let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), None);
+    let mut target = target_of(inbound_tag, host, port, "tcp", Some(source), auth_user);
     set_domain_resolver(&mut target, domain_resolver);
     let mut prefix = leftover;
     if buf.len() > head_end {

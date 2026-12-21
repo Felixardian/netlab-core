@@ -371,3 +371,59 @@ fn rfc3339_roundtrip() {
     let unix = rfc3339_to_unix("2026-12-19T22:00:00+08:00").unwrap();
     assert_eq!(unix_to_rfc3339(unix), "2026-12-19T14:00:00Z");
 }
+
+#[test]
+fn endpoint_status_tunnel_info_dns() {
+    // S2: tunnelInfo.dns carries the negotiated general
+    // resolvers for openconnect (field 6), openvpn-client
+    // (field 6) and ikev2-client (field 7).
+    let options = option::parse(
+        r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "endpoints":[
+              {"type":"openconnect","tag":"oc","server":"vpn.example.com"},
+              {"type":"openvpn-client","tag":"ovpn","server":"vpn.example.com"},
+              {"type":"ikev2-client","tag":"ike","server":"vpn.example.com",
+               "pre_shared_key":"secret"}
+            ]}"#,
+    )
+    .unwrap();
+    let engine = Engine::new(options);
+    for tag in ["oc", "ovpn", "ike"] {
+        engine.endpoint_status.lock().unwrap().insert(
+            tag.to_string(),
+            EndpointStatusRecord {
+                state: "connected".into(),
+                connected_since: 1_700_000_000,
+                addresses: vec!["10.8.0.2/24".into()],
+                dns: vec!["10.8.0.1".into(), "2001:db8::53".into()],
+                mtu: 1400,
+                ..Default::default()
+            },
+        );
+    }
+    let dns_of = |endpoint_type: &str, dns_field: u32| -> Vec<String> {
+        let message = api_endpoint_status_message(&engine, endpoint_type);
+        let status = proto_wire::Reader::new(&message)
+            .bytes_field(1)
+            .expect("status entry")
+            .to_vec();
+        let tunnel = proto_wire::Reader::new(&status)
+            .bytes_field(6)
+            .expect("tunnelInfo")
+            .to_vec();
+        let mut reader = proto_wire::Reader::new(&tunnel);
+        let mut dns = Vec::new();
+        while let Some((field, _, value)) = reader.next_field() {
+            if field == dns_field {
+                if let proto_wire::FieldValue::Bytes(bytes) = value {
+                    dns.push(String::from_utf8_lossy(bytes).into_owned());
+                }
+            }
+        }
+        dns
+    };
+    let expected = vec!["10.8.0.1".to_string(), "2001:db8::53".to_string()];
+    assert_eq!(dns_of("openconnect", 6), expected);
+    assert_eq!(dns_of("openvpn-client", 6), expected);
+    assert_eq!(dns_of("ikev2-client", 7), expected);
+}

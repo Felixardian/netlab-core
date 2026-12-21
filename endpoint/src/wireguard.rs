@@ -305,6 +305,9 @@ impl adapter::Endpoint for WgEndpoint {
     fn local_addresses(&self) -> Vec<IpAddr> {
         self.addresses.clone()
     }
+    fn set_keep_idle_connections(&self, keep: bool) {
+        self.on_demand.set_keep_idle_connections(keep);
+    }
 }
 
 pub async fn start_endpoint(
@@ -566,6 +569,8 @@ pub async fn start_endpoint(
             tcp_congestion_control: options.tcp_congestion_control.clone(),
             udp_mapping: options.udp_mapping.clone(),
             udp_filtering: options.udp_filtering.clone(),
+            // WireGuard runs its own controller (above).
+            on_demand: false,
         },
     );
     // gotatun transport loop on a dedicated thread with a

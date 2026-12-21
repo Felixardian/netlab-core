@@ -31,12 +31,15 @@
 //! address-and-port-dependent) for client packet connections
 //! and are forwarded to the engine NAT for server flows.
 
+use crate::on_demand::{LeasePacketConn, LeaseStream, OnDemandController};
 use adapter::{
-    channel_pair, DialContext, FlowPort, FlowReturn, NatBehavior, PacketConn, ReplySink,
+    channel_pair, DialContext, EndpointDnsConfig, FlowPort, FlowReturn, NatBehavior, PacketConn,
+    ReplySink,
 };
 use common::{msg, BoxStream, CoreError, Target, UdpAddr};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,6 +55,11 @@ pub struct StackOptions {
     pub tcp_congestion_control: String,
     pub udp_mapping: String,
     pub udp_filtering: String,
+    /// Client `on_demand` (adapter/endpoint/on_demand.go):
+    /// controller with keep-idle default true; dial/listen
+    /// hold activity leases, suspension drops stack packets
+    /// (device Down) until a lease or keep-idle resumes it.
+    pub on_demand: bool,
 }
 
 impl StackOptions {
@@ -60,6 +68,7 @@ impl StackOptions {
             tcp_congestion_control: common.tcp_congestion_control.clone(),
             udp_mapping: common.udp_mapping.clone(),
             udp_filtering: common.udp_filtering.clone(),
+            on_demand: common.on_demand,
         }
     }
     pub fn mapping(&self) -> NatBehavior {
@@ -136,15 +145,35 @@ pub struct EndpointFlowPort {
     mtu: usize,
     packet_out: mpsc::Sender<Vec<u8>>,
     returns: Mutex<Vec<Arc<dyn FlowReturn>>>,
+    suspended: Arc<AtomicBool>,
+    on_demand: Option<Arc<OnDemandController>>,
 }
 
 impl EndpointFlowPort {
     pub fn new(addresses: Vec<IpAddr>, mtu: usize, packet_out: mpsc::Sender<Vec<u8>>) -> Arc<Self> {
+        Self::with_suspended(
+            addresses,
+            mtu,
+            packet_out,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+    }
+
+    pub fn with_suspended(
+        addresses: Vec<IpAddr>,
+        mtu: usize,
+        packet_out: mpsc::Sender<Vec<u8>>,
+        suspended: Arc<AtomicBool>,
+        on_demand: Option<Arc<OnDemandController>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             addresses,
             mtu,
             packet_out,
             returns: Mutex::new(Vec::new()),
+            suspended,
+            on_demand,
         })
     }
 
@@ -182,6 +211,15 @@ impl FlowPort for EndpointFlowPort {
             .retain(|path| !Arc::ptr_eq(path, return_path));
     }
     fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), CoreError> {
+        if self.suspended.load(Ordering::SeqCst) {
+            // Packet wake (official TouchPacket resume):
+            // pre-match flow traffic resumes the endpoint
+            // and arms the grace window.
+            match &self.on_demand {
+                Some(controller) => controller.touch_packet(true),
+                None => return Err(msg("endpoint suspended (on_demand)")),
+            }
+        }
         for packet in packets {
             self.packet_out
                 .try_send(packet.clone())
@@ -199,6 +237,8 @@ pub struct StackHandle {
     prefixes: Vec<(IpAddr, u8)>,
     mtu: usize,
     flow_port: Arc<EndpointFlowPort>,
+    on_demand: Arc<OnDemandController>,
+    dns_config: Mutex<Option<EndpointDnsConfig>>,
 }
 
 impl StackHandle {
@@ -216,7 +256,34 @@ impl StackHandle {
         self.mtu
     }
 
+    /// Record the DNS configuration pushed by the VPN
+    /// server (endpoint-bound DNS servers read it through
+    /// `adapter::Endpoint::dns_config`).
+    pub fn set_dns_config(&self, config: EndpointDnsConfig) {
+        *self.dns_config.lock().unwrap() = Some(config);
+    }
+
+    pub fn on_demand_suspended(&self) -> bool {
+        self.on_demand.suspended()
+    }
+
     pub async fn dial_tcp(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
+        let lease = self
+            .on_demand
+            .acquire()
+            .ok_or_else(|| msg(format!("endpoint {}: closed", self.tag)))?;
+        let stream = self.dial_tcp_inner(dst).await?;
+        if self.on_demand.enabled() {
+            Ok(Box::pin(LeaseStream {
+                inner: stream,
+                _lease: lease,
+            }))
+        } else {
+            Ok(stream)
+        }
+    }
+
+    async fn dial_tcp_inner(&self, dst: SocketAddr) -> Result<BoxStream, CoreError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(Cmd::DialTcp { dst, reply })
@@ -227,6 +294,22 @@ impl StackHandle {
     }
 
     pub async fn listen_packet(&self) -> Result<PacketConn, CoreError> {
+        let lease = self
+            .on_demand
+            .acquire()
+            .ok_or_else(|| msg(format!("endpoint {}: closed", self.tag)))?;
+        let conn = self.listen_packet_inner().await?;
+        if self.on_demand.enabled() {
+            Ok(Arc::new(LeasePacketConn {
+                inner: conn,
+                _lease: lease,
+            }))
+        } else {
+            Ok(conn)
+        }
+    }
+
+    async fn listen_packet_inner(&self) -> Result<PacketConn, CoreError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(Cmd::RegisterUdp { reply })
@@ -281,6 +364,12 @@ impl adapter::Endpoint for StackHandle {
     fn local_addresses(&self) -> Vec<IpAddr> {
         self.addresses.clone()
     }
+    fn dns_config(&self) -> Option<EndpointDnsConfig> {
+        self.dns_config.lock().unwrap().clone()
+    }
+    fn set_keep_idle_connections(&self, keep: bool) {
+        self.on_demand.set_keep_idle_connections(keep);
+    }
 }
 
 /// Forwarder for server endpoints: accepted inner flows go to the
@@ -310,10 +399,32 @@ pub fn start_stack(
 ) -> (Arc<StackHandle>, mpsc::Sender<Vec<u8>>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(1024);
     let (inner_tx, inner_rx) = mpsc::channel::<Vec<u8>>(1024);
-    let flow_port = EndpointFlowPort::new(
+    // on_demand controller (EP2): keep-idle defaults true,
+    // so the endpoint starts and stays up; suspension only
+    // follows a reference manager clearing keep-idle with no
+    // activity lease held. Suspend = device Down: the stack
+    // loop and flow port drop packets until resume.
+    let suspended = Arc::new(AtomicBool::new(false));
+    let on_demand = {
+        let suspend_flag = suspended.clone();
+        let resume_flag = suspended.clone();
+        OnDemandController::new(
+            stack_options.on_demand,
+            move || {
+                suspend_flag.store(true, Ordering::SeqCst);
+                true
+            },
+            move || {
+                resume_flag.store(false, Ordering::SeqCst);
+            },
+        )
+    };
+    let flow_port = EndpointFlowPort::with_suspended(
         addresses.iter().map(|(ip, _)| *ip).collect(),
         mtu,
         packet_out.clone(),
+        suspended.clone(),
+        Some(on_demand.clone()),
     );
     let handle = Arc::new(StackHandle {
         tag: tag.clone(),
@@ -322,6 +433,8 @@ pub fn start_stack(
         prefixes: addresses.clone(),
         mtu,
         flow_port: flow_port.clone(),
+        on_demand,
+        dns_config: Mutex::new(None),
     });
     // Dedicated stack thread: carry the starting engine's
     // scope across so forwarder dials and inner-stack work
@@ -345,6 +458,7 @@ pub fn start_stack(
                 inner_rx,
                 stack_options,
                 flow_port,
+                suspended,
             )),
         ));
     });
@@ -401,6 +515,7 @@ async fn run_stack(
     mut inner_rx: mpsc::Receiver<Vec<u8>>,
     stack_options: StackOptions,
     flow_port: Arc<EndpointFlowPort>,
+    suspended: Arc<AtomicBool>,
 ) {
     let local_ips: Vec<IpAddr> = addresses.iter().map(|(ip, _)| *ip).collect();
     let mut engine = TcpEngine::new(TcpEngineConfig {
@@ -542,7 +657,7 @@ async fn run_stack(
         engine.poll(now_ms);
         let _ = engine.take_events();
         for packet in engine.take_output() {
-            if packet.len() <= mtu {
+            if packet.len() <= mtu && !suspended.load(Ordering::SeqCst) {
                 let _ = packet_out.try_send(packet);
             }
         }
@@ -642,7 +757,7 @@ async fn run_stack(
                                 let packet = common::build_udp_packet(
                                     src_ip, actual_port, dst_ip, dst.port, &payload,
                                 );
-                                if !packet.is_empty() && packet.len() <= mtu {
+                                if !packet.is_empty() && packet.len() <= mtu && !suspended.load(Ordering::SeqCst) {
                                     let _ = packet_out.try_send(packet);
                                 }
                             }
@@ -652,13 +767,16 @@ async fn run_stack(
             }
             packet = inner_rx.recv() => {
                 let Some(packet) = packet else { break };
+                if suspended.load(Ordering::SeqCst) {
+                    continue;
+                }
                 if flow_port.offer_return(&packet) {
                     continue;
                 }
                 handle_inner(
                     &tag, &local_ips, &mut engine, &mut flows, &flow_tx,
                     &mut udp_regs, &udp_port_owner, &mut udp_nat, &udp_reply_tx, &forwarder,
-                    &stack_options, &packet_out, mtu, now_ms, packet,
+                    &stack_options, &packet_out, mtu, now_ms, packet, &suspended,
                 );
             }
             reply = udp_reply_rx.recv() => {
@@ -673,9 +791,9 @@ async fn run_stack(
                         let packet = common::build_udp_packet(
                             src_ip, source.port, client_ip, client_port, &payload,
                         );
-                        if !packet.is_empty() && packet.len() <= mtu {
-                            let _ = packet_out.try_send(packet);
-                        }
+                        if !packet.is_empty() && packet.len() <= mtu && !suspended.load(Ordering::SeqCst) {
+                                    let _ = packet_out.try_send(packet);
+                                }
                     }
                 }
             }
@@ -737,6 +855,7 @@ fn handle_inner(
     mtu: usize,
     now_ms: u64,
     packet: Vec<u8>,
+    suspended: &Arc<AtomicBool>,
 ) {
     let Some(parsed) = parse_ip(&packet) else {
         return;
@@ -878,7 +997,7 @@ fn handle_inner(
         if echo && payload.len() >= 8 {
             if local_ips.contains(&parsed.dst) {
                 let reply = common::build_icmp_echo_reply(&packet);
-                if !reply.is_empty() && reply.len() <= mtu {
+                if !reply.is_empty() && reply.len() <= mtu && !suspended.load(Ordering::SeqCst) {
                     let _ = packet_out.try_send(reply);
                 }
             } else if let Some(forwarder) = forwarder {
@@ -891,13 +1010,17 @@ fn handle_inner(
                 let engine = forwarder.engine.clone();
                 let inbound = forwarder.inbound.clone();
                 let packet_out = packet_out.clone();
+                let suspended = suspended.clone();
                 let (src, dst) = (parsed.src, parsed.dst);
                 common::spawn_scoped(async move {
                     if let Ok(Some(reply)) = engine
                         .icmp_echo(&inbound, src, dst, identifier, sequence, &data)
                         .await
                     {
-                        if !reply.is_empty() && reply.len() <= mtu {
+                        if !reply.is_empty()
+                            && reply.len() <= mtu
+                            && !suspended.load(Ordering::SeqCst)
+                        {
                             let _ = packet_out.try_send(reply);
                         }
                     }
@@ -978,4 +1101,43 @@ pub fn parse_addresses(values: &[String]) -> Vec<(IpAddr, u8)> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod on_demand_tests {
+    use super::*;
+    use adapter::Endpoint as _;
+
+    #[tokio::test]
+    async fn on_demand_starts_up_and_suspends_only_when_unreferenced() {
+        let (packet_out_tx, _packet_out_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (handle, _inner_tx) = start_stack(
+            "od".into(),
+            vec![("10.9.0.2".parse().unwrap(), 24)],
+            1400,
+            Duration::from_secs(300),
+            None,
+            packet_out_tx,
+            StackOptions {
+                on_demand: true,
+                ..Default::default()
+            },
+        );
+        // EP2 at start: keep-idle default true, not suspended.
+        assert!(!handle.on_demand_suspended());
+        // Lease held: clearing keep-idle defers suspension.
+        let conn = handle.listen_packet().await.unwrap();
+        handle.set_keep_idle_connections(false);
+        assert!(!handle.on_demand_suspended());
+        drop(conn);
+        assert!(handle.on_demand_suspended());
+        // New activity resumes.
+        let _conn = handle.listen_packet().await.unwrap();
+        assert!(!handle.on_demand_suspended());
+        // Restoring keep-idle also resumes after lease drop.
+        drop(_conn);
+        assert!(handle.on_demand_suspended());
+        handle.set_keep_idle_connections(true);
+        assert!(!handle.on_demand_suspended());
+    }
 }

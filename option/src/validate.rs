@@ -404,6 +404,7 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             }
         }
     }
+    let mut ikev2_dns_endpoints = HashSet::new();
     for server in &options.dns.servers {
         match &server.kind {
             DnsServerKind::Group { servers } => {
@@ -456,6 +457,62 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                 detour: Some(d), ..
             } => {
                 check_ref(d, "dns server detour", problems);
+            }
+            DnsServerKind::Endpoint {
+                type_name,
+                endpoint,
+                ..
+            } => {
+                // protocol/{tailscale,ikev2,openconnect,
+                // openvpn,sstp}/dns_transport.go: endpoint tag
+                // required and must name a client endpoint of
+                // the matching type; only one IKEv2 DNS server
+                // can use each client endpoint.
+                match endpoint {
+                    None => problems.push(format!(
+                        "dns {type_name} server {}: missing endpoint",
+                        server.tag
+                    )),
+                    Some(tag) => {
+                        let kind_ok =
+                            options.endpoints.iter().find(|e| &e.tag == tag).map(
+                                |e| match type_name.as_str() {
+                                    "tailscale" => matches!(e.kind, EndpointKind::Tailscale(_)),
+                                    "ikev2" => matches!(e.kind, EndpointKind::IkeV2Client(_)),
+                                    "openconnect" => matches!(e.kind, EndpointKind::OpenConnect(_)),
+                                    "openvpn" => matches!(e.kind, EndpointKind::OpenVpnClient(_)),
+                                    _ => false,
+                                },
+                            );
+                        match kind_ok {
+                            Some(true) => {}
+                            Some(false) => problems.push(format!(
+                                "dns {type_name} server {}: endpoint {tag} is not a {type_name} client endpoint",
+                                server.tag
+                            )),
+                            None => {
+                                // Provider endpoints are dynamic;
+                                // a `<provider>/<node>` reference
+                                // cannot be type-checked here.
+                                let provider_node = tag.split_once('/').is_some_and(
+                                    |(provider, node)| {
+                                        provider_tags.contains(provider) && !node.is_empty()
+                                    },
+                                );
+                                if !provider_node {
+                                    problems.push(format!(
+                                        "dns {type_name} server {}: endpoint not found: {tag}",
+                                        server.tag
+                                    ));
+                                }
+                            }
+                        }
+                        if type_name == "ikev2" && !ikev2_dns_endpoints.insert(tag.clone()) {
+                            problems
+                                .push(format!("only one ikev2 dns server can use endpoint {tag}"));
+                        }
+                    }
+                }
             }
             _ => {}
         }

@@ -31,9 +31,11 @@
 //! rotating key_id, locally initiated on interval/bytes/
 //! packets and answered for peer soft resets; no PUSH exchange
 //! on rekey. `route_no_pull` drops pushed route/DNS options
-//! (ifconfig/cipher/peer-id/ping still apply); pushed routes/
-//! DNS/dns_servers metadata are parsed and retained but not
-//! installed as endpoint DNS/routes (no such surface yet).
+//! (ifconfig/cipher/peer-id/ping still apply); pushed DNS
+//! (dhcp-option DNS/DNS6/DOMAIN-ROUTE/DOMAIN-SEARCH and
+//! modern `dns server` groups) feeds the openvpn DNS
+//! server, pushed routes are parsed/retained but not
+//! installed as OS routes.
 //! Server push.dns_servers is encoded as the OpenVPN 2.6
 //! `dns server` option with resolve_domains/dnssec/transport/
 //! sni metadata.
@@ -1414,6 +1416,8 @@ struct PushedOptions {
     dns: Vec<String>,
     dns_servers: Vec<option::OpenVpnPushDnsServer>,
     search_domains: Vec<String>,
+    /// dhcp-option DOMAIN-ROUTE split-DNS suffixes.
+    domain_routes: Vec<String>,
 }
 
 struct TlsSessionResult {
@@ -1552,6 +1556,7 @@ fn parse_push_reply(reply: &str, route_no_pull: bool) -> Result<ParsedPushReply,
             Some("dhcp-option") if parts.len() > 2 => match parts[1] {
                 "DNS" | "DNS6" => out.pushed.dns.push(parts[2].to_string()),
                 "DOMAIN-SEARCH" | "DOMAIN" => out.pushed.search_domains.push(parts[2].to_string()),
+                "DOMAIN-ROUTE" => out.pushed.domain_routes.push(parts[2].to_string()),
                 _ => {}
             },
             Some("dns") if parts.get(1) == Some(&"server") => {
@@ -2620,6 +2625,67 @@ pub async fn start_client(
     Err(last_err)
 }
 
+/// Pushed DNS as endpoint DNS configuration
+/// (protocol/openvpn/dns_transport.go): modern `dns server`
+/// groups (priority order, resolve-domains split groups)
+/// override legacy dhcp-option DNS addresses; DOMAIN-ROUTE
+/// and search-domain suffixes route to the general
+/// resolvers.
+fn parse_resolver_socket(address: &str) -> Option<SocketAddr> {
+    address.parse::<SocketAddr>().ok().or_else(|| {
+        address
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| SocketAddr::new(ip, 53))
+    })
+}
+
+fn openvpn_dns_config(pushed: &PushedOptions) -> adapter::EndpointDnsConfig {
+    let mut split_domains: Vec<String> = pushed
+        .domain_routes
+        .iter()
+        .chain(pushed.search_domains.iter())
+        .map(|domain| domain.trim().trim_end_matches('.').to_string())
+        .filter(|domain| !domain.is_empty())
+        .collect();
+    split_domains.sort();
+    split_domains.dedup();
+    let resolvers = if !pushed.dns_servers.is_empty() {
+        let mut groups: Vec<&option::OpenVpnPushDnsServer> = pushed.dns_servers.iter().collect();
+        groups.sort_by_key(|group| group.priority);
+        groups
+            .into_iter()
+            .map(|group| adapter::EndpointDnsResolver {
+                addresses: group
+                    .addresses
+                    .iter()
+                    .filter_map(|address| parse_resolver_socket(address))
+                    .collect(),
+                domains: group.resolve_domains.clone(),
+                transport: group.transport.clone(),
+                sni: group.sni.clone(),
+                dnssec_required: group.dnssec.eq_ignore_ascii_case("yes"),
+            })
+            .collect()
+    } else {
+        vec![adapter::EndpointDnsResolver {
+            addresses: pushed
+                .dns
+                .iter()
+                .filter_map(|address| parse_resolver_socket(address))
+                .collect(),
+            ..Default::default()
+        }]
+    };
+    adapter::EndpointDnsConfig {
+        resolvers,
+        split_domains,
+        search_domains: pushed.search_domains.clone(),
+        tunnel_all_dns: false,
+        default_requires_no_split: false,
+    }
+}
+
 async fn start_client_attempt(
     engine: Arc<dyn DialContext>,
     tag: String,
@@ -2845,13 +2911,14 @@ async fn start_client_attempt(
         || !result.pushed.dns_servers.is_empty()
         || !result.pushed.search_domains.is_empty()
     {
-        // Parsed and retained; endpoint route/DNS installation
-        // has no surface yet (see module deviations).
+        // Pushed DNS feeds the openvpn DNS server (below);
+        // pushed routes are retained/logged only (no OS route
+        // installation surface).
         engine.log_tagged(
             common::LogLevel::Info,
             &common::instance_log_tag("endpoint", "openvpn-client", &tag),
             format!(
-                "openvpn-client endpoint {tag}: pushed routes={:?} dns={:?} dns_servers={} search_domains={:?} (not installed)",
+                "openvpn-client endpoint {tag}: pushed routes={:?} dns={:?} dns_servers={} search_domains={:?} (routes not installed)",
                 result.pushed.routes,
                 result.pushed.dns,
                 result.pushed.dns_servers.len(),
@@ -2878,6 +2945,7 @@ async fn start_client_attempt(
         packet_out_tx,
         StackOptions::from_common(&options.common),
     );
+    handle.set_dns_config(openvpn_dns_config(&result.pushed));
     let channel = result.channel;
     let io_tx = io.tx.clone();
     common::spawn_scoped(async move {
@@ -3411,5 +3479,40 @@ mod ep9_tests {
         let (bytes, packets) = client.counters();
         assert_eq!(packets, 1);
         assert_eq!(bytes, 5);
+    }
+}
+
+#[cfg(test)]
+mod dns_config_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_and_modern_pushed_dns_config() {
+        let legacy = parse_push_reply(
+            "PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0,dhcp-option DNS 10.8.0.1,             dhcp-option DOMAIN-ROUTE corp.example,             dhcp-option DOMAIN-SEARCH example.com",
+            false,
+        )
+        .unwrap();
+        let config = openvpn_dns_config(&legacy.pushed);
+        assert_eq!(config.general_addresses()[0].to_string(), "10.8.0.1:53");
+        assert_eq!(config.split_domains, ["corp.example", "example.com"]);
+        assert_eq!(config.search_domains, ["example.com"]);
+        assert!(!config.default_requires_no_split);
+
+        // Modern groups override legacy addresses, priority
+        // order, IP:port preserved.
+        let modern = parse_push_reply(
+            "PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0,dhcp-option DNS 10.8.0.1,             dns server 1 address 10.8.0.54:5353 resolve-domains corp.example,             dns server 0 address 10.8.0.53",
+            false,
+        )
+        .unwrap();
+        let config = openvpn_dns_config(&modern.pushed);
+        assert_eq!(config.resolvers.len(), 2);
+        assert_eq!(config.resolvers[0].addresses[0].to_string(), "10.8.0.53:53");
+        assert_eq!(
+            config.resolvers[1].addresses[0].to_string(),
+            "10.8.0.54:5353"
+        );
+        assert_eq!(config.resolvers[1].domains, ["corp.example"]);
     }
 }

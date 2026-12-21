@@ -13,8 +13,7 @@
 //!   Tailscale/taildrop methods resolve the endpoint with the
 //!   official errors, then return Unimplemented (tsnet not
 //!   ported). Deviations: SubscribeServiceStatus only reports
-//!   STARTED, tunnelInfo.dns empty (negotiated DNS not
-//!   retained), network-quality is a simplified single-flow
+//!   STARTED, network-quality is a simplified single-flow
 //!   measurement reporting Low accuracy.
 //! - resolved (`service/resolved`): DNS listener (UDP+TCP)
 //!   forwarding into the DNS router, plus the D-Bus
