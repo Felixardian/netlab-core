@@ -5042,6 +5042,7 @@ dependencies = [
  "http",
  "libc",
  "md-5",
+ "ml-kem",
  "num-bigint 0.4.8",
  "p256 0.13.2",
  "p384 0.13.1",

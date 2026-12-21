@@ -396,3 +396,7 @@ Addendum 2026-12-22 (reF1nd batch 12): SSTP client+server
 (PPP/MPPE/MSCHAPv2/EAP, field set unverified vs option
 source), EP1 GSO, EP2 system TUN device. Residual
 32 -> 29 (5/8/16/0) pending CI. NOT zero.
+Addendum 2026-12-22 (reF1nd batch 13): EP7 IKEv2
+CBC/AH/ESN/transport/TCP/post-quantum, EP8 OpenConnect
+f5/pulse/nc + Fortinet PPP. Residual 29 -> 27
+(5/6/16/0) pending CI. NOT zero.

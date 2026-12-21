@@ -48,6 +48,7 @@ signature2 = { package = "signature", version = "2" }
 signature3 = { package = "signature", version = "3" }
 num-bigint = { workspace = true }
 md-5 = { workspace = true }
+ml-kem = { workspace = true }
 rcgen = { workspace = true }
 h2 = { workspace = true }
 serde_json = { workspace = true }

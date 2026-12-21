@@ -837,6 +837,13 @@ pub struct IkeV2ClientOptions {
     pub child_lifetime: Option<String>,
     pub transport: String,
     pub nat_traversal_port: u16,
+    /// "" | "preferred" | "required": RFC 9370 ADDKE1
+    /// ML-KEM-768 additional key exchange.
+    pub post_quantum: String,
+    /// RFC 8229 TCP encapsulation fallback when UDP
+    /// IKE_SA_INIT gets no response.
+    pub tcp_fallback: bool,
+    pub tcp_fallback_port: u16,
     pub local_id: String,
     pub remote_id: String,
     pub certificate: Vec<String>,
@@ -882,6 +889,10 @@ pub struct IkeV2ServerOptions {
     pub ike_lifetime: Option<String>,
     pub child_lifetime: Option<String>,
     pub nat_traversal_port: u16,
+    pub post_quantum: String,
+    /// RFC 8229 TCP encapsulation listener.
+    pub tcp_encapsulation: bool,
+    pub tcp_port: u16,
     pub local_id: String,
     pub certificate: Vec<String>,
     pub certificate_path: String,
@@ -2280,12 +2291,6 @@ pub(crate) fn parse_openconnect(
         &get_str(obj, "compression_mode").unwrap_or_default(),
         &["", "stateless", "all"],
     );
-    if !matches!(out.flavor.as_str(), "" | "anyconnect" | "gp" | "fortinet") {
-        problems.push(format!(
-            "{what} endpoint: unimplemented field: flavor={} (anyconnect/gp/fortinet implemented; f5/pulse/nc unimplemented)",
-            out.flavor
-        ));
-    }
     if let Some(tls) = obj.get("tls") {
         match tls.as_object() {
             None => problems.push(format!("{what} endpoint: tls must be an object")),
@@ -2572,12 +2577,7 @@ pub(crate) fn parse_ikev2_client(
     allowed.extend(VPN_DEVICE_KEYS);
     allowed.extend(VPN_CLIENT_KEYS);
     allowed.extend(DIALER_EXTRA_KEYS);
-    let mut problems = vpn_problems(
-        obj,
-        what,
-        &allowed,
-        &["post_quantum", "tcp_fallback", "tcp_fallback_port"],
-    );
+    let mut problems = vpn_problems(obj, what, &allowed, &[]);
     let (ike_proposals, esp_proposals) = parse_ike_proposals(obj, what, &mut problems);
     let mut out = IkeV2ClientOptions {
         common: parse_vpn_common(obj, what, &mut problems, false),
@@ -2587,6 +2587,9 @@ pub(crate) fn parse_ikev2_client(
         esp_proposals,
         transport: get_str(obj, "transport").unwrap_or_default(),
         nat_traversal_port: get_u16(obj, "nat_traversal_port").unwrap_or(0),
+        post_quantum: get_str(obj, "post_quantum").unwrap_or_default(),
+        tcp_fallback: get_bool(obj, "tcp_fallback"),
+        tcp_fallback_port: get_u16(obj, "tcp_fallback_port").unwrap_or(0),
         local_id: get_str(obj, "local_id").unwrap_or_default(),
         remote_id: get_str(obj, "remote_id").unwrap_or_default(),
         certificate: get_str_list(obj, "certificate"),
@@ -2621,11 +2624,6 @@ pub(crate) fn parse_ikev2_client(
         &out.transport,
         &["", "udp", "udp_encapsulation", "tcp"],
     );
-    if out.transport == "tcp" {
-        problems.push(format!(
-            "{what} endpoint: unimplemented field: transport=tcp"
-        ));
-    }
     finish(problems, out)
 }
 
@@ -2663,23 +2661,16 @@ pub(crate) fn parse_ikev2_server(
     ];
     allowed.extend(VPN_DEVICE_KEYS);
     allowed.extend(LISTEN_KEYS);
-    let mut problems = vpn_problems(
-        obj,
-        what,
-        &allowed,
-        &[
-            "post_quantum",
-            "tcp_encapsulation",
-            "tcp_port",
-            "certificate_provider",
-        ],
-    );
+    let mut problems = vpn_problems(obj, what, &allowed, &["certificate_provider"]);
     let (ike_proposals, esp_proposals) = parse_ike_proposals(obj, what, &mut problems);
     let mut out = IkeV2ServerOptions {
         common: parse_vpn_common(obj, what, &mut problems, true),
         ike_proposals,
         esp_proposals,
         nat_traversal_port: get_u16(obj, "nat_traversal_port").unwrap_or(0),
+        post_quantum: get_str(obj, "post_quantum").unwrap_or_default(),
+        tcp_encapsulation: get_bool(obj, "tcp_encapsulation"),
+        tcp_port: get_u16(obj, "tcp_port").unwrap_or(0),
         local_id: get_str(obj, "local_id").unwrap_or_default(),
         certificate: get_str_list(obj, "certificate"),
         certificate_path: get_str(obj, "certificate_path").unwrap_or_default(),
@@ -2965,4 +2956,56 @@ pub(crate) fn parse_tailscale(obj: &Map<String, Value>) -> Result<TailscaleOptio
         }
     }
     finish(problems, out)
+}
+
+#[cfg(test)]
+mod ep7_ep8_option_tests {
+    use super::*;
+
+    fn obj(json: &str) -> Map<String, Value> {
+        serde_json::from_str::<Value>(json)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn ikev2_tcp_post_quantum_fields_parse() {
+        let client = parse_ikev2_client(&obj(
+            r#"{"type":"ikev2-client","tag":"i","server":"vpn.example.com",
+                "transport":"tcp","post_quantum":"required",
+                "tcp_fallback":true,"tcp_fallback_port":8443,
+                "ike_proposals":["aes256-sha256-prfsha256-curve25519"],
+                "esp_proposals":["ah-sha256-esn-transport"]}"#,
+        ))
+        .unwrap();
+        assert_eq!(client.transport, "tcp");
+        assert_eq!(client.post_quantum, "required");
+        assert!(client.tcp_fallback);
+        assert_eq!(client.tcp_fallback_port, 8443);
+        let server = parse_ikev2_server(&obj(
+            r#"{"type":"ikev2-server","tag":"s","listen":"0.0.0.0",
+                "listen_port":4500,"post_quantum":"preferred",
+                "tcp_encapsulation":true,"tcp_port":8443,
+                "address":["10.9.0.1/24"]}"#,
+        ))
+        .unwrap();
+        assert_eq!(server.post_quantum, "preferred");
+        assert!(server.tcp_encapsulation);
+        assert_eq!(server.tcp_port, 8443);
+    }
+
+    #[test]
+    fn openconnect_new_flavors_parse() {
+        for flavor in ["f5", "pulse", "nc", "fortinet"] {
+            let options = parse_openconnect(&obj(&format!(
+                r#"{{"type":"openconnect","tag":"o",
+                    "server":"vpn.example.com","flavor":"{flavor}",
+                    "username":"u","password":"p"}}"#
+            )))
+            .unwrap();
+            assert_eq!(options.flavor, flavor);
+        }
+    }
 }
