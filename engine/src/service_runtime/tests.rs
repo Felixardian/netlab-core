@@ -427,3 +427,281 @@ fn endpoint_status_tunnel_info_dns() {
     assert_eq!(dns_of("openvpn-client", 6), expected);
     assert_eq!(dns_of("ikev2-client", 7), expected);
 }
+
+// ---- S2 network quality (common/networkquality) ----
+
+#[test]
+fn nq_config_url_and_validation() {
+    assert_eq!(nq_resolve_config_url(""), NQ_DEFAULT_CONFIG_URL);
+    assert_eq!(
+        nq_resolve_config_url("example.com"),
+        "https://example.com/.well-known/nq"
+    );
+    assert_eq!(
+        nq_resolve_config_url("https://example.com"),
+        "https://example.com/.well-known/nq"
+    );
+    assert_eq!(
+        nq_resolve_config_url("https://example.com/config"),
+        "https://example.com/config"
+    );
+    let config = serde_json::json!({
+        "version": 1,
+        "test_endpoint": " 192.0.2.1:8443 ",
+        "urls": {
+            "small_https_download_url": "https://mensura.example/small",
+            "large_download_url": "https://mensura.example/large",
+            "https_upload_url": "https://mensura.example/upload"
+        }
+    });
+    let resolved = nq_validate_config(&config).unwrap();
+    assert_eq!(resolved.connect_endpoint, "192.0.2.1:8443");
+    assert_eq!(
+        nq_rewrite_dial_address(&resolved.small_url, &resolved.connect_endpoint),
+        ("192.0.2.1".to_string(), 8443)
+    );
+    assert_eq!(
+        nq_rewrite_dial_address(&resolved.small_url, "192.0.2.2"),
+        ("192.0.2.2".to_string(), 443)
+    );
+    let bad_version = serde_json::json!({"version": 2, "urls": {}});
+    assert_eq!(
+        nq_validate_config(&bad_version).unwrap_err(),
+        "unsupported config version: 2"
+    );
+    let mixed_hosts = serde_json::json!({
+        "version": 1,
+        "urls": {
+            "small_https_download_url": "https://a.example/small",
+            "large_https_download_url": "https://b.example/large",
+            "https_upload_url": "https://a.example/upload"
+        }
+    });
+    assert_eq!(
+        nq_validate_config(&mixed_hosts).unwrap_err(),
+        "config URLs must use the same host"
+    );
+    let missing = serde_json::json!({"version": 1, "urls": {}});
+    assert_eq!(
+        nq_validate_config(&missing).unwrap_err(),
+        "config missing required URL: small_download_url"
+    );
+}
+
+#[test]
+fn nq_stability_rpm_and_probe_interval() {
+    // stabilityTracker window 4 / tolerance 5%.
+    let mut tracker = NqStabilityTracker::new();
+    assert_eq!(tracker.accuracy(), 0);
+    for _ in 0..3 {
+        assert!(!tracker.add(100.0));
+    }
+    assert!(tracker.add(100.0), "constant series is stable");
+    assert_eq!(tracker.accuracy(), 2);
+    let mut tracker = NqStabilityTracker::new();
+    for value in [100.0, 200.0, 100.0, 200.0] {
+        tracker.add(value);
+    }
+    assert!(tracker.ready() && !tracker.stable());
+    assert_eq!(tracker.accuracy(), 1);
+    assert!(!tracker.add(0.0), "non-positive rejected");
+    assert!(!tracker.add(f64::NAN));
+
+    // upperTrimmedMean trim 5%: 20 samples drop the top 1.
+    let values: Vec<f64> = (1..=20).map(|value| value as f64).collect();
+    assert_eq!(nq_upper_trimmed_mean(&values, 5), 10.0);
+    assert_eq!(nq_upper_trimmed_mean(&[], 5), 0.0);
+
+    // calculateRPM: foreign mean (10 tcp, 20 tls, 30
+    // httpFirst) = 20ms -> 3000; loaded 40ms -> 1500;
+    // average 2250.
+    let round = NqProbeRound {
+        interval: 0,
+        tcp: Duration::from_millis(10),
+        tls: Duration::from_millis(20),
+        http_first: Duration::from_millis(30),
+        http_loaded: Duration::from_millis(40),
+    };
+    assert_eq!(round.responsiveness_latency(), 30.0);
+    assert_eq!(nq_calculate_rpm(&[round; 4]), 2250);
+    assert_eq!(nq_calculate_rpm(&[]), 0);
+
+    // probeInterval: 100/s floor, capacity cap 5%.
+    assert_eq!(nq_probe_interval(0, 1024), Duration::from_millis(10));
+    // 2*1000 bytes/round at 5% of 1.6Mbps: 16000 bits /
+    // 80000 bps = 0.2s.
+    assert_eq!(
+        nq_probe_interval(1_600_000, 1000),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        nq_split_runtime_budget(Duration::from_secs(21), 2),
+        (Duration::from_millis(10500), Duration::from_millis(10500))
+    );
+}
+
+#[tokio::test]
+async fn nq_serial_against_mock_mensura() {
+    // Full Run against a mock config/download/upload
+    // server, serial with a 2s budget (1s per direction):
+    // capacities measured, final progress carries them.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = vec![0u8; 16384];
+                loop {
+                    // Read one request head.
+                    let head_end = loop {
+                        if let Some(position) =
+                            buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            break position + 4;
+                        }
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+                    buffer.drain(..head_end);
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let close = head.to_ascii_lowercase().contains("connection: close");
+                    if path == "/upload" {
+                        // Answer immediately; the client
+                        // keeps uploading until cancelled.
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                        let _ = stream.flush().await;
+                        // Drain upload chunks until close.
+                        loop {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                    let body: Vec<u8> = match path.as_str() {
+                        "/config" => format!(
+                            r#"{{"version":1,"urls":{{"small_https_download_url":"http://{mock_addr}/small","large_https_download_url":"http://{mock_addr}/large","https_upload_url":"http://{mock_addr}/upload"}}}}"#
+                        )
+                        .into_bytes(),
+                        "/small" => vec![0u8; 1024],
+                        _ => vec![0u8; 1024 * 1024],
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{}\r\n",
+                        body.len(),
+                        if close { "Connection: close\r\n" } else { "" }
+                    );
+                    if stream.write_all(response.as_bytes()).await.is_err()
+                        || stream.write_all(&body).await.is_err()
+                    {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    if close {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let engine = Arc::new(Engine::new(
+        option::parse(r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#).unwrap(),
+    ));
+    let mut request = Vec::new();
+    proto_wire::string(&mut request, 1, &format!("http://{mock_addr}/config"));
+    proto_wire::string(&mut request, 2, "direct");
+    proto_wire::boolean(&mut request, 3, true);
+    proto_wire::int32(&mut request, 4, 2);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+    let task = common::spawn_scoped({
+        let engine = engine.clone();
+        async move { api_network_quality_test(&engine, &request, &tx).await }
+    });
+    let mut messages = Vec::new();
+    while let Some(message) = rx.recv().await {
+        messages.push(message);
+    }
+    let (code, _) = task.await.unwrap();
+    assert_eq!(code, GRPC_OK);
+    let final_message = messages.last().unwrap();
+    let mut reader = proto_wire::Reader::new(final_message);
+    let mut fields = std::collections::HashMap::new();
+    while let Some((field, _, value)) = reader.next_field() {
+        if let proto_wire::FieldValue::Varint(value) = value {
+            fields.insert(field, value);
+        }
+    }
+    assert_eq!(fields.get(&1), Some(&3), "phase done: {fields:?}");
+    assert_eq!(fields.get(&8), Some(&1), "isFinal");
+    assert!(
+        fields.get(&2).copied().unwrap_or(0) > 0,
+        "download capacity measured: {fields:?}"
+    );
+    assert!(
+        fields.get(&3).copied().unwrap_or(0) > 0,
+        "upload capacity measured: {fields:?}"
+    );
+    // Idle latency may be 0ms on loopback and is then
+    // omitted from the proto, like official.
+}
+
+#[test]
+fn dbus_resolved_properties_roundtrip() {
+    // resolve1 Manager GetAll reply shape: a{sv} with
+    // DNSEx a(iayqs), Domains a(isb), DNSOverTLS s. The
+    // local resolved client parses exactly this.
+    let dict = DbusValue::Array(vec![
+        DbusValue::DictEntry(
+            Box::new(DbusValue::Str("DNSEx".into())),
+            Box::new(DbusValue::Variant(
+                "a(iayqs)".into(),
+                Box::new(DbusValue::Array(vec![DbusValue::Struct(vec![
+                    DbusValue::Int32(1),
+                    DbusValue::Array(vec![
+                        DbusValue::Byte(127),
+                        DbusValue::Byte(0),
+                        DbusValue::Byte(0),
+                        DbusValue::Byte(1),
+                    ]),
+                    DbusValue::Uint16(5353),
+                    DbusValue::Str("dns.example".into()),
+                ])])),
+            )),
+        ),
+        DbusValue::DictEntry(
+            Box::new(DbusValue::Str("Domains".into())),
+            Box::new(DbusValue::Variant(
+                "a(isb)".into(),
+                Box::new(DbusValue::Array(vec![DbusValue::Struct(vec![
+                    DbusValue::Int32(1),
+                    DbusValue::Str("example".into()),
+                    DbusValue::Bool(true),
+                ])])),
+            )),
+        ),
+        DbusValue::DictEntry(
+            Box::new(DbusValue::Str("DNSOverTLS".into())),
+            Box::new(DbusValue::Variant(
+                "s".into(),
+                Box::new(DbusValue::Str("opportunistic".into())),
+            )),
+        ),
+    ]);
+    let encoded = dbus_encode_message(
+        2,
+        99,
+        &[(5, "u", DbusValue::Uint32(3))],
+        "a{sv}",
+        std::slice::from_ref(&dict),
+    );
+    let (message, consumed) = dbus_decode_message(&encoded).unwrap().unwrap();
+    assert_eq!(consumed, encoded.len());
+    assert_eq!(message.reply_serial, 3);
+    assert_eq!(message.body, vec![dict]);
+}

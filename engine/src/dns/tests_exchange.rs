@@ -1464,3 +1464,428 @@ fn per_instance_log_tags_reach_entries() {
         engine.logger.entries()
     );
 }
+
+// ---- D27 local default resolver (local.go ExchangeAsync) ----
+
+fn seed_resolv(engine: &Engine, config: ResolvConfig) {
+    *engine.dns_state.resolv.lock().unwrap() = Some(ResolvCache {
+        config: Arc::new(config),
+        mod_time: None,
+        checked: Instant::now(),
+        rotate_offset: 0,
+    });
+}
+
+#[test]
+fn resolv_conf_systemconfig_details() {
+    // systemconfig source_resolv.go + config.go.
+    let config = parse_resolv_conf(
+        "nameserver 192.0.2.53\nsearch corp.example . example.\noptions timeout:-3 attempts:0 rotate single-request-reopen trust-ad no-reload\n",
+    );
+    assert_eq!(config.search, vec!["corp.example.", "example."]);
+    assert_eq!(config.timeout, Duration::from_secs(1), "max(value, 1)");
+    assert_eq!(config.attempts, 1);
+    assert!(config.rotate && config.single_request && config.trust_ad && config.no_reload);
+    assert_eq!(
+        config.signature(),
+        vec!["192.0.2.53:53", "corp.example.", "example."]
+    );
+    let domain = parse_resolv_conf("domain corp.example\n");
+    assert_eq!(domain.search, vec!["corp.example."]);
+    // defaultSearch: hostname domain unless under .local.
+    assert_eq!(
+        default_search_from_hostname("host.corp.example"),
+        vec!["corp.example."]
+    );
+    assert!(default_search_from_hostname("host.local").is_empty());
+    assert!(default_search_from_hostname("host").is_empty());
+    assert!(default_search_from_hostname("host.").is_empty());
+    // Equal ignores no-reload (source state).
+    let mut other = config.clone();
+    other.no_reload = false;
+    assert!(config.equal(&other));
+    other.trust_ad = false;
+    assert!(!config.equal(&other));
+}
+
+#[test]
+fn local_fan_out_and_neighbor_host() {
+    // transport.NewFanOutRequest + local_neighbor.go.
+    let mut query = Message::query(7, "www.example.com", TYPE_A);
+    query.flags = 0x0030;
+    query.edns = Some(Edns {
+        udp_size: 1232,
+        extended_rcode: 0,
+        version: 0,
+        flags: 0x8000,
+        options: vec![(8, vec![0, 24, 0, 192, 0, 2])],
+    });
+    let request = fan_out_request(&query, true);
+    assert_eq!(request.flags, 0x0100 | 0x0020, "RD + AD from trust-ad");
+    let edns = request.edns.unwrap();
+    assert_eq!(edns.udp_size, 16 * 1024);
+    assert_eq!(edns.flags, 0, "DO clear");
+    assert!(edns.options.is_empty(), "ECS does not leak");
+    assert_eq!(fan_out_request(&query, false).flags, 0x0100);
+
+    let suffixes = vec![".home.arpa".to_string()];
+    assert_eq!(
+        extract_neighbor_host("printer.home.arpa", &suffixes).as_deref(),
+        Some("printer")
+    );
+    assert_eq!(extract_neighbor_host("a.b.home.arpa", &suffixes), None);
+    assert_eq!(extract_neighbor_host("home.arpa", &suffixes), None);
+    assert_eq!(extract_neighbor_host("printer.other", &suffixes), None);
+}
+
+#[tokio::test]
+async fn local_default_exchanges_raw_and_local_zone_goes_mdns() {
+    // local.go ExchangeAsync: the default (prefer_go off,
+    // no detour) A query is a raw resolv.conf exchange,
+    // not a system-resolver synthesis; .local never
+    // reaches the resolv.conf servers.
+    let upstream = fake_dns(0, 0, 0, Some("192.0.2.11"), false).await;
+    let config = r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+        "dns":{"servers":[{"type":"local","tag":"local"}],"final":"local","disable_cache":true}}"#;
+    let engine = Engine::new(option::parse(config).unwrap());
+    seed_resolv(
+        &engine,
+        ResolvConfig {
+            servers: vec![SocketAddr::from(([127, 0, 0, 1], upstream.port))],
+            attempts: 1,
+            ..ResolvConfig::default()
+        },
+    );
+    let resp = engine
+        .dns_exchange(&Message::query(1, "raw.example.org", TYPE_A), "test")
+        .await
+        .unwrap();
+    assert_eq!(answer_ip(&resp), Some("192.0.2.11".parse().unwrap()));
+    assert_eq!(upstream.count(), 1);
+    // .local routes to mDNS: the resolv.conf upstream is
+    // not queried (mDNS may answer empty or error when no
+    // usable interface exists in the sandbox).
+    let _ = engine
+        .dns_exchange(&Message::query(2, "printer.local", TYPE_A), "test")
+        .await;
+    assert_eq!(upstream.count(), 1, ".local must not hit resolv.conf");
+}
+
+#[test]
+fn resolved_scope_specs_and_selection() {
+    // local_resolved_linux.go checkResolved + selectScopes.
+    use crate::service_runtime::DbusValue as V;
+    let dns_ex = |index: i32, ip: [u8; 4], port: u16, name: &str| {
+        V::Struct(vec![
+            V::Int32(index),
+            V::Array(ip.iter().map(|byte| V::Byte(*byte)).collect()),
+            V::Uint16(port),
+            V::Str(name.to_string()),
+        ])
+    };
+    let properties = vec![
+        (
+            "DNSEx".to_string(),
+            V::Array(vec![
+                dns_ex(0, [192, 0, 2, 53], 0, ""),
+                dns_ex(2, [198, 51, 100, 53], 5353, "dns.corp.example"),
+                dns_ex(3, [203, 0, 113, 53], 0, ""),
+            ]),
+        ),
+        (
+            "Domains".to_string(),
+            V::Array(vec![
+                V::Struct(vec![
+                    V::Int32(2),
+                    V::Str("corp.example".into()),
+                    V::Bool(true),
+                ]),
+                V::Struct(vec![
+                    V::Int32(2),
+                    V::Str("search.example".into()),
+                    V::Bool(false),
+                ]),
+                V::Struct(vec![V::Int32(0), V::Str("~.".into()), V::Bool(true)]),
+            ]),
+        ),
+        ("DNSOverTLS".to_string(), V::Str("opportunistic".into())),
+    ];
+    let specs = resolved_scope_specs(&properties, "eth0", &|index| match index {
+        2 => Some(ResolvedLinkInfo {
+            interface_name: "wlan0".into(),
+            scopes_mask: 1,
+            dns_over_tls_mode: "yes".into(),
+            default_route: false,
+        }),
+        // Link 3 has no unicast DNS scope: dropped.
+        _ => Some(ResolvedLinkInfo {
+            interface_name: "tun0".into(),
+            scopes_mask: 0,
+            dns_over_tls_mode: String::new(),
+            default_route: true,
+        }),
+    })
+    .unwrap();
+    assert_eq!(specs.len(), 2, "global + wlan0; tun0 dropped");
+    assert_eq!(specs[0].interface_name, "eth0");
+    assert_eq!(specs[0].dns_over_tls_mode, "opportunistic");
+    assert!(specs[0].default_route && !specs[0].fallback);
+    assert_eq!(specs[1].interface_name, "wlan0");
+    assert_eq!(specs[1].servers[0].port, 5353);
+    assert_eq!(specs[1].search, vec!["search.example."]);
+    let set = ResolvedServerSet::from_specs(specs);
+    assert_eq!(set.search_domains, vec!["search.example."]);
+    assert_eq!(set.server_addresses.len(), 2);
+    // Best match level wins: corp.example scope only.
+    let selected = set.select_scopes("host.corp.example");
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].spec.interface_name, "wlan0");
+    // Unmatched name: the default-route global scope.
+    let selected = set.select_scopes("www.example.org");
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].spec.interface_name, "eth0");
+
+    // FallbackDNS becomes the last-resort global scope
+    // when nothing else serves default route.
+    let properties = vec![
+        ("DNSEx".to_string(), V::Array(vec![])),
+        (
+            "FallbackDNSEx".to_string(),
+            V::Array(vec![dns_ex(0, [192, 0, 2, 1], 0, "")]),
+        ),
+    ];
+    let specs = resolved_scope_specs(&properties, "eth0", &|_| None).unwrap();
+    assert_eq!(specs.len(), 1);
+    assert!(specs[0].fallback);
+    assert_eq!(
+        resolved_scope_match(&specs[0], "www.example.org"),
+        RESOLVED_SCOPE_LAST_RESORT
+    );
+    // No servers anywhere: official error.
+    let properties = vec![("DNSEx".to_string(), V::Array(vec![]))];
+    assert_eq!(
+        resolved_scope_specs(&properties, "eth0", &|_| None)
+            .unwrap_err()
+            .to_string(),
+        "no DNS servers configured"
+    );
+}
+
+#[tokio::test]
+async fn local_resolved_scope_exchange_and_servfail_advance() {
+    // resolvedScope.exchange: SERVFAIL advances to the
+    // next server and sticks for later queries.
+    let failing = fake_dns(0, 0, 2, None, false).await;
+    let working = fake_dns(0, 0, 0, Some("192.0.2.12"), false).await;
+    let config = r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+        "dns":{"servers":[{"type":"local","tag":"local"}],"final":"local","disable_cache":true}}"#;
+    let engine = Arc::new(Engine::new(option::parse(config).unwrap()));
+    seed_resolv(
+        &engine,
+        ResolvConfig {
+            servers: vec![SocketAddr::from(([127, 0, 0, 53], 53))],
+            systemd_resolved: true,
+            attempts: 1,
+            ..ResolvConfig::default()
+        },
+    );
+    let server = |port: u16| ResolvedServerSpec {
+        address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        zone: String::new(),
+        port,
+        server_name: String::new(),
+    };
+    let set = Arc::new(ResolvedServerSet::from_specs(vec![ResolvedScopeSpec {
+        interface_name: "lo".into(),
+        dns_over_tls_mode: String::new(),
+        domains: vec!["example.".into()],
+        search: vec!["example.".into()],
+        default_route: true,
+        fallback: false,
+        servers: vec![server(failing.port), server(working.port)],
+    }]));
+    {
+        let mut state = engine.dns_state.resolved_client.lock().unwrap();
+        state.bus_available = Some(true);
+        state.server_set = Some(set.clone());
+        state.seeded = true;
+    }
+    let resp = engine
+        .dns_exchange(&Message::query(1, "www.example", TYPE_A), "test")
+        .await
+        .unwrap();
+    assert_eq!(answer_ip(&resp), Some("192.0.2.12".parse().unwrap()));
+    assert_eq!(failing.count(), 1);
+    assert_eq!(working.count(), 1);
+    assert_eq!(
+        set.scopes[0]
+            .current_server
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "current server advanced past SERVFAIL"
+    );
+    // Environment/signature and configuration accessors
+    // follow the resolved set.
+    assert_eq!(engine.local_search_domains(false), vec!["example."]);
+    assert_eq!(
+        engine.local_server_addresses(false),
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST); 2]
+    );
+    assert!(engine
+        .local_environment(false)
+        .iter()
+        .any(|entry| entry.starts_with("lo/127.0.0.1:")));
+}
+
+#[tokio::test]
+async fn local_resolved_loads_scopes_over_mock_system_bus() {
+    // DBusResolvedResolver checkResolved over a mock
+    // system bus: Hello, Peer.Ping, Manager GetAll,
+    // GetLink, Link GetAll.
+    use crate::service_runtime::{dbus_decode_message, dbus_encode_message, DbusValue as V};
+    let upstream = fake_dns(0, 0, 0, Some("192.0.2.13"), false).await;
+    let dir = std::env::temp_dir().join(format!("nq-dbus-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let socket_path = dir.join("bus.sock");
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let upstream_port = upstream.port;
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        // AUTH line then BEGIN.
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut authed = false;
+        loop {
+            if !authed {
+                if buffer.windows(2).any(|window| window == b"\r\n") {
+                    buffer.clear();
+                    stream.write_all(b"OK 0123456789abcdef\r\n").await.unwrap();
+                    authed = true;
+                    continue;
+                }
+            } else if buffer.starts_with(b"BEGIN\r\n") {
+                buffer.drain(..7);
+                break;
+            }
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0);
+            buffer.extend_from_slice(&chunk[..count]);
+        }
+        let dict = |entries: Vec<(&str, &str, V)>| {
+            V::Array(
+                entries
+                    .into_iter()
+                    .map(|(key, signature, value)| {
+                        V::DictEntry(
+                            Box::new(V::Str(key.to_string())),
+                            Box::new(V::Variant(signature.to_string(), Box::new(value))),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        loop {
+            let Some(result) = dbus_decode_message(&buffer) else {
+                let count = stream.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    return;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                continue;
+            };
+            let (message, consumed) = result.unwrap();
+            buffer.drain(..consumed);
+            let reply = |signature: &str, body: Vec<V>| {
+                dbus_encode_message(
+                    2,
+                    1000 + message.serial,
+                    &[(5, "u", V::Uint32(message.serial))],
+                    signature,
+                    &body,
+                )
+            };
+            let encoded = match message.member.as_str() {
+                "Hello" => reply("s", vec![V::Str(":1.42".into())]),
+                "Ping" => reply("", vec![]),
+                "GetLink" => reply(
+                    "o",
+                    vec![V::ObjectPath("/org/freedesktop/resolve1/link/_31".into())],
+                ),
+                "GetAll" => {
+                    let interface = match message.body.first() {
+                        Some(V::Str(name)) => name.clone(),
+                        _ => String::new(),
+                    };
+                    if interface.ends_with("Manager") {
+                        reply(
+                            "a{sv}",
+                            vec![dict(vec![
+                                (
+                                    "DNSEx",
+                                    "a(iayqs)",
+                                    V::Array(vec![V::Struct(vec![
+                                        V::Int32(1),
+                                        V::Array(vec![
+                                            V::Byte(127),
+                                            V::Byte(0),
+                                            V::Byte(0),
+                                            V::Byte(1),
+                                        ]),
+                                        V::Uint16(upstream_port),
+                                        V::Str(String::new()),
+                                    ])]),
+                                ),
+                                (
+                                    "Domains",
+                                    "a(isb)",
+                                    V::Array(vec![V::Struct(vec![
+                                        V::Int32(1),
+                                        V::Str("example".into()),
+                                        V::Bool(true),
+                                    ])]),
+                                ),
+                                ("DNSOverTLS", "s", V::Str(String::new())),
+                            ])],
+                        )
+                    } else {
+                        reply(
+                            "a{sv}",
+                            vec![dict(vec![
+                                ("ScopesMask", "t", V::Uint64(1)),
+                                ("DNSOverTLS", "s", V::Str(String::new())),
+                                ("DefaultRoute", "b", V::Bool(true)),
+                            ])],
+                        )
+                    }
+                }
+                other => panic!("unexpected dbus member {other}"),
+            };
+            stream.write_all(&encoded).await.unwrap();
+        }
+    });
+    std::env::set_var(
+        "DBUS_SYSTEM_BUS_ADDRESS",
+        format!("unix:path={}", socket_path.display()),
+    );
+    let config = r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+        "dns":{"servers":[{"type":"local","tag":"local"}],"final":"local","disable_cache":true}}"#;
+    let engine = Arc::new(Engine::new(option::parse(config).unwrap()));
+    seed_resolv(
+        &engine,
+        ResolvConfig {
+            servers: vec![SocketAddr::from(([127, 0, 0, 53], 53))],
+            systemd_resolved: true,
+            attempts: 1,
+            ..ResolvConfig::default()
+        },
+    );
+    let result = engine
+        .dns_exchange(&Message::query(1, "www.example", TYPE_A), "test")
+        .await;
+    std::env::remove_var("DBUS_SYSTEM_BUS_ADDRESS");
+    server.abort();
+    let resp = result.unwrap();
+    assert_eq!(answer_ip(&resp), Some("192.0.2.13".parse().unwrap()));
+    assert_eq!(upstream.count(), 1);
+}

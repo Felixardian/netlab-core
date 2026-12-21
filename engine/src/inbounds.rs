@@ -158,6 +158,10 @@ impl Engine {
                 Ok(addr)
             }
             InboundKind::Hysteria2 {
+                up_mbps,
+                down_mbps,
+                ignore_client_bandwidth,
+                brutal_debug,
                 obfs_type,
                 obfs_min_packet_size,
                 obfs_max_packet_size,
@@ -202,7 +206,7 @@ impl Engine {
                 } else {
                     format!("bbr-profile:{bbr_profile}")
                 };
-                let endpoint = match realm {
+                let (endpoint, server_config) = match realm {
                     // Realm (sing-quic hysteria2/service.go
                     // startWithRealm): raw socket -> demux ->
                     // obfs -> QUIC; registration loop beside it.
@@ -233,8 +237,10 @@ impl Engine {
                         };
                         let server_config =
                             quic_server::quic_server_config(tls, &["h3"], quic, &congestion)?;
-                        let endpoint =
-                            quic_server::quic_endpoint_with_socket(socket_stack, server_config)?;
+                        let endpoint = quic_server::quic_endpoint_with_socket(
+                            socket_stack,
+                            server_config.clone(),
+                        )?;
                         proto::realm::start_realm_server(
                             self.clone() as Arc<dyn DialContext>,
                             (**realm).clone(),
@@ -242,12 +248,12 @@ impl Engine {
                             demux,
                             inbound.tag.clone(),
                         )?;
-                        endpoint
+                        (endpoint, server_config)
                     }
                     None => {
                         common::with_dialer_options(
                             listen.dialer.clone(),
-                            quic_server::quic_endpoint(
+                            quic_server::quic_endpoint_and_config(
                                 bind,
                                 tls,
                                 &["h3"],
@@ -270,6 +276,13 @@ impl Engine {
                         users: users.clone(),
                         masquerade: masquerade.clone(),
                         udp_timeout,
+                        up_mbps: *up_mbps,
+                        down_mbps: *down_mbps,
+                        ignore_client_bandwidth: *ignore_client_bandwidth,
+                        brutal_debug: *brutal_debug,
+                        bbr_profile: bbr_profile.clone(),
+                        quic: quic.clone(),
+                        server_config,
                     },
                 ));
                 Ok(addr)

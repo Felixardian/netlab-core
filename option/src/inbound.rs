@@ -1523,8 +1523,8 @@ fn parse_inbound_kind(obj: &Map<String, Value>, index: usize) -> Result<Inbound,
             allowed.extend_from_slice(QUIC_KEYS);
             check_keys(obj, &allowed, "hysteria2 inbound")?;
             // brutal_debug enables the brutal sender debug
-            // log (client side; server brutal is not applied
-            // per-connection, see quic_server deviation).
+            // log; the server sender switches to Brutal
+            // per-connection after auth (quic_server).
             let realm = parse_hy2_realm(obj, "hysteria2 inbound")?;
             if let Some(realm) = &realm {
                 realm.validate("hysteria2 inbound")?;

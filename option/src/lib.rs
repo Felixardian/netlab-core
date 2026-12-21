@@ -64,6 +64,7 @@
 //! collected and reported as errors, never silently accepted. Official
 //! sing-box would accept them; this is intentional until each is ported.
 
+pub mod build_tags;
 pub mod dns;
 pub mod endpoint;
 pub mod inbound;
@@ -75,6 +76,7 @@ pub mod rule_set;
 pub mod service;
 mod validate;
 
+pub use build_tags::*;
 pub use dns::*;
 pub use endpoint::*;
 pub use inbound::*;

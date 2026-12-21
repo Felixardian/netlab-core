@@ -8,10 +8,13 @@
 //! packet datagrams / uni streams, heartbeat), protocol/naive
 //! inbound (h2/h3 CONNECT).
 //!
-//! Deviations (explicit): hy2 server-side brutal is not
-//! applied per-connection after auth (quinn fixes the
-//! congestion controller at endpoint config time; BBR
-//! profile / quinn BBR applies instead); hy2
+//! Hy2 server-side brutal is applied per-connection after
+//! auth: each accepted connection gets its own
+//! `transport::brutal::DynamicBrutalHandle` (BBR-profile
+//! fallback) and the auth handler switches it to Brutal at
+//! the negotiated rate with the inbound `brutal_debug` flag
+//! (sing-quic `hysteria2/server.go`). Deviations (explicit):
+//! hy2
 //! masquerade string/file/proxy forms are served (proxy:
 //! `masquerade_proxy`, HTTP/1.1 upstream, buffered bodies);
 //! tuic 0-RTT accepted by quinn when
@@ -25,7 +28,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn server_transport(quic: &option::QuicOptions, congestion: &str) -> quinn::TransportConfig {
+fn server_transport_base(quic: &option::QuicOptions) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
     t.datagram_receive_buffer_size(Some(65_536));
     t.datagram_send_buffer_size(65_536);
@@ -57,6 +60,11 @@ fn server_transport(quic: &option::QuicOptions, congestion: &str) -> quinn::Tran
             t.max_idle_timeout(Some(timeout));
         }
     }
+    t
+}
+
+fn server_transport(quic: &option::QuicOptions, congestion: &str) -> quinn::TransportConfig {
+    let mut t = server_transport_base(quic);
     match congestion {
         "bbr" => {
             t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
@@ -103,6 +111,33 @@ pub async fn quic_endpoint(
     congestion: &str,
     gecko: Option<(usize, usize)>,
 ) -> Result<quinn::Endpoint, CoreError> {
+    Ok(quic_endpoint_and_config(
+        bind,
+        tls,
+        default_alpn,
+        quic,
+        obfs_password,
+        xplus_password,
+        congestion,
+        gecko,
+    )
+    .await?
+    .0)
+}
+
+/// `quic_endpoint` plus the server-config template, for
+/// callers that accept per-connection configs (hy2 brutal).
+#[allow(clippy::too_many_arguments)]
+pub async fn quic_endpoint_and_config(
+    bind: SocketAddr,
+    tls: &option::InboundTlsOptions,
+    default_alpn: &[&str],
+    quic: &option::QuicOptions,
+    obfs_password: Option<&str>,
+    xplus_password: Option<&str>,
+    congestion: &str,
+    gecko: Option<(usize, usize)>,
+) -> Result<(quinn::Endpoint, quinn::ServerConfig), CoreError> {
     let server_config = quic_server_config(tls, default_alpn, quic, congestion)?;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match (obfs_password, xplus_password) {
         (Some(password), _) => Arc::new(transport::quic::SalamanderSocket::new(
@@ -126,7 +161,8 @@ pub async fn quic_endpoint(
             Arc::new(crate::outbound::quic::StdUdpSocket(socket))
         }
     };
-    quic_endpoint_with_socket(socket, server_config)
+    let endpoint = quic_endpoint_with_socket(socket, server_config.clone())?;
+    Ok((endpoint, server_config))
 }
 
 /// QUIC server endpoint on a caller-built socket stack (hy2
@@ -180,6 +216,68 @@ pub struct Hy2ServerParams {
     pub users: Vec<option::NamedUser>,
     pub masquerade: Option<option::Masquerade>,
     pub udp_timeout: std::time::Duration,
+    /// option/hysteria2.go Hysteria2InboundOptions bandwidth:
+    /// up_mbps = server send cap, down_mbps = server receive
+    /// rate advertised as auth-response `Hysteria-CC-RX`
+    /// (protocol/hysteria2/inbound.go SendBPS/ReceiveBPS).
+    pub up_mbps: i64,
+    pub down_mbps: i64,
+    pub ignore_client_bandwidth: bool,
+    pub brutal_debug: bool,
+    pub bbr_profile: String,
+    pub quic: option::QuicOptions,
+    /// Template cloned per accepted connection so each gets
+    /// its own dynamic-brutal transport config.
+    pub server_config: quinn::ServerConfig,
+}
+
+/// sing-quic hysteria/protocol.go MbpsToBps (bytes/s).
+const HY2_MBPS_TO_BPS: u64 = 125_000;
+
+/// Server sender rate after auth (sing-quic
+/// `hysteria2/server.go` bandwidth negotiation): Brutal at
+/// min(client `Hysteria-CC-RX`, server up cap), BBR-profile
+/// fallback when the client declares no rate.
+/// `ignore_client_bandwidth` disregards the client's hint:
+/// Brutal at the server up rate when set, BBR otherwise
+/// (option/hysteria2.go ignore_client_bandwidth). Returns
+/// bits/s for the Brutal sender.
+pub fn hy2_server_brutal_bps(
+    up_mbps: i64,
+    client_cc_rx_bytes: u64,
+    ignore_client_bandwidth: bool,
+) -> Option<u64> {
+    let up_bytes = (up_mbps.max(0) as u64).saturating_mul(HY2_MBPS_TO_BPS);
+    let rate_bytes = if ignore_client_bandwidth {
+        up_bytes
+    } else if client_cc_rx_bytes == 0 {
+        0
+    } else if up_bytes > 0 {
+        client_cc_rx_bytes.min(up_bytes)
+    } else {
+        client_cc_rx_bytes
+    };
+    (rate_bytes > 0).then(|| rate_bytes.saturating_mul(8))
+}
+
+/// Auth-response `Hysteria-CC-RX`: server receive rate in
+/// bytes/s, 0 = unlimited / use BBR (ignore_client_bandwidth
+/// with no server bandwidth commands BBR).
+pub fn hy2_server_cc_rx(down_mbps: i64) -> u64 {
+    (down_mbps.max(0) as u64).saturating_mul(HY2_MBPS_TO_BPS)
+}
+
+fn hy2_fallback_factory(
+    bbr_profile: &str,
+) -> Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> {
+    // Official default congestion is BBR (standard profile);
+    // an explicit bbr_profile uses the profile sender.
+    match transport::bbr_profile::parse_profile(bbr_profile) {
+        Some(profile) if !bbr_profile.is_empty() => {
+            Arc::new(transport::bbr_profile::BbrProfileConfig { profile })
+        }
+        _ => Arc::new(quinn::congestion::BbrConfig::default()),
+    }
 }
 
 pub async fn serve_hysteria2(
@@ -193,8 +291,35 @@ pub async fn serve_hysteria2(
         let engine = engine.clone();
         let tag = tag.clone();
         let params = params.clone();
+        // Per-connection congestion: fresh dynamic-brutal
+        // handle + cloned server config, switched by the auth
+        // handler once Hysteria-CC-RX is known (逐连接).
+        let handle = transport::brutal::DynamicBrutalHandle::new();
+        let mut transport = server_transport_base(&params.quic);
+        transport.congestion_controller_factory(Arc::new(transport::brutal::DynamicBrutalConfig {
+            fallback: hy2_fallback_factory(&params.bbr_profile),
+            handle: handle.clone(),
+            logger: engine.logger(),
+            log_tag: common::instance_log_tag("inbound", "hysteria2", &tag),
+        }));
+        let mut server_config = params.server_config.clone();
+        server_config.transport_config(Arc::new(transport));
+        let source = incoming.remote_address();
+        let connecting = match incoming.accept_with(Arc::new(server_config)) {
+            Ok(connecting) => connecting,
+            Err(e) => {
+                engine.log_tagged(
+                    common::LogLevel::Warn,
+                    &common::instance_log_tag("inbound", "hysteria2", &tag),
+                    format!("hysteria2 inbound[{tag}] accept error: {e}"),
+                );
+                continue;
+            }
+        };
         common::spawn_scoped(async move {
-            if let Err(e) = hy2_connection(engine.clone(), incoming, &tag, &params).await {
+            if let Err(e) =
+                hy2_connection(engine.clone(), connecting, source, &tag, &params, handle).await
+            {
                 engine.log_tagged(
                     common::LogLevel::Warn,
                     &common::instance_log_tag("inbound", "hysteria2", &tag),
@@ -207,12 +332,13 @@ pub async fn serve_hysteria2(
 
 async fn hy2_connection(
     engine: Arc<dyn DialContext>,
-    incoming: quinn::Incoming,
+    connecting: quinn::Connecting,
+    source: SocketAddr,
     tag: &str,
     params: &Hy2ServerParams,
+    brutal: transport::brutal::DynamicBrutalHandle,
 ) -> Result<(), CoreError> {
-    let source = incoming.remote_address();
-    let conn = incoming
+    let conn = connecting
         .await
         .map_err(|e| msg(format!("hysteria2 accept: {e}")))?;
     // HTTP/3 auth + masquerade on the same connection; TCP
@@ -227,7 +353,7 @@ async fn hy2_connection(
     // TCP streams arrive through `conn.accept_bi` racing h3.
     // In practice h3's connection driver accepts streams as
     // they arrive, so we must NOT use h3 here.
-    hy2_connection_raw(engine, conn, tag, source, params).await
+    hy2_connection_raw(engine, conn, tag, source, params, brutal).await
 }
 
 async fn hy2_connection_raw(
@@ -236,6 +362,7 @@ async fn hy2_connection_raw(
     tag: &str,
     source: SocketAddr,
     params: &Hy2ServerParams,
+    brutal: transport::brutal::DynamicBrutalHandle,
 ) -> Result<(), CoreError> {
     // Auth state shared with stream handlers.
     let auth = Arc::new(tokio::sync::Mutex::new(None::<Option<String>>));
@@ -390,6 +517,13 @@ async fn hy2_connection_raw(
         let auth = auth.clone();
         let users = params.users.clone();
         let masquerade = params.masquerade.clone();
+        let brutal = brutal.clone();
+        let (up_mbps, down_mbps, ignore_client_bandwidth, brutal_debug) = (
+            params.up_mbps,
+            params.down_mbps,
+            params.ignore_client_bandwidth,
+            params.brutal_debug,
+        );
         let qpack = qpack.clone();
         let stream_id = send.id().index() * 4;
         common::spawn_scoped(async move {
@@ -418,6 +552,8 @@ async fn hy2_connection_raw(
                     &auth,
                     &qpack,
                     stream_id,
+                    &brutal,
+                    (up_mbps, down_mbps, ignore_client_bandwidth, brutal_debug),
                 )
                 .await
                 {
@@ -660,6 +796,9 @@ async fn hy2_h3_request(
     auth: &Arc<tokio::sync::Mutex<Option<Option<String>>>>,
     qpack: &QpackPeer,
     stream_id: u64,
+    brutal: &transport::brutal::DynamicBrutalHandle,
+    // (up_mbps, down_mbps, ignore_client_bandwidth, brutal_debug)
+    bandwidth: (i64, i64, bool, bool),
 ) -> Result<(), CoreError> {
     // Read the HEADERS frame: first_byte is frame type varint
     // start; h3 HEADERS = 0x01 single byte.
@@ -697,11 +836,30 @@ async fn hy2_h3_request(
         match matched {
             Some(user) => {
                 *auth.lock().await = Some((!user.name.is_empty()).then(|| user.name.clone()));
+                // Bandwidth negotiation (sing-quic
+                // hysteria2/server.go): switch this
+                // connection's sender to Brutal at the
+                // negotiated rate (brutal_debug logs through
+                // the inbound logger), advertise our receive
+                // rate back. Set before the 233 response so
+                // proxied traffic already rides Brutal.
+                let (up_mbps, down_mbps, ignore_client_bandwidth, brutal_debug) = bandwidth;
+                let client_cc_rx = headers
+                    .iter()
+                    .find(|(n, _)| n == "hysteria-cc-rx")
+                    .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                if let Some(bps) =
+                    hy2_server_brutal_bps(up_mbps, client_cc_rx, ignore_client_bandwidth)
+                {
+                    brutal.set_brutal(bps, brutal_debug);
+                }
+                let cc_rx = hy2_server_cc_rx(down_mbps).to_string();
                 let response = h3_response(
                     233,
                     &[
                         ("hysteria-udp", "true"),
-                        ("hysteria-cc-rx", "0"),
+                        ("hysteria-cc-rx", &cc_rx),
                         ("hysteria-padding", "padding"),
                     ],
                     b"",
@@ -1679,6 +1837,8 @@ pub async fn serve_xhttp_h3(
 
 #[cfg(test)]
 mod qpack_tests {
+    use super::{hy2_server_brutal_bps, hy2_server_cc_rx, HY2_MBPS_TO_BPS};
+
     fn qpack_decode(block: &[u8]) -> Result<Vec<(String, String)>, common::CoreError> {
         transport::qpack::QpackDecoder::new().decode(block, None)
     }
@@ -1721,5 +1881,37 @@ mod qpack_tests {
                 ("content-length".to_string(), "0".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn hy2_bandwidth_negotiation_per_connection() {
+        // Client declares 100 Mbps receive (bytes/s), server
+        // uncapped: Brutal at the client's rate.
+        assert_eq!(
+            hy2_server_brutal_bps(0, 100 * HY2_MBPS_TO_BPS, false),
+            Some(100_000_000)
+        );
+        // Server up cap 50 Mbps wins over a faster client.
+        assert_eq!(
+            hy2_server_brutal_bps(50, 100 * HY2_MBPS_TO_BPS, false),
+            Some(50_000_000)
+        );
+        // Slower client wins over the cap.
+        assert_eq!(
+            hy2_server_brutal_bps(50, 10 * HY2_MBPS_TO_BPS, false),
+            Some(10_000_000)
+        );
+        // Client declares nothing: BBR fallback, no Brutal.
+        assert_eq!(hy2_server_brutal_bps(50, 0, false), None);
+        // ignore_client_bandwidth: server rate regardless of
+        // the client hint; unset server rate means BBR.
+        assert_eq!(
+            hy2_server_brutal_bps(50, 100 * HY2_MBPS_TO_BPS, true),
+            Some(50_000_000)
+        );
+        assert_eq!(hy2_server_brutal_bps(0, 100 * HY2_MBPS_TO_BPS, true), None);
+        // Response CC-RX advertises the server receive rate.
+        assert_eq!(hy2_server_cc_rx(200), 200 * HY2_MBPS_TO_BPS);
+        assert_eq!(hy2_server_cc_rx(0), 0);
     }
 }

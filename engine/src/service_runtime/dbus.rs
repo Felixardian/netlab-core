@@ -325,6 +325,21 @@ pub(crate) fn dbus_encode_message(
     signature: &str,
     body: &[DbusValue],
 ) -> Vec<u8> {
+    dbus_encode_message_with_flags(message_type, 0, serial, fields, signature, body)
+}
+
+/// Header flags: 0x1 no-reply-expected, 0x2 no-auto-start
+/// (godbus FlagNoAutoStart, used by the resolved client
+/// so a missing resolve1 name errors instead of activating
+/// the service).
+pub(crate) fn dbus_encode_message_with_flags(
+    message_type: u8,
+    flags: u8,
+    serial: u32,
+    fields: &[(u8, &str, DbusValue)],
+    signature: &str,
+    body: &[DbusValue],
+) -> Vec<u8> {
     let mut header_fields = Vec::new();
     for (code, field_signature, value) in fields {
         header_fields.push(DbusValue::Struct(vec![
@@ -344,7 +359,7 @@ pub(crate) fn dbus_encode_message(
     let mut writer = DbusWriter { buf: Vec::new() };
     writer.buf.push(b'l');
     writer.buf.push(message_type);
-    writer.buf.push(0); // flags
+    writer.buf.push(flags);
     writer.buf.push(1); // protocol version
     writer.buf.extend_from_slice(&[0u8; 4]); // body length
     writer.buf.extend_from_slice(&serial.to_le_bytes());

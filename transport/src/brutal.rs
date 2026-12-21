@@ -162,6 +162,219 @@ impl quinn::congestion::Controller for Brutal {
     }
 }
 
+/// Per-connection Brutal switch for the hysteria2 server
+/// (sing-quic `hysteria2/server.go`): the congestion controller
+/// is fixed when quinn accepts the connection, but the rate is
+/// only known after the auth request carries the client's
+/// `Hysteria-CC-RX`. The server therefore installs
+/// `DynamicBrutalConfig` (fallback = BBR profile sender) with a
+/// fresh handle per accepted connection and calls
+/// `set_brutal` from the auth handler; from then on this
+/// connection's sender is Brutal at that rate, with
+/// `brutal_debug` logging through the inbound logger. Other
+/// connections keep their own handles (逐连接).
+#[derive(Clone, Default)]
+pub struct DynamicBrutalHandle {
+    state: Arc<std::sync::Mutex<Option<(u64, bool)>>>,
+}
+
+impl DynamicBrutalHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Switch this connection to Brutal at `bps` bits/s;
+    /// `debug` is the inbound `brutal_debug` flag.
+    pub fn set_brutal(&self, bps: u64, debug: bool) {
+        *self.state.lock().unwrap() = Some((bps, debug));
+    }
+
+    pub fn brutal_rate(&self) -> Option<(u64, bool)> {
+        *self.state.lock().unwrap()
+    }
+}
+
+pub struct DynamicBrutalConfig {
+    pub fallback: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>,
+    pub handle: DynamicBrutalHandle,
+    pub logger: Option<Arc<common::Logger>>,
+    pub log_tag: String,
+}
+
+struct DynamicBrutal {
+    fallback: Box<dyn quinn::congestion::Controller>,
+    handle: DynamicBrutalHandle,
+    logger: Option<Arc<common::Logger>>,
+    log_tag: String,
+    mtu: u16,
+    // Interior mutability: window()/metrics() take &self but
+    // must observe a rate set from the auth task.
+    brutal: std::sync::Mutex<Option<Brutal>>,
+}
+
+impl DynamicBrutal {
+    /// Materialize/update the Brutal sender from the handle;
+    /// returns true when Brutal is active.
+    fn sync(&self) -> bool {
+        let Some((bps, debug)) = self.handle.brutal_rate() else {
+            return false;
+        };
+        let mut slot = self.brutal.lock().unwrap();
+        match slot.as_mut() {
+            Some(brutal) => {
+                brutal.bps = bps;
+                brutal.debug = debug;
+            }
+            None => {
+                *slot = Some(Brutal {
+                    bps,
+                    mtu: self.mtu,
+                    rtt: Duration::from_millis(100),
+                    ack_rate: 1.0,
+                    debug,
+                    logger: self.logger.clone(),
+                    log_tag: self.log_tag.clone(),
+                    acked_total: 0,
+                    lost_total: 0,
+                    last_debug: None,
+                });
+            }
+        }
+        true
+    }
+}
+
+impl quinn::congestion::ControllerFactory for DynamicBrutalConfig {
+    fn build(
+        self: Arc<Self>,
+        now: std::time::Instant,
+        current_mtu: u16,
+    ) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(DynamicBrutal {
+            fallback: self.fallback.clone().build(now, current_mtu),
+            handle: self.handle.clone(),
+            logger: self.logger.clone(),
+            log_tag: self.log_tag.clone(),
+            mtu: current_mtu,
+            brutal: std::sync::Mutex::new(None),
+        })
+    }
+}
+
+impl quinn::congestion::Controller for DynamicBrutal {
+    fn on_sent(&mut self, now: std::time::Instant, bytes: u64, last_packet_number: u64) {
+        if !self.sync() {
+            self.fallback.on_sent(now, bytes, last_packet_number);
+        }
+    }
+
+    fn on_ack(
+        &mut self,
+        now: std::time::Instant,
+        sent: std::time::Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        if self.sync() {
+            self.brutal.lock().unwrap().as_mut().unwrap().on_ack(
+                now,
+                sent,
+                bytes,
+                app_limited,
+                rtt,
+            );
+        } else {
+            self.fallback.on_ack(now, sent, bytes, app_limited, rtt);
+        }
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: std::time::Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        if !self.sync() {
+            self.fallback
+                .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        }
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: std::time::Instant,
+        sent: std::time::Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        if self.sync() {
+            self.brutal
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+        } else {
+            self.fallback
+                .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+        }
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu;
+        self.fallback.on_mtu_update(new_mtu);
+        if let Some(brutal) = self.brutal.lock().unwrap().as_mut() {
+            brutal.on_mtu_update(new_mtu);
+        }
+    }
+
+    fn window(&self) -> u64 {
+        if self.sync() {
+            self.brutal.lock().unwrap().as_ref().unwrap().window()
+        } else {
+            self.fallback.window()
+        }
+    }
+
+    fn metrics(&self) -> quinn::congestion::ControllerMetrics {
+        if self.sync() {
+            self.brutal.lock().unwrap().as_ref().unwrap().metrics()
+        } else {
+            self.fallback.metrics()
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(DynamicBrutal {
+            fallback: self.fallback.clone_box(),
+            handle: self.handle.clone(),
+            logger: self.logger.clone(),
+            log_tag: self.log_tag.clone(),
+            mtu: self.mtu,
+            brutal: std::sync::Mutex::new(self.brutal.lock().unwrap().clone()),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        if self.sync() {
+            self.brutal
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .initial_window()
+        } else {
+            self.fallback.initial_window()
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,5 +408,35 @@ mod tests {
             ..brutal
         };
         assert_eq!(tiny.window_bytes(), 2400);
+    }
+
+    #[test]
+    fn dynamic_brutal_switches_per_connection_after_auth() {
+        use quinn::congestion::ControllerFactory as _;
+        let handle = DynamicBrutalHandle::new();
+        let config = Arc::new(DynamicBrutalConfig {
+            fallback: Arc::new(quinn::congestion::BbrConfig::default()),
+            handle: handle.clone(),
+            logger: None,
+            log_tag: "inbound/hysteria2[test]".into(),
+        });
+        let mut controller = config.build(std::time::Instant::now(), 1200);
+        // Before auth: fallback BBR, no pacing rate from Brutal.
+        assert_eq!(handle.brutal_rate(), None);
+        assert_ne!(controller.metrics().pacing_rate, Some(100_000_000));
+        // Auth sets this connection's rate: window/pacing switch
+        // to Brutal (100 Mbps, initial 100ms RTT -> 1.25 MB).
+        handle.set_brutal(100_000_000, true);
+        assert_eq!(handle.brutal_rate(), Some((100_000_000, true)));
+        assert_eq!(controller.window(), 1_250_000);
+        assert_eq!(controller.metrics().pacing_rate, Some(100_000_000));
+        // A second connection's handle is unaffected (逐连接).
+        let other = DynamicBrutalHandle::new();
+        assert_eq!(other.brutal_rate(), None);
+        // Rate update keeps the sender (re-auth / renegotiation).
+        handle.set_brutal(50_000_000, false);
+        assert_eq!(controller.window(), 625_000);
+        controller.on_mtu_update(1400);
+        assert_eq!(controller.window(), 625_000);
     }
 }

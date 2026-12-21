@@ -4,6 +4,18 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
+with_wireguard = ["option/with_wireguard", "adapter/with_wireguard", "transport/with_wireguard"]
+with_tailscale = ["option/with_tailscale", "adapter/with_tailscale", "transport/with_tailscale"]
+with_ikev2 = ["option/with_ikev2", "adapter/with_ikev2", "transport/with_ikev2"]
+with_openconnect = ["option/with_openconnect", "adapter/with_openconnect", "transport/with_openconnect"]
+with_openvpn = ["option/with_openvpn", "adapter/with_openvpn", "transport/with_openvpn"]
+with_quic = ["option/with_quic", "adapter/with_quic", "transport/with_quic"]
+with_ccm = ["option/with_ccm", "adapter/with_ccm", "transport/with_ccm"]
+with_ocm = ["option/with_ocm", "adapter/with_ocm", "transport/with_ocm"]
+with_usbip = ["option/with_usbip", "adapter/with_usbip", "transport/with_usbip"]
+
 [lib]
 name = "proto"
 path = "src/lib.rs"

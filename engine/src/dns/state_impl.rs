@@ -39,57 +39,59 @@ impl DnsState {
         }
     }
 
-    /// Current resolv.conf config plus the rotate offset
-    /// (systemconfig.Source: recheck at most every 5s,
-    /// reload on mtime change, `no-reload` pins it).
-    pub(crate) fn resolv_config(&self) -> (Arc<ResolvConfig>, usize) {
-        const RESOLV_CONF: &str = "/etc/resolv.conf";
+    /// Current resolv.conf config (systemconfig.Source
+    /// Configuration: recheck at most every 5s, reload on
+    /// mtime change, `no-reload` pins it, an Equal reload
+    /// keeps the previous snapshot).
+    pub(crate) fn resolv_config(&self) -> Arc<ResolvConfig> {
         let mut guard = self.resolv.lock().unwrap();
         let now = Instant::now();
         if let Some(cache) = guard.as_mut() {
             if cache.config.no_reload || now < cache.checked + Duration::from_secs(5) {
-                let offset = cache.rotate_offset;
-                if cache.config.rotate {
-                    cache.rotate_offset = cache.rotate_offset.wrapping_add(1);
-                }
-                return (cache.config.clone(), offset);
+                return cache.config.clone();
             }
             cache.checked = now;
-            let mod_time = std::fs::metadata(RESOLV_CONF)
+            let mod_time = std::fs::metadata(RESOLV_CONF_PATH)
                 .and_then(|metadata| metadata.modified())
                 .ok();
             if mod_time == cache.mod_time {
-                let offset = cache.rotate_offset;
-                if cache.config.rotate {
-                    cache.rotate_offset = cache.rotate_offset.wrapping_add(1);
-                }
-                return (cache.config.clone(), offset);
+                return cache.config.clone();
             }
-            let config = std::fs::read_to_string(RESOLV_CONF)
-                .map(|content| parse_resolv_conf(&content))
-                .unwrap_or_default();
-            cache.config = Arc::new(config);
+            let config = read_resolv_config();
+            if !config.equal(&cache.config) {
+                cache.config = Arc::new(config);
+            }
             cache.mod_time = mod_time;
-            let offset = cache.rotate_offset;
-            if cache.config.rotate {
-                cache.rotate_offset = cache.rotate_offset.wrapping_add(1);
-            }
-            return (cache.config.clone(), offset);
+            return cache.config.clone();
         }
-        let mod_time = std::fs::metadata(RESOLV_CONF)
+        let mod_time = std::fs::metadata(RESOLV_CONF_PATH)
             .and_then(|metadata| metadata.modified())
             .ok();
-        let config = std::fs::read_to_string(RESOLV_CONF)
-            .map(|content| parse_resolv_conf(&content))
-            .unwrap_or_default();
-        let rotate = config.rotate;
         let cache = guard.insert(ResolvCache {
-            config: Arc::new(config),
+            config: Arc::new(read_resolv_config()),
             mod_time,
             checked: now,
-            rotate_offset: usize::from(rotate),
+            rotate_offset: 0,
         });
-        (cache.config.clone(), 0)
+        cache.config.clone()
+    }
+
+    /// systemconfig Config.ServerOffset: only the raw
+    /// exchange advances the rotate offset, once per
+    /// exchange; Configuration/Signature reads do not.
+    pub(crate) fn resolv_server_offset(&self, config: &ResolvConfig) -> usize {
+        if !config.rotate {
+            return 0;
+        }
+        let mut guard = self.resolv.lock().unwrap();
+        match guard.as_mut() {
+            Some(cache) => {
+                let offset = cache.rotate_offset;
+                cache.rotate_offset = cache.rotate_offset.wrapping_add(1);
+                offset
+            }
+            None => 0,
+        }
     }
 }
 
@@ -114,6 +116,7 @@ impl DnsState {
             doh_pool: Mutex::new(HashMap::new()),
             network_env: Mutex::new(None),
             legacy_mode: Mutex::new(None),
+            resolved_client: Mutex::new(ResolvedClientState::default()),
         }
     }
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {

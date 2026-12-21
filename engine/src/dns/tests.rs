@@ -121,7 +121,7 @@ fn resolv_conf_parse() {
         "# comment\nnameserver 192.0.2.53\nnameserver 2001:db8::53\nnameserver 198.51.100.53\nnameserver 203.0.113.53\nsearch corp.example example\n options timeout:3 attempts:4 rotate use-vc\n",
     );
     assert_eq!(config.servers.len(), 3, "nameservers cap at 3");
-    assert_eq!(config.search, vec!["corp.example", "example"]);
+    assert_eq!(config.search, vec!["corp.example.", "example."]);
     assert_eq!(config.timeout, Duration::from_secs(3));
     assert_eq!(config.attempts, 4);
     assert!(config.rotate && config.use_tcp && !config.systemd_resolved);

@@ -3535,6 +3535,10 @@ pub fn main_entry(args: Vec<String>) -> ExitCode {
                     std::env::consts::ARCH
                 );
                 println!("CGO: disabled");
+                // Official cmd_version.go Tags line: the
+                // compiled-in with_* build tags (Cargo features,
+                // option::build_tags).
+                println!("Tags: {}", option::enabled_build_tags().join(","));
             }
             ExitCode::SUCCESS
         }

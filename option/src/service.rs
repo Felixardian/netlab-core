@@ -1293,6 +1293,10 @@ fn parse_usbip_devices(obj: &Map<String, Value>) -> Result<Vec<UsbipDeviceMatch>
 pub(crate) fn parse_service(v: &Value, index: usize) -> Result<Service, ConfigError> {
     let obj = obj_of(v, "services[]")?;
     let service_type = get_str(obj, "type").unwrap_or_default();
+    // Build-tag stub (include/*_stub.go), as endpoints.
+    if let Some(stub) = crate::service_stub_error(&service_type) {
+        return Err(invalid(stub));
+    }
     // (deep fields, has listen options, has tls container, has dialer)
     let (deep, listen, tls, dialer): (&[&str], bool, bool, bool) = match service_type.as_str() {
         // option/api.go APIServiceOptions

@@ -376,3 +376,7 @@ streaming/no 8441, E6 external_ui sync download
 waits provider load, EP10 MASQUE reconnect/ICMP/route
 (child interrupted, tree compiles, CI to verify).
 Residual 49 -> 45 (16/13/16/0) pending CI. NOT zero.
+Addendum 2026-12-21 (reF1nd batch 9): D27 local resolver
+raw/resolved/mDNS, S2 network-quality parallel algorithm,
+EP12+S1 build-tag surface, OUT-15 hy2 brutal per-conn.
+Residual 45 -> 41 (12/13/16/0) pending CI. NOT zero.

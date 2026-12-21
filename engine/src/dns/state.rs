@@ -113,6 +113,10 @@ pub struct DnsState {
     /// legacyDNSMode/started): None until
     /// finalize_dns_legacy_mode after rule-sets start.
     pub(crate) legacy_mode: Mutex<Option<bool>>,
+    /// systemd-resolved scope set for the local transport
+    /// (local_resolved_linux.go DBusResolvedResolver),
+    /// loaded lazily over the system bus.
+    pub(crate) resolved_client: Mutex<ResolvedClientState>,
 }
 
 /// Error class for desensitized diagnostics: never log raw
@@ -365,16 +369,21 @@ impl Default for HostsFileCache {
 
 /// resolv.conf snapshot (dns/transport/local/systemconfig
 /// Config): servers capped at 3, timeout/attempts/rotate/
-/// use-vc options, defaults 5s / 2 attempts / loopback
-/// servers when the file or its nameservers are missing.
-#[derive(Debug)]
+/// single-request/use-vc/trust-ad options, defaults 5s /
+/// 2 attempts / loopback servers when the file or its
+/// nameservers are missing, search domains kept as FQDNs
+/// (trailing dot, mDNS.Fqdn) with the hostname-derived
+/// defaultSearch fallback.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ResolvConfig {
     pub(crate) servers: Vec<SocketAddr>,
     pub(crate) search: Vec<String>,
     pub(crate) timeout: Duration,
     pub(crate) attempts: usize,
     pub(crate) rotate: bool,
+    pub(crate) single_request: bool,
     pub(crate) use_tcp: bool,
+    pub(crate) trust_ad: bool,
     pub(crate) no_reload: bool,
     pub(crate) systemd_resolved: bool,
 }
@@ -390,11 +399,75 @@ impl Default for ResolvConfig {
             timeout: Duration::from_secs(5),
             attempts: 2,
             rotate: false,
+            single_request: false,
             use_tcp: false,
+            trust_ad: false,
             no_reload: false,
             systemd_resolved: false,
         }
     }
+}
+
+impl ResolvConfig {
+    /// systemconfig Config.Equal: every field except the
+    /// rotate offset and no-reload (source state, not
+    /// config). Equal reloads keep the old snapshot so the
+    /// rotate offset and server set identity survive.
+    pub(crate) fn equal(&self, other: &ResolvConfig) -> bool {
+        self.servers == other.servers
+            && self.search == other.search
+            && self.timeout == other.timeout
+            && self.attempts == other.attempts
+            && self.rotate == other.rotate
+            && self.single_request == other.single_request
+            && self.use_tcp == other.use_tcp
+            && self.trust_ad == other.trust_ad
+            && self.systemd_resolved == other.systemd_resolved
+    }
+
+    /// systemconfig Config.Signature: server addresses then
+    /// search domains, nothing else.
+    pub(crate) fn signature(&self) -> Vec<String> {
+        self.servers
+            .iter()
+            .map(|server| server.to_string())
+            .chain(self.search.iter().cloned())
+            .collect()
+    }
+}
+
+/// mDNS.Fqdn: append the root dot when missing.
+pub(crate) fn fqdn(name: &str) -> String {
+    if name.ends_with('.') {
+        name.to_string()
+    } else {
+        format!("{name}.")
+    }
+}
+
+/// systemconfig defaultSearch: the hostname's domain part
+/// as the sole search domain, unless it is under .local.
+pub(crate) fn default_search_from_hostname(hostname: &str) -> Vec<String> {
+    let Some((_, domain)) = hostname.split_once('.') else {
+        return Vec::new();
+    };
+    if domain.is_empty() {
+        return Vec::new();
+    }
+    let domain = fqdn(domain);
+    // mDNS.IsSubDomain("local.", domain)
+    let canonical = canonical_name(&domain);
+    if canonical == "local" || canonical.ends_with(".local") {
+        return Vec::new();
+    }
+    vec![domain]
+}
+
+pub(crate) fn default_search() -> Vec<String> {
+    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default();
+    default_search_from_hostname(&hostname)
 }
 
 pub(crate) fn parse_resolv_conf(content: &str) -> ResolvConfig {
@@ -417,30 +490,34 @@ pub(crate) fn parse_resolv_conf(content: &str) -> ResolvConfig {
             }
             Some("domain") => {
                 if let Some(domain) = fields.get(1) {
-                    config.search = vec![domain.trim_end_matches('.').to_string()];
+                    config.search = vec![fqdn(domain)];
                 }
             }
             Some("search") => {
                 config.search = fields[1..]
                     .iter()
-                    .map(|domain| domain.trim_end_matches('.').to_string())
-                    .filter(|domain| !domain.is_empty())
+                    .map(|domain| fqdn(domain))
+                    .filter(|domain| domain != ".")
                     .collect();
             }
             Some("options") => {
                 for option in &fields[1..] {
                     if let Some(value) = option.strip_prefix("timeout:") {
-                        if let Ok(value) = value.parse::<u64>() {
-                            config.timeout = Duration::from_secs(value.max(1));
+                        if let Ok(value) = value.parse::<i64>() {
+                            config.timeout = Duration::from_secs(value.max(1) as u64);
                         }
                     } else if let Some(value) = option.strip_prefix("attempts:") {
-                        if let Ok(value) = value.parse::<usize>() {
-                            config.attempts = value.max(1);
+                        if let Ok(value) = value.parse::<i64>() {
+                            config.attempts = value.max(1) as usize;
                         }
                     } else if *option == "rotate" {
                         config.rotate = true;
+                    } else if matches!(*option, "single-request" | "single-request-reopen") {
+                        config.single_request = true;
                     } else if matches!(*option, "use-vc" | "usevc" | "tcp") {
                         config.use_tcp = true;
+                    } else if *option == "trust-ad" {
+                        config.trust_ad = true;
                     } else if *option == "no-reload" {
                         config.no_reload = true;
                     }
@@ -451,6 +528,9 @@ pub(crate) fn parse_resolv_conf(content: &str) -> ResolvConfig {
     }
     if config.servers.is_empty() {
         config.servers = ResolvConfig::default().servers;
+    }
+    if config.search.is_empty() {
+        config.search = default_search();
     }
     config.systemd_resolved = config.servers.iter().any(|server| {
         matches!(server.ip(), IpAddr::V4(ip) if ip == Ipv4Addr::new(127, 0, 0, 53) || ip == Ipv4Addr::new(127, 0, 0, 54))
@@ -463,4 +543,40 @@ pub(crate) struct ResolvCache {
     pub(crate) mod_time: Option<SystemTime>,
     pub(crate) checked: Instant,
     pub(crate) rotate_offset: usize,
+}
+
+pub(crate) const RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
+pub(crate) const RESOLVED_UPLINK_PATH: &str = "/run/systemd/resolve/resolv.conf";
+
+/// systemconfig readResolvConfig: a missing/unreadable
+/// file yields the loopback defaults plus defaultSearch;
+/// SystemdResolved also holds when /etc/resolv.conf is
+/// the same file as the resolved uplink config
+/// (os.SameFile), not only for the stub listen addresses.
+pub(crate) fn read_resolv_config() -> ResolvConfig {
+    let Ok(content) = std::fs::read_to_string(RESOLV_CONF_PATH) else {
+        return ResolvConfig {
+            search: default_search(),
+            ..ResolvConfig::default()
+        };
+    };
+    let mut config = parse_resolv_conf(&content);
+    if !config.systemd_resolved && same_file(RESOLV_CONF_PATH, RESOLVED_UPLINK_PATH) {
+        config.systemd_resolved = true;
+    }
+    config
+}
+
+#[cfg(unix)]
+pub(crate) fn same_file(left: &str, right: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn same_file(_left: &str, _right: &str) -> bool {
+    false
 }

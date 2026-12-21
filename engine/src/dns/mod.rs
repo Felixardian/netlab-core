@@ -48,18 +48,23 @@
 //! expansion, unmatched otherwise NXDOMAIN); sstp errors
 //! explicitly (endpoint pending decision).
 //!
-//! Deviations (explicit): local transport with
-//! `prefer_go`/detour (or non-IP qtypes) exchanges raw
-//! against the resolv.conf servers through the local dialer
-//! (dns/transport/local local_shared.go + systemconfig);
-//! the default A/AAAA path still synthesizes via the system
-//! resolver (official Linux also uses resolv.conf raw, or
-//! systemd-resolved over D-Bus when `prefer_go` is off —
-//! the D-Bus resolved path is not implemented, its stub
-//! address is queried directly on the raw path; Darwin
-//! system-resolver selection by `prefer_go` is likewise
-//! not modeled, and neighbor_domain is a search-suffix
-//! approximation, not the neighbor-table resolver);
+//! Deviations (explicit): the local transport follows
+//! local.go ExchangeAsync — hosts/neighbor preferred
+//! lookup, .local to mDNS, systemd-resolved configs to
+//! the D-Bus scope exchange when `prefer_go` is off
+//! (local_resolved_linux.go; scope set loads lazily and
+//! refreshes on failure instead of following D-Bus
+//! signals, default interface from /proc/net/route), and
+//! otherwise the raw resolv.conf exchange through the
+//! local dialer (local_shared.go + systemconfig, fan-out
+//! request with trust-ad). Darwin keeps a system-resolver
+//! synthesis approximation (local_darwin.go not ported;
+//! `prefer_go` on macOS selects the raw path, iOS always
+//! system), and neighbor_domain resolves the bare host
+//! label through the system resolver instead of the
+//! neighbor table; Windows reads no registry system
+//! config (systemconfig/source_windows.go not ported)
+//! and falls back to the loopback defaults;
 //! dhcp/mdns `prefer_go` is a no-op (official only uses it
 //! for the local transport) and mdns ignores `detour`
 //! exactly like official (multicast dials directly);
@@ -121,6 +126,7 @@ mod fakeip_resolve;
 mod helpers;
 mod https;
 mod local;
+mod local_resolved;
 mod mdns_ech;
 mod message;
 mod preferred;
@@ -159,6 +165,8 @@ pub use helpers::*;
 pub use https::*;
 #[allow(unused_imports)]
 pub use local::*;
+#[allow(unused_imports)]
+pub use local_resolved::*;
 #[allow(unused_imports)]
 pub use mdns_ech::*;
 #[allow(unused_imports)]

@@ -62,6 +62,23 @@ impl Engine {
                 return Err(msg("default server cannot be fakeip"));
             }
         }
+        // local_neighbor.go buildNeighborMatchers: entries
+        // must start with '.' (transport construction error
+        // upstream, startup validation here).
+        for server in servers {
+            if let DnsServerKind::Local {
+                neighbor_domain, ..
+            } = &server.kind
+            {
+                for domain in neighbor_domain {
+                    if !domain.starts_with('.') {
+                        return Err(msg(format!(
+                            "neighbor_domain entry must start with '.': {domain}"
+                        )));
+                    }
+                }
+            }
+        }
         let (legacy, _) = self.resolve_legacy_dns_mode(None)?;
         if !legacy {
             for warning in self.validate_legacy_disabled_rules(None)? {

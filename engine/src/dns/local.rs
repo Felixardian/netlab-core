@@ -4,6 +4,43 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// local_neighbor.go extractNeighborHost: the name must
+/// end with a neighbor suffix (canonical, leading dot)
+/// and the remaining host part is a single label.
+pub(crate) fn extract_neighbor_host(name: &str, neighbor_domain: &[String]) -> Option<String> {
+    let canonical = format!("{}.", canonical_name(name));
+    for suffix in neighbor_domain {
+        let suffix = format!("{}.", canonical_name(suffix));
+        if !canonical.ends_with(&suffix) || canonical.len() <= suffix.len() {
+            continue;
+        }
+        let host = &canonical[..canonical.len() - suffix.len()];
+        if !host.contains('.') && !host.is_empty() {
+            return Some(host.to_string());
+        }
+    }
+    None
+}
+
+/// transport.NewFanOutRequest: a fresh request carrying
+/// only id/question, RD set, AD from trust-ad, EDNS0 with
+/// the UDP buffer size and DO clear. The caller's ECS/OPT
+/// and flags do not leak to the resolv.conf servers.
+pub(crate) fn fan_out_request(query: &Message, trust_ad: bool) -> Message {
+    let mut request = Message::query(query.id, &query.questions[0].name, query.questions[0].qtype);
+    request.questions[0].qclass = query.questions[0].qclass;
+    request.flags = 0x0100 | if trust_ad { 0x0020 } else { 0 };
+    request.edns = Some(Edns {
+        // buf.UDPBufferSize (standard build).
+        udp_size: 16 * 1024,
+        extended_rcode: 0,
+        version: 0,
+        flags: 0,
+        options: Vec::new(),
+    });
+    request
+}
+
 impl Engine {
     pub(crate) async fn exchange_local_platform(
         &self,
@@ -131,7 +168,11 @@ impl Engine {
         // PreferredDomainResolver.Lookup (local_preferred.go):
         // the system hosts file answers A/AAAA before any
         // resolver exchange; a hit with only the opposite
-        // family is an empty NOERROR (FixedResponse).
+        // family is an empty NOERROR (FixedResponse). The
+        // neighbor_domain lookup follows (local_neighbor.go
+        // extractNeighborHost; the neighbor table itself is
+        // approximated by a system lookup of the bare host
+        // label, see module deviations).
         if question.qtype == TYPE_A || question.qtype == TYPE_AAAA {
             let addrs = self
                 .dns_state
@@ -139,69 +180,82 @@ impl Engine {
             if !addrs.is_empty() {
                 return Ok(fixed_ip_response(query, &addrs, 600));
             }
-        }
-        // Raw resolv.conf exchange (local_shared.go
-        // exchangeAsync) when prefer_go selects the Go-style
-        // resolver, a detour must carry the query (the
-        // system resolver cannot be detoured), or the qtype
-        // is not IP (the system resolver synthesizes only
-        // A/AAAA). Residual: official Linux also uses this
-        // path by default (or systemd-resolved D-Bus when
-        // prefer_go is off); the default A/AAAA path below
-        // keeps the OS resolver. See module deviations.
-        if prefer_go
-            || detour.is_some()
-            || (question.qtype != TYPE_A && question.qtype != TYPE_AAAA)
-        {
-            return self.exchange_local_raw(query, detour, ctx).await;
-        }
-        let mut resp = query.response_to(0);
-        // neighbor_domain: try search-domain suffixes for
-        // single-label names (approximation of the official
-        // neighbor-table resolver, see module deviations).
-        let mut candidates = vec![question.name.clone()];
-        if !question.name.contains('.') {
-            for suffix in neighbor_domain {
-                candidates.push(format!("{}.{}", question.name, suffix.trim_matches('.')));
-            }
-        }
-        let mut addrs = Vec::new();
-        let mut last_err = None;
-        for candidate in &candidates {
-            match tokio::time::timeout(
-                self.ctx_remaining(ctx),
-                tokio::net::lookup_host((candidate.as_str(), 0)),
-            )
-            .await
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "local dns lookup timeout")
-            })
-            .and_then(|result| result)
-            {
-                Ok(found) => {
-                    addrs = found.collect();
+            if let Some(host) = extract_neighbor_host(&question.name, neighbor_domain) {
+                if let Ok(Ok(found)) = tokio::time::timeout(
+                    self.ctx_remaining(ctx),
+                    tokio::net::lookup_host((host.as_str(), 0)),
+                )
+                .await
+                {
+                    let addrs: Vec<IpAddr> = found.map(|addr| addr.ip()).collect();
                     if !addrs.is_empty() {
-                        break;
+                        return Ok(fixed_ip_response(query, &addrs, 600));
                     }
                 }
-                Err(e) => last_err = Some(e),
             }
         }
-        if addrs.is_empty() {
-            if let Some(e) = last_err {
-                return Err(msg(format!("local dns: {e}")));
+        // Transport.ExchangeAsync (local.go): on Darwin the
+        // system resolver serves everything (including
+        // .local) unless prefer_go selects the raw path on
+        // macOS; elsewhere .local and the link-local
+        // reverse zones go to mDNS, systemd-resolved
+        // configs go to the D-Bus scope exchange when
+        // prefer_go is off, and everything else is the raw
+        // resolv.conf exchange. The detour only rides the
+        // raw path (the local dialer); mDNS and the
+        // resolved scope dialers ignore it, like official.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            if !prefer_go || cfg!(target_os = "ios") {
+                return self.exchange_local_system(query, ctx).await;
+            }
+            if mdns_is_local_domain(&question.name) {
+                return self.exchange_local_system(query, ctx).await;
             }
         }
-        for addr in addrs {
-            match (question.qtype, addr.ip()) {
-                (TYPE_A, IpAddr::V4(ip)) => resp.answers.push(Record::a(&question.name, 600, ip)),
-                (TYPE_AAAA, IpAddr::V6(ip)) => {
-                    resp.answers.push(Record::aaaa(&question.name, 600, ip))
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            if mdns_is_local_domain(&question.name) {
+                return Box::pin(self.exchange_mdns(query, &[], ctx)).await;
+            }
+            if !prefer_go {
+                let config = self.dns_state.resolv_config();
+                if config.systemd_resolved {
+                    if let Some(response) = self.exchange_local_resolved(query, ctx).await? {
+                        return Ok(response);
+                    }
+                    // System bus unreachable: official never
+                    // creates the resolved resolver and the
+                    // stub address is queried raw below.
                 }
-                _ => {}
             }
         }
-        Ok(resp)
+        self.exchange_local_raw(query, detour, ctx).await
+    }
+
+    /// Darwin system resolver (local_darwin.go
+    /// systemExchangeAsync approximation): A/AAAA only,
+    /// synthesized from the OS resolver at the default
+    /// TTL. Non-Darwin builds never reach this.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(crate) async fn exchange_local_system(
+        self: &Arc<Self>,
+        query: &Message,
+        ctx: &QueryCtx<'_>,
+    ) -> Result<Message, CoreError> {
+        let question = &query.questions[0];
+        if question.qtype != TYPE_A && question.qtype != TYPE_AAAA {
+            return self.exchange_local_raw(query, None, ctx).await;
+        }
+        let found = tokio::time::timeout(
+            self.ctx_remaining(ctx),
+            tokio::net::lookup_host((question.name.as_str(), 0)),
+        )
+        .await
+        .map_err(|_| msg("local dns lookup timeout"))?
+        .map_err(|error| msg(format!("local dns: {error}")))?;
+        let addrs: Vec<IpAddr> = found.map(|addr| addr.ip()).collect();
+        Ok(fixed_ip_response(query, &addrs, 600))
     }
 
     /// Raw local exchange against the resolv.conf servers
@@ -224,7 +278,10 @@ impl Engine {
         if question.name.len() > 254 || canonical_name(&question.name).ends_with(".onion") {
             return Err(msg(format!("dns: invalid domain: {}", question.name)));
         }
-        let (config, offset) = self.dns_state.resolv_config();
+        let config = self.dns_state.resolv_config();
+        let offset = self.dns_state.resolv_server_offset(&config);
+        let request = fan_out_request(query, config.trust_ad);
+        let query = &request;
         let mut last_err: Option<CoreError> = None;
         for _attempt in 0..config.attempts {
             for index in 0..config.servers.len() {

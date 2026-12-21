@@ -128,23 +128,29 @@ impl Engine {
     }
 
     /// resolv.conf signature entries (systemconfig
-    /// Configuration.Signature): servers, search domains and
-    /// the rotate/tcp options that change answers.
+    /// Config.Signature): server addresses then search
+    /// domains, nothing else.
     pub(crate) fn resolv_signature(&self) -> Vec<String> {
-        let (config, _) = self.dns_state.resolv_config();
-        let mut entries: Vec<String> = config
-            .servers
-            .iter()
-            .map(|server| server.to_string())
-            .collect();
-        entries.extend(config.search.iter().cloned());
-        if config.rotate {
-            entries.push("rotate".into());
+        self.dns_state.resolv_config().signature()
+    }
+
+    /// local.go Environment: the resolved scope signature
+    /// when systemd-resolved serves the local transport
+    /// (prefer_go off and the scope set is loaded),
+    /// otherwise the resolv.conf signature. Official reads
+    /// the set loaded at Start; the lazy load here means
+    /// the signature flips once after the first resolved
+    /// exchange, which only partitions the cache.
+    pub(crate) fn local_environment(&self, prefer_go: bool) -> Vec<String> {
+        if !prefer_go {
+            let config = self.dns_state.resolv_config();
+            if config.systemd_resolved {
+                if let Some(set) = &self.dns_state.resolved_client.lock().unwrap().server_set {
+                    return set.signature.clone();
+                }
+            }
         }
-        if config.use_tcp {
-            entries.push("use-vc".into());
-        }
-        entries
+        self.resolv_signature()
     }
 
     /// Transport environment for the cache key
@@ -157,7 +163,7 @@ impl Engine {
         let entries: Vec<String> = match kind {
             // local.go Environment: resolv.conf signature on
             // Linux (system-resolver interface form is Darwin).
-            DnsServerKind::Local { .. } => self.resolv_signature(),
+            DnsServerKind::Local { prefer_go, .. } => self.local_environment(*prefer_go),
             DnsServerKind::Dhcp { interface, .. } => {
                 let key = interface.as_deref().unwrap_or_default();
                 match self.dns_state.dhcp.lock().unwrap().get(key) {

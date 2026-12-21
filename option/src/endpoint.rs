@@ -169,6 +169,12 @@ pub(crate) fn parse_endpoint(v: &Value, index: usize) -> Result<Endpoint, Config
 fn parse_endpoint_inner(v: &Value, index: usize) -> Result<Endpoint, ConfigError> {
     let obj = obj_of(v, "endpoint")?;
     let ty = get_str(obj, "type").ok_or_else(|| invalid("endpoint missing type"))?;
+    // Build-tag stub (include/*_stub.go): a type excluded from
+    // this build errors with the official rebuild text instead
+    // of parsing (see build_tags.rs).
+    if let Some(stub) = crate::endpoint_stub_error(&ty) {
+        return Err(invalid(stub));
+    }
     let tag = tag_of(obj, index);
     let dialer = parse_dialer_options(obj, &format!("{ty} endpoint"))?;
     let mut endpoint = match ty.as_str() {

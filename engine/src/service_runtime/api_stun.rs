@@ -350,9 +350,9 @@ impl Engine {
         Ok(result)
     }
 
-    /// common/networkquality Run via the api implementation.
-    /// Deviation: serial/http3 are accepted in the request but
-    /// the api implementation runs parallel HTTP/1.1+TLS only.
+    /// common/networkquality Run via the api implementation
+    /// (serial honored; http3 errors explicitly, see
+    /// api_nq.rs deviations).
     #[allow(clippy::too_many_arguments)]
     pub async fn network_quality_test(
         self: &Arc<Self>,
