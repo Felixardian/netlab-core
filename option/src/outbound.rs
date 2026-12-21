@@ -47,6 +47,36 @@ impl OutboundKind {
             OutboundKind::Bridge { .. } => "bridge",
         }
     }
+
+    /// DialerOptions.detour tag (option/outbound.go), when set.
+    pub fn detour(&self) -> Option<&str> {
+        let detour = match self {
+            OutboundKind::Direct { detour, .. }
+            | OutboundKind::Socks { detour, .. }
+            | OutboundKind::Shadowsocks { detour, .. }
+            | OutboundKind::Vless { detour, .. }
+            | OutboundKind::Vmess { detour, .. }
+            | OutboundKind::Trojan { detour, .. }
+            | OutboundKind::AnyTls { detour, .. }
+            | OutboundKind::ShadowTls { detour, .. }
+            | OutboundKind::Hysteria2 { detour, .. }
+            | OutboundKind::Tuic { detour, .. }
+            | OutboundKind::Ssh { detour, .. }
+            | OutboundKind::Http { detour, .. }
+            | OutboundKind::Naive { detour, .. }
+            | OutboundKind::Snell { detour, .. }
+            | OutboundKind::Hysteria { detour, .. }
+            | OutboundKind::Cns { detour, .. }
+            | OutboundKind::Tor { detour, .. } => detour,
+            OutboundKind::Block
+            | OutboundKind::Pass
+            | OutboundKind::Selector { .. }
+            | OutboundKind::UrlTest { .. }
+            | OutboundKind::LoadBalance { .. }
+            | OutboundKind::Bridge { .. } => return None,
+        };
+        detour.as_deref().filter(|d| !d.is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -36,7 +36,7 @@
 |差异及影响|原清单「多接受 d/w/y」需修正：`d` 官方本就接受，Rust 多接受的是 `w/y`；负 duration 官方可启动、Rust 报错。`w/y` 主要是 provider `update_interval` 客户端生成值在用。|
 |测试/复现方法|`{"outbounds":[{"type":"urltest","tag":"u","outbounds":["d"],"interval":"1w"},{"type":"direct","tag":"d"}]}` 官方报错、Rust 接受；`interval:"-5s"` 官方解码通过、Rust 报错。|
 |是否确认偏差|已源码验证（并修正原清单表述）|
-|修复优先级/处理决定|P2；已销项（`c1c7c28` 曾拒绝官方接受的 `d`；`9d39a20` 修正为 badoption 语义：Go 单位+`d`=24h、负数当未设置，`w/y` 仅保留 provider 等全局扩展、in/out 字段拒绝；CI/Interop 双绿）。|
+|修复优先级/处理决定|P2；已销项（`c1c7c28` 曾拒绝官方接受的 `d`；`9d39a20` 修正为 badoption 语义：Go 单位+`d`=24h、负数当未设置，`w/y` 仅保留 provider 等全局扩展、in/out 字段拒绝；CI/Interop 双绿）。2026-12-22 用户决定 w/y 时长保留，决策保留关闭，不再计残留。|
 
 ## outbounds（OUT-01~15、19~22；16~18 原清单跳号）
 
@@ -74,7 +74,7 @@
 |差异及影响|Rust 独有扩展：用了该字段的配置不可移植回官方；不设则无影响。用户国内 HTTP 节点在用。|
 |测试/复现方法|`{"type":"http","tag":"h","server":"127.0.0.1","server_port":8080,"del_host":true}` Rust 接受、官方无此语义。|
 |是否确认偏差|已源码验证|
-|修复优先级/处理决定|P2；保留（文档化偏差，用户在用扩展；残留清零第三批 `0f98d7d`（CI `50523042637`/Interop `50523042543` 双绿） 复核行为/测试无回归，`del_host_resolves_to_http1` 单测在）|
+|修复优先级/处理决定|P2；决策保留关闭（2026-12-22 用户决定保留 del_host，不再计残留；文档化偏差，用户在用扩展；残留清零第三批 `0f98d7d`（CI `50523042637`/Interop `50523042543` 双绿） 复核行为/测试无回归，`del_host_resolves_to_http1` 单测在）|
 
 ### OUT-04 network 字段泛化且多接受 icmp
 |字段|内容|
