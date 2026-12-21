@@ -20,7 +20,9 @@ pub use flow::{
 pub use inbound::{
     AutoRedirectContext, AutoRedirectJudge, PacketChannel, PacketQueue, TunPlatform,
 };
-pub use outbound::{channel_pair, DatagramTransport, PacketConn, PacketConnection};
+pub use outbound::{
+    channel_pair, ConnectedPacket, DatagramTransport, PacketConn, PacketConnection,
+};
 pub use provider::ProviderMembers;
 pub use route::{NatBehavior, ReplySink, ResolveRequest, RouteDecision, RoutePlan, SniffRequest};
 

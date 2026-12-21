@@ -3160,17 +3160,32 @@ mod tests {
             ),
             (
                 r#"{"outbounds":[{"type":"direct","tag":"d"}],
-                    "route":{"default_http_client":"missing","final":"d"}}"#,
-                "http_client not found: missing",
-            ),
-            (
-                r#"{"outbounds":[{"type":"direct","tag":"d"}],
                     "route":{"default_network_strategy":"bogus","final":"d"}}"#,
                 "unknown network strategy: bogus",
             ),
         ] {
             let err = parse(config).unwrap_err().to_string();
             assert!(err.contains(want), "{err}, want {want}");
+        }
+        // H5 lazy: http_client references are validated at
+        // construction (manager Start for the default,
+        // ResolveTransport for the rest), not at parse. A
+        // missing default tag, a referenced client with a
+        // dangling detour/domain_resolver, a missing
+        // referenced tag and an unknown engine all parse.
+        for config in [
+            r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                "route":{"default_http_client":"missing","final":"d"}}"#,
+            r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                "http_clients":[{"tag":"bad","detour":"nope",
+                    "domain_resolver":"nope","engine":"bogus"}],
+                "providers":[{"type":"remote","tag":"p",
+                    "url":"https://example.com","http_client":"bad"}]}"#,
+            r#"{"outbounds":[{"type":"direct","tag":"d"}],
+                "providers":[{"type":"remote","tag":"p",
+                    "url":"https://example.com","http_client":"missing"}]}"#,
+        ] {
+            parse(config).unwrap();
         }
     }
     #[test]

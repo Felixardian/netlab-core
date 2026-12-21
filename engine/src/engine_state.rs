@@ -221,6 +221,9 @@ pub struct Engine {
     /// v2ray_api stats counters by v2ray counter name.
     pub(crate) stats_counters: Mutex<HashMap<String, Arc<AtomicU64>>>,
     pub(crate) ntp_status: Mutex<services::NtpStatus>,
+    /// Current NTP ticker generation's Close token (sing
+    /// common/ntp Service.Close); None before start_ntp.
+    pub(crate) ntp_close: Mutex<Option<Arc<services::NtpClose>>>,
     pub(crate) clash_mode_hook: Mutex<Option<host::ClashModeHook>>,
     pub(crate) select_hook: Mutex<Option<host::SelectHook>>,
     pub(crate) owner_finder: Mutex<Option<host::OwnerFinder>>,
@@ -583,6 +586,13 @@ impl Drop for Engine {
         // the host drops the engine without an explicit stop
         // (reload creates a fresh engine; restore only touches
         // values still equal to ours).
+        // NTP Close hook: stop the ticker loop now rather
+        // than at its next wake check.
+        if let Ok(guard) = self.ntp_close.lock() {
+            if let Some(close) = guard.as_ref() {
+                close.close();
+            }
+        }
         if let Ok(mut guards) = self.system_proxies.lock() {
             for guard in guards.drain(..).collect::<Vec<_>>().iter().rev() {
                 guard.restore();

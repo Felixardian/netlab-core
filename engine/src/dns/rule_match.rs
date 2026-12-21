@@ -4,6 +4,18 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// How a DNS rule is being matched: the normal walk
+/// (match_response bindings / anonymous response), the
+/// legacy pre-match (LegacyPreMatch: destination IP items
+/// deferred), or the legacy address-limit response check
+/// (MatchAddressLimit against the exchange response).
+#[derive(Clone, Copy)]
+pub(crate) enum DnsMatchMode<'a> {
+    Normal,
+    LegacyPreMatch,
+    AddressLimit(&'a Message),
+}
+
 impl Engine {
     pub(crate) fn dns_rule_matches(
         &self,
@@ -12,6 +24,25 @@ impl Engine {
         inbound: &str,
         state: &DnsWalkState,
         anon_override: Option<Option<usize>>,
+    ) -> bool {
+        self.dns_rule_matches_mode(
+            rule,
+            question,
+            inbound,
+            state,
+            anon_override,
+            DnsMatchMode::Normal,
+        )
+    }
+
+    pub(crate) fn dns_rule_matches_mode(
+        &self,
+        rule: &DnsRule,
+        question: &Question,
+        inbound: &str,
+        state: &DnsWalkState,
+        anon_override: Option<Option<usize>>,
+        match_mode: DnsMatchMode<'_>,
     ) -> bool {
         match rule {
             DnsRule::Default {
@@ -23,7 +54,7 @@ impl Engine {
                 // match_response rule matches against its bound
                 // evaluated response; a missing/failed response
                 // matches only under invert.
-                let bound = if response.is_enabled() {
+                let bound = if matches!(match_mode, DnsMatchMode::Normal) && response.is_enabled() {
                     let resp = match response.tag() {
                         Some(tag) => state
                             .named_ids
@@ -44,8 +75,12 @@ impl Engine {
                 // NOERROR answers only, HTTPS hints included);
                 // unbound rules keep the legacy anonymous
                 // response as the address source.
-                let address_source =
-                    bound.or_else(|| state.entry_response(anon_override.unwrap_or(state.anon_id)));
+                let address_source = match match_mode {
+                    DnsMatchMode::AddressLimit(resp) => Some(resp),
+                    DnsMatchMode::LegacyPreMatch => None,
+                    DnsMatchMode::Normal => bound
+                        .or_else(|| state.entry_response(anon_override.unwrap_or(state.anon_id))),
+                };
                 let response_ips: Vec<IpAddr> = match address_source {
                     Some(resp) if resp.rcode() == 0 => {
                         resp.answers.iter().flat_map(record_addresses).collect()
@@ -76,6 +111,16 @@ impl Engine {
                 };
                 target.meta.query_type = Some(question.qtype);
                 target.meta.response_ips = response_ips.clone();
+                match match_mode {
+                    DnsMatchMode::LegacyPreMatch => {
+                        target.meta.ignore_destination_ip_cidr = true;
+                    }
+                    DnsMatchMode::AddressLimit(_) => {
+                        target.meta.destination_ip_or_domain = true;
+                        target.meta.ip_accept_any = response.ip_accept_any;
+                    }
+                    DnsMatchMode::Normal => {}
+                }
                 let target = self.with_host_environment(&target);
                 let mut matched =
                     ip_version_ok && self.conditions_match(&effective, &target, false);
@@ -109,13 +154,27 @@ impl Engine {
                 ..
             } => {
                 let matched = if mode == "and" {
-                    rules
-                        .iter()
-                        .all(|r| self.dns_rule_matches(r, question, inbound, state, anon_override))
+                    rules.iter().all(|r| {
+                        self.dns_rule_matches_mode(
+                            r,
+                            question,
+                            inbound,
+                            state,
+                            anon_override,
+                            match_mode,
+                        )
+                    })
                 } else {
-                    rules
-                        .iter()
-                        .any(|r| self.dns_rule_matches(r, question, inbound, state, anon_override))
+                    rules.iter().any(|r| {
+                        self.dns_rule_matches_mode(
+                            r,
+                            question,
+                            inbound,
+                            state,
+                            anon_override,
+                            match_mode,
+                        )
+                    })
                 };
                 matched ^ invert
             }

@@ -286,6 +286,27 @@ impl DialContext for Engine {
                 .await
         })
     }
+    #[allow(clippy::too_many_arguments)]
+    fn udp_forward_batch<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: (std::net::IpAddr, u16),
+        packets: &'a [(UdpAddr, Vec<u8>)],
+        timeout: std::time::Duration,
+        mapping: adapter::NatBehavior,
+        filtering: adapter::NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let engine = self.arc_self()?;
+            engine
+                .udp_forward_batch(
+                    inbound, src, packets, timeout, mapping, filtering, nat_max, reply,
+                )
+                .await
+        })
+    }
     fn dns_exchange_raw<'a>(
         &'a self,
         query: &'a [u8],

@@ -123,12 +123,30 @@ impl Engine {
                     "0.0.0.0:0".parse().unwrap()
                 };
                 let socket = common::bind_udp(local).await?;
+                // Route-options udp_connect (route/conn.go):
+                // DialContext connects the socket to the
+                // destination instead of ListenPacket.
+                let connected = if common::current_udp_connect() {
+                    let ip = ips
+                        .first()
+                        .copied()
+                        .ok_or_else(|| msg(format!("direct udp: no address for {}", dst.host)))?;
+                    let peer = std::net::SocketAddr::new(ip, dst.port);
+                    socket.connect(peer).await?;
+                    Some(peer)
+                } else {
+                    None
+                };
                 Ok(proto_udp::packet_conn(proto_udp::PacketConnKind::Direct(
                     Box::new(proto_udp::DirectPacket {
                         socket: Arc::new(socket),
                         engine: self.clone(),
                         inbound: inbound.to_string(),
                         resolver: domain_resolver,
+                        connected,
+                        disable_gso: common::udp_gso_disabled(
+                            common::current_dialer_options().udp_gso,
+                        ),
                     }),
                 )))
             }

@@ -57,6 +57,18 @@ impl Engine {
                 .launch_exchange(query, Some(tag.to_string()), owned)
                 .await;
         }
+        // Legacy DNS mode (dns/router.go exchangeLegacy):
+        // address-limit rules pre-match, exchange through
+        // their server under a responseChecker, and a
+        // rejection (fresh or RDRC/cached) continues the
+        // walk at the next rule.
+        if self.legacy_dns_mode() {
+            let mut pending = OwnedQueryCtx::from_ctx(ctx);
+            pending.strategy = strategy_override;
+            return self
+                .dns_exchange_legacy(query, ctx, pending, &alias_chain)
+                .await;
+        }
         // dns/router.go walkDNSRules: evaluate launches
         // concurrently and scanning continues; rules binding
         // an evaluated response (match_response) wait for it,
@@ -304,6 +316,147 @@ impl Engine {
         }
     }
 
+    /// dns/router.go exchangeLegacy + matchDNS: scan from
+    /// the last rejected rule, accumulating route-options;
+    /// address-limit rules are skipped for non-address
+    /// queries and their exchange runs under
+    /// addressLimitResponseCheck.
+    pub(crate) async fn dns_exchange_legacy(
+        self: &Arc<Self>,
+        query: &Message,
+        ctx: &QueryCtx<'_>,
+        mut pending: OwnedQueryCtx,
+        alias_chain: &[String],
+    ) -> Result<Message, CoreError> {
+        let question = &query.questions[0];
+        let is_address_query = matches!(question.qtype, TYPE_A | TYPE_AAAA | TYPE_HTTPS);
+        let rules = &self.options.dns.rules;
+        let mut idx = 0;
+        loop {
+            if idx >= rules.len() {
+                let tag = self.default_dns_server(ctx.skip_fakeip);
+                return self.launch_exchange(query, tag, pending).await;
+            }
+            if self.dns_rule_disabled(idx) {
+                idx += 1;
+                continue;
+            }
+            let rule = &rules[idx];
+            let with_limit = self.dns_rule_with_address_limit(rule);
+            if with_limit && !is_address_query {
+                idx += 1;
+                continue;
+            }
+            let state = DnsWalkState::default();
+            if !self.dns_rule_matches_mode(
+                rule,
+                question,
+                ctx.inbound,
+                &state,
+                None,
+                DnsMatchMode::LegacyPreMatch,
+            ) {
+                idx += 1;
+                continue;
+            }
+            match rule.action() {
+                DnsAction::RouteOptions { options } => {
+                    pending = pending.with_options(options);
+                    idx += 1;
+                }
+                DnsAction::Route {
+                    server, options, ..
+                } => {
+                    if let Some(tag) = server {
+                        if !self.dns_server_exists(tag) {
+                            self.log_tagged(
+                                common::LogLevel::Error,
+                                "dns",
+                                format!("transport not found: {tag}"),
+                            );
+                            idx += 1;
+                            continue;
+                        }
+                        if ctx.skip_fakeip && self.is_fakeip_server(tag) {
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                    let mut sub = pending.with_options(options);
+                    if with_limit {
+                        let engine = self.clone();
+                        let rule = rule.clone();
+                        let question = question.clone();
+                        let inbound = ctx.inbound.to_string();
+                        sub.response_checker = Some(Arc::new(move |response: &Message| {
+                            let state = DnsWalkState::default();
+                            engine.dns_rule_matches_mode(
+                                &rule,
+                                &question,
+                                &inbound,
+                                &state,
+                                None,
+                                DnsMatchMode::AddressLimit(response),
+                            )
+                        }));
+                    }
+                    let server_tag = server
+                        .clone()
+                        .or_else(|| self.default_dns_server(ctx.skip_fakeip));
+                    let result = self.launch_exchange(query, server_tag, sub).await;
+                    match result {
+                        Err(error)
+                            if with_limit
+                                && matches!(
+                                    error.to_string().as_str(),
+                                    RESPONSE_REJECTED | RESPONSE_REJECTED_CACHED
+                                ) =>
+                        {
+                            self.log_tagged(
+                                common::LogLevel::Debug,
+                                "dns",
+                                format!("response rejected for {} via rule[{idx}]", question.name),
+                            );
+                            idx += 1;
+                            continue;
+                        }
+                        other => return other,
+                    }
+                }
+                DnsAction::Reject {
+                    method,
+                    no_drop,
+                    rcode,
+                } => {
+                    return self.reject_response(query, idx, *method, *no_drop, *rcode);
+                }
+                DnsAction::Predefined {
+                    rcode,
+                    answer,
+                    ns,
+                    extra,
+                } => {
+                    return self
+                        .predefined_response(
+                            query,
+                            *rcode,
+                            answer,
+                            ns,
+                            extra,
+                            &pending,
+                            alias_chain,
+                        )
+                        .await;
+                }
+                // Evaluate/respond disable legacy mode, so
+                // they cannot appear here.
+                DnsAction::Evaluate { .. } | DnsAction::Respond => {
+                    idx += 1;
+                }
+            }
+        }
+    }
+
     /// Launch one exchange as an owned future, applying the
     /// effective strategy (rule action, else global
     /// `dns.strategy`) to the raw query/response
@@ -344,6 +497,13 @@ impl Engine {
                         .await?
                 }
             };
+            if server.is_none() {
+                if let Some(checker) = &owned.response_checker {
+                    if !matches!(response.rcode(), 0 | 3) || !checker(&response) {
+                        return Err(msg(RESPONSE_REJECTED));
+                    }
+                }
+            }
             if server.is_none() && qtype == TYPE_HTTPS {
                 // No-servers local fallback bypasses
                 // exchange_via (and its cache), so apply the
@@ -364,8 +524,13 @@ impl Engine {
         self: &Arc<Self>,
         query: &Message,
         tag: String,
-        owned: OwnedQueryCtx,
+        mut owned: OwnedQueryCtx,
     ) -> ExchangeFuture {
+        // The address-limit checker applies once at the
+        // group transport (dns/client.go Exchange), not per
+        // member; members race unchecked and the group
+        // exchange_via checks the winning response.
+        owned.response_checker = None;
         let engine = self.clone();
         let query = query.clone();
         Box::pin(async move {

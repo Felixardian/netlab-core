@@ -9,6 +9,12 @@ impl Engine {
     /// (failure only logs "initialize time"), then the ticker
     /// loop re-syncs every interval on a fixed grid.
     pub(crate) async fn start_ntp(self: &Arc<Self>) {
+        // Fresh Close generation; a previous ticker (restart
+        // without an intervening close) is stopped first.
+        let close = Arc::new(NtpClose::new());
+        if let Some(previous) = self.ntp_close.lock().unwrap().replace(close.clone()) {
+            previous.close();
+        }
         match self.ntp_update().await {
             Ok(_) => self.log_tagged(
                 LogLevel::Info,
@@ -17,11 +23,13 @@ impl Engine {
             ),
             Err(e) => self.log_tagged(LogLevel::Error, "ntp", format!("initialize time: {e}")),
         }
+        if close.is_closed() {
+            return;
+        }
         let interval = self.options.ntp.interval_or_default();
-        // Weak: no engine Close hook exists to cancel this loop
-        // (upstream Service.Close stops the ticker); holding a
-        // Weak lets the engine drop and the loop exit at the
-        // next wake check instead of leaking the engine.
+        // Weak so the loop never leaks the engine; the
+        // NtpClose token (close_ntp / engine Drop) stops it
+        // promptly like upstream Service.Close.
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let start = Instant::now();
@@ -41,15 +49,30 @@ impl Engine {
                     if elapsed >= target {
                         break;
                     }
-                    if weak.upgrade().is_none() {
+                    if close.is_closed() || weak.upgrade().is_none() {
                         return;
                     }
-                    tokio::time::sleep((target - elapsed).min(Duration::from_secs(60))).await;
+                    tokio::select! {
+                        _ = close.closed_wait() => return,
+                        _ = tokio::time::sleep(
+                            (target - elapsed).min(Duration::from_secs(60)),
+                        ) => {}
+                    }
+                }
+                if close.is_closed() {
+                    return;
                 }
                 let Some(engine) = weak.upgrade() else {
                     return;
                 };
-                match engine.ntp_update().await {
+                // Close also aborts an in-flight periodic
+                // sync instead of letting it run to its 5s
+                // exchange deadline.
+                let update = tokio::select! {
+                    _ = close.closed_wait() => return,
+                    result = engine.ntp_update() => result,
+                };
+                match update {
                     Ok(_) => engine.log_tagged(
                         LogLevel::Info,
                         "ntp",
@@ -62,6 +85,26 @@ impl Engine {
                 tick = ntp_next_tick(tick, start.elapsed(), interval);
             }
         });
+    }
+
+    /// sing `common/ntp` Service.Close: stop the periodic
+    /// ticker loop (and abort an in-flight periodic sync)
+    /// now. Idempotent; a later start_ntp installs a fresh
+    /// generation. Wired into host stop and engine Drop.
+    pub fn close_ntp(&self) {
+        if let Some(close) = self.ntp_close.lock().unwrap().as_ref() {
+            close.close();
+        }
+    }
+
+    /// Whether the current NTP ticker generation was
+    /// closed (host/tests).
+    pub fn ntp_closed(&self) -> bool {
+        self.ntp_close
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|close| close.is_closed())
     }
 
     /// One NTP sync, logged like the periodic update (sing

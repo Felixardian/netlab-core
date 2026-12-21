@@ -71,6 +71,13 @@ pub(crate) struct CacheState {
     /// even when store_fakeip snapshots race.
     pub(crate) fakeip_next4: u32,
     pub(crate) fakeip_next6: u128,
+    /// Fingerprint (len, FNV-1a) of the file content as
+    /// last written/read by this instance, for runtime
+    /// corruption detection before each save (cache.go
+    /// resetDB). None until a known-good bbolt image is on
+    /// disk (fresh/legacy-migrated files skip detection on
+    /// their first save, which overwrites them anyway).
+    pub(crate) last_written: Option<(u64, u64)>,
 }
 
 /// cache_file on the official bbolt layout

@@ -81,3 +81,50 @@ fn cache_file_flock_is_exclusive() {
     assert!(super::try_flock(&second, Duration::from_millis(100)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn close_hook_stops_ticker_loop() {
+    // N6: close_ntp stops the periodic loop promptly
+    // (upstream Service.Close) instead of it running until
+    // engine drop / next wake check.
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let requests = Arc::new(AtomicU64::new(0));
+    let counter = requests.clone();
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((_, peer)) = server.recv_from(&mut buf).await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let _ = server.send_to(&response(now, now), peer).await;
+        }
+    });
+    let options = option::parse(&format!(
+        r#"{{"ntp":{{"enabled":true,"server":"127.0.0.1",
+            "server_port":{port},"interval":"200ms"}}}}"#
+    ))
+    .unwrap();
+    let engine = Arc::new(Engine::new(options));
+    engine.start_ntp().await;
+    // First sync plus at least two ticker syncs.
+    for _ in 0..50 {
+        if requests.load(Ordering::SeqCst) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(requests.load(Ordering::SeqCst) >= 3);
+    assert!(!engine.ntp_closed());
+    engine.close_ntp();
+    assert!(engine.ntp_closed());
+    // Idempotent.
+    engine.close_ntp();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = requests.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(requests.load(Ordering::SeqCst), settled);
+    server_task.abort();
+}

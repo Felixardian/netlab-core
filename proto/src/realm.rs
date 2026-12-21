@@ -43,6 +43,35 @@ fn resolve_http_client(
         Some(HttpClientRef::Inline(client)) => (**client).clone(),
         None => HttpClient::default(),
     };
+    // Construction validation is lazy (H5): parse keeps a
+    // broken referenced client inert until this resolve.
+    if let Some(engine) = client.engine.as_deref() {
+        if !matches!(engine, "go" | "apple") {
+            return Err(msg(format!("unknown HTTP engine: {engine}")));
+        }
+    }
+    if let Some(detour) = &client.detour {
+        let provider_node = detour.split_once('/').is_some_and(|(provider, node)| {
+            !node.is_empty() && options.providers.iter().any(|p| p.tag == provider)
+        });
+        let known = options.outbounds.iter().any(|o| &o.tag == detour)
+            || options.endpoints.iter().any(|e| &e.tag == detour)
+            || provider_node
+            || (detour == "Compatible" && !options.providers.is_empty())
+            || (detour == "direct" && options.outbounds.is_empty());
+        if !known {
+            return Err(msg(format!(
+                "http_client detour references unknown outbound: {detour}"
+            )));
+        }
+    }
+    if let Some(tag) = client.domain_resolver.as_ref().and_then(|r| r.server_tag()) {
+        if !options.dns.servers.iter().any(|s| s.tag == tag) {
+            return Err(msg(format!(
+                "http_client domain_resolver references unknown dns server: {tag}"
+            )));
+        }
+    }
     if client.engine.as_deref() == Some("apple") {
         return Err(msg(
             "Apple HTTP engine is not available on non-Apple platforms \

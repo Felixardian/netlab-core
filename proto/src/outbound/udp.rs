@@ -741,6 +741,15 @@ pub struct DirectPacket {
     pub engine: Arc<dyn adapter::DialContext>,
     pub inbound: String,
     pub resolver: Option<DomainResolver>,
+    /// Route-options `udp_connect`: the socket is connected
+    /// to this peer (route/conn.go DialContext instead of
+    /// ListenPacket) — writes ignore the per-packet
+    /// destination, the kernel filters replies to the peer
+    /// and surfaces ICMP errors on send/recv.
+    pub connected: Option<std::net::SocketAddr>,
+    /// Outbound `udp_gso` resolved through common/udpgso
+    /// Disabled at leaf creation.
+    pub disable_gso: bool,
 }
 
 pub struct VlessPacket {
@@ -915,39 +924,12 @@ impl PacketConnKind {
     pub async fn send_to(&self, payload: &[u8], dst: &UdpAddr) -> Result<(), CoreError> {
         match self {
             PacketConnKind::Direct(direct) => {
-                let resolver = direct.resolver.as_ref().or(direct
-                    .engine
-                    .options()
-                    .route
-                    .default_domain_resolver
-                    .as_ref());
-                let ips = direct
-                    .engine
-                    .resolve_domain(
-                        &dst.host,
-                        resolver.and_then(|r| r.server_tag()),
-                        resolver.and_then(|r| r.strategy.as_deref()),
-                        &direct.inbound,
-                        false,
-                    )
-                    .await?;
-                let local_v6 = direct
-                    .socket
-                    .local_addr()
-                    .map(|a| a.is_ipv6())
-                    .unwrap_or(false);
-                let ip = ips
-                    .iter()
-                    .find(|ip| ip.is_ipv6() == local_v6)
-                    .copied()
-                    .ok_or_else(|| {
-                        msg(format!(
-                            "direct udp: no {} address for {}",
-                            if local_v6 { "ipv6" } else { "ipv4" },
-                            dst.host
-                        ))
-                    })?;
-                direct.socket.send_to(payload, (ip, dst.port)).await?;
+                if direct.connected.is_some() {
+                    direct.socket.send(payload).await?;
+                    return Ok(());
+                }
+                let peer = Self::direct_resolve(direct, dst).await?;
+                direct.socket.send_to(payload, peer).await?;
                 Ok(())
             }
             PacketConnKind::Socks { transport, .. } => {
@@ -1045,6 +1027,11 @@ impl PacketConnKind {
         match self {
             PacketConnKind::Direct(direct) => {
                 let mut buf = vec![0u8; 65535];
+                if let Some(peer) = direct.connected {
+                    let n = direct.socket.recv(&mut buf).await?;
+                    buf.truncate(n);
+                    return Ok((UdpAddr::from(peer), buf));
+                }
                 let (n, peer) = direct.socket.recv_from(&mut buf).await?;
                 buf.truncate(n);
                 Ok((UdpAddr::from(peer), buf))
@@ -1140,6 +1127,111 @@ impl PacketConnKind {
             }
             PacketConnKind::Quic(session) => session.recv_from().await,
             PacketConnKind::Generic(conn) => Box::pin(conn.recv_from()).await,
+        }
+    }
+
+    async fn direct_resolve(
+        direct: &DirectPacket,
+        dst: &UdpAddr,
+    ) -> Result<std::net::SocketAddr, CoreError> {
+        let resolver = direct.resolver.as_ref().or(direct
+            .engine
+            .options()
+            .route
+            .default_domain_resolver
+            .as_ref());
+        let ips = direct
+            .engine
+            .resolve_domain(
+                &dst.host,
+                resolver.and_then(|r| r.server_tag()),
+                resolver.and_then(|r| r.strategy.as_deref()),
+                &direct.inbound,
+                false,
+            )
+            .await?;
+        let local_v6 = direct
+            .socket
+            .local_addr()
+            .map(|a| a.is_ipv6())
+            .unwrap_or(false);
+        let ip = ips
+            .iter()
+            .find(|ip| ip.is_ipv6() == local_v6)
+            .copied()
+            .ok_or_else(|| {
+                msg(format!(
+                    "direct udp: no {} address for {}",
+                    if local_v6 { "ipv6" } else { "ipv4" },
+                    dst.host
+                ))
+            })?;
+        Ok(std::net::SocketAddr::new(ip, dst.port))
+    }
+
+    /// Batch send: the direct conn resolves each distinct
+    /// destination once and writes one sendmmsg
+    /// (UDP_SEGMENT GSO unless the outbound set
+    /// `udp_gso: false`); other kinds send per packet.
+    pub async fn send_batch(&self, packets: &[(UdpAddr, Vec<u8>)]) -> Result<(), CoreError> {
+        match self {
+            PacketConnKind::Direct(direct) => {
+                let mut resolved: Vec<(std::net::SocketAddr, &[u8])> =
+                    Vec::with_capacity(packets.len());
+                let mut cache: std::collections::HashMap<UdpAddr, std::net::SocketAddr> =
+                    std::collections::HashMap::new();
+                for (dst, payload) in packets {
+                    let peer = match direct.connected {
+                        Some(peer) => peer,
+                        None => match cache.get(dst) {
+                            Some(peer) => *peer,
+                            None => {
+                                let peer = Self::direct_resolve(direct, dst).await?;
+                                cache.insert(dst.clone(), peer);
+                                peer
+                            }
+                        },
+                    };
+                    resolved.push((peer, payload.as_slice()));
+                }
+                common::send_udp_batch(&direct.socket, &resolved, direct.disable_gso).await?;
+                Ok(())
+            }
+            PacketConnKind::Generic(conn) => Box::pin(conn.send_batch(packets)).await,
+            _ => {
+                for (dst, payload) in packets {
+                    self.send_to(payload, dst).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
+        match self {
+            PacketConnKind::Direct(direct) => {
+                let mut buf = vec![0u8; 65535];
+                match direct.connected {
+                    Some(peer) => match direct.socket.try_recv(&mut buf) {
+                        Ok(n) => {
+                            buf.truncate(n);
+                            Some(Ok((UdpAddr::from(peer), buf)))
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+                        Err(error) => Some(Err(error.into())),
+                    },
+                    None => match direct.socket.try_recv_from(&mut buf) {
+                        Ok((n, peer)) => {
+                            buf.truncate(n);
+                            Some(Ok((UdpAddr::from(peer), buf)))
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+                        Err(error) => Some(Err(error.into())),
+                    },
+                }
+            }
+            PacketConnKind::Generic(conn) => conn.try_recv_from(),
+            _ => None,
         }
     }
 }
@@ -1359,6 +1451,15 @@ impl PacketConnection for PacketConnKind {
     }
     fn recv_from<'a>(&'a self) -> adapter::BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
         Box::pin(async move { PacketConnKind::recv_from(self).await })
+    }
+    fn send_batch<'a>(
+        &'a self,
+        packets: &'a [(UdpAddr, Vec<u8>)],
+    ) -> adapter::BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { PacketConnKind::send_batch(self, packets).await })
+    }
+    fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
+        PacketConnKind::try_recv_from(self)
     }
 }
 

@@ -314,3 +314,10 @@ ledger stale), IN-17 set_system_proxy Linux/GNOME
 (Windows/macOS explicit error), X5 P521+X25519MLKEM768,
 E8 memory formula approx + version build injection.
 Residual 73 -> 69 (34/19/16/0) pending CI. NOT zero.
+Addendum 2026-12-21 (reF1nd batch 5): H5 http_client
+lazy validation, E5 cache runtime resetDB, N6 NTP Close
+hook, E3 rdrc consumer, R2 udp_connect consumer,
+OUT-22 udp_gso. Residual 69 -> 63 (28/19/16/0)
+pending CI. User overturned tailscale/cloudflared
+decision 2026-12-21: implement Concord-style (principle
+reference, sing-box/reF1nd semantics); tailcat with it.

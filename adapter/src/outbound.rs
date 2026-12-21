@@ -14,6 +14,107 @@ pub trait PacketConnection: Send + Sync {
         dst: &'a UdpAddr,
     ) -> BoxFuture<'a, Result<(), CoreError>>;
     fn recv_from<'a>(&'a self) -> BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>>;
+    /// Batch send (sing bufio PacketConn WritePacketBatch):
+    /// protocol conns send datagram by datagram; the direct
+    /// conn overrides with one sendmmsg (+ UDP_SEGMENT GSO
+    /// unless `udp_gso: false`).
+    fn send_batch<'a>(
+        &'a self,
+        packets: &'a [(UdpAddr, Vec<u8>)],
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            for (dst, payload) in packets {
+                self.send_to(payload, dst).await?;
+            }
+            Ok(())
+        })
+    }
+    /// Non-blocking receive for batch draining
+    /// (packetConnectionCopy read-waiter batch): `None`
+    /// when nothing is queued or the conn cannot poll
+    /// without risking partial stream reads — only
+    /// datagram conns (direct socket, channel) override.
+    fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
+        None
+    }
+}
+
+/// Route-options `udp_connect` wrapper (route/conn.go
+/// NewPacketConnection + sing bufio UnbindPacketConn): the
+/// connection is bound to one destination — writes ignore
+/// the per-packet destination and go to the bound one, and
+/// replies from any other peer are dropped (a connected
+/// socket's kernel filtering, reproduced for protocol
+/// packet conns; a domain destination cannot be compared
+/// against reply IPs, so its replies pass and are presented
+/// from the bound destination, like UnbindPacketConn
+/// reporting the dialed remote address).
+pub struct ConnectedPacket {
+    inner: PacketConn,
+    destination: UdpAddr,
+}
+
+impl ConnectedPacket {
+    pub fn new(inner: PacketConn, destination: UdpAddr) -> PacketConn {
+        std::sync::Arc::new(Self { inner, destination })
+    }
+}
+
+impl PacketConnection for ConnectedPacket {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        _dst: &'a UdpAddr,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { self.inner.send_to(payload, &self.destination).await })
+    }
+    fn send_batch<'a>(
+        &'a self,
+        packets: &'a [(UdpAddr, Vec<u8>)],
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let pinned: Vec<(UdpAddr, Vec<u8>)> = packets
+                .iter()
+                .map(|(_, payload)| (self.destination.clone(), payload.clone()))
+                .collect();
+            self.inner.send_batch(&pinned).await
+        })
+    }
+    fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
+        loop {
+            let (source, payload) = match self.inner.try_recv_from()? {
+                Ok(pair) => pair,
+                Err(error) => return Some(Err(error)),
+            };
+            match self.destination.ip() {
+                Some(ip) => {
+                    if source.ip() == Some(ip) && source.port == self.destination.port {
+                        return Some(Ok((source, payload)));
+                    }
+                    continue;
+                }
+                None => return Some(Ok((self.destination.clone(), payload))),
+            }
+        }
+    }
+    fn recv_from<'a>(&'a self) -> BoxFuture<'a, Result<(UdpAddr, Vec<u8>), CoreError>> {
+        Box::pin(async move {
+            loop {
+                let (source, payload) = self.inner.recv_from().await?;
+                match self.destination.ip() {
+                    Some(ip) => {
+                        if source.ip() == Some(ip) && source.port == self.destination.port {
+                            return Ok((source, payload));
+                        }
+                        // Connected-socket filtering: other
+                        // peers' datagrams never surface.
+                        continue;
+                    }
+                    None => return Ok((self.destination.clone(), payload)),
+                }
+            }
+        })
+    }
 }
 
 pub type PacketConn = Arc<dyn PacketConnection>;
@@ -66,6 +167,16 @@ impl PacketConnection for ChannelPacket {
                 .await
                 .ok_or_else(|| common::msg("packet channel closed"))
         })
+    }
+    fn try_recv_from(&self) -> Option<Result<(UdpAddr, Vec<u8>), CoreError>> {
+        let mut rx = self.rx.try_lock().ok()?;
+        match rx.try_recv() {
+            Ok(pair) => Some(Ok(pair)),
+            Err(mpsc::error::TryRecvError::Empty) => None,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                Some(Err(common::msg("packet channel closed")))
+            }
+        }
     }
 }
 

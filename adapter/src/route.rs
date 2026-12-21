@@ -157,6 +157,11 @@ pub enum ReplySink {
     Socks {
         socket: Arc<UdpSocket>,
         client: SocketAddr,
+        /// Inbound `udp_gso` resolved through
+        /// common/udpgso Disabled (listener_udp.go
+        /// udpPacketConn): false batches replies with
+        /// UDP_SEGMENT, true plain sendmmsg.
+        disable_gso: bool,
     },
     Tun {
         host_tx: mpsc::Sender<Vec<u8>>,
@@ -172,7 +177,7 @@ pub enum ReplySink {
 impl ReplySink {
     pub async fn deliver(&self, source: &UdpAddr, payload: &[u8]) {
         match self {
-            ReplySink::Socks { socket, client } => {
+            ReplySink::Socks { socket, client, .. } => {
                 let _ = socket
                     .send_to(&socks_udp_encode(source, payload), client)
                     .await;
@@ -191,6 +196,35 @@ impl ReplySink {
             }
             ReplySink::Callback(callback) => {
                 callback(source.clone(), payload.to_vec());
+            }
+        }
+    }
+
+    /// Batch reply delivery (packetConnectionCopy batch
+    /// drain): the SOCKS relay socket sends one sendmmsg,
+    /// GSO-coalesced unless the inbound set `udp_gso:
+    /// false`; other sinks deliver per packet.
+    pub async fn deliver_batch(&self, packets: &[(UdpAddr, Vec<u8>)]) {
+        match self {
+            ReplySink::Socks {
+                socket,
+                client,
+                disable_gso,
+            } if packets.len() > 1 => {
+                let encoded: Vec<Vec<u8>> = packets
+                    .iter()
+                    .map(|(source, payload)| socks_udp_encode(source, payload))
+                    .collect();
+                let batch: Vec<(SocketAddr, &[u8])> = encoded
+                    .iter()
+                    .map(|packet| (*client, packet.as_slice()))
+                    .collect();
+                let _ = common::send_udp_batch(socket, &batch, *disable_gso).await;
+            }
+            _ => {
+                for (source, payload) in packets {
+                    self.deliver(source, payload).await;
+                }
             }
         }
     }

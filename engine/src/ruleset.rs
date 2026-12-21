@@ -675,6 +675,29 @@ impl Engine {
         ))
     }
 
+    /// Rule-set metadata for legacy DNS mode resolution
+    /// (route/rule/rule_set.go buildRuleSetMetadata:
+    /// ContainsIPCIDRRule / ContainsDNSQueryTypeRule over
+    /// headless rules, recursing into logical rules).
+    pub(crate) fn rule_set_contains(&self, tag: &str, ip_cidr: bool) -> bool {
+        fn contains(rules: &[HeadlessRule], ip_cidr: bool) -> bool {
+            rules.iter().any(|rule| match rule {
+                HeadlessRule::Default(conditions) => {
+                    if ip_cidr {
+                        !conditions.ip_cidr.is_empty()
+                    } else {
+                        !conditions.query_type.is_empty()
+                    }
+                }
+                HeadlessRule::Logical { rules, .. } => contains(rules, ip_cidr),
+            })
+        }
+        let state = self.rule_sets_state.lock().unwrap();
+        state
+            .get(tag)
+            .is_some_and(|state| contains(&state.rules, ip_cidr))
+    }
+
     pub fn rule_set_rule_count(&self, tag: &str) -> usize {
         self.rule_sets_state
             .lock()
@@ -870,9 +893,10 @@ impl Engine {
                     .any(|line| adguard_match(line, &host))
             }),
         ];
-        if domain_group.iter().any(|item| item.is_some()) {
-            check(domain_group.contains(&Some(true)));
-        }
+        let domain_ok = domain_group
+            .iter()
+            .any(|item| item.is_some())
+            .then(|| domain_group.contains(&Some(true)));
         if !c.source_ip_cidr.is_empty() {
             check(
                 meta.source_ip
@@ -882,7 +906,16 @@ impl Engine {
         if c.source_ip_is_private {
             check(meta.source_ip.is_some_and(is_private_ip));
         }
-        if !c.ip_cidr.is_empty() {
+        // Destination IP items (ip_cidr / ip_is_private /
+        // ip_accept_any): legacy DNS pre-match defers them
+        // (IgnoreDestinationIPCIDRMatch, unless matching the
+        // source), and the legacy response check ORs them
+        // with the domain items as one destination-address
+        // group (rule_abstract.go evaluateGroups).
+        let defer_ip = meta.ignore_destination_ip_cidr && !match_source;
+        let mut cidr_ok: Option<bool> = None;
+        let mut private_ok: Option<bool> = None;
+        if !defer_ip && !c.ip_cidr.is_empty() {
             // rule_item_rule_set.go: rule_set_ip_cidr_match_source
             // matches ip_cidr against the source address.
             let ip = if match_source {
@@ -890,7 +923,7 @@ impl Engine {
             } else {
                 dest_ip
             };
-            check(
+            cidr_ok = Some(
                 ip.is_some_and(|ip| cidr_match(&c.ip_cidr, ip))
                     || meta
                         .response_ips
@@ -898,11 +931,40 @@ impl Engine {
                         .any(|ip| cidr_match(&c.ip_cidr, *ip)),
             );
         }
-        if c.ip_is_private {
-            check(
+        if !defer_ip && c.ip_is_private {
+            private_ok = Some(
                 dest_ip.is_some_and(is_private_ip)
                     || meta.response_ips.iter().any(|ip| is_private_ip(*ip)),
             );
+        }
+        // Inside the destination-address group the IP items
+        // are alternatives; outside it each must hold.
+        let ip_ok = match (cidr_ok, private_ok) {
+            (Some(cidr), Some(private)) => Some(cidr || private),
+            (Some(cidr), None) => Some(cidr),
+            (None, Some(private)) => Some(private),
+            (None, None) => None,
+        };
+        if meta.destination_ip_or_domain && !match_source {
+            if meta.ip_accept_any {
+                ip_ok = Some(ip_ok.unwrap_or(false) || !meta.response_ips.is_empty());
+            }
+            match (domain_ok, ip_ok) {
+                (Some(domain), Some(ip)) => check(domain || ip),
+                (Some(domain), None) => check(domain),
+                (None, Some(ip)) => check(ip),
+                (None, None) => {}
+            }
+        } else {
+            if let Some(domain) = domain_ok {
+                check(domain);
+            }
+            if let Some(cidr) = cidr_ok {
+                check(cidr);
+            }
+            if let Some(private) = private_ok {
+                check(private);
+            }
         }
         if !c.source_port.is_empty() {
             check(meta.source_port.is_some_and(|p| c.source_port.contains(&p)));

@@ -237,9 +237,13 @@ fn bind_to_interface(_fd: i32, _name: &str) -> io::Result<()> {
 /// routing mark, reuse addr, protect_path, netns, connect timeout
 /// (default 5s, constant/timeout.go), TCP keepalive (default idle
 /// 5m / interval 75s), fast open, multipath, UDP fragment.
-/// `udp_gso` is a batching optimization upstream (same datagrams
-/// on the wire); single-datagram writes here are wire-identical,
-/// so the flag is accepted with no socket change.
+/// `udp_gso` gates the UDP_SEGMENT batch writer
+/// ([`send_udp_batch`], sing bufio UDPConn / common/udpio
+/// datagramBatchOffload): unset/true batches with GSO where
+/// the platform supports it, false (or the
+/// `SING_BOX_DISABLE_GSO` environment prohibition) falls
+/// back to plain sendmmsg / single datagrams — same
+/// datagrams on the wire either way.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DialerOptions {
     pub bind_interface: Option<String>,
@@ -409,6 +413,277 @@ pub fn current_route_dialer_override() -> RouteDialerOverride {
     ROUTE_DIALER_OVERRIDE
         .try_with(|o| o.clone())
         .unwrap_or_default()
+}
+
+tokio::task_local! {
+    static UDP_CONNECT: bool;
+}
+
+/// Route-options `udp_connect` (adapter.InboundContext
+/// UDPConnect, route/conn.go NewPacketConnection): the
+/// packet connection is dialed connected to the destination
+/// instead of listened unconnected. Scoped by the engine
+/// around the outbound leaf creation so the direct leaf can
+/// connect its socket; the engine also pins the returned
+/// packet conn to the destination for protocol outbounds.
+pub async fn with_udp_connect<F: std::future::Future>(enabled: bool, future: F) -> F::Output {
+    UDP_CONNECT.scope(enabled, future).await
+}
+
+pub fn current_udp_connect() -> bool {
+    UDP_CONNECT.try_with(|enabled| *enabled).unwrap_or(false)
+}
+
+/// common/udpgso Disabled: a process-wide
+/// `SING_BOX_DISABLE_GSO` prohibition takes precedence over
+/// the per-dialer/listener `udp_gso` option; unset means
+/// GSO batching is on.
+pub fn udp_gso_disabled(enabled: Option<bool>) -> bool {
+    fn env_disabled() -> bool {
+        static DISABLED: OnceLock<bool> = OnceLock::new();
+        *DISABLED.get_or_init(|| {
+            std::env::var("SING_BOX_DISABLE_GSO")
+                .ok()
+                .is_some_and(|value| {
+                    matches!(value.as_str(), "1" | "t" | "T" | "TRUE" | "true" | "True")
+                })
+        })
+    }
+    env_disabled() || enabled == Some(false)
+}
+
+/// UDP_SEGMENT grouping (common/udpio batch_offload_linux.go
+/// datagramBatchOffload, following sing's writer): a run of
+/// consecutive same-destination datagrams whose first is the
+/// segment size, later ones no larger (a shorter one ends
+/// the run), at most 64 segments and 65507 bytes total,
+/// coalesces into one GSO message. Returns
+/// (start, end, segment_size) runs covering `packets`;
+/// singleton runs send unsegmented.
+pub fn udp_gso_groups(packets: &[(SocketAddr, &[u8])]) -> Vec<(usize, usize, usize)> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    while start < packets.len() {
+        let (destination, first) = packets[start];
+        let mut end = start + 1;
+        if !first.is_empty() {
+            let segment = first.len();
+            let mut length = segment;
+            while end < packets.len() && end - start < 64 {
+                let (next_destination, next) = packets[end];
+                if next_destination != destination
+                    || next.is_empty()
+                    || next.len() > segment
+                    || length + next.len() > 65507
+                {
+                    break;
+                }
+                length += next.len();
+                end += 1;
+                if next.len() < segment {
+                    break;
+                }
+            }
+        }
+        groups.push((start, end, first.len()));
+        start = end;
+    }
+    groups
+}
+
+/// Batch-send datagrams (sing bufio UDPConn
+/// WritePacketBatch): one sendmmsg for the whole batch on
+/// Linux/Android, with same-destination runs coalesced
+/// under UDP_SEGMENT unless `disable_gso` (the
+/// `udp_gso: false` / `SING_BOX_DISABLE_GSO` switch). A GSO
+/// rejection (EINVAL/EIO/ENOPROTOOPT/EOPNOTSUPP) or an
+/// oversize/busy group retries the unsent datagrams as
+/// plain sendmmsg, mirroring datagramBatchOffload. Other
+/// platforms send datagram by datagram.
+pub async fn send_udp_batch(
+    socket: &tokio::net::UdpSocket,
+    packets: &[(SocketAddr, &[u8])],
+    disable_gso: bool,
+) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut sent = 0;
+        let mut gso = !disable_gso;
+        while sent < packets.len() {
+            socket.writable().await?;
+            match socket.try_io(tokio::io::Interest::WRITABLE, || {
+                sendmmsg_batch(socket, &packets[sent..], gso)
+            }) {
+                Ok(count) => {
+                    if count == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "sendmmsg sent no datagrams",
+                        ));
+                    }
+                    sent += count;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => {
+                    // GSO group rejected before anything was
+                    // sent: retry plain, like upstream.
+                    if gso
+                        && matches!(
+                            error.raw_os_error(),
+                            Some(libc::EINVAL)
+                                | Some(libc::EPERM)
+                                | Some(libc::EIO)
+                                | Some(libc::ENOPROTOOPT)
+                                | Some(libc::EOPNOTSUPP)
+                                | Some(libc::EMSGSIZE)
+                                | Some(libc::ENOBUFS)
+                                | Some(libc::ENOMEM)
+                        )
+                    {
+                        gso = false;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = disable_gso;
+        for (destination, payload) in packets {
+            socket.send_to(payload, destination).await?;
+        }
+        Ok(())
+    }
+}
+
+/// One sendmmsg over `packets`; returns how many datagrams
+/// were sent (a GSO group counts as its segment count).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sendmmsg_batch(
+    socket: &tokio::net::UdpSocket,
+    packets: &[(SocketAddr, &[u8])],
+    gso: bool,
+) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let groups = if gso && packets.len() > 1 {
+        udp_gso_groups(packets)
+    } else {
+        (0..packets.len()).map(|i| (i, i + 1, 0)).collect()
+    };
+    // Backing storage kept alive across the syscall.
+    let mut names: Vec<libc::sockaddr_storage> = Vec::with_capacity(groups.len());
+    let mut iovecs: Vec<Vec<libc::iovec>> = Vec::with_capacity(groups.len());
+    let mut controls: Vec<[u8; 24]> = Vec::with_capacity(groups.len());
+    let mut messages: Vec<libc::mmsghdr> = Vec::with_capacity(groups.len());
+    for (start, end, segment) in &groups {
+        let (destination, _) = packets[*start];
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let name_len = match destination {
+            SocketAddr::V4(addr) => {
+                let sin = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: addr.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(addr.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        &sin as *const libc::sockaddr_in as *const u8,
+                        &mut storage as *mut libc::sockaddr_storage as *mut u8,
+                        std::mem::size_of::<libc::sockaddr_in>(),
+                    );
+                }
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+            }
+            SocketAddr::V6(addr) => {
+                let sin6 = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: addr.port().to_be(),
+                    sin6_flowinfo: addr.flowinfo(),
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: addr.ip().octets(),
+                    },
+                    sin6_scope_id: addr.scope_id(),
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        &sin6 as *const libc::sockaddr_in6 as *const u8,
+                        &mut storage as *mut libc::sockaddr_storage as *mut u8,
+                        std::mem::size_of::<libc::sockaddr_in6>(),
+                    );
+                }
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+            }
+        };
+        names.push(storage);
+        iovecs.push(
+            packets[*start..*end]
+                .iter()
+                .map(|(_, payload)| libc::iovec {
+                    iov_base: payload.as_ptr() as *mut libc::c_void,
+                    iov_len: payload.len(),
+                })
+                .collect(),
+        );
+        let mut control = [0u8; 24];
+        let segmented = end - start > 1;
+        if segmented {
+            // UDP_SEGMENT cmsg carrying the segment size
+            // (u16, native endian).
+            unsafe {
+                let header = control.as_mut_ptr() as *mut libc::cmsghdr;
+                (*header).cmsg_level = libc::IPPROTO_UDP;
+                (*header).cmsg_type = libc::UDP_SEGMENT;
+                (*header).cmsg_len = libc::CMSG_LEN(2) as _;
+                let data = libc::CMSG_DATA(header);
+                std::ptr::copy_nonoverlapping(
+                    &(*segment as u16).to_ne_bytes() as *const u8,
+                    data,
+                    2,
+                );
+            }
+        }
+        controls.push(control);
+        let mut message: libc::mmsghdr = unsafe { std::mem::zeroed() };
+        message.msg_hdr.msg_namelen = name_len;
+        message.msg_hdr.msg_iovlen = (end - start) as _;
+        if segmented {
+            message.msg_hdr.msg_controllen = unsafe { libc::CMSG_SPACE(2) } as _;
+        }
+        messages.push(message);
+    }
+    // Point headers at the backing storage now that the
+    // vectors no longer reallocate.
+    for (index, message) in messages.iter_mut().enumerate() {
+        message.msg_hdr.msg_name =
+            &mut names[index] as *mut libc::sockaddr_storage as *mut libc::c_void;
+        message.msg_hdr.msg_iov = iovecs[index].as_mut_ptr();
+        if message.msg_hdr.msg_controllen > 0 {
+            message.msg_hdr.msg_control = controls[index].as_mut_ptr() as *mut libc::c_void;
+        }
+    }
+    // SAFETY: every header points into names/iovecs/controls
+    // and the caller's payloads, all alive for the call.
+    let sent = unsafe {
+        libc::sendmmsg(
+            socket.as_raw_fd(),
+            messages.as_mut_ptr(),
+            messages.len() as libc::c_uint,
+            0,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(groups[..sent as usize]
+        .iter()
+        .map(|(start, end, _)| end - start)
+        .sum())
 }
 
 /// Host network interface for network_type selection
@@ -1838,5 +2113,68 @@ mod tests {
         .await;
         assert!(seen.0.is_empty(), "inner scope leaked: {:?}", seen.0);
         assert_eq!(seen.1.bind_interface.as_deref(), Some("wlan0"));
+    }
+
+    #[test]
+    fn udp_gso_grouping_and_disable_switch() {
+        // OUT-22: unset/true keep GSO, false disables
+        // (common/udpgso Disabled; env prohibition wins and
+        // is not set in the test environment).
+        assert!(!udp_gso_disabled(None));
+        assert!(!udp_gso_disabled(Some(true)));
+        assert!(udp_gso_disabled(Some(false)));
+        let a: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:54".parse().unwrap();
+        let p4 = [0u8; 4];
+        let p2 = [0u8; 2];
+        let p8 = [0u8; 8];
+        // Equal-size run + shorter tail coalesce; a larger
+        // next datagram or a different destination breaks.
+        let packets = [(a, &p4[..]), (a, &p4[..]), (a, &p2[..]), (a, &p4[..])];
+        assert_eq!(udp_gso_groups(&packets), vec![(0, 3, 4), (3, 4, 4)]);
+        let packets = [(a, &p4[..]), (a, &p8[..]), (b, &p8[..]), (b, &p8[..])];
+        assert_eq!(
+            udp_gso_groups(&packets),
+            vec![(0, 1, 4), (1, 2, 8), (2, 4, 8)]
+        );
+        // 64-segment cap.
+        let many: Vec<(SocketAddr, &[u8])> = (0..70).map(|_| (a, &p4[..])).collect();
+        assert_eq!(udp_gso_groups(&many), vec![(0, 64, 4), (64, 70, 4)]);
+    }
+
+    #[tokio::test]
+    async fn send_udp_batch_delivers_datagrams() {
+        // OUT-22: batch send (GSO on and off) delivers each
+        // datagram intact over loopback.
+        for disable_gso in [false, true] {
+            let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let destination = receiver.local_addr().unwrap();
+            let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let payloads: Vec<Vec<u8>> = (0..5)
+                .map(|i| vec![i as u8; if i == 4 { 3 } else { 64 }])
+                .collect();
+            let packets: Vec<(SocketAddr, &[u8])> = payloads
+                .iter()
+                .map(|payload| (destination, payload.as_slice()))
+                .collect();
+            match send_udp_batch(&sender, &packets, disable_gso).await {
+                Ok(()) => {}
+                // Sandboxed dev hosts may prohibit UDP sends
+                // outright; CI exercises the real path.
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return,
+                Err(error) => panic!("send_udp_batch: {error}"),
+            }
+            let mut received = Vec::new();
+            let mut buf = [0u8; 128];
+            for _ in 0..payloads.len() {
+                let (n, _) =
+                    tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                received.push(buf[..n].to_vec());
+            }
+            assert_eq!(received, payloads, "disable_gso={disable_gso}");
+        }
     }
 }

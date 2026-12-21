@@ -164,6 +164,40 @@ pub trait DialContext: Send + Sync {
         nat_max: u32,
         reply: ReplySink,
     ) -> BoxFuture<'a, Result<(), CoreError>>;
+    /// Forward a batch of already-queued UDP packets for
+    /// one session (batch drain at the inbound; direct
+    /// conns write one sendmmsg/GSO batch). Default:
+    /// per-packet forward.
+    #[allow(clippy::too_many_arguments)]
+    fn udp_forward_batch<'a>(
+        &'a self,
+        inbound: &'a str,
+        src: (IpAddr, u16),
+        packets: &'a [(UdpAddr, Vec<u8>)],
+        timeout: Duration,
+        mapping: NatBehavior,
+        filtering: NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            for (dst, payload) in packets {
+                self.udp_forward(
+                    inbound,
+                    src,
+                    dst,
+                    payload,
+                    timeout,
+                    mapping,
+                    filtering,
+                    nat_max,
+                    reply.clone(),
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    }
     /// Forward one ICMP echo request towards `dst` through the
     /// routed outbound (official: sing-tun `ping/destination.go`
     /// via the direct outbound's ping socket; proxy outbounds

@@ -33,7 +33,48 @@ impl Engine {
             .clone()
     }
 
-    pub(crate) fn check_http_client_usable(client: &HttpClient) -> Result<(), CoreError> {
+    /// Construction validation at reference time
+    /// (manager.go ResolveTransport -> NewTransport; the
+    /// default client reaches this from manager Start).
+    /// Parse deliberately does not check any of this (H5):
+    /// an unreferenced broken client never blocks startup,
+    /// a referenced one fails here, when first resolved.
+    pub(crate) fn check_http_client_usable(&self, client: &HttpClient) -> Result<(), CoreError> {
+        if let Some(engine) = client.engine.as_deref() {
+            if !matches!(engine, "go" | "apple") {
+                // common/httpclient NewTransport.
+                return Err(msg(format!("unknown HTTP engine: {engine}")));
+            }
+        }
+        if let Some(detour) = &client.detour {
+            // Mirror option validate check_ref: outbound and
+            // endpoint tags share one namespace, provider
+            // nodes are dynamic, Compatible exists with
+            // providers, and an empty outbound list gets an
+            // implicit direct outbound.
+            let provider_node = detour.split_once('/').is_some_and(|(provider, node)| {
+                !node.is_empty() && self.options.providers.iter().any(|p| p.tag == provider)
+            });
+            let known = self.options.outbounds.iter().any(|o| &o.tag == detour)
+                || self.options.endpoints.iter().any(|e| &e.tag == detour)
+                || provider_node
+                || (detour == "Compatible" && !self.options.providers.is_empty())
+                || (detour == "direct" && self.options.outbounds.is_empty());
+            if !known {
+                return Err(msg(format!(
+                    "http_client{} detour references unknown outbound: {detour}",
+                    tag_suffix(client)
+                )));
+            }
+        }
+        if let Some(tag) = client.domain_resolver.as_ref().and_then(|r| r.server_tag()) {
+            if !self.options.dns.servers.iter().any(|s| s.tag == tag) {
+                return Err(msg(format!(
+                    "http_client{} domain_resolver references unknown dns server: {tag}",
+                    tag_suffix(client)
+                )));
+            }
+        }
         if client.engine.as_deref() == Some("apple") {
             // apple_transport_stub.go; the Darwin URLSession
             // transport is not ported, so this errors on every
@@ -84,7 +125,7 @@ impl Engine {
             }
             None => (HttpClient::default(), Arc::new(SharedHttpTransport::new())),
         };
-        Self::check_http_client_usable(&client)?;
+        self.check_http_client_usable(&client)?;
         Ok(HttpTransport::new(client, shared))
     }
 

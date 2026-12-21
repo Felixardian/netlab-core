@@ -76,6 +76,21 @@ pub struct TargetMeta {
     pub route_fallback_delay: Option<std::time::Duration>,
     pub udp_disable_domain_unmapping: bool,
     pub udp_connect: bool,
+    /// Legacy DNS address-limit pre-match
+    /// (adapter.InboundContext.IgnoreDestinationIPCIDRMatch):
+    /// destination ip_cidr/ip_is_private items (including
+    /// inside rule-sets) are deferred to the response check
+    /// instead of failing the pre-match.
+    pub ignore_destination_ip_cidr: bool,
+    /// Legacy DNS address-limit response check
+    /// (route/rule/rule_abstract.go evaluateGroups): the
+    /// destination-address group is one OR alternative set —
+    /// domain items, ip_cidr, ip_is_private and
+    /// ip_accept_any satisfy it interchangeably.
+    pub destination_ip_or_domain: bool,
+    /// `ip_accept_any` as a destination-address group item
+    /// (only set together with `destination_ip_or_domain`).
+    pub ip_accept_any: bool,
     pub udp_timeout: Option<std::time::Duration>,
     pub tls_fragment: bool,
     pub tls_fragment_fallback_delay: Option<std::time::Duration>,

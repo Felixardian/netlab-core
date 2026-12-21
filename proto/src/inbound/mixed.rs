@@ -310,6 +310,7 @@ async fn handle_socks5_udp_associate(
     reply.extend_from_slice(&bound.port().to_be_bytes());
     stream.write_all(&reply).await?;
 
+    let disable_gso = common::udp_gso_disabled(listen_dialer.udp_gso);
     let relay = {
         let engine = engine.clone();
         let socket = socket.clone();
@@ -335,42 +336,67 @@ async fn handle_socks5_udp_associate(
                     Some(expected) if expected != src => continue,
                     _ => {}
                 }
-                let Ok((dst, payload)) = socks_udp_decode(&buf[..n]) else {
+                let Ok(first) = socks_udp_decode(&buf[..n]) else {
                     continue;
                 };
-                let target = Target {
-                    host: dst.host.clone(),
-                    port: dst.port,
-                    network: "udp".into(),
-                    inbound: inbound_tag.clone(),
-                    meta: Default::default(),
-                };
-                // hijack-dns over UDP: answer from the DNS layer.
-                if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
-                    if let Ok(response) = engine.dns_exchange_raw(&payload, &inbound_tag).await {
-                        let packet = socks_udp_encode(&dst, &response);
-                        let _ = socket.send_to(&packet, src).await;
+                // Batch-drain already-queued datagrams from
+                // the same client (packetConnectionCopy
+                // batch): one session send_batch (sendmmsg /
+                // UDP_SEGMENT on direct) instead of a send
+                // per packet. No waiting: try_recv only.
+                let mut packets = vec![first];
+                let mut drain_buf = vec![0u8; 65_536];
+                while packets.len() < 64 {
+                    match socket.try_recv_from(&mut drain_buf) {
+                        Ok((n, drain_src)) if drain_src == src => {
+                            if let Ok(packet) = socks_udp_decode(&drain_buf[..n]) {
+                                packets.push(packet);
+                            }
+                        }
+                        _ => break,
                     }
-                    continue;
                 }
-                let sink_socket = socket.clone();
-                let result = engine
-                    .udp_forward(
-                        &inbound_tag,
-                        (src.ip(), src.port()),
-                        &dst,
-                        &payload,
-                        udp_timeout,
-                        NatBehavior::EndpointIndependent,
-                        NatBehavior::EndpointIndependent,
-                        0,
-                        ReplySink::Socks {
-                            socket: sink_socket,
-                            client: src,
-                        },
-                    )
-                    .await;
-                if result.is_err() {
+                let mut failed = false;
+                let mut batch: Vec<(common::UdpAddr, Vec<u8>)> = Vec::new();
+                for (dst, payload) in packets {
+                    let target = Target {
+                        host: dst.host.clone(),
+                        port: dst.port,
+                        network: "udp".into(),
+                        inbound: inbound_tag.clone(),
+                        meta: Default::default(),
+                    };
+                    // hijack-dns over UDP: answer from the DNS layer.
+                    if matches!(engine.route(&target), Ok(RouteDecision::HijackDns)) {
+                        if let Ok(response) = engine.dns_exchange_raw(&payload, &inbound_tag).await
+                        {
+                            let packet = socks_udp_encode(&dst, &response);
+                            let _ = socket.send_to(&packet, src).await;
+                        }
+                    } else {
+                        batch.push((dst, payload));
+                    }
+                }
+                if !batch.is_empty() {
+                    let result = engine
+                        .udp_forward_batch(
+                            &inbound_tag,
+                            (src.ip(), src.port()),
+                            &batch,
+                            udp_timeout,
+                            NatBehavior::EndpointIndependent,
+                            NatBehavior::EndpointIndependent,
+                            0,
+                            ReplySink::Socks {
+                                socket: socket.clone(),
+                                client: src,
+                                disable_gso,
+                            },
+                        )
+                        .await;
+                    failed = result.is_err();
+                }
+                if failed {
                     // Rejected/failed session: end the association
                     // so the client sees the failure instead of
                     // hanging (route reject semantics).

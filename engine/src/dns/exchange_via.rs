@@ -201,6 +201,15 @@ impl Engine {
                     self.options.dns.round_robin_cache,
                 ) {
                     resp.id = query.id;
+                    // dns/client.go beginExchange: a cached
+                    // response failing the address-limit
+                    // checker is rejected (cached), and the
+                    // legacy walk continues.
+                    if let Some(checker) = &ctx.response_checker {
+                        if !checker(&resp) {
+                            return Err(msg(RESPONSE_REJECTED_CACHED));
+                        }
+                    }
                     if stale {
                         self.spawn_optimistic_refresh(
                             key.clone(),
@@ -210,6 +219,21 @@ impl Engine {
                         );
                     }
                     return Ok(resp);
+                }
+            }
+        }
+        // dns/client.go beginExchange: a stored RDRC
+        // rejection for this transport/question rejects
+        // before any upstream exchange (only with a
+        // checker, cache enabled, and store_rdrc on).
+        if cacheable && ctx.response_checker.is_some() {
+            if let Some(cache_file) = self.cache_file() {
+                if cache_file.store_rdrc {
+                    if let Some(question) = query.questions.first() {
+                        if cache_file.load_rdrc(tag, &question.name, question.qtype) {
+                            return Err(msg(RESPONSE_REJECTED_CACHED));
+                        }
+                    }
                 }
             }
         }
@@ -266,6 +290,11 @@ impl Engine {
                 match tokio::time::timeout_at(deadline, receiver.recv()).await {
                     Ok(Ok(Ok(mut resp))) if matches!(resp.rcode(), 0 | 3) => {
                         resp.id = query.id;
+                        if let Some(checker) = &ctx.response_checker {
+                            if !checker(&resp) {
+                                return Err(msg(RESPONSE_REJECTED_CACHED));
+                            }
+                        }
                         return Ok(resp);
                     }
                     // Non-cacheable rcode: retry upstream
@@ -364,6 +393,26 @@ impl Engine {
         .await
         .map_err(|_| msg(format!("dns: exchange via {tag} timeout")))??;
         resp.id = query.id;
+        // dns/client.go finishExchange responseChecker: a
+        // non-NOERROR/NXDOMAIN rcode or a checker failure
+        // rejects the response, records RDRC (store_rdrc),
+        // and keeps it out of the DNS cache; the legacy
+        // walk then continues with the next rule.
+        if let Some(checker) = &ctx.response_checker {
+            let rejected = !matches!(resp.rcode(), 0 | 3) || !checker(&resp);
+            if rejected {
+                if cacheable {
+                    if let Some(cache_file) = self.cache_file() {
+                        if cache_file.store_rdrc {
+                            if let Some(question) = query.questions.first() {
+                                cache_file.store_rdrc(tag, &question.name, question.qtype);
+                            }
+                        }
+                    }
+                }
+                return Err(msg(RESPONSE_REJECTED));
+            }
+        }
         // dns/client.go finishExchange: applyResponseOptions
         // (HTTPS hint stripping for ipv4_only/ipv6_only)
         // runs before storeCache and the persistent

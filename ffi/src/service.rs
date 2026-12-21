@@ -291,6 +291,7 @@ impl ServiceInner {
                 // against this half-started instance.
                 let held: Vec<std::net::SocketAddr> = engine.clash_api_addr().into_iter().collect();
                 engine.close_providers();
+                engine.close_ntp();
                 runtime.shutdown_timeout(Duration::from_secs(3));
                 wait_listen_ports_free(&held, Duration::from_secs(2));
                 // A failed start leaves a half-started engine;
@@ -328,6 +329,7 @@ impl ServiceInner {
         // drains.
         if let Some(engine) = &self.engine {
             engine.close_providers();
+            engine.close_ntp();
         }
         if let Some(runtime) = self.runtime.take() {
             let handles: Vec<_> = self.tun_handles.drain().map(|(_, handle)| handle).collect();

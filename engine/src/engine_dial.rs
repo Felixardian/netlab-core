@@ -210,12 +210,15 @@ impl Engine {
     ) -> Result<PacketConn, CoreError> {
         self.urltest_touch();
         let dst = UdpAddr::new(target.host.clone(), target.port);
-        let conn = common::with_route_dialer_override(
-            common::RouteDialerOverride {
-                network_strategy: target.meta.route_network_strategy.clone(),
-                fallback_delay: target.meta.route_fallback_delay,
-            },
-            self.listen_packet_leaf(leaf, &dst, &target.inbound, 0),
+        let conn = common::with_udp_connect(
+            target.meta.udp_connect,
+            common::with_route_dialer_override(
+                common::RouteDialerOverride {
+                    network_strategy: target.meta.route_network_strategy.clone(),
+                    fallback_delay: target.meta.route_fallback_delay,
+                },
+                self.listen_packet_leaf(leaf, &dst, &target.inbound, 0),
+            ),
         )
         .await
         .map_err(|error| {
@@ -229,6 +232,11 @@ impl Engine {
             );
             error
         })?;
+        let conn = if target.meta.udp_connect {
+            adapter::ConnectedPacket::new(conn, dst)
+        } else {
+            conn
+        };
         let conn = self.track_packet_connection(conn, target, leaf, matched_rule);
         Ok(self.wrap_group_packet(conn, groups, true))
     }

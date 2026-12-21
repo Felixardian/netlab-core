@@ -365,122 +365,22 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
     // dns/transport_manager.go Create fakeip checks (default
     // server / multiple fakeip) run at engine startup, not
     // parse time (see Engine::validate_dns_startup).
-    // HTTP client reference integrity (option/http.go +
-    // httpclient manager: a missing tag never falls back).
-    let http_client_tags: HashSet<&str> = options
-        .http_clients
-        .iter()
-        .map(|c| c.tag.as_str())
-        .collect();
-    let check_http_client = |client: &HttpClient, what: &str, problems: &mut Vec<String>| {
-        if let Some(detour) = &client.detour {
-            check_ref(detour, &format!("{what} detour"), problems);
-        }
-        if let Some(tag) = client.domain_resolver.as_ref().and_then(|r| r.server_tag()) {
-            check_dns_ref(tag, &format!("{what} domain_resolver"), problems);
-        }
-    };
-    // common/httpclient manager is lazy: only the default
-    // client (route.default_http_client, else the first
-    // entry) is resolved at Start, others at first use. An
-    // unreferenced client with a dangling detour/resolver
-    // therefore never blocks startup upstream; only check
-    // clients that are the default or referenced somewhere.
-    let mut referenced_http_clients: HashSet<String> = HashSet::new();
-    let mut collect_ref = |reference: &Option<HttpClientRef>| {
-        if let Some(HttpClientRef::Tag(tag)) = reference {
-            referenced_http_clients.insert(tag.clone());
-        }
-    };
-    for provider in &options.providers {
-        if let ProviderKind::Remote { http_client, .. } = &provider.kind {
-            collect_ref(http_client);
-        }
-    }
-    for set in &options.route.rule_sets {
-        if let RuleSetKind::Remote { http_client, .. } = &set.kind {
-            collect_ref(http_client);
-        }
-    }
+    // HTTP clients are lazy (common/httpclient manager.go:
+    // NewManager only registers defines and picks the
+    // default tag; Start resolves the default client, every
+    // other client is constructed/validated at ResolveTransport
+    // time). A referenced-but-broken client (dangling
+    // detour/domain_resolver, missing tag, unknown engine)
+    // therefore does not fail parse here; engine
+    // resolve_http_transport validates at reference time and
+    // start_http_client_manager at startup for the default.
+    // hy2 realm stun_domain_resolver is not an http_client
+    // reference and stays parse-checked.
     for inbound in &options.inbounds {
         if let crate::InboundKind::Hysteria2 {
             realm: Some(realm), ..
         } = &inbound.kind
         {
-            collect_ref(&realm.http_client);
-        }
-    }
-    for outbound in &options.outbounds {
-        if let crate::OutboundKind::Hysteria2 {
-            realm: Some(realm), ..
-        } = &outbound.kind
-        {
-            collect_ref(&realm.http_client);
-        }
-    }
-    for service in &options.services {
-        collect_ref(&service.dashboard_http_client);
-        for verify in &service.verify_client_url {
-            collect_ref(&verify.http_client);
-        }
-    }
-    if let Some(api) = &options.experimental.clash_api {
-        collect_ref(&api.external_ui_http_client);
-    }
-    let default_http_client_tag = options
-        .route
-        .default_http_client
-        .as_deref()
-        .or_else(|| options.http_clients.first().map(|c| c.tag.as_str()));
-    for client in &options.http_clients {
-        if Some(client.tag.as_str()) == default_http_client_tag
-            || referenced_http_clients.contains(client.tag.as_str())
-        {
-            check_http_client(client, &format!("http_clients[{}]", client.tag), problems);
-        }
-    }
-    if let Some(tag) = &options.route.default_http_client {
-        if !http_client_tags.contains(tag.as_str()) {
-            problems.push(format!("http_client not found: {tag}"));
-        }
-    }
-    let check_http_client_ref =
-        |reference: &Option<HttpClientRef>, what: &str, problems: &mut Vec<String>| match reference
-        {
-            Some(HttpClientRef::Tag(tag)) => {
-                if !http_client_tags.contains(tag.as_str()) {
-                    problems.push(format!("http_client not found: {tag}"));
-                }
-            }
-            Some(HttpClientRef::Inline(client)) => check_http_client(client, what, problems),
-            None => {}
-        };
-    for provider in &options.providers {
-        if let ProviderKind::Remote { http_client, .. } = &provider.kind {
-            check_http_client_ref(
-                http_client,
-                &format!("provider[{}] http_client", provider.tag),
-                problems,
-            );
-        }
-    }
-    for set in &options.route.rule_sets {
-        if let RuleSetKind::Remote { http_client, .. } = &set.kind {
-            check_http_client_ref(http_client, "rule_set http_client", problems);
-        }
-    }
-    // hy2 realm http_client references (protocol/hysteria2
-    // inbound.go/outbound.go HTTPClientManager.ResolveTransport).
-    for inbound in &options.inbounds {
-        if let crate::InboundKind::Hysteria2 {
-            realm: Some(realm), ..
-        } = &inbound.kind
-        {
-            check_http_client_ref(
-                &realm.http_client,
-                &format!("inbound[{}] realm http_client", inbound.tag),
-                problems,
-            );
             if let Some(tag) = realm
                 .stun_domain_resolver
                 .as_ref()
@@ -495,11 +395,6 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
             realm: Some(realm), ..
         } = &outbound.kind
         {
-            check_http_client_ref(
-                &realm.http_client,
-                &format!("outbound[{}] realm http_client", outbound.tag),
-                problems,
-            );
             if let Some(tag) = realm
                 .stun_domain_resolver
                 .as_ref()
@@ -508,33 +403,6 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                 check_dns_ref(tag, "realm stun_domain_resolver", problems);
             }
         }
-    }
-    for service in &options.services {
-        check_http_client_ref(
-            &service.dashboard_http_client,
-            &format!(
-                "service {}[{}] dashboard http_client",
-                service.service_type, service.tag
-            ),
-            problems,
-        );
-        for (index, verify) in service.verify_client_url.iter().enumerate() {
-            check_http_client_ref(
-                &verify.http_client,
-                &format!(
-                    "service {}[{}] verify_client_url[{index}] http_client",
-                    service.service_type, service.tag
-                ),
-                problems,
-            );
-        }
-    }
-    if let Some(api) = &options.experimental.clash_api {
-        check_http_client_ref(
-            &api.external_ui_http_client,
-            "experimental.clash_api external_ui_http_client",
-            problems,
-        );
     }
     for server in &options.dns.servers {
         match &server.kind {

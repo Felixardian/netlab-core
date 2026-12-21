@@ -4,6 +4,18 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Legacy address-limit response checker
+/// (dns/router.go addressLimitResponseCheck): returns
+/// false when the response is rejected for the matched
+/// rule, continuing the legacy walk.
+pub(crate) type ResponseChecker = Arc<dyn Fn(&Message) -> bool + Send + Sync>;
+
+/// dns/client.go ErrResponseRejected /
+/// ErrResponseRejectedCached, as exact error strings the
+/// legacy walk matches on.
+pub(crate) const RESPONSE_REJECTED: &str = "dns: response rejected";
+pub(crate) const RESPONSE_REJECTED_CACHED: &str = "dns: response rejected (cached)";
+
 pub struct QueryCtx<'a> {
     pub inbound: &'a str,
     /// Force a specific server tag (domain_resolver / route action).
@@ -42,6 +54,9 @@ pub struct QueryCtx<'a> {
     /// hitting the same entry sees the stripped form,
     /// exactly like upstream.
     pub strategy: Option<String>,
+    /// Legacy responseChecker for this exchange, if the
+    /// matched rule has an address limit.
+    pub response_checker: Option<ResponseChecker>,
 }
 
 impl<'a> QueryCtx<'a> {
@@ -61,6 +76,7 @@ impl<'a> QueryCtx<'a> {
             lookup: false,
             used_strategy: None,
             strategy: None,
+            response_checker: None,
         }
     }
     pub(crate) fn with_deadline(&self, deadline: tokio::time::Instant) -> Self {
@@ -79,6 +95,7 @@ impl<'a> QueryCtx<'a> {
             lookup: self.lookup,
             used_strategy: self.used_strategy.clone(),
             strategy: self.strategy.clone(),
+            response_checker: self.response_checker.clone(),
         }
     }
 }
@@ -110,6 +127,7 @@ pub(crate) struct OwnedQueryCtx {
     /// `None` falls back to the global `dns.strategy`
     /// (dns/router.go finalizeExchangeOptions).
     pub(crate) strategy: Option<String>,
+    pub(crate) response_checker: Option<ResponseChecker>,
 }
 
 impl OwnedQueryCtx {
@@ -129,6 +147,7 @@ impl OwnedQueryCtx {
             lookup: ctx.lookup,
             used_strategy: ctx.used_strategy.clone(),
             strategy: ctx.strategy.clone(),
+            response_checker: ctx.response_checker.clone(),
         }
     }
     pub(crate) fn with_options(&self, options: &option::DnsActionOptions) -> Self {
@@ -171,6 +190,7 @@ impl OwnedQueryCtx {
             // as_is (None) leaves it unchanged, mirroring
             // matchDNS only assigning a non-AsIS strategy.
             strategy: options.strategy.clone().or_else(|| self.strategy.clone()),
+            response_checker: self.response_checker.clone(),
         }
     }
     pub(crate) fn query_ctx(&self) -> QueryCtx<'_> {
@@ -189,6 +209,7 @@ impl OwnedQueryCtx {
             lookup: self.lookup,
             used_strategy: self.used_strategy.clone(),
             strategy: self.strategy.clone(),
+            response_checker: self.response_checker.clone(),
         }
     }
 }

@@ -298,6 +298,105 @@ impl UdpSessions {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<PacketConn, CoreError>>,
     {
+        let (key, session) = self
+            .acquire_session(
+                inbound, src, dst, timeout, mapping, filtering, nat_max, reply, create,
+            )
+            .await?;
+        session.sent.lock().unwrap().record(dst);
+        match session.conn.send_to(payload, dst).await {
+            Ok(()) => {
+                session.touch();
+                Ok(())
+            }
+            Err(e) => {
+                self.evict(&key, &session);
+                Err(e)
+            }
+        }
+    }
+
+    /// Forward a batch of already-queued client packets for
+    /// one session (packetConnectionCopy batch drain; the
+    /// caller groups by session key, the key comes from the
+    /// first destination). The direct conn writes one
+    /// sendmmsg/GSO batch; protocol conns send per packet.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_batch<F, Fut>(
+        self: &Arc<Self>,
+        inbound: &str,
+        src: (IpAddr, u16),
+        packets: &[(UdpAddr, Vec<u8>)],
+        timeout: Duration,
+        mapping: NatBehavior,
+        filtering: NatBehavior,
+        nat_max: u32,
+        reply: impl FnOnce() -> ReplySink,
+        create: F,
+    ) -> Result<(), CoreError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<PacketConn, CoreError>>,
+    {
+        let Some((first_dst, _)) = packets.first() else {
+            return Ok(());
+        };
+        let (key, session) = self
+            .acquire_session(
+                inbound, src, first_dst, timeout, mapping, filtering, nat_max, reply, create,
+            )
+            .await?;
+        {
+            let mut sent = session.sent.lock().unwrap();
+            for (dst, _) in packets {
+                sent.record(dst);
+            }
+        }
+        match session.conn.send_batch(packets).await {
+            Ok(()) => {
+                session.touch();
+                Ok(())
+            }
+            Err(e) => {
+                self.evict(&key, &session);
+                Err(e)
+            }
+        }
+    }
+
+    /// A failed send means the packet conn is dead (session
+    /// torn down, stream FIN): evict instead of touching, or
+    /// retransmits keep a blackhole session alive forever
+    /// (official packet copy ends the session on write
+    /// error).
+    fn evict(&self, key: &SessionKey, session: &Arc<UdpSession>) {
+        session.close();
+        let mut map = self.map.lock().unwrap();
+        if map
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            map.remove(key);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn acquire_session<F, Fut>(
+        self: &Arc<Self>,
+        inbound: &str,
+        src: (IpAddr, u16),
+        dst: &UdpAddr,
+        timeout: Duration,
+        mapping: NatBehavior,
+        filtering: NatBehavior,
+        nat_max: u32,
+        reply: impl FnOnce() -> ReplySink,
+        create: F,
+    ) -> Result<(SessionKey, Arc<UdpSession>), CoreError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<PacketConn, CoreError>>,
+    {
         self.close_vanished_classes();
         let key = Self::key(inbound, src, dst, mapping);
         // The reply sink is refreshed on every packet: an
@@ -385,29 +484,7 @@ impl UdpSessions {
                 session
             }
         };
-        session.sent.lock().unwrap().record(dst);
-        match session.conn.send_to(payload, dst).await {
-            Ok(()) => {
-                session.touch();
-                Ok(())
-            }
-            Err(e) => {
-                // A failed send means the packet conn is dead
-                // (session torn down, stream FIN): evict instead
-                // of touching, or retransmits keep a blackhole
-                // session alive forever (official packet copy
-                // ends the session on write error).
-                session.close();
-                let mut map = self.map.lock().unwrap();
-                if map
-                    .get(&key)
-                    .is_some_and(|current| Arc::ptr_eq(current, &session))
-                {
-                    map.remove(&key);
-                }
-                Err(e)
-            }
-        }
+        Ok((key, session))
     }
 
     /// Drop a per-key creation lock once no waiter holds it.
@@ -441,10 +518,26 @@ impl UdpSessions {
                     result = tokio::time::timeout(remaining, session.conn.recv_from()) => {
                         match result {
                             Ok(Ok((source, payload))) => {
-                                if session.sent.lock().unwrap().allow(&source, session.filtering) {
+                                // Batch-drain already-queued
+                                // replies (packetConnectionCopy
+                                // read-waiter batch): datagram
+                                // conns expose try_recv_from,
+                                // stream conns return None and
+                                // keep per-packet delivery.
+                                let mut batch = vec![(source, payload)];
+                                while batch.len() < 64 {
+                                    match session.conn.try_recv_from() {
+                                        Some(Ok(pair)) => batch.push(pair),
+                                        _ => break,
+                                    }
+                                }
+                                batch.retain(|(source, _)| {
+                                    session.sent.lock().unwrap().allow(source, session.filtering)
+                                });
+                                if !batch.is_empty() {
                                     session.touch();
                                     let reply = session.reply.lock().unwrap().clone();
-                                    reply.deliver(&source, &payload).await;
+                                    reply.deliver_batch(&batch).await;
                                 }
                             }
                             Ok(Err(_)) => break,

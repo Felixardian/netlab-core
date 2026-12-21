@@ -1001,13 +1001,11 @@ fn parse_http_client_object(
         // option/options.go checkHTTPClients.
         return Err(invalid("missing http client tag"));
     }
+    // common/httpclient NewTransport rejects an unknown
+    // engine at construction (ResolveTransport / manager
+    // Start for the default), not at decode: keep the raw
+    // value so an unreferenced client stays inert (H5 lazy).
     let engine = get_str(obj, "engine").filter(|s| !s.is_empty());
-    if let Some(engine) = &engine {
-        if !["go", "apple"].contains(&engine.as_str()) {
-            // common/httpclient NewTransport.
-            return Err(invalid(format!("unknown HTTP engine: {engine}")));
-        }
-    }
     let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
     if !(0..=3).contains(&version) {
         // option/http.go unmarshalHTTPVersionOptions.

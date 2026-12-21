@@ -55,12 +55,15 @@ impl Engine {
         {
             RouteDecision::Outbound(leaf) => {
                 let dst = UdpAddr::new(udp_target.host.clone(), udp_target.port);
-                let conn = common::with_route_dialer_override(
-                    common::RouteDialerOverride {
-                        network_strategy: udp_target.meta.route_network_strategy.clone(),
-                        fallback_delay: udp_target.meta.route_fallback_delay,
-                    },
-                    self.listen_packet_leaf(&leaf, &dst, &udp_target.inbound, 0),
+                let conn = common::with_udp_connect(
+                    udp_target.meta.udp_connect,
+                    common::with_route_dialer_override(
+                        common::RouteDialerOverride {
+                            network_strategy: udp_target.meta.route_network_strategy.clone(),
+                            fallback_delay: udp_target.meta.route_fallback_delay,
+                        },
+                        self.listen_packet_leaf(&leaf, &dst, &udp_target.inbound, 0),
+                    ),
                 )
                 .await
                 .map_err(|error| {
@@ -74,6 +77,14 @@ impl Engine {
                     );
                     error
                 })?;
+                // udp_connect pins the packet conn to the
+                // destination (UnbindPacketConn); the direct
+                // leaf additionally connected its socket.
+                let conn = if udp_target.meta.udp_connect {
+                    adapter::ConnectedPacket::new(conn, dst)
+                } else {
+                    conn
+                };
                 Ok(self.track_packet_connection(conn, &udp_target, &leaf, plan.matched_rule))
             }
             RouteDecision::Reject { .. } => {
@@ -255,6 +266,92 @@ impl Engine {
                         }
                         None => engine.listen_packet(&target).await,
                     }
+                },
+            )
+            .await
+    }
+
+    /// Batch variant of `udp_forward` for already-queued
+    /// client packets of one session (inbound batch drain):
+    /// session creation/timeout follow `udp_forward_inner`
+    /// on the first destination, the send is one
+    /// `send_batch` (sendmmsg/GSO on direct).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn udp_forward_batch(
+        self: &Arc<Self>,
+        inbound: &str,
+        src: (IpAddr, u16),
+        packets: &[(UdpAddr, Vec<u8>)],
+        timeout: std::time::Duration,
+        mapping: adapter::NatBehavior,
+        filtering: adapter::NatBehavior,
+        nat_max: u32,
+        reply: ReplySink,
+    ) -> Result<(), CoreError> {
+        let Some((dst, _)) = packets.first() else {
+            return Ok(());
+        };
+        // A route-action udp_timeout needs the per-packet
+        // walk in udp_forward_inner; batch only the plain
+        // path.
+        let any_udp_timeout = self.options.route.rules.iter().any(|rule| {
+            matches!(
+                rule.action(),
+                option::RuleAction::Route { options, .. }
+                    | option::RuleAction::RouteOptions { options }
+                    | option::RuleAction::Bypass { options, .. }
+                    if options.udp_timeout.is_some()
+            )
+        });
+        if any_udp_timeout {
+            for (dst, payload) in packets {
+                self.udp_forward(
+                    inbound,
+                    src,
+                    dst,
+                    payload,
+                    timeout,
+                    mapping,
+                    filtering,
+                    nat_max,
+                    reply.clone(),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        self.urltest_touch();
+        let timeout = match udp::protocol_timeout(dst.port) {
+            Some(protocol) => timeout.min(protocol),
+            None => timeout,
+        };
+        let engine = self.clone();
+        let inbound_owned = inbound.to_string();
+        let dst_owned = dst.clone();
+        self.udp_sessions
+            .forward_batch(
+                inbound,
+                src,
+                packets,
+                timeout,
+                mapping,
+                filtering,
+                nat_max,
+                move || reply,
+                || async move {
+                    let target = Target {
+                        host: dst_owned.host.clone(),
+                        port: dst_owned.port,
+                        network: "udp".into(),
+                        inbound: inbound_owned,
+                        meta: common::TargetMeta {
+                            source_ip: Some(src.0),
+                            source_port: Some(src.1),
+                            protocol: (dst_owned.port == 53).then(|| "dns".to_string()),
+                            ..Default::default()
+                        },
+                    };
+                    engine.listen_packet(&target).await
                 },
             )
             .await

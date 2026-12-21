@@ -174,3 +174,46 @@ pub(crate) fn ntp_clock_offset_nanos(
     let offset = ((rec - org) + (xmt - dst)) / 2;
     Ok(offset.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
 }
+
+/// sing `common/ntp` Service.Close hook: stops the ticker
+/// loop promptly (and aborts an in-flight periodic sync)
+/// instead of the loop only noticing engine drop at its
+/// next wake check. One token per start_ntp generation;
+/// close_ntp cancels the current one, a later start_ntp
+/// installs a fresh token.
+pub(crate) struct NtpClose {
+    closed: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl NtpClose {
+    pub(crate) fn new() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn closed_wait(&self) {
+        loop {
+            // Register before checking so a close landing
+            // between the check and the wait is not lost.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}

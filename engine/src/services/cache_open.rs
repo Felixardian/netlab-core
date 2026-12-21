@@ -33,6 +33,7 @@ impl CacheFile {
         let mut root = crate::bbolt::Bucket::default();
         let mut lock_file: Option<std::fs::File> = None;
         let mut dirty = false;
+        let mut last_written: Option<(u64, u64)> = None;
         let mut last_error: Option<String> = None;
         for attempt in 0..10 {
             let mut file = match std::fs::OpenOptions::new()
@@ -97,7 +98,10 @@ impl CacheFile {
                     }
                 } else {
                     match crate::bbolt::parse(&bytes) {
-                        Ok(parsed) => root = parsed,
+                        Ok(parsed) => {
+                            root = parsed;
+                            last_written = Some(cache_fingerprint(&bytes));
+                        }
                         Err(error) => {
                             logger.log_tagged(
                                 LogLevel::Error,
@@ -161,6 +165,7 @@ impl CacheFile {
                 fakeip_range6: None,
                 fakeip_next4: 0,
                 fakeip_next6: 0,
+                last_written,
             }),
             flush_lock: Mutex::new(()),
             flush_notify: Arc::new(tokio::sync::Notify::new()),
@@ -235,15 +240,38 @@ impl CacheFile {
                     .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
             }
         }
+        let mut guard = self.lock_file.lock().unwrap();
+        // Runtime corruption detection (cache.go batch ->
+        // resetDB): bbolt surfaces ErrInvalid/ErrChecksum/
+        // ErrVersionMismatch from a transaction when the
+        // file was damaged under it; here the tree lives in
+        // memory, so before each save compare the on-disk
+        // image with the fingerprint of what this instance
+        // last wrote. A changed image that no longer parses
+        // as bbolt is corruption: delete the file, reopen
+        // empty and drop the in-memory tree (the triggering
+        // write is lost, like upstream's failed batch). A
+        // changed-but-valid image (or a deleted/replaced
+        // file) only reopens the path and keeps the tree.
+        if let Some(expected) = state.last_written {
+            match self.detect_runtime_damage(&guard, expected) {
+                RuntimeDamage::None => {}
+                RuntimeDamage::Corrupted(error) => {
+                    self.reset_db(state, &mut guard, Some(&error))?;
+                }
+                RuntimeDamage::Replaced => {
+                    self.reset_db(state, &mut guard, None)?;
+                }
+            }
+        }
         state.txid += 1;
         let bytes = crate::bbolt::serialize(&state.root, state.txid);
         // Write through the flock()ed handle: renaming a tmp
         // file over the path would replace the locked inode
         // and silently drop the lifetime lock. A crash
         // mid-write leaves a corrupt file, which the next
-        // open resets (cache.go corrupted-database path).
-        let mut guard = self.lock_file.lock().unwrap();
-        match guard.as_mut() {
+        // open (or the detection above) resets.
+        let result = match guard.as_mut() {
             Some(file) => {
                 use std::io::{Seek, SeekFrom, Write};
                 file.seek(SeekFrom::Start(0))
@@ -254,11 +282,106 @@ impl CacheFile {
             }
             None => {
                 let tmp = format!("{}.tmp", self.path);
-                std::fs::write(&tmp, bytes)
+                std::fs::write(&tmp, &bytes)
                     .and_then(|_| std::fs::rename(&tmp, &self.path))
                     .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))
             }
+        };
+        if result.is_ok() {
+            state.last_written = Some(cache_fingerprint(&bytes));
         }
+        result
+    }
+
+    fn detect_runtime_damage(
+        &self,
+        guard: &Option<std::fs::File>,
+        expected: (u64, u64),
+    ) -> RuntimeDamage {
+        // Deleted or replaced path: writes through the held
+        // handle would land in an unlinked inode.
+        #[cfg(unix)]
+        if let Some(file) = guard {
+            use std::os::unix::fs::MetadataExt;
+            match (file.metadata(), std::fs::metadata(&self.path)) {
+                (Ok(held), Ok(on_disk)) if held.ino() != on_disk.ino() => {
+                    return RuntimeDamage::Replaced;
+                }
+                (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return RuntimeDamage::Replaced;
+                }
+                _ => {}
+            }
+        }
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return RuntimeDamage::Replaced;
+            }
+            // Unreadable for another reason: let the write
+            // path surface the real error.
+            Err(_) => return RuntimeDamage::None,
+        };
+        if cache_fingerprint(&bytes) == expected {
+            return RuntimeDamage::None;
+        }
+        if bytes.is_empty() {
+            // Truncated under us: the image we wrote is gone.
+            return RuntimeDamage::Corrupted("unexpected end of file".to_string());
+        }
+        match crate::bbolt::parse(&bytes) {
+            Ok(_) => RuntimeDamage::None,
+            Err(error) => RuntimeDamage::Corrupted(error),
+        }
+    }
+
+    /// cache.go resetDB: close, remove the file and reopen
+    /// it under the lifetime flock. With `corruption` the
+    /// in-memory tree and pending writes are dropped (the
+    /// database resets empty); without it (deleted/replaced
+    /// path) the tree is kept and the caller's save rewrites
+    /// it into the fresh file.
+    fn reset_db(
+        &self,
+        state: &mut CacheState,
+        guard: &mut Option<std::fs::File>,
+        corruption: Option<&str>,
+    ) -> Result<(), CoreError> {
+        if let Some(error) = corruption {
+            self.logger.log_tagged(
+                LogLevel::Error,
+                "cache-file",
+                format!("database corrupted: {error}: resetting"),
+            );
+            state.root = crate::bbolt::Bucket::default();
+            state.pending = PendingWrites::default();
+            state.writing = None;
+            state.txid = 0;
+        }
+        // Close first so the flock is released and removal
+        // also works on non-unix.
+        drop(guard.take());
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(msg(format!("cache_file {}: {e}", self.path))),
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.path)
+            .map_err(|e| msg(format!("cache_file {}: {e}", self.path)))?;
+        if !try_flock(&file, Duration::from_secs(1)) {
+            return Err(msg(format!(
+                "cache_file {}: timeout waiting for file lock",
+                self.path
+            )));
+        }
+        *guard = Some(file);
+        state.last_written = None;
+        Ok(())
     }
 
     /// Mutate the bucket tree and persist (official batch()).
@@ -278,4 +401,22 @@ impl CacheFile {
         let state = self.state.lock().unwrap();
         f(self, &state.root)
     }
+}
+
+enum RuntimeDamage {
+    None,
+    Corrupted(String),
+    Replaced,
+}
+
+pub(crate) fn cache_fingerprint(bytes: &[u8]) -> (u64, u64) {
+    // FNV-1a; only compared against this instance's own
+    // last image, so collision resistance is not a concern
+    // beyond noticing external modification.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (bytes.len() as u64, hash)
 }

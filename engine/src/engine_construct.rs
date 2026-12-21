@@ -144,6 +144,7 @@ impl Engine {
             traffic_down: Arc::new(AtomicU64::new(0)),
             stats_counters: Mutex::new(HashMap::new()),
             ntp_status: Mutex::new(services::NtpStatus::default()),
+            ntp_close: Mutex::new(None),
             clash_mode_hook: Mutex::new(None),
             select_hook: Mutex::new(None),
             owner_finder: Mutex::new(None),
