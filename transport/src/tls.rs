@@ -1009,7 +1009,7 @@ struct Secp521r1Active {
 /// Fresh P-521 scalar: 66 random bytes masked to 521 bits,
 /// rejection-sampled against zero / >= group order (the order
 /// is within 2^-~260 of 2^521, so rejection is negligible).
-fn p521_secret() -> Result<p521::SecretKey, rustls::Error> {
+pub(crate) fn p521_secret() -> Result<p521::SecretKey, rustls::Error> {
     for _ in 0..64 {
         let mut bytes = [0u8; 66];
         getrandom::fill(&mut bytes)
@@ -1198,6 +1198,16 @@ fn tls_client_config_entry(
     }
     if !tls.curve_preferences.is_empty() {
         provider.kx_groups = curve_kx_groups(&tls.curve_preferences)?;
+    } else if !provider
+        .kx_groups
+        .iter()
+        .any(|g| g.name() == rustls::NamedGroup::secp521r1)
+    {
+        // Go's default CurvePreferences include P521; the
+        // aws-lc-rs provider does not ship it, so append the
+        // p521-crate group (last, like Go) instead of never
+        // offering secp521r1 by default.
+        provider.kx_groups.push(&SECP521R1);
     }
     let versions: Vec<&'static rustls::SupportedProtocolVersion> = resolved
         .offered_versions
@@ -1631,6 +1641,14 @@ pub fn tls_server_config(
         // Same five-curve set and explicit-error rule as the
         // client path (curve_kx_groups).
         provider.kx_groups = curve_kx_groups(&tls.curve_preferences)?;
+    } else if !provider
+        .kx_groups
+        .iter()
+        .any(|g| g.name() == rustls::NamedGroup::secp521r1)
+    {
+        // Go default CurvePreferences include P521 (see the
+        // client path); accept secp521r1 shares by default.
+        provider.kx_groups.push(&SECP521R1);
     }
     let provider = Arc::new(provider);
     let builder = rustls::ServerConfig::builder_with_provider(provider)
