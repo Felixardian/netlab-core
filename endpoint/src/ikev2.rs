@@ -57,10 +57,16 @@
 //! (ESP UDP encapsulation, no raw IP proto 50; AH likewise
 //! channel-carried instead of raw IP proto 51, so raw-IP AH
 //! interop is not claimed), and NAT-T changes move the peer
-//! pair instead of toggling encapsulation. Transport mode
-//! rebuilds the IP header from the assigned/gateway
-//! addresses (virtual-IP NAT-like semantics), and IPv6
-//! extension-header packets are dropped in transport mode.
+//! pair instead of toggling encapsulation. NAT_DETECTION_
+//! SOURCE_IP hashes we send are faked (unspecified address)
+//! to force the peer to keep UDP encapsulation installed,
+//! as strongSwan `force_encaps` does — a real hash in
+//! SA_INIT or any later MOBIKE/DPD exchange makes a kernel
+//! peer conclude "not behind NAT" and drop our encapsulated
+//! ESP. Transport mode rebuilds the IP header from the
+//! assigned/gateway addresses (virtual-IP NAT-like
+//! semantics), and IPv6 extension-header packets are
+//! dropped in transport mode.
 use crate::stack::{parse_addresses, start_stack, Forwarder, StackHandle, StackOptions};
 use adapter::DialContext;
 use aes_gcm::aead::{Aead, KeyInit, Payload as AeadPayload};
@@ -1372,6 +1378,37 @@ fn nat_d_payload(notify_type: u16, spi_i: u64, spi_r: u64, addr: SocketAddr) -> 
     }
     hasher.update(addr.port().to_be_bytes());
     notify_payload(notify_type, &hasher.finalize())
+}
+
+/// NAT_DETECTION_SOURCE_IP payload we send. ESP in this
+/// subset is always UDP-encapsulated (no raw IP proto 50),
+/// so the peer must keep NAT-T encapsulation installed for
+/// the Child SA. A kernel peer (strongSwan/XFRM) decides
+/// encapsulation from NAT detection (RFC 7296 §2.23,
+/// RFC 3948): if our source hash matches the address it
+/// observes, it concludes "not behind NAT" and reinstalls
+/// the SA without UDP encapsulation, after which our
+/// UDP-encapsulated ESP is dropped. Hashing the unspecified
+/// address (same family/port) fakes a NAT situation and
+/// forces encapsulation, the same technique as strongSwan
+/// `force_encaps`. This must be used for every NAT-D source
+/// hash we send (SA_INIT, MOBIKE UPDATE_SA_ADDRESSES,
+/// COOKIE2 probe, DPD, informational response): sending a
+/// real hash in any later exchange flips encapsulation off
+/// mid-session. Expected-hash computations for detecting
+/// the peer's NAT / observed address stay real
+/// (`nat_d_payload`).
+fn nat_d_src_payload(spi_i: u64, spi_r: u64, local: SocketAddr) -> IkePayload {
+    let unspecified = match local.ip() {
+        IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+    nat_d_payload(
+        NOTIFY_NAT_D_SRC,
+        spi_i,
+        spi_r,
+        SocketAddr::new(unspecified, local.port()),
+    )
 }
 
 // ---- IKE SA keys + SK encryption ----
@@ -3271,7 +3308,7 @@ impl IkeSession {
                 let cookie2 = random_bytes(16);
                 let inner = vec![
                     notify_payload(NOTIFY_UPDATE_SA_ADDRESSES, &[]),
-                    nat_d_payload(NOTIFY_NAT_D_SRC, self.spi_i, self.spi_r, local),
+                    nat_d_src_payload(self.spi_i, self.spi_r, local),
                     nat_d_payload(NOTIFY_NAT_D_DST, self.spi_i, self.spi_r, dest),
                     notify_payload(NOTIFY_NO_ADDITIONAL, &[]),
                     notify_payload(NOTIFY_COOKIE2, &cookie2),
@@ -3306,7 +3343,7 @@ impl IkeSession {
                 let cookie2 = random_bytes(16);
                 let inner = vec![
                     notify_payload(NOTIFY_COOKIE2, &cookie2),
-                    nat_d_payload(NOTIFY_NAT_D_SRC, self.spi_i, self.spi_r, self.local_addr),
+                    nat_d_src_payload(self.spi_i, self.spi_r, self.local_addr),
                     nat_d_payload(NOTIFY_NAT_D_DST, self.spi_i, self.spi_r, candidate),
                 ];
                 let keys = self.keys.clone();
@@ -3605,12 +3642,7 @@ impl IkeSession {
             let cookie2 = self.mobike.then(|| random_bytes(16));
             let mut inner = Vec::new();
             if self.mobike {
-                inner.push(nat_d_payload(
-                    NOTIFY_NAT_D_SRC,
-                    self.spi_i,
-                    self.spi_r,
-                    self.local_addr,
-                ));
+                inner.push(nat_d_src_payload(self.spi_i, self.spi_r, self.local_addr));
                 inner.push(nat_d_payload(
                     NOTIFY_NAT_D_DST,
                     self.spi_i,
@@ -4130,12 +4162,7 @@ impl IkeSession {
         }
         // NAT-D + COOKIE2 echo (RFC 4555 §3.5/§3.7/§3.8).
         if has_notify(inner, NOTIFY_NAT_D_SRC) || update {
-            response.push(nat_d_payload(
-                NOTIFY_NAT_D_SRC,
-                self.spi_i,
-                self.spi_r,
-                self.local_addr,
-            ));
+            response.push(nat_d_src_payload(self.spi_i, self.spi_r, self.local_addr));
             response.push(nat_d_payload(NOTIFY_NAT_D_DST, self.spi_i, self.spi_r, src));
         }
         if let Some(cookie2) = notify_data(inner, NOTIFY_COOKIE2) {
@@ -4886,7 +4913,23 @@ pub async fn start_client(
         let socket = common::bind_udp(bind)
             .await
             .map_err(|e| msg(format!("ikev2-client bind: {e}")))?;
-        let local_addr = socket.local_addr().unwrap();
+        let bound = socket.local_addr().unwrap();
+        // The socket binds the wildcard address, so its local
+        // address is unspecified; the MOBIKE route probe in
+        // client_pump would observe the real source IP at its
+        // first tick and report a spurious address change,
+        // firing UPDATE_SA_ADDRESSES seconds after IKE_AUTH.
+        // Baseline local_addr on the route-selected source IP
+        // toward the peer so only genuine moves trigger
+        // MOBIKE. (NAT-D source hashes are faked separately,
+        // see nat_d_src_payload.)
+        let local_addr = if bound.ip().is_unspecified() {
+            probe_local_ip(peer)
+                .map(|ip| SocketAddr::new(ip, bound.port()))
+                .unwrap_or(bound)
+        } else {
+            bound
+        };
         (Arc::new(IkeTransport::Socket(Arc::new(socket))), local_addr)
     };
 
@@ -4955,7 +4998,7 @@ pub async fn start_client(
             payload_type: PL_NONCE,
             body: nonce_i.clone(),
         });
-        payloads.push(nat_d_payload(NOTIFY_NAT_D_SRC, spi_i, 0, local_addr));
+        payloads.push(nat_d_src_payload(spi_i, 0, local_addr));
         payloads.push(nat_d_payload(NOTIFY_NAT_D_DST, spi_i, 0, peer));
         payloads.push(sig_hash_notify());
         if !options.post_quantum.is_empty() {
@@ -6241,9 +6284,24 @@ async fn server_datagram(
                         let mut session = session_arc.lock().await;
                         if session.core.is_none() && matches!(session.stage, AuthStage::Done) {
                             if let Some(esp) = session.esp.take() {
+                                // Baseline the core's local
+                                // address on the route-selected
+                                // source IP when listening on
+                                // the wildcard address, so the
+                                // MOBIKE probe scan does not
+                                // report a spurious move (and
+                                // announce additional
+                                // addresses) at its first tick.
+                                let core_local = if ctx.local_addr.ip().is_unspecified() {
+                                    probe_local_ip(session.peer)
+                                        .map(|ip| SocketAddr::new(ip, ctx.local_addr.port()))
+                                        .unwrap_or(ctx.local_addr)
+                                } else {
+                                    ctx.local_addr
+                                };
                                 let mut core = IkeSession::new(
                                     session.peer,
-                                    ctx.local_addr,
+                                    core_local,
                                     false,
                                     false,
                                     session.spi_i,
@@ -6465,7 +6523,7 @@ async fn handle_sa_init(
             payload_type: PL_NONCE,
             body: nonce_r.clone(),
         },
-        nat_d_payload(NOTIFY_NAT_D_SRC, message.spi_i, spi_r, local_addr),
+        nat_d_src_payload(message.spi_i, spi_r, local_addr),
         nat_d_payload(NOTIFY_NAT_D_DST, message.spi_i, spi_r, peer),
         sig_hash_notify(),
     ];
@@ -8176,6 +8234,50 @@ mod tests {
         let (_, wire) = a.esp_encrypt(&packet);
         assert_eq!(b.esp_decrypt(&wire, a_new).await.unwrap(), packet);
         assert_eq!(a.esp.spi_in, 100, "no SA rebuild on MOBIKE");
+    }
+
+    #[test]
+    fn nat_d_source_hash_is_faked_to_force_udp_encapsulation() {
+        // Regression (strongSwan real-server interop): ESP is
+        // always UDP-encapsulated, so every NAT-D source hash
+        // we send must mismatch the address the peer observes;
+        // a real hash in the MOBIKE UPDATE (fired by the route
+        // probe observing the real source IP after binding
+        // the wildcard address) made charon conclude "not
+        // behind NAT anymore", reinstall the Child SA without
+        // UDP encapsulation, and drop all encapsulated ESP.
+        let (mut a, _b, a_addr, _b_addr) = session_pair(true);
+        let now = Instant::now();
+        // No spurious move when the probe observes the
+        // baseline local address.
+        assert!(a.note_local_address(a_addr, now).is_empty());
+        // Genuine move: UPDATE carries a faked NAT-D source
+        // hash, not the hash of the new real address.
+        let a_new: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+        let out = a.note_local_address(a_new, now);
+        assert_eq!(out.len(), 1);
+        let message = parse_message(&out[0].wire[4..]).unwrap();
+        let inner = sk_decrypt(&message, &a.keys.sk_ei).unwrap();
+        let sent = notify_data(&inner, NOTIFY_NAT_D_SRC).unwrap();
+        let real = nat_d_payload(NOTIFY_NAT_D_SRC, a.spi_i, a.spi_r, a_new).body[4..].to_vec();
+        assert_ne!(
+            sent, real,
+            "NAT-D source hash must not match observed address"
+        );
+        let faked = nat_d_src_payload(a.spi_i, a.spi_r, a_new).body[4..].to_vec();
+        assert_eq!(sent, faked);
+        // DPD informational likewise.
+        let (mut a, _b, a_addr, _b_addr) = session_pair(true);
+        a.next_dpd = now;
+        a.child_deadline = Some(now + Duration::from_secs(3600));
+        a.ike_deadline = Some(now + Duration::from_secs(3600));
+        let out = a.tick(now);
+        assert_eq!(out.len(), 1);
+        let message = parse_message(&out[0].wire[4..]).unwrap();
+        let inner = sk_decrypt(&message, &a.keys.sk_ei).unwrap();
+        let sent = notify_data(&inner, NOTIFY_NAT_D_SRC).unwrap();
+        let real = nat_d_payload(NOTIFY_NAT_D_SRC, a.spi_i, a.spi_r, a_addr).body[4..].to_vec();
+        assert_ne!(sent, real, "DPD NAT-D source hash must stay faked");
     }
 
     #[tokio::test]

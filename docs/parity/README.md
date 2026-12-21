@@ -142,7 +142,10 @@ server brutal_debug not per-connection; OUT-21/IN-35
 multiplex brutal not set on protocol-wrapped underlay
 (no fd); OUT-22 `udp_gso` no-op (wire-identical);
 R2 `udp_connect` carried to metadata, no consumer;
-R5 host protect mandatory (awaiting user confirmation);
+R5 host protect mandatory + VPN-lifecycle fail-closed gate
+(user-confirmed intentional safety deviation 2026-12-22,
+decision-retained, no longer counted; real-device protect-
+false/revoke timing still device-pending, see diff-route R5);
 S2 auth-pending never surfaces (config-credential sync
 auth); S2 tunnelInfo.dns empty (negotiated DNS not
 retained); S2 network-quality not the official parallel
@@ -290,7 +293,8 @@ tailscale, tailcat, cloudflared, ebpf, SSTP (pending),
 plus S2/S4/C3/D27 tailscale parts. SBR-only supersets
 kept, not deviations: cns, xhttp, del_host (OUT-03,
 user nodes), ccm/ocm (removed in reF1nd, kept here),
-R5 host protect mandatory. Go-runtime-only faces with
+R5 host protect mandatory (decision-retained 2026-12-22,
+see R5 lifecycle addendum below). Go-runtime-only faces with
 no true Rust equivalent: S6 heap-dump, E13 pprof/knobs,
 E8 memory formula. C 16: 5 sandbox-closable, 6 partial,
 5 must real-device/privileged (Android ping, TCP Brutal
@@ -400,3 +404,24 @@ Addendum 2026-12-22 (reF1nd batch 13): EP7 IKEv2
 CBC/AH/ESN/transport/TCP/post-quantum, EP8 OpenConnect
 f5/pulse/nc + Fortinet PPP. Residual 29 -> 27
 (5/6/16/0) pending CI. NOT zero.
+
+Addendum 2026-12-22: user decided OUT-03 `del_host` and GEN-03 `w`/`y` durations are kept; both closed as decision-retained, no longer counted as residuals.
+
+Addendum 2026-12-22 (R5 protect lifecycle): user confirmed
+the mandatory host protect as an intentional safety
+deviation and adopted lifecycle-aware fail-closed gating
+(`sbffi_set_vpn_lifecycle`): RUNNING requires per-socket
+protect success before connect/send (false/missing blocks,
+no direct fallback), STOPPING refuses new dials,
+STOPPED/REVOKED allow direct only after host-confirmed
+route withdrawal, STARTING waits boundedly through
+transient protect failure when routes already capture
+egress and dials direct when routes are confirmed absent
+(first-start provider downloads precede the TUN stage).
+Seven-item table in `common/tests/protect_lifecycle.rs`;
+Android real-device protect-false/revoke/establish-race
+items remain device-pending (C-class evidence, not a
+counted deviation). R5 closed decision-retained; OUT-03 /
+GEN-03 already closed at ae4ecb8, not re-counted here.
+
+Addendum 2026-12-22 (OUT-09): anytls `client_metadata` default fixed to empty string (official plain-string zero value since sing-box 1.13.16 / 1.14.0-beta.5; the earlier `sing-anytls sing-box/<version>` default fingerprint is removed from outbound parse and provider link parse). Absent/null/explicit-empty -> empty, custom verbatim, wrong type GEN-02 error; parse + Settings-frame `client=` empty tests added, AnyTLS bidirectional Interop covers the wire path.

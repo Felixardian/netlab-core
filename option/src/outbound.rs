@@ -47,6 +47,36 @@ impl OutboundKind {
             OutboundKind::Bridge { .. } => "bridge",
         }
     }
+
+    /// DialerOptions.detour tag (option/outbound.go), when set.
+    pub fn detour(&self) -> Option<&str> {
+        let detour = match self {
+            OutboundKind::Direct { detour, .. }
+            | OutboundKind::Socks { detour, .. }
+            | OutboundKind::Shadowsocks { detour, .. }
+            | OutboundKind::Vless { detour, .. }
+            | OutboundKind::Vmess { detour, .. }
+            | OutboundKind::Trojan { detour, .. }
+            | OutboundKind::AnyTls { detour, .. }
+            | OutboundKind::ShadowTls { detour, .. }
+            | OutboundKind::Hysteria2 { detour, .. }
+            | OutboundKind::Tuic { detour, .. }
+            | OutboundKind::Ssh { detour, .. }
+            | OutboundKind::Http { detour, .. }
+            | OutboundKind::Naive { detour, .. }
+            | OutboundKind::Snell { detour, .. }
+            | OutboundKind::Hysteria { detour, .. }
+            | OutboundKind::Cns { detour, .. }
+            | OutboundKind::Tor { detour, .. } => detour,
+            OutboundKind::Block
+            | OutboundKind::Pass
+            | OutboundKind::Selector { .. }
+            | OutboundKind::UrlTest { .. }
+            | OutboundKind::LoadBalance { .. }
+            | OutboundKind::Bridge { .. } => return None,
+        };
+        detour.as_deref().filter(|d| !d.is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -760,15 +790,15 @@ fn parse_outbound_kind(
                     .get("min_idle_session")
                     .and_then(Value::as_i64)
                     .unwrap_or(0),
-                // Absent client_metadata gets a default
-                // fingerprint; explicit "" stays empty
-                // (option/anytls.go *string). Exact upstream
-                // DefaultClientMetadata string is a documented
-                // deviation; shape matches sing-anytls + sing-box.
-                client_metadata: match obj.get("client_metadata") {
-                    Some(v) if !v.is_null() => v.as_str().unwrap_or_default().to_string(),
-                    _ => format!("sing-anytls sing-box/{}", env!("CARGO_PKG_VERSION")),
-                },
+                // OUT-09: official client_metadata is a plain
+                // string (option/anytls.go) whose zero value is
+                // the default since sing-box 1.13.16 /
+                // 1.14.0-beta.5 — absent, null and explicit ""
+                // all send an empty client= in the Settings
+                // frame; a custom value is kept verbatim.
+                // Wrong JSON types are GEN-02 decode errors
+                // (inout_validate Str table).
+                client_metadata: get_str(obj, "client_metadata").unwrap_or_default(),
                 disable_reuse: get_bool(obj, "disable_reuse"),
                 tls,
                 detour: get_str(obj, "detour"),

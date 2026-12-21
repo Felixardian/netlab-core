@@ -60,7 +60,7 @@
 |差异及影响|桌面无宿主时 auto_detect 近乎 no-op；Android 上 protect 行为比官方更强制（配置没开也 protect）。|
 |测试/复现方法|桌面无宿主配 `"route":{"auto_detect_interface":true}` 切默认路由观察绑定；Android 宿主注册 protect 但配置不开 auto_detect，观察 socket 是否被 protect。|
 |是否确认偏差|已源码验证|
-|修复优先级/处理决定|P2；已销项（平台校验 parse 期报错；无宿主推送时 Linux/Android 按 /proc/net/route 自检测默认接口逐拨号绑定；残留：macOS/Windows 无自监听、protect 强制为有意偏差保留待用户确认）。|
+|修复优先级/处理决定|P2；已销项（平台校验 parse 期报错；无宿主推送时 Linux/Android 按 /proc/net/route 自检测默认接口逐拨号绑定；残留：macOS/Windows 无自监听）。protect 强制 2026-12-22 用户确认保留并升级为生命周期感知 Fail-Closed（有意安全差异，不再计残留）：宿主经 `sbffi_set_vpn_lifecycle`/JNI `nativeSetVpnLifecycle` 报告 STARTING/RUNNING/STOPPING/STOPPED/REVOKED + 路由撤销确认；RUNNING 时每 socket 在 connect/send 前独立 protect，false/缺回调即阻断、无直连回退；STOPPING 停新拨号；STOPPED/REVOKED 仅路由确认撤销后允许直连；STARTING 路由已捕获（reload 旧 TUN）时要求 protect 成功、瞬时失败有界等待后报错，路由确认不存在（首启 provider 先于 TUN 下载）时直连。未报告生命周期的宿主保持旧行为。七项测试表 `common/tests/protect_lifecycle.rs`（mock protector + loopback，含阻断拨号不到达 listener、并发逐 socket）；真机项待验：Android 活 TUN 下 protect 返回 false 的阻断、revoke 路由撤销时序、reload establish 竞态。|
 
 ### R6 default_interface/default_mark 平台校验时机与静默不绑定
 |字段|内容|

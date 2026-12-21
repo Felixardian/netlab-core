@@ -357,6 +357,15 @@ impl Engine {
         }
         let timeout = Duration::from_millis(timeout_ms as u64);
         let started = Instant::now();
+        // Same probe gates as batch probing (engine-wide 10,
+        // 2 per detour front): a panel single-node test must
+        // not stack on top of a running batch through the
+        // same front proxy.
+        let _detour_permit = match self.probe_detour_gate(name) {
+            Some(gate) => gate.acquire_owned().await.ok(),
+            None => None,
+        };
+        let _permit = self.probe_gate.clone().acquire_owned().await.ok();
         match self.probe_timeout(name, &url, timeout).await {
             Ok(delay) => {
                 self.manual_delays

@@ -309,6 +309,16 @@ int32_t sbffi_update_default_interface(SbService *service,
                                        int32_t interface_type,
                                        int32_t is_expensive,
                                        int32_t is_constrained, char **err_out);
+/* VPN lifecycle for the fail-closed protect gate (R5):
+ * state 0 unmanaged, 1 starting, 2 running, 3 stopping,
+ * 4 stopped, 5 revoked; routes_withdrawn != 0 confirms VPN
+ * routes no longer capture egress. Takes no service lock
+ * (service may be NULL): safe inside open_tun / during a
+ * blocking start/stop. Running requires protect_socket
+ * success per socket; stopping refuses new dials;
+ * stopped/revoked allow direct only when routes_withdrawn. */
+int32_t sbffi_set_vpn_lifecycle(SbService *service, int32_t state,
+                                int32_t routes_withdrawn, char **err_out);
 int32_t sbffi_send_notification(SbService *service, const char *identifier,
                                 const char *type_name, int32_t type_id,
                                 const char *title, const char *body,

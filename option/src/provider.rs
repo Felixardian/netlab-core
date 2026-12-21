@@ -3377,7 +3377,9 @@ pub(crate) fn parse_link(line: &str) -> Result<Outbound, ConfigError> {
                     idle_session_check_interval: None,
                     idle_session_timeout: None,
                     min_idle_session: 0,
-                    client_metadata: format!("sing-anytls sing-box/{}", env!("CARGO_PKG_VERSION")),
+                    // OUT-09: no default fingerprint; official
+                    // client_metadata zero value is "".
+                    client_metadata: String::new(),
                     disable_reuse: false,
                     tls: Some(TlsOptions {
                         enabled: true,

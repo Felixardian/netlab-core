@@ -321,16 +321,37 @@ fn direct_override_and_network_scope() {
 
 #[test]
 fn anytls_metadata_and_http_h3_congestion() {
-    let options = option::parse(
-        r#"{"outbounds":[{"type":"anytls","tag":"proxy","server":"127.0.0.1","server_port":1,
-                          "password":"p","tls":{"enabled":true}}]}"#,
-    )
-    .unwrap();
-    match &options.outbounds[0].kind {
-        option::OutboundKind::AnyTls {
-            client_metadata, ..
-        } => assert!(!client_metadata.is_empty()),
-        other => panic!("unexpected kind {other:?}"),
+    // OUT-09: official client_metadata is a plain string with
+    // zero-value default (sing-box 1.13.16 / 1.14.0-beta.5+):
+    // absent, null and explicit "" all parse to empty, a custom
+    // value is kept verbatim, wrong types are GEN-02 errors.
+    let metadata_of = |extra: &str| -> String {
+        let options = option::parse(&format!(
+            r#"{{"outbounds":[{{"type":"anytls","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "password":"p",{extra}"tls":{{"enabled":true}}}}]}}"#
+        ))
+        .unwrap();
+        match &options.outbounds[0].kind {
+            option::OutboundKind::AnyTls {
+                client_metadata, ..
+            } => client_metadata.clone(),
+            other => panic!("unexpected kind {other:?}"),
+        }
+    };
+    assert_eq!(metadata_of(""), "");
+    assert_eq!(metadata_of(r#""client_metadata":null,"#), "");
+    assert_eq!(metadata_of(r#""client_metadata":"","#), "");
+    assert_eq!(
+        metadata_of(r#""client_metadata":"my-client/1.0","#),
+        "my-client/1.0"
+    );
+    for bad in ["123", "true", "{}", "[]"] {
+        let err = parse_err(&format!(
+            r#"{{"outbounds":[{{"type":"anytls","tag":"proxy","server":"127.0.0.1","server_port":1,
+                          "password":"p","client_metadata":{bad},
+                          "tls":{{"enabled":true}}}}]}}"#
+        ));
+        assert!(err.contains("client_metadata"), "{bad}: {err}");
     }
     let options = option::parse(
         r#"{"outbounds":[{"type":"anytls","tag":"proxy","server":"127.0.0.1","server_port":1,

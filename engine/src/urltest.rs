@@ -52,8 +52,16 @@
 //!
 //! Deviations (explicit): multiplex warm-up probe not ported,
 //! per-probe timeout instead of one overall context deadline
-//! for group checks, nested batches use their own concurrency
-//! pool instead of one shared batch of 10.
+//! for group checks. Probe concurrency is one engine-wide
+//! batch of 10 (urltest loops, clash group delay and provider
+//! health share it instead of stacking pools), and members
+//! sharing a detour front proxy probe at most 2 at a time:
+//! every detour probe is a fresh CONNECT + node handshake
+//! through the single front, and a flat 10-wide burst EOFs
+//! the front and races Vision splice switches (device
+//! report; pooled AnyTLS and non-detour probes unaffected).
+//! One fresh-dial retry with backoff on TLS-decrypt / dial
+//! EOF-reset within the probe budget.
 
 use crate::Engine;
 use common::{msg, split_host_port, CoreError, Target};
@@ -691,6 +699,23 @@ impl Engine {
         })
     }
 
+    /// Probe gate for a member's detour (front proxy), when
+    /// its leaf dials through one. Keyed by the resolved
+    /// detour leaf so groups naming the same front share it.
+    pub(crate) fn probe_detour_gate(&self, member: &str) -> Option<Arc<tokio::sync::Semaphore>> {
+        let leaf = self.resolve_group(member, 0).ok()?;
+        let detour = self.kind_clone(&leaf)?.detour()?.to_string();
+        let front = self.resolve_group(&detour, 0).unwrap_or(detour);
+        Some(
+            self.probe_detour_gates
+                .lock()
+                .unwrap()
+                .entry(front)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(2)))
+                .clone(),
+        )
+    }
+
     async fn probe_leaves(
         self: &Arc<Self>,
         members: &[String],
@@ -698,7 +723,13 @@ impl Engine {
         timeout: Duration,
         on_result: &(dyn Fn(&str, Option<u16>) + Send + Sync),
     ) -> HashMap<String, Option<u16>> {
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(10));
+        // Engine-wide gate, not per-batch: urltest loops,
+        // clash group delay and provider health checks each
+        // used to run their own pool of 10, stacking to 30+
+        // concurrent fresh handshakes through one detour
+        // front proxy (device: CONNECT EOF + Vision
+        // tls-decrypt en masse, pooled AnyTLS unaffected).
+        let semaphore = self.probe_gate.clone();
         let mut set = tokio::task::JoinSet::new();
         // A member listed twice (direct tag + provider node, or
         // two providers carrying the same node) must not burn
@@ -709,7 +740,17 @@ impl Engine {
             let member = member.clone();
             let url = url.to_string();
             let semaphore = semaphore.clone();
+            let detour_gate = self.probe_detour_gate(member.as_str());
             set.spawn(async move {
+                // Detour gate first (2 per front proxy): a
+                // member queued on its front must not hold an
+                // engine-wide slot and starve other members.
+                // Queueing happens before probe_timeout, so
+                // the per-probe budget is not burned waiting.
+                let _detour_permit = match &detour_gate {
+                    Some(gate) => gate.clone().acquire_owned().await.ok(),
+                    None => None,
+                };
                 let _permit = semaphore.acquire_owned().await.ok();
                 // Log the failure reason: silently dropping it
                 // made "many nodes cannot be speed-tested"
@@ -1281,10 +1322,22 @@ impl Engine {
             match tokio::time::timeout(remaining, probe).await {
                 Ok(Ok(marks)) => break marks,
                 Ok(Err(error)) => {
-                    let retryable = error.to_string().contains("cannot decrypt");
+                    // Decrypt failures (splice race) and dial
+                    // EOF/reset (front proxy shedding a CONNECT
+                    // under load) are transient: one fresh-dial
+                    // retry after a short backoff, instead of
+                    // immediately re-hammering the same front.
+                    let text = error.to_string();
+                    let retryable = text.contains("cannot decrypt")
+                        || (text.starts_with("dial:")
+                            && (text.contains("EOF")
+                                || text.contains("eof")
+                                || text.contains("connection reset")
+                                || text.contains("Connection reset")
+                                || text.contains("broken pipe")));
                     if attempt == 1
                         && retryable
-                        && timeout.saturating_sub(start.elapsed()) > Duration::from_millis(500)
+                        && timeout.saturating_sub(start.elapsed()) > Duration::from_millis(900)
                     {
                         let vision = self
                             .vision_diags
@@ -1303,6 +1356,7 @@ impl Engine {
                                 start.elapsed().as_millis()
                             ),
                         );
+                        tokio::time::sleep(Duration::from_millis(400)).await;
                         continue;
                     }
                     return Err(error);

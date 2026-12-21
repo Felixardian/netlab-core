@@ -283,3 +283,37 @@ pub unsafe extern "C" fn sbffi_send_notification(
         std::ptr::null_mut(),
     )
 }
+
+/// Report the host VPN lifecycle for the R5 fail-closed
+/// protect gate (`common::platform`): state 0 unmanaged,
+/// 1 starting, 2 running, 3 stopping, 4 stopped, 5 revoked;
+/// `routes_withdrawn` non-zero confirms VPN routes no longer
+/// capture egress (direct allowed in stopped/revoked, and in
+/// starting before first establish). Deliberately takes no
+/// service lock and ignores `service` (may be NULL): the host
+/// must report `running` from inside the `open_tun` callback
+/// and `stopping` while a start/stop call holds the service
+/// lock, so locking here would deadlock. The state is
+/// process-wide, like the protector registry.
+#[no_mangle]
+pub unsafe extern "C" fn sbffi_set_vpn_lifecycle(
+    _service: *mut SbService,
+    state: i32,
+    routes_withdrawn: i32,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    guard(err_out, || {
+        let Some(lifecycle) = common::VpnLifecycle::from_code(state) else {
+            return fail(
+                err_out,
+                SBFFI_INVALID,
+                format!("unknown VPN lifecycle state: {state}"),
+            );
+        };
+        common::set_vpn_lifecycle(common::VpnProtectState {
+            lifecycle,
+            routes_withdrawn: routes_withdrawn != 0,
+        });
+        SBFFI_OK
+    })
+}

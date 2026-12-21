@@ -325,3 +325,43 @@ pub(crate) fn Java_com_sbr_box_core_SingBoxNative_nativeUpdateDefaultInterface_i
         })
     });
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_sbr_box_core_SingBoxNative_nativeSetVpnLifecycle(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    state: jint,
+    routes_withdrawn: jboolean,
+) {
+    jni_guard(env.get_raw() as usize, (), move || {
+        Java_com_sbr_box_core_SingBoxNative_nativeSetVpnLifecycle_impl(
+            env,
+            _class,
+            handle,
+            state,
+            routes_withdrawn,
+        )
+    })
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn Java_com_sbr_box_core_SingBoxNative_nativeSetVpnLifecycle_impl(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    state: jint,
+    routes_withdrawn: jboolean,
+) {
+    // No service lock in sbffi_set_vpn_lifecycle: safe from
+    // inside openTun and while start/stop blocks another
+    // thread. Handle may be 0 before nativeCreate.
+    call_void(&mut env, |err| unsafe {
+        sbffi_set_vpn_lifecycle(
+            service(handle),
+            state,
+            i32::from(routes_withdrawn != 0),
+            err,
+        )
+    });
+}

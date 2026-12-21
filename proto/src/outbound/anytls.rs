@@ -901,6 +901,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_frame_empty_client_metadata() {
+        // OUT-09: default (empty) client_metadata must reach the
+        // wire as `client=` with nothing after it, not a default
+        // fingerprint. First write prepends the Settings frame.
+        let client = Arc::new(AnyTlsClient::new(AnyTlsParams {
+            password: "pw".into(),
+            client_metadata: String::new(),
+            idle_check_interval: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(30),
+            min_idle_session: 0,
+            disable_reuse: false,
+        }));
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        let session = client.new_session(Box::pin(client_side));
+        let _stream = session.open_stream(&target()).await.unwrap();
+        let mut header = [0u8; FRAME_OVERHEAD];
+        tokio::time::timeout(Duration::from_secs(5), server_side.read_exact(&mut header))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(header[0], CMD_SETTINGS);
+        assert_eq!(u32::from_be_bytes(header[1..5].try_into().unwrap()), 0);
+        let len = u16::from_be_bytes(header[5..7].try_into().unwrap()) as usize;
+        let mut payload = vec![0u8; len];
+        server_side.read_exact(&mut payload).await.unwrap();
+        let payload = String::from_utf8(payload).unwrap();
+        assert!(
+            payload.starts_with("client=\npadding-md5="),
+            "settings payload: {payload:?}"
+        );
+        assert!(payload.ends_with("\nv=2"), "settings payload: {payload:?}");
+        session.close();
+    }
+
+    #[tokio::test]
     async fn close_closes_underlying_connection() {
         let client = client();
         let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);

@@ -57,6 +57,13 @@
 //!     external fun nativeUpdateDefaultInterface(handle: Long,
 //!         name: String, index: Int, type: Int,
 //!         expensive: Boolean, constrained: Boolean)
+//!     // R5 fail-closed protect gate: state 1 starting /
+//!     // 2 running / 3 stopping / 4 stopped / 5 revoked;
+//!     // routesWithdrawn confirms VPN routes no longer
+//!     // capture egress. No service lock: safe inside
+//!     // openTun and during blocking start/stop.
+//!     external fun nativeSetVpnLifecycle(handle: Long,
+//!         state: Int, routesWithdrawn: Boolean)
 //!     // SBR ui_* transforms (batches 1-2); add returns JSON
 //!     // {"config","added","skipped"}, subscription apply returns
 //!     // {"config","tags","added","skipped","warnings"}.

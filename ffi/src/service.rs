@@ -247,6 +247,20 @@ impl ServiceInner {
             .build()
             .map_err(|e| format!("startup stage runtime: create failed: {e}"))?;
         self.install_protector();
+        // R5: a host that reports VPN lifecycle gets Starting
+        // for the start window, preserving its routes-capture
+        // knowledge (first start: routes absent, provider
+        // downloads dial direct; reload over a live TUN:
+        // routes capture, protect required). The host flips
+        // to Running inside open_tun after establish. Hosts
+        // that never report (Unmanaged) are untouched.
+        let vpn_state = common::vpn_lifecycle();
+        if vpn_state.lifecycle != common::VpnLifecycle::Unmanaged {
+            common::set_vpn_lifecycle(common::VpnProtectState {
+                lifecycle: common::VpnLifecycle::Starting,
+                routes_withdrawn: vpn_state.routes_withdrawn,
+            });
+        }
         engine.logger().log_tagged(
             common::LogLevel::Info,
             "ffi",
@@ -280,6 +294,19 @@ impl ServiceInner {
                 Ok(())
             }
             Err(error) => {
+                // R5: failed start fails closed. Routes are
+                // only as withdrawn as the host last confirmed
+                // (a TUN established before the failure keeps
+                // capturing until the host closes it and
+                // reports Stopped + withdrawn).
+                let vpn_state = common::vpn_lifecycle();
+                if vpn_state.lifecycle != common::VpnLifecycle::Unmanaged {
+                    common::set_vpn_lifecycle(common::VpnProtectState {
+                        lifecycle: common::VpnLifecycle::Stopped,
+                        routes_withdrawn: vpn_state.routes_withdrawn
+                            && vpn_state.lifecycle != common::VpnLifecycle::Running,
+                    });
+                }
                 self.clear_own_protector();
                 common::set_auto_detect_interface(false);
                 common::set_bind_interface(None);
@@ -304,6 +331,18 @@ impl ServiceInner {
     }
 
     pub(crate) fn stop(&mut self) {
+        // R5: refuse new dials from the moment stop begins
+        // (host-managed lifecycle only). The host confirms
+        // routes withdrawn after closing the TUN fd and
+        // reports Stopped + withdrawn; until then the gate
+        // stays closed.
+        let vpn_state = common::vpn_lifecycle();
+        if vpn_state.lifecycle != common::VpnLifecycle::Unmanaged {
+            common::set_vpn_lifecycle(common::VpnProtectState {
+                lifecycle: common::VpnLifecycle::Stopping,
+                routes_withdrawn: vpn_state.routes_withdrawn,
+            });
+        }
         // Bounded stop: tun shutdown + runtime drain share a
         // hard budget so the host UI thread calling stop never
         // waits on stuck connections/downloads/tasks.
@@ -349,6 +388,21 @@ impl ServiceInner {
             self.tun_handles.clear();
         }
         self.clear_own_protector();
+        // R5: kernel stop alone does not prove the host TUN
+        // routes are gone, so Stopped keeps routes_withdrawn
+        // only when the host had already confirmed absence
+        // (proxy/no-TUN). Otherwise direct stays blocked
+        // until the host reports Stopped + withdrawn after
+        // closing the TUN fd. Reload re-enters start() right
+        // after, which moves Stopped -> Starting preserving
+        // this flag (capture-active reload requires protect).
+        let vpn_state = common::vpn_lifecycle();
+        if vpn_state.lifecycle != common::VpnLifecycle::Unmanaged {
+            common::set_vpn_lifecycle(common::VpnProtectState {
+                lifecycle: common::VpnLifecycle::Stopped,
+                routes_withdrawn: vpn_state.routes_withdrawn,
+            });
+        }
         common::set_auto_detect_interface(false);
         common::set_bind_interface(None);
         common::set_default_mark(0);
