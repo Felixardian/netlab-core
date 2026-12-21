@@ -311,7 +311,10 @@ def run_auth_case(rust_bin, work, pki, echo, auth,
                         ["ip", "route", "show", "table", "all"],
                         ["sysctl", "net.ipv4.conf.all.rp_filter",
                          "net.ipv4.conf.lo.rp_filter"],
-                        ["ss", "-tan"]):
+                        ["ss", "-tan"],
+                        ["iptables", "-L", "-v", "-n"],
+                        ["ip", "route", "get", "10.10.0.1",
+                         "from", "10.99.0.1"]):
                 proc = sudo(cmd, check=False)
                 log(f"data-check failure dump $ {' '.join(cmd)}:\n"
                     f"{proc.stdout[-3000:]}{proc.stderr[-500:]}")
