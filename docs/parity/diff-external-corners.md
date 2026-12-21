@@ -66,6 +66,16 @@ close that in the same batch.
 
 ## X4 TLS 1.0/1.1 — optional legacy backend (default off)
 
+Status: `IMPLEMENTED_LINUX_LOCAL_VERIFIED_ANDROID_UNVERIFIED`
+— implemented behind the opt-in feature and verified by
+local Linux tests (below); the tls-contract CI job that now
+gates the feature has not yet had a green GitHub run at
+this wording, and Android is unverified (the Android/ffi
+build does not enable `legacy-tls`, and vendored-OpenSSL
+Android cross-compilation has not been verified). Update
+the status token only with CI/Android evidence in hand;
+the Android-unverified part stays until then.
+
 Official: `min_version`/`max_version` accept `1.0,1.1,1.2,1.3`
 (`option/tls.go` enum, `common/tls/config.go` ParseTLSVersion maps
 to Go `VersionTLS10/11`); the Go stack can negotiate them when
@@ -89,6 +99,30 @@ and ShadowTLS camouflage (TLS 1.2+ by construction).
 Impact: default builds behave exactly as before (explicit
 error); legacy-server configs negotiate only in builds that
 opt into the feature.
+Evidence/gate: `.github/workflows/tls-contract.yaml` job
+`legacy-tls` (clippy + tls_contract + full transport lib
+tests with `--features legacy-tls`; the openssl s_server
+interop row is forced, not skippable, via
+`NC_REQUIRE_OPENSSL_S_SERVER=1`). Test rows
+(`transport/src/legacy_tls.rs`): TLS 1.0/1.1 client+server
+loopback with CBC suite and data flow, system
+`openssl s_server -tls1/-tls1_1` interop, legacy range
+(1.0-1.3 / 1.0-unbounded / 1.1-1.3) negotiating TLS 1.3
+(insecure and roots-verified), wrong-certificate rejection
+(untrusted CA and name mismatch at 1.1 and negotiated 1.3),
+certificate-pin rejection with `insecure` set (both pin
+forms; correct pin accepts), and the security-level scope
+row: a weak certificate (RSA-1024/SHA1) accepted at
+explicit TLS 1.0 is rejected when a 1.0-1.3 range actually
+negotiates TLS 1.3 — in insecure, correct-pin, and roots
+modes, and likewise RSA-2048/SHA1-signed and
+RSA-1024/SHA256-signed peers — because security level 0
+exists for TLS 1.0/1.1 and must not relax a TLS 1.3
+handshake (guard: `reject_weak_peer_chain_at_tls13`;
+negotiated 1.0-1.2 keeps the explicitly configured legacy
+tolerance). Evidence layer: local Linux loopback +
+s_server interop; not official-binary interop, not
+Android/device.
 
 ## X5 curve_preferences — partial
 
@@ -290,7 +324,7 @@ stated deviation, never a silent drop.
 | X1 QPACK dynamic | closed | dynamic-table codec + h3 wiring (s5-misc) |
 | X2 REALITY HRR | outcome-aligned explicit error | official also fails HRR under REALITY; plain HRR hazards noted in X2 |
 | X3 ShadowTLS v3 TLS 1.2 fallback | **Resolved 2026-12-21** | hand-written TLS 1.2 client branch + inbound HMAC switch point (9f7b673/6d7a2f3/3a27b30, CI 50767928097 green); limits: HRR/CBC/P-521/client-cert explicit error, real camouflage servers unverified |
-| X4 TLS 1.0/1.1 | optional feature | `legacy-tls` vendored OpenSSL 3 backend, default off; explicit error naming the feature otherwise |
+| X4 TLS 1.0/1.1 | optional feature | `IMPLEMENTED_LINUX_LOCAL_VERIFIED_ANDROID_UNVERIFIED`: `legacy-tls` vendored OpenSSL 3 backend, default off, gated by tls-contract `legacy-tls` CI job (first green run pending at this wording); explicit error naming the feature otherwise; Android unverified |
 | X5 curve_preferences | partial, no silent narrowing | P521/MLKEM explicit error client+server (mixed lists too) |
 | X6 disable_sni | **Resolved 2026-12-21** | QUIC enable_sni=false; ECH+disable_sni QUIC explicit error (limit) |
 | X7 SSH host_key_algorithms | aligned | error timing/text only |

@@ -61,3 +61,49 @@ jobs:
         run: cargo test -p sing-box-transport --test tls_contract --features boring-utls
       - name: Compile and test BoringSSL-backed uTLS path
         run: cargo test -p sing-box-transport --lib --features boring-utls
+
+  legacy-tls:
+    # Optional TLS 1.0/1.1 backend (transport feature
+    # `legacy-tls`, default off; vendored OpenSSL 3). This
+    # job is the only CI gate that compiles that feature:
+    # the main CI clippy/test jobs run default features, so
+    # without it legacy_tls.rs can rot uncompiled. It covers
+    # TLS 1.0/1.1 client+server loopback, the legacy range
+    # negotiating up to TLS 1.3, wrong/weak certificate and
+    # certificate-pin rejection (including: a 1.0-1.3 range
+    # that actually negotiates 1.3 must not inherit the
+    # security-level-0 relaxation), and openssl s_server
+    # interop. Linux only: the Android build does not enable
+    # this feature and vendored-OpenSSL Android
+    # cross-compilation is unverified (docs/tls-parity.md).
+    name: Optional OpenSSL legacy TLS 1.0/1.1 contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tls-contract-legacy-tls
+      - name: Vendored OpenSSL build tools + s_server interop binary
+        # openssl-src builds vendored OpenSSL with perl/make/cc;
+        # the s_server interop test shells out to the system
+        # openssl binary and skips when it is missing, so fail
+        # loudly here instead of silently losing that row.
+        run: |
+          perl --version | head -2
+          make --version | head -1
+          cc --version | head -1
+          openssl version
+      - name: Clippy on legacy-tls feature (default-feature CI never sees it)
+        run: cargo clippy -p sing-box-transport --all-targets --features legacy-tls -- -D warnings
+      - name: Run TLS contract tests on OpenSSL legacy path
+        run: cargo test -p sing-box-transport --test tls_contract --features legacy-tls
+      - name: Compile and test OpenSSL legacy path (1.0/1.1, 1.3 range, weak/wrong cert, pin, s_server)
+        env:
+          # Turn the s_server test's missing-binary skip into
+          # a failure in CI (see legacy_tls.rs tests).
+          NC_REQUIRE_OPENSSL_S_SERVER: "1"
+        run: cargo test -p sing-box-transport --lib --features legacy-tls

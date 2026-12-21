@@ -195,7 +195,9 @@ transports and external-process fields; OUT-14 http
 R2 `tls_spoof`; S2 tailscale ssh/taildrop send;
 S4 derp verify against real tailscale/tailcat;
 X2 REALITY HelloRetryRequest; X4 TLS 1.0/1.1 (optional
-`legacy-tls` feature, default off); X5 curve_preferences
+`legacy-tls` feature, default off;
+`IMPLEMENTED_LINUX_LOCAL_VERIFIED_ANDROID_UNVERIFIED`, see
+diff-external-corners X4); X5 curve_preferences
 P521/X25519MLKEM768 (mixed lists error naming them);
 X9 v2ray-plugin
 `mode=quic`; GEN-01 official fields Rust does not model

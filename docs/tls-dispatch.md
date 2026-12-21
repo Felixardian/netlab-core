@@ -81,6 +81,19 @@ certificate-pin are checked even with `insecure`; bare
 in config. The validator rejects a handshake whose backend
 reports verification was skipped under any other policy.
 
+Legacy security-level scope: the OpenSSL legacy backend
+lowers the security level to 0 on its per-connection context
+so TLS 1.0/1.1 can negotiate, but a legacy range that
+actually negotiates TLS 1.3 must not inherit that
+relaxation — weak peer keys/signatures (RSA < 2048,
+EC < 256-bit, MD5/SHA1/SHA224 chain signatures) are rejected
+at negotiated TLS 1.3 in every verification mode, including
+`insecure` and correct-pin. The feature is gated in CI by
+the tls-contract `legacy-tls` job; its status is
+`IMPLEMENTED_LINUX_LOCAL_VERIFIED_ANDROID_UNVERIFIED`
+(Android does not enable the feature; see
+docs/parity/diff-external-corners.md X4).
+
 Audit evidence for why this layer exists:
 docs/tls13-version-audit.md. Consistency matrix:
 docs/tls-parity.md.
