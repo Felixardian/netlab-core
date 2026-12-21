@@ -163,6 +163,13 @@ pub struct Engine {
     pub(crate) providers_state: Mutex<HashMap<String, provider::ProviderState>>,
     pub(crate) providers_updating: Mutex<HashMap<String, std::time::Instant>>,
     pub(crate) providers_started: std::sync::atomic::AtomicBool,
+    /// Set when start_providers finishes its initial load
+    /// (success or failure); NTP first sync through a
+    /// provider-dependent detour waits on this instead of
+    /// resolving against not-yet-loaded provider nodes.
+    /// Reset by close_providers for the next generation.
+    pub(crate) providers_initial_loaded: std::sync::atomic::AtomicBool,
+    pub(crate) providers_initial_notify: tokio::sync::Notify,
     /// Cancellation generation for provider background tasks and
     /// in-flight fetches (reF1nd remote.go ctx/cancel on Close).
     /// close_providers cancels the current generation; a later

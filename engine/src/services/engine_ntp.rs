@@ -8,6 +8,21 @@ impl Engine {
     /// sing `common/ntp` Service.Start: first sync blocks
     /// (failure only logs "initialize time"), then the ticker
     /// loop re-syncs every interval on a fixed grid.
+    ///
+    /// Exception: a detour resolving through provider nodes
+    /// (selector/urltest/loadbalance bound to a local/remote
+    /// provider, a `<provider>/<node>` tag, or a chain ending
+    /// in one) cannot sync during the services stage, because
+    /// providers initial-load after services in startup order
+    /// and the group would resolve to Compatible/unknown.
+    /// The first sync (and ticker) then wait for the provider
+    /// initial load instead of failing and only recovering on
+    /// the first interval tick. Inline providers load at
+    /// construction, so they never defer. Waiting here would
+    /// deadlock the sequential startup, hence the spawn; in
+    /// the full startup the sync runs as soon as the provider
+    /// stage finishes, before inbounds accept traffic in
+    /// practice. close_ntp cancels the wait.
     pub(crate) async fn start_ntp(self: &Arc<Self>) {
         // Fresh Close generation; a previous ticker (restart
         // without an intervening close) is stopped first.
@@ -15,6 +30,92 @@ impl Engine {
         if let Some(previous) = self.ntp_close.lock().unwrap().replace(close.clone()) {
             previous.close();
         }
+        if !self.providers_initial_loaded() && self.ntp_detour_waits_for_providers() {
+            self.log_tagged(
+                LogLevel::Info,
+                "ntp",
+                "first sync deferred until provider initial load (detour resolves through provider nodes)",
+            );
+            let engine = self.clone();
+            common::spawn_scoped(async move {
+                tokio::select! {
+                    _ = close.closed_wait() => return,
+                    _ = engine.wait_providers_initial_loaded() => {}
+                }
+                if close.is_closed() {
+                    return;
+                }
+                engine.ntp_first_sync_and_ticker(close).await;
+            });
+            return;
+        }
+        self.ntp_first_sync_and_ticker(close).await;
+    }
+
+    /// Whether the configured NTP detour can only resolve
+    /// once local/remote providers have initial-loaded.
+    pub(crate) fn ntp_detour_waits_for_providers(&self) -> bool {
+        let Some(detour) = self.options.ntp.detour.as_deref() else {
+            return false;
+        };
+        fn waits(engine: &Engine, tag: &str, visited: &mut Vec<String>) -> bool {
+            if visited.iter().any(|seen| seen == tag) {
+                return false;
+            }
+            visited.push(tag.to_string());
+            let pending = |provider: &option::Provider| {
+                !matches!(provider.kind, option::ProviderKind::Inline { .. })
+            };
+            // `<provider>/<node>` (or the provider tag itself)
+            // of a not-yet-loaded provider.
+            if engine.options.providers.iter().any(|provider| {
+                pending(provider)
+                    && (tag == provider.tag
+                        || tag
+                            .strip_prefix(&provider.tag)
+                            .is_some_and(|rest| rest.starts_with('/')))
+            }) {
+                return true;
+            }
+            match engine.kind_clone(tag) {
+                Some(
+                    OutboundKind::Selector {
+                        outbounds, group, ..
+                    }
+                    | OutboundKind::UrlTest {
+                        outbounds, group, ..
+                    }
+                    | OutboundKind::LoadBalance {
+                        outbounds, group, ..
+                    },
+                ) => {
+                    let bound_pending = engine.options.providers.iter().any(|provider| {
+                        pending(provider)
+                            && (group.use_all_providers
+                                || group.providers.iter().any(|bound| bound == &provider.tag))
+                    });
+                    bound_pending
+                        || outbounds
+                            .iter()
+                            .any(|member| waits(engine, member, visited))
+                }
+                Some(kind) => {
+                    option::outbound_detour(&kind).is_some_and(|next| waits(engine, next, visited))
+                }
+                None => match engine.endpoint_clone(tag) {
+                    Some(endpoint) => endpoint
+                        .detour()
+                        .is_some_and(|next| waits(engine, next, visited)),
+                    // Unknown tag: could be a provider node that
+                    // does not exist until initial load.
+                    None => engine.options.providers.iter().any(pending),
+                },
+            }
+        }
+        waits(self, detour, &mut Vec::new())
+    }
+
+    async fn ntp_first_sync_and_ticker(self: &Arc<Self>, close: Arc<NtpClose>) {
         match self.ntp_update().await {
             Ok(_) => self.log_tagged(
                 LogLevel::Info,

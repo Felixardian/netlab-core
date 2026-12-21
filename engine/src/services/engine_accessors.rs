@@ -236,9 +236,10 @@ impl Engine {
                         .into(),
                 );
             }
-            // external_ui download runs in the background at
-            // clash_api start and never blocks startup (see
-            // module docs); without external_controller the
+            // external_ui downloads synchronously at clash_api
+            // start (upstream; bounded only by the opt-in
+            // external_ui_download_timeout); without
+            // external_controller the
             // clash API (and its UI) is simply not served,
             // as upstream only constructs the server then.
         }

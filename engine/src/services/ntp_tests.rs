@@ -128,3 +128,101 @@ async fn close_hook_stops_ticker_loop() {
     assert_eq!(requests.load(Ordering::SeqCst), settled);
     server_task.abort();
 }
+
+#[test]
+fn detour_provider_dependency_detection() {
+    // N3: first sync defers only when the detour can resolve
+    // through not-yet-loaded (local/remote) provider nodes.
+    let waits = |config: &str| {
+        let engine = Engine::new(option::parse(config).unwrap());
+        engine.ntp_detour_waits_for_providers()
+    };
+    let remote = r#""providers":[{"type":"remote","tag":"p",
+        "url":"http://127.0.0.1:9/sub","update_interval":"-1s"}]"#;
+    // Direct detour with an unrelated remote provider: no wait.
+    assert!(!waits(&format!(
+        r#"{{"ntp":{{"enabled":true,"detour":"direct"}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],{remote}}}"#
+    )));
+    // Provider node tag directly.
+    assert!(waits(&format!(
+        r#"{{"ntp":{{"enabled":true,"detour":"p/node"}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],{remote}}}"#
+    )));
+    // Selector bound to the remote provider.
+    assert!(waits(&format!(
+        r#"{{"ntp":{{"enabled":true,"detour":"sel"}},
+            "outbounds":[{{"type":"direct","tag":"direct"}},
+                         {{"type":"selector","tag":"sel","providers":["p"]}}],
+            {remote}}}"#
+    )));
+    // Leaf whose own detour chain ends in a provider-bound group.
+    assert!(waits(&format!(
+        r#"{{"ntp":{{"enabled":true,"detour":"leaf"}},
+            "outbounds":[{{"type":"socks","tag":"leaf","server":"127.0.0.1",
+                           "server_port":1080,"detour":"sel"}},
+                         {{"type":"selector","tag":"sel","use_all_providers":true}}],
+            {remote}}}"#
+    )));
+    // Inline providers load at construction: never defer.
+    assert!(!waits(
+        r#"{"ntp":{"enabled":true,"detour":"sel"},
+            "outbounds":[{"type":"selector","tag":"sel","providers":["p"]}],
+            "providers":[{"type":"inline","tag":"p","outbounds":[
+                {"type":"socks","tag":"node","server":"127.0.0.1","server_port":1080}]}]}"#
+    ));
+    // No detour: never defer.
+    assert!(!waits(&format!(
+        r#"{{"ntp":{{"enabled":true}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],{remote}}}"#
+    )));
+}
+
+#[tokio::test]
+async fn first_sync_waits_for_provider_initial_load() {
+    // N3: detour is a local-provider node that does not exist
+    // during the services stage. start_ntp must not attempt
+    // (and fail) the first sync before start_providers; the
+    // sync runs right after initial load instead of waiting
+    // for the first interval tick (1h here).
+    let dir = std::env::temp_dir().join(format!("netlab-ntp-provider-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sub.json");
+    std::fs::write(
+        &path,
+        r#"{"outbounds":[{"type":"socks","tag":"node",
+            "server":"127.0.0.1","server_port":9}]}"#,
+    )
+    .unwrap();
+    let config = format!(
+        r#"{{"log":{{"disabled":true}},
+            "ntp":{{"enabled":true,"server":"127.0.0.1","server_port":123,
+                    "interval":"1h","detour":"p/node"}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],
+            "providers":[{{"type":"local","tag":"p","path":{}}}]}}"#,
+        serde_json::to_string(&path.to_string_lossy()).unwrap()
+    );
+    let engine = Arc::new(Engine::new(option::parse(&config).unwrap()));
+    engine.start_ntp().await;
+    // Deferred: no attempt yet (pre-fix this already recorded
+    // "unknown outbound: p/node").
+    let status = engine.ntp_status();
+    assert!(status.last_sync_unix.is_none(), "{status:?}");
+    assert!(status.last_error.is_none(), "{status:?}");
+    engine.start_providers().await.unwrap();
+    assert_eq!(engine.provider_nodes("p"), ["p/node"]);
+    // The deferred sync now attempts through the loaded node
+    // (dead socks server: an error, but not "unknown outbound").
+    let mut status = engine.ntp_status();
+    for _ in 0..100 {
+        if status.last_error.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        status = engine.ntp_status();
+    }
+    let error = status.last_error.expect("deferred sync attempted");
+    assert!(!error.contains("unknown outbound"), "{error}");
+    engine.close_ntp();
+    let _ = std::fs::remove_dir_all(&dir);
+}

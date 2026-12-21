@@ -26,7 +26,10 @@
 //!   debug; `option/debug.go` DebugOptions).
 //! - SBR/reF1nd extensions (Felixardian/sing-box branch SBR):
 //!   experimental observability/urltest_unified_delay and clash_api
-//!   external_ui_http_client / external_ui_update_interval
+//!   external_ui_http_client / external_ui_update_interval /
+//!   external_ui_download_timeout (kernel extension: bounds
+//!   the synchronous external_ui download; absent/0 = no cap,
+//!   upstream behavior)
 //!   (`option/experimental.go`). The SBR http_rewrite/mitm/scripts/
 //!   modules extension was removed from this kernel (2026-12-20,
 //!   user decision): official sing-box has no such fields, and a
@@ -1674,6 +1677,11 @@ pub struct ClashApiOptions {
     pub external_ui_download_detour: Option<String>,
     pub external_ui_http_client: Option<HttpClientRef>,
     pub external_ui_update_interval: Option<String>,
+    /// Kernel extension (not upstream/reF1nd): bound for one
+    /// external_ui download. Absent or "0" = no cap (upstream
+    /// synchronous download); set it to keep a stalled
+    /// dashboard download from holding startup (prism.13).
+    pub external_ui_download_timeout: Option<String>,
     pub secret: Option<String>,
     pub default_mode: Option<String>,
     pub access_control_allow_origin: Vec<String>,
@@ -1681,6 +1689,16 @@ pub struct ClashApiOptions {
     /// Deprecated pre-1.8 fields; upstream rejects them at server
     /// construction (`experimental/clashapi/server.go` NewServer).
     pub deprecated_cache_fields: bool,
+}
+
+impl ClashApiOptions {
+    /// Parsed `external_ui_download_timeout`; None = unbounded.
+    pub fn external_ui_download_timeout(&self) -> Option<std::time::Duration> {
+        self.external_ui_download_timeout
+            .as_deref()
+            .and_then(parse_duration)
+            .filter(|d| !d.is_zero())
+    }
 }
 
 /// `option/experimental.go` V2RayAPIOptions.
@@ -1790,6 +1808,7 @@ fn parse_clash_api(v: &Value) -> Result<ClashApiOptions, ConfigError> {
             "external_ui_download_detour",
             "external_ui_http_client",
             "external_ui_update_interval",
+            "external_ui_download_timeout",
             "secret",
             "default_mode",
             "access_control_allow_origin",
@@ -1802,6 +1821,13 @@ fn parse_clash_api(v: &Value) -> Result<ClashApiOptions, ConfigError> {
         ],
         "experimental.clash_api",
     )?;
+    if let Some(timeout) = get_str(obj, "external_ui_download_timeout") {
+        if parse_duration(&timeout).is_none() {
+            return Err(invalid(format!(
+                "experimental.clash_api: invalid external_ui_download_timeout: {timeout}"
+            )));
+        }
+    }
     Ok(ClashApiOptions {
         external_controller: get_str(obj, "external_controller").filter(|s| !s.is_empty()),
         external_ui: get_str(obj, "external_ui").filter(|s| !s.is_empty()),
@@ -1814,6 +1840,7 @@ fn parse_clash_api(v: &Value) -> Result<ClashApiOptions, ConfigError> {
             None => None,
         },
         external_ui_update_interval: get_str(obj, "external_ui_update_interval"),
+        external_ui_download_timeout: get_str(obj, "external_ui_download_timeout"),
         secret: get_str(obj, "secret").filter(|s| !s.is_empty()),
         default_mode: get_str(obj, "default_mode").filter(|s| !s.is_empty()),
         access_control_allow_origin: get_str_list(obj, "access_control_allow_origin"),

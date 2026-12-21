@@ -53,9 +53,14 @@ pub(crate) fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Read one HTTP/1.1 request (Content-Length bodies only; the
-/// service APIs do not use chunked requests). Returns the
-/// request and any bytes already read past it (upgrade payload).
+/// Read one HTTP/1.1 request (Content-Length or chunked
+/// bodies; chunked arrives from the h2 bridge when the h2
+/// client declared no content-length, and from h1 clients
+/// directly, as Go's http.Server accepts both). A body over
+/// `max_body` answers 413 before returning None (chi
+/// middleware.RequestSize semantics, e.g. realm 4096).
+/// Returns the request and any bytes already read past it
+/// (upgrade payload).
 pub(crate) async fn read_http_request(
     stream: &mut BoxStream,
     max_body: usize,
@@ -86,24 +91,40 @@ pub(crate) async fn read_http_request(
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
-    let content_length: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    if content_length > max_body {
-        return None;
-    }
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < content_length {
-        match stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
+    let chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let (body, rest) = if chunked {
+        match read_chunked_body(stream, buf[header_end..].to_vec(), max_body).await {
+            ChunkedBody::Body(body, rest) => (body, rest),
+            ChunkedBody::TooLarge => {
+                write_http_response(stream, 413, "text/plain", b"request too large\n", &[]).await;
+                return None;
+            }
+            ChunkedBody::Incomplete => return None,
         }
-    }
-    let rest = if body.len() > content_length {
-        body.split_off(content_length)
     } else {
-        Vec::new()
+        let content_length: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if content_length > max_body {
+            write_http_response(stream, 413, "text/plain", b"request too large\n", &[]).await;
+            return None;
+        }
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_length {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let rest = if body.len() > content_length {
+            body.split_off(content_length)
+        } else {
+            Vec::new()
+        };
+        (body, rest)
     };
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (
@@ -128,6 +149,67 @@ pub(crate) async fn read_http_request(
     ))
 }
 
+enum ChunkedBody {
+    Body(Vec<u8>, Vec<u8>),
+    TooLarge,
+    Incomplete,
+}
+
+/// Decode a chunked request body incrementally (no cap beyond
+/// the handler's `max_body`), consuming trailer lines after
+/// the terminal chunk; bytes past the trailers are `rest`.
+async fn read_chunked_body(
+    stream: &mut BoxStream,
+    mut pending: Vec<u8>,
+    max_body: usize,
+) -> ChunkedBody {
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 8192];
+    // Fill `pending` until it holds at least `needed` bytes or
+    // a CRLF line; false on EOF/error.
+    macro_rules! fill_until {
+        ($ready:expr) => {
+            loop {
+                if $ready(&pending) {
+                    break;
+                }
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return ChunkedBody::Incomplete,
+                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                }
+            }
+        };
+    }
+    loop {
+        fill_until!(|p: &Vec<u8>| p.windows(2).any(|w| w == b"\r\n"));
+        let line_end = pending.windows(2).position(|w| w == b"\r\n").unwrap();
+        let size_text = String::from_utf8_lossy(&pending[..line_end]).into_owned();
+        let Ok(size) = usize::from_str_radix(size_text.trim().split(';').next().unwrap_or(""), 16)
+        else {
+            return ChunkedBody::Incomplete;
+        };
+        pending.drain(..line_end + 2);
+        if size == 0 {
+            // Trailer lines until an empty line.
+            loop {
+                fill_until!(|p: &Vec<u8>| p.windows(2).any(|w| w == b"\r\n"));
+                let line_end = pending.windows(2).position(|w| w == b"\r\n").unwrap();
+                let empty = line_end == 0;
+                pending.drain(..line_end + 2);
+                if empty {
+                    return ChunkedBody::Body(body, pending);
+                }
+            }
+        }
+        if size > max_body.saturating_sub(body.len()) {
+            return ChunkedBody::TooLarge;
+        }
+        fill_until!(|p: &Vec<u8>| p.len() >= size + 2);
+        body.extend_from_slice(&pending[..size]);
+        pending.drain(..size + 2); // chunk data + trailing CRLF
+    }
+}
+
 pub(crate) fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -137,6 +219,7 @@ pub(crate) fn status_text(status: u16) -> &'static str {
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        413 => "Request Entity Too Large",
         405 => "Method Not Allowed",
         409 => "Conflict",
         426 => "Upgrade Required",

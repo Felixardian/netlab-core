@@ -1021,15 +1021,10 @@ async fn external_ui_download_serve_and_failure_does_not_block() {
     let engine = Engine::new(option::parse(&config).unwrap());
     engine.start_inbounds().await.unwrap();
     let api = engine.clash_api_addr().expect("clash api bound");
-    let mut body = String::new();
-    for _ in 0..40 {
-        let (status, text) = http(api, "GET", "/ui/", None, None).await;
-        if status == 200 {
-            body = text;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
+    // Synchronous download (upstream server.go Start): the UI
+    // is already in place when startup returns, no polling.
+    let (status, body) = http(api, "GET", "/ui/", None, None).await;
+    assert_eq!(status, 200);
     assert!(body.contains("<h1>yacd</h1>"), "{body}");
     assert!(ui_dir.join("assets/app.js").exists());
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -1079,11 +1074,13 @@ async fn external_ui_download_serve_and_failure_does_not_block() {
     assert!(body.contains("not ready"), "{body}");
 }
 
-/// prism.13: empty external_ui dir + stalled dashboard
-/// download must not block startup (was synchronous in the
-/// services stage with a 300s bound: "starting" for minutes).
+/// prism.13 stall history: empty external_ui dir + stalled
+/// dashboard download held the client in "starting" for
+/// minutes. The download is synchronous again (upstream),
+/// with no hard cap; external_ui_download_timeout is the
+/// opt-in bound that keeps a stall from holding startup.
 #[tokio::test]
-async fn external_ui_stalled_download_does_not_block_startup() {
+async fn external_ui_stalled_download_bounded_by_configured_timeout() {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server.local_addr().unwrap();
     tokio::spawn(async move {
@@ -1103,7 +1100,8 @@ async fn external_ui_stalled_download_does_not_block_startup() {
             "clash_api": {{
               "external_controller": "127.0.0.1:0",
               "external_ui": {ui:?},
-              "external_ui_download_url": "http://{server_addr}/gh-pages.zip"
+              "external_ui_download_url": "http://{server_addr}/gh-pages.zip",
+              "external_ui_download_timeout": "1s"
             }}
           }}
         }}"#,
@@ -1115,10 +1113,27 @@ async fn external_ui_stalled_download_does_not_block_startup() {
         .await
         .expect("startup blocked on external UI download")
         .unwrap();
+    // Bounded by the configured 1s, not instant (synchronous)
+    // and not the old hard 300s cap.
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "download was not synchronous: {:?}",
+        started.elapsed()
+    );
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     let api = engine.clash_api_addr().expect("clash api bound");
     let (status, _) = http(api, "GET", "/version", None, None).await;
     assert_eq!(status, 200);
+    // Timed-out download: UI not ready, API unaffected.
+    let (status, body) = http(api, "GET", "/ui/", None, None).await;
+    assert_eq!(status, 503);
+    assert!(body.contains("not ready"), "{body}");
+    // Invalid timeout is a config error, never silently ignored.
+    let bad = config.replace(
+        r#""external_ui_download_timeout": "1s""#,
+        r#""external_ui_download_timeout": "soon""#,
+    );
+    assert!(option::parse(&bad).is_err());
 }
 
 /// Selection of a provider node must survive restart: providers

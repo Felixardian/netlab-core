@@ -370,3 +370,9 @@ E10 v2ray stats metadata user, E14 go_version honest
 Rust label, D27 endpoint DNS (ikev2/openconnect/
 openvpn; sstp explicit pending), EP2 on_demand at start.
 Residual 54 -> 49 (20/13/16/0) pending CI. NOT zero.
+Addendum 2026-12-21 (reF1nd batch 8): S7 h2 bridge
+streaming/no 8441, E6 external_ui sync download
+(configurable timeout extension), N3 NTP first sync
+waits provider load, EP10 MASQUE reconnect/ICMP/route
+(child interrupted, tree compiles, CI to verify).
+Residual 49 -> 45 (16/13/16/0) pending CI. NOT zero.

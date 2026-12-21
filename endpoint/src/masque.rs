@@ -23,12 +23,18 @@
 //!
 //! HTTP/1.1 (version 1, CONNECT upgrade) and HTTP/2 (version 2,
 //! extended CONNECT) run capsule protocol over TCP; version 3
-//! is HTTP/3 above. Deviations: no connection pooling/reconnect (official
-//! transport/masque pool.go reconnects); ICMP error synthesis for
-//! unroutable packets (transport/masque/icmp.go) not implemented
-//! (packets dropped); address assignment is first-fit from the
-//! server `address` prefixes; route advertisement is exchanged
-//! but not enforced as a filter. Flattened QUIC/HTTP2 tuning
+//! is HTTP/3 above. The client keeps one inner stack across
+//! sessions: a dropped session reconnects with exponential
+//! backoff (official transport/masque pool.go) and must retain
+//! its assigned addresses. Route advertisements are enforced
+//! in both directions once received/configured (a peer that
+//! never advertises stays unrestricted, so WARP-style servers
+//! keep working), and packets dropped by that enforcement, by
+//! source validation, by MTU, or while disconnected get a
+//! rate-limited synthesized ICMP error (transport/masque/
+//! icmp.go, RFC 9484 §7.2.1) instead of a silent drop.
+//! Address assignment is first-fit from the server `address`
+//! prefixes. Flattened QUIC/HTTP2 tuning
 //! (option/http.go) and `h3_congestion_control`
 //! (new_reno/cubic/bbr/none) map onto quinn/h2; version fallback
 //! tries lower HTTP versions unless disabled; detour works for
@@ -44,7 +50,7 @@ use option::{MasqueClientOptions, MasqueServerOptions};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 
 const DEFAULT_PATH: &str = "/.well-known/masque/ip/{target}/{ipproto}/";
@@ -396,6 +402,457 @@ fn prefix_range(ip: IpAddr, bits: u8) -> (IpAddr, IpAddr) {
     }
 }
 
+/// One ROUTE_ADVERTISEMENT address range (RFC 9484 §4.7.3):
+/// inclusive start/end plus an IP protocol number (0 = all;
+/// ICMP is always allowed inside the range).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RouteRange {
+    start: IpAddr,
+    end: IpAddr,
+    protocol: u8,
+}
+
+impl RouteRange {
+    fn contains(&self, ip: IpAddr) -> bool {
+        match (self.start, self.end, ip) {
+            (IpAddr::V4(start), IpAddr::V4(end), IpAddr::V4(ip)) => {
+                u32::from(start) <= u32::from(ip) && u32::from(ip) <= u32::from(end)
+            }
+            (IpAddr::V6(start), IpAddr::V6(end), IpAddr::V6(ip)) => {
+                u128::from(start) <= u128::from(ip) && u128::from(ip) <= u128::from(end)
+            }
+            _ => false,
+        }
+    }
+
+    fn allows(&self, ip: IpAddr, protocol: u8) -> bool {
+        self.contains(ip)
+            && (self.protocol == 0
+                || self.protocol == protocol
+                || protocol == transport::stack::PROTO_ICMPV4
+                || protocol == transport::stack::PROTO_ICMPV6)
+    }
+
+    /// Range width for most-specific-match dispatch.
+    fn width(&self) -> u128 {
+        match (self.start, self.end) {
+            (IpAddr::V4(start), IpAddr::V4(end)) => (u32::from(end) - u32::from(start)) as u128,
+            (IpAddr::V6(start), IpAddr::V6(end)) => u128::from(end) - u128::from(start),
+            _ => u128::MAX,
+        }
+    }
+}
+
+fn ip_version(ip: IpAddr) -> u8 {
+    if ip.is_ipv6() {
+        6
+    } else {
+        4
+    }
+}
+
+fn routes_allow(routes: &[RouteRange], ip: IpAddr, protocol: u8) -> bool {
+    routes.iter().any(|route| route.allows(ip, protocol))
+}
+
+/// Parse + validate a ROUTE_ADVERTISEMENT payload. Ordering
+/// violations (version, then protocol, then non-overlapping
+/// ranges) and protocol-0/non-zero overlaps are malformed:
+/// RFC 9484 §4.7.3 requires aborting the request stream.
+fn parse_route_capsule(payload: &[u8]) -> Result<Vec<RouteRange>, CoreError> {
+    let mut routes = Vec::new();
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let version = rest[0];
+        let addr_len = match version {
+            4 => 4,
+            6 => 16,
+            other => {
+                return Err(msg(format!(
+                    "masque: invalid route advertisement IP version: {other}"
+                )))
+            }
+        };
+        if rest.len() < 1 + addr_len * 2 + 1 {
+            return Err(msg("masque: truncated route advertisement"));
+        }
+        let read_ip = |bytes: &[u8]| -> IpAddr {
+            if addr_len == 4 {
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    bytes[0], bytes[1], bytes[2], bytes[3],
+                ))
+            } else {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(bytes);
+                IpAddr::V6(std::net::Ipv6Addr::from(octets))
+            }
+        };
+        let start = read_ip(&rest[1..1 + addr_len]);
+        let end = read_ip(&rest[1 + addr_len..1 + addr_len * 2]);
+        let protocol = rest[1 + addr_len * 2];
+        rest = &rest[1 + addr_len * 2 + 1..];
+        if start > end {
+            return Err(msg("masque: route advertisement start after end"));
+        }
+        routes.push(RouteRange {
+            start,
+            end,
+            protocol,
+        });
+    }
+    for pair in routes.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let ordered = ip_version(a.start) < ip_version(b.start)
+            || (ip_version(a.start) == ip_version(b.start)
+                && (a.protocol < b.protocol || (a.protocol == b.protocol && a.end < b.start)));
+        if !ordered {
+            return Err(msg("masque: route advertisement ranges out of order"));
+        }
+    }
+    for (i, a) in routes.iter().enumerate() {
+        for b in &routes[i + 1..] {
+            let overlap =
+                ip_version(a.start) == ip_version(b.start) && a.start <= b.end && b.start <= a.end;
+            if overlap && (a.protocol == 0) != (b.protocol == 0) {
+                return Err(msg(
+                    "masque: route advertisement protocol-0 range overlaps a protocol range",
+                ));
+            }
+        }
+    }
+    Ok(routes)
+}
+
+fn route_capsule_ranges(routes: &[RouteRange]) -> Vec<u8> {
+    let tuples: Vec<(IpAddr, IpAddr, u8)> = routes
+        .iter()
+        .map(|route| (route.start, route.end, route.protocol))
+        .collect();
+    route_capsule(&tuples)
+}
+
+/// Configured `advertise_routes` as normalized ranges: sorted
+/// in capsule order with overlapping/adjacent prefixes merged
+/// (a sender must not advertise overlapping ranges). `None`
+/// when unconfigured (unrestricted); `Some(vec![])` when
+/// configured but nothing parseable (advertises nothing).
+fn advertised_route_ranges(values: &[String]) -> Option<Vec<RouteRange>> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut routes: Vec<RouteRange> = parse_addresses(values)
+        .iter()
+        .map(|(ip, bits)| {
+            let (start, end) = prefix_range(*ip, *bits);
+            RouteRange {
+                start,
+                end,
+                protocol: 0,
+            }
+        })
+        .collect();
+    routes.sort_by_key(|route| (ip_version(route.start), route.start));
+    let mut merged: Vec<RouteRange> = Vec::new();
+    for route in routes {
+        if let Some(last) = merged.last_mut() {
+            let adjacent = ip_version(last.start) == ip_version(route.start)
+                && match (last.end, route.start) {
+                    (IpAddr::V4(end), IpAddr::V4(start)) => {
+                        (u32::from(end) as u64) + 1 >= u32::from(start) as u64
+                    }
+                    (IpAddr::V6(end), IpAddr::V6(start)) => {
+                        u128::from(end).saturating_add(1) >= u128::from(start)
+                    }
+                    _ => false,
+                };
+            if adjacent {
+                if route.end > last.end {
+                    last.end = route.end;
+                }
+                continue;
+            }
+        }
+        merged.push(route);
+    }
+    Some(merged)
+}
+
+fn ip_in_prefix(ip: IpAddr, network: IpAddr, bits: u8) -> bool {
+    let (start, end) = prefix_range(network, bits);
+    RouteRange {
+        start,
+        end,
+        protocol: 0,
+    }
+    .contains(ip)
+}
+
+fn ip_in_prefixes(ip: IpAddr, prefixes: &[(IpAddr, u8)]) -> bool {
+    prefixes
+        .iter()
+        .any(|(network, bits)| ip_in_prefix(ip, *network, *bits))
+}
+
+/// Why a packet was dropped by enforcement; maps to an ICMP
+/// error kind for synthesis (RFC 9484 §7.2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IcmpErrorKind {
+    NoRoute,
+    AdminProhibited,
+    InvalidSource,
+    PacketTooBig(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacketVerdict {
+    Forward,
+    /// Malformed packet: drop without an ICMP error.
+    Drop,
+    Reject(IcmpErrorKind),
+}
+
+/// Client outbound (inner stack -> peer): source must be an
+/// assigned prefix or a locally advertised route, destination
+/// must be inside the peer's advertised routes once the peer
+/// has advertised any (`None` = never advertised, unrestricted).
+fn client_outbound_verdict(
+    packet: &[u8],
+    local_addresses: &[(IpAddr, u8)],
+    local_routes: &Option<Vec<RouteRange>>,
+    peer_routes: &Option<Vec<RouteRange>>,
+    mtu: usize,
+) -> PacketVerdict {
+    let Some(parsed) = transport::stack::parse_ip(packet) else {
+        return PacketVerdict::Drop;
+    };
+    if packet.len() > mtu {
+        return PacketVerdict::Reject(IcmpErrorKind::PacketTooBig(mtu));
+    }
+    let source_ok = ip_in_prefixes(parsed.src, local_addresses)
+        || local_routes
+            .as_ref()
+            .is_some_and(|routes| routes_allow(routes, parsed.src, parsed.protocol));
+    if !source_ok {
+        return PacketVerdict::Reject(IcmpErrorKind::InvalidSource);
+    }
+    if let Some(routes) = peer_routes {
+        if !routes_allow(routes, parsed.dst, parsed.protocol) {
+            return PacketVerdict::Reject(IcmpErrorKind::AdminProhibited);
+        }
+    }
+    PacketVerdict::Forward
+}
+
+/// Client inbound (peer -> inner stack): destination must be
+/// an assigned prefix or a locally advertised route (when
+/// configured); anything else is not ours to route.
+fn client_inbound_verdict(
+    packet: &[u8],
+    local_addresses: &[(IpAddr, u8)],
+    local_routes: &Option<Vec<RouteRange>>,
+    mtu: usize,
+) -> PacketVerdict {
+    let Some(parsed) = transport::stack::parse_ip(packet) else {
+        return PacketVerdict::Drop;
+    };
+    if packet.len() > mtu {
+        return PacketVerdict::Reject(IcmpErrorKind::PacketTooBig(mtu));
+    }
+    if parsed.src.is_unspecified() || parsed.src.is_multicast() {
+        return PacketVerdict::Reject(IcmpErrorKind::InvalidSource);
+    }
+    let destination_ok = ip_in_prefixes(parsed.dst, local_addresses)
+        || local_routes
+            .as_ref()
+            .is_some_and(|routes| routes_allow(routes, parsed.dst, parsed.protocol));
+    if !destination_ok {
+        return PacketVerdict::Reject(IcmpErrorKind::AdminProhibited);
+    }
+    PacketVerdict::Forward
+}
+
+/// Server inbound (client -> inner stack/forwarder): source
+/// must be the client's assigned prefix or inside the routes
+/// the client advertised; destination must be the gateway
+/// prefix or inside the server's advertised routes (when
+/// configured, otherwise unrestricted).
+fn server_inbound_verdict(
+    packet: &[u8],
+    client_addresses: &[(IpAddr, u8)],
+    peer_routes: &Option<Vec<RouteRange>>,
+    local_routes: &Option<Vec<RouteRange>>,
+    gateway_addresses: &[(IpAddr, u8)],
+    mtu: usize,
+) -> PacketVerdict {
+    let Some(parsed) = transport::stack::parse_ip(packet) else {
+        return PacketVerdict::Drop;
+    };
+    if packet.len() > mtu {
+        return PacketVerdict::Reject(IcmpErrorKind::PacketTooBig(mtu));
+    }
+    let source_ok = ip_in_prefixes(parsed.src, client_addresses)
+        || peer_routes
+            .as_ref()
+            .is_some_and(|routes| routes_allow(routes, parsed.src, parsed.protocol));
+    if !source_ok {
+        return PacketVerdict::Reject(IcmpErrorKind::InvalidSource);
+    }
+    let destination_ok = ip_in_prefixes(parsed.dst, gateway_addresses)
+        || match local_routes {
+            None => true,
+            Some(routes) => routes_allow(routes, parsed.dst, parsed.protocol),
+        };
+    if !destination_ok {
+        return PacketVerdict::Reject(IcmpErrorKind::AdminProhibited);
+    }
+    PacketVerdict::Forward
+}
+
+/// Synthesize an ICMP error answering `original`
+/// (transport/masque/icmp.go). `error_src` is the reporting
+/// interface address when known (gateway/assigned); otherwise
+/// the original destination, matching reject-style replies.
+/// Returns `None` when no error may be sent: unparseable,
+/// fragmented, multicast/unspecified endpoints, or the
+/// original is itself an ICMP error (never error-on-error).
+fn synthesize_icmp_error(
+    original: &[u8],
+    error_src: Option<IpAddr>,
+    kind: IcmpErrorKind,
+) -> Option<Vec<u8>> {
+    let parsed = transport::stack::parse_ip(original)?;
+    if parsed.fragmented
+        || parsed.src.is_unspecified()
+        || parsed.src.is_multicast()
+        || parsed.dst.is_multicast()
+        || parsed.dst == IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+    {
+        return None;
+    }
+    let payload = &original[parsed.payload_offset.min(original.len())..];
+    let is_icmp_error = match parsed.protocol {
+        transport::stack::PROTO_ICMPV4 => {
+            matches!(payload.first(), Some(3 | 4 | 5 | 11 | 12))
+        }
+        transport::stack::PROTO_ICMPV6 => payload.first().is_some_and(|kind| *kind < 128),
+        _ => false,
+    };
+    if is_icmp_error {
+        return None;
+    }
+    let (icmp_type, code) = match (parsed.dst, kind) {
+        (IpAddr::V4(_), IcmpErrorKind::NoRoute) => (3, 0),
+        (IpAddr::V4(_), IcmpErrorKind::AdminProhibited) => (3, 13),
+        (IpAddr::V4(_), IcmpErrorKind::InvalidSource) => (3, 13),
+        (IpAddr::V4(_), IcmpErrorKind::PacketTooBig(_)) => (3, 4),
+        (IpAddr::V6(_), IcmpErrorKind::NoRoute) => (1, 0),
+        (IpAddr::V6(_), IcmpErrorKind::AdminProhibited) => (1, 1),
+        (IpAddr::V6(_), IcmpErrorKind::InvalidSource) => (1, 5),
+        (IpAddr::V6(_), IcmpErrorKind::PacketTooBig(_)) => (2, 0),
+    };
+    // RFC 792: IPv4 header + 64 bits. RFC 4443: as much of
+    // the invoking packet as fits a 1280-byte MTU.
+    let quote_len = match parsed.dst {
+        IpAddr::V4(_) => (parsed.ip_header_len + 8).min(original.len()),
+        IpAddr::V6(_) => original.len().min(1280 - 40 - 8),
+    };
+    let mut message = vec![icmp_type, code, 0, 0, 0, 0, 0, 0];
+    if let IcmpErrorKind::PacketTooBig(mtu) = kind {
+        match parsed.dst {
+            IpAddr::V4(_) => {
+                message[6..8].copy_from_slice(&(mtu.min(u16::MAX as usize) as u16).to_be_bytes());
+            }
+            IpAddr::V6(_) => {
+                message[4..8].copy_from_slice(&(mtu as u32).to_be_bytes());
+            }
+        }
+    }
+    message.extend_from_slice(&original[..quote_len]);
+    let src = error_src
+        .filter(|src| src.is_ipv6() == parsed.src.is_ipv6() && !src.is_unspecified())
+        .unwrap_or(parsed.dst);
+    let packet = common::build_icmp_packet(src, parsed.src, &message);
+    if packet.is_empty() {
+        None
+    } else {
+        Some(packet)
+    }
+}
+
+/// ICMP error rate limit (RFC 4443 §2.4): at most 20 errors
+/// per second per session/direction, so enforcement drops
+/// cannot be turned into an error flood.
+struct IcmpRateLimiter {
+    window_start: Instant,
+    count: u32,
+}
+
+impl IcmpRateLimiter {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            count: 0,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if self.count >= 20 {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+
+    fn synthesize(
+        &mut self,
+        original: &[u8],
+        error_src: Option<IpAddr>,
+        kind: IcmpErrorKind,
+    ) -> Option<Vec<u8>> {
+        let packet = synthesize_icmp_error(original, error_src, kind)?;
+        if self.allow(Instant::now()) {
+            Some(packet)
+        } else {
+            None
+        }
+    }
+}
+
+/// Client reconnect backoff (transport/masque pool.go):
+/// 1s doubling to a 30s cap across consecutive failures and
+/// short-lived sessions; a session that stayed up at least
+/// 30s resets the sequence.
+struct ReconnectBackoff {
+    failures: u32,
+}
+
+impl ReconnectBackoff {
+    const BASE: Duration = Duration::from_secs(1);
+    const MAX: Duration = Duration::from_secs(30);
+    const STABLE: Duration = Duration::from_secs(30);
+
+    fn new() -> Self {
+        Self { failures: 0 }
+    }
+
+    fn next_delay(&mut self, session_uptime: Option<Duration>) -> Duration {
+        if session_uptime.is_some_and(|uptime| uptime >= Self::STABLE) {
+            self.failures = 0;
+        }
+        let shift = self.failures.min(5);
+        let delay = Self::BASE
+            .checked_mul(1 << shift)
+            .unwrap_or(Self::MAX)
+            .min(Self::MAX);
+        self.failures = self.failures.saturating_add(1);
+        delay
+    }
+}
+
 fn expand_path(path: &str) -> String {
     // transport/masque/template.go Expand: target/ipproto become *.
     let template = if path.is_empty() { DEFAULT_PATH } else { path };
@@ -542,7 +999,43 @@ fn transport_config(
 /// capsule stream. `assigned` is filled by ADDRESS_ASSIGN on the
 /// client before the stack starts.
 type PacketSender = Arc<dyn Fn(&[u8]) + Send + Sync>;
-type SessionRegistry = Arc<Mutex<Vec<(Vec<IpAddr>, PacketSender)>>>;
+
+/// One registered masque-server session for return-traffic
+/// dispatch: exact assigned addresses win, then the most
+/// specific client-advertised route containing the destination.
+struct ServerSession {
+    client_addresses: Vec<(IpAddr, u8)>,
+    peer_routes: Arc<std::sync::Mutex<Option<Vec<RouteRange>>>>,
+    sender: PacketSender,
+}
+
+type SessionRegistry = Arc<Mutex<Vec<Arc<ServerSession>>>>;
+
+/// Capsule events surfaced to the session owner (client
+/// supervisor / server handler) instead of being drained.
+enum CapsuleEvent {
+    AddressAssign(Vec<(IpAddr, u8)>),
+    AddressRequest(Vec<(u64, IpAddr, u8)>),
+    Routes(Result<Vec<RouteRange>, CoreError>),
+}
+
+fn capsule_event(capsule_type: u64, payload: &[u8]) -> Option<CapsuleEvent> {
+    match capsule_type {
+        CAPSULE_ADDRESS_ASSIGN => parse_address_capsule(payload).ok().map(|assigned| {
+            CapsuleEvent::AddressAssign(
+                assigned
+                    .into_iter()
+                    .map(|(_, ip, bits)| (ip, bits))
+                    .collect(),
+            )
+        }),
+        CAPSULE_ADDRESS_REQUEST => parse_address_capsule(payload)
+            .ok()
+            .map(CapsuleEvent::AddressRequest),
+        CAPSULE_ROUTE_ADVERTISEMENT => Some(CapsuleEvent::Routes(parse_route_capsule(payload))),
+        _ => None,
+    }
+}
 
 struct Session {
     conn: quinn::Connection,
@@ -595,12 +1088,18 @@ fn spawn_session_pumps(
     mut reader: FrameReader,
     inner_in: mpsc::Sender<Vec<u8>>,
     mut packet_out: mpsc::Receiver<Vec<u8>>,
-    on_capsule: mpsc::Sender<(u64, Vec<u8>)>,
-) {
+    on_capsule: mpsc::Sender<CapsuleEvent>,
+    closed: mpsc::Sender<()>,
+) -> Vec<tokio::task::JoinHandle<()>> {
     // Outbound inner packets -> datagrams.
     let session_out = session.clone();
-    common::spawn_scoped(async move {
+    let closed_out = closed.clone();
+    let outbound = common::spawn_scoped(async move {
         while let Some(packet) = packet_out.recv().await {
+            if session_out.conn.close_reason().is_some() {
+                let _ = closed_out.try_send(());
+                break;
+            }
             session_out.send_packet(&packet);
         }
     });
@@ -609,7 +1108,8 @@ fn spawn_session_pumps(
     let session_capsule = session.clone();
     let session = session.clone();
     let inner_datagram = inner_in.clone();
-    common::spawn_scoped(async move {
+    let closed_datagram = closed.clone();
+    let datagrams = common::spawn_scoped(async move {
         while let Ok(datagram) = conn.read_datagram().await {
             let Some((_, used)) = get_varint(&datagram) else {
                 continue;
@@ -627,9 +1127,10 @@ fn spawn_session_pumps(
                 let _ = inner_datagram.send(rest.to_vec()).await;
             }
         }
+        let _ = closed_datagram.try_send(());
     });
     // Capsule stream.
-    common::spawn_scoped(async move {
+    let capsules = common::spawn_scoped(async move {
         let mut pending: Vec<u8> = Vec::new();
         loop {
             let frame = match reader.read_frame().await {
@@ -660,12 +1161,40 @@ fn spawn_session_pumps(
                     } else {
                         let _ = inner_in.send(payload).await;
                     }
-                } else {
-                    let _ = on_capsule.send((capsule_type, payload)).await;
+                } else if let Some(event) = capsule_event(capsule_type, &payload) {
+                    let _ = on_capsule.send(event).await;
                 }
             }
         }
+        let _ = closed.try_send(());
     });
+    vec![outbound, datagrams, capsules]
+}
+
+/// One established client session (any HTTP version), owned
+/// by the reconnect supervisor. The inner stack outlives it:
+/// `packet_tx`/`inbound_rx` are per-session, addresses must
+/// match the stack's on every reconnect.
+struct ClientConnection {
+    addresses: Vec<(IpAddr, u8)>,
+    packet_tx: mpsc::Sender<Vec<u8>>,
+    inbound_rx: mpsc::Receiver<Vec<u8>>,
+    event_rx: mpsc::Receiver<CapsuleEvent>,
+    closed_rx: mpsc::Receiver<()>,
+    initial_peer_routes: Option<Vec<RouteRange>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    close: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ClientConnection {
+    fn close(self) {
+        if let Some(close) = self.close {
+            close();
+        }
+        for task in self.tasks {
+            task.abort();
+        }
+    }
 }
 
 pub async fn start_client(
@@ -680,9 +1209,46 @@ pub async fn start_client(
             problems.join(", ")
         )));
     }
-    // Version fallback (option/masque.go
-    // disable_version_fallback): try the resolved version, then
-    // lower HTTP versions; warp on version 2 never falls back.
+    let first = connect_client_with_fallback(engine.clone(), &tag, &options).await?;
+    let addresses = first.addresses.clone();
+    let mtu = if options.common.mtu == 0 {
+        DEFAULT_MTU
+    } else {
+        options.common.mtu as usize
+    };
+    let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (handle, inner_tx) = start_stack(
+        tag.clone(),
+        addresses.clone(),
+        mtu,
+        options.common.udp_timeout_duration(),
+        None,
+        packet_out_tx,
+        StackOptions::from_common(&options.common),
+    );
+    common::spawn_scoped(run_client_supervisor(
+        engine,
+        tag,
+        options,
+        first,
+        addresses,
+        mtu,
+        packet_out_rx,
+        inner_tx,
+    ));
+    Ok(handle)
+}
+
+/// Version fallback (option/masque.go
+/// disable_version_fallback): try the resolved version, then
+/// lower HTTP versions; warp on version 2 never falls back.
+/// Each attempt is time-bounded so a hung dial cannot stall
+/// the reconnect loop forever.
+async fn connect_client_with_fallback(
+    engine: Arc<dyn DialContext>,
+    tag: &str,
+    options: &MasqueClientOptions,
+) -> Result<ClientConnection, CoreError> {
     let resolved = if options.version == 0 {
         3
     } else {
@@ -699,12 +1265,18 @@ pub async fn start_client(
     for version in versions {
         let mut attempt = options.clone();
         attempt.version = version;
-        match start_client_attempt(engine.clone(), tag.clone(), attempt).await {
-            Ok(handle) => return Ok(handle),
-            Err(e) => {
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(30),
+            connect_client_attempt(engine.clone(), tag.to_string(), attempt),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(connection)) => return Ok(connection),
+            Ok(Err(e)) => {
                 if version > 1 && !disable_fallback {
                     engine.log_tagged(
-                        common::LogLevel::Warn, &common::instance_log_tag("endpoint", "masque-client", &tag),
+                        common::LogLevel::Warn,
+                        &common::instance_log_tag("endpoint", "masque-client", tag),
                         format!(
                             "masque-client endpoint {tag}: HTTP/{version} failed ({e}), falling back"
                         ),
@@ -712,16 +1284,283 @@ pub async fn start_client(
                 }
                 last_err = e;
             }
+            Err(_) => {
+                last_err = msg(format!(
+                    "masque-client endpoint {tag}: HTTP/{version} connect timeout"
+                ));
+                if version > 1 && !disable_fallback {
+                    engine.log_tagged(
+                        common::LogLevel::Warn,
+                        &common::instance_log_tag("endpoint", "masque-client", tag),
+                        format!(
+                            "masque-client endpoint {tag}: HTTP/{version} timed out, falling back"
+                        ),
+                    );
+                }
+            }
         }
     }
     Err(last_err)
 }
 
-async fn start_client_attempt(
+/// Reconnect supervisor (transport/masque pool.go): owns the
+/// stack packet channels across sessions, enforces route
+/// advertisements in both directions, synthesizes ICMP errors
+/// for enforcement/disconnect drops, and redials with
+/// exponential backoff when a session ends. Peer route state
+/// is retained across reconnects until the peer advertises a
+/// superseding set; a reconnect must retain the stack's
+/// addresses or it counts as a failed attempt.
+#[allow(clippy::too_many_arguments)]
+async fn run_client_supervisor(
     engine: Arc<dyn DialContext>,
     tag: String,
     options: MasqueClientOptions,
-) -> Result<Arc<StackHandle>, CoreError> {
+    first: ClientConnection,
+    local_addresses: Vec<(IpAddr, u8)>,
+    mtu: usize,
+    mut packet_out_rx: mpsc::Receiver<Vec<u8>>,
+    inner_tx: mpsc::Sender<Vec<u8>>,
+) {
+    let log_tag = common::instance_log_tag("endpoint", "masque-client", &tag);
+    let local_routes = advertised_route_ranges(&options.advertise_routes);
+    let mut peer_routes: Option<Vec<RouteRange>> = None;
+    let mut backoff = ReconnectBackoff::new();
+    let mut limiter = IcmpRateLimiter::new();
+    let mut pending: Option<ClientConnection> = Some(first);
+    // Reconnects request the stack's addresses explicitly so
+    // server assignment cannot silently move the endpoint.
+    let mut reconnect_options = options.clone();
+    if reconnect_options.address.is_empty() {
+        reconnect_options.address = local_addresses
+            .iter()
+            .map(|(ip, bits)| format!("{ip}/{bits}"))
+            .collect();
+        reconnect_options.address_mode.clear();
+    }
+    loop {
+        let connection = match pending.take() {
+            Some(connection) => connection,
+            None => {
+                match connect_client_with_fallback(engine.clone(), &tag, &reconnect_options).await {
+                    Ok(connection) => {
+                        let assigned: HashSet<IpAddr> =
+                            connection.addresses.iter().map(|(ip, _)| *ip).collect();
+                        let wanted: HashSet<IpAddr> =
+                            local_addresses.iter().map(|(ip, _)| *ip).collect();
+                        if assigned != wanted {
+                            engine.log_tagged(
+                                common::LogLevel::Warn,
+                                &log_tag,
+                                format!(
+                                    "masque-client endpoint {tag}: reconnect assigned {assigned:?}, want {wanted:?}; retrying"
+                                ),
+                            );
+                            connection.close();
+                            let delay = backoff.next_delay(None);
+                            if !wait_reconnect(delay, &mut packet_out_rx, &inner_tx, &mut limiter)
+                                .await
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                        engine.log_tagged(
+                            common::LogLevel::Info,
+                            &log_tag,
+                            format!("masque-client endpoint {tag}: reconnected"),
+                        );
+                        connection
+                    }
+                    Err(e) => {
+                        let delay = backoff.next_delay(None);
+                        engine.log_tagged(
+                            common::LogLevel::Warn,
+                            &log_tag,
+                            format!(
+                                "masque-client endpoint {tag}: reconnect failed ({e}), retrying in {delay:?}"
+                            ),
+                        );
+                        if !wait_reconnect(delay, &mut packet_out_rx, &inner_tx, &mut limiter).await
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        if connection.initial_peer_routes.is_some() {
+            peer_routes = connection.initial_peer_routes.clone();
+        }
+        let session_start = Instant::now();
+        let ClientConnection {
+            addresses: _,
+            packet_tx,
+            mut inbound_rx,
+            mut event_rx,
+            mut closed_rx,
+            initial_peer_routes: _,
+            tasks,
+            close,
+        } = connection;
+        // Route advertisements that arrived before the stack /
+        // supervisor started take effect before any packet is
+        // forwarded on this session.
+        let mut malformed: Option<CoreError> = None;
+        while let Ok(event) = event_rx.try_recv() {
+            if let CapsuleEvent::Routes(routes) = event {
+                match routes {
+                    Ok(routes) => peer_routes = Some(routes),
+                    Err(e) => malformed = Some(e),
+                }
+            }
+        }
+        if malformed.is_none() {
+            'session: loop {
+                tokio::select! {
+                    packet = packet_out_rx.recv() => {
+                        let Some(packet) = packet else {
+                            if let Some(close) = close {
+                                close();
+                            }
+                            for task in tasks {
+                                task.abort();
+                            }
+                            return;
+                        };
+                        match client_outbound_verdict(
+                            &packet,
+                            &local_addresses,
+                            &local_routes,
+                            &peer_routes,
+                            mtu,
+                        ) {
+                            PacketVerdict::Forward => {
+                                match packet_tx.try_send(packet) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break 'session,
+                                }
+                            }
+                            PacketVerdict::Drop => {}
+                            PacketVerdict::Reject(kind) => {
+                                if let Some(error) =
+                                    limiter.synthesize(&packet, None, kind)
+                                {
+                                    let _ = inner_tx.try_send(error);
+                                }
+                            }
+                        }
+                    }
+                    packet = inbound_rx.recv() => {
+                        let Some(packet) = packet else { break 'session };
+                        match client_inbound_verdict(
+                            &packet,
+                            &local_addresses,
+                            &local_routes,
+                            mtu,
+                        ) {
+                            PacketVerdict::Forward => {
+                                let _ = inner_tx.try_send(packet);
+                            }
+                            PacketVerdict::Drop => {}
+                            PacketVerdict::Reject(kind) => {
+                                let error_src = transport::stack::parse_ip(&packet)
+                                    .and_then(|parsed| {
+                                        local_addresses
+                                            .iter()
+                                            .map(|(ip, _)| *ip)
+                                            .find(|ip| ip.is_ipv6() == parsed.src.is_ipv6())
+                                    });
+                                if let Some(error) =
+                                    limiter.synthesize(&packet, error_src, kind)
+                                {
+                                    let _ = packet_tx.try_send(error);
+                                }
+                            }
+                        }
+                    }
+                    event = event_rx.recv() => {
+                        match event {
+                            Some(CapsuleEvent::Routes(Ok(routes))) => {
+                                // Each advertisement supersedes
+                                // the previous set (RFC 9484
+                                // §4.7.3), including an empty one.
+                                peer_routes = Some(routes);
+                            }
+                            Some(CapsuleEvent::Routes(Err(e))) => {
+                                malformed = Some(e);
+                                break 'session;
+                            }
+                            Some(_) => {}
+                            None => break 'session,
+                        }
+                    }
+                    _ = closed_rx.recv() => break 'session,
+                }
+            }
+        }
+        if let Some(close) = close {
+            close();
+        }
+        for task in tasks {
+            task.abort();
+        }
+        let uptime = session_start.elapsed();
+        let delay = backoff.next_delay(Some(uptime));
+        match &malformed {
+            Some(e) => engine.log_tagged(
+                common::LogLevel::Warn,
+                &log_tag,
+                format!(
+                    "masque-client endpoint {tag}: malformed route advertisement ({e}), reconnecting in {delay:?}"
+                ),
+            ),
+            None => engine.log_tagged(
+                common::LogLevel::Warn,
+                &log_tag,
+                format!(
+                    "masque-client endpoint {tag}: session closed after {uptime:?}, reconnecting in {delay:?}"
+                ),
+            ),
+        }
+        if !wait_reconnect(delay, &mut packet_out_rx, &inner_tx, &mut limiter).await {
+            return;
+        }
+    }
+}
+
+/// Backoff wait between sessions: outbound packets are dropped
+/// with a synthesized ICMP no-route error rather than queued
+/// stale. Returns false when the stack side closed.
+async fn wait_reconnect(
+    delay: Duration,
+    packet_out_rx: &mut mpsc::Receiver<Vec<u8>>,
+    inner_tx: &mpsc::Sender<Vec<u8>>,
+    limiter: &mut IcmpRateLimiter,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + delay;
+    loop {
+        tokio::select! {
+            packet = packet_out_rx.recv() => {
+                let Some(packet) = packet else { return false };
+                if let Some(error) =
+                    limiter.synthesize(&packet, None, IcmpErrorKind::NoRoute)
+                {
+                    let _ = inner_tx.try_send(error);
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => return true,
+        }
+    }
+}
+
+async fn connect_client_attempt(
+    engine: Arc<dyn DialContext>,
+    tag: String,
+    options: MasqueClientOptions,
+) -> Result<ClientConnection, CoreError> {
     let mut options = options;
     let warp_enabled = options.warp.as_ref().is_some_and(|w| w.enabled);
     if warp_enabled {
@@ -790,10 +1629,10 @@ async fn start_client_attempt(
         options.tls = Some(tls);
     }
     if options.version == 2 {
-        return start_client_http2(engine, tag, options).await;
+        return connect_client_http2(engine, tag, options).await;
     }
     if options.version == 1 {
-        return start_client_http1(engine, tag, options).await;
+        return connect_client_http1(engine, tag, options).await;
     }
     let resolver = options.common.domain_resolver.as_ref();
     let ips = engine
@@ -937,37 +1776,36 @@ async fn start_client_attempt(
             .write_capsules(&address_capsule(CAPSULE_ADDRESS_REQUEST, &addresses))
             .await?;
     }
-    if !options.advertise_routes.is_empty() {
-        let routes: Vec<(IpAddr, IpAddr, u8)> = parse_addresses(&options.advertise_routes)
-            .iter()
-            .map(|(ip, bits)| {
-                let (start, end) = prefix_range(*ip, *bits);
-                (start, end, 0)
-            })
-            .collect();
-        session.write_capsules(&route_capsule(&routes)).await?;
+    if let Some(routes) = advertised_route_ranges(&options.advertise_routes) {
+        session
+            .write_capsules(&route_capsule_ranges(&routes))
+            .await?;
     }
-    // Wait briefly for ADDRESS_ASSIGN when no address configured.
+    // Wait briefly for ADDRESS_ASSIGN when no address configured,
+    // collecting any route advertisement sent alongside it.
     let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
-    let (capsule_tx, mut capsule_rx) = mpsc::channel::<(u64, Vec<u8>)>(64);
-    // Temporary inner sink until the stack exists: buffer packets.
-    let (inner_buffer_tx, mut inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
-    spawn_session_pumps(
+    let (capsule_tx, mut capsule_rx) = mpsc::channel::<CapsuleEvent>(64);
+    let (closed_tx, closed_rx) = mpsc::channel::<()>(4);
+    let (inner_buffer_tx, inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let mut tasks = spawn_session_pumps(
         session.clone(),
         reader,
         inner_buffer_tx,
         packet_out_rx,
         capsule_tx,
+        closed_tx,
     );
     let mut addresses = requested.clone();
+    let mut initial_peer_routes = None;
     if addresses.is_empty() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while addresses.is_empty() && tokio::time::Instant::now() < deadline {
             match tokio::time::timeout_at(deadline, capsule_rx.recv()).await {
-                Ok(Some((CAPSULE_ADDRESS_ASSIGN, payload))) => {
-                    for (_, ip, bits) in parse_address_capsule(&payload)? {
-                        addresses.push((ip, bits));
-                    }
+                Ok(Some(CapsuleEvent::AddressAssign(assigned))) => {
+                    addresses.extend(assigned);
+                }
+                Ok(Some(CapsuleEvent::Routes(routes))) => {
+                    initial_peer_routes = Some(routes?);
                 }
                 Ok(Some(_)) => {}
                 _ => break,
@@ -975,39 +1813,32 @@ async fn start_client_attempt(
         }
     }
     if addresses.is_empty() {
+        conn.close(0u32.into(), b"no address assigned");
+        for task in tasks {
+            task.abort();
+        }
         return Err(msg(format!(
             "masque-client endpoint {tag}: no address assigned (configure address or server assignment)"
         )));
     }
-    let mtu = if options.common.mtu == 0 {
-        DEFAULT_MTU
-    } else {
-        options.common.mtu as usize
-    };
-    let (handle, inner_tx) = start_stack(
-        tag.clone(),
-        addresses,
-        mtu,
-        options.common.udp_timeout_duration(),
-        None,
-        packet_out_tx,
-        StackOptions::from_common(&options.common),
-    );
-    common::spawn_scoped(async move {
-        while let Some(packet) = inner_buffer_rx.recv().await {
-            if inner_tx.send(packet).await.is_err() {
-                break;
-            }
-        }
-    });
-    // Drain later capsules (route advertisements etc.).
-    common::spawn_scoped(async move { while capsule_rx.recv().await.is_some() {} });
     // Keep endpoint alive with the connection.
-    common::spawn_scoped(async move {
+    tasks.push(common::spawn_scoped(async move {
         let _ = conn.closed().await;
         drop(endpoint);
-    });
-    Ok(handle)
+    }));
+    let close_conn = session.conn.clone();
+    Ok(ClientConnection {
+        addresses,
+        packet_tx: packet_out_tx,
+        inbound_rx: inner_buffer_rx,
+        event_rx: capsule_rx,
+        closed_rx,
+        initial_peer_routes,
+        tasks,
+        close: Some(Box::new(move || {
+            close_conn.close(0u32.into(), b"session closed");
+        })),
+    })
 }
 
 pub async fn start_server(
@@ -1110,21 +1941,62 @@ pub async fn start_server(
         packet_out_tx,
         StackOptions::from_common(&options.common),
     );
-    // Client session registry for return traffic.
+    // Client session registry for return traffic: exact
+    // assigned address first, then the most specific
+    // client-advertised route (site-to-site). Packets for a
+    // destination no session advertised are dropped here --
+    // there is no peer left to signal.
     let sessions: SessionRegistry = Arc::new(Mutex::new(Vec::new()));
     let sessions_out = sessions.clone();
+    let inner_dispatch = inner_tx.clone();
     common::spawn_scoped(async move {
+        let mut limiter = IcmpRateLimiter::new();
         while let Some(packet) = packet_out_rx.recv().await {
             let Some(parsed) = transport::stack::parse_ip(&packet) else {
                 continue;
             };
-            let sessions = sessions_out.lock().await;
-            for (client_ips, sender) in sessions.iter() {
-                if client_ips.contains(&parsed.dst) {
-                    sender(&packet);
-                    break;
+            let registered = sessions_out.lock().await.clone();
+            let mut best: Option<(u128, Arc<ServerSession>)> = None;
+            for session in registered {
+                let width = if session
+                    .client_addresses
+                    .iter()
+                    .any(|(ip, _)| *ip == parsed.dst)
+                {
+                    Some(0)
+                } else {
+                    let peer_routes = session.peer_routes.lock().unwrap();
+                    peer_routes.as_ref().and_then(|routes| {
+                        routes
+                            .iter()
+                            .filter(|route| route.allows(parsed.dst, parsed.protocol))
+                            .map(|route| route.width())
+                            .min()
+                    })
+                };
+                if let Some(width) = width {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(best_width, _)| width < *best_width)
+                    {
+                        best = Some((width, session));
+                    }
                 }
             }
+            let Some((_, session)) = best else {
+                continue;
+            };
+            if packet.len() > mtu {
+                // Signal the inner flow (PMTU) instead of
+                // silently truncating at the session MTU.
+                if let Some(error) =
+                    limiter.synthesize(&packet, None, IcmpErrorKind::PacketTooBig(mtu))
+                {
+                    let _ = inner_dispatch.try_send(error);
+                }
+                continue;
+            }
+            (session.sender)(&packet);
         }
     });
     let assigned: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -1282,35 +2154,94 @@ async fn serve_connection(
     session
         .write_capsules(&address_capsule(CAPSULE_ADDRESS_ASSIGN, &client_addresses))
         .await?;
-    if !options.advertise_routes.is_empty() {
-        let routes: Vec<(IpAddr, IpAddr, u8)> = parse_addresses(&options.advertise_routes)
-            .iter()
-            .map(|(ip, bits)| {
-                let (start, end) = prefix_range(*ip, *bits);
-                (start, end, 0)
-            })
-            .collect();
-        session.write_capsules(&route_capsule(&routes)).await?;
+    let local_routes = advertised_route_ranges(&options.advertise_routes);
+    if let Some(routes) = &local_routes {
+        session
+            .write_capsules(&route_capsule_ranges(routes))
+            .await?;
     }
     let client_ips: Vec<IpAddr> = client_addresses.iter().map(|(_, ip, _)| *ip).collect();
+    let client_prefixes: Vec<(IpAddr, u8)> = client_addresses
+        .iter()
+        .map(|(_, ip, bits)| (*ip, *bits))
+        .collect();
+    let peer_routes: Arc<std::sync::Mutex<Option<Vec<RouteRange>>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let sender: PacketSender = {
         let session = session.clone();
         Arc::new(move |packet: &[u8]| session.send_packet(packet))
     };
-    sessions
-        .lock()
-        .await
-        .push((client_ips.clone(), sender.clone()));
+    let registered = Arc::new(ServerSession {
+        client_addresses: client_prefixes.clone(),
+        peer_routes: peer_routes.clone(),
+        sender,
+    });
+    sessions.lock().await.push(registered.clone());
     let (packet_out_tx, packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
     drop(packet_out_tx);
-    let (capsule_tx, mut capsule_rx) = mpsc::channel::<(u64, Vec<u8>)>(64);
-    spawn_session_pumps(session.clone(), reader, inner_tx, packet_out_rx, capsule_tx);
-    // Answer ADDRESS_REQUEST with the assigned addresses.
+    let (capsule_tx, mut capsule_rx) = mpsc::channel::<CapsuleEvent>(64);
+    let (closed_tx, _closed_rx) = mpsc::channel::<()>(4);
+    // Inbound enforcement intercept: source/destination route
+    // checks with synthesized ICMP errors back to the client.
+    let (intercept_tx, mut intercept_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let mtu = if options.common.mtu == 0 {
+        DEFAULT_MTU
+    } else {
+        options.common.mtu as usize
+    };
+    {
+        let session = session.clone();
+        let peer_routes = peer_routes.clone();
+        let gateway_addresses = addresses.to_vec();
+        common::spawn_scoped(async move {
+            let mut limiter = IcmpRateLimiter::new();
+            while let Some(packet) = intercept_rx.recv().await {
+                let verdict = {
+                    let peer_routes = peer_routes.lock().unwrap();
+                    server_inbound_verdict(
+                        &packet,
+                        &client_prefixes,
+                        &peer_routes,
+                        &local_routes,
+                        &gateway_addresses,
+                        mtu,
+                    )
+                };
+                match verdict {
+                    PacketVerdict::Forward => {
+                        let _ = inner_tx.send(packet).await;
+                    }
+                    PacketVerdict::Drop => {}
+                    PacketVerdict::Reject(kind) => {
+                        let error_src = transport::stack::parse_ip(&packet).and_then(|parsed| {
+                            gateway_addresses
+                                .iter()
+                                .map(|(ip, _)| *ip)
+                                .find(|ip| ip.is_ipv6() == parsed.src.is_ipv6())
+                        });
+                        if let Some(error) = limiter.synthesize(&packet, error_src, kind) {
+                            session.send_packet(&error);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let pump_tasks = spawn_session_pumps(
+        session.clone(),
+        reader,
+        intercept_tx,
+        packet_out_rx,
+        capsule_tx,
+        closed_tx,
+    );
+    // Answer ADDRESS_REQUEST; track ROUTE_ADVERTISEMENT
+    // (superseding sets; malformed aborts the session).
     let session_capsule = session.clone();
-    common::spawn_scoped(async move {
-        while let Some((capsule_type, payload)) = capsule_rx.recv().await {
-            if capsule_type == CAPSULE_ADDRESS_REQUEST {
-                if let Ok(requested) = parse_address_capsule(&payload) {
+    let capsule_task = common::spawn_scoped(async move {
+        while let Some(event) = capsule_rx.recv().await {
+            match event {
+                CapsuleEvent::AddressRequest(requested) => {
                     let reply: Vec<(u64, IpAddr, u8)> = requested
                         .iter()
                         .filter_map(|(request_id, ip, _)| {
@@ -1326,14 +2257,28 @@ async fn serve_connection(
                             .await;
                     }
                 }
+                CapsuleEvent::Routes(Ok(routes)) => {
+                    *peer_routes.lock().unwrap() = Some(routes);
+                }
+                CapsuleEvent::Routes(Err(_)) => {
+                    session_capsule
+                        .conn
+                        .close(0u32.into(), b"malformed route advertisement");
+                    break;
+                }
+                CapsuleEvent::AddressAssign(_) => {}
             }
         }
     });
     let _ = conn.closed().await;
+    capsule_task.abort();
+    for task in pump_tasks {
+        task.abort();
+    }
     sessions
         .lock()
         .await
-        .retain(|(_, s)| !Arc::ptr_eq(s, &sender));
+        .retain(|session| !Arc::ptr_eq(session, &registered));
     let mut assigned = assigned.lock().await;
     for ip in &client_ips {
         assigned.remove(ip);
@@ -1404,11 +2349,11 @@ fn apply_h2_tuning_server(builder: &mut h2::server::Builder, quic: &option::Quic
 /// HTTP/2 CONNECT-IP client (version 2; http2_connect_mode plain
 /// for cf-connect-ip, extended otherwise). Capsule protocol over
 /// the CONNECT stream DATA frames; datagrams as DATAGRAM capsules.
-async fn start_client_http2(
+async fn connect_client_http2(
     engine: Arc<dyn DialContext>,
     tag: String,
     options: MasqueClientOptions,
-) -> Result<Arc<StackHandle>, CoreError> {
+) -> Result<ClientConnection, CoreError> {
     // HTTP/2 requires TLS (official); without it the attempt
     // fails and version fallback may try HTTP/1.1 plain.
     let mut tls = options
@@ -1436,7 +2381,7 @@ async fn start_client_http2(
         .handshake(tls_stream)
         .await
         .map_err(|e| msg(format!("masque-client h2: {e}")))?;
-    common::spawn_scoped(async move {
+    let connection_task = common::spawn_scoped(async move {
         let _ = connection.await;
     });
     let plain = options.http2_connect_mode == "plain"
@@ -1512,10 +2457,18 @@ async fn start_client_http2(
             )
             .map_err(|e| msg(format!("masque-client capsule: {e}")))?;
     }
+    if let Some(routes) = advertised_route_ranges(&options.advertise_routes) {
+        send_stream
+            .send_data(bytes::Bytes::from(route_capsule_ranges(&routes)), false)
+            .map_err(|e| msg(format!("masque-client capsule: {e}")))?;
+    }
     let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
-    let (inner_buffer_tx, mut inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (inner_buffer_tx, inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (event_tx, mut event_rx) = mpsc::channel::<CapsuleEvent>(64);
+    let (closed_tx, closed_rx) = mpsc::channel::<()>(4);
     // Outbound packets as DATAGRAM capsules.
-    common::spawn_scoped(async move {
+    let closed_out = closed_tx.clone();
+    let outbound_task = common::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
             let mut payload = Vec::new();
             if include_context_id {
@@ -1529,92 +2482,72 @@ async fn start_client_http2(
                 )
                 .is_err()
             {
+                let _ = closed_out.try_send(());
                 break;
             }
         }
     });
-    // Inbound capsules; ADDRESS_ASSIGN fills addresses when needed.
-    let (assign_tx, mut assign_rx) = mpsc::channel::<Vec<(IpAddr, u8)>>(4);
-    common::spawn_scoped(async move {
+    // Inbound capsules; ADDRESS_ASSIGN fills addresses when
+    // needed, ROUTE_ADVERTISEMENT goes to the supervisor.
+    let inbound_task = common::spawn_scoped(async move {
         let mut pending: Vec<u8> = Vec::new();
         while let Some(chunk) = recv_stream.data().await {
             let Ok(chunk) = chunk else { break };
             let _ = recv_stream.flow_control().release_capacity(chunk.len());
             pending.extend_from_slice(&chunk);
-            while let Some((capsule_type, used)) = get_varint(&pending) {
-                let Some((len, used2)) = get_varint(&pending[used..]) else {
-                    break;
-                };
-                let total = used + used2 + len as usize;
-                if pending.len() < total {
-                    break;
-                }
-                let payload = pending[used + used2..total].to_vec();
-                pending.drain(..total);
-                match capsule_type {
-                    CAPSULE_DATAGRAM => {
-                        if include_context_id {
-                            if let Some((context_id, used)) = get_varint(&payload) {
-                                if context_id == 0 {
-                                    let _ = inner_buffer_tx.send(payload[used..].to_vec()).await;
-                                }
+            for (capsule_type, payload) in drain_capsules(&mut pending) {
+                if capsule_type == CAPSULE_DATAGRAM {
+                    if include_context_id {
+                        if let Some((context_id, used)) = get_varint(&payload) {
+                            if context_id == 0 {
+                                let _ = inner_buffer_tx.send(payload[used..].to_vec()).await;
                             }
-                        } else {
-                            let _ = inner_buffer_tx.send(payload).await;
                         }
+                    } else {
+                        let _ = inner_buffer_tx.send(payload).await;
                     }
-                    CAPSULE_ADDRESS_ASSIGN => {
-                        if let Ok(assigned) = parse_address_capsule(&payload) {
-                            let _ = assign_tx
-                                .send(
-                                    assigned
-                                        .into_iter()
-                                        .map(|(_, ip, bits)| (ip, bits))
-                                        .collect(),
-                                )
-                                .await;
-                        }
-                    }
-                    _ => {}
+                } else if let Some(event) = capsule_event(capsule_type, &payload) {
+                    let _ = event_tx.send(event).await;
                 }
             }
         }
+        let _ = closed_tx.try_send(());
     });
     let mut addresses = requested;
+    let mut initial_peer_routes = None;
     if addresses.is_empty() {
-        if let Ok(Some(assigned)) =
-            tokio::time::timeout(Duration::from_secs(5), assign_rx.recv()).await
-        {
-            addresses = assigned;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while addresses.is_empty() && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, event_rx.recv()).await {
+                Ok(Some(CapsuleEvent::AddressAssign(assigned))) => {
+                    addresses.extend(assigned);
+                }
+                Ok(Some(CapsuleEvent::Routes(routes))) => {
+                    initial_peer_routes = Some(routes?);
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
         }
     }
     if addresses.is_empty() {
+        outbound_task.abort();
+        inbound_task.abort();
+        connection_task.abort();
         return Err(msg(format!(
             "masque-client endpoint {tag}: no address assigned (configure address or server assignment)"
         )));
     }
-    let mtu = if options.common.mtu == 0 {
-        DEFAULT_MTU
-    } else {
-        options.common.mtu as usize
-    };
-    let (handle, inner_tx) = start_stack(
-        tag,
+    Ok(ClientConnection {
         addresses,
-        mtu,
-        options.common.udp_timeout_duration(),
-        None,
-        packet_out_tx,
-        StackOptions::from_common(&options.common),
-    );
-    common::spawn_scoped(async move {
-        while let Some(packet) = inner_buffer_rx.recv().await {
-            if inner_tx.send(packet).await.is_err() {
-                break;
-            }
-        }
-    });
-    Ok(handle)
+        packet_tx: packet_out_tx,
+        inbound_rx: inner_buffer_rx,
+        event_rx,
+        closed_rx,
+        initial_peer_routes,
+        tasks: vec![connection_task, outbound_task, inbound_task],
+        close: None,
+    })
 }
 
 // ---- HTTP/1.1 + HTTP/2 server, HTTP/1.1 client ----
@@ -1724,36 +2657,76 @@ async fn serve_tcp_session(
     let _ = capsule_out
         .send(address_capsule(CAPSULE_ADDRESS_ASSIGN, &client_addresses))
         .await;
-    if !options.advertise_routes.is_empty() {
-        let routes: Vec<(IpAddr, IpAddr, u8)> = parse_addresses(&options.advertise_routes)
-            .iter()
-            .map(|(ip, bits)| {
-                let (start, end) = prefix_range(*ip, *bits);
-                (start, end, 0)
-            })
-            .collect();
-        let _ = capsule_out.send(route_capsule(&routes)).await;
+    let local_routes = advertised_route_ranges(&options.advertise_routes);
+    if let Some(routes) = &local_routes {
+        let _ = capsule_out.send(route_capsule_ranges(routes)).await;
     }
     let client_ips: Vec<IpAddr> = client_addresses.iter().map(|(_, ip, _)| *ip).collect();
+    let client_prefixes: Vec<(IpAddr, u8)> = client_addresses
+        .iter()
+        .map(|(_, ip, bits)| (*ip, *bits))
+        .collect();
+    let peer_routes: Arc<std::sync::Mutex<Option<Vec<RouteRange>>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let sender: PacketSender = {
         let capsule_out = capsule_out.clone();
         Arc::new(move |packet: &[u8]| {
             let _ = capsule_out.try_send(capsule_datagram(packet, true));
         })
     };
-    sessions
-        .lock()
-        .await
-        .push((client_ips.clone(), sender.clone()));
+    let registered = Arc::new(ServerSession {
+        client_addresses: client_prefixes.clone(),
+        peer_routes: peer_routes.clone(),
+        sender,
+    });
+    sessions.lock().await.push(registered.clone());
+    let mtu = if options.common.mtu == 0 {
+        DEFAULT_MTU
+    } else {
+        options.common.mtu as usize
+    };
+    let mut limiter = IcmpRateLimiter::new();
     let mut pending: Vec<u8> = Vec::new();
-    while let Some(chunk) = inbound.recv().await {
+    'session: while let Some(chunk) = inbound.recv().await {
         pending.extend_from_slice(&chunk);
         for (capsule_type, payload) in drain_capsules(&mut pending) {
             match capsule_type {
                 CAPSULE_DATAGRAM => {
                     if let Some((context_id, used)) = get_varint(&payload) {
                         if context_id == 0 {
-                            let _ = inner_tx.send(payload[used..].to_vec()).await;
+                            let packet = payload[used..].to_vec();
+                            let verdict = {
+                                let peer_routes = peer_routes.lock().unwrap();
+                                server_inbound_verdict(
+                                    &packet,
+                                    &client_prefixes,
+                                    &peer_routes,
+                                    &local_routes,
+                                    addresses,
+                                    mtu,
+                                )
+                            };
+                            match verdict {
+                                PacketVerdict::Forward => {
+                                    let _ = inner_tx.send(packet).await;
+                                }
+                                PacketVerdict::Drop => {}
+                                PacketVerdict::Reject(kind) => {
+                                    let error_src =
+                                        transport::stack::parse_ip(&packet).and_then(|parsed| {
+                                            addresses
+                                                .iter()
+                                                .map(|(ip, _)| *ip)
+                                                .find(|ip| ip.is_ipv6() == parsed.src.is_ipv6())
+                                        });
+                                    if let Some(error) =
+                                        limiter.synthesize(&packet, error_src, kind)
+                                    {
+                                        let _ =
+                                            capsule_out.try_send(capsule_datagram(&error, true));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1777,6 +2750,14 @@ async fn serve_tcp_session(
                         }
                     }
                 }
+                CAPSULE_ROUTE_ADVERTISEMENT => match parse_route_capsule(&payload) {
+                    Ok(routes) => {
+                        *peer_routes.lock().unwrap() = Some(routes);
+                    }
+                    // Malformed advertisement aborts the
+                    // request stream (RFC 9484 §4.7.3).
+                    Err(_) => break 'session,
+                },
                 _ => {}
             }
         }
@@ -1784,7 +2765,7 @@ async fn serve_tcp_session(
     sessions
         .lock()
         .await
-        .retain(|(_, s)| !Arc::ptr_eq(s, &sender));
+        .retain(|session| !Arc::ptr_eq(session, &registered));
     let mut assigned = assigned.lock().await;
     for ip in &client_ips {
         assigned.remove(ip);
@@ -2015,11 +2996,11 @@ async fn serve_tcp_connection(
 
 /// HTTP/1.1 CONNECT-IP client (version 1): CONNECT upgrade,
 /// capsule protocol over the raw stream.
-async fn start_client_http1(
+async fn connect_client_http1(
     engine: Arc<dyn DialContext>,
     tag: String,
     options: MasqueClientOptions,
-) -> Result<Arc<StackHandle>, CoreError> {
+) -> Result<ClientConnection, CoreError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let target = common::Target {
         host: options.server.clone(),
@@ -2110,93 +3091,89 @@ async fn start_client_http1(
             .await
             .map_err(|e| msg(format!("masque-client capsule: {e}")))?;
     }
+    if let Some(routes) = advertised_route_ranges(&options.advertise_routes) {
+        write_half
+            .write_all(&route_capsule_ranges(&routes))
+            .await
+            .map_err(|e| msg(format!("masque-client capsule: {e}")))?;
+    }
     let (packet_out_tx, mut packet_out_rx) = mpsc::channel::<Vec<u8>>(1024);
-    common::spawn_scoped(async move {
+    let (closed_tx, closed_rx) = mpsc::channel::<()>(4);
+    let closed_out = closed_tx.clone();
+    let outbound_task = common::spawn_scoped(async move {
         while let Some(packet) = packet_out_rx.recv().await {
             if write_half
                 .write_all(&capsule_datagram(&packet, include_context_id))
                 .await
                 .is_err()
             {
+                let _ = closed_out.try_send(());
                 break;
             }
         }
     });
-    let (inner_buffer_tx, mut inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
-    let (assign_tx, mut assign_rx) = mpsc::channel::<Vec<(IpAddr, u8)>>(4);
-    common::spawn_scoped(async move {
+    let (inner_buffer_tx, inner_buffer_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (event_tx, mut event_rx) = mpsc::channel::<CapsuleEvent>(64);
+    let inbound_task = common::spawn_scoped(async move {
         let mut pending = leftover;
         let mut buf = vec![0u8; 16384];
-        loop {
+        'read: loop {
             for (capsule_type, payload) in drain_capsules(&mut pending) {
-                match capsule_type {
-                    CAPSULE_DATAGRAM => {
-                        if include_context_id {
-                            if let Some((context_id, used)) = get_varint(&payload) {
-                                if context_id == 0 {
-                                    let _ = inner_buffer_tx.send(payload[used..].to_vec()).await;
-                                }
+                if capsule_type == CAPSULE_DATAGRAM {
+                    if include_context_id {
+                        if let Some((context_id, used)) = get_varint(&payload) {
+                            if context_id == 0 {
+                                let _ = inner_buffer_tx.send(payload[used..].to_vec()).await;
                             }
-                        } else {
-                            let _ = inner_buffer_tx.send(payload).await;
                         }
+                    } else {
+                        let _ = inner_buffer_tx.send(payload).await;
                     }
-                    CAPSULE_ADDRESS_ASSIGN => {
-                        if let Ok(assigned) = parse_address_capsule(&payload) {
-                            let _ = assign_tx
-                                .send(
-                                    assigned
-                                        .into_iter()
-                                        .map(|(_, ip, bits)| (ip, bits))
-                                        .collect(),
-                                )
-                                .await;
-                        }
-                    }
-                    _ => {}
+                } else if let Some(event) = capsule_event(capsule_type, &payload) {
+                    let _ = event_tx.send(event).await;
                 }
             }
             match read_half.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => break 'read,
                 Ok(n) => pending.extend_from_slice(&buf[..n]),
             }
         }
+        let _ = closed_tx.try_send(());
     });
     let mut addresses = requested;
+    let mut initial_peer_routes = None;
     if addresses.is_empty() {
-        if let Ok(Some(assigned)) =
-            tokio::time::timeout(Duration::from_secs(5), assign_rx.recv()).await
-        {
-            addresses = assigned;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while addresses.is_empty() && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, event_rx.recv()).await {
+                Ok(Some(CapsuleEvent::AddressAssign(assigned))) => {
+                    addresses.extend(assigned);
+                }
+                Ok(Some(CapsuleEvent::Routes(routes))) => {
+                    initial_peer_routes = Some(routes?);
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
         }
     }
     if addresses.is_empty() {
+        outbound_task.abort();
+        inbound_task.abort();
         return Err(msg(format!(
             "masque-client endpoint {tag}: no address assigned (configure address or server assignment)"
         )));
     }
-    let mtu = if options.common.mtu == 0 {
-        DEFAULT_MTU
-    } else {
-        options.common.mtu as usize
-    };
-    let (handle, inner_tx) = start_stack(
-        tag,
+    Ok(ClientConnection {
         addresses,
-        mtu,
-        options.common.udp_timeout_duration(),
-        None,
-        packet_out_tx,
-        StackOptions::from_common(&options.common),
-    );
-    common::spawn_scoped(async move {
-        while let Some(packet) = inner_buffer_rx.recv().await {
-            if inner_tx.send(packet).await.is_err() {
-                break;
-            }
-        }
-    });
-    Ok(handle)
+        packet_tx: packet_out_tx,
+        inbound_rx: inner_buffer_rx,
+        event_rx,
+        closed_rx,
+        initial_peer_routes,
+        tasks: vec![outbound_task, inbound_task],
+        close: None,
+    })
 }
 
 #[cfg(test)]
@@ -2279,5 +3256,315 @@ mod tests {
             put_varint(&mut buf, value);
             assert_eq!(get_varint(&buf), Some((value, buf.len())));
         }
+    }
+    fn ip(value: &str) -> IpAddr {
+        value.parse().unwrap()
+    }
+
+    fn udp(src: &str, dst: &str) -> Vec<u8> {
+        common::build_udp_packet(ip(src), 12345, ip(dst), 53, b"hello")
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_caps_and_resets_after_stable() {
+        let mut backoff = ReconnectBackoff::new();
+        // Consecutive connect failures: 1,2,4,8,16,30,30.
+        let delays: Vec<u64> = (0..7).map(|_| backoff.next_delay(None).as_secs()).collect();
+        assert_eq!(delays, vec![1, 2, 4, 8, 16, 30, 30]);
+        // A short-lived session keeps the sequence going.
+        assert_eq!(
+            backoff.next_delay(Some(Duration::from_secs(2))),
+            Duration::from_secs(30)
+        );
+        // A stable session resets to the base delay.
+        assert_eq!(
+            backoff.next_delay(Some(Duration::from_secs(30))),
+            Duration::from_secs(1)
+        );
+        assert_eq!(backoff.next_delay(None), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn route_advertisement_parse_validate_and_supersede() {
+        // Normalized sender side: sorted + merged, capsule
+        // round-trips through the validating parser.
+        let routes = advertised_route_ranges(&[
+            "10.0.0.0/25".into(),
+            "10.0.0.128/25".into(),
+            "fd00::/64".into(),
+        ])
+        .unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].start, ip("10.0.0.0"));
+        assert_eq!(routes[0].end, ip("10.0.0.255"));
+        let encoded = route_capsule_ranges(&routes);
+        let (capsule_type, used) = get_varint(&encoded).unwrap();
+        assert_eq!(capsule_type, CAPSULE_ROUTE_ADVERTISEMENT);
+        let (len, used2) = get_varint(&encoded[used..]).unwrap();
+        let payload = &encoded[used + used2..used + used2 + len as usize];
+        assert_eq!(parse_route_capsule(payload).unwrap(), routes);
+        // Empty advertisement withdraws everything.
+        assert_eq!(parse_route_capsule(&[]).unwrap(), vec![]);
+        // Out-of-order ranges are malformed (abort).
+        let out_of_order = route_capsule(&[
+            (ip("10.0.1.0"), ip("10.0.1.255"), 0),
+            (ip("10.0.0.0"), ip("10.0.0.255"), 0),
+        ]);
+        let (len, used2) = {
+            let (_, used) = get_varint(&out_of_order).unwrap();
+            let (len, used2) = get_varint(&out_of_order[used..]).unwrap();
+            (len, used + used2)
+        };
+        assert!(parse_route_capsule(&out_of_order[used2..used2 + len as usize]).is_err());
+        // Protocol-0 overlapping a protocol range is malformed.
+        let overlap = route_capsule(&[
+            (ip("10.0.0.0"), ip("10.0.0.255"), 0),
+            (ip("10.0.0.0"), ip("10.0.0.255"), 17),
+        ]);
+        let (_, used) = get_varint(&overlap).unwrap();
+        let (len, used2) = get_varint(&overlap[used..]).unwrap();
+        assert!(parse_route_capsule(&overlap[used + used2..used + used2 + len as usize]).is_err());
+        // Start after end / bad version are malformed.
+        assert!(parse_route_capsule(&[4, 10, 0, 0, 9, 10, 0, 0, 1, 0]).is_err());
+        assert!(parse_route_capsule(&[5, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn route_advertisement_enforcement_verdicts() {
+        let local = vec![(ip("10.9.0.2"), 24)];
+        let peer_routes = advertised_route_ranges(&["192.168.0.0/16".into()]);
+        // Never advertised: unrestricted (WARP-style peer).
+        assert_eq!(
+            client_outbound_verdict(&udp("10.9.0.2", "8.8.8.8"), &local, &None, &None, 1280),
+            PacketVerdict::Forward
+        );
+        // Advertised split tunnel: inside forwards, outside is
+        // rejected for ICMP synthesis.
+        assert_eq!(
+            client_outbound_verdict(
+                &udp("10.9.0.2", "192.168.1.1"),
+                &local,
+                &None,
+                &peer_routes,
+                1280
+            ),
+            PacketVerdict::Forward
+        );
+        assert_eq!(
+            client_outbound_verdict(
+                &udp("10.9.0.2", "8.8.8.8"),
+                &local,
+                &None,
+                &peer_routes,
+                1280
+            ),
+            PacketVerdict::Reject(IcmpErrorKind::AdminProhibited)
+        );
+        // Withdrawn (empty) advertisement rejects everything.
+        assert_eq!(
+            client_outbound_verdict(
+                &udp("10.9.0.2", "192.168.1.1"),
+                &local,
+                &None,
+                &Some(vec![]),
+                1280
+            ),
+            PacketVerdict::Reject(IcmpErrorKind::AdminProhibited)
+        );
+        // Spoofed source and oversize packets.
+        assert_eq!(
+            client_outbound_verdict(
+                &udp("10.8.0.2", "192.168.1.1"),
+                &local,
+                &None,
+                &peer_routes,
+                1280
+            ),
+            PacketVerdict::Reject(IcmpErrorKind::InvalidSource)
+        );
+        assert_eq!(
+            client_outbound_verdict(
+                &udp("10.9.0.2", "192.168.1.1"),
+                &local,
+                &None,
+                &peer_routes,
+                32
+            ),
+            PacketVerdict::Reject(IcmpErrorKind::PacketTooBig(32))
+        );
+        // Protocol-scoped range: UDP allowed, TCP rejected,
+        // ICMP always allowed inside the range.
+        let scoped = Some(vec![RouteRange {
+            start: ip("192.168.0.0"),
+            end: ip("192.168.255.255"),
+            protocol: 17,
+        }]);
+        assert_eq!(
+            client_outbound_verdict(
+                &udp("10.9.0.2", "192.168.1.1"),
+                &local,
+                &None,
+                &scoped,
+                1280
+            ),
+            PacketVerdict::Forward
+        );
+        let icmp =
+            common::build_icmp_echo_packet(ip("10.9.0.2"), ip("192.168.1.1"), 1, 1, b"x", false);
+        assert_eq!(
+            client_outbound_verdict(&icmp, &local, &None, &scoped, 1280),
+            PacketVerdict::Forward
+        );
+        // Client inbound: only assigned/advertised destinations.
+        assert_eq!(
+            client_inbound_verdict(&udp("192.168.1.1", "10.9.0.2"), &local, &None, 1280),
+            PacketVerdict::Forward
+        );
+        assert_eq!(
+            client_inbound_verdict(&udp("192.168.1.1", "10.9.0.99"), &local, &None, 1280),
+            // Inside the assigned /24 prefix: allowed.
+            PacketVerdict::Forward
+        );
+        assert_eq!(
+            client_inbound_verdict(&udp("192.168.1.1", "172.16.0.5"), &local, &None, 1280),
+            PacketVerdict::Reject(IcmpErrorKind::AdminProhibited)
+        );
+        // Server inbound: assigned source + advertised dst, or
+        // gateway dst; spoofed source / unadvertised dst reject.
+        let client = vec![(ip("10.9.0.2"), 24)];
+        let gateway = vec![(ip("10.9.0.1"), 24)];
+        let server_routes = advertised_route_ranges(&["192.168.0.0/16".into()]);
+        assert_eq!(
+            server_inbound_verdict(
+                &udp("10.9.0.2", "192.168.1.1"),
+                &client,
+                &None,
+                &server_routes,
+                &gateway,
+                1280
+            ),
+            PacketVerdict::Forward
+        );
+        assert_eq!(
+            server_inbound_verdict(
+                &udp("10.9.0.2", "10.9.0.1"),
+                &client,
+                &None,
+                &server_routes,
+                &gateway,
+                1280
+            ),
+            PacketVerdict::Forward
+        );
+        assert_eq!(
+            server_inbound_verdict(
+                &udp("10.9.0.2", "8.8.8.8"),
+                &client,
+                &None,
+                &server_routes,
+                &gateway,
+                1280
+            ),
+            PacketVerdict::Reject(IcmpErrorKind::AdminProhibited)
+        );
+        assert_eq!(
+            server_inbound_verdict(
+                &udp("172.16.0.2", "192.168.1.1"),
+                &client,
+                &None,
+                &server_routes,
+                &gateway,
+                1280
+            ),
+            PacketVerdict::Reject(IcmpErrorKind::InvalidSource)
+        );
+        // Client-advertised source subnet (site-to-site) is a
+        // valid source even though it is not the assigned IP.
+        let client_routes = advertised_route_ranges(&["172.16.0.0/12".into()]);
+        assert_eq!(
+            server_inbound_verdict(
+                &udp("172.16.0.2", "192.168.1.1"),
+                &client,
+                &client_routes,
+                &server_routes,
+                &gateway,
+                1280
+            ),
+            PacketVerdict::Forward
+        );
+    }
+
+    #[test]
+    fn icmp_error_synthesis_v4_v6_and_guards() {
+        // IPv4 admin-prohibited: type 3 code 13, src = gateway,
+        // dst = original source, quotes header + 8 bytes.
+        let original = udp("10.9.0.2", "8.8.8.8");
+        let error = synthesize_icmp_error(
+            &original,
+            Some(ip("10.9.0.1")),
+            IcmpErrorKind::AdminProhibited,
+        )
+        .unwrap();
+        let parsed = transport::stack::parse_ip(&error).unwrap();
+        assert_eq!(parsed.src, ip("10.9.0.1"));
+        assert_eq!(parsed.dst, ip("10.9.0.2"));
+        assert_eq!(parsed.protocol, transport::stack::PROTO_ICMPV4);
+        let payload = &error[parsed.payload_offset..];
+        assert_eq!((payload[0], payload[1]), (3, 13));
+        assert_eq!(&payload[8..], &original[..28]);
+        // IPv4 packet-too-big carries the next-hop MTU.
+        let error =
+            synthesize_icmp_error(&original, None, IcmpErrorKind::PacketTooBig(1280)).unwrap();
+        let parsed = transport::stack::parse_ip(&error).unwrap();
+        assert_eq!(parsed.src, ip("8.8.8.8"));
+        let payload = &error[parsed.payload_offset..];
+        assert_eq!((payload[0], payload[1]), (3, 4));
+        assert_eq!(u16::from_be_bytes([payload[6], payload[7]]), 1280);
+        // IPv6 no-route / invalid-source / packet-too-big.
+        let original6 = udp("fd00::2", "2001:db8::1");
+        for (kind, want) in [
+            (IcmpErrorKind::NoRoute, (1, 0)),
+            (IcmpErrorKind::AdminProhibited, (1, 1)),
+            (IcmpErrorKind::InvalidSource, (1, 5)),
+            (IcmpErrorKind::PacketTooBig(1280), (2, 0)),
+        ] {
+            let error = synthesize_icmp_error(&original6, Some(ip("fd00::1")), kind).unwrap();
+            let parsed = transport::stack::parse_ip(&error).unwrap();
+            assert_eq!(parsed.src, ip("fd00::1"));
+            assert_eq!(parsed.dst, ip("fd00::2"));
+            assert_eq!(parsed.protocol, transport::stack::PROTO_ICMPV6);
+            let payload = &error[parsed.payload_offset..];
+            assert_eq!((payload[0], payload[1]), want);
+            if kind == IcmpErrorKind::PacketTooBig(1280) {
+                assert_eq!(
+                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]),
+                    1280
+                );
+            }
+        }
+        // Never error-on-error, never for multicast/unspecified.
+        let icmp_error = synthesize_icmp_error(&original, None, IcmpErrorKind::NoRoute).unwrap();
+        assert!(synthesize_icmp_error(&icmp_error, None, IcmpErrorKind::NoRoute).is_none());
+        assert!(
+            synthesize_icmp_error(&udp("10.9.0.2", "224.0.0.1"), None, IcmpErrorKind::NoRoute)
+                .is_none()
+        );
+        assert!(
+            synthesize_icmp_error(&udp("0.0.0.0", "8.8.8.8"), None, IcmpErrorKind::NoRoute)
+                .is_none()
+        );
+        assert!(synthesize_icmp_error(&[0x45, 0], None, IcmpErrorKind::NoRoute).is_none());
+    }
+
+    #[test]
+    fn icmp_error_rate_limit() {
+        let mut limiter = IcmpRateLimiter::new();
+        let start = Instant::now();
+        for _ in 0..20 {
+            assert!(limiter.allow(start));
+        }
+        assert!(!limiter.allow(start));
+        // Next window allows again.
+        assert!(limiter.allow(start + Duration::from_secs(1)));
     }
 }

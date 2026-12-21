@@ -164,6 +164,35 @@ impl Engine {
     pub fn close_providers(&self) {
         self.providers_cancel_token().cancel();
         self.providers_started.store(false, Ordering::SeqCst);
+        self.providers_initial_loaded.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether start_providers has finished its initial load
+    /// for the current generation (inline nodes load at
+    /// construction; local/remote nodes only exist after
+    /// this). NTP first sync waits on it when its detour
+    /// resolves through provider nodes.
+    pub(crate) fn providers_initial_loaded(&self) -> bool {
+        self.providers_initial_loaded.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_providers_initial_loaded(&self) {
+        loop {
+            // Register before checking so a completion between
+            // the check and the wait cannot be missed.
+            let notified = self.providers_initial_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.providers_initial_loaded() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn mark_providers_initial_loaded(&self) {
+        self.providers_initial_loaded.store(true, Ordering::SeqCst);
+        self.providers_initial_notify.notify_waiters();
     }
 
     fn provider_ticker_reset(&self, tag: &str) -> Arc<tokio::sync::Notify> {
@@ -814,6 +843,10 @@ impl Engine {
         if result.is_err() {
             self.providers_started.store(false, Ordering::SeqCst);
         }
+        // Initial load is over either way: waiters (NTP first
+        // sync) proceed against whatever nodes loaded instead
+        // of hanging behind a failed provider stage.
+        self.mark_providers_initial_loaded();
         result
     }
 

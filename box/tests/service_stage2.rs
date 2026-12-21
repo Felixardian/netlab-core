@@ -224,6 +224,195 @@ async fn h2_bridge_ssm_api() {
     assert_eq!(status, 405);
 }
 
+/// S7: h2 bridge streams request bodies with no bridge cap
+/// (handler limits apply: realm's official RequestSize(4096)
+/// answers 413), and connection upgrades are not tunneled
+/// over h2 (no RFC 8441 superset; upstream Go cannot hijack
+/// an h2 stream, so DERP answers its own 426).
+#[tokio::test]
+async fn h2_bridge_streaming_body_and_no_upgrade_tunnel() {
+    let dir = temp_dir("h2-bridge");
+    // DERP requires TLS upstream; self-signed localhost cert.
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let tls = format!(
+        r#"{{"enabled":true,"server_name":"localhost","certificate":{},"key":{}}}"#,
+        serde_json::to_string(&cert.cert.pem().lines().collect::<Vec<_>>()).unwrap(),
+        serde_json::to_string(&cert.key_pair.serialize_pem().lines().collect::<Vec<_>>()).unwrap()
+    );
+    let config = format!(
+        r#"{{
+          "log": {{"disabled": true}},
+          "outbounds": [{{"type": "direct", "tag": "direct"}}],
+          "services": [
+            {{"type": "hysteria-realm", "tag": "realm", "listen": "127.0.0.1",
+             "listen_port": 0,
+             "users": [{{"name": "bob", "token": "realm-token", "max_realms": 1}}]}},
+            {{"type": "derp", "tag": "derp", "listen": "127.0.0.1",
+             "listen_port": 0, "config_path": {path:?}, "tls": {tls}}}
+          ]
+        }}"#,
+        path = dir.join("derp.json").to_string_lossy()
+    );
+    let engine = Engine::new(option::parse(&config).unwrap());
+    engine.start_services().await.unwrap();
+    let realm = engine.service_addr("realm").unwrap();
+    let derp = engine.service_addr("derp").unwrap();
+
+    async fn h2_client(
+        addr: SocketAddr,
+    ) -> (
+        h2::client::SendRequest<bytes::Bytes>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (client, connection) = h2::client::handshake(tcp).await.unwrap();
+        let task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        (client, task)
+    }
+    async fn h2_body(response: http::Response<h2::RecvStream>) -> String {
+        let mut body = response.into_body();
+        let mut text = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            text.extend_from_slice(&chunk);
+        }
+        String::from_utf8_lossy(&text).into_owned()
+    }
+
+    // Register with no content-length: body streams to the
+    // handler chunked and registers normally.
+    let (mut client, _conn) = h2_client(realm).await;
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("http://{realm}/v1/myrealm/"))
+        .header("authorization", "Bearer realm-token")
+        .body(())
+        .unwrap();
+    let (response, mut send) = client.send_request(request, false).unwrap();
+    send.send_data(
+        bytes::Bytes::from_static(br#"{"addresses":["127.0.0.1:443"]}"#),
+        true,
+    )
+    .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+        .await
+        .expect("realm register timeout")
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(h2_body(response).await.contains("session_id"));
+
+    // Declared 100MiB body, only 1KiB sent: the handler's
+    // 4096 limit answers 413 immediately. The old bridge
+    // buffered the whole body (64MiB cap) before the handler
+    // ever saw the request, so no response could arrive here.
+    let (mut client, _conn) = h2_client(realm).await;
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("http://{realm}/v1/other/"))
+        .header("authorization", "Bearer realm-token")
+        .header("content-length", "104857600")
+        .body(())
+        .unwrap();
+    let (response, mut send) = client.send_request(request, false).unwrap();
+    send.send_data(bytes::Bytes::from(vec![b'x'; 1024]), false)
+        .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+        .await
+        .expect("streaming 413 timeout")
+        .unwrap();
+    assert_eq!(response.status(), 413);
+
+    // Chunked (no content-length) body over the handler limit.
+    let (mut client, _conn) = h2_client(realm).await;
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("http://{realm}/v1/other/"))
+        .header("authorization", "Bearer realm-token")
+        .body(())
+        .unwrap();
+    let (response, mut send) = client.send_request(request, false).unwrap();
+    send.send_data(bytes::Bytes::from(vec![b'x'; 5000]), true)
+        .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+        .await
+        .expect("chunked 413 timeout")
+        .unwrap();
+    assert_eq!(response.status(), 413);
+
+    // DERP upgrade over h2: no tunnel, handler 426 (the old
+    // RFC 8441 superset answered 200 and piped frames).
+    #[derive(Debug)]
+    struct NoVerify;
+    impl rustls::client::danger::ServerCertVerifier for NoVerify {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+    let mut tls_config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth();
+    tls_config.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+    let tcp = TcpStream::connect(derp).await.unwrap();
+    let tls_stream = connector
+        .connect(
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    let (mut client, connection) = h2::client::handshake(tls_stream).await.unwrap();
+    let _conn = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    // Server must not advertise RFC 8441 extended CONNECT.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!client.is_extended_connect_protocol_enabled());
+    let request = http::Request::builder()
+        .method("GET")
+        .uri("https://localhost/derp")
+        .body(())
+        .unwrap();
+    let (response, _send) = client.send_request(request, true).unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+        .await
+        .expect("derp upgrade timeout")
+        .unwrap();
+    assert_eq!(response.status(), 426);
+}
+
 #[tokio::test]
 async fn api_endpoint_status_and_unary_errors() {
     // OpenVPN client endpoint that fails to connect (no server

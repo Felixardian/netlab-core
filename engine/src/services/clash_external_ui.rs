@@ -178,12 +178,24 @@ impl Engine {
                 String::new()
             }
         };
-        let response = tokio::time::timeout(
-            Duration::from_secs(300),
-            self.http_get(url, None, &etag, &client),
-        )
-        .await
-        .map_err(|_| msg("external UI download timeout"))??;
+        // No hard cap (upstream downloadExternalUIContext has
+        // none): only the opt-in external_ui_download_timeout
+        // bounds one download, so a stalled dashboard server
+        // cannot hold the synchronous startup download forever
+        // when the config sets it (prism.13 stall history).
+        let response = match api.external_ui_download_timeout() {
+            Some(timeout) => {
+                tokio::time::timeout(timeout, self.http_get(url, None, &etag, &client))
+                    .await
+                    .map_err(|_| {
+                        msg(format!(
+                            "external UI download timeout after {}s",
+                            timeout.as_secs()
+                        ))
+                    })??
+            }
+            None => self.http_get(url, None, &etag, &client).await?,
+        };
         let url_hash = sha256_hash(url.as_bytes());
         match response.status {
             200 => {}
@@ -269,22 +281,16 @@ impl Engine {
                 "create external UI http client: external_ui_http_client conflicts with deprecated external_ui_download_detour field",
             ));
         }
-        // External UI download must not block startup: with an
-        // empty ui directory (cache cleared) the synchronous
-        // check downloaded the dashboard zip inside the services
-        // stage with a 300s bound, so a stalled direct download
-        // left the client in "starting" for minutes before TUN
-        // even opened (prism.13). Deviation from upstream
-        // server.go (download inside Start): run it behind
-        // startup; the listener binds immediately and the UI
-        // serves once the download lands.
-        {
-            let engine = self.clone();
-            let api_bg = api.clone();
-            common::spawn_scoped(async move {
-                engine.start_external_ui(&api_bg).await;
-            });
-        }
+        // Upstream server.go Start: synchronous
+        // checkAndDownloadExternalUI before listening (failure
+        // only logs, in start_external_ui). Stall guard is
+        // opt-in via external_ui_download_timeout: with an
+        // empty ui directory a stalled download otherwise held
+        // the client in "starting" before TUN even opened
+        // (prism.13, then bounded by a hard 300s cap); configs
+        // that cannot tolerate that set the timeout instead of
+        // the kernel deviating to a background download.
+        self.start_external_ui(&api).await;
         let listener = common::bind_tcp_listener_str(&controller)
             .await
             .map_err(|e| msg(format!("external controller listen error: {e}")))?;
