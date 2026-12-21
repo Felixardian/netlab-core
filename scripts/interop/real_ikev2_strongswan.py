@@ -307,7 +307,11 @@ def run_auth_case(rust_bin, work, pki, echo, auth,
             # dump runs after teardown and shows nothing.
             for cmd in (["ip", "-s", "xfrm", "state"],
                         ["ip", "xfrm", "policy"],
-                        ["ip", "route"]):
+                        ["ip", "rule"],
+                        ["ip", "route", "show", "table", "all"],
+                        ["sysctl", "net.ipv4.conf.all.rp_filter",
+                         "net.ipv4.conf.lo.rp_filter"],
+                        ["ss", "-tan"]):
                 proc = sudo(cmd, check=False)
                 log(f"data-check failure dump $ {' '.join(cmd)}:\n"
                     f"{proc.stdout[-3000:]}{proc.stderr[-500:]}")
@@ -423,6 +427,16 @@ def main():
                     "strongSwan charon")
     sudo(["true"])  # explicit privilege check, no silent skip
     setup_vpn_host_network(ECHO_IP)
+    # Deterministic return path for tunnel traffic: charon
+    # installs its VIP route in table 220, but on some
+    # runner runs replies to the assigned address never
+    # reached the XFRM out policy (dispatch 50874906148:
+    # inbound SA 6 packets decapsulated, outbound SA 0).
+    # A main-table route for the pool via lo makes the
+    # locally generated reply hit the out policy reliably;
+    # ESP itself is still kernel XFRM end to end.
+    sudo(["ip", "route", "replace", POOL, "via", "127.0.0.1",
+          "dev", "lo"])
     pki = make_pki(work / "pki")
     echo = EchoServers()
 
