@@ -912,6 +912,9 @@ pub async fn tls_accept_options(
     default_alpn: &[&str],
     handshake_timeout: Option<std::time::Duration>,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
+    // Unified inbound version pre-check (min > max, legacy
+    // ceiling) before reading any ClientHello byte.
+    crate::tls_dispatch::resolve_server_versions(&tls.min_version, &tls.max_version)?;
     if !tls.ech_enabled {
         let config = crate::tls::tls_server_config(tls, default_alpn)?;
         return crate::tls::tls_accept_alpn(stream, config, handshake_timeout).await;

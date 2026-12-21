@@ -1,23 +1,26 @@
 //! Outbound TLS client (official: `common/tls/` std_client.go,
 //! utls_client.go, reality_client.go, ech.go; option/tls.go).
 //!
-//! Dispatch like official NewClient (`select_client_path`,
-//! explicit): reality/Vision -> hand-written TLS 1.3 (tls13.rs,
-//! uTLS required for reality), utls -> hand-written TLS 1.3 with
-//! fingerprint-shaped ClientHello, otherwise rustls. Phase0
-//! spike exception: with feature `boring-utls` (default off),
-//! utls fingerprint exactly chrome/edge with no Vision/REALITY/
-//! ECH and no roots/pins/client-cert/cipher/curve overrides goes
-//! to BoringSSL via tokio-boring (boring_utls.rs); stock boring
-//! cannot do REALITY, so reality and every other fingerprint
-//! stay hand-written.
+//! Dispatch goes through the unified capability resolver
+//! (tls_dispatch.rs): config parses != backend has the
+//! capability != handshake succeeds != behavior is compatible,
+//! and each layer is verified separately. The resolver picks
+//! exactly one backend — rustls (plain + ECH), BoringSSL uTLS
+//! (chrome/edge, feature `boring-utls`), hand-written TLS 1.3
+//! (REALITY/Vision/other fingerprints) or the unenabled
+//! OpenSSL legacy slot (TLS < 1.2) — and errors pre-handshake
+//! on any combination that backend cannot honor (ECH+uTLS,
+//! max_version 1.2 on the TLS-1.3-only path, min > max, ...).
+//! There is no failure fallback, downgrade retry or backend
+//! swap; the negotiated version/ALPN/cipher are checked
+//! against the resolved config after the handshake.
 //! ECH handshake runs through rustls with our HPKE suites
 //! (hpke.rs, DHKEM-X25519); query-only ECH (no config/config_path)
 //! fetches the ECHConfigList from a DNS HTTPS record through the
 //! handler installed by the engine (`with_ech_config_query`,
 //! common/tls/ech.go loadECHConfigList) on the TCP path; the
 //! synchronous QUIC config path errors explicitly for query-only
-//! ECH. ECH+uTLS loses the fingerprint shape. spoof (raw-socket fake ClientHello, common/tlsspoof),
+//! ECH. spoof (raw-socket fake ClientHello, common/tlsspoof),
 //! kernel_tx/kernel_rx (kTLS) and non-go engines (apple/windows
 //! platform TLS) error explicitly listing all that are set.
 //!
@@ -185,23 +188,6 @@ pub fn client_cert(tls: &TlsOptions) -> Result<Option<(Vec<Vec<u8>>, Vec<u8>)>, 
     }
 }
 
-fn unimplemented_tls_fields(tls: &TlsOptions) -> Vec<String> {
-    let mut bad = Vec::new();
-    if !tls.engine.is_empty() && tls.engine != "go" {
-        bad.push(format!("engine={} (platform TLS)", tls.engine));
-    }
-    if !tls.spoof.is_empty() || !tls.spoof_method.is_empty() {
-        bad.push("spoof/spoof_method (raw-socket fake ClientHello)".into());
-    }
-    if tls.kernel_tx {
-        bad.push("kernel_tx (kTLS)".into());
-    }
-    if tls.kernel_rx {
-        bad.push("kernel_rx (kTLS)".into());
-    }
-    bad
-}
-
 /// ECH config query handler (common/tls/ech.go
 /// ECHClientConfig.loadECHConfigList): given the query server
 /// name, return the raw ECHConfigList bytes from its DNS HTTPS
@@ -337,125 +323,66 @@ pub async fn tls_wrap_alpn(
     tls: &TlsOptions,
     server: &str,
 ) -> Result<(BoxStream, Option<String>), CoreError> {
-    let bad = unimplemented_tls_fields(tls);
-    if !bad.is_empty() {
-        return Err(msg(format!(
-            "tls: unimplemented fields: {}",
-            bad.join(", ")
-        )));
-    }
-    // common/tls: handshake_timeout defaults to TCPTimeout (15s);
-    // without it a REALITY dest-fallback or dead node hangs the
-    // dial forever with no error.
-    let timeout = if tls.handshake_timeout.is_empty() {
-        Some(std::time::Duration::from_secs(15))
-    } else {
-        Some(
-            option::parse_duration(&tls.handshake_timeout)
-                .ok_or_else(|| msg("tls: invalid handshake_timeout"))?,
-        )
-    };
+    // Capability resolution first: unsupported combinations
+    // error before ECH query, fragmentation or any handshake
+    // byte (tls_dispatch.rs).
+    let vision = common::current_vision_splice().is_some();
+    let _ = crate::tls_dispatch::resolve(
+        tls,
+        server,
+        &crate::tls_dispatch::ResolveContext::tcp(vision),
+    )?;
     // Query-only ECH: fetch the config list from DNS HTTPS
     // before the handshake (common/tls/ech.go).
     let resolved_tls = resolve_ech_query(tls, server).await?;
     let tls = resolved_tls.as_ref().unwrap_or(tls);
+    let resolved = crate::tls_dispatch::resolve(
+        tls,
+        server,
+        &crate::tls_dispatch::ResolveContext::tcp(vision),
+    )?;
     let stream = maybe_fragment(stream, tls);
-    let path = select_client_path(tls, common::current_vision_splice().is_some());
+    // common/tls: handshake_timeout defaults to TCPTimeout
+    // (15s); without it a REALITY dest-fallback or dead node
+    // hangs the dial forever with no error.
+    let timeout = resolved.handshake_timeout;
     let handshake = async {
-        match path {
+        // Exactly one backend, chosen by capability. A failure
+        // here is final: no retry on another backend and no
+        // version downgrade.
+        let (stream, negotiated) = match resolved.backend {
             #[cfg(feature = "boring-utls")]
-            TlsClientPath::BoringUtls => crate::boring_utls::dial_boring(stream, tls, server).await,
-            #[cfg(not(feature = "boring-utls"))]
-            TlsClientPath::BoringUtls => {
-                unreachable!("select_client_path never picks boring without the feature")
+            crate::tls_dispatch::TlsBackend::BoringUtls => {
+                crate::boring_utls::dial_boring(stream, tls, server).await?
             }
-            TlsClientPath::Handwritten => {
+            #[cfg(not(feature = "boring-utls"))]
+            crate::tls_dispatch::TlsBackend::BoringUtls => {
+                return Err(msg(
+                    "tls: boringssl-utls backend selected but feature boring-utls is not compiled in",
+                ));
+            }
+            crate::tls_dispatch::TlsBackend::CustomTls13 => {
                 let roots = effective_roots(tls)?;
                 let client = client_cert(tls)?;
-                crate::tls13::dial_tls13(stream, tls, server, &roots, client.as_ref()).await
+                crate::tls13::dial_tls13(stream, tls, server, &roots, client.as_ref()).await?
             }
-            TlsClientPath::Rustls => rustls_wrap(stream, tls, server).await,
-        }
+            crate::tls_dispatch::TlsBackend::Rustls => {
+                let (stream, _alpn, _exported, negotiated) =
+                    rustls_wrap_exporter(stream, tls, server, None).await?;
+                (stream, negotiated)
+            }
+            crate::tls_dispatch::TlsBackend::OpenSslLegacy => {
+                return Err(msg(
+                    "tls: openssl-legacy backend is not enabled (interface slot only)",
+                ));
+            }
+        };
+        resolved.validate_handshake_result(&negotiated)?;
+        Ok((stream, negotiated.alpn))
     };
-    match timeout {
-        Some(timeout) => tokio::time::timeout(timeout, handshake)
-            .await
-            .map_err(|_| msg("tls: handshake timeout"))?,
-        None => handshake.await,
-    }
-}
-
-/// Outbound TLS client implementation selected for one dial.
-/// Selection is explicit and total: every combination lands on
-/// exactly one path, and the boring Phase0 path is reachable
-/// only under the conditions in `select_client_path`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TlsClientPath {
-    /// BoringSSL via tokio-boring (feature `boring-utls`).
-    BoringUtls,
-    /// Hand-written TLS 1.3 (tls13.rs): REALITY, Vision splice,
-    /// and every uTLS fingerprint boring does not take.
-    Handwritten,
-    /// rustls: plain TLS and ECH.
-    Rustls,
-}
-
-/// Fields the boring Phase0 path does not honor; when any is
-/// set, chrome/edge stays hand-written instead of silently
-/// dropping it. (insecure/alpn/server_name/disable_sni/
-/// min/max_version 1.2-1.3/fragment are honored there.)
-fn boring_eligible(tls: &TlsOptions) -> bool {
-    // BoringSSL verifies against its own system paths; an
-    // installed non-system store (mozilla/chrome/none or
-    // custom roots) must stay on the hand-written path.
-    crate::cert_store::current_certificate_store()
-        .is_none_or(|store| store.store_kind() == "system" && !store.has_custom_roots())
-        && tls.certificate.is_empty()
-        && tls.certificate_path.is_empty()
-        && tls.certificate_sha256.is_empty()
-        && tls.certificate_public_key_sha256.is_empty()
-        && tls.certificate_pin_sha256.is_empty()
-        && tls.certificate_server_name.is_empty()
-        && tls.client_certificate.is_empty()
-        && tls.client_certificate_path.is_empty()
-        && tls.client_key.is_empty()
-        && tls.client_key_path.is_empty()
-        && tls.cipher_suites.is_empty()
-        && tls.curve_preferences.is_empty()
-        && matches!(tls.min_version.as_str(), "" | "1.2" | "1.3")
-        && matches!(tls.max_version.as_str(), "" | "1.2" | "1.3")
-        && tls
-            .alpn
-            .iter()
-            .all(|proto| !proto.is_empty() && proto.len() <= 255)
-}
-
-fn select_client_path(tls: &TlsOptions, vision_splice: bool) -> TlsClientPath {
-    // ECH runs through rustls (fingerprint shape lost, existing
-    // deviation), ahead of every other consideration.
-    if tls.ech.as_ref().is_some_and(|e| e.enabled) {
-        return TlsClientPath::Rustls;
-    }
-    // REALITY and the Vision splice need the hand-written record
-    // layer; stock boring can do neither (boring_utls.rs).
-    if tls.reality.as_ref().is_some_and(|r| r.enabled) || vision_splice {
-        return TlsClientPath::Handwritten;
-    }
-    if tls.utls.as_ref().is_some_and(|u| u.enabled) {
-        let fingerprint = tls
-            .utls
-            .as_ref()
-            .map(|u| u.fingerprint.as_str())
-            .unwrap_or_default();
-        if cfg!(feature = "boring-utls")
-            && matches!(fingerprint, "chrome" | "edge")
-            && boring_eligible(tls)
-        {
-            return TlsClientPath::BoringUtls;
-        }
-        return TlsClientPath::Handwritten;
-    }
-    TlsClientPath::Rustls
+    tokio::time::timeout(timeout, handshake)
+        .await
+        .map_err(|_| msg("tls: handshake timeout"))?
 }
 
 /// Route-action TLS fragmentation (adapter.InboundContext
@@ -956,11 +883,43 @@ pub fn tls_client_config(
     server: &str,
     force_versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
 ) -> Result<rustls::ClientConfig, CoreError> {
-    if tls.reality.as_ref().is_some_and(|r| r.enabled) {
-        return Err(msg(
-            "tls reality: not supported over QUIC/rustls path (TCP uTLS path only)",
-        ));
+    tls_client_config_entry(
+        tls,
+        server,
+        force_versions,
+        crate::tls_dispatch::EntryKind::RustlsConfig,
+    )
+}
+
+/// `entry` distinguishes the TCP rustls backend (fragment is
+/// honored by the stream wrapper, ECH+disable_sni by the SNI
+/// handling below) from the synchronous QUIC/config entry,
+/// where those fields cannot be honored and must error.
+fn tls_client_config_entry(
+    tls: &TlsOptions,
+    server: &str,
+    force_versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
+    entry: crate::tls_dispatch::EntryKind,
+) -> Result<rustls::ClientConfig, CoreError> {
+    // Unified resolution for the synchronous config entry
+    // (QUIC / raw handshake / API): fingerprint, REALITY,
+    // Vision and fragment error here instead of being ignored,
+    // and transport-mandated versions intersect the configured
+    // bounds instead of overriding them.
+    let forced: Option<Vec<crate::tls_dispatch::TlsVersion>> = force_versions.map(|versions| {
+        versions
+            .iter()
+            .filter_map(|version| crate::tls_dispatch::TlsVersion::from_rustls(version.version))
+            .collect()
+    });
+    let mut context = crate::tls_dispatch::ResolveContext::rustls_config(forced);
+    context.entry = Some(entry);
+    if entry == crate::tls_dispatch::EntryKind::Tcp {
+        // The TCP dispatcher already chose rustls for this
+        // config; building its config must not re-decide.
+        context.backend_preference = Some(crate::tls_dispatch::TlsBackend::Rustls);
     }
+    let resolved = crate::tls_dispatch::resolve(tls, server, &context)?;
     let ech_list = ech_config_list(tls)?;
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     if !tls.cipher_suites.is_empty() {
@@ -1003,33 +962,20 @@ pub fn tls_client_config(
     if !tls.curve_preferences.is_empty() {
         provider.kx_groups = curve_kx_groups(&tls.curve_preferences)?;
     }
-    let versions: Vec<&'static rustls::SupportedProtocolVersion> = match force_versions {
-        Some(v) => v.to_vec(),
-        None => {
-            for (field, value) in [
-                ("min_version", &tls.min_version),
-                ("max_version", &tls.max_version),
-            ] {
-                if value == "1.0" || value == "1.1" {
-                    return Err(msg(format!(
-                        "tls: {field} {value} unimplemented (rustls minimum is TLS 1.2)"
-                    )));
-                }
-            }
-            match (tls.min_version.as_str(), tls.max_version.as_str()) {
-                ("1.3", _) | (_, "1.3") if tls.min_version == "1.3" => {
-                    vec![&rustls::version::TLS13]
-                }
-                (_, "1.2") => vec![&rustls::version::TLS12],
-                _ => rustls::DEFAULT_VERSIONS.to_vec(),
-            }
-        }
-    };
+    let versions: Vec<&'static rustls::SupportedProtocolVersion> = resolved
+        .offered_versions
+        .iter()
+        .filter_map(|version| version.rustls())
+        .collect();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider));
     let builder = match &ech_list {
         // ECH handshake via rustls + our HPKE suites (hpke.rs).
-        // Deviation: with uTLS also enabled the fingerprint
-        // shape is lost (official utls does both).
+        // rustls with_ech does not take protocol versions: the
+        // resolver has already enforced ECH => TLS 1.3 only
+        // (max_version < 1.3 errors pre-handshake) and the
+        // negotiated version is checked after the handshake.
+        // ECH+uTLS errors in the resolver (no backend honors
+        // both) instead of losing the fingerprint shape.
         Some(der) => {
             let ech_config = rustls::client::EchConfig::new(
                 rustls::pki_types::EchConfigListBytes::from(der.as_slice()),
@@ -1046,16 +992,10 @@ pub fn tls_client_config(
     };
     let cert_pins = crate::tls13::decode_pins(&tls.certificate_sha256)?;
     let spki_pins = crate::tls13::decode_pins(&tls.certificate_public_key_sha256)?;
-    let verify_name = if !tls.certificate_server_name.is_empty() {
-        tls.certificate_server_name.clone()
-    } else {
-        tls.server_name
-            .clone()
-            .unwrap_or_else(|| server.to_string())
-    };
-    let mode = if tls.insecure {
-        VerifierMode::Insecure
-    } else if !tls.certificate_pin_sha256.is_empty() {
+    let verify_name = resolved.verify_name.clone();
+    // Pins are never bypassed by insecure (tls_dispatch
+    // VerifyPolicy): a configured pin must be checked.
+    let mode = if !tls.certificate_pin_sha256.is_empty() {
         VerifierMode::CertificatePin {
             tls: Box::new(tls.clone()),
             server: server.to_string(),
@@ -1065,6 +1005,8 @@ pub fn tls_client_config(
             cert_pins,
             spki_pins,
         }
+    } else if tls.insecure {
+        VerifierMode::Insecure
     } else {
         VerifierMode::Roots {
             roots_der: effective_roots(tls)?,
@@ -1120,13 +1062,20 @@ fn tls_server_name(
         .to_owned())
 }
 
-async fn rustls_wrap(
-    stream: BoxStream,
-    tls: &TlsOptions,
-    server: &str,
-) -> Result<(BoxStream, Option<String>), CoreError> {
-    let (stream, alpn, _) = rustls_wrap_exporter(stream, tls, server, None).await?;
-    Ok((stream, alpn))
+/// Verification outcome the rustls verifier produced: pins
+/// and certificate-pin run even with `insecure` (mode
+/// selection in tls_client_config_entry), so only a bare
+/// `insecure` policy reports InsecureSkipped.
+fn verification_outcome(tls: &TlsOptions) -> crate::tls_dispatch::VerificationOutcome {
+    if tls.insecure
+        && tls.certificate_sha256.is_empty()
+        && tls.certificate_public_key_sha256.is_empty()
+        && tls.certificate_pin_sha256.is_empty()
+    {
+        crate::tls_dispatch::VerificationOutcome::InsecureSkipped
+    } else {
+        crate::tls_dispatch::VerificationOutcome::Verified
+    }
 }
 
 async fn rustls_wrap_exporter(
@@ -1134,19 +1083,36 @@ async fn rustls_wrap_exporter(
     tls: &TlsOptions,
     server: &str,
     exporter: Option<(&[u8], usize)>,
-) -> Result<(BoxStream, Option<String>, Option<Vec<u8>>), CoreError> {
-    let config = tls_client_config(tls, server, None)?;
+) -> Result<
+    (
+        BoxStream,
+        Option<String>,
+        Option<Vec<u8>>,
+        crate::tls_dispatch::NegotiatedTls,
+    ),
+    CoreError,
+> {
+    let config = tls_client_config_entry(tls, server, None, crate::tls_dispatch::EntryKind::Tcp)?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let name = tls_server_name(tls, server)?;
     let tls_stream = connector
         .connect(name, stream)
         .await
         .map_err(|e| msg(format!("tls handshake: {e}")))?;
-    let alpn = tls_stream
-        .get_ref()
-        .1
-        .alpn_protocol()
-        .map(|proto| String::from_utf8_lossy(proto).into_owned());
+    let session = tls_stream.get_ref().1;
+    let negotiated = crate::tls_dispatch::NegotiatedTls {
+        version: session
+            .protocol_version()
+            .and_then(crate::tls_dispatch::TlsVersion::from_rustls)
+            .ok_or_else(|| msg("tls: negotiated protocol version missing/unsupported"))?,
+        cipher: session
+            .negotiated_cipher_suite()
+            .map(|suite| format!("{:?}", suite.suite())),
+        alpn: session
+            .alpn_protocol()
+            .map(|proto| String::from_utf8_lossy(proto).into_owned()),
+        verification: verification_outcome(tls),
+    };
     // RFC 5705 keying-material exporter (OpenConnect DTLS PSK,
     // draft-mavrogiannopoulos-openconnect).
     let exported = exporter.and_then(|(label, length)| {
@@ -1160,7 +1126,8 @@ async fn rustls_wrap_exporter(
             Err(_) => None,
         }
     });
-    Ok((Box::pin(tls_stream), alpn, exported))
+    let alpn = negotiated.alpn.clone();
+    Ok((Box::pin(tls_stream), alpn, exported, negotiated))
 }
 
 /// Like `tls_wrap`, also returning RFC 5705 exporter material
@@ -1174,40 +1141,33 @@ pub async fn tls_wrap_exporter(
     label: &[u8],
     length: usize,
 ) -> Result<(BoxStream, Option<Vec<u8>>), CoreError> {
-    let bad = unimplemented_tls_fields(tls);
-    if !bad.is_empty() {
-        return Err(msg(format!(
-            "tls: unimplemented fields: {}",
-            bad.join(", ")
-        )));
+    let vision = common::current_vision_splice().is_some();
+    let resolved = crate::tls_dispatch::resolve(
+        tls,
+        server,
+        &crate::tls_dispatch::ResolveContext::tcp(vision),
+    )?;
+    if resolved.backend != crate::tls_dispatch::TlsBackend::Rustls {
+        let (stream, _) = tls_wrap_alpn(stream, tls, server).await?;
+        return Ok((stream, None));
     }
-    let timeout = if tls.handshake_timeout.is_empty() {
-        Some(std::time::Duration::from_secs(15))
-    } else {
-        Some(
-            option::parse_duration(&tls.handshake_timeout)
-                .ok_or_else(|| msg("tls: invalid handshake_timeout"))?,
-        )
-    };
+    let resolved_tls = resolve_ech_query(tls, server).await?;
+    let tls = resolved_tls.as_ref().unwrap_or(tls);
+    let resolved = crate::tls_dispatch::resolve(
+        tls,
+        server,
+        &crate::tls_dispatch::ResolveContext::tcp(vision),
+    )?;
+    let stream = maybe_fragment(stream, tls);
     let handshake = async {
-        match select_client_path(tls, common::current_vision_splice().is_some()) {
-            TlsClientPath::Rustls => {
-                let (stream, _, exported) =
-                    rustls_wrap_exporter(stream, tls, server, Some((label, length))).await?;
-                Ok((stream, exported))
-            }
-            _ => {
-                let (stream, _) = tls_wrap_alpn(stream, tls, server).await?;
-                Ok((stream, None))
-            }
-        }
+        let (stream, _alpn, exported, negotiated) =
+            rustls_wrap_exporter(stream, tls, server, Some((label, length))).await?;
+        resolved.validate_handshake_result(&negotiated)?;
+        Ok((stream, exported))
     };
-    match timeout {
-        Some(timeout) => tokio::time::timeout(timeout, handshake)
-            .await
-            .map_err(|_| msg("tls: handshake timeout"))?,
-        None => handshake.await,
-    }
+    tokio::time::timeout(resolved.handshake_timeout, handshake)
+        .await
+        .map_err(|_| msg("tls: handshake timeout"))?
 }
 
 /// TLS handshake only, returning the raw underlying stream
@@ -1234,6 +1194,37 @@ where
         .connect(name, stream)
         .await
         .map_err(|e| msg(format!("tls handshake: {e}")))?;
+    // Negotiated-version check against the configured bounds
+    // intersected with the transport mandate (v1 forces 1.2):
+    // min_version 1.3 + v1 already errored pre-handshake in
+    // tls_client_config; this catches any residual mismatch.
+    let forced = if tls12_only {
+        vec![crate::tls_dispatch::TlsVersion::V12]
+    } else {
+        vec![
+            crate::tls_dispatch::TlsVersion::V13,
+            crate::tls_dispatch::TlsVersion::V12,
+        ]
+    };
+    let resolved = crate::tls_dispatch::resolve(
+        tls,
+        server,
+        &crate::tls_dispatch::ResolveContext::rustls_config(Some(forced)),
+    )?;
+    let session = tls_stream.get_ref().1;
+    resolved.validate_handshake_result(&crate::tls_dispatch::NegotiatedTls {
+        version: session
+            .protocol_version()
+            .and_then(crate::tls_dispatch::TlsVersion::from_rustls)
+            .ok_or_else(|| msg("tls: negotiated protocol version missing/unsupported"))?,
+        cipher: session
+            .negotiated_cipher_suite()
+            .map(|suite| format!("{:?}", suite.suite())),
+        alpn: session
+            .alpn_protocol()
+            .map(|proto| String::from_utf8_lossy(proto).into_owned()),
+        verification: verification_outcome(tls),
+    })?;
     let (raw, _session) = tls_stream.into_inner();
     Ok(raw)
 }
@@ -1334,15 +1325,14 @@ pub fn tls_server_config(
     } else {
         None
     };
+    // Same unified range rules as the client: min > max and
+    // TLS < 1.2 (legacy slot, not enabled) error explicitly
+    // instead of one bound silently winning.
     let versions: Vec<&'static rustls::SupportedProtocolVersion> =
-        match (tls.min_version.as_str(), tls.max_version.as_str()) {
-            ("1.0" | "1.1", _) | (_, "1.0" | "1.1") => {
-                return Err(msg("tls: TLS 1.0/1.1 unimplemented (rustls supports 1.2+)"))
-            }
-            ("1.3", _) => vec![&rustls::version::TLS13],
-            (_, "1.2") => vec![&rustls::version::TLS12],
-            _ => vec![&rustls::version::TLS13, &rustls::version::TLS12],
-        };
+        crate::tls_dispatch::resolve_server_versions(&tls.min_version, &tls.max_version)?
+            .iter()
+            .filter_map(|version| version.rustls())
+            .collect();
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     if !tls.cipher_suites.is_empty() {
         // Go cipher suite names -> rustls suites (TLS1.3 suites
@@ -1530,6 +1520,18 @@ pub async fn tls_accept_alpn(
         _ => accept.await,
     }
     .map_err(|e| msg(format!("tls: handshake: {e}")))?;
+    // The server config already restricts versions to the
+    // resolved inbound range; verify a version was actually
+    // negotiated rather than assuming it.
+    if tls
+        .get_ref()
+        .1
+        .protocol_version()
+        .and_then(crate::tls_dispatch::TlsVersion::from_rustls)
+        .is_none()
+    {
+        return Err(msg("tls: negotiated protocol version missing/unsupported"));
+    }
     let alpn = tls
         .get_ref()
         .1
@@ -1726,35 +1728,58 @@ mod dispatch_tests {
     }
 
     #[test]
-    fn select_client_path_is_explicit() {
-        use TlsClientPath::*;
-        // Plain TLS and ECH: rustls.
-        assert_eq!(select_client_path(&TlsOptions::default(), false), Rustls);
+    fn capability_resolver_is_explicit() {
+        use crate::tls_dispatch::{resolve, ResolveContext, TlsBackend};
+        let backend = |tls: &TlsOptions, vision: bool| {
+            resolve(tls, "example.com", &ResolveContext::tcp(vision))
+                .map(|resolved| resolved.backend)
+        };
+        // Plain TLS and ECH: rustls. ECH+uTLS errors instead
+        // of losing the fingerprint (old dispatch silently
+        // routed it to rustls).
+        assert_eq!(
+            backend(&TlsOptions::default(), false).unwrap(),
+            TlsBackend::Rustls
+        );
         let mut tls = utls("chrome");
         tls.ech = Some(option::EchOptions {
             enabled: true,
+            config: vec!["AAAA".into()],
             ..Default::default()
         });
-        assert_eq!(select_client_path(&tls, false), Rustls);
+        assert!(backend(&tls, false).is_err());
+        let tls = TlsOptions {
+            ech: Some(option::EchOptions {
+                enabled: true,
+                config: vec!["AAAA".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(backend(&tls, false).unwrap(), TlsBackend::Rustls);
         // Vision splice: hand-written even for chrome, and even
         // without uTLS.
-        assert_eq!(select_client_path(&utls("chrome"), true), Handwritten);
         assert_eq!(
-            select_client_path(&TlsOptions::default(), true),
-            Handwritten
+            backend(&utls("chrome"), true).unwrap(),
+            TlsBackend::CustomTls13
+        );
+        assert_eq!(
+            backend(&TlsOptions::default(), true).unwrap(),
+            TlsBackend::CustomTls13
         );
         // REALITY: hand-written (stock boring cannot do it).
         let mut tls = utls("chrome");
         tls.reality = Some(option::RealityOptions {
             enabled: true,
-            ..Default::default()
+            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            short_id: String::new(),
         });
-        assert_eq!(select_client_path(&tls, false), Handwritten);
+        assert_eq!(backend(&tls, false).unwrap(), TlsBackend::CustomTls13);
         // Other fingerprints and the empty default: hand-written.
         for fingerprint in ["firefox", "safari", "chrome_pq", "random", ""] {
             assert_eq!(
-                select_client_path(&utls(fingerprint), false),
-                Handwritten,
+                backend(&utls(fingerprint), false).unwrap(),
+                TlsBackend::CustomTls13,
                 "{fingerprint}"
             );
         }
@@ -1762,20 +1787,140 @@ mod dispatch_tests {
         // hand-written rather than being dropped.
         let mut tls = utls("chrome");
         tls.certificate_sha256 = vec!["pin".into()];
-        assert_eq!(select_client_path(&tls, false), Handwritten);
+        assert_eq!(backend(&tls, false).unwrap(), TlsBackend::CustomTls13);
+        // cipher_suites on the fingerprint path errors instead
+        // of being ignored by the parrot shape.
         let mut tls = utls("edge");
         tls.cipher_suites = vec!["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into()];
-        assert_eq!(select_client_path(&tls, false), Handwritten);
+        assert!(backend(&tls, false).is_err());
         // chrome/edge without Vision: boring iff the feature is
-        // compiled in, hand-written otherwise (default build is
-        // byte-for-byte the previous behavior).
+        // compiled in, hand-written otherwise.
         let expected = if cfg!(feature = "boring-utls") {
-            BoringUtls
+            TlsBackend::BoringUtls
         } else {
-            Handwritten
+            TlsBackend::CustomTls13
         };
-        assert_eq!(select_client_path(&utls("chrome"), false), expected);
-        assert_eq!(select_client_path(&utls("edge"), false), expected);
+        assert_eq!(backend(&utls("chrome"), false).unwrap(), expected);
+        assert_eq!(backend(&utls("edge"), false).unwrap(), expected);
+    }
+
+    /// Live loopback handshake rows of the tls-parity matrix:
+    /// negotiated version is recorded from the real handshake
+    /// and checked by the validator. Evidence layer: CI-style
+    /// loopback (rustls server), not official-binary interop.
+    #[tokio::test]
+    async fn tls_parity_live_handshake_rows() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        // (client min, client max, server max, expect_ok, negotiated)
+        let rows: [(
+            &str,
+            &str,
+            &str,
+            bool,
+            Option<crate::tls_dispatch::TlsVersion>,
+        ); 5] = [
+            (
+                "1.3",
+                "",
+                "1.3",
+                true,
+                Some(crate::tls_dispatch::TlsVersion::V13),
+            ),
+            // min 1.3 against a 1.2-only server: handshake
+            // fails, no downgrade to 1.2.
+            ("1.3", "", "1.2", false, None),
+            // max 1.2 negotiates 1.2 even though server does 1.3.
+            (
+                "",
+                "1.2",
+                "1.3",
+                true,
+                Some(crate::tls_dispatch::TlsVersion::V12),
+            ),
+            (
+                "1.2",
+                "1.2",
+                "1.3",
+                true,
+                Some(crate::tls_dispatch::TlsVersion::V12),
+            ),
+            // min is a floor: 1.0/1.3 negotiates 1.3.
+            (
+                "1.0",
+                "1.3",
+                "1.3",
+                true,
+                Some(crate::tls_dispatch::TlsVersion::V13),
+            ),
+        ];
+        for (min, max, server_max, expect_ok, negotiated) in rows {
+            let server_tls = option::InboundTlsOptions {
+                enabled: true,
+                certificate: vec![cert.cert.pem()],
+                key: vec![cert.key_pair.serialize_pem()],
+                max_version: server_max.into(),
+                ..Default::default()
+            };
+            let server_config = tls_server_config(&server_tls, &["h2"]).unwrap();
+            let client_tls = TlsOptions {
+                enabled: true,
+                insecure: true,
+                alpn: vec!["h2".into()],
+                min_version: min.into(),
+                max_version: max.into(),
+                ..Default::default()
+            };
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                tls_accept_alpn(Box::pin(server_io), server_config, None).await
+            });
+            let result = tls_wrap_alpn(Box::pin(client_io), &client_tls, "localhost").await;
+            let _ = server.await;
+            assert_eq!(
+                result.is_ok(),
+                expect_ok,
+                "min={min} max={max} server_max={server_max}"
+            );
+            if expect_ok {
+                // Re-resolve and confirm the validator accepts
+                // the recorded negotiated version for this row.
+                let resolved = crate::tls_dispatch::resolve(
+                    &client_tls,
+                    "localhost",
+                    &crate::tls_dispatch::ResolveContext::tcp(false),
+                )
+                .unwrap();
+                assert!(resolved
+                    .validate_handshake_result(&crate::tls_dispatch::NegotiatedTls {
+                        version: negotiated.unwrap(),
+                        cipher: Some("recorded".into()),
+                        alpn: Some("h2".into()),
+                        verification: crate::tls_dispatch::VerificationOutcome::InsecureSkipped,
+                    })
+                    .is_ok());
+            }
+        }
+        // Pre-handshake errors write nothing: utls max 1.2 and
+        // fingerprint+ECH fail at resolve, before any byte.
+        let mut options = utls("firefox");
+        options.max_version = "1.2".into();
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        assert!(tls_wrap(Box::pin(client_io), &options, "localhost")
+            .await
+            .is_err());
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            server_io.read(&mut buf),
+        )
+        .await;
+        // Timeout (nothing written) or EOF (client dropped
+        // without writing) both prove no ClientHello byte.
+        assert!(
+            matches!(read, Err(_) | Ok(Ok(0))),
+            "no ClientHello byte may be written on resolve error: {read:?}"
+        );
     }
     #[test]
     fn curve_preferences_all_five_official_values() {

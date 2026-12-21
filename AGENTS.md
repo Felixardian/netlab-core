@@ -21,3 +21,18 @@ kernel only.
 5. Each increment: compiles, tests, runs end-to-end where applicable;
    behavior tests through sing-box JSON config.
 6. License GPL-3.0. Repo stays private until the user says otherwise.
+7. **Four layers, verified separately:** 配置可解析 ≠ 后端具备能力
+   ≠ 握手成功 ≠ 行为兼容，四者必须分别验证 (config parses !=
+   backend has the capability != handshake succeeds != behavior
+   is compatible). Parse tests prove only layer 1. Capability
+   is proven by a pre-check that selects one backend able to
+   honor every configured field and errors before any byte is
+   written on unsupported combinations — never silently ignore
+   a field, bypass verification, downgrade on failure, or swap
+   backend. Handshake success is proven by validating the
+   actual negotiated result (version/cipher/ALPN/verification
+   outcome) against the resolved config. Compatibility is
+   proven by a parity matrix against official behavior; when
+   the official comparison cannot run, say so instead of
+   claiming it. TLS instance: docs/tls-dispatch.md,
+   docs/tls-parity.md, docs/tls13-version-audit.md.

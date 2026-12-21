@@ -80,6 +80,13 @@ impl Suite {
             _ => None,
         }
     }
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Aes128Sha256 => "TLS_AES_128_GCM_SHA256",
+            Self::Aes256Sha384 => "TLS_AES_256_GCM_SHA384",
+            Self::ChaChaSha256 => "TLS_CHACHA20_POLY1305_SHA256",
+        }
+    }
     pub(crate) fn hash_len(&self) -> usize {
         match self {
             Self::Aes256Sha384 => 48,
@@ -1272,13 +1279,20 @@ pub async fn dial_tls13(
     server: &str,
     roots_der: &[Vec<u8>],
     client_cert: Option<&(Vec<Vec<u8>>, Vec<u8>)>,
-) -> Result<(BoxStream, Option<String>), CoreError> {
+) -> Result<(BoxStream, crate::tls_dispatch::NegotiatedTls), CoreError> {
     let fingerprint = tls
         .utls
         .as_ref()
         .map(|u| u.fingerprint.as_str())
         .unwrap_or("");
     let mut shape = shape_for(fingerprint);
+    // Version bounds (tls_dispatch): this backend negotiates
+    // TLS 1.3 only, so the hello must offer exactly that —
+    // the parrot shapes list 1.2 (safari also 1.1/1.0), which
+    // previously advertised versions min_version forbade and
+    // hid that max_version 1.2 was being violated. Dispatch
+    // has already rejected max_version < 1.3 pre-handshake.
+    shape.versions = vec![0x0304];
     let reality = tls.reality.as_ref().filter(|r| r.enabled);
     if reality.is_some() && !shape.groups.contains(&4588) {
         shape.groups.insert(0, 4588);
@@ -1556,7 +1570,7 @@ pub async fn dial_tls13(
                     if pinning {
                         verify_pinned(&cert_pins, &spki_pins, &certs)?;
                     }
-                    if !tls.certificate_pin_sha256.is_empty() && !tls.insecure {
+                    if !tls.certificate_pin_sha256.is_empty() {
                         verify_certificate_pin(tls, server, &certs)?;
                     }
                     if let Some(auth_key) = &reality_auth_key {
@@ -1681,6 +1695,18 @@ pub async fn dial_tls13(
     let app_client_iv = suite.expand_label(&client_app, "iv", &[], 12);
     let app_server_key = suite.expand_label(&server_app, "key", &[], suite.key_len());
     let app_server_iv = suite.expand_label(&server_app, "iv", &[], 12);
+    let negotiated = crate::tls_dispatch::NegotiatedTls {
+        version: crate::tls_dispatch::TlsVersion::V13,
+        cipher: Some(suite.name().to_string()),
+        alpn: negotiated_alpn,
+        verification: if reality_verified {
+            crate::tls_dispatch::VerificationOutcome::RealityVerified
+        } else if tls.insecure && !pinning && tls.certificate_pin_sha256.is_empty() {
+            crate::tls_dispatch::VerificationOutcome::InsecureSkipped
+        } else {
+            crate::tls_dispatch::VerificationOutcome::Verified
+        },
+    };
     Ok((
         app_bridge(
             stream,
@@ -1689,7 +1715,7 @@ pub async fn dial_tls13(
             (app_server_key, app_server_iv),
             pending,
         ),
-        negotiated_alpn,
+        negotiated,
     ))
 }
 

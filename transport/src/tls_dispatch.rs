@@ -1,0 +1,1265 @@
+//! Unified TLS dispatch layer (capability resolver).
+//!
+//! Principle: config parses != backend has the capability !=
+//! handshake succeeds != behavior is compatible. Each layer is
+//! verified separately (docs/tls-dispatch.md):
+//! 1. parse: `option` accepts the JSON shape;
+//! 2. capability: this module resolves one `ResolvedTlsConfig`
+//!    and picks exactly one backend whose declared capabilities
+//!    cover every configured field, or errors before any byte
+//!    is written — no field is silently ignored, no backend is
+//!    swapped after a failure, and there is no downgrade retry;
+//! 3. handshake: the chosen backend runs once and the
+//!    negotiated version/ALPN/cipher are checked against the
+//!    resolved config (`validate_handshake_result`);
+//! 4. compatibility: the tls-parity matrix (tests below and
+//!    docs/tls-parity.md) records config/backend/ClientHello
+//!    features/negotiated result per combination.
+//!
+//! Backends (existing engines, architecture unchanged):
+//! rustls (default plain TLS + ECH), BoringSSL uTLS
+//! (chrome/edge, feature `boring-utls`), hand-written TLS 1.3
+//! (REALITY/Vision/other fingerprints, tls13.rs), and an
+//! OpenSSL legacy slot that is interface-only: configs that
+//! need TLS < 1.2 resolve to it and error explicitly until a
+//! separate line implements it.
+
+use common::{msg, CoreError};
+use option::TlsOptions;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TlsVersion {
+    V10,
+    V11,
+    V12,
+    V13,
+}
+
+impl TlsVersion {
+    pub fn parse(field: &str, value: &str) -> Result<Option<Self>, CoreError> {
+        match value {
+            "" => Ok(None),
+            "1.0" => Ok(Some(Self::V10)),
+            "1.1" => Ok(Some(Self::V11)),
+            "1.2" => Ok(Some(Self::V12)),
+            "1.3" => Ok(Some(Self::V13)),
+            other => Err(msg(format!(
+                "tls: parse {field}: unknown TLS version: {other}"
+            ))),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::V10 => "1.0",
+            Self::V11 => "1.1",
+            Self::V12 => "1.2",
+            Self::V13 => "1.3",
+        }
+    }
+    pub fn wire(self) -> u16 {
+        match self {
+            Self::V10 => 0x0301,
+            Self::V11 => 0x0302,
+            Self::V12 => 0x0303,
+            Self::V13 => 0x0304,
+        }
+    }
+    pub fn from_wire(wire: u16) -> Option<Self> {
+        match wire {
+            0x0301 => Some(Self::V10),
+            0x0302 => Some(Self::V11),
+            0x0303 => Some(Self::V12),
+            0x0304 => Some(Self::V13),
+            _ => None,
+        }
+    }
+    pub fn from_rustls(version: rustls::ProtocolVersion) -> Option<Self> {
+        match version {
+            rustls::ProtocolVersion::TLSv1_2 => Some(Self::V12),
+            rustls::ProtocolVersion::TLSv1_3 => Some(Self::V13),
+            _ => None,
+        }
+    }
+    pub fn rustls(self) -> Option<&'static rustls::SupportedProtocolVersion> {
+        match self {
+            Self::V12 => Some(&rustls::version::TLS12),
+            Self::V13 => Some(&rustls::version::TLS13),
+            Self::V10 | Self::V11 => None,
+        }
+    }
+}
+
+/// Configured version bounds. `None` = unset (backend default
+/// within its capability), never "any version".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VersionRange {
+    pub min: Option<TlsVersion>,
+    pub max: Option<TlsVersion>,
+}
+
+impl VersionRange {
+    pub fn parse(min_version: &str, max_version: &str) -> Result<Self, CoreError> {
+        let range = Self {
+            min: TlsVersion::parse("min_version", min_version)?,
+            max: TlsVersion::parse("max_version", max_version)?,
+        };
+        if let (Some(min), Some(max)) = (range.min, range.max) {
+            if min > max {
+                return Err(msg(format!(
+                    "tls: min_version {} greater than max_version {}",
+                    min.label(),
+                    max.label()
+                )));
+            }
+        }
+        Ok(range)
+    }
+    pub fn contains(&self, version: TlsVersion) -> bool {
+        self.min.is_none_or(|min| version >= min) && self.max.is_none_or(|max| version <= max)
+    }
+    /// Versions in `supported` (descending) the config allows.
+    pub fn offered(&self, supported: &[TlsVersion]) -> Vec<TlsVersion> {
+        supported
+            .iter()
+            .copied()
+            .filter(|version| self.contains(*version))
+            .collect()
+    }
+    fn needs_legacy(&self) -> bool {
+        // min_version is a floor, not a version that must be
+        // negotiated: min 1.0 / max 1.3 is satisfied by
+        // negotiating 1.3. Only a ceiling below every modern
+        // backend (max < 1.2) needs the legacy engine; max 1.2
+        // must never negotiate 1.3.
+        self.max.is_some_and(|max| max < TlsVersion::V12)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsBackend {
+    Rustls,
+    BoringUtls,
+    CustomTls13,
+    /// Interface slot only; not implemented (separate line).
+    OpenSslLegacy,
+}
+
+impl TlsBackend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rustls => "rustls",
+            Self::BoringUtls => "boringssl-utls",
+            Self::CustomTls13 => "custom-tls13",
+            Self::OpenSslLegacy => "openssl-legacy",
+        }
+    }
+    pub fn supported_versions(self) -> &'static [TlsVersion] {
+        match self {
+            Self::Rustls | Self::BoringUtls => &[TlsVersion::V13, TlsVersion::V12],
+            Self::CustomTls13 => &[TlsVersion::V13],
+            Self::OpenSslLegacy => &[
+                TlsVersion::V13,
+                TlsVersion::V12,
+                TlsVersion::V11,
+                TlsVersion::V10,
+            ],
+        }
+    }
+}
+
+/// Verification policy resolved once for every entry. Pins are
+/// checked even with `insecure` (a pin the user configured must
+/// never be bypassed by another field); `insecure` alone is
+/// the only no-verification policy and is explicit in config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyPolicy {
+    Insecure,
+    Roots,
+    Pins,
+    CertificatePin,
+    RealityAuth,
+}
+
+impl VerifyPolicy {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Insecure => "insecure",
+            Self::Roots => "roots",
+            Self::Pins => "pins",
+            Self::CertificatePin => "certificate-pin",
+            Self::RealityAuth => "reality-auth",
+        }
+    }
+}
+
+/// Which entry is asking. `RustlsConfig` covers the
+/// synchronous config paths (QUIC, raw handshake, API clients)
+/// where fingerprint/REALITY/Vision/fragment cannot be
+/// honored and must error instead of being ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Tcp,
+    RustlsConfig,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolveContext {
+    pub vision_splice: bool,
+    pub entry: Option<EntryKind>,
+    /// Transport-mandated versions (QUIC = 1.3, ShadowTLS v1 =
+    /// 1.2): intersected with the configured range; an empty
+    /// intersection is a pre-handshake error, never an override
+    /// of the user's bounds.
+    pub forced_versions: Option<Vec<TlsVersion>>,
+    /// Explicit backend request (legacy slot / tests). A
+    /// preference the config cannot run on errors; it never
+    /// swaps to another backend.
+    pub backend_preference: Option<TlsBackend>,
+}
+
+impl ResolveContext {
+    pub fn tcp(vision_splice: bool) -> Self {
+        Self {
+            vision_splice,
+            entry: Some(EntryKind::Tcp),
+            ..Default::default()
+        }
+    }
+    pub fn rustls_config(forced_versions: Option<Vec<TlsVersion>>) -> Self {
+        Self {
+            entry: Some(EntryKind::RustlsConfig),
+            forced_versions,
+            ..Default::default()
+        }
+    }
+}
+
+/// One fully resolved client TLS configuration: every field
+/// the backend must honor, the single backend chosen for it,
+/// and the exact versions/ALPN that may be offered.
+#[derive(Debug, Clone)]
+pub struct ResolvedTlsConfig {
+    pub backend: TlsBackend,
+    pub versions: VersionRange,
+    pub offered_versions: Vec<TlsVersion>,
+    /// SNI to send (`None` = omit: disable_sni or IP literal).
+    pub sni: Option<String>,
+    /// Name the certificate is verified against.
+    pub verify_name: String,
+    pub disable_sni: bool,
+    /// Effective ALPN offered (backend default applied).
+    pub alpn: Vec<String>,
+    pub fingerprint: Option<String>,
+    pub reality: bool,
+    pub ech: bool,
+    pub vision_splice: bool,
+    pub verify_policy: VerifyPolicy,
+    pub insecure: bool,
+    pub handshake_timeout: std::time::Duration,
+}
+
+impl ResolvedTlsConfig {
+    /// ClientHello feature record for the tls-parity matrix.
+    pub fn client_hello_features(&self) -> Vec<String> {
+        let mut features = vec![
+            format!("backend={}", self.backend.name()),
+            format!(
+                "supported_versions={}",
+                self.offered_versions
+                    .iter()
+                    .map(|v| v.label())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            format!(
+                "sni={}",
+                if self.sni.is_some() {
+                    "present"
+                } else {
+                    "absent"
+                }
+            ),
+            format!("alpn={}", self.alpn.join(",")),
+            format!("verify={}", self.verify_policy.name()),
+        ];
+        if let Some(fingerprint) = &self.fingerprint {
+            features.push(format!("fingerprint={fingerprint}"));
+        }
+        if self.ech {
+            features.push("ech=present".into());
+        }
+        if self.reality {
+            features.push("reality=present".into());
+        }
+        if self.vision_splice {
+            features.push("vision=present".into());
+        }
+        features
+    }
+
+    /// Handshake Result Validator (second gate, after the
+    /// Capability Resolver pre-check): the negotiated version
+    /// must be inside the configured bounds and the offered
+    /// set, the ALPN must have been offered, a cipher must be
+    /// present, and certificate verification must actually
+    /// have run unless the resolved policy is explicitly
+    /// `insecure`. A mismatch is an error, never a retry on
+    /// another backend or at a lower version.
+    pub fn validate_handshake_result(&self, negotiated: &NegotiatedTls) -> Result<(), CoreError> {
+        if !self.versions.contains(negotiated.version)
+            || !self.offered_versions.contains(&negotiated.version)
+        {
+            return Err(msg(format!(
+                "tls: negotiated TLS {} outside configured range min={} max={} on backend {} (no downgrade/fallback)",
+                negotiated.version.label(),
+                self.versions.min.map_or("-", TlsVersion::label),
+                self.versions.max.map_or("-", TlsVersion::label),
+                self.backend.name()
+            )));
+        }
+        if let Some(alpn) = &negotiated.alpn {
+            if !self.alpn.iter().any(|offered| offered == alpn) {
+                return Err(msg(format!(
+                    "tls: negotiated ALPN {alpn} was not offered ({}) on backend {}",
+                    self.alpn.join(","),
+                    self.backend.name()
+                )));
+            }
+        }
+        if let Some(cipher) = &negotiated.cipher {
+            if cipher.is_empty() {
+                return Err(msg("tls: negotiated cipher suite is empty"));
+            }
+        }
+        if self.verify_policy != VerifyPolicy::Insecure
+            && negotiated.verification == VerificationOutcome::InsecureSkipped
+        {
+            return Err(msg(format!(
+                "tls: certificate verification was skipped but resolved policy is {} on backend {} (verification bypass)",
+                self.verify_policy.name(),
+                self.backend.name()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// What certificate verification actually did during the
+/// handshake, reported by the backend to the validator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationOutcome {
+    /// Chain/pin verification ran and passed.
+    Verified,
+    /// REALITY auth-key certificate signature verified.
+    RealityVerified,
+    /// Skipped because config explicitly set `insecure`
+    /// (and no pin/reality policy overrode it).
+    InsecureSkipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedTls {
+    pub version: TlsVersion,
+    pub cipher: Option<String>,
+    pub alpn: Option<String>,
+    pub verification: VerificationOutcome,
+}
+
+const FINGERPRINTS: &[&str] = &[
+    "",
+    "chrome_psk",
+    "chrome_psk_shuffle",
+    "chrome_padding_psk_shuffle",
+    "chrome_pq",
+    "chrome_pq_psk",
+    "chrome",
+    "firefox",
+    "edge",
+    "safari",
+    "360",
+    "qq",
+    "ios",
+    "android",
+    "random",
+    "randomized",
+];
+
+fn non_empty(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|name| !name.is_empty())
+}
+
+/// Fields the boring Phase0 path does not honor; when any is
+/// set, chrome/edge stays on the hand-written path (which
+/// honors them) instead of silently dropping one.
+fn boring_eligible(tls: &TlsOptions) -> bool {
+    crate::cert_store::current_certificate_store()
+        .is_none_or(|store| store.store_kind() == "system" && !store.has_custom_roots())
+        && tls.certificate.is_empty()
+        && tls.certificate_path.is_empty()
+        && tls.certificate_sha256.is_empty()
+        && tls.certificate_public_key_sha256.is_empty()
+        && tls.certificate_pin_sha256.is_empty()
+        && tls.certificate_server_name.is_empty()
+        && tls.client_certificate.is_empty()
+        && tls.client_certificate_path.is_empty()
+        && tls.client_key.is_empty()
+        && tls.client_key_path.is_empty()
+        && tls.cipher_suites.is_empty()
+        && tls.curve_preferences.is_empty()
+}
+
+/// Capability resolver: parse + validate + pick the single
+/// backend. All unsupported combinations are listed together
+/// and error before any handshake byte is written.
+pub fn resolve(
+    tls: &TlsOptions,
+    server: &str,
+    context: &ResolveContext,
+) -> Result<ResolvedTlsConfig, CoreError> {
+    let versions = VersionRange::parse(&tls.min_version, &tls.max_version)?;
+    let entry = context.entry.unwrap_or(EntryKind::Tcp);
+    let reality = tls.reality.as_ref().is_some_and(|r| r.enabled);
+    let ech = tls.ech.as_ref().is_some_and(|e| e.enabled);
+    let utls = tls.utls.as_ref().is_some_and(|u| u.enabled);
+    let fingerprint = if utls {
+        Some(
+            tls.utls
+                .as_ref()
+                .map(|u| u.fingerprint.clone())
+                .unwrap_or_default(),
+        )
+    } else {
+        None
+    };
+    let vision = context.vision_splice;
+    let mut problems: Vec<String> = Vec::new();
+
+    if !tls.engine.is_empty() && tls.engine != "go" {
+        problems.push(format!("engine={} (platform TLS)", tls.engine));
+    }
+    if !tls.spoof.is_empty() || !tls.spoof_method.is_empty() {
+        problems.push("spoof/spoof_method (raw-socket fake ClientHello)".into());
+    }
+    if tls.kernel_tx {
+        problems.push("kernel_tx (kTLS)".into());
+    }
+    if tls.kernel_rx {
+        problems.push("kernel_rx (kTLS)".into());
+    }
+    if let Some(fingerprint) = &fingerprint {
+        if !FINGERPRINTS.contains(&fingerprint.as_str()) {
+            problems.push(format!("unknown uTLS fingerprint: {fingerprint}"));
+        }
+    }
+    for proto in &tls.alpn {
+        if proto.is_empty() || proto.len() > 255 {
+            problems.push(format!(
+                "alpn entry length {} (must be 1..=255)",
+                proto.len()
+            ));
+        }
+    }
+    // Pin/root conflicts (option layer rejects these too;
+    // programmatic TlsOptions must not bypass them).
+    let has_pins =
+        !tls.certificate_sha256.is_empty() || !tls.certificate_public_key_sha256.is_empty();
+    let has_roots = !tls.certificate.is_empty() || !tls.certificate_path.is_empty();
+    if has_pins && has_roots {
+        problems.push(
+            "certificate_sha256/certificate_public_key_sha256 conflicts with certificate/certificate_path"
+                .into(),
+        );
+    }
+    if !tls.certificate_pin_sha256.is_empty() && (has_pins || has_roots) {
+        problems.push(
+            "certificate_pin_sha256 conflicts with certificate_sha256/certificate_public_key_sha256/certificate/certificate_path"
+                .into(),
+        );
+    }
+    let has_client_cert =
+        !tls.client_certificate.is_empty() || !tls.client_certificate_path.is_empty();
+    let has_client_key = !tls.client_key.is_empty() || !tls.client_key_path.is_empty();
+    if has_client_cert != has_client_key {
+        problems.push("client certificate and client key must be provided together".into());
+    }
+    if reality {
+        if !utls {
+            problems.push("uTLS is required by reality client".into());
+        }
+        if tls.disable_sni {
+            problems.push("disable_sni is unsupported in reality".into());
+        }
+        if ech {
+            problems.push("reality is conflict with ECH".into());
+        }
+        if !tls.certificate_pin_sha256.is_empty() {
+            problems.push("certificate_pin_sha256 is conflict with reality".into());
+        }
+        if let Some(reality_options) = tls.reality.as_ref() {
+            match crate::tls::base64_decode_url(reality_options.public_key.trim()) {
+                Some(key) if key.len() == 32 => {}
+                _ => problems.push("reality: invalid public_key".into()),
+            }
+            match crate::tls13::decode_hex(&reality_options.short_id) {
+                Some(short_id) if short_id.len() <= 8 => {}
+                _ => problems.push("reality: invalid short_id".into()),
+            }
+        }
+    }
+    if ech {
+        if let Some(ech_options) = tls.ech.as_ref() {
+            if ech_options.pq_signature_schemes_enabled
+                || ech_options.dynamic_record_sizing_disabled
+            {
+                problems.push(
+                    "legacy ECH options are deprecated in sing-box 1.12.0 and removed in sing-box 1.13.0"
+                        .into(),
+                );
+            }
+        }
+        // No backend here does fingerprint-shaped ECH or
+        // Vision/ECH; losing the fingerprint silently (the old
+        // dispatch) is exactly what this layer forbids.
+        if utls {
+            problems.push(
+                "ech with utls fingerprint (no backend honors both; fingerprint would be lost)"
+                    .into(),
+            );
+        }
+        if vision {
+            problems.push("ech with vision splice (no backend honors both)".into());
+        }
+        if versions.max.is_some_and(|max| max < TlsVersion::V13) {
+            problems.push(format!(
+                "ech requires TLS 1.3 but max_version is {}",
+                versions.max.unwrap().label()
+            ));
+        }
+        if entry == EntryKind::RustlsConfig && tls.disable_sni {
+            problems.push("disable_sni with ech on the QUIC/config path".into());
+        }
+    }
+    if entry == EntryKind::RustlsConfig {
+        if utls {
+            problems.push("utls fingerprint (unsupported on QUIC/config path)".into());
+        }
+        if reality {
+            problems.push("reality (unsupported on QUIC/config path)".into());
+        }
+        if vision {
+            problems.push("vision splice (unsupported on QUIC/config path)".into());
+        }
+        if tls.fragment || tls.record_fragment {
+            problems.push("fragment/record_fragment (TCP ClientHello only)".into());
+        }
+    }
+
+    // Backend selection by capability. Deterministic and
+    // total: the same config always lands on the same backend,
+    // and a handshake failure never re-enters this function.
+    let mut backend = if entry == EntryKind::RustlsConfig {
+        TlsBackend::Rustls
+    } else if reality || vision || utls {
+        let boring_candidate = utls
+            && !reality
+            && !vision
+            && matches!(fingerprint.as_deref(), Some("chrome" | "edge"))
+            && boring_eligible(tls);
+        if cfg!(feature = "boring-utls") && boring_candidate {
+            TlsBackend::BoringUtls
+        } else {
+            TlsBackend::CustomTls13
+        }
+    } else {
+        TlsBackend::Rustls
+    };
+    if versions.needs_legacy() {
+        backend = TlsBackend::OpenSslLegacy;
+    }
+    if let Some(preference) = context.backend_preference {
+        if preference != backend {
+            problems.push(format!(
+                "backend {} requested but this config requires {} (no backend swap)",
+                preference.name(),
+                backend.name()
+            ));
+        }
+        backend = preference;
+    }
+    if backend == TlsBackend::OpenSslLegacy {
+        problems.push(
+            "openssl-legacy backend is not enabled (TLS < 1.2 requires it; interface slot only)"
+                .into(),
+        );
+    }
+    if backend == TlsBackend::CustomTls13 {
+        if versions.max.is_some_and(|max| max < TlsVersion::V13) {
+            problems.push(format!(
+                "max_version {} with {} backend (TLS 1.3 only; fingerprint/reality/vision cannot move to another backend)",
+                versions.max.unwrap().label(),
+                backend.name()
+            ));
+        }
+        if !tls.cipher_suites.is_empty() {
+            problems.push(
+                "cipher_suites with custom-tls13 backend (fingerprint shape fixes the cipher list)"
+                    .into(),
+            );
+        }
+        if !tls.curve_preferences.is_empty() {
+            problems.push(
+                "curve_preferences with custom-tls13 backend (fingerprint shape fixes the groups)"
+                    .into(),
+            );
+        }
+    }
+    if backend == TlsBackend::BoringUtls && !boring_eligible(tls) {
+        problems.push(
+            "boringssl-utls backend cannot honor the configured roots/pins/client-cert/cipher/curve fields"
+                .into(),
+        );
+    }
+
+    let mut offered = versions.offered(backend.supported_versions());
+    if ech {
+        offered.retain(|version| *version == TlsVersion::V13);
+    }
+    if let Some(forced) = &context.forced_versions {
+        offered.retain(|version| forced.contains(version));
+        if offered.is_empty() {
+            problems.push(format!(
+                "configured version range min={} max={} does not include the transport-mandated version(s) {}",
+                versions.min.map_or("-", TlsVersion::label),
+                versions.max.map_or("-", TlsVersion::label),
+                forced
+                    .iter()
+                    .map(|v| v.label())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+    }
+    if offered.is_empty() && problems.is_empty() {
+        problems.push(format!(
+            "no TLS version in min={} max={} is supported by backend {}",
+            versions.min.map_or("-", TlsVersion::label),
+            versions.max.map_or("-", TlsVersion::label),
+            backend.name()
+        ));
+    }
+    let handshake_timeout = if tls.handshake_timeout.is_empty() {
+        std::time::Duration::from_secs(15)
+    } else {
+        match option::parse_duration(&tls.handshake_timeout) {
+            Some(timeout) => timeout,
+            None => {
+                problems.push("invalid handshake_timeout".into());
+                std::time::Duration::from_secs(15)
+            }
+        }
+    };
+    if !problems.is_empty() {
+        return Err(msg(format!(
+            "tls: unsupported combination for backend {}: {}",
+            backend.name(),
+            problems.join("; ")
+        )));
+    }
+
+    let server_name = non_empty(&tls.server_name).unwrap_or(server);
+    let verify_name = if tls.certificate_server_name.is_empty() {
+        server_name.to_string()
+    } else {
+        tls.certificate_server_name.clone()
+    };
+    let sni = if tls.disable_sni || server_name.parse::<std::net::IpAddr>().is_ok() {
+        None
+    } else {
+        Some(server_name.to_string())
+    };
+    // Fingerprint backends offer the parrot default ALPN when
+    // none is configured (tls13 shape default / boring chrome);
+    // rustls offers exactly the configured list.
+    let alpn = if tls.alpn.is_empty()
+        && matches!(backend, TlsBackend::CustomTls13 | TlsBackend::BoringUtls)
+    {
+        vec!["h2".to_string(), "http/1.1".to_string()]
+    } else {
+        tls.alpn.clone()
+    };
+    let verify_policy = if reality {
+        VerifyPolicy::RealityAuth
+    } else if has_pins {
+        VerifyPolicy::Pins
+    } else if !tls.certificate_pin_sha256.is_empty() {
+        VerifyPolicy::CertificatePin
+    } else if tls.insecure {
+        VerifyPolicy::Insecure
+    } else {
+        VerifyPolicy::Roots
+    };
+    Ok(ResolvedTlsConfig {
+        backend,
+        versions,
+        offered_versions: offered,
+        sni,
+        verify_name,
+        disable_sni: tls.disable_sni,
+        alpn,
+        fingerprint,
+        reality,
+        ech,
+        vision_splice: vision,
+        verify_policy,
+        insecure: tls.insecure,
+        handshake_timeout,
+    })
+}
+
+/// Server-side version resolution (inbound): same range
+/// rules, rustls capability, legacy slot errors explicitly.
+pub fn resolve_server_versions(
+    min_version: &str,
+    max_version: &str,
+) -> Result<Vec<TlsVersion>, CoreError> {
+    let range = VersionRange::parse(min_version, max_version)?;
+    if range.needs_legacy() {
+        return Err(msg(
+            "tls: openssl-legacy backend is not enabled (TLS < 1.2 requires it; interface slot only)",
+        ));
+    }
+    let offered = range.offered(TlsBackend::Rustls.supported_versions());
+    if offered.is_empty() {
+        return Err(msg(format!(
+            "tls: no supported TLS version in min={} max={}",
+            range.min.map_or("-", TlsVersion::label),
+            range.max.map_or("-", TlsVersion::label)
+        )));
+    }
+    Ok(offered)
+}
+
+/// REALITY server is TLS-1.3-only (it mirrors the dest
+/// ServerHello): same range rules, ceiling below 1.3 errors
+/// before the dest is dialed.
+pub fn resolve_reality_server_versions(
+    min_version: &str,
+    max_version: &str,
+) -> Result<Vec<TlsVersion>, CoreError> {
+    let range = VersionRange::parse(min_version, max_version)?;
+    if range.max.is_some_and(|max| max < TlsVersion::V13) {
+        return Err(msg(format!(
+            "tls: max_version {} with reality server (TLS 1.3 only)",
+            range.max.unwrap().label()
+        )));
+    }
+    Ok(vec![TlsVersion::V13])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use option::{EchOptions, RealityOptions, UtlsOptions};
+
+    fn tls(min: &str, max: &str) -> TlsOptions {
+        TlsOptions {
+            enabled: true,
+            min_version: min.into(),
+            max_version: max.into(),
+            ..Default::default()
+        }
+    }
+    fn utls(fingerprint: &str) -> TlsOptions {
+        TlsOptions {
+            enabled: true,
+            utls: Some(UtlsOptions {
+                enabled: true,
+                fingerprint: fingerprint.into(),
+            }),
+            ..Default::default()
+        }
+    }
+    fn resolve_tcp(tls: &TlsOptions) -> Result<ResolvedTlsConfig, CoreError> {
+        resolve(tls, "example.com", &ResolveContext::tcp(false))
+    }
+
+    #[test]
+    fn min_greater_than_max_errors_before_handshake() {
+        let err = resolve_tcp(&tls("1.3", "1.2")).unwrap_err().to_string();
+        assert!(
+            err.contains("min_version 1.3 greater than max_version 1.2"),
+            "{err}"
+        );
+        // Every entry, including server and QUIC-config paths.
+        assert!(resolve_server_versions("1.3", "1.2").is_err());
+        assert!(resolve(
+            &tls("1.3", "1.2"),
+            "example.com",
+            &ResolveContext::rustls_config(Some(vec![TlsVersion::V13])),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unknown_version_errors() {
+        assert!(resolve_tcp(&tls("9.9", "")).is_err());
+        assert!(resolve_tcp(&tls("", "1.4")).is_err());
+    }
+
+    #[test]
+    fn rustls_offered_versions_follow_bounds() {
+        assert_eq!(
+            resolve_tcp(&tls("", "")).unwrap().offered_versions,
+            [TlsVersion::V13, TlsVersion::V12]
+        );
+        assert_eq!(
+            resolve_tcp(&tls("1.3", "")).unwrap().offered_versions,
+            [TlsVersion::V13]
+        );
+        assert_eq!(
+            resolve_tcp(&tls("", "1.2")).unwrap().offered_versions,
+            [TlsVersion::V12]
+        );
+        assert_eq!(
+            resolve_tcp(&tls("1.2", "1.2")).unwrap().offered_versions,
+            [TlsVersion::V12]
+        );
+    }
+
+    #[test]
+    fn min_13_rejects_negotiated_12() {
+        let resolved = resolve_tcp(&tls("1.3", "")).unwrap();
+        let negotiated = NegotiatedTls {
+            version: TlsVersion::V12,
+            cipher: Some("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into()),
+            alpn: None,
+            verification: VerificationOutcome::Verified,
+        };
+        let err = resolved
+            .validate_handshake_result(&negotiated)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("outside configured range"), "{err}");
+        assert!(err.contains("no downgrade/fallback"), "{err}");
+    }
+
+    #[test]
+    fn max_12_rejects_negotiated_13() {
+        let resolved = resolve_tcp(&tls("", "1.2")).unwrap();
+        assert!(resolved
+            .validate_handshake_result(&NegotiatedTls {
+                version: TlsVersion::V13,
+                cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                alpn: None,
+                verification: VerificationOutcome::Verified,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn custom_tls13_max_12_errors_instead_of_negotiating_13() {
+        // The pre-dispatch bug: utls + max_version 1.2 silently
+        // negotiated TLS 1.3 on the hand-written path.
+        let mut options = utls("firefox");
+        options.max_version = "1.2".into();
+        let err = resolve_tcp(&options).unwrap_err().to_string();
+        assert!(err.contains("max_version 1.2"), "{err}");
+        assert!(err.contains("custom-tls13"), "{err}");
+    }
+
+    #[test]
+    fn custom_tls13_min_13_offers_only_13() {
+        let mut options = utls("safari");
+        options.min_version = "1.3".into();
+        let resolved = resolve_tcp(&options).unwrap();
+        assert_eq!(resolved.backend, TlsBackend::CustomTls13);
+        assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
+    }
+
+    #[test]
+    fn fingerprint_plus_ech_errors_before_handshake() {
+        let mut options = utls("chrome");
+        options.ech = Some(EchOptions {
+            enabled: true,
+            config: vec!["AAAA".into()],
+            ..Default::default()
+        });
+        let err = resolve_tcp(&options).unwrap_err().to_string();
+        assert!(err.contains("ech with utls fingerprint"), "{err}");
+    }
+
+    #[test]
+    fn ech_max_12_errors_and_ech_offers_only_13() {
+        let mut options = tls("", "1.2");
+        options.ech = Some(EchOptions {
+            enabled: true,
+            config: vec!["AAAA".into()],
+            ..Default::default()
+        });
+        assert!(resolve_tcp(&options).is_err());
+        options.max_version = String::new();
+        options.min_version = "1.2".into();
+        let resolved = resolve_tcp(&options).unwrap();
+        assert_eq!(resolved.backend, TlsBackend::Rustls);
+        assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
+    }
+
+    #[test]
+    fn legacy_versions_hit_unenabled_slot() {
+        // Only a ceiling below 1.2 needs legacy; a low floor
+        // is satisfied by negotiating a modern version.
+        for options in [tls("", "1.1"), tls("1.0", "1.1")] {
+            let err = resolve_tcp(&options).unwrap_err().to_string();
+            assert!(
+                err.contains("openssl-legacy backend is not enabled"),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            resolve_tcp(&tls("1.0", "1.3")).unwrap().offered_versions,
+            [TlsVersion::V13, TlsVersion::V12]
+        );
+        let mut context = ResolveContext::tcp(false);
+        context.backend_preference = Some(TlsBackend::OpenSslLegacy);
+        let err = resolve(&tls("", ""), "example.com", &context)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no backend swap") || err.contains("not enabled"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn reality_requires_utls_and_valid_key() {
+        let mut options = tls("", "");
+        options.reality = Some(RealityOptions {
+            enabled: true,
+            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            short_id: "abcd".into(),
+        });
+        let err = resolve_tcp(&options).unwrap_err().to_string();
+        assert!(err.contains("uTLS is required by reality"), "{err}");
+        options.utls = Some(UtlsOptions {
+            enabled: true,
+            fingerprint: "chrome".into(),
+        });
+        let resolved = resolve_tcp(&options).unwrap();
+        assert_eq!(resolved.backend, TlsBackend::CustomTls13);
+        assert_eq!(resolved.verify_policy, VerifyPolicy::RealityAuth);
+        options.max_version = "1.2".into();
+        assert!(resolve_tcp(&options).is_err());
+    }
+
+    #[test]
+    fn custom_backend_rejects_ignored_fields() {
+        let mut options = utls("firefox");
+        options.cipher_suites = vec!["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into()];
+        options.curve_preferences = vec!["P256".into()];
+        let err = resolve_tcp(&options).unwrap_err().to_string();
+        assert!(err.contains("cipher_suites with custom-tls13"), "{err}");
+        assert!(err.contains("curve_preferences with custom-tls13"), "{err}");
+    }
+
+    #[test]
+    fn quic_forced_13_conflicts_with_max_12() {
+        let err = resolve(
+            &tls("", "1.2"),
+            "example.com",
+            &ResolveContext::rustls_config(Some(vec![TlsVersion::V13])),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("transport-mandated"), "{err}");
+        // ShadowTLS v1 forced 1.2 conflicts with min 1.3.
+        assert!(resolve(
+            &tls("1.3", ""),
+            "example.com",
+            &ResolveContext::rustls_config(Some(vec![TlsVersion::V12])),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn quic_path_rejects_fingerprint_instead_of_ignoring() {
+        let err = resolve(
+            &utls("chrome"),
+            "example.com",
+            &ResolveContext::rustls_config(Some(vec![TlsVersion::V13])),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("utls fingerprint"), "{err}");
+    }
+
+    #[test]
+    fn sni_and_verify_name_resolution() {
+        let mut options = tls("", "");
+        options.server_name = Some("sni.example".into());
+        options.certificate_server_name = "verify.example".into();
+        let resolved = resolve_tcp(&options).unwrap();
+        assert_eq!(resolved.sni.as_deref(), Some("sni.example"));
+        assert_eq!(resolved.verify_name, "verify.example");
+        options.disable_sni = true;
+        let resolved = resolve_tcp(&options).unwrap();
+        assert_eq!(resolved.sni, None);
+        assert_eq!(resolved.verify_name, "verify.example");
+        let resolved = resolve(&tls("", ""), "127.0.0.1", &ResolveContext::tcp(false)).unwrap();
+        assert_eq!(resolved.sni, None);
+        assert_eq!(resolved.verify_name, "127.0.0.1");
+    }
+
+    #[test]
+    fn pins_are_not_bypassed_by_insecure() {
+        let mut options = tls("", "");
+        options.insecure = true;
+        options.certificate_sha256 = vec!["AAAA".into()];
+        let resolved = resolve_tcp(&options).unwrap();
+        assert_eq!(resolved.verify_policy, VerifyPolicy::Pins);
+    }
+
+    #[test]
+    fn negotiated_alpn_must_have_been_offered() {
+        let mut options = tls("", "");
+        options.alpn = vec!["h2".into()];
+        let resolved = resolve_tcp(&options).unwrap();
+        assert!(resolved
+            .validate_handshake_result(&NegotiatedTls {
+                version: TlsVersion::V13,
+                cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                alpn: Some("http/1.1".into()),
+                verification: VerificationOutcome::Verified,
+            })
+            .is_err());
+        assert!(resolved
+            .validate_handshake_result(&NegotiatedTls {
+                version: TlsVersion::V13,
+                cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                alpn: Some("h2".into()),
+                verification: VerificationOutcome::Verified,
+            })
+            .is_ok());
+    }
+
+    /// The six version-matrix cases on the hand-written
+    /// TLS 1.3 path (uTLS): min is a floor, max is a ceiling.
+    #[test]
+    fn version_matrix_six_cases_tls13_path() {
+        let case = |min: &str, max: &str| {
+            let mut options = utls("firefox");
+            options.min_version = min.into();
+            options.max_version = max.into();
+            resolve_tcp(&options)
+        };
+        // 1.2/1.3 allow, negotiate 1.3.
+        let resolved = case("1.2", "1.3").unwrap();
+        assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
+        // 1.3/1.3 allow.
+        assert!(case("1.3", "1.3").is_ok());
+        // 1.2/1.2 reject on the tls13 path (max 1.2 must
+        // never negotiate 1.3); rustls accepts the same range.
+        assert!(case("1.2", "1.2").is_err());
+        assert_eq!(
+            resolve_tcp(&tls("1.2", "1.2")).unwrap().offered_versions,
+            [TlsVersion::V12]
+        );
+        // 1.0/1.2 reject on the tls13 path.
+        assert!(case("1.0", "1.2").is_err());
+        // 1.3/1.2 reject at config/resolve stage.
+        let err = case("1.3", "1.2").unwrap_err().to_string();
+        assert!(err.contains("greater than"), "{err}");
+        // 1.0/1.3 allow; actual negotiation is 1.3 and the
+        // validator accepts it (min is a floor).
+        let resolved = case("1.0", "1.3").unwrap();
+        assert_eq!(resolved.offered_versions, [TlsVersion::V13]);
+        assert!(resolved
+            .validate_handshake_result(&NegotiatedTls {
+                version: TlsVersion::V13,
+                cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                alpn: None,
+                verification: VerificationOutcome::Verified,
+            })
+            .is_ok());
+    }
+
+    #[test]
+    fn validator_rejects_verification_bypass() {
+        let resolved = resolve_tcp(&tls("", "")).unwrap();
+        let err = resolved
+            .validate_handshake_result(&NegotiatedTls {
+                version: TlsVersion::V13,
+                cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                alpn: None,
+                verification: VerificationOutcome::InsecureSkipped,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("verification bypass"), "{err}");
+        // Explicit insecure policy accepts the skipped outcome.
+        let mut options = tls("", "");
+        options.insecure = true;
+        let resolved = resolve_tcp(&options).unwrap();
+        assert!(resolved
+            .validate_handshake_result(&NegotiatedTls {
+                version: TlsVersion::V13,
+                cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                alpn: None,
+                verification: VerificationOutcome::InsecureSkipped,
+            })
+            .is_ok());
+    }
+
+    /// tls-parity matrix: one row per combination recording
+    /// config, backend, ClientHello features and the expected
+    /// negotiated bound. Live handshake rows are in
+    /// tls.rs tests (loopback rustls server); official-binary
+    /// comparison could not run here (no official binary in
+    /// the worktree) and is recorded as such in
+    /// docs/tls-parity.md — never faked.
+    #[test]
+    fn tls_parity_matrix_rows() {
+        struct Row {
+            name: &'static str,
+            options: TlsOptions,
+            vision: bool,
+            backend: Option<TlsBackend>,
+            offered: &'static [TlsVersion],
+        }
+        let mut ech = tls("", "");
+        ech.ech = Some(EchOptions {
+            enabled: true,
+            config: vec!["AAAA".into()],
+            ..Default::default()
+        });
+        let mut reality = utls("chrome");
+        reality.reality = Some(RealityOptions {
+            enabled: true,
+            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            short_id: String::new(),
+        });
+        let mut utls_max12 = utls("firefox");
+        utls_max12.max_version = "1.2".into();
+        let mut fingerprint_ech = utls("chrome");
+        fingerprint_ech.ech = ech.ech.clone();
+        let rows = [
+            Row {
+                name: "plain default",
+                options: tls("", ""),
+                vision: false,
+                backend: Some(TlsBackend::Rustls),
+                offered: &[TlsVersion::V13, TlsVersion::V12],
+            },
+            Row {
+                name: "plain min1.3",
+                options: tls("1.3", ""),
+                vision: false,
+                backend: Some(TlsBackend::Rustls),
+                offered: &[TlsVersion::V13],
+            },
+            Row {
+                name: "plain max1.2",
+                options: tls("", "1.2"),
+                vision: false,
+                backend: Some(TlsBackend::Rustls),
+                offered: &[TlsVersion::V12],
+            },
+            Row {
+                name: "plain min>max",
+                options: tls("1.3", "1.2"),
+                vision: false,
+                backend: None,
+                offered: &[],
+            },
+            Row {
+                name: "ech",
+                options: ech,
+                vision: false,
+                backend: Some(TlsBackend::Rustls),
+                offered: &[TlsVersion::V13],
+            },
+            Row {
+                name: "utls firefox",
+                options: utls("firefox"),
+                vision: false,
+                backend: Some(TlsBackend::CustomTls13),
+                offered: &[TlsVersion::V13],
+            },
+            Row {
+                name: "utls max1.2",
+                options: utls_max12,
+                vision: false,
+                backend: None,
+                offered: &[],
+            },
+            Row {
+                name: "fingerprint+ech",
+                options: fingerprint_ech,
+                vision: false,
+                backend: None,
+                offered: &[],
+            },
+            Row {
+                name: "reality",
+                options: reality,
+                vision: false,
+                backend: Some(TlsBackend::CustomTls13),
+                offered: &[TlsVersion::V13],
+            },
+            Row {
+                name: "vision splice",
+                options: tls("", ""),
+                vision: true,
+                backend: Some(TlsBackend::CustomTls13),
+                offered: &[TlsVersion::V13],
+            },
+            Row {
+                name: "legacy max1.1",
+                options: tls("", "1.1"),
+                vision: false,
+                backend: None,
+                offered: &[],
+            },
+            Row {
+                name: "min1.0 max1.3 floor",
+                options: tls("1.0", "1.3"),
+                vision: false,
+                backend: Some(TlsBackend::Rustls),
+                offered: &[TlsVersion::V13, TlsVersion::V12],
+            },
+        ];
+        for row in rows {
+            let result = resolve(
+                &row.options,
+                "example.com",
+                &ResolveContext::tcp(row.vision),
+            );
+            match row.backend {
+                Some(backend) => {
+                    let resolved = result.unwrap_or_else(|e| panic!("{}: {e}", row.name));
+                    assert_eq!(resolved.backend, backend, "{}", row.name);
+                    assert_eq!(resolved.offered_versions, row.offered, "{}", row.name);
+                    let features = resolved.client_hello_features();
+                    assert!(
+                        features
+                            .iter()
+                            .any(|f| f.starts_with("supported_versions=")),
+                        "{}: {features:?}",
+                        row.name
+                    );
+                    // Negotiating the top offered version passes;
+                    // anything outside the offered set fails.
+                    let top = row.offered[0];
+                    assert!(resolved
+                        .validate_handshake_result(&NegotiatedTls {
+                            version: top,
+                            cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                            alpn: None,
+                            verification: VerificationOutcome::Verified,
+                        })
+                        .is_ok());
+                }
+                None => assert!(result.is_err(), "{} must error pre-handshake", row.name),
+            }
+        }
+    }
+}
