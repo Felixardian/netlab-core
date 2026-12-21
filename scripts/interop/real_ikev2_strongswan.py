@@ -260,7 +260,7 @@ def run_auth_case(rust_bin, work, pki, echo, auth,
 def lifecycle_checks(mixed_port, echo, work):
     """Wait through DPD idle + Child rekey (30s) + IKE rekey
     (60s), then prove data still flows on the rekeyed SAs."""
-    charon_log = Path(work) / "charon.log"
+    charon_log = Path(work) / "charon-stdout.log"
     deadline = time.time() + 150
     saw_child_rekey = False
     saw_ike_rekey = False
@@ -348,25 +348,27 @@ def main():
     pki = make_pki(work / "pki")
     echo = EchoServers()
 
-    # charon filelog so rekey/DPD evidence is assertable.
+    # charon stderr log so rekey/DPD evidence is assertable.
+    # (A filelog section named by path does not parse on
+    # strongSwan 5.9: the dot in charon.log is a syntax
+    # error, quoted or not.)
     logging_conf = work / "charon-logging.conf"
-    logging_conf.write_text(f"""
-charon {{
-    filelog {{
-        "{work}/charon.log" {{
+    logging_conf.write_text("""
+charon {
+    filelog {
+        stderr {
             time_format = %b %e %T
-            append = no
             default = 2
             flush_line = yes
-        }}
-    }}
-}}
+        }
+    }
+}
 """)
     sudo(["install", "-m", "0644", str(logging_conf),
           "/etc/strongswan.d/charon-logging.conf"])
     charon_proc = Proc(
         "charon",
-        ["sudo", "-n", charon, "--use-syslog"],
+        ["sudo", "-n", charon],
         work / "charon-stdout.log")
     try:
         # Wait for the vici socket swanctl talks to.

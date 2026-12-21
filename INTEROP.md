@@ -94,7 +94,9 @@ nginx:stable, plus locally built openvpn/openconnect images.
     plain TLS1.2 and TLS1.3-capable fallback clients get
     the real s_server page at negotiated TLSv1.2,
     wrong-password client gets no proxy service,
-    strict_mode rejects plain TLS while legit still works.
+    strict_mode with TLS1.2 camo relays even the legit
+    client (strict requires TLS1.3 camo) and plain TLS
+    still falls back.
   Not covered by these jobs: IKEv2 MOBIKE/transport-mode/
   AH/ESN/CBC/TCP encapsulation/post-quantum and locally
   initiated rekey (explicit errors/deviations in

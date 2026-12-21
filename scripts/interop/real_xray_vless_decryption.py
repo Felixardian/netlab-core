@@ -41,7 +41,7 @@ def vlessenc_pair(xray):
     strings = STRING_RE.findall(text)
     decryption = [s for s in strings
                   if re.search(r"\.(native|xorpub|random)\."
-                               r"[0-9]", s)]
+                               r"[0-9]+s\.", s)]
     encryption = [s for s in strings
                   if re.search(r"\.(native|xorpub|random)\."
                                r"[01]rtt\.", s)]

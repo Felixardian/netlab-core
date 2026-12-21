@@ -48,8 +48,9 @@ def ocserv_conf(work, pki, port, dtls_psk):
 auth = "plain[{work}/ocpasswd]"
 tcp-port = {port}
 udp-port = {port}
-run-as-user = nobody
-run-as-group = nogroup
+# No run-as-user drop: the worker (nobody) cannot connect to
+# the root-owned sec-mod socket in the work dir and every
+# TLS handshake dies with GnuTLS internal error. CI-only.
 socket-file = {work}/ocserv-{port}.sock
 pid-file = {work}/ocserv-{port}.pid
 server-cert = {pki['server_cert']}
