@@ -481,6 +481,7 @@ pub(crate) fn validate(options: &Options, problems: &mut Vec<String>) {
                                     "ikev2" => matches!(e.kind, EndpointKind::IkeV2Client(_)),
                                     "openconnect" => matches!(e.kind, EndpointKind::OpenConnect(_)),
                                     "openvpn" => matches!(e.kind, EndpointKind::OpenVpnClient(_)),
+                                    "sstp" => matches!(e.kind, EndpointKind::SstpClient(_)),
                                     _ => false,
                                 },
                             );

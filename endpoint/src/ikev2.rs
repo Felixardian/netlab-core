@@ -4385,7 +4385,7 @@ pub async fn start_client(
         None,
         packet_out_tx,
         StackOptions::from_common(&options.common),
-    );
+    )?;
     handle.set_dns_config(adapter::EndpointDnsConfig {
         resolvers: vec![adapter::EndpointDnsResolver {
             addresses: pushed_dns
@@ -4736,7 +4736,7 @@ pub async fn start_server(
         Some(forwarder),
         packet_out_tx,
         StackOptions::from_common(&options.common),
-    );
+    )?;
     let sessions: IkeSessions = Arc::new(Mutex::new(HashMap::new()));
     // Return traffic: route by destination IP to a session.
     let sessions_out = sessions.clone();

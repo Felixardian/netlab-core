@@ -138,13 +138,17 @@ fn wireguard_config_validation_collects_problems() {
 }
 
 #[tokio::test]
-async fn wireguard_system_unimplemented_at_start() {
+async fn wireguard_system_invalid_name_errors_at_start() {
+    // EP2: system:true bridges a Linux TUN (name/mtu/address/
+    // gso); an invalid interface name is a start error before
+    // any device is created (valid-name creation needs
+    // CAP_NET_ADMIN and is not exercised in CI).
     let (_, client_priv, _) = keypair(3);
     let (_, _, peer_pub) = keypair(4);
     let json = format!(
         r#"{{
           "endpoints": [{{
-            "type": "wireguard", "tag": "wg", "system": true, "name": "wg0",
+            "type": "wireguard", "tag": "wg", "system": true, "name": "wg0/bad",
             "on_demand": true, "address": ["10.0.0.2/24"],
             "private_key": "{client_priv}",
             "peers": [{{"address": "127.0.0.1", "port": 51820,
@@ -157,7 +161,8 @@ async fn wireguard_system_unimplemented_at_start() {
     );
     let engine = Engine::new(option::parse(&json).unwrap());
     let err = engine.start_endpoints().await.err().unwrap().to_string();
-    assert!(err.contains("system"), "{err}");
+    assert!(err.contains("system interface"), "{err}");
+    assert!(err.contains("wg0/bad"), "{err}");
     assert!(!err.contains("on_demand"), "{err}");
 }
 

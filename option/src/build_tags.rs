@@ -39,7 +39,7 @@ pub fn stub_message(display: &str, tag: &str) -> String {
 }
 
 /// Endpoint gates (`include/registry.go` EndpointRegistry:
-/// wireguard/tailscale/openvpn/openconnect/ikev2/masque).
+/// wireguard/tailscale/openvpn/openconnect/ikev2/sstp/masque).
 pub const ENDPOINT_GATES: &[BuildTagGate] = &[
     BuildTagGate {
         type_name: "wireguard",
@@ -82,6 +82,18 @@ pub const ENDPOINT_GATES: &[BuildTagGate] = &[
         display: "IKEv2",
         tag: "with_ikev2",
         enabled: cfg!(feature = "with_ikev2"),
+    },
+    BuildTagGate {
+        type_name: "sstp-client",
+        display: "SSTP",
+        tag: "with_sstp",
+        enabled: cfg!(feature = "with_sstp"),
+    },
+    BuildTagGate {
+        type_name: "sstp-server",
+        display: "SSTP",
+        tag: "with_sstp",
+        enabled: cfg!(feature = "with_sstp"),
     },
     BuildTagGate {
         type_name: "masque-client",
@@ -197,6 +209,8 @@ mod tests {
                 "openconnect",
                 "ikev2-client",
                 "ikev2-server",
+                "sstp-client",
+                "sstp-server",
                 "masque-client",
                 "masque-server",
             ]

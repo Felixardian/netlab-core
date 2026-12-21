@@ -6,10 +6,11 @@ license.workspace = true
 description = "C-ABI / Android JNI host interface for the sing-box Rust kernel (libbox equivalent)"
 
 [features]
-default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
+default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_sstp", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
 with_wireguard = ["option/with_wireguard", "adapter/with_wireguard", "proto/with_wireguard", "engine/with_wireguard"]
 with_tailscale = ["option/with_tailscale", "adapter/with_tailscale", "proto/with_tailscale", "engine/with_tailscale"]
 with_ikev2 = ["option/with_ikev2", "adapter/with_ikev2", "proto/with_ikev2", "engine/with_ikev2"]
+with_sstp = ["option/with_sstp", "adapter/with_sstp", "proto/with_sstp", "engine/with_sstp"]
 with_openconnect = ["option/with_openconnect", "adapter/with_openconnect", "proto/with_openconnect", "engine/with_openconnect"]
 with_openvpn = ["option/with_openvpn", "adapter/with_openvpn", "proto/with_openvpn", "engine/with_openvpn"]
 with_quic = ["option/with_quic", "adapter/with_quic", "proto/with_quic", "engine/with_quic"]

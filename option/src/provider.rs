@@ -1159,6 +1159,7 @@ pub fn apply_endpoint_overrides(
             | EndpointKind::OpenVpnClient(_)
             | EndpointKind::OpenConnect(_)
             | EndpointKind::IkeV2Client(_)
+            | EndpointKind::SstpClient(_)
     );
     // override_dialer socket fields (pointer semantics).
     {

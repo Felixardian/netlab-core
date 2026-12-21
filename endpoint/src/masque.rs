@@ -1225,7 +1225,7 @@ pub async fn start_client(
         None,
         packet_out_tx,
         StackOptions::from_common(&options.common),
-    );
+    )?;
     common::spawn_scoped(run_client_supervisor(
         engine,
         tag,
@@ -1940,7 +1940,7 @@ pub async fn start_server(
         Some(forwarder),
         packet_out_tx,
         StackOptions::from_common(&options.common),
-    );
+    )?;
     // Client session registry for return traffic: exact
     // assigned address first, then the most specific
     // client-advertised route (site-to-site). Packets for a

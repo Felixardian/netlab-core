@@ -713,6 +713,8 @@ const ENDPOINT_TYPES: &[&str] = &[
     "openconnect",
     "ikev2-client",
     "ikev2-server",
+    "sstp-client",
+    "sstp-server",
     "tailscale",
 ];
 

@@ -141,8 +141,7 @@ impl Engine {
                 } else {
                     // protocol/{ikev2,openconnect,openvpn,
                     // sstp}/dns_transport.go: pushed resolvers
-                    // through the endpoint (sstp explicit
-                    // error, endpoint pending decision).
+                    // through the endpoint.
                     Box::pin(self.exchange_endpoint_dns(
                         query,
                         type_name,

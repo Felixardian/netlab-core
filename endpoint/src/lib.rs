@@ -1,10 +1,10 @@
 #![allow(deprecated)]
 //! Endpoints (official: `protocol/wireguard/endpoint.go`,
 //! `protocol/masque/`, `protocol/openvpn/`, `protocol/openconnect/`,
-//! `protocol/ikev2/`, `protocol/tailscale/`; registration in
+//! `protocol/ikev2/`, `protocol/sstp/`, `protocol/tailscale/`; registration in
 //! `include/registry.go` EndpointRegistry).
 //!
-//! WireGuard, MASQUE (CONNECT-IP), OpenVPN, OpenConnect and IKEv2
+//! WireGuard, MASQUE (CONNECT-IP), OpenVPN, OpenConnect, IKEv2 and SSTP
 //! run on the generic userspace inner stack in `stack` (official:
 //! `transport/device` + sing-tun stack). Tailscale runs the Go
 //! tsnet stack in a self-written sidecar shared library loaded
@@ -18,6 +18,8 @@ pub mod masque;
 pub mod on_demand;
 pub mod openconnect;
 pub mod openvpn;
+pub mod sstp;
 pub mod stack;
+pub mod system_device;
 pub mod tailscale;
 pub mod wireguard;

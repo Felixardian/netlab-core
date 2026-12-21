@@ -40,13 +40,13 @@
 //! through the tsnet sidecar endpoint
 //! (`protocol/tailscale/dns_transport.go`: MagicDNS, split-DNS
 //! routes, accept_default_resolvers / accept_search_domain);
-//! ikev2/openconnect/openvpn servers exchange through the
-//! endpoint to the resolvers pushed by the VPN server
-//! (`protocol/{ikev2,openconnect,openvpn}/dns_transport.go`:
+//! ikev2/openconnect/openvpn/sstp servers exchange through
+//! the endpoint to the resolvers pushed by the VPN server
+//! (`protocol/{ikev2,openconnect,openvpn,sstp}/dns_transport.go`:
 //! split-DNS domains always, accept_default_resolvers for
 //! unmatched per type, accept_search_domain single-label
-//! expansion, unmatched otherwise NXDOMAIN); sstp errors
-//! explicitly (endpoint pending decision).
+//! expansion, unmatched otherwise NXDOMAIN; sstp resolvers
+//! are the IPCP-pushed general resolvers).
 //!
 //! Deviations (explicit): the local transport follows
 //! local.go ExchangeAsync — hosts/neighbor preferred
@@ -70,8 +70,7 @@
 //! exactly like official (multicast dials directly);
 //! endpoint-bound ikev2/openconnect/openvpn pushed DoT/DoH
 //! resolver groups and `dnssec yes` error explicitly
-//! (plain UDP/TCP groups only); sstp DNS server errors
-//! explicitly pending the sstp endpoint decision;
+//! (plain UDP/TCP groups only);
 //! tailscale DoH resolvers in the netmap
 //! DNS config are an explicit error (plain UDP resolvers and
 //! MagicDNS are queried through the endpoint).

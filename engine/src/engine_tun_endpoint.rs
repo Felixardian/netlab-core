@@ -609,6 +609,32 @@ impl Engine {
                             (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
                         })
                 }
+                option::EndpointKind::SstpClient(options) => {
+                    endpoint::sstp::start_client(ctx, tag.to_string(), (**options).clone())
+                        .await
+                        .map(|handle| {
+                            let addresses = handle
+                                .prefixes()
+                                .iter()
+                                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                                .collect();
+                            let mtu = handle.mtu() as u32;
+                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
+                        })
+                }
+                option::EndpointKind::SstpServer(options) => {
+                    endpoint::sstp::start_server(ctx, tag.to_string(), (**options).clone())
+                        .await
+                        .map(|handle| {
+                            let addresses = handle
+                                .prefixes()
+                                .iter()
+                                .map(|(ip, bits)| format!("{ip}/{bits}"))
+                                .collect();
+                            let mtu = handle.mtu() as u32;
+                            (handle as Arc<dyn adapter::Endpoint>, addresses, mtu)
+                        })
+                }
                 option::EndpointKind::Tailscale(options) => {
                     // protocol/tailscale/endpoint.go: the Go
                     // tsnet stack runs in the on-demand sidecar

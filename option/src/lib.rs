@@ -165,6 +165,11 @@ impl Options {
                     out.push(tls);
                 }
             }
+            if let EndpointKind::SstpServer(server) = &endpoint.kind {
+                if let Some(tls) = &server.tls {
+                    out.push(tls);
+                }
+            }
         }
         out
     }
@@ -546,6 +551,8 @@ pub fn generate_schema() -> Value {
         "masque-server",
         "ikev2-client",
         "ikev2-server",
+        "sstp-client",
+        "sstp-server",
     ];
     let service_types = [
         "derp",

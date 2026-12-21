@@ -750,7 +750,7 @@ async fn finish_with_response(
         None,
         packet_out_tx,
         StackOptions::from_common(&options.common),
-    );
+    )?;
     handle.set_dns_config(openconnect_dns_config(&response));
     let HttpConn { stream, buffer, .. } = http;
     let mut initial = response.rest;
@@ -2365,7 +2365,7 @@ async fn start_gp(
         None,
         packet_out_tx,
         StackOptions::from_common(&options.common),
-    );
+    )?;
     handle.set_dns_config(adapter::EndpointDnsConfig {
         resolvers: if config.dns.is_empty() {
             Vec::new()

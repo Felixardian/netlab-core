@@ -20,6 +20,8 @@ impl Engine {
                 option::EndpointKind::OpenConnect(_) => "OpenConnect",
                 option::EndpointKind::IkeV2Client(_) => "IKEv2 Client",
                 option::EndpointKind::IkeV2Server(_) => "IKEv2 Server",
+                option::EndpointKind::SstpClient(_) => "SSTP Client",
+                option::EndpointKind::SstpServer(_) => "SSTP Server",
                 option::EndpointKind::Tailscale(_) => "Tailscale",
             });
         }

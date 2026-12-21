@@ -35,9 +35,12 @@
 //! cryptokey routing, roaming, timers).
 //!
 //! Explicit deviations / unimplemented (error, never silent):
-//! - `system: true` (OS interface + host routes) is
-//!   unimplemented and errors at start; `name` alone is
-//!   accepted (no-op without a system interface, as official).
+//! - `system: true` bridges a real Linux TUN interface
+//!   (`name`, MTU, addresses, connected route; no auto-route
+//!   upstream) alongside the inner stack (EP2,
+//!   `crate::system_device`); non-Linux errors explicitly at
+//!   start. `name` alone is accepted (no-op without a system
+//!   interface, as official).
 //! - `on_demand: true` runs the OnDemandController
 //!   (adapter/endpoint/on_demand.go): dial/listen hold
 //!   activity leases, suspension stops peer timers and
@@ -50,7 +53,8 @@
 //!   `gso` only reaches the system device upstream
 //!   (device_system.go tun Options.GSO; protocol/wireguard
 //!   defaults it to `system`), so userspace `gso: true` is
-//!   the same no-op as official.
+//!   the same no-op as official and with `system: true` it
+//!   enables IFF_VNET_HDR/TUNSETOFFLOAD on the TUN device.
 //! - `inner_domain_resolver` is honored by the engine when
 //!   dialing through the endpoint (see engine dial_endpoint).
 //! - Empty `address` is accepted (server-only peers); dialing
@@ -315,11 +319,6 @@ pub async fn start_endpoint(
     tag: String,
     options: WireGuardOptions,
 ) -> Result<Arc<WgEndpoint>, CoreError> {
-    if options.system {
-        return Err(msg(format!(
-            "wireguard endpoint {tag}: unimplemented fields: system"
-        )));
-    }
     let workers = resolve_workers(options.workers)
         .map_err(|error| msg(format!("wireguard endpoint {tag}: {error}")))?;
     // on_demand controller (protocol/wireguard/endpoint.go):
@@ -571,8 +570,11 @@ pub async fn start_endpoint(
             udp_filtering: options.udp_filtering.clone(),
             // WireGuard runs its own controller (above).
             on_demand: false,
+            system: options.system.then(|| {
+                crate::system_device::SystemDeviceOptions::resolve(&options.name, options.gso)
+            }),
         },
-    );
+    )?;
     // gotatun transport loop on a dedicated thread with a
     // `workers`-thread runtime (wireguard-go encryption /
     // decryption / handshake worker pools).

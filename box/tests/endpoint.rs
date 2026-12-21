@@ -495,7 +495,8 @@ async fn spawn_openconnect_gateway(
         Some(forwarder),
         packet_out_tx,
         endpoint::stack::StackOptions::default(),
-    );
+    )
+    .unwrap();
 
     tokio::spawn(async move {
         let _handle = handle;

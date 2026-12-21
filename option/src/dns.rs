@@ -85,9 +85,7 @@ pub enum DnsServerKind {
     },
     /// Endpoint-bound servers (tailscale/ikev2/openconnect/
     /// openvpn/sstp): queries go through the endpoint to the
-    /// resolvers pushed by the VPN server. SSTP endpoint is
-    /// pending a user decision, so its exchange errors
-    /// explicitly naming that dependency.
+    /// resolvers pushed by the VPN server (SSTP: IPCP DNS).
     Endpoint {
         type_name: String,
         endpoint: Option<String>,
@@ -1531,6 +1529,7 @@ mod tests {
             let endpoint_ty = match ty {
                 "ikev2" => "ikev2-client",
                 "openvpn" => "openvpn-client",
+                "sstp" => "sstp-client",
                 other => other,
             };
             let extra = if ty == "ikev2" {
@@ -1543,12 +1542,6 @@ mod tests {
                    "dns":{{"servers":[{{"type":"{ty}","tag":"d","endpoint":"ep",
                     "accept_default_resolvers":true,"accept_search_domain":true}}]}}}}"#
             );
-            if ty == "sstp" {
-                // No sstp endpoint type yet (pending decision):
-                // explicit error, never silent.
-                assert!(parse(&config).is_err());
-                continue;
-            }
             let dns = dns_of(&config);
             match &dns.servers[0].kind {
                 DnsServerKind::Endpoint {

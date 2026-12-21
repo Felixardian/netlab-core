@@ -1,7 +1,7 @@
 // Endpoint-bound DNS servers (official
-// `protocol/{ikev2,openconnect,openvpn}/dns_transport.go`;
-// tailscale has its own netmap transport, sstp endpoint is
-// pending a user decision and errors explicitly).
+// `protocol/{ikev2,openconnect,openvpn,sstp}/dns_transport.go`;
+// tailscale has its own netmap transport). SSTP resolvers
+// come from IPCP (general resolvers, no split domains).
 //
 // Semantics mirrored from upstream docs: queries are sent
 // through the endpoint to the resolvers pushed by the VPN
@@ -77,11 +77,6 @@ impl Engine {
         accept_search_domain: bool,
         ctx: &QueryCtx<'_>,
     ) -> Result<Message, CoreError> {
-        if type_name == "sstp" {
-            return Err(msg(
-                "dns sstp server: unimplemented (sstp endpoint pending decision)",
-            ));
-        }
         let tag = endpoint.unwrap_or_default();
         if tag.is_empty() {
             return Err(msg(format!("missing {type_name} endpoint tag")));
@@ -93,6 +88,7 @@ impl Engine {
             "ikev2" => matches!(configured.kind, option::EndpointKind::IkeV2Client(_)),
             "openconnect" => matches!(configured.kind, option::EndpointKind::OpenConnect(_)),
             "openvpn" => matches!(configured.kind, option::EndpointKind::OpenVpnClient(_)),
+            "sstp" => matches!(configured.kind, option::EndpointKind::SstpClient(_)),
             _ => false,
         };
         if !kind_ok {

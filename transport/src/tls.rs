@@ -547,7 +547,7 @@ async fn tls_wrap_alpn_inner(
                 crate::tls13::dial_tls13(stream, tls, server, &roots, client.as_ref()).await?
             }
             crate::tls_dispatch::TlsBackend::Rustls => {
-                let (stream, _alpn, _exported, negotiated) =
+                let (stream, _alpn, _exported, negotiated, _peer_certificate) =
                     rustls_wrap_exporter(stream, tls, server, None).await?;
                 (stream, negotiated)
             }
@@ -1352,6 +1352,7 @@ async fn rustls_wrap_exporter(
         Option<String>,
         Option<Vec<u8>>,
         crate::tls_dispatch::NegotiatedTls,
+        Option<Vec<u8>>,
     ),
     CoreError,
 > {
@@ -1390,7 +1391,20 @@ async fn rustls_wrap_exporter(
         }
     });
     let alpn = negotiated.alpn.clone();
-    Ok((Box::pin(tls_stream), alpn, exported, negotiated))
+    // Leaf certificate DER (SSTP crypto binding hashes it).
+    let peer_certificate = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|cert| cert.as_ref().to_vec());
+    Ok((
+        Box::pin(tls_stream),
+        alpn,
+        exported,
+        negotiated,
+        peer_certificate,
+    ))
 }
 
 /// Like `tls_wrap`, also returning RFC 5705 exporter material
@@ -1438,7 +1452,7 @@ async fn tls_wrap_exporter_inner(
     )?;
     let stream = maybe_fragment(stream, tls);
     let handshake = async {
-        let (stream, _alpn, exported, negotiated) =
+        let (stream, _alpn, exported, negotiated, _peer_certificate) =
             rustls_wrap_exporter(stream, tls, server, Some((label, length))).await?;
         resolved.validate_handshake_result(&negotiated)?;
         Ok((stream, exported))
@@ -1446,6 +1460,51 @@ async fn tls_wrap_exporter_inner(
     tokio::time::timeout(resolved.handshake_timeout, handshake)
         .await
         .map_err(|_| msg("tls: handshake timeout"))?
+}
+
+/// Like `tls_wrap`, also returning the peer leaf certificate
+/// DER. SSTP crypto binding (MS-SSTP) hashes the server
+/// certificate, so a backend that cannot surface it is an
+/// explicit error here rather than a silent zero hash.
+pub async fn tls_wrap_peer_certificate(
+    stream: BoxStream,
+    tls: &TlsOptions,
+    server: &str,
+) -> Result<(BoxStream, Vec<u8>), CoreError> {
+    let resolved = crate::tls_dispatch::resolve(
+        tls,
+        server,
+        &crate::tls_dispatch::ResolveContext::tcp(false),
+    )?;
+    if resolved.backend != crate::tls_dispatch::TlsBackend::Rustls {
+        return Err(msg(
+            "tls: peer certificate unavailable on the selected TLS backend (SSTP crypto binding requires it)",
+        ));
+    }
+    let resolved_tls = resolve_ech_query(tls, server).await?;
+    let tls = resolved_tls.as_ref().unwrap_or(tls);
+    let resolved = crate::tls_dispatch::resolve(
+        tls,
+        server,
+        &crate::tls_dispatch::ResolveContext::tcp(false),
+    )?;
+    let stream = maybe_fragment(stream, tls);
+    let underlay_fd = common::box_stream_raw_fd(&stream);
+    let handshake = async {
+        let (stream, _alpn, _exported, negotiated, peer_certificate) =
+            rustls_wrap_exporter(stream, tls, server, None).await?;
+        resolved.validate_handshake_result(&negotiated)?;
+        let peer_certificate =
+            peer_certificate.ok_or_else(|| msg("tls: peer presented no certificate"))?;
+        Ok::<_, CoreError>((stream, peer_certificate))
+    };
+    let (stream, peer_certificate) = tokio::time::timeout(resolved.handshake_timeout, handshake)
+        .await
+        .map_err(|_| msg("tls: handshake timeout"))??;
+    Ok((
+        common::preserve_raw_fd(stream, underlay_fd),
+        peer_certificate,
+    ))
 }
 
 /// TLS handshake only, returning the raw underlying stream

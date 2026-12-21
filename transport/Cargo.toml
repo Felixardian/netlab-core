@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
+default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_sstp", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
 # Phase0 spike: BoringSSL Chrome/Edge uTLS (no REALITY/Vision;
 # those stay on the hand-written tls13 path). Default off.
 boring-utls = ["dep:boring", "dep:tokio-boring", "dep:boring-sys", "dep:brotli"]
@@ -19,6 +19,7 @@ legacy-tls = ["dep:openssl", "dep:tokio-openssl", "dep:openssl-sys"]
 with_wireguard = ["option/with_wireguard", "adapter/with_wireguard"]
 with_tailscale = ["option/with_tailscale", "adapter/with_tailscale"]
 with_ikev2 = ["option/with_ikev2", "adapter/with_ikev2"]
+with_sstp = ["option/with_sstp", "adapter/with_sstp"]
 with_openconnect = ["option/with_openconnect", "adapter/with_openconnect"]
 with_openvpn = ["option/with_openvpn", "adapter/with_openvpn"]
 with_quic = ["option/with_quic", "adapter/with_quic"]

@@ -36,8 +36,16 @@
 //! behaviors (endpoint-independent / address-dependent /
 //! address-and-port-dependent) for client packet connections
 //! and are forwarded to the engine NAT for server flows.
+//! `system: true` additionally bridges a real Linux TUN
+//! interface (`crate::system_device`, EP2): kernel-routed
+//! packets encapsulate directly and host-addressed
+//! decapsulated packets are delivered to the kernel, while
+//! stack-dialed flows and non-local (forwarded) traffic keep
+//! using the inner stack; `gso` reaches that TUN device
+//! (default on with `system`, no-op userspace, EP1).
 
 use crate::on_demand::{LeasePacketConn, LeaseStream, OnDemandController};
+use crate::system_device::{start_system_device, SystemDevice, SystemDeviceOptions};
 use adapter::{
     channel_pair, DialContext, EndpointDnsConfig, FlowPort, FlowReturn, NatBehavior, PacketConn,
     ReplySink,
@@ -66,6 +74,9 @@ pub struct StackOptions {
     /// hold activity leases, suspension drops stack packets
     /// (device Down) until a lease or keep-idle resumes it.
     pub on_demand: bool,
+    /// `system: true` Linux TUN bridge (EP2); `None` is the
+    /// userspace-only device.
+    pub system: Option<SystemDeviceOptions>,
 }
 
 impl StackOptions {
@@ -75,6 +86,9 @@ impl StackOptions {
             udp_mapping: common.udp_mapping.clone(),
             udp_filtering: common.udp_filtering.clone(),
             on_demand: common.on_demand,
+            system: common
+                .system
+                .then(|| SystemDeviceOptions::resolve(&common.name, common.gso)),
         }
     }
     pub fn mapping(&self) -> NatBehavior {
@@ -402,7 +416,7 @@ pub fn start_stack(
     forwarder: Option<Forwarder>,
     packet_out: mpsc::Sender<Vec<u8>>,
     stack_options: StackOptions,
-) -> (Arc<StackHandle>, mpsc::Sender<Vec<u8>>) {
+) -> Result<(Arc<StackHandle>, mpsc::Sender<Vec<u8>>), CoreError> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(1024);
     let (inner_tx, inner_rx) = mpsc::channel::<Vec<u8>>(1024);
     // on_demand controller (EP2): keep-idle defaults true,
@@ -424,6 +438,31 @@ pub fn start_stack(
                 resume_flag.store(false, Ordering::SeqCst);
             },
         )
+    };
+    // EP2: open the system TUN before spawning the stack so
+    // a privilege/name failure is a start error, not a
+    // half-started endpoint. Kernel packets encapsulate via
+    // packet_out; host-bound decapsulated packets return
+    // through the device writer (run_stack classify_inner).
+    let system_device: Option<SystemDevice> = match &stack_options.system {
+        Some(system) => {
+            let on_demand_wake = on_demand.clone();
+            let suspended_wake = suspended.clone();
+            Some(
+                start_system_device(
+                    system,
+                    &addresses,
+                    mtu,
+                    packet_out.clone(),
+                    suspended.clone(),
+                    Arc::new(move || {
+                        on_demand_wake.touch_packet(suspended_wake.load(Ordering::SeqCst));
+                    }),
+                )
+                .map_err(|e| msg(format!("endpoint {tag}: {e}")))?,
+            )
+        }
+        None => None,
     };
     let flow_port = EndpointFlowPort::with_suspended(
         addresses.iter().map(|(ip, _)| *ip).collect(),
@@ -465,10 +504,11 @@ pub fn start_stack(
                 stack_options,
                 flow_port,
                 suspended,
+                system_device,
             )),
         ));
     });
-    (handle, inner_tx)
+    Ok((handle, inner_tx))
 }
 
 enum FlowMsg {
@@ -477,7 +517,69 @@ enum FlowMsg {
     Abort(ConnId),
 }
 
+/// Stack-dialed TCP (local, remote) endpoint tuple.
+pub type TcpTuple = ((IpAddr, u16), (IpAddr, u16));
+
+/// Where a decapsulated packet goes when a system interface
+/// is present (EP2 system+stack split).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InnerRoute {
+    /// Userspace inner stack: stack-dialed flow replies,
+    /// registered UDP NAT ports, and non-local destinations
+    /// (server forwarder / router).
+    Stack,
+    /// System TUN: host-addressed traffic the kernel owns
+    /// (its own sockets, ICMP, listeners).
+    System,
+}
+
+/// Classify a decapsulated packet for the system bridge.
+/// Without a system device everything is `Stack` (callers
+/// only consult this when one exists). A packet to a tunnel
+/// address belonging to a stack-dialed TCP tuple or a
+/// registered/mapped UDP port stays in the stack; other
+/// host-addressed packets (including TCP SYNs to kernel
+/// listeners and ICMP) go to the TUN. Non-local destinations
+/// stay in the stack so server forwarding/routing applies.
+pub fn classify_inner(
+    packet: &[u8],
+    local_ips: &[IpAddr],
+    udp_ports: &HashSet<u16>,
+    tcp_tuples: &HashSet<TcpTuple>,
+) -> InnerRoute {
+    let Some(parsed) = parse_ip(packet) else {
+        return InnerRoute::Stack;
+    };
+    if !local_ips.contains(&parsed.dst) {
+        return InnerRoute::Stack;
+    }
+    let payload = &packet[parsed.payload_offset.min(packet.len())..];
+    match parsed.protocol {
+        PROTO_UDP if payload.len() >= 4 => {
+            let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+            if udp_ports.contains(&dst_port) {
+                InnerRoute::Stack
+            } else {
+                InnerRoute::System
+            }
+        }
+        PROTO_TCP if payload.len() >= 4 => {
+            let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+            let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+            if tcp_tuples.contains(&((parsed.dst, dst_port), (parsed.src, src_port))) {
+                InnerRoute::Stack
+            } else {
+                InnerRoute::System
+            }
+        }
+        _ => InnerRoute::System,
+    }
+}
+
 struct TcpFlow {
+    /// Stack-dialed (local, remote) tuple, for the system
+    /// bridge split; `None` for accepted server flows.
+    tuple: Option<TcpTuple>,
     to_bridge: mpsc::Sender<Vec<u8>>,
     inbound: VecDeque<u8>,
     bridge_eof: bool,
@@ -522,6 +624,7 @@ async fn run_stack(
     stack_options: StackOptions,
     flow_port: Arc<EndpointFlowPort>,
     suspended: Arc<AtomicBool>,
+    system_device: Option<SystemDevice>,
 ) {
     let local_ips: Vec<IpAddr> = addresses.iter().map(|(ip, _)| *ip).collect();
     let mut engine = TcpEngine::new(TcpEngineConfig {
@@ -692,6 +795,7 @@ async fn run_stack(
                             Some(id) => {
                                 let (to_bridge, _from_stack) = mpsc::channel::<Vec<u8>>(1);
                                 flows.insert(id, TcpFlow {
+                                    tuple: Some((local, (dst.ip(), dst.port()))),
                                     to_bridge,
                                     inbound: VecDeque::new(),
                                     bridge_eof: false,
@@ -778,6 +882,23 @@ async fn run_stack(
                 }
                 if flow_port.offer_return(&packet) {
                     continue;
+                }
+                if let Some(device) = system_device.as_ref().filter(|_| {
+                    parse_ip(&packet).is_some_and(|parsed| local_ips.contains(&parsed.dst))
+                }) {
+                    let udp_ports: HashSet<u16> = udp_regs
+                        .keys()
+                        .copied()
+                        .chain(udp_port_owner.keys().copied())
+                        .collect();
+                    let tcp_tuples: HashSet<TcpTuple> =
+                        flows.values().filter_map(|flow| flow.tuple).collect();
+                    if classify_inner(&packet, &local_ips, &udp_ports, &tcp_tuples)
+                        == InnerRoute::System
+                    {
+                        let _ = device.write_tx.try_send(packet);
+                        continue;
+                    }
                 }
                 handle_inner(
                     &tag, &local_ips, &mut engine, &mut flows, &flow_tx,
@@ -949,6 +1070,7 @@ fn handle_inner(
                     if let std::collections::hash_map::Entry::Vacant(entry) = flows.entry(id) {
                         let (to_bridge, from_stack) = mpsc::channel::<Vec<u8>>(64);
                         entry.insert(TcpFlow {
+                            tuple: None,
                             to_bridge,
                             inbound: VecDeque::new(),
                             bridge_eof: false,
@@ -1155,7 +1277,8 @@ mod on_demand_tests {
                 on_demand: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         // EP2 at start: keep-idle default true, not suspended.
         assert!(!handle.on_demand_suspended());
         // Lease held: clearing keep-idle defers suspension.
@@ -1172,5 +1295,145 @@ mod on_demand_tests {
         assert!(handle.on_demand_suspended());
         handle.set_keep_idle_connections(true);
         assert!(!handle.on_demand_suspended());
+    }
+}
+
+#[cfg(test)]
+mod system_bridge_tests {
+    use super::*;
+
+    fn tcp_packet(src: &str, src_port: u16, dst: &str, dst_port: u16, flags: u8) -> Vec<u8> {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = PROTO_TCP;
+        packet[12..16].copy_from_slice(&src.parse::<std::net::Ipv4Addr>().unwrap().octets());
+        packet[16..20].copy_from_slice(&dst.parse::<std::net::Ipv4Addr>().unwrap().octets());
+        packet[20..22].copy_from_slice(&src_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        packet[32] = 5 << 4;
+        packet[33] = flags;
+        packet
+    }
+
+    #[test]
+    fn classify_inner_splits_stack_and_system() {
+        let local: Vec<IpAddr> = vec!["10.0.0.2".parse().unwrap()];
+        let udp_ports: HashSet<u16> = [49152].into_iter().collect();
+        let tcp_tuples: HashSet<TcpTuple> = [(
+            ("10.0.0.2".parse().unwrap(), 49153),
+            ("10.0.0.1".parse().unwrap(), 443),
+        )]
+        .into_iter()
+        .collect();
+        let udp = |dst: &str, dst_port: u16| {
+            common::build_udp_packet(
+                "10.0.0.1".parse().unwrap(),
+                53,
+                dst.parse().unwrap(),
+                dst_port,
+                b"x",
+            )
+        };
+        // Registered UDP NAT port and stack-dialed TCP tuple
+        // replies stay in the userspace stack.
+        assert_eq!(
+            classify_inner(&udp("10.0.0.2", 49152), &local, &udp_ports, &tcp_tuples),
+            InnerRoute::Stack
+        );
+        assert_eq!(
+            classify_inner(
+                &tcp_packet("10.0.0.1", 443, "10.0.0.2", 49153, 0x18),
+                &local,
+                &udp_ports,
+                &tcp_tuples
+            ),
+            InnerRoute::Stack
+        );
+        // Host-owned traffic goes to the TUN: unregistered
+        // UDP, TCP SYN to a kernel listener, ICMP echo.
+        assert_eq!(
+            classify_inner(&udp("10.0.0.2", 5353), &local, &udp_ports, &tcp_tuples),
+            InnerRoute::System
+        );
+        assert_eq!(
+            classify_inner(
+                &tcp_packet("10.0.0.1", 40000, "10.0.0.2", 22, 0x02),
+                &local,
+                &udp_ports,
+                &tcp_tuples
+            ),
+            InnerRoute::System
+        );
+        let mut icmp = tcp_packet("10.0.0.1", 0, "10.0.0.2", 0, 0);
+        icmp[9] = PROTO_ICMPV4;
+        icmp[20] = 8;
+        assert_eq!(
+            classify_inner(&icmp, &local, &udp_ports, &tcp_tuples),
+            InnerRoute::System
+        );
+        // Non-local destinations stay for server forwarding,
+        // even on a registered port.
+        assert_eq!(
+            classify_inner(&udp("10.0.0.9", 49152), &local, &udp_ports, &tcp_tuples),
+            InnerRoute::Stack
+        );
+    }
+
+    #[test]
+    fn tcp_congestion_control_bbr_reaches_engine() {
+        // EP1: reno/cubic/bbr all select a real engine
+        // controller; "" is cubic (option/tcp_congestion.go).
+        assert_eq!(congestion_control(""), CongestionControl::Cubic);
+        assert_eq!(congestion_control("cubic"), CongestionControl::Cubic);
+        assert_eq!(congestion_control("reno"), CongestionControl::Reno);
+        assert_eq!(congestion_control("bbr"), CongestionControl::Bbr);
+        let common = option::VpnCommon {
+            tcp_congestion_control: "bbr".into(),
+            system: true,
+            name: "wg0".into(),
+            ..Default::default()
+        };
+        let options = StackOptions::from_common(&common);
+        assert_eq!(options.tcp_congestion_control, "bbr");
+        // EP2/EP1: system carries name and gso default-on.
+        let system = options.system.unwrap();
+        assert_eq!(system.name, "wg0");
+        assert!(system.gso);
+        let common = option::VpnCommon {
+            gso: Some(false),
+            system: true,
+            ..Default::default()
+        };
+        assert!(!StackOptions::from_common(&common).system.unwrap().gso);
+        // Userspace: no system device, gso is a no-op.
+        let common = option::VpnCommon {
+            gso: Some(true),
+            ..Default::default()
+        };
+        assert!(StackOptions::from_common(&common).system.is_none());
+    }
+
+    #[tokio::test]
+    async fn system_invalid_name_errors_at_start() {
+        let (packet_out_tx, _packet_out_rx) = mpsc::channel::<Vec<u8>>(16);
+        let err = start_stack(
+            "wg".into(),
+            vec![("10.9.0.2".parse().unwrap(), 24)],
+            1408,
+            Duration::from_secs(300),
+            None,
+            packet_out_tx,
+            StackOptions {
+                system: Some(SystemDeviceOptions::resolve("bad/name", None)),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("system interface"), "{err}");
+        assert!(err.contains("bad/name"), "{err}");
     }
 }

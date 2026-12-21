@@ -3112,7 +3112,7 @@ async fn start_client_attempt(
             None,
             packet_out_tx,
             StackOptions::from_common(&options.common),
-        );
+        )?;
         common::spawn_scoped(run_static_session(
             io,
             channel,
@@ -3200,7 +3200,7 @@ async fn start_client_attempt(
         None,
         packet_out_tx,
         StackOptions::from_common(&options.common),
-    );
+    )?;
     handle.set_dns_config(openvpn_dns_config(&result.pushed));
     let channel = result.channel;
     let io_tx = io.tx.clone();
@@ -3290,7 +3290,7 @@ pub async fn start_server(
         Some(forwarder),
         packet_out_tx,
         StackOptions::from_common(&options.common),
-    );
+    )?;
     // Client sessions: client IPs -> (channel, io tx).
     type Sessions = Arc<Mutex<Vec<(Vec<IpAddr>, Arc<MultiKeyChannel>, mpsc::Sender<Vec<u8>>)>>>;
     let sessions: Sessions = Arc::new(Mutex::new(Vec::new()));

@@ -18,6 +18,8 @@ pub enum EndpointKind {
     OpenConnect(Box<OpenConnectOptions>),
     IkeV2Client(Box<IkeV2ClientOptions>),
     IkeV2Server(Box<IkeV2ServerOptions>),
+    SstpClient(Box<SstpClientOptions>),
+    SstpServer(Box<SstpServerOptions>),
     Tailscale(Box<TailscaleOptions>),
 }
 
@@ -32,6 +34,8 @@ impl Endpoint {
             EndpointKind::OpenConnect(_) => "openconnect",
             EndpointKind::IkeV2Client(_) => "ikev2-client",
             EndpointKind::IkeV2Server(_) => "ikev2-server",
+            EndpointKind::SstpClient(_) => "sstp-client",
+            EndpointKind::SstpServer(_) => "sstp-server",
             EndpointKind::Tailscale(_) => "tailscale",
         }
     }
@@ -42,6 +46,7 @@ impl Endpoint {
             EndpointKind::OpenVpnClient(o) => o.common.detour.as_deref(),
             EndpointKind::OpenConnect(o) => o.common.detour.as_deref(),
             EndpointKind::IkeV2Client(o) => o.common.detour.as_deref(),
+            EndpointKind::SstpClient(o) => o.common.detour.as_deref(),
             EndpointKind::Tailscale(o) => o.detour.as_deref(),
             _ => None,
         }
@@ -53,6 +58,7 @@ impl Endpoint {
             EndpointKind::OpenVpnClient(o) => o.common.domain_resolver.as_ref(),
             EndpointKind::OpenConnect(o) => o.common.domain_resolver.as_ref(),
             EndpointKind::IkeV2Client(o) => o.common.domain_resolver.as_ref(),
+            EndpointKind::SstpClient(o) => o.common.domain_resolver.as_ref(),
             EndpointKind::Tailscale(o) => o.domain_resolver.as_ref(),
             _ => None,
         }
@@ -72,6 +78,8 @@ impl Endpoint {
             EndpointKind::OpenConnect(o) => o.common.inner_domain_resolver.as_ref(),
             EndpointKind::IkeV2Client(o) => o.common.inner_domain_resolver.as_ref(),
             EndpointKind::IkeV2Server(o) => o.common.inner_domain_resolver.as_ref(),
+            EndpointKind::SstpClient(o) => o.common.inner_domain_resolver.as_ref(),
+            EndpointKind::SstpServer(o) => o.common.inner_domain_resolver.as_ref(),
             EndpointKind::Tailscale(_) => None,
         }
     }
@@ -83,6 +91,7 @@ impl Endpoint {
             EndpointKind::OpenVpnClient(o) => Some(&mut o.common.detour),
             EndpointKind::OpenConnect(o) => Some(&mut o.common.detour),
             EndpointKind::IkeV2Client(o) => Some(&mut o.common.detour),
+            EndpointKind::SstpClient(o) => Some(&mut o.common.detour),
             EndpointKind::Tailscale(o) => Some(&mut o.detour),
             _ => None,
         }
@@ -97,6 +106,7 @@ impl Endpoint {
             EndpointKind::OpenVpnClient(o) => o.common.on_demand,
             EndpointKind::OpenConnect(o) => o.common.on_demand,
             EndpointKind::IkeV2Client(o) => o.common.on_demand,
+            EndpointKind::SstpClient(o) => o.common.on_demand,
             EndpointKind::Tailscale(o) => o.on_demand,
             _ => false,
         }
@@ -111,6 +121,7 @@ impl Endpoint {
             EndpointKind::OpenVpnClient(o) => Some(&mut o.common.on_demand),
             EndpointKind::OpenConnect(o) => Some(&mut o.common.on_demand),
             EndpointKind::IkeV2Client(o) => Some(&mut o.common.on_demand),
+            EndpointKind::SstpClient(o) => Some(&mut o.common.on_demand),
             EndpointKind::Tailscale(o) => Some(&mut o.on_demand),
             _ => None,
         }
@@ -123,6 +134,7 @@ impl Endpoint {
             EndpointKind::OpenVpnClient(o) => Some(&mut o.common.domain_resolver),
             EndpointKind::OpenConnect(o) => Some(&mut o.common.domain_resolver),
             EndpointKind::IkeV2Client(o) => Some(&mut o.common.domain_resolver),
+            EndpointKind::SstpClient(o) => Some(&mut o.common.domain_resolver),
             EndpointKind::Tailscale(o) => Some(&mut o.domain_resolver),
             _ => None,
         }
@@ -136,8 +148,8 @@ pub struct WireGuardOptions {
     /// bbr, selecting the own TCP engine congestion control
     /// on the endpoint inner stack.
     pub tcp_congestion_control: String,
-    /// Device GSO (official default: `system`); `Some(true)`
-    /// without a system interface errors at start.
+    /// Device GSO (official default: `system`); without a
+    /// system interface it is a no-op, as official.
     pub gso: Option<bool>,
     pub inner_domain_resolver: Option<DomainResolver>,
     pub system: bool,
@@ -230,6 +242,16 @@ fn parse_endpoint_inner(v: &Value, index: usize) -> Result<Endpoint, ConfigError
         "ikev2-server" => Ok(Endpoint {
             tag,
             kind: EndpointKind::IkeV2Server(Box::new(parse_ikev2_server(obj)?)),
+            dialer: Default::default(),
+        }),
+        "sstp-client" => Ok(Endpoint {
+            tag,
+            kind: EndpointKind::SstpClient(Box::new(parse_sstp_client(obj)?)),
+            dialer: Default::default(),
+        }),
+        "sstp-server" => Ok(Endpoint {
+            tag,
+            kind: EndpointKind::SstpServer(Box::new(parse_sstp_server(obj)?)),
             dialer: Default::default(),
         }),
         "tailscale" => Ok(Endpoint {
@@ -552,8 +574,9 @@ impl VpnCommon {
             .unwrap_or(std::time::Duration::from_secs(300))
     }
     /// Start-time unimplemented common fields (userspace stack).
-    /// `system` (OS interface) is not implemented and errors
-    /// explicitly; `on_demand` runs the idle suspend/resume
+    /// `system` (OS interface) is implemented on Linux (EP2,
+    /// endpoint system_device) and errors explicitly elsewhere;
+    /// `on_demand` runs the idle suspend/resume
     /// controller (adapter/endpoint/on_demand.go, keep-idle
     /// default true so start stays up); `name` alone is
     /// a no-op without `system` upstream, so it is accepted.
@@ -562,12 +585,13 @@ impl VpnCommon {
     /// `gso` only reaches the system device upstream
     /// (transport/device/system.go tun Options.GSO, defaulted
     /// to `system` in protocol/*), so userspace `gso: true`
-    /// is the same no-op as official. UDP mapping/filtering
+    /// is the same no-op as official and `system: true` turns
+    /// on TUN GSO unless `gso: false`. UDP mapping/filtering
     /// behaviors are implemented in the inner stack NAT.
     pub fn start_problems(&self, what: &str) -> Vec<String> {
         let mut problems = Vec::new();
-        if self.system {
-            problems.push("system".into());
+        if self.system && !cfg!(target_os = "linux") {
+            problems.push("system (only supported on Linux)".into());
         }
         let _ = what;
         problems
@@ -874,6 +898,48 @@ pub struct IkeV2ServerOptions {
     /// RFC 8598 split DNS domains pushed to clients
     /// (INTERNAL_DNS_DOMAIN).
     pub split_dns_domains: Vec<String>,
+}
+
+/// `option/sstp.go` SSTPClientEndpointOptions (official
+/// 1.15 / reF1nd baseline; shared SSTPEndpointOptions device
+/// fields in `common`). PPP authentication methods accepted
+/// from the server, strongest first when empty:
+/// eap-mschapv2, mschapv2, pap. `address` optionally requests
+/// static IPv4/IPv6 prefixes in IPCP/IPv6CP instead of pure
+/// server assignment. TLS defaults to enabled (SSTP is PPP
+/// over HTTPS, port 443); `tls.enabled=false` is rejected at
+/// start because crypto binding needs the server certificate.
+#[derive(Debug, Clone, Default)]
+pub struct SstpClientOptions {
+    pub common: VpnCommon,
+    pub server: String,
+    /// 0 = 443 (HTTPS default).
+    pub server_port: u16,
+    pub username: String,
+    pub password: String,
+    pub authentication: Vec<String>,
+    pub tls: Option<TlsOptions>,
+    pub address: Vec<String>,
+}
+
+/// `option/sstp.go` SSTPServerEndpointOptions. `address`
+/// prefixes: first host is the server/gateway address, the
+/// rest of each prefix is the client pool (per-user reserved
+/// addresses via `users[].address`, like the other VPN
+/// servers). `dns` resolvers are pushed in IPCP. The first
+/// `authentication` entry is offered in LCP (default
+/// mschapv2); EAP-TLS is not offered (explicit deviation in
+/// the endpoint module).
+#[derive(Debug, Clone, Default)]
+pub struct SstpServerOptions {
+    pub common: VpnCommon,
+    pub listen: ListenOptions,
+    pub users: Vec<VpnUser>,
+    pub authentication: Vec<String>,
+    pub tls: Option<InboundTlsOptions>,
+    pub address: Vec<String>,
+    pub advertise_routes: Vec<String>,
+    pub dns: Vec<String>,
 }
 
 /// `option/tailscale.go` TailscaleEndpointOptions. Runtime:
@@ -2646,6 +2712,132 @@ pub(crate) fn parse_ikev2_server(
     }
     if out.address.is_empty() {
         problems.push(format!("{what} endpoint: missing address"));
+    }
+    vpn_prefixes(&mut problems, what, "address", &out.address);
+    vpn_prefixes(
+        &mut problems,
+        what,
+        "advertise_routes",
+        &out.advertise_routes,
+    );
+    for dns in &out.dns {
+        if dns.parse::<std::net::IpAddr>().is_err() {
+            problems.push(format!("{what} endpoint: invalid dns address: {dns}"));
+        }
+    }
+    finish(problems, out)
+}
+
+fn parse_sstp_authentication(
+    obj: &Map<String, Value>,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Vec<String> {
+    // Accept a single string or a list (badoption.Listable).
+    let values = match obj.get("authentication") {
+        None => Vec::new(),
+        Some(Value::String(value)) => vec![value.clone()],
+        Some(_) => get_str_list(obj, "authentication"),
+    };
+    for value in &values {
+        vpn_enum(
+            problems,
+            what,
+            "authentication",
+            value,
+            &["eap-mschapv2", "mschapv2", "pap", "eap-tls"],
+        );
+        if value == "eap-tls" {
+            problems.push(format!(
+                "{what} endpoint: unimplemented field: authentication=eap-tls"
+            ));
+        }
+    }
+    values
+}
+
+pub(crate) fn parse_sstp_client(
+    obj: &Map<String, Value>,
+) -> Result<SstpClientOptions, ConfigError> {
+    let what = "sstp-client";
+    let mut allowed: Vec<&str> = vec![
+        "type",
+        "tag",
+        "server",
+        "server_port",
+        "username",
+        "password",
+        "authentication",
+        "tls",
+        "address",
+    ];
+    allowed.extend(VPN_DEVICE_KEYS);
+    allowed.extend(VPN_CLIENT_KEYS);
+    allowed.extend(DIALER_EXTRA_KEYS);
+    let mut problems = vpn_problems(obj, what, &allowed, &[]);
+    let mut out = SstpClientOptions {
+        common: parse_vpn_common(obj, what, &mut problems, false),
+        server: get_str(obj, "server").unwrap_or_default(),
+        server_port: get_u16(obj, "server_port").unwrap_or(0),
+        username: get_str(obj, "username").unwrap_or_default(),
+        password: get_str(obj, "password").unwrap_or_default(),
+        authentication: parse_sstp_authentication(obj, what, &mut problems),
+        address: get_str_list(obj, "address"),
+        ..Default::default()
+    };
+    if out.server.is_empty() {
+        problems.push(format!("{what} endpoint: missing server"));
+    }
+    if obj.contains_key("server_port") && out.server_port == 0 {
+        problems.push(format!("{what} endpoint: server_port must be 1-65535"));
+    }
+    match parse_tls(obj, what) {
+        Ok(tls) => out.tls = tls,
+        Err(e) => problems.push(e.to_string()),
+    }
+    vpn_prefixes(&mut problems, what, "address", &out.address);
+    finish(problems, out)
+}
+
+pub(crate) fn parse_sstp_server(
+    obj: &Map<String, Value>,
+) -> Result<SstpServerOptions, ConfigError> {
+    let what = "sstp-server";
+    let mut allowed: Vec<&str> = vec![
+        "type",
+        "tag",
+        "users",
+        "authentication",
+        "tls",
+        "address",
+        "advertise_routes",
+        "dns",
+    ];
+    allowed.extend(VPN_DEVICE_KEYS);
+    allowed.extend(LISTEN_KEYS);
+    let mut problems = vpn_problems(obj, what, &allowed, &[]);
+    let mut out = SstpServerOptions {
+        common: parse_vpn_common(obj, what, &mut problems, true),
+        users: parse_vpn_users(obj, what, &mut problems, true),
+        authentication: parse_sstp_authentication(obj, what, &mut problems),
+        address: get_str_list(obj, "address"),
+        advertise_routes: get_str_list(obj, "advertise_routes"),
+        dns: get_str_list(obj, "dns"),
+        ..Default::default()
+    };
+    match parse_listen(obj, what) {
+        Ok(listen) => out.listen = listen,
+        Err(e) => problems.push(e.to_string()),
+    }
+    match parse_inbound_tls(obj, what) {
+        Ok(tls) => out.tls = tls,
+        Err(e) => problems.push(e.to_string()),
+    }
+    if out.address.is_empty() {
+        problems.push(format!("{what} endpoint: missing address"));
+    }
+    if out.users.is_empty() {
+        problems.push(format!("{what} endpoint: missing users"));
     }
     vpn_prefixes(&mut problems, what, "address", &out.address);
     vpn_prefixes(

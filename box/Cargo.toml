@@ -5,10 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
+default = ["with_wireguard", "with_tailscale", "with_ikev2", "with_sstp", "with_openconnect", "with_openvpn", "with_quic", "with_ccm", "with_ocm", "with_usbip"]
 with_wireguard = ["option/with_wireguard", "adapter/with_wireguard", "transport/with_wireguard", "proto/with_wireguard", "endpoint/with_wireguard", "engine/with_wireguard"]
 with_tailscale = ["option/with_tailscale", "adapter/with_tailscale", "transport/with_tailscale", "proto/with_tailscale", "endpoint/with_tailscale", "engine/with_tailscale"]
 with_ikev2 = ["option/with_ikev2", "adapter/with_ikev2", "transport/with_ikev2", "proto/with_ikev2", "endpoint/with_ikev2", "engine/with_ikev2"]
+with_sstp = ["option/with_sstp", "adapter/with_sstp", "transport/with_sstp", "proto/with_sstp", "endpoint/with_sstp", "engine/with_sstp"]
 with_openconnect = ["option/with_openconnect", "adapter/with_openconnect", "transport/with_openconnect", "proto/with_openconnect", "endpoint/with_openconnect", "engine/with_openconnect"]
 with_openvpn = ["option/with_openvpn", "adapter/with_openvpn", "transport/with_openvpn", "proto/with_openvpn", "endpoint/with_openvpn", "engine/with_openvpn"]
 with_quic = ["option/with_quic", "adapter/with_quic", "transport/with_quic", "proto/with_quic", "endpoint/with_quic", "engine/with_quic"]
