@@ -218,7 +218,7 @@ and ws pong handling from the same line.
 ### Stage-5 corner pass update (s5-corners)
 
 Re-verified against the tree after the stage-5 lines merged:
-X2/X3/X4/X6/X8/X9/X11/X12 remain explicit errors as written
+X2/X3/X4/X8/X9 remain explicit errors as written
 (reasons + full remaining list in README); X5's silent
 narrowing is fixed — server curve_preferences and
 cipher_suites now error listing unsupported entries in a
