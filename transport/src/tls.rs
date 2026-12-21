@@ -368,7 +368,7 @@ pub fn legacy_tls_unavailable_error(min_version: &str, max_version: &str) -> Cor
         ("max_version", max_version)
     };
     msg(format!(
-        "tls: {field} {value} requires the `legacy-tls` Cargo feature of sing-box-transport (optional TLS 1.0/1.1 legacy backend, default off); this build's minimum is TLS 1.2"
+        "tls: {field} {value} requires the `legacy-tls` Cargo feature (sing-box-transport, forwarded by sing-box-box/-ffi) (optional TLS 1.0/1.1 legacy backend, default off); this build's minimum is TLS 1.2"
     ))
 }
 
@@ -1668,7 +1668,7 @@ pub fn tls_server_config(
         // config; reaching here means QUIC/ECH or a
         // feature-less build, where TLS 1.0/1.1 cannot run.
         return Err(msg(
-            "tls: TLS 1.0/1.1 unimplemented on the rustls server config path (minimum TLS 1.2; TLS 1.0/1.1 needs the `legacy-tls` Cargo feature of sing-box-transport and a TCP inbound)",
+            "tls: TLS 1.0/1.1 unimplemented on the rustls server config path (minimum TLS 1.2; TLS 1.0/1.1 needs the `legacy-tls` Cargo feature (sing-box-transport, forwarded by sing-box-box/-ffi) and a TCP inbound)",
         ));
     }
     // Same unified range rules as the client: min > max and

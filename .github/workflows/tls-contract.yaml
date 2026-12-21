@@ -10,6 +10,8 @@ on:
       - "proto/**"
       - "endpoint/**"
       - "engine/**"
+      - "box/**"
+      - "ffi/**"
       - ".github/workflows/tls-contract.yaml"
   push:
     branches: [main]
@@ -21,6 +23,8 @@ on:
       - "proto/**"
       - "endpoint/**"
       - "engine/**"
+      - "box/**"
+      - "ffi/**"
       - ".github/workflows/tls-contract.yaml"
   workflow_dispatch:
 
@@ -73,9 +77,12 @@ jobs:
     # certificate-pin rejection (including: a 1.0-1.3 range
     # that actually negotiates 1.3 must not inherit the
     # security-level-0 relaxation), and openssl s_server
-    # interop. Linux only: the Android build does not enable
-    # this feature and vendored-OpenSSL Android
-    # cross-compilation is unverified (docs/tls-parity.md).
+    # interop. This job is Linux-host only; the feature is
+    # forwarded through engine/box/ffi (default off) and the
+    # android-legacy-tls job below cross-compiles the ffi
+    # crate for aarch64-linux-android with it enabled.
+    # Android device connection is still unverified
+    # (docs/tls-parity.md).
     name: Optional OpenSSL legacy TLS 1.0/1.1 contract
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -107,3 +114,111 @@ jobs:
           # a failure in CI (see legacy_tls.rs tests).
           NC_REQUIRE_OPENSSL_S_SERVER: "1"
         run: cargo test -p sing-box-transport --lib --features legacy-tls
+
+  legacy-boring-both:
+    # boring-utls + legacy-tls together: the two optional
+    # backends link BoringSSL and vendored OpenSSL into one
+    # binary, so each alone passing does not prove the pair
+    # (cfg combinations, duplicate-symbol/link behaviour).
+    # Also gates the feature forwarding: engine/box/ffi must
+    # accept both features, and a default build of the
+    # shipped binary / Android ffi must link neither backend
+    # (default-off zero increment).
+    name: Optional legacy-tls + boring-utls together (forwarding, default-off)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tls-contract-legacy-boring
+      - name: Default build links neither OpenSSL nor BoringSSL (box + ffi)
+        run: |
+          for pkg in sing-box-box sing-box-ffi; do
+            if cargo tree -p "$pkg" --edges normal | grep -E '(openssl|boring) v[0-9]'; then
+              echo "::error::$pkg default build unexpectedly depends on openssl/boring"
+              exit 1
+            fi
+            echo "$pkg default: no openssl/boring dependency"
+          done
+          # And opting in must actually pull both backends in.
+          cargo tree -p sing-box-ffi --features legacy-tls,boring-utls --edges normal -i openssl
+          cargo tree -p sing-box-ffi --features legacy-tls,boring-utls --edges normal -i boring
+      - name: Clippy transport with both optional backends
+        run: cargo clippy -p sing-box-transport --all-targets --features legacy-tls,boring-utls -- -D warnings
+      - name: TLS contract tests with both backends linked
+        run: cargo test -p sing-box-transport --test tls_contract --features legacy-tls,boring-utls
+      - name: Transport lib tests with both backends (real handshakes in one binary)
+        # The contract test alone may dead-strip both native
+        # libraries; the lib tests actually handshake through
+        # OpenSSL legacy (1.0/1.1 loopback, s_server) and
+        # BoringSSL uTLS in the same test binary, which is
+        # what proves the two can coexist (no duplicate or
+        # interposed SSL_*/crypto symbols).
+        env:
+          NC_REQUIRE_OPENSSL_S_SERVER: "1"
+        run: cargo test -p sing-box-transport --lib --features legacy-tls,boring-utls
+      - name: Forwarded features check on shipped binary and ffi crates
+        run: |
+          cargo check -p sing-box-box --features legacy-tls,boring-utls
+          cargo check -p sing-box-ffi --features legacy-tls,boring-utls
+          cargo check -p sing-box-engine --features legacy-tls,boring-utls
+
+  android-legacy-tls:
+    # Vendored-OpenSSL cross-compilation for Android: build
+    # (not just check, so the .so actually links) the ffi
+    # crate for aarch64-linux-android with legacy-tls
+    # forwarded through engine -> transport. This proves
+    # compile+link with the NDK only; a legacy TLS
+    # connection on a real device is still unverified.
+    name: Android aarch64 legacy-tls cross-compile (ffi .so link)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "ndk;26.3.11579264"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tls-contract-android-legacy
+      - name: cargo build aarch64-linux-android ffi with legacy-tls (vendored OpenSSL)
+        run: |
+          NDK="$ANDROID_SDK_ROOT/ndk/26.3.11579264"
+          NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ls "$NDK_BIN/aarch64-linux-android21-clang"
+          export ANDROID_NDK_ROOT="$NDK"
+          export ANDROID_NDK_HOME="$NDK"
+          export PATH="$NDK_BIN:$PATH"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android21-clang"
+          export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android21-clang++"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android21-clang"
+          # openssl-src (vendored) builds OpenSSL with perl/make
+          # and the NDK clang; host tools stay on the host cc.
+          export HOST_CC=cc
+          perl --version | head -2
+          make --version | head -1
+          # rquickjs-sys bindgen needs the NDK libclang/sysroot
+          # (same setup as the CI android-check job).
+          NDK_LLVM="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          LIBCLANG_SO="$(find "$NDK_LLVM" -maxdepth 3 -name 'libclang.so*' -print -quit)"
+          if [[ -n "$LIBCLANG_SO" ]]; then
+            export LIBCLANG_PATH="$(dirname "$LIBCLANG_SO")"
+          else
+            sudo apt-get update
+            sudo apt-get install -y libclang-dev
+            export LIBCLANG_PATH="$(llvm-config --libdir)"
+          fi
+          ls "$LIBCLANG_PATH"/libclang.so*
+          export BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-linux-android21 --sysroot=$NDK_LLVM/sysroot"
+          cargo build -p sing-box-ffi --target aarch64-linux-android --features legacy-tls
+          ls -lh target/aarch64-linux-android/debug/libsingbox_ffi.so
+          file target/aarch64-linux-android/debug/libsingbox_ffi.so

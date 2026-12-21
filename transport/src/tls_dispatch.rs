@@ -611,7 +611,7 @@ pub fn resolve(
             // QUIC/DTLS/synchronous rustls configs never reach
             // the legacy backend, feature or not.
             problems.push(
-                "min_version/max_version 1.0/1.1 unimplemented on the rustls/QUIC config path (minimum TLS 1.2; TLS 1.0/1.1 needs the `legacy-tls` Cargo feature of sing-box-transport and the TCP client path)"
+                "min_version/max_version 1.0/1.1 unimplemented on the rustls/QUIC config path (minimum TLS 1.2; TLS 1.0/1.1 needs the `legacy-tls` Cargo feature (sing-box-transport, forwarded by sing-box-box/-ffi) and the TCP client path)"
                     .into(),
             );
         } else if !cfg!(feature = "legacy-tls") {

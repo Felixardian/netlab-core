@@ -16,6 +16,15 @@ with_quic = ["option/with_quic", "adapter/with_quic", "transport/with_quic", "pr
 with_ccm = ["option/with_ccm", "adapter/with_ccm", "transport/with_ccm", "proto/with_ccm", "endpoint/with_ccm"]
 with_ocm = ["option/with_ocm", "adapter/with_ocm", "transport/with_ocm", "proto/with_ocm", "endpoint/with_ocm"]
 with_usbip = ["option/with_usbip", "adapter/with_usbip", "transport/with_usbip", "proto/with_usbip", "endpoint/with_usbip"]
+# Optional TLS backends, forwarded from transport so the shipped
+# binary / Android ffi can opt in (both default off; enabling
+# neither adds no dependency to a default build):
+# - legacy-tls: vendored OpenSSL 3 TLS 1.0/1.1 backend
+#   (transport/src/legacy_tls.rs), explicit 1.0/1.1 bounds only.
+# - boring-utls: BoringSSL Chrome/Edge uTLS shape
+#   (transport/src/boring_utls.rs).
+legacy-tls = ["transport/legacy-tls"]
+boring-utls = ["transport/boring-utls"]
 
 [lib]
 name = "engine"

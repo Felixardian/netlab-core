@@ -17,6 +17,15 @@ with_quic = ["option/with_quic", "adapter/with_quic", "proto/with_quic", "engine
 with_ccm = ["option/with_ccm", "adapter/with_ccm", "proto/with_ccm", "engine/with_ccm"]
 with_ocm = ["option/with_ocm", "adapter/with_ocm", "proto/with_ocm", "engine/with_ocm"]
 with_usbip = ["option/with_usbip", "adapter/with_usbip", "proto/with_usbip", "engine/with_usbip"]
+# Optional TLS backends, forwarded via engine -> transport so
+# the Android .so can opt in (both default off; a default
+# build links neither OpenSSL nor BoringSSL):
+# - legacy-tls: vendored OpenSSL 3 TLS 1.0/1.1 backend,
+#   explicit 1.0/1.1 bounds only (transport/src/legacy_tls.rs).
+# - boring-utls: BoringSSL Chrome/Edge uTLS shape
+#   (transport/src/boring_utls.rs).
+legacy-tls = ["engine/legacy-tls"]
+boring-utls = ["engine/boring-utls"]
 
 [lib]
 name = "singbox_ffi"

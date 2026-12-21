@@ -161,6 +161,15 @@ Host CI also type-checks the JNI layer without an NDK via
 Producing the shipped `.so` (cargo-ndk / Gradle externalNativeBuild)
 is client-side integration, not done here.
 
+Optional TLS backends are forwarded to this crate (default
+off; a default build links neither): `legacy-tls` (vendored
+OpenSSL 3 TLS 1.0/1.1, explicit 1.0/1.1 bounds only) and
+`boring-utls` (BoringSSL uTLS shape), e.g.
+`cargo build -p sing-box-ffi --target aarch64-linux-android --features legacy-tls`.
+The tls-contract `android-legacy-tls` CI job builds and links
+that `.so` with the NDK; a legacy connection on a real device
+is still unverified.
+
 - ABI version 2: `SbPlatformCallbacks` gained LocalDNSTransport
   callbacks (`local_dns_raw`/`local_dns_exchange`/
   `local_dns_lookup`, libbox `LocalDNSTransport` semantics:

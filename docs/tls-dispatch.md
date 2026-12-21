@@ -88,10 +88,17 @@ actually negotiates TLS 1.3 must not inherit that
 relaxation — weak peer keys/signatures (RSA < 2048,
 EC < 256-bit, MD5/SHA1/SHA224 chain signatures) are rejected
 at negotiated TLS 1.3 in every verification mode, including
-`insecure` and correct-pin. The feature is gated in CI by
-the tls-contract `legacy-tls` job; its status is
-`IMPLEMENTED_LINUX_LOCAL_VERIFIED_ANDROID_UNVERIFIED`
-(Android does not enable the feature; see
+`insecure` and correct-pin. The feature is forwarded through engine/box/ffi (both
+`legacy-tls` and `boring-utls`, default off; a default
+build links neither backend) and gated in CI by the
+tls-contract `legacy-tls`, `legacy-boring-both` (both
+backends linked together, forwarding + default-off
+zero-increment guard) and `android-legacy-tls`
+(aarch64-linux-android ffi `.so` build+link with vendored
+OpenSSL) jobs; its status is
+`IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`
+(CI + Android compile/link verified; a legacy connection
+on a real device is unverified; see
 docs/parity/diff-external-corners.md X4).
 
 Audit evidence for why this layer exists:

@@ -196,7 +196,7 @@ R2 `tls_spoof`; S2 tailscale ssh/taildrop send;
 S4 derp verify against real tailscale/tailcat;
 X2 REALITY HelloRetryRequest; X4 TLS 1.0/1.1 (optional
 `legacy-tls` feature, default off;
-`IMPLEMENTED_LINUX_LOCAL_VERIFIED_ANDROID_UNVERIFIED`, see
+`IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`, see
 diff-external-corners X4); X5 curve_preferences
 P521/X25519MLKEM768 (mixed lists error naming them);
 X9 v2ray-plugin

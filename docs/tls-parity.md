@@ -31,7 +31,7 @@ row below claims official interop. Rows marked "unit" are
 | TLS Server（入站） | rustls server / OpenSSL legacy（显式 1.0/1.1 + feature） | `resolve_server_versions`：min>max 报错；显式 1.0/1.1 无 feature 报错点名 `legacy-tls`，有 feature 走 legacy accept（ECH/REALITY 组合报错） | `tls_accept_alpn` 验协商版本存在且为 1.2/1.3；config 已限定 bounds | unit `min_greater_than_max_errors_before_handshake`（含 server）；loopback |
 | ECH Server | 自研 ECH accept / rustls 回退 | 入口先 `resolve_server_versions`，再查 ECH 组合（既有） | 同 TLS Server（回退路径）；ECH 内层为 1.3 | 代码路径 + 既有 ech_server 单测 |
 | REALITY Server | Custom TLS1.3 mirror | `resolve_reality_server_versions`：min>max、max<1.3 在拨 dest 前报错（修复前完全不读 bounds） | mirror dest ServerHello，1.3 only | unit resolver；真机/互通未验 |
-| OpenSSL Legacy | OpenSSL 3（feature `legacy-tls`，默认关；`IMPLEMENTED_LINUX_LOCAL_VERIFIED_ANDROID_UNVERIFIED`） | 显式 min/max 1.0/1.1 任一命中 Resolver；无 feature 预检报错点名 feature；ECH/uTLS/REALITY/Vision、QUIC/DTLS 入口明确报错；默认不触发、失败不降级重试 | Validator（legacy 回报协商版本/cipher/ALPN/验证结果；pin 即使 insecure 也验）；协商到 1.3 时弱密钥/弱签名链拒绝（security level 0 只为 1.0/1.1，不放宽 1.3） | unit `legacy_versions_resolve_to_openssl_backend`、`legacy_dispatch_is_explicit_only`；feature 开：loopback 1.0/1.1 双向 + openssl s_server 互通 + range 协商 1.3 + 错证书/pin 拒绝 + 弱证书 1.3 拒绝（tls-contract `legacy-tls` job 门禁，Android 未验） |
+| OpenSSL Legacy | OpenSSL 3（feature `legacy-tls`，默认关；`IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`） | 显式 min/max 1.0/1.1 任一命中 Resolver；无 feature 预检报错点名 feature；ECH/uTLS/REALITY/Vision、QUIC/DTLS 入口明确报错；默认不触发、失败不降级重试 | Validator（legacy 回报协商版本/cipher/ALPN/验证结果；pin 即使 insecure 也验）；协商到 1.3 时弱密钥/弱签名链拒绝（security level 0 只为 1.0/1.1，不放宽 1.3） | unit `legacy_versions_resolve_to_openssl_backend`、`legacy_dispatch_is_explicit_only`；feature 开：loopback 1.0/1.1 双向 + openssl s_server 互通 + range 协商 1.3 + 错证书/pin 拒绝 + 弱证书 1.3 拒绝（tls-contract `legacy-tls` + `legacy-boring-both` + `android-legacy-tls` job 门禁：CI 已验、Android aarch64 编译/链接已验，真机连接未验） |
 
 ## Version matrix (six cases, tls13 path)
 
@@ -76,13 +76,16 @@ row below claims official interop. Rows marked "unit" are
   契约测试（transport/tests/tls_contract.rs，含六例版本
   矩阵、七类入口、validator 拒绝行）。
 - Legacy 路径默认 feature 关，状态
-  `IMPLEMENTED_LINUX_LOCAL_VERIFIED_ANDROID_UNVERIFIED`：
-  tls-contract 门禁新增 legacy-tls job（clippy + 契约 +
-  transport lib 全量，s_server 互通强制不跳过），但该
-  job 尚无 GitHub 首绿记录（本地 Linux 已验）；Android
-  构建未启用该 feature、vendored OpenSSL 的 Android
-  交叉编译未验，真机 legacy 协商未验。CI 绿后更新
-  措辞，Android 未验保留至实测。
+  `IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`：
+  feature 已贯通 engine/box/ffi（`legacy-tls` 与
+  `boring-utls` 均转发、默认关，默认构建不链接
+  OpenSSL/BoringSSL）；tls-contract 门禁含 legacy-tls
+  job（clippy + 契约 + transport lib 全量，s_server
+  互通强制不跳过，CI 已首绿含弱证书 guard）、
+  legacy-boring-both job（双开链接 + 转发 +
+  默认零增量 guard）与 android-legacy-tls job
+  （NDK aarch64 ffi `.so` 编译+链接，vendored
+  OpenSSL）。真机 legacy 连接/协商未验，保留至实测。
 - ECH+uTLS、cipher/curve+指纹从"静默忽略"变为明确报错：
   官方 uTLS 能同时做 ECH+指纹，这是与官方的行为偏差，
   以显式错误呈现而非假装支持，后续如需对齐应在 custom

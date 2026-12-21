@@ -66,15 +66,18 @@ close that in the same batch.
 
 ## X4 TLS 1.0/1.1 — optional legacy backend (default off)
 
-Status: `IMPLEMENTED_LINUX_LOCAL_VERIFIED_ANDROID_UNVERIFIED`
-— implemented behind the opt-in feature and verified by
-local Linux tests (below); the tls-contract CI job that now
-gates the feature has not yet had a green GitHub run at
-this wording, and Android is unverified (the Android/ffi
-build does not enable `legacy-tls`, and vendored-OpenSSL
-Android cross-compilation has not been verified). Update
-the status token only with CI/Android evidence in hand;
-the Android-unverified part stays until then.
+Status: `IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`
+— implemented behind the opt-in feature; the tls-contract
+`legacy-tls` CI job is green (including the weak-certificate
+guard), the feature is forwarded through engine/box/ffi so
+the shipped binary and the Android ffi can opt in (default
+off; a default build links neither OpenSSL nor BoringSSL),
+`legacy-boring-both` gates both optional backends linked
+together plus the forwarding/default-off guard, and
+`android-legacy-tls` cross-compiles and links the ffi `.so`
+for aarch64-linux-android with vendored OpenSSL under the
+NDK. A legacy TLS connection on a real Android device is
+still unverified; that part of the token stays until then.
 
 Official: `min_version`/`max_version` accept `1.0,1.1,1.2,1.3`
 (`option/tls.go` enum, `common/tls/config.go` ParseTLSVersion maps
@@ -82,7 +85,8 @@ to Go `VersionTLS10/11`); the Go stack can negotiate them when
 explicitly configured.
 Rust: explicit 1.0/1.1 (either bound) dispatches to the
 optional OpenSSL 3 legacy backend (`transport/src/legacy_tls.rs`,
-feature `legacy-tls` of sing-box-transport, default off;
+feature `legacy-tls` of sing-box-transport, forwarded
+through sing-box-engine/-box/-ffi, default off everywhere;
 vendored openssl `=0.10.82` + tokio-openssl, security level
 lowered only on that connection's fresh context). The
 BoringSSL fingerprint backend stays 1.2+ (its pinned 5.6.1
@@ -99,11 +103,17 @@ and ShadowTLS camouflage (TLS 1.2+ by construction).
 Impact: default builds behave exactly as before (explicit
 error); legacy-server configs negotiate only in builds that
 opt into the feature.
-Evidence/gate: `.github/workflows/tls-contract.yaml` job
+Evidence/gate: `.github/workflows/tls-contract.yaml` jobs
 `legacy-tls` (clippy + tls_contract + full transport lib
 tests with `--features legacy-tls`; the openssl s_server
 interop row is forced, not skippable, via
-`NC_REQUIRE_OPENSSL_S_SERVER=1`). Test rows
+`NC_REQUIRE_OPENSSL_S_SERVER=1`), `legacy-boring-both`
+(both backends linked in one test binary, engine/box/ffi
+forwarding check, default-build cargo-tree guard proving
+neither backend is linked by default) and
+`android-legacy-tls` (NDK aarch64-linux-android
+`cargo build -p sing-box-ffi --features legacy-tls`,
+`.so` link verified; compile/link evidence only). Test rows
 (`transport/src/legacy_tls.rs`): TLS 1.0/1.1 client+server
 loopback with CBC suite and data flow, system
 `openssl s_server -tls1/-tls1_1` interop, legacy range
@@ -120,9 +130,10 @@ RSA-1024/SHA256-signed peers — because security level 0
 exists for TLS 1.0/1.1 and must not relax a TLS 1.3
 handshake (guard: `reject_weak_peer_chain_at_tls13`;
 negotiated 1.0-1.2 keeps the explicitly configured legacy
-tolerance). Evidence layer: local Linux loopback +
-s_server interop; not official-binary interop, not
-Android/device.
+tolerance). Evidence layer: Linux CI loopback +
+s_server interop, both-backends-linked contract tests,
+and Android aarch64 compile/link; not official-binary
+interop, not a real-device legacy connection.
 
 ## X5 curve_preferences — partial
 
@@ -324,7 +335,7 @@ stated deviation, never a silent drop.
 | X1 QPACK dynamic | closed | dynamic-table codec + h3 wiring (s5-misc) |
 | X2 REALITY HRR | outcome-aligned explicit error | official also fails HRR under REALITY; plain HRR hazards noted in X2 |
 | X3 ShadowTLS v3 TLS 1.2 fallback | **Resolved 2026-12-21** | hand-written TLS 1.2 client branch + inbound HMAC switch point (9f7b673/6d7a2f3/3a27b30, CI 50767928097 green); limits: HRR/CBC/P-521/client-cert explicit error, real camouflage servers unverified |
-| X4 TLS 1.0/1.1 | optional feature | `IMPLEMENTED_LINUX_LOCAL_VERIFIED_ANDROID_UNVERIFIED`: `legacy-tls` vendored OpenSSL 3 backend, default off, gated by tls-contract `legacy-tls` CI job (first green run pending at this wording); explicit error naming the feature otherwise; Android unverified |
+| X4 TLS 1.0/1.1 | optional feature | `IMPLEMENTED_CI_AND_ANDROID_COMPILE_VERIFIED_DEVICE_UNVERIFIED`: `legacy-tls` vendored OpenSSL 3 backend forwarded through engine/box/ffi, default off (default build links neither backend), gated by tls-contract `legacy-tls` + `legacy-boring-both` + `android-legacy-tls` (aarch64 ffi `.so` compile/link) CI jobs; explicit error naming the feature otherwise; real-device legacy connection unverified |
 | X5 curve_preferences | partial, no silent narrowing | P521/MLKEM explicit error client+server (mixed lists too) |
 | X6 disable_sni | **Resolved 2026-12-21** | QUIC enable_sni=false; ECH+disable_sni QUIC explicit error (limit) |
 | X7 SSH host_key_algorithms | aligned | error timing/text only |
