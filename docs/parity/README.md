@@ -181,12 +181,11 @@ counted in the 34). D5 DNS-server tls sub-fields;
 D27 endpoint-class DNS servers; EP1 endpoint
 `tcp_congestion_control=bbr` / `gso` off-system;
 EP2 endpoint `system` (and on_demand at start);
-EP7 IKEv2 rekey/MOBIKE/transport-mode/AH/ESN/CBC/TCP/
+EP7 IKEv2 local-rekey-initiation/MOBIKE/transport-mode/AH/ESN/CBC/TCP/
 post_quantum; EP8 OpenConnect non-anyconnect flavors,
 mobile/csd/hip/tncc/fortinet/token, compression frames;
 EP9 OpenVPN renegotiation, route_no_pull, push
-dns_servers metadata; IN-06/X8 vless inbound
-`decryption`; IN-17 `set_system_proxy`; IN-36 hy2 masquerade proxy form; IN-34/OUT-20
+dns_servers metadata; IN-17 `set_system_proxy`; IN-36 hy2 masquerade proxy form; IN-34/OUT-20
 kernel TLS, tls spoof, ECH residue (QUIC server ECH,
 retry_configs, client-auth/provider combos, ECH+uTLS
 fingerprint, P-256/P-384 KEMs), non-go TLS engines;
@@ -195,8 +194,7 @@ transports and external-process fields; OUT-14 http
 `udp_fast_open`; OUT-11 snell psk multi-user shaped;
 R2 `tls_spoof`; S2 tailscale ssh/taildrop send;
 S4 derp verify against real tailscale/tailcat;
-X2 REALITY HelloRetryRequest; X3 ShadowTLS v3 TLS 1.2
-fallback; X4 TLS 1.0/1.1; X5 curve_preferences
+X2 REALITY HelloRetryRequest; X4 TLS 1.0/1.1; X5 curve_preferences
 P521/X25519MLKEM768 (mixed lists error naming them);
 X9 v2ray-plugin
 `mode=quic`; GEN-01 official fields Rust does not model
@@ -265,3 +263,10 @@ stays counted: Android real-device matrix (gate G2),
 bridge, GSO/GRO, nfqueue, IPv6 exit and perf bench are
 not covered by the VM run. Residual total unchanged
 **90** (40/34/16/0).
+Addendum 2026-12-21 (X3+X8): ShadowTLS v3 TLS 1.2 fallback
+(9f7b673/6d7a2f3/3a27b30) and VLESS decryption server
+(dcba337) resolved, CI 50767928097 green; residual total
+**88** (40/32/16/0). IKEv2 peer rekey (bdb9083, CI
+50763917656 / Interop 50763917887 green) closes the rekey
+part of EP7; EP7 stays counted for MOBIKE/transport/AH/
+ESN/CBC/TCP/post_quantum and local rekey initiation.

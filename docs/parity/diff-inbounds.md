@@ -72,7 +72,7 @@
 |差异及影响|启用 VLESS encryption 的服务端配置不可用|
 |测试/复现方法|`decryption":"mlkem768x25519plus.native.<ticket秒数>.<私钥>"`（服务端第三段是秒数非 0rtt）预期 SBR/Xray 接受、Rust 显式报错|
 |是否确认偏差|已源码验证|
-|修复优先级/处理决定|P1 残留（建模+显式报错已双绿，服务端解密未实现）；2026-12-21 核查：复用 outbound encryption.rs 约半数、新增约 350-450 行，动手前须核 SBR/Xray server.go 五点语义（秒数语法/ticket 重放/relay 顺序/失败行为/padding 时序），验收以 Xray 客户端互通为准|
+|修复优先级/处理决定|P1；已销项（dcba337，CI 50767928097 绿：服务端解密实现，Xray server.go 五点语义已核；Xray 客户端互通未验，自家 client/server+mock 证据）|
 
 ### IN-07 http h3/QUIC 字段缺失
 |字段|内容|

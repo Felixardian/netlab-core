@@ -45,7 +45,7 @@ servers may reject illegalClientHelloChange), cookie-only HRR
 unsupported, second HRR round not aborted. Tracked here as
 plain-path potential bugs, not counted separately.
 
-## X3 ShadowTLS TLS 1.2 fallback — true gap (v3 non-strict)
+## X3 ShadowTLS TLS 1.2 fallback — Resolved 2026-12-21
 
 Official: sing-shadowtls v3 non-strict mode tolerates a camouflage
 server negotiating TLS 1.2; v1 forces TLS 1.2 min/max
@@ -122,7 +122,7 @@ instead of failing later at handshake as upstream would.
 Impact: algorithm preference works; only error timing/text differs
 for unknown names.
 
-## X8 vless decryption — true gap (SBR extension)
+## X8 vless decryption — Resolved 2026-12-21 (SBR extension)
 
 Official (SBR): inbound `decryption` (mlkem768x25519plus server,
 `option/vless.go`, `protocol/vless/encryption/`,
@@ -276,12 +276,12 @@ stated deviation, never a silent drop.
 |---|---|---|
 | X1 QPACK dynamic | closed | dynamic-table codec + h3 wiring (s5-misc) |
 | X2 REALITY HRR | outcome-aligned explicit error | official also fails HRR under REALITY; plain HRR hazards noted in X2 |
-| X3 ShadowTLS v3 TLS 1.2 fallback | explicit error | v3 requires TLS 1.3 camouflage; v1 forcing aligned |
+| X3 ShadowTLS v3 TLS 1.2 fallback | **Resolved 2026-12-21** | hand-written TLS 1.2 client branch + inbound HMAC switch point (9f7b673/6d7a2f3/3a27b30, CI 50767928097 green); limits: HRR/CBC/P-521/client-cert explicit error, real camouflage servers unverified |
 | X4 TLS 1.0/1.1 | explicit error | rustls minimum 1.2; parse accepts the enum |
 | X5 curve_preferences | partial, no silent narrowing | P521/MLKEM explicit error client+server (mixed lists too) |
 | X6 disable_sni | **Resolved 2026-12-21** | QUIC enable_sni=false; ECH+disable_sni QUIC explicit error (limit) |
 | X7 SSH host_key_algorithms | aligned | error timing/text only |
-| X8 vless decryption (server) | explicit error | SBR extension; outbound encryption exists |
+| X8 vless decryption (server) | **Resolved 2026-12-21** | mlkem768x25519plus server (dcba337, CI 50767928097 green); Xray-client interop unverified |
 | X9 v2ray-plugin mode=quic | explicit error | websocket mode aligned |
 | X10 script gRPC streaming | moot | scripts removed from this kernel |
 | X11 vmess link transports (provider) | **closed 2026-12-21** | provider vmess now maps net like ui_nodes vmess_json: grpc (service name in path), h2/http, httpupgrade, quic (security/header explicit error), xhttp/splithttp, tcp+http header; kcp etc. stay explicit. Test `vmess_link_transports` |
@@ -289,7 +289,7 @@ stated deviation, never a silent drop.
 | X13 fakeip +2 | aligned | no deviation |
 | X14 N4 NTP consumers | closed with stated deviation | process-global seam vs per-box TimeService |
 
-Remaining true gaps (X2/X3/X4/X8/X9) and partials
+Remaining true gaps (X2/X4/X9) and partials
 (X5, X12 residual) are deliberate explicit-error
 deviations, not silent acceptance. Closing any of them
 needs the named implementation work (uTLS-fork HRR
