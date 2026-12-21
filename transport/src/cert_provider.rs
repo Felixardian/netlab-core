@@ -62,6 +62,21 @@ pub fn register_for_scope(scope_id: u64, key: &str, provider: Arc<dyn CertProvid
 /// Remove every provider registered by one engine (Engine
 /// drop): a destroyed engine's providers must not serve a
 /// later engine that reuses the tag.
+pub fn unregister_for_scope(scope_id: u64, key: &str) {
+    registry()
+        .lock()
+        .unwrap()
+        .remove(&(scope_id, key.to_string()));
+}
+
+pub fn lookup_for_scope(scope_id: u64, key: &str) -> Option<Arc<dyn CertProvider>> {
+    registry()
+        .lock()
+        .unwrap()
+        .get(&(scope_id, key.to_string()))
+        .cloned()
+}
+
 pub fn unregister_scope(scope_id: u64) {
     registry()
         .lock()

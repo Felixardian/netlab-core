@@ -757,6 +757,16 @@ fn load_server_signer(
         .map_err(|e| msg(format!("tls: parse key: {e}")))?;
     let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .map_err(|e| msg(format!("tls: key pair: {e}")))?;
+    rustls::sign::CertifiedKey::new(
+        chain
+            .iter()
+            .cloned()
+            .map(rustls::pki_types::CertificateDer::from)
+            .collect(),
+        signing_key.clone(),
+    )
+    .keys_match()
+    .map_err(|e| msg(format!("tls: certificate/key mismatch: {e}")))?;
     let signer = signing_key
         .choose_scheme(offered_schemes)
         .ok_or_else(|| msg("tls: no common signature scheme for server key"))?;
@@ -1596,6 +1606,38 @@ async fn tls13_accept_outer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_server_signer_rejects_mismatched_pair() {
+        // 106: cert A + key B must fail in the ECH/static
+        // signer path, not at CertificateVerify time.
+        let key_a = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert_a = rcgen::CertificateParams::new(vec!["example.com".to_string()])
+            .unwrap()
+            .self_signed(&key_a)
+            .unwrap();
+        let key_b = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let schemes = [rustls::SignatureScheme::ECDSA_NISTP256_SHA256];
+        let matched = option::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert_a.pem()],
+            key: vec![key_a.serialize_pem()],
+            ..Default::default()
+        };
+        assert!(load_server_signer(&matched, "example.com", &[], &schemes).is_ok());
+        let mismatched = option::InboundTlsOptions {
+            key: vec![key_b.serialize_pem()],
+            ..matched
+        };
+        let error = load_server_signer(&mismatched, "example.com", &[], &schemes)
+            .err()
+            .unwrap_or_else(|| panic!("mismatched pair must fail"));
+        assert!(
+            error.error.to_string().contains("mismatch"),
+            "{}",
+            error.error
+        );
+    }
 
     #[test]
     fn server_key_share_secp521r1_agrees() {

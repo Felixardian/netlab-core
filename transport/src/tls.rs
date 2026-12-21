@@ -1909,10 +1909,12 @@ pub fn tls_server_config(
                 .map_err(|e| msg(format!("tls: parse key: {e}")))?;
             let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
                 .map_err(|e| msg(format!("tls: key pair: {e}")))?;
-            Some(Arc::new(rustls::sign::CertifiedKey::new(
-                chain,
-                signing_key,
-            )))
+            let certified = rustls::sign::CertifiedKey::new(chain, signing_key);
+            // CertifiedKey::new does not verify the pair.
+            certified
+                .keys_match()
+                .map_err(|e| msg(format!("tls: certificate/key mismatch: {e}")))?;
+            Some(Arc::new(certified))
         }
         None => None,
     };
@@ -2218,6 +2220,33 @@ mod dispatch_tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn static_server_config_rejects_mismatched_pair() {
+        // 106: static rustls inbound cert A + key B fails at
+        // config construction.
+        let key_a = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert_a = rcgen::CertificateParams::new(vec!["example.com".to_string()])
+            .unwrap()
+            .self_signed(&key_a)
+            .unwrap();
+        let key_b = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let matched = option::InboundTlsOptions {
+            enabled: true,
+            certificate: vec![cert_a.pem()],
+            key: vec![key_a.serialize_pem()],
+            ..Default::default()
+        };
+        assert!(tls_server_config(&matched, &["h2"]).is_ok());
+        let mismatched = option::InboundTlsOptions {
+            key: vec![key_b.serialize_pem()],
+            ..matched
+        };
+        let error = tls_server_config(&mismatched, &["h2"])
+            .err()
+            .unwrap_or_else(|| panic!("mismatched pair must fail"));
+        assert!(error.to_string().contains("mismatch"), "{error}");
     }
 
     #[test]

@@ -1193,16 +1193,10 @@ impl transport::cert_provider::CertProvider for ProviderState {
         // Pure acme-tls/1 offer: challenge certificate
         // (std_server.go clone-config branch).
         if alpn.len() == 1 && alpn[0] == b"acme-tls/1" {
+            // Strict SNI match only: no single-cert fallback,
+            // a challenge cert must never answer another name.
             let certs = self.challenge_certs.read().unwrap();
-            if let Some(name) = server_name {
-                if let Some(cert) = certs.get(&name.to_ascii_lowercase()) {
-                    return Some(cert.clone());
-                }
-            }
-            if certs.len() == 1 {
-                return certs.values().next().cloned();
-            }
-            return None;
+            return server_name.and_then(|name| certs.get(&name.to_ascii_lowercase()).cloned());
         }
         let current = self.current.read().unwrap().clone()?;
         if self.options.provider_type == "cloudflare-origin-ca" {
@@ -1217,16 +1211,15 @@ impl transport::cert_provider::CertProvider for ProviderState {
             // fallback in certmagic).
             None | Some("") => Some(current),
             Some(name) => {
+                // default_server_name applies only without
+                // SNI (above); a present-but-unmanaged SNI
+                // must not silently receive this certificate.
                 if self
                     .options
                     .domain
                     .iter()
                     .any(|domain| name_matches(domain, name))
-                    || name.eq_ignore_ascii_case(&self.options.default_server_name)
                 {
-                    Some(current)
-                } else if !self.options.default_server_name.is_empty() {
-                    // DefaultServerName fallback.
                     Some(current)
                 } else {
                     None
@@ -3470,6 +3463,24 @@ impl Engine {
     /// obtains asynchronously (ManageAsync), legacy ACME
     /// synchronously (ManageSync).
     pub(crate) async fn start_certificate_providers(self: &Arc<Self>) -> Result<(), CoreError> {
+        let mut registered: Vec<String> = Vec::new();
+        let result = self
+            .start_certificate_providers_inner(&mut registered)
+            .await;
+        if result.is_err() {
+            // Partial startup rollback: providers registered
+            // by this failed start must not stay resolvable.
+            for key in &registered {
+                transport::cert_provider::unregister_for_scope(self.scope.id(), key);
+            }
+        }
+        result
+    }
+
+    async fn start_certificate_providers_inner(
+        self: &Arc<Self>,
+        registered: &mut Vec<String>,
+    ) -> Result<(), CoreError> {
         struct Job {
             options: CertificateProvider,
             registry_key: String,
@@ -3526,6 +3537,7 @@ impl Engine {
                     &job.registry_key,
                     provider.clone(),
                 );
+                registered.push(job.registry_key.clone());
                 spawn_tailscale_cert_fetch(self, provider, job.options.tag.clone());
                 continue;
             }
@@ -3564,6 +3576,7 @@ impl Engine {
                 &job.registry_key,
                 state.clone(),
             );
+            registered.push(job.registry_key.clone());
             let cached = state.load_cached();
             if state.options.provider_type == "cloudflare-origin-ca" {
                 if !cached {
@@ -3660,6 +3673,89 @@ mod tests {
             .is_err());
         let after = state.current.read().unwrap().clone().unwrap();
         assert!(Arc::ptr_eq(&before, &after));
+    }
+
+    #[tokio::test]
+    async fn partial_startup_failure_rolls_back_registry() {
+        // First provider registers, second fails http_client
+        // resolution: the first must not stay resolvable.
+        let options = option::parse(
+            r#"{"certificate_providers":[
+                {"type":"tailscale","tag":"ts","endpoint":"ts-ep"},
+                {"type":"acme","tag":"bad","domain":["example.com"],
+                 "http_client":{"tag":"missing-client"}}],
+                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        let engine = Engine::new(options);
+        let scope_id = engine.scope.id();
+        let result = engine.start_certificate_providers().await;
+        assert!(result.is_err(), "{result:?}");
+        assert!(transport::cert_provider::lookup_for_scope(scope_id, "ts").is_none());
+        assert!(transport::cert_provider::lookup_for_scope(scope_id, "bad").is_none());
+    }
+
+    #[test]
+    fn resolve_sni_table() {
+        use transport::cert_provider::CertProvider as _;
+        // 103/104: TLS-ALPN strict SNI, no fallback;
+        // default_server_name only without SNI.
+        let options = option::parse(
+            r#"{"certificate_providers":[{"type":"acme","tag":"a",
+                "domain":["example.com","*.example.org"],
+                "default_server_name":"default.example.net"}],
+                "outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        let engine = Arc::new(Engine::new(options));
+        let provider = engine.options.certificate_providers[0].clone();
+        let transport = engine
+            .resolve_http_client_direct(&provider.http_client)
+            .unwrap();
+        let state = ProviderState {
+            storage: ProviderStorage::new(&provider),
+            options: provider,
+            transport,
+            current: RwLock::new(None),
+            leaf: RwLock::new(None),
+            challenge_certs: RwLock::new(HashMap::new()),
+            http_tokens: Arc::new(Mutex::new(HashMap::new())),
+            listeners_started: Mutex::new(false),
+            challenge_admission: Arc::new(tokio::sync::Semaphore::new(32)),
+            obtain_lock: tokio::sync::Mutex::new(()),
+            ari_renew_at: Mutex::new(None),
+        };
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["example.com".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        state
+            .set_current(&cert.pem(), &key.serialize_pem())
+            .unwrap();
+        let acme_alpn = vec![b"acme-tls/1".to_vec()];
+        // No challenge cert yet: acme-tls/1 never falls back
+        // to the managed certificate.
+        assert!(state.resolve(Some("example.com"), &acme_alpn).is_none());
+        let challenge = tls_alpn_challenge_cert("example.com", "token.thumb").unwrap();
+        state
+            .challenge_certs
+            .write()
+            .unwrap()
+            .insert("example.com".to_string(), challenge);
+        assert!(state.resolve(Some("example.com"), &acme_alpn).is_some());
+        assert!(state.resolve(Some("EXAMPLE.COM"), &acme_alpn).is_some());
+        assert!(state
+            .resolve(Some("other.example.com"), &acme_alpn)
+            .is_none());
+        assert!(state.resolve(None, &acme_alpn).is_none());
+        // Normal ALPN table.
+        assert!(state.resolve(None, &[]).is_some());
+        assert!(state.resolve(Some(""), &[]).is_some());
+        assert!(state.resolve(Some("example.com"), &[]).is_some());
+        assert!(state.resolve(Some("www.example.org"), &[]).is_some());
+        assert!(state.resolve(Some("default.example.net"), &[]).is_none());
+        assert!(state.resolve(Some("unrelated.example"), &[]).is_none());
     }
 
     #[test]

@@ -651,3 +651,13 @@ with negative tests (90).
   live handshake test covers TLS 1.3 connect, TLS 1.2
   allowed-suite negotiation, and TLS 1.2 disallowed-suite
   rejection under a single configured suite.
+
+  103/104: TLS-ALPN challenge resolution is strict SNI
+  with no single-cert fallback; default_server_name
+  applies only without SNI, unmanaged SNI gets no
+  certificate. Partial provider startup failure rolls
+  back registry entries registered by that start
+  (boundary test added; rollback was missing).
+  106 (86 supplement): static rustls inbound and ECH
+  load_server_signer verify cert/key pairing via
+  CertifiedKey::keys_match, mismatched-pair tests both.
